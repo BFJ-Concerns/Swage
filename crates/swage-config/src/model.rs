@@ -925,7 +925,7 @@ impl From<SettledAnswer> for ModelAnswer {
 /// or a Bedrock ARN ending in a model or profile id; or behind Bedrock's
 /// vendor prefix, alone (`anthropic.claude-…`) or after an inference
 /// profile's region (`us.anthropic.claude-…`, `global.anthropic.claude-…`).
-fn names_a_claude_model(model: &str) -> bool {
+pub fn names_a_claude_model(model: &str) -> bool {
     let model = model.trim().to_ascii_lowercase();
     let name = model.rsplit('/').next().unwrap_or_default();
     let name = name

@@ -417,6 +417,7 @@ async fn a_package_outside_the_session_s_places_is_refused_until_the_place_is_op
                 remembered_for: RememberedFor::Session {
                     session_id: fixture.in_topic,
                 },
+                leaves_out: Vec::new(),
             },
             None,
         )

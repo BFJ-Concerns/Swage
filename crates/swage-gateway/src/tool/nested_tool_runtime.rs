@@ -39,6 +39,9 @@ pub struct NestedToolRuntime {
     /// for a cut-short nested call to settle with what it had done.
     progress: Option<CallProgress>,
     position_counter: AtomicI32,
+    /// The stop of each nested call in flight, raised when the program is
+    /// stopped while it waits on them (`NestedToolHost::stop_dispatch`).
+    stops: NestedStops,
 }
 
 impl NestedToolRuntime {
@@ -61,6 +64,7 @@ impl NestedToolRuntime {
             questions: None,
             progress: None,
             position_counter: AtomicI32::new(0),
+            stops: NestedStops::default(),
         }
     }
 
@@ -85,6 +89,10 @@ impl NestedToolRuntime {
 
 #[async_trait]
 impl swage_python::NestedToolHost for NestedToolRuntime {
+    fn stop_dispatch(&self, answer_by: tokio::time::Instant) {
+        self.stops.stop_all(answer_by);
+    }
+
     async fn dispatch_tool(
         &self,
         tool_name: &str,
@@ -121,7 +129,43 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
             parent_call_id: Some(self.parent_call_id.clone()),
             display_summary,
         };
-        let record = match self.storage.create_tool_call(new_call).await {
+        // Settles the record if the call is cut short before it returns.
+        let cut_short = CutShortNestedCall {
+            progress: self
+                .progress
+                .clone()
+                .unwrap_or_default()
+                .nested_call(tool_name),
+            dispatcher: Arc::clone(&self.dispatcher),
+            storage: Arc::clone(&self.storage),
+            ws_tx: self.ws_tx.clone(),
+            turn_interruption: self
+                .app_state
+                .as_ref()
+                .map(|state| Arc::clone(&state.turn_interruption)),
+            record_writes: self
+                .app_state
+                .as_ref()
+                .map(|state| state.record_writes.clone()),
+            // Set once the record exists.
+            record_id: Uuid::nil(),
+            turn_id: self.turn_id,
+            call_id: call_id.clone(),
+            tool_name: tool_name.to_owned(),
+            parent_call_id: self.parent_call_id.clone(),
+        };
+        // The record's creation runs to its end even where this call is
+        // dropped while it waits: a record created then is settled as cut
+        // short, so no call is left started with no end.
+        let creating = CreatingNestedRecord {
+            creating: Some(tokio::spawn({
+                let storage = Arc::clone(&self.storage);
+                async move { storage.create_tool_call(new_call).await }
+            })),
+            call: Some(cut_short),
+        };
+        let (created, mut cut_short) = creating.created().await;
+        let record = match created {
             Ok(record) => record,
             Err(error) => {
                 // No row was written, so there is nothing to settle; the call is
@@ -155,31 +199,8 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
             ..self.base_context.clone()
         };
         let agent_id = ctx.agent_id().to_owned();
-        // Settles the record if the call is cut short before it returns.
-        let cut_short = CutShortNestedCall {
-            progress: self
-                .progress
-                .clone()
-                .unwrap_or_default()
-                .nested_call(tool_name),
-            dispatcher: Arc::clone(&self.dispatcher),
-            storage: Arc::clone(&self.storage),
-            ws_tx: self.ws_tx.clone(),
-            turn_interruption: self
-                .app_state
-                .as_ref()
-                .map(|state| Arc::clone(&state.turn_interruption)),
-            record_writes: self
-                .app_state
-                .as_ref()
-                .map(|state| state.record_writes.clone()),
-            record_id: record.id,
-            turn_id: self.turn_id,
-            call_id: call_id.clone(),
-            tool_name: tool_name.to_owned(),
-            parent_call_id: self.parent_call_id.clone(),
-        }
-        .arm();
+        cut_short.record_id = record.id;
+        let cut_short = cut_short.arm();
 
         // The nested call is raised under its own ID, so it has an admission
         // of its own (`swage_tool::admission`), written onto its record at
@@ -194,52 +215,221 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
             tool_name,
             &arguments,
         );
-        let dispatched = self
-            .dispatch_reviewed(
-                &ctx,
-                tool_name,
-                arguments.clone(),
-                &agent_id,
-                &admission,
-                cut_short.progress(),
+        // The call's own stop, raised when the program is stopped while it
+        // waits on this call, so the call answers with what it had done. A
+        // program stopped before the call could start runs none of it.
+        let stop = swage_tool::call_stop::CallStop::default();
+        let run = self
+            .stops
+            .run(
+                &stop,
+                self.dispatch_reviewed(
+                    &ctx,
+                    tool_name,
+                    arguments.clone(),
+                    &agent_id,
+                    &admission,
+                    cut_short.progress(),
+                    &stop,
+                ),
             )
             .await;
-        // The call returned: it settles with its own outcome below.
-        let _settled = cut_short.disarm();
-        let duration_ms = start.elapsed().as_millis() as u64;
-        let admitted_as = |execution: &swage_protocol::client::conversation::ToolExecution| {
-            admission
-                .admitted_as(tool_name, &arguments, execution)
-                .map(|invocation| {
-                    swage_tool::admission::masked(
-                        invocation,
-                        &self.storage.registered_secret_values(),
-                    )
-                })
+        let dispatched = match run {
+            NestedRun::Ran(dispatched) => dispatched,
+            // Dropped where it was; the armed record settles it as cut
+            // short, with what it had reported doing.
+            NestedRun::CutOff => {
+                return Err(WorkerToolError {
+                    message: format!(
+                        "'{tool_name}' did not finish: the program running it was stopped"
+                    ),
+                    result: None,
+                });
+            }
+            NestedRun::NotRun => Ok(swage_tool::output::ToolOutput {
+                execution: swage_protocol::client::conversation::ToolExecution::cancelled(false),
+                result: Value::String(
+                    "Not run: the program running this call was stopped before it started."
+                        .to_owned(),
+                ),
+                cost: None,
+                duration: std::time::Duration::ZERO,
+                raw: None,
+            }),
         };
+        let duration_ms = start.elapsed().as_millis() as u64;
+        let execution = match &dispatched {
+            Ok(output) => output.execution,
+            Err(error) => error.execution(),
+        };
+        let admitted_as = admission
+            .admitted_as(tool_name, &arguments, &execution)
+            .map(|invocation| {
+                swage_tool::admission::masked(invocation, &self.storage.registered_secret_values())
+            });
+        // The call has answered; its settlement runs to its end even where
+        // the program's host drops this call while it is written, so the
+        // record keeps what the call answered, not a cut-short account.
+        let settling = self.records().settle(
+            NestedAnswer {
+                dispatched,
+                record_id: record.id,
+                call_id,
+                tool_name: tool_name.to_owned(),
+                duration_ms,
+                admitted_as,
+            },
+            cut_short,
+        );
+        let settled = match self.app_state.as_ref() {
+            Some(state) => state.record_writes.spawn(settling),
+            None => tokio::spawn(settling),
+        };
+        settled.await.unwrap_or_else(|error| {
+            Err(WorkerToolError {
+                message: format!("tool '{tool_name}' ran but its settlement failed: {error}"),
+                result: None,
+            })
+        })
+    }
+}
 
-        // The settlement is the second half of a constitutive record
-        // (record_durability.rs, class 1): a call whose outcome could not be
-        // written did not auditably happen, so the caller is told so rather
-        // than handed a result the trail will never show.
-        match dispatched {
+/// A nested call as it answered, to settle on its record.
+struct NestedAnswer {
+    dispatched: Result<swage_tool::output::ToolOutput, swage_core::ToolError>,
+    record_id: Uuid,
+    call_id: String,
+    tool_name: String,
+    duration_ms: u64,
+    admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
+}
+
+/// Where a program's nested calls are recorded and announced.
+struct NestedRecords {
+    storage: Arc<dyn Storage>,
+    ws_tx: mpsc::UnboundedSender<ServerEvent>,
+    turn_id: Uuid,
+    parent_call_id: String,
+    turn_interruption: Option<Arc<std::sync::OnceLock<String>>>,
+}
+
+impl NestedRecords {
+    async fn call_status(
+        &self,
+        execution: &swage_protocol::client::conversation::ToolExecution,
+    ) -> &'static str {
+        use swage_protocol::client::conversation::ToolOutcome;
+        match execution.outcome {
+            ToolOutcome::Succeeded => "success",
+            ToolOutcome::Cancelled => {
+                stopped_call_settlement(
+                    self.storage.as_ref(),
+                    self.turn_id,
+                    self.turn_interruption.as_deref(),
+                )
+                .await
+                .1
+            }
+            _ => "error",
+        }
+    }
+
+    /// Settle the call's row and tell the client it ended. The settlement's
+    /// failure is returned, never dropped: the caller decides what a call
+    /// with no recorded outcome means to the model.
+    async fn finish_tool_call(
+        &self,
+        record_id: Uuid,
+        call_id: &str,
+        tool_name: &str,
+        result: &Value,
+        status: &str,
+        duration_ms: u64,
+        execution: swage_protocol::client::conversation::ToolExecution,
+        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
+    ) -> Result<(), swage_core::StorageError> {
+        let mut result_text = serde_json::to_string(result).unwrap_or_else(|_| result.to_string());
+        // History can replay this result to the provider. Mask and scan it
+        // before compaction, as the ordinary agent call path does, so the
+        // shortened preview never ends inside a registered value.
+        self.storage
+            .registered_secret_values()
+            .mask(&mut result_text);
+        let safe_result = super::redact_credential_patterns(&result_text);
+        let model_result = swage_core::compact_tool_result_for_model_with_reference(
+            &safe_result,
+            status != "success",
+            swage_core::tool_result_reference(&self.turn_id.to_string(), call_id, Some(record_id)),
+        );
+        let metadata = extract_tool_result_metadata(result);
+        let event_total_bytes = metadata
+            .total_bytes
+            .and_then(|total| u64::try_from(total).ok());
+        let settled = self
+            .storage
+            .update_tool_call_result(
+                record_id,
+                &result_text,
+                &model_result,
+                status,
+                duration_ms as i64,
+                metadata.truncated,
+                metadata.total_bytes,
+                Some(execution),
+                admitted_as.clone(),
+            )
+            .await;
+
+        let _ = self.ws_tx.send(ServerEvent::ToolEnd {
+            admitted_as,
+            execution: Some(execution),
+            call_id: call_id.to_string(),
+            tool: tool_name.to_string(),
+            result: result.clone(),
+            status: status.to_string(),
+            duration_ms,
+            truncated: metadata.truncated,
+            total_bytes: event_total_bytes,
+            parent_call_id: Some(self.parent_call_id.clone()),
+        });
+        settled
+    }
+
+    /// Settle an answered call with its own outcome, and say what the
+    /// program is given back.
+    ///
+    /// The settlement is the second half of a constitutive record
+    /// (record_durability.rs, class 1): a call whose outcome could not be
+    /// written did not auditably happen, so the caller is told so rather
+    /// than handed a result the trail will never show. `cut_short` stays
+    /// armed until the call's own settlement is written, so a failure
+    /// before then still leaves the call with an end.
+    async fn settle(
+        self,
+        answer: NestedAnswer,
+        cut_short: ArmedNestedCall,
+    ) -> Result<Value, WorkerToolError> {
+        let NestedAnswer {
+            dispatched,
+            record_id,
+            call_id,
+            tool_name,
+            duration_ms,
+            admitted_as,
+        } = answer;
+        let answered = match dispatched {
             Ok(output) => {
+                let status = self.call_status(&output.execution).await;
                 if let Err(error) = self
                     .finish_tool_call(
-                        record.id,
+                        record_id,
                         &call_id,
-                        tool_name,
+                        &tool_name,
                         &output.result,
-                        if output.execution.outcome
-                            == swage_protocol::client::conversation::ToolOutcome::Succeeded
-                        {
-                            "success"
-                        } else {
-                            "error"
-                        },
+                        status,
                         duration_ms,
                         output.execution,
-                        admitted_as(&output.execution),
+                        admitted_as,
                     )
                     .await
                 {
@@ -263,16 +453,17 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
             }
             Err(error) => {
                 let failure = Value::String(error.to_string());
+                let status = self.call_status(&error.execution()).await;
                 let message = match self
                     .finish_tool_call(
-                        record.id,
+                        record_id,
                         &call_id,
-                        tool_name,
+                        &tool_name,
                         &failure,
-                        "error",
+                        status,
                         duration_ms,
                         error.execution(),
-                        admitted_as(&error.execution()),
+                        admitted_as,
                     )
                     .await
                 {
@@ -286,6 +477,130 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
                     result: None,
                 })
             }
+        };
+        // Settled with its own outcome, or refused for the record that could
+        // not be written; the registration is held until here.
+        let _settled = cut_short.disarm();
+        answered
+    }
+}
+
+/// Whether a running program has been stopped, and by when its result is
+/// due, for the calls it makes: a call started after the stop runs none of
+/// it, and one in flight is stopped where it is.
+#[derive(Default)]
+pub(crate) struct NestedStops(tokio::sync::watch::Sender<Option<tokio::time::Instant>>);
+
+/// How a call the program made ended, as its program's stop left it.
+pub(crate) enum NestedRun<T> {
+    /// The call returned, on its own or answering the stop.
+    Ran(T),
+    /// The program was stopped before the call started; none of it ran.
+    NotRun,
+    /// The program was stopped, and the call answered nothing in time:
+    /// nothing attended its stop, or the answer was not due before the
+    /// program's own. It was dropped where it was.
+    CutOff,
+}
+
+impl NestedStops {
+    /// The program is stopped, to answer by `answer_by`.
+    pub(crate) fn stop_all(&self, answer_by: tokio::time::Instant) {
+        self.0.send_if_modified(|stopped_by| {
+            let first = stopped_by.is_none();
+            stopped_by.get_or_insert(answer_by);
+            first
+        });
+    }
+
+    /// Run `dispatch`, the call whose stop is `stop`, unless or until the
+    /// program is stopped. Then the call's stop is raised, and the call is
+    /// waited for only where something attends the stop, and only until
+    /// the answer is due; it is not polled after that.
+    pub(crate) async fn run<T>(
+        &self,
+        stop: &swage_tool::call_stop::CallStop,
+        dispatch: impl std::future::Future<Output = T>,
+    ) -> NestedRun<T> {
+        let mut stopped = self.0.subscribe();
+        if stopped.borrow_and_update().is_some() {
+            return NestedRun::NotRun;
+        }
+        tokio::pin!(dispatch);
+        // The stop is looked at first: a call is never polled on past a
+        // stop it has not been asked about, even where what it waited on
+        // became ready together with the stop.
+        let by = tokio::select! {
+            biased;
+            stopped_by = stopped.wait_for(Option::is_some) => match stopped_by {
+                Ok(by) => by.expect("waited for a stop"),
+                // The program's host is gone, and the call with it.
+                Err(_) => return NestedRun::CutOff,
+            },
+            ran = &mut dispatch => return NestedRun::Ran(ran),
+        };
+        let Some(answer_by) = stop.raise_by(by) else {
+            return NestedRun::CutOff;
+        };
+        let answer = std::future::poll_fn(|cx| {
+            if tokio::time::Instant::now() >= answer_by {
+                std::task::Poll::Ready(None)
+            } else {
+                dispatch.as_mut().poll(cx).map(Some)
+            }
+        });
+        match tokio::time::timeout_at(answer_by, answer).await {
+            Ok(Some(ran)) => NestedRun::Ran(ran),
+            _ => NestedRun::CutOff,
+        }
+    }
+}
+
+/// A nested call's record while it is being created, settled as cut short
+/// where the call is dropped before creation finishes.
+struct CreatingNestedRecord {
+    creating: Option<
+        tokio::task::JoinHandle<
+            Result<swage_storage::model::ToolCallRecord, swage_core::StorageError>,
+        >,
+    >,
+    call: Option<CutShortNestedCall>,
+}
+
+impl CreatingNestedRecord {
+    async fn created(
+        mut self,
+    ) -> (
+        Result<swage_storage::model::ToolCallRecord, swage_core::StorageError>,
+        CutShortNestedCall,
+    ) {
+        let created = match self.creating.as_mut().expect("held until created").await {
+            Ok(created) => created,
+            Err(error) => Err(swage_core::StorageError::Io(std::io::Error::other(error))),
+        };
+        self.creating = None;
+        (created, self.call.take().expect("held until created"))
+    }
+}
+
+impl Drop for CreatingNestedRecord {
+    fn drop(&mut self) {
+        let (Some(creating), Some(mut call)) = (self.creating.take(), self.call.take()) else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let writes = call.record_writes.clone();
+        let settle = async move {
+            if let Ok(Ok(record)) = creating.await {
+                call.record_id = record.id;
+                call.settle().await;
+            }
+        };
+        match writes {
+            Some(writes) => std::mem::drop(writes.spawn_on(settle, &runtime)),
+            None => std::mem::drop(runtime.spawn(settle)),
         }
     }
 }
@@ -374,7 +689,43 @@ async fn dispatch_on_behalf_with(
     }
 }
 
+/// The status a call stopped part-way is settled with, as its turn's
+/// ending gives it, and the result text a call cut off with nothing to say
+/// is given.
+async fn stopped_call_settlement(
+    storage: &dyn Storage,
+    turn_id: Uuid,
+    turn_interruption: Option<&std::sync::OnceLock<String>>,
+) -> (&'static str, &'static str) {
+    use swage_storage::store::started_call_settlement;
+    match storage.get_turn(turn_id).await {
+        Ok(Some(turn)) if turn.state.is_terminal() => started_call_settlement(&turn.state),
+        _ if turn_interruption.and_then(|reason| reason.get()).is_some() => {
+            started_call_settlement(&swage_storage::TurnState::Interrupted)
+        }
+        _ => started_call_settlement(&swage_storage::TurnState::Cancelled),
+    }
+}
+
 impl NestedToolRuntime {
+    /// Where the program's calls are recorded, for a settlement that runs
+    /// on its own.
+    fn records(&self) -> NestedRecords {
+        NestedRecords {
+            storage: Arc::clone(&self.storage),
+            ws_tx: self.ws_tx.clone(),
+            turn_id: self.turn_id,
+            parent_call_id: self.parent_call_id.clone(),
+            turn_interruption: self
+                .app_state
+                .as_ref()
+                .map(|state| Arc::clone(&state.turn_interruption)),
+        }
+    }
+
+    /// The status a nested call that returned is settled with: a call
+    /// stopped part-way takes the status of a stopped call, as one cut off
+    /// does, so its record and its event say one thing.
     fn gateway_context(
         &self,
         ctx: &SerializableToolContext,
@@ -411,6 +762,7 @@ impl NestedToolRuntime {
         agent_id: &str,
         admission: &swage_tool::admission::Admission,
         progress: &CallProgress,
+        stop: &swage_tool::call_stop::CallStop,
     ) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
         let mut reached = ctx.clone();
         let mut opened: Vec<std::path::PathBuf> = Vec::new();
@@ -420,7 +772,8 @@ impl NestedToolRuntime {
             let gateway_ctx = self
                 .gateway_context(&reached)
                 .with_call_admission(admission.clone())
-                .with_call_progress(progress.clone());
+                .with_call_progress(progress.clone())
+                .with_call_stop(stop.clone());
             let (tool_name, arguments) = (action.0.as_str(), &action.1);
             let result = if reviewed {
                 self.dispatcher
@@ -622,67 +975,6 @@ impl NestedToolRuntime {
             Reach::Granted(()) | Reach::Refuse(_) => Ok(None),
         }
     }
-
-    /// Settle the call's row and tell the client it ended. The settlement's
-    /// failure is returned, never dropped: the caller decides what a call
-    /// with no recorded outcome means to the model.
-    async fn finish_tool_call(
-        &self,
-        record_id: Uuid,
-        call_id: &str,
-        tool_name: &str,
-        result: &Value,
-        status: &str,
-        duration_ms: u64,
-        execution: swage_protocol::client::conversation::ToolExecution,
-        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
-    ) -> Result<(), swage_core::StorageError> {
-        let mut result_text = serde_json::to_string(result).unwrap_or_else(|_| result.to_string());
-        // History can replay this result to the provider. Mask and scan it
-        // before compaction, as the ordinary agent call path does, so the
-        // shortened preview never ends inside a registered value.
-        self.storage
-            .registered_secret_values()
-            .mask(&mut result_text);
-        let safe_result = super::redact_credential_patterns(&result_text);
-        let model_result = swage_core::compact_tool_result_for_model_with_reference(
-            &safe_result,
-            status != "success",
-            swage_core::tool_result_reference(&self.turn_id.to_string(), call_id, Some(record_id)),
-        );
-        let metadata = extract_tool_result_metadata(result);
-        let event_total_bytes = metadata
-            .total_bytes
-            .and_then(|total| u64::try_from(total).ok());
-        let settled = self
-            .storage
-            .update_tool_call_result(
-                record_id,
-                &result_text,
-                &model_result,
-                status,
-                duration_ms as i64,
-                metadata.truncated,
-                metadata.total_bytes,
-                Some(execution),
-                admitted_as.clone(),
-            )
-            .await;
-
-        let _ = self.ws_tx.send(ServerEvent::ToolEnd {
-            admitted_as,
-            execution: Some(execution),
-            call_id: call_id.to_string(),
-            tool: tool_name.to_string(),
-            result: result.clone(),
-            status: status.to_string(),
-            duration_ms,
-            truncated: metadata.truncated,
-            total_bytes: event_total_bytes,
-            parent_call_id: Some(self.parent_call_id.clone()),
-        });
-        settled
-    }
 }
 
 /// A nested call in flight. Dropped while armed — its caller cut short by
@@ -760,24 +1052,12 @@ impl CutShortNestedCall {
                 return;
             }
         };
-        let (settlement, status) = match self.storage.get_turn(self.turn_id).await {
-            Ok(Some(turn)) if turn.state.is_terminal() => {
-                swage_storage::store::started_call_settlement(&turn.state)
-            }
-            _ if self
-                .turn_interruption
-                .as_ref()
-                .and_then(|reason| reason.get())
-                .is_some() =>
-            {
-                swage_storage::store::started_call_settlement(
-                    &swage_storage::TurnState::Interrupted,
-                )
-            }
-            _ => {
-                swage_storage::store::started_call_settlement(&swage_storage::TurnState::Cancelled)
-            }
-        };
+        let (settlement, status) = stopped_call_settlement(
+            self.storage.as_ref(),
+            self.turn_id,
+            self.turn_interruption.as_deref(),
+        )
+        .await;
         let mut result = swage_storage::store::cut_short_result(
             settlement,
             self.progress.progress().cut_short_account().as_deref(),
@@ -816,6 +1096,86 @@ impl CutShortNestedCall {
 
 #[cfg(test)]
 mod tests {
+
+    mod stopped_program {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        use swage_tool::call_stop::{CallStop, STOP_ANSWER_WAIT};
+
+        use super::super::{NestedRun, NestedStops};
+
+        /// A call the program has made, whose stop nothing attends yet —
+        /// waiting on a question or a handover — is dropped at once when
+        /// the program is stopped, and never goes on to run.
+        #[tokio::test]
+        async fn an_unattended_call_is_cut_off_at_the_stop_and_runs_nothing() {
+            let stops = Arc::new(NestedStops::default());
+            let stop = CallStop::default();
+            let ran = Arc::new(AtomicBool::new(false));
+            let stopper = Arc::clone(&stops);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                stopper.stop_all(tokio::time::Instant::now() + Duration::from_secs(5));
+            });
+            let started = tokio::time::Instant::now();
+            let run = stops
+                .run(&stop, async {
+                    // Handed over after the program was stopped.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    ran.store(true, Ordering::SeqCst);
+                })
+                .await;
+            assert!(matches!(run, NestedRun::CutOff));
+            assert!(started.elapsed() < Duration::from_millis(100));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(!ran.load(Ordering::SeqCst), "the call ran after the stop");
+        }
+
+        /// A call whose handover becomes ready together with the stop is
+        /// cut off without being polled on into its execution.
+        #[tokio::test]
+        async fn a_handover_ready_with_the_stop_runs_nothing() {
+            let stops = NestedStops::default();
+            let stop = CallStop::default();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let ran = AtomicBool::new(false);
+            let run = stops.run(&stop, async {
+                released.await.unwrap();
+                ran.store(true, Ordering::SeqCst);
+            });
+            tokio::pin!(run);
+            assert!(futures::poll!(run.as_mut()).is_pending());
+            stops.stop_all(tokio::time::Instant::now() + STOP_ANSWER_WAIT);
+            release.send(()).unwrap();
+            assert!(matches!(run.await, NestedRun::CutOff));
+            assert!(!ran.load(Ordering::SeqCst), "the call ran after the stop");
+        }
+
+        /// A call attending its stop is waited for, and answers with what
+        /// it had done; a call made after the stop runs none of it.
+        #[tokio::test]
+        async fn an_attending_call_answers_and_a_later_one_is_not_run() {
+            let stops = NestedStops::default();
+            let stop = CallStop::default();
+            let run = stops.run(&stop, async {
+                let mut attended = stop.attend();
+                attended.raised().await;
+                "answered"
+            });
+            tokio::pin!(run);
+            assert!(futures::poll!(run.as_mut()).is_pending());
+            stops.stop_all(tokio::time::Instant::now() + STOP_ANSWER_WAIT);
+            assert!(matches!(run.await, NestedRun::Ran("answered")));
+
+            let later = CallStop::default();
+            assert!(matches!(
+                stops.run(&later, async { "ran" }).await,
+                NestedRun::NotRun
+            ));
+        }
+    }
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
@@ -932,6 +1292,7 @@ mod tests {
                         access: LocationAccess::Read,
                     },
                     remembered_for: RememberedFor::Session { session_id },
+                    leaves_out: Vec::new(),
                 },
                 None,
             )
@@ -956,6 +1317,7 @@ mod tests {
                             access: LocationAccess::Read,
                         },
                         remembered_for: RememberedFor::Session { session_id },
+                        leaves_out: Vec::new(),
                     },
                     None,
                 )
@@ -999,6 +1361,7 @@ mod tests {
                             access: LocationAccess::Write,
                         },
                         remembered_for: RememberedFor::Session { session_id },
+                        leaves_out: Vec::new(),
                     },
                     None,
                 )
@@ -1040,6 +1403,7 @@ mod tests {
                             access: LocationAccess::Write,
                         },
                         remembered_for: RememberedFor::Session { session_id },
+                        leaves_out: Vec::new(),
                     },
                     None,
                 )
@@ -1585,6 +1949,169 @@ mod tests {
                 arguments: json!({ "command": "sleep" }),
             }),
             "the stopped call says what it ran as"
+        );
+    }
+
+    /// A nested call the program is stopped while waiting on is stopped in
+    /// turn, and keeps on its own record, with a stopped call's status, the
+    /// output it answered with.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_nested_call_stopped_with_its_program_keeps_its_output() {
+        use swage_protocol::client::conversation::ToolExecution;
+
+        struct PartialShell(Arc<tokio::sync::Notify>);
+
+        #[async_trait]
+        impl Tool for PartialShell {
+            fn name(&self) -> &str {
+                "shell"
+            }
+            fn description(&self) -> &str {
+                "writes until stopped (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            fn execution_outcome(&self, result: &Value) -> ToolExecution {
+                if result["stopped"] == true {
+                    ToolExecution::cancelled(true)
+                } else {
+                    ToolExecution::succeeded()
+                }
+            }
+            async fn execute(&self, _: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+                let mut stop = ctx
+                    .call_stop()
+                    .expect("a nested call has a stop of its own")
+                    .attend();
+                self.0.notify_one();
+                stop.raised().await;
+                stop.answered();
+                Ok(json!({ "output": "written so far", "stopped": true, "partial": true }))
+            }
+        }
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dispatcher =
+            crate::tool::ToolDispatcher::allow_all(vec![
+                Arc::new(PartialShell(Arc::clone(&started))) as Arc<dyn Tool>,
+            ])
+            .with_execution_strategy(Arc::new(
+                crate::tool_executor::GatewayExecutionStrategy::new(
+                    None,
+                    ws_tx.clone(),
+                    None,
+                    Arc::new(crate::secret::SecretManager::new(
+                        Arc::clone(&storage) as Arc<dyn Storage>
+                    )),
+                    Arc::clone(&storage) as Arc<dyn Storage>,
+                    None,
+                ),
+            ));
+        let runtime = Arc::new(NestedToolRuntime::new(
+            Arc::new(dispatcher),
+            ws_tx,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            turn_id,
+            "python_parent".into(),
+            serialise_tool_context(&parent_context(turn_id)),
+        ));
+
+        let call = tokio::spawn({
+            let runtime = Arc::clone(&runtime);
+            async move {
+                runtime
+                    .dispatch_tool("shell", json!({ "command": "w" }))
+                    .await
+            }
+        });
+        started.notified().await;
+        runtime.stop_dispatch(tokio::time::Instant::now() + std::time::Duration::from_millis(100));
+        let failure = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+            .await
+            .expect("the stopped call answers")
+            .unwrap()
+            .expect_err("a stopped call is not a success");
+        assert_eq!(
+            failure.result.as_ref().map(|result| &result["output"]),
+            Some(&json!("written so far"))
+        );
+
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        let [call] = calls.as_slice() else {
+            panic!("one nested call: {calls:?}");
+        };
+        assert_eq!(
+            call.status.as_deref(),
+            Some(swage_storage::store::CANCELLED_TOOL_STATUS)
+        );
+        assert_eq!(call.execution, Some(ToolExecution::cancelled(true)));
+        assert!(
+            call.result
+                .as_deref()
+                .is_some_and(|result| result.contains("written so far"))
+        );
+    }
+
+    /// A call whose program was stopped before the call could start — as
+    /// when the stop arrives while its record is being created — runs none
+    /// of its work and is recorded as stopped before it ran.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_raised_after_its_program_was_stopped_runs_nothing() {
+        use swage_protocol::client::conversation::ToolExecution;
+
+        struct Marks(Arc<std::sync::atomic::AtomicBool>);
+
+        #[async_trait]
+        impl Tool for Marks {
+            fn name(&self) -> &str {
+                "shell"
+            }
+            fn description(&self) -> &str {
+                "marks that it ran (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(json!("ran"))
+            }
+        }
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let runtime = NestedToolRuntime::new(
+            Arc::new(crate::tool::ToolDispatcher::allow_all(vec![
+                Arc::new(Marks(Arc::clone(&ran))) as Arc<dyn Tool>,
+            ])),
+            ws_tx,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            turn_id,
+            "python_parent".into(),
+            serialise_tool_context(&parent_context(turn_id)),
+        );
+
+        runtime.stop_dispatch(tokio::time::Instant::now() + std::time::Duration::from_millis(100));
+        runtime
+            .dispatch_tool("shell", json!({ "command": "w" }))
+            .await
+            .expect_err("a call after the stop does not succeed");
+
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        let [call] = calls.as_slice() else {
+            panic!("one nested call: {calls:?}");
+        };
+        assert_eq!(call.execution, Some(ToolExecution::cancelled(false)));
+        assert_eq!(
+            call.status.as_deref(),
+            Some(swage_storage::store::CANCELLED_TOOL_STATUS)
         );
     }
 
@@ -2190,6 +2717,7 @@ mod tests {
             .await
             .unwrap();
         runtime
+            .records()
             .finish_tool_call(
                 record.id,
                 "nested-secret",
@@ -2300,6 +2828,108 @@ mod tests {
             call_id: Some("python_parent".into()),
             turn_id: Some(turn_id),
         }
+    }
+
+    /// A nested call that answered keeps its answer on its record where the
+    /// program's host drops the call while its settlement is written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_dropped_while_its_answer_is_settled_keeps_the_answer() {
+        struct AnsweringTool {
+            waiting: Arc<std::sync::atomic::AtomicBool>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl Tool for AnsweringTool {
+            fn name(&self) -> &str {
+                "answer"
+            }
+            fn description(&self) -> &str {
+                "answers once released (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+                self.waiting
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.release.notified().await;
+                Ok(json!({ "output": "written so far" }))
+            }
+        }
+
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage.create_session(new_session(topic.id)).await.unwrap();
+        let thread = ThreadStore::create(
+            storage.as_ref(),
+            NewThread {
+                session_id: session.id,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let turn_id = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: None,
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        let waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let tool: Arc<dyn Tool> = Arc::new(AnsweringTool {
+            waiting: Arc::clone(&waiting),
+            release: Arc::clone(&release),
+        });
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let runtime = NestedToolRuntime::new(
+            Arc::new(crate::tool::ToolDispatcher::allow_all(vec![tool])),
+            ws_tx,
+            storage.clone() as Arc<dyn Storage>,
+            turn_id,
+            "python_parent".into(),
+            serialise_tool_context(&parent_context(turn_id)),
+        );
+
+        let mut call = Box::pin(runtime.dispatch_tool("answer", json!({})));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while futures::poll!(call.as_mut()).is_pending()
+                && !waiting.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the call runs");
+        // The settlement waits on storage while the program's host drops
+        // the call.
+        let held = storage.db.lock().await;
+        release.notify_one();
+        for _ in 0..10 {
+            assert!(futures::poll!(call.as_mut()).is_pending());
+            tokio::task::yield_now().await;
+        }
+        drop(call);
+        drop(held);
+
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+                if let Some(result) = calls.first().and_then(|call| call.result.clone()) {
+                    return result;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the call is settled");
+        assert!(settled.contains("written so far"), "{settled}");
     }
 
     #[tokio::test]

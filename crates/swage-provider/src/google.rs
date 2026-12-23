@@ -423,14 +423,19 @@ struct UsageMetadata {
     prompt_token_count: u32,
     #[serde(default)]
     candidates_token_count: u32,
+    /// The part of the prompt the model's cache served, implicitly or from
+    /// a cached content; Gemini reports no writes.
+    #[serde(default)]
+    cached_content_token_count: Option<u32>,
 }
 
 impl From<&UsageMetadata> for TokenUsage {
     fn from(usage: &UsageMetadata) -> Self {
-        Self {
-            input_tokens: usage.prompt_token_count,
-            output_tokens: usage.candidates_token_count,
-        }
+        Self::new(usage.prompt_token_count, usage.candidates_token_count).with_cache(
+            usage.cached_content_token_count,
+            None,
+            None,
+        )
     }
 }
 
@@ -1512,6 +1517,19 @@ mod tests {
     /// Another provider's conversation reaches Gemini as it takes one: the
     /// empty reply left out, each run of one role one content, and the tool
     /// result as a function response naming its call, not as plain text.
+    /// The part of the prompt Gemini's cache served is kept with the usage.
+    #[test]
+    fn usage_says_how_much_of_the_prompt_the_cache_served() {
+        let usage: UsageMetadata = serde_json::from_str(
+            r#"{"promptTokenCount":5000,"candidatesTokenCount":20,"cachedContentTokenCount":4096}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            TokenUsage::from(&usage),
+            TokenUsage::new(5000, 20).with_cache(Some(4096), None, None)
+        );
+    }
+
     #[test]
     fn another_providers_conversation_is_sent_as_gemini_takes_it() {
         let provider = GoogleProvider::from_config(crate::test_support::local_provider_config());
@@ -2173,15 +2191,15 @@ mod tests {
                 assert!(!String::from_utf8_lossy(&call.body).contains("test-key"));
             }
         }
-        // The wrapper keeps every call it was handed, and with each the
-        // connection its request would have left on.
-        drop(provider);
-        drop(wrapper);
+        // The wrapper keeps every call it was handed, and with each a
+        // handle on the connection its request would have left on, which
+        // the transport has closed all the same.
         assert_eq!(
             endpoint.received(2).await,
             b"",
-            "nothing of either request left"
+            "nothing of either request left, and neither connection is open"
         );
+        assert_eq!(wrapper.0.lock().unwrap().len(), 2);
     }
 
     /// The chunks a wrapped Gemini stream of `frames` gives, under a
@@ -2404,6 +2422,7 @@ mod tests {
             usage_metadata: Some(UsageMetadata {
                 prompt_token_count: 10,
                 candidates_token_count: 5,
+                cached_content_token_count: None,
             }),
             prompt_feedback: None,
         };

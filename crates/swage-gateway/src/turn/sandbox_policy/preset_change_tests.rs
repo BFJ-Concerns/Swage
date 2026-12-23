@@ -54,9 +54,9 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
     .unwrap();
     let reads = [
         (
-            "topic",
+            "model_provider",
             json!({"action": "list"}),
-            json!({"action": "list", "topic_id": "", "name": "List", "description": "", "tags": []}),
+            json!({"action": "list", "provider": "", "model": "List", "make_default": false}),
         ),
         (
             "security_settings",
@@ -80,14 +80,14 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
     }
     tool_round.extend([
         StreamChunk::ToolUse {
-            call_id: "topic-all-empty".into(),
-            name: "topic".into(),
-            arguments: json!({"action": "list", "topic_id": "", "name": "", "description": "", "tags": []}),
+            call_id: "model_provider-all-empty".into(),
+            name: "model_provider".into(),
+            arguments: json!({"action": "list", "provider": "", "model": "", "default_effort": ""}),
         },
         StreamChunk::ToolUse {
-            call_id: "topic-unknown".into(),
-            name: "topic".into(),
-            arguments: json!({"action": "list", "tags": [], "unknown": ""}),
+            call_id: "model_provider-unknown".into(),
+            name: "model_provider".into(),
+            arguments: json!({"action": "list", "model": "", "unknown": ""}),
         },
         StreamChunk::ToolUse {
             call_id: "security-empty-topic".into(),
@@ -106,7 +106,11 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
         StreamChunk::ToolUse {
             call_id: "topic-update".into(),
             name: "topic".into(),
-            arguments: json!({"action": "update", "topic_id": topic.id, "description": "Updated description"}),
+            arguments: json!({
+                "operation": "update_topic",
+                "path": {"id": topic.id},
+                "body": {"description": "Updated description"},
+            }),
         },
         StreamChunk::ToolUse {
             call_id: "security-update".into(),
@@ -229,10 +233,13 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
         assert_eq!(admitted.tool, tool);
         assert_eq!(admitted.arguments, canonical);
     }
-    let all_empty = call("topic-all-empty");
+    let all_empty = call("model_provider-all-empty");
     assert_eq!(all_empty.status.as_deref(), Some("success"));
-    assert_eq!(all_empty.result, call("topic-canonical").result);
-    assert_eq!(call("topic-unknown").status.as_deref(), Some("error"));
+    assert_eq!(all_empty.result, call("model_provider-canonical").result);
+    assert_eq!(
+        call("model_provider-unknown").status.as_deref(),
+        Some("error")
+    );
     for (id, guidance) in [
         (
             "security-empty-topic",

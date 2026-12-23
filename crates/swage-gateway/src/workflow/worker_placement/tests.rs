@@ -814,9 +814,13 @@ async fn assert_live_workflow_workers_write_only_inside_their_own_worktrees() {
                 .then(|| entry.result?["path"].as_str().map(std::path::PathBuf::from))?
         })
         .expect("cancelled run should have a worktree path");
-    let Json(cancelled_record) = cancel_run(State(state.clone()), Path(cancelled.id))
-        .await
-        .expect("cancel parked placement run");
+    let Json(cancelled_record) = cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(cancelled.id),
+    )
+    .await
+    .expect("cancel parked placement run");
     assert_eq!(cancelled_record.state, WorkflowRunState::Cancelled);
     assert!(
         !cancelled_path.exists(),

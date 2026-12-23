@@ -22,10 +22,7 @@ pub(crate) fn provider_witness_chunks() -> Vec<StreamChunk> {
             request_id: Some("req-123".into()),
             terminal_event: Some("message_stop".into()),
             stop_reason: Some("end_turn".into()),
-            usage: Some(swage_core::TokenUsage {
-                input_tokens: 9,
-                output_tokens: 2,
-            }),
+            usage: Some(swage_core::TokenUsage::new(9, 2)),
             content_blocks: vec![swage_core::ProviderContentBlockWitness {
                 block_type: "text".into(),
                 count: 1,

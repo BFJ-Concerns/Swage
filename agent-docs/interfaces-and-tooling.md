@@ -1548,7 +1548,8 @@ All frames are tagged by `kind` (snake_case).
 When a turn is cancelled, the gateway sends `Cancel` for each in-flight
 device operation. For local shell commands (`shell` tool), cancellation
 kills the entire process group (`SIGKILL` to `-pid`), stopping the command
-and all its descendants.
+and every descendant still in that group. A process that left the group,
+as `setsid` does, is not stopped.
 
 ### Presence
 
@@ -2465,9 +2466,18 @@ rendered (`truncated: true`, `total_bytes`), `raw_body_follow_up` is a
 
 Python keeps `output` on failure (`success: false`), with `traceback`
 for exceptions. Stop and time limits set `partial`, and a time limit
-also sets `timed_out`. Waiting for a nested tool does not count towards
-that limit. A long printout saved at `stdout_artifact_path` has a
-`follow_up` to read the remaining text unless the file is binary.
+also sets `timed_out`; either ends every process the program started.
+A stopped program that cannot answer within the Stop's moment returns
+no printout, though what it changed stays changed. A printout that
+could not all be collected sets `partial` and `output_incomplete`, the
+reason. Waiting for a nested tool does not count towards that limit,
+and a nested call running when the program is stopped is stopped too,
+keeping its output on its own record. A long printout is saved at
+`stdout_artifact_path` as the bytes the program wrote, with a
+`follow_up` to read the rest unless it is not plain text: a NUL byte
+anywhere, or text `file_read` would refuse. A printout holding bytes
+that are not UTF-8, however short, shows them replaced in `output`, sets
+`stdout_not_utf8`, and is saved exactly at `stdout_artifact_path`.
 The Python `swage` functions take the direct tools’ optional arguments
 by name, including `justification` for file operations. A failed nested
 call raises `swage.ToolError`, whose `result` holds any returned data.
@@ -2547,7 +2557,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `schedule` | Manage scheduled work. |
+| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::trigger_schedule`, spawned, so the call answers `started` before the run ends); `runs` lists the schedule's recorded runs. |
 | `wake_me_later` | Schedule a later wake for this session. |
 
 ### Definition authoring
@@ -2559,7 +2569,8 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 ### Configuration
 
-`model_provider`, `topic`, `security_settings` and `plugin_settings`: see
+`model_provider`, `topic`, `conversation`, `workflow`, `security_settings`
+and `plugin_settings`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 ### Plugins
@@ -2707,10 +2718,17 @@ Each call runs a fresh non-interactive `sh -c` in the working directory.
 `diagnostic` and `working_directory`. A non-zero `exit_code` is a command
 failure. A signal or timeout leaves `exit_code` null and supplies `signal`
 or `timed_out` and `timeout_secs`. Stop and timeout end the process group
-and mark the captured output `partial`. Check for changes before repeating.
-A truncated text stream saved at `stdout_artifact_path` or
+and mark the captured output `partial`; a command that cannot answer
+within the Stop's moment returns no output. Output that could not all be
+collected, as when a process outside the group holds it open, sets
+`partial` and `output_incomplete`, the reason. Check for changes before
+repeating. A truncated text stream saved at `stdout_artifact_path` or
 `stderr_artifact_path` has a `stdout_follow_up` or `stderr_follow_up` call
-to `file_read`. Binary streams keep their paths without a text follow-up.
+to `file_read`. A stream that is not plain text — a NUL byte anywhere, or
+text `file_read` would refuse — keeps its path without a follow-up. A
+stream holding bytes that are not UTF-8, however short, shows them
+replaced in `output`, sets `stdout_not_utf8` or `stderr_not_utf8`, and is
+saved exactly at its artifact path.
 If saving fails, `stdout_artifact_error` or `stderr_artifact_error` says why.
 
 ### Workspace tool output
@@ -2722,8 +2740,9 @@ independently of attached workspace write permission:
 <session scratch directory>/.swage/tool-output/<turn_id>/<call_id>/<filename>
 ```
 
-`shell` retains stdout and stderr artefacts only when the stream was truncated;
-a non-truncated stream is reported inline and the artefact file is removed.
+`shell` and `python_execute` keep a stream's artefact when the stream was
+truncated, or when it holds bytes that are not UTF-8, however short; any other
+stream that fits in the result is reported inline with no artefact file.
 With screenshots enabled, `browser_act` can capture the page after a click,
 selection or scroll. It skips capture after typing. The executor identifies
 registered secrets it resolved (`GatewayToolContext::is_resolved_secret`).
@@ -3188,11 +3207,17 @@ Each stop records `provider_call_stopped` (`stopped_at` `request`,
 `dispatch` or `reply`, `reason`). A record made at `request`, and every
 `provider_call_admitted`, `provider_call_rewritten` and
 `provider_call_rewrite_proposed`, also holds `connection`, the
-`PeerConnection` the wrapper was handed (`CallScope::connection`, added by
-`WrappedCall::with_connection`), and for a wrapper that declares evidence,
-`evidence`: each source's `read_event`, `read_at`, `sha384` and `kept`
-(`evidence::ReadRecord`, carried in the cache with each kept answer and
-held per wrapper in `CallRecord::evidence_origins`). `AttemptWatch::over` is told once how
+`PeerConnection` the request leaves on or would have left on
+(`CallScope::connection`, added by `WrappedCall::with_connection`) — a
+stop made before any wrapper's handler ran (placement, variant selection,
+an evidence read, `wrapper_host`) carries it too, so it does not show that
+a wrapper saw the request — and, for a wrapper whose declared evidence was
+gathered, `evidence`: each source's `read_event`, `read_at`, `sha384` and
+`kept` (`evidence::ReadRecord`, carried in the cache with each kept answer
+and held per wrapper in `CallRecord::evidence_origins`, which
+`for_call` fills only once every source is read). A read whose source may
+be kept (`max_age_seconds` above zero) is recorded with no session, since
+decisions in any conversation name it. `AttemptWatch::over` is told once how
 the attempt ended (`EndCause`): a rewrite `send` refused (a protected
 header set, masked bytes changed: `Refused` with its `RewriteTarget`) is
 recorded as a stop against the wrapper that made the refused change — the
@@ -3201,7 +3226,15 @@ the first reader nearest the endpoint to change the refused reply part's
 bytes (`CallRecord::reply_actor`, cleared for each part); a transport
 failure or the caller letting go (`Failed`, `Released`) records
 `provider_call_abandoned` (`stopped_at`, cause `transport_failure` or
-`released`) for each wrapper the call reached. All are against the
+`released`) for each wrapper the call reached: `WrappedCallState::deciding`
+names a wrapper from the start of its evidence gathering, and its
+`entered` id stays zero, so no termination is recorded, until its handler
+runs. The attempt reaches `dispatch` only once the connection is handed
+the request (`Watched::dispatching` reads `Connecting::was_handed`), so a
+call let go while it waits for the connection ends at `admission`. A
+held connection whose request did not leave on it is closed on every way
+out of `send_observed` (`Unsent`, `HeldConnection::close`), whatever the
+wrapper kept of the call. All are against the
 plugin, with `call_id`, `wrapper`, `revision`, `provider`, `url`,
 `turn_id` and the session, and a call's records are written in order on
 a task holding the gateway's drain open (`CallRecord::spawn_write`).

@@ -695,10 +695,7 @@ pub(super) fn scripted_text_output_with_usage(
         swage_core::StreamChunk::Delta {
             content: content.into(),
         },
-        swage_core::StreamChunk::Usage(swage_core::TokenUsage {
-            input_tokens,
-            output_tokens,
-        }),
+        swage_core::StreamChunk::Usage(swage_core::TokenUsage::new(input_tokens, output_tokens)),
         swage_core::StreamChunk::Done {
             finish_reason: None,
         },

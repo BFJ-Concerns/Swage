@@ -1592,19 +1592,13 @@ mod tests {
             call_count: Arc::clone(&primary_calls),
             attempts: StdMutex::new(vec![
                 vec![
-                    StreamChunk::Usage(TokenUsage {
-                        input_tokens: 100,
-                        output_tokens: 50,
-                    }),
+                    StreamChunk::Usage(TokenUsage::new(100, 50)),
                     StreamChunk::Error {
                         message: "p1 down".into(),
                     },
                 ],
                 vec![
-                    StreamChunk::Usage(TokenUsage {
-                        input_tokens: 200,
-                        output_tokens: 75,
-                    }),
+                    StreamChunk::Usage(TokenUsage::new(200, 75)),
                     StreamChunk::Error {
                         message: "p1 still down".into(),
                     },
@@ -1647,10 +1641,7 @@ mod tests {
             .await
             .unwrap();
         secondary_tx
-            .send(StreamChunk::Usage(TokenUsage {
-                input_tokens: 10,
-                output_tokens: 5,
-            }))
+            .send(StreamChunk::Usage(TokenUsage::new(10, 5)))
             .await
             .unwrap();
         secondary_tx
@@ -1695,10 +1686,7 @@ mod tests {
             name: "p1",
             call_count: Arc::new(StdMutex::new(0)),
             attempts: StdMutex::new(vec![vec![
-                StreamChunk::Usage(TokenUsage {
-                    input_tokens: 100,
-                    output_tokens: 50,
-                }),
+                StreamChunk::Usage(TokenUsage::new(100, 50)),
                 StreamChunk::Error {
                     message: "p1 down".into(),
                 },
@@ -1711,10 +1699,7 @@ mod tests {
                 StreamChunk::Delta {
                     content: "hello from p2".into(),
                 },
-                StreamChunk::Usage(TokenUsage {
-                    input_tokens: 10,
-                    output_tokens: 5,
-                }),
+                StreamChunk::Usage(TokenUsage::new(10, 5)),
                 StreamChunk::Done {
                     finish_reason: None,
                 },

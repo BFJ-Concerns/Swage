@@ -57,6 +57,14 @@ fn typescript_bindings_are_regenerated() {
         RequestDecision::export_all(&cfg).expect("export provider call request decision");
         ProviderCallReply::export_all(&cfg).expect("export provider call reply");
         ReplyDecision::export_all(&cfg).expect("export provider call reply decision");
+        // A handler reads an answer's age as a JavaScript number, which
+        // the isolate hands it: a `bigint` binding would tell its author
+        // otherwise.
+        let evidence = std::fs::read_to_string(
+            repo_root().join("frontend/src/lib/protocol/ProviderEvidence.ts"),
+        )
+        .expect("the evidence binding");
+        assert!(evidence.contains("age_seconds: number"), "{evidence}");
     }
     client::runtime_settings::RuntimeSettings::export_all(&cfg).expect("export runtime settings");
     write_settings_controls();
@@ -98,6 +106,10 @@ fn typescript_bindings_are_regenerated() {
         .expect("export conversation effort request");
     client::conversation::ConversationEffortResponse::export_all(&cfg)
         .expect("export conversation effort");
+    client::conversation::SetConversationModelRequest::export_all(&cfg)
+        .expect("export conversation model request");
+    client::conversation::ConversationModelResponse::export_all(&cfg)
+        .expect("export conversation model");
     client::websocket::ClientEvent::export_all(&cfg).expect("export client events");
     client::websocket::ServerEvent::export_all(&cfg).expect("export server events");
     client::websocket::ConversationSocketQuery::export_all(&cfg)
@@ -252,6 +264,8 @@ fn typescript_bindings_are_regenerated() {
         .expect("export workflow update");
     client::workflow::WorkflowScriptListResponse::export_all(&cfg)
         .expect("export workflow scripts");
+    client::workflow::WorkflowScriptDetail::export_all(&cfg)
+        .expect("export workflow script detail");
     client::workflow::WorkflowArgumentContract::export_all(&cfg)
         .expect("export workflow argument contract");
     client::workflow::StartWorkflowRunRequest::export_all(&cfg)
@@ -282,6 +296,7 @@ fn typescript_bindings_are_regenerated() {
     hosting::PresenceSnapshotResponse::export_all(&cfg).expect("export hosting presence");
     hosting::ApprovalListResponse::export_all(&cfg).expect("export hosting approvals");
     hosting::ApprovalDecisionRequest::export_all(&cfg).expect("export hosting approval decision");
+    hosting::ApprovalDecisionResponse::export_all(&cfg).expect("export hosting approval answer");
     hosting::OperatorOverviewResponse::export_all(&cfg).expect("export operator overview");
     hosting::OperatorHistoryResponse::export_all(&cfg).expect("export operator history");
     hosting::RunListQuery::export_all(&cfg).expect("export supervised run query");
@@ -289,6 +304,8 @@ fn typescript_bindings_are_regenerated() {
     hosting::RunDetailResponse::export_all(&cfg).expect("export supervised run detail");
     hosting::OperatorUsageQuery::export_all(&cfg).expect("export operator usage query");
     hosting::OperatorUsageResponse::export_all(&cfg).expect("export operator usage");
+    hosting::PromptCacheRecordQuery::export_all(&cfg).expect("export prompt cache query");
+    hosting::PromptCacheRecordResponse::export_all(&cfg).expect("export prompt cache record");
     hosting::AuditEventListResponse::export_all(&cfg).expect("export audit events");
     hosting::AgentDefinitionScopeQuery::export_all(&cfg).expect("export agent definition query");
     hosting::CreateAgentDefinitionRequest::export_all(&cfg)

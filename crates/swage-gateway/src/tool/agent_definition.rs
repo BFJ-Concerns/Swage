@@ -281,8 +281,11 @@ impl Tool for AgentDefinitionTool {
          `update` changes the fields it is given on an \
          existing definition: a field left out keeps its stored value, and an optional field \
          given as null is cleared. `delete` removes one. Deleting is permanent, though the \
-         definition can be created again, and a session already running under a deleted \
-         definition falls back to the configuration's defaults. `list` returns every \
+         definition can be created again. A session already running under a deleted \
+         definition falls back to the configuration's defaults, except where a topic's \
+         definition is deleted and a global one has the same id: the global one then governs \
+         that session, and stands as the starting agent wherever the deleted one was \
+         chosen. `list` returns every \
          definition this session's topic can see, the shipped ones included. Each row's \
          `selectable` says whether the new-session picker offers it, and `is_default` marks \
          the one new conversations in this topic start with.\n\n\
@@ -293,8 +296,9 @@ impl Tool for AgentDefinitionTool {
          With `scope` as `topic`, the choice is this session's topic's own, and it takes any \
          agent `list` shows as `selectable`. Clearing a topic's choice returns the topic to \
          the installation's, and clearing the installation's leaves the built-in assistant. \
-         Where the chosen agent has since been deleted or can no longer be selected, new \
-         conversations start with the built-in assistant until another is chosen.\n\n\
+         Where the chosen agent has since been deleted, with no global definition of the \
+         same id left in its place, or can no longer be selected, new conversations start \
+         with the built-in assistant until another is chosen.\n\n\
          A definition is stored for every topic unless `scope` is `topic`, which stores it for \
          this session's topic alone, where it hides a global definition with the same id. \
          Every change this tool makes is written to the audit trail with the state before and \

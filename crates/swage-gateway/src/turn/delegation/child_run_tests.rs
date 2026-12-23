@@ -491,10 +491,7 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
                 request_id: Some("delegated-diagnostics".into()),
                 terminal_event: Some("message_stop".into()),
                 stop_reason: Some("end_turn".into()),
-                usage: Some(swage_core::TokenUsage {
-                    input_tokens: 9,
-                    output_tokens: 2,
-                }),
+                usage: Some(swage_core::TokenUsage::new(9, 2)),
                 content_blocks: vec![swage_core::ProviderContentBlockWitness {
                     block_type: "text".into(),
                     count: 1,

@@ -33,8 +33,9 @@ async fn shipped_research_sweep_can_be_read_and_started_but_not_updated() {
     let Json(read) = get_script(State(state.clone()), Path(listed.id))
         .await
         .expect("read shipped workflow");
-    assert_eq!(read.id, listed.id);
-    assert_eq!(read.carrying_skill.as_deref(), Some("research"));
+    assert_eq!(read.script.id, listed.id);
+    assert_eq!(read.script.carrying_skill.as_deref(), Some("research"));
+    assert_eq!(read.source, research_sweep_source());
 
     let update_error = update_script(
         State(state.clone()),

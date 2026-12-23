@@ -45,7 +45,7 @@ const TOOLS_SCRIPT: &str = r#"
       return { message: result.output };
     });
     swage.provide.replyControl("read_with_extra", async () => {
-      const result = await swage.callTool("topic", { action: "list", name: "ignored" });
+      const result = await swage.callTool("model_provider", { action: "list", provider: "ignored" });
       return { message: JSON.stringify(result) };
     });
 "#;
@@ -93,7 +93,7 @@ async fn a_control_call_handed_over_as_normalised_records_what_it_ran_as() {
     .expect("the control runs");
     assert!(!ran.message.is_empty());
 
-    let ran_as = json!({ "tool": "topic", "arguments": { "action": "list" } });
+    let ran_as = json!({ "tool": "model_provider", "arguments": { "action": "list" } });
     let events = fixture.storage.list_audit_events().await.unwrap();
     let raised = events
         .iter()
@@ -101,7 +101,7 @@ async fn a_control_call_handed_over_as_normalised_records_what_it_ran_as() {
         .expect("the call's intent");
     assert_eq!(
         raised.metadata["arguments"],
-        json!({ "action": "list", "name": "ignored" })
+        json!({ "action": "list", "provider": "ignored" })
     );
     let call_id = &raised.metadata["call_id"];
     let handed_over = events
@@ -863,6 +863,7 @@ async fn an_action_finishes_and_is_recorded_after_its_request_is_dropped() {
             scope: AnswerScope::Once,
             reason: None,
         },
+        &[],
     )
     .await
     .expect("the action still waits for the answer");
@@ -986,6 +987,7 @@ async fn reply_location_reach_follows_the_session_preset() {
                 remembered_for: RememberedFor::Session {
                     session_id: fixture.session_id,
                 },
+                leaves_out: Vec::new(),
             },
             None,
         )
@@ -1102,6 +1104,7 @@ async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
                     remembered_for: RememberedFor::Session {
                         session_id: fixture.session_id,
                     },
+                    leaves_out: Vec::new(),
                 },
                 None,
             )
@@ -1305,7 +1308,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
         async move {
             let storage = Arc::clone(&state.storage);
             action
-                .call(&storage, None, "file_write", &json!({}), |_, _| async {
+                .call(&storage, None, "file_write", &json!({}), |_, _, _| async {
                     let answer = action
                         .ask(
                             &state,
@@ -1361,14 +1364,14 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
     let calls = action.take_calls();
     assert_eq!(calls.len(), 1);
     let call = serde_json::to_value(&calls[0]).unwrap();
-    assert_eq!(call["status"], "error");
+    assert_eq!(call["status"], "cancelled");
     let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let events = fixture.storage.list_audit_events().await.unwrap();
             if events.iter().any(|event| {
                 event.event_kind == "plugin_reply_control_call_settled"
                     && event.metadata["call_id"] == call["call_id"]
-                    && event.metadata["status"] == "error"
+                    && event.metadata["status"] == "cancelled"
             }) {
                 return;
             }
@@ -1442,12 +1445,12 @@ async fn an_interrupt_ends_a_python_program_that_catches_its_failed_call() {
         .find(|call| call["tool"] == "python_execute")
         .expect("the program's call is in the account")
         .clone();
-    assert_eq!(program_call["status"], "error");
+    assert_eq!(program_call["status"], "cancelled");
     assert!(
         events.iter().any(|event| {
             event.event_kind == "plugin_reply_control_call_settled"
                 && event.metadata["call_id"] == program_call["call_id"]
-                && event.metadata["status"] == "error"
+                && event.metadata["status"] == "cancelled"
         }),
         "the program's call is settled before the action's account"
     );
@@ -1568,7 +1571,7 @@ async fn a_control_call_that_fails_in_execution_keeps_what_it_ran_as() {
             None,
             "file_read",
             &json!({ "path": "a", "unread": true }),
-            |_, admission| async move {
+            |_, admission, _| async move {
                 admission
                     .hand_over("file_read", &json!({ "path": "b" }))
                     .await;
@@ -1800,5 +1803,327 @@ async fn a_control_reads_the_folders_of_the_sessions_active_skills() {
         read.message.contains("Prefer short sentences."),
         "{}",
         read.message
+    );
+}
+
+/// A call that ran and failed hands back the result its tool returned with
+/// the failure — a failed command's output — as a reply action's Python
+/// program is promised it in `swage.ToolError.result`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_call_keeps_the_result_its_tool_returned() {
+    use swage_protocol::client::conversation::ToolExecution;
+
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        |_| async {},
+    )
+    .await;
+    let reply = fixture
+        .storage
+        .get_message(fixture.reply_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let place = crate::question::question_place(&fixture.state, fixture.session_id)
+        .await
+        .unwrap();
+    let action = ReplyAction::new(
+        fixture
+            .state
+            .plugin_invocations
+            .begin("reply-notes", 1, Some(fixture.session_id))
+            .unwrap(),
+        &reply,
+        "Save to notes",
+        place,
+        swage_config::model::HitlConfig::default(),
+    );
+    let storage = Arc::clone(&fixture.state.storage);
+    let command = json!({ "output": "half written", "exit_code": 1, "success": false });
+    let failed = action
+        .call_keeping_result(
+            &storage,
+            None,
+            "shell",
+            &json!({ "command": "x" }),
+            |_, _, _| {
+                let command = command.clone();
+                async move {
+                    Ok(swage_tool::output::ToolOutput {
+                        execution: ToolExecution::failed(),
+                        result: command,
+                        cost: None,
+                        duration: std::time::Duration::ZERO,
+                        raw: None,
+                    })
+                }
+            },
+        )
+        .await
+        .expect_err("a failed command is a failure");
+    assert_eq!(failed.result, Some(command));
+    assert_eq!(failed.failure.name, "ToolError");
+}
+
+/// Stopping a reply action waits, within the time a stop allows, for a call
+/// that attends its stop to answer, and keeps the result it answers with:
+/// the output a stopped command had printed. A call that attends nothing is
+/// given up at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_action_keeps_what_its_call_answered() {
+    use swage_protocol::client::conversation::ToolExecution;
+
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        |_| async {},
+    )
+    .await;
+    let reply = fixture
+        .storage
+        .get_message(fixture.reply_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let place = crate::question::question_place(&fixture.state, fixture.session_id)
+        .await
+        .unwrap();
+    let action = Arc::new(ReplyAction::new(
+        fixture
+            .state
+            .plugin_invocations
+            .begin("reply-notes", 1, Some(fixture.session_id))
+            .unwrap(),
+        &reply,
+        "Save to notes",
+        place,
+        swage_config::model::HitlConfig::default(),
+    ));
+    let storage = Arc::clone(&fixture.state.storage);
+    let stopper = Arc::clone(&action);
+    let stopping = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        stopper.lifetime.interrupt("the action was stopped".into());
+    });
+    let printed = json!({ "output": "half written", "partial": true });
+    let stopped = action
+        .call_keeping_result(
+            &storage,
+            None,
+            "shell",
+            &json!({ "command": "x" }),
+            |_, _, stop| {
+                let printed = printed.clone();
+                async move {
+                    let mut attended = stop.attend();
+                    attended.raised().await;
+                    // Answer part-way through the window, as a stopped
+                    // command does once it has collected its output.
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    Ok(swage_tool::output::ToolOutput {
+                        execution: ToolExecution::cancelled(true),
+                        result: printed,
+                        cost: None,
+                        duration: std::time::Duration::ZERO,
+                        raw: None,
+                    })
+                }
+            },
+        )
+        .await
+        .expect_err("a stopped command is a failure");
+    stopping.await.unwrap();
+    assert_eq!(stopped.result, Some(printed));
+    let accounted = action.take_calls();
+    assert_eq!(
+        serde_json::to_value(&accounted[0]).unwrap()["status"],
+        "cancelled",
+        "a stopped call is accounted as stopped"
+    );
+    let settled = fixture.storage.list_audit_events().await.unwrap();
+    assert!(
+        settled.iter().any(|event| {
+            event.event_kind == "plugin_reply_control_call_settled"
+                && event.metadata["status"] == "cancelled"
+        }),
+        "a stopped call is settled as stopped"
+    );
+
+    let started = tokio::time::Instant::now();
+    let abandoned = action
+        .call_keeping_result(
+            &storage,
+            None,
+            "shell",
+            &json!({ "command": "y" }),
+            |_, _, _| std::future::pending(),
+        )
+        .await
+        .expect_err("a call after the stop does not finish");
+    assert_eq!(abandoned.failure.name, "InterruptedError");
+    assert_eq!(abandoned.result, None);
+    assert!(started.elapsed() < swage_tool::call_stop::STOP_ANSWER_WAIT);
+}
+
+/// A call whose handover becomes ready together with the action's stop is
+/// given up without being polled on into its execution.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handover_ready_with_the_actions_stop_runs_nothing() {
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        |_| async {},
+    )
+    .await;
+    let reply = fixture
+        .storage
+        .get_message(fixture.reply_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let place = crate::question::question_place(&fixture.state, fixture.session_id)
+        .await
+        .unwrap();
+    let action = ReplyAction::new(
+        fixture
+            .state
+            .plugin_invocations
+            .begin("reply-notes", 1, Some(fixture.session_id))
+            .unwrap(),
+        &reply,
+        "Save to notes",
+        place,
+        swage_config::model::HitlConfig::default(),
+    );
+    let storage = Arc::clone(&fixture.state.storage);
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let ran = std::sync::atomic::AtomicBool::new(false);
+    let waiting = std::sync::atomic::AtomicBool::new(false);
+    let arguments = json!({ "command": "x" });
+    let mut call = Box::pin(action.call_keeping_result(
+        &storage,
+        None,
+        "shell",
+        &arguments,
+        |_, _, _| async {
+            waiting.store(true, std::sync::atomic::Ordering::SeqCst);
+            released.await.unwrap();
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(HostCallFailure {
+                name: "ToolError".into(),
+                message: "ran".into(),
+            }
+            .into())
+        },
+    ));
+    // Polled until the call waits on its handover.
+    let pending = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if futures::poll!(call.as_mut()).is_pending()
+                && waiting.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(pending.is_ok(), "the call reaches its handover");
+    action.lifetime.interrupt("the action was stopped".into());
+    release.send(()).unwrap();
+    let stopped = call.await.expect_err("the stopped call does not finish");
+    assert_eq!(stopped.failure.name, "InterruptedError");
+    assert!(
+        !ran.load(std::sync::atomic::Ordering::SeqCst),
+        "the call ran after the stop"
+    );
+}
+
+/// A call whose settlement is being written when what runs it ends is
+/// settled with the outcome it returned, and accounted for once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_dropped_while_its_settlement_is_written_keeps_its_outcome() {
+    use swage_protocol::client::conversation::ToolExecution;
+
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        |_| async {},
+    )
+    .await;
+    let reply = fixture
+        .storage
+        .get_message(fixture.reply_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let place = crate::question::question_place(&fixture.state, fixture.session_id)
+        .await
+        .unwrap();
+    let action = ReplyAction::new(
+        fixture
+            .state
+            .plugin_invocations
+            .begin("reply-notes", 1, Some(fixture.session_id))
+            .unwrap(),
+        &reply,
+        "Save to notes",
+        place,
+        swage_config::model::HitlConfig::default(),
+    );
+    let mock = Arc::new(crate::test_support::MockStorage::new());
+    let storage: Arc<dyn swage_storage::Storage> = mock.clone();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let arguments = json!({ "command": "x" });
+    let mut call = Box::pin(action.call_keeping_result(
+        &storage,
+        Some("call_program"),
+        "shell",
+        &arguments,
+        |_, _, _| async move {
+            released.await.unwrap();
+            Ok(swage_tool::output::ToolOutput {
+                execution: ToolExecution::cancelled(true),
+                result: json!({ "output": "half written", "partial": true }),
+                cost: None,
+                duration: std::time::Duration::ZERO,
+                raw: None,
+            })
+        },
+    ));
+    assert!(futures::poll!(call.as_mut()).is_pending(), "the call runs");
+    let held = mock.db.lock().await;
+    release.send(()).unwrap();
+    assert!(
+        futures::poll!(call.as_mut()).is_pending(),
+        "the settlement write waits"
+    );
+    drop(call);
+    drop(held);
+
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let events = swage_storage::store::AuditStore::list_audit_events(mock.as_ref())
+                .await
+                .unwrap();
+            if let Some(event) = events
+                .into_iter()
+                .find(|event| event.event_kind == "plugin_reply_control_call_settled")
+            {
+                return event;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the call's settlement is written");
+    assert_eq!(settled.metadata["status"], "cancelled");
+    assert_eq!(settled.metadata["result"]["output"], "half written");
+    let accounted = action.take_calls();
+    assert_eq!(accounted.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&accounted[0]).unwrap()["result"]["output"],
+        "half written"
     );
 }

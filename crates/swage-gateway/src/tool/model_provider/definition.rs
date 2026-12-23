@@ -67,8 +67,8 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      does, on its conversation's model, or on the default model where it belongs to no \
      conversation, and is never refused for want of one. A topic whose own configuration \
      names a default model or a Light work model overrides the installation's for its \
-     conversations; this tool neither shows nor changes a topic's own, and `topic` lists the \
-     model each topic's conversations open on by default. No provider is a default in its own \
+     conversations; this tool neither shows nor changes a topic's own, and `topic`'s \
+     `list_topics` gives the model each topic's conversations open on by default. No provider is a default in its own \
      right: a conversation on the installation's default model is served by the provider that \
      model belongs to.\n\n\
      `update` changes one model's default effort, changes how far its earlier reasoning is sent \

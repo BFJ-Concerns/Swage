@@ -21,7 +21,7 @@ use swage_core::{
 use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::inline_thinking::{InlineThinking, ReplyPiece, join_openings};
 use crate::provider::{
-    CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
+    CallObservation, CallReport, ChatPromptCache, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
 };
 pub(crate) use swage_config::effort_control::{
@@ -150,6 +150,10 @@ struct ChatCompletionsRequest {
     tools: Vec<OpenAiTool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<String>,
+    /// The key OpenAI's own endpoint routes a conversation's requests to
+    /// its prompt cache by: the session's id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
 }
 
 /// Streaming options for OpenAI-compatible chat completions.
@@ -346,7 +350,7 @@ impl OpenAiContent {
 
     fn into_parts(self) -> Vec<OpenAiContentPart> {
         match self {
-            Self::Text(text) => vec![OpenAiContentPart::Text { text }],
+            Self::Text(text) => vec![OpenAiContentPart::text(text)],
             Self::Parts(parts) => parts,
         }
     }
@@ -375,7 +379,7 @@ impl OpenAiContent {
             None => Self::Text(opening),
             Some(Self::Text(text)) => Self::Text(opening + &text),
             Some(Self::Parts(mut parts)) => {
-                parts.insert(0, OpenAiContentPart::Text { text: opening });
+                parts.insert(0, OpenAiContentPart::text(opening));
                 Self::Parts(parts)
             }
         }
@@ -397,8 +401,59 @@ impl OpenAiContent {
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum OpenAiContentPart {
-    Text { text: String },
-    ImageUrl { image_url: OpenAiImageUrl },
+    Text {
+        text: String,
+        /// A prompt-cache breakpoint in Anthropic's form, which OpenRouter
+        /// passes on to the Claude models it serves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<serde_json::Value>,
+    },
+    ImageUrl {
+        image_url: OpenAiImageUrl,
+    },
+}
+
+impl OpenAiContentPart {
+    fn text(text: String) -> Self {
+        Self::Text {
+            text,
+            cache_control: None,
+        }
+    }
+}
+
+/// Mark the system prompt, the message before the latest reply and the
+/// last message as prompt-cache breakpoints, `breakpoint` in Anthropic's
+/// form, as the Messages adapter marks them, on the last text part each
+/// carries. A message with no text, such as a reply that only calls tools,
+/// carries none, and the breakpoint before it holds.
+fn mark_breakpoints(messages: &mut [OpenAiMessage], breakpoint: &serde_json::Value) {
+    let system = messages.iter().position(|message| message.role == "system");
+    let latest_reply = messages
+        .iter()
+        .rposition(|message| message.role == "assistant");
+    let before_reply = latest_reply.and_then(|reply| reply.checked_sub(1));
+    for position in [system, before_reply, messages.len().checked_sub(1)]
+        .into_iter()
+        .flatten()
+    {
+        let message = &mut messages[position];
+        let mut parts = match message.content.take() {
+            Some(content) if !content.is_empty() => content.into_parts(),
+            content => {
+                message.content = content;
+                continue;
+            }
+        };
+        if let Some(OpenAiContentPart::Text { cache_control, .. }) = parts
+            .iter_mut()
+            .rev()
+            .find(|part| matches!(part, OpenAiContentPart::Text { .. }))
+        {
+            *cache_control = Some(breakpoint.clone());
+        }
+        message.content = Some(OpenAiContent::Parts(parts));
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -476,11 +531,184 @@ struct ResponseMessage {
     reasoning_details: Option<serde_json::Value>,
 }
 
-/// Token usage from the API response.
-#[derive(Deserialize, Debug)]
+/// Token usage from the API response. `prompt_tokens` counts the whole
+/// prompt; the cache counts are parts of it, under the names the servers
+/// that report them use.
+#[derive(Deserialize, Debug, Default)]
 struct Usage {
     prompt_tokens: u32,
     completion_tokens: u32,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+    /// DeepSeek's count of the prompt its cache served.
+    #[serde(default)]
+    prompt_cache_hit_tokens: Option<u32>,
+}
+
+#[derive(Deserialize, Debug)]
+struct PromptTokensDetails {
+    /// Read from the cache: OpenAI, OpenRouter, llama.cpp and others.
+    #[serde(default)]
+    cached_tokens: Option<u32>,
+    /// Written to the cache, where the endpoint reports a write it charges
+    /// for (OpenAI from GPT-5.6, OpenRouter for the providers that charge
+    /// one), split by lifetime where OpenAI says.
+    #[serde(flatten)]
+    writes: CacheWrites,
+}
+
+/// The cache writes OpenAI reports beside the reads, in Chat Completions'
+/// `prompt_tokens_details` and the Responses API's `input_tokens_details`
+/// alike: `cache_write_tokens`, and of those, how many got its thirty
+/// minutes and how many its twelve hours.
+#[derive(Deserialize, Debug, Default)]
+pub(crate) struct CacheWrites {
+    /// Alibaba's OpenAI-compatible endpoint names the same count
+    /// `cache_creation_input_tokens`.
+    #[serde(default, alias = "cache_creation_input_tokens")]
+    cache_write_tokens: Option<u32>,
+    #[serde(default)]
+    cache_write_tokens_details: Option<CacheWriteLifetimes>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+struct CacheWriteLifetimes {
+    #[serde(default)]
+    ttl_12h_tokens: Option<u32>,
+}
+
+/// OpenAI's cache lifetimes, in seconds: its default thirty minutes and
+/// the twelve hours a request can buy.
+const OPENAI_WRITE_LIFETIMES: (u32, u32) = (30 * 60, 12 * 60 * 60);
+
+impl CacheWrites {
+    /// `usage` with these writes and `read` of its input read from the
+    /// cache.
+    pub(crate) fn reported(
+        &self,
+        usage: swage_core::TokenUsage,
+        read: Option<u32>,
+    ) -> swage_core::TokenUsage {
+        usage
+            .with_cache(
+                read,
+                self.cache_write_tokens,
+                self.cache_write_tokens_details
+                    .as_ref()
+                    .and_then(|lifetimes| lifetimes.ttl_12h_tokens),
+            )
+            .with_lifetimes(OPENAI_WRITE_LIFETIMES.0, OPENAI_WRITE_LIFETIMES.1)
+    }
+}
+
+/// The breakpoint a request through OpenRouter marks its prompt with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoutedBreakpoint {
+    /// The cache's own lifetime.
+    Ephemeral,
+    /// Anthropic's hour.
+    Hour,
+}
+
+impl RoutedBreakpoint {
+    fn marker(self) -> serde_json::Value {
+        match self {
+            Self::Ephemeral => serde_json::json!({ "type": "ephemeral" }),
+            Self::Hour => crate::anthropic::cache_breakpoint(),
+        }
+    }
+}
+
+/// How a request through OpenRouter asks a model's cache, and the terms
+/// of that cache, as OpenRouter's documentation gives them:
+///
+/// - Claude: each breakpoint asks for Anthropic's hour, restarted by each
+///   read.
+/// - Gemini: no breakpoint. Gemini's explicit cache uses only a request's
+///   last breakpoint, which falls on its newest message, so no turn could
+///   read what the turn before it wrote, and each would pay for a write
+///   kept five minutes; Gemini 2.5 and later cache a repeated prefix by
+///   themselves, with no write to charge, for a lifetime the
+///   documentation gives only as three to five minutes on average.
+/// - Qwen (Alibaba): breakpoints kept five minutes from the latest read.
+/// - Any other model: breakpoints, and the terms its own report gives, or
+///   none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RoutedCacheTerms {
+    breakpoint: Option<RoutedBreakpoint>,
+    write_lifetime_seconds: Option<u32>,
+    renewed_by_reads: Option<bool>,
+}
+
+impl RoutedCacheTerms {
+    /// Terms that add nothing to what an endpoint reports, and ask for no
+    /// breakpoint.
+    const UNSTATED: Self = Self {
+        breakpoint: None,
+        write_lifetime_seconds: None,
+        renewed_by_reads: None,
+    };
+
+    fn for_model(model: &str) -> Self {
+        if swage_config::model::names_a_claude_model(model) {
+            Self {
+                breakpoint: Some(RoutedBreakpoint::Hour),
+                write_lifetime_seconds: Some(crate::anthropic::BREAKPOINT_LIFETIME_SECONDS),
+                renewed_by_reads: Some(true),
+            }
+        } else if model.starts_with("google/gemini") {
+            Self::UNSTATED
+        } else if model.starts_with("qwen/") {
+            Self {
+                breakpoint: Some(RoutedBreakpoint::Ephemeral),
+                write_lifetime_seconds: Some(5 * 60),
+                renewed_by_reads: Some(true),
+            }
+        } else {
+            Self {
+                breakpoint: Some(RoutedBreakpoint::Ephemeral),
+                ..Self::UNSTATED
+            }
+        }
+    }
+
+    /// `usage` under these terms: the lifetime is the writes' where the
+    /// call wrote, and replaces any the usage gave; whether reads renew it
+    /// is said of a usage that reports the cache.
+    fn applied_to(self, usage: swage_core::TokenUsage) -> swage_core::TokenUsage {
+        let wrote = usage
+            .cache_write_input_tokens
+            .is_some_and(|written| written > 0);
+        let lifetime = match self.write_lifetime_seconds {
+            Some(seconds) if wrote => Some(seconds),
+            Some(_) => None,
+            None => usage.cache_write_lifetime_seconds,
+        };
+        let reported =
+            usage.cache_read_input_tokens.is_some() || usage.cache_write_input_tokens.is_some();
+        let renewed = self
+            .renewed_by_reads
+            .filter(|_| reported)
+            .or(usage.cache_lifetime_renewed_by_reads);
+        usage
+            .with_write_lifetime(lifetime)
+            .with_lifetime_renewed_by_reads(renewed)
+    }
+}
+
+impl Usage {
+    fn token_usage(&self) -> swage_core::TokenUsage {
+        let usage = swage_core::TokenUsage::new(self.prompt_tokens, self.completion_tokens);
+        let read = self
+            .prompt_tokens_details
+            .as_ref()
+            .and_then(|details| details.cached_tokens)
+            .or(self.prompt_cache_hit_tokens);
+        match &self.prompt_tokens_details {
+            Some(details) => details.writes.reported(usage, read),
+            None => usage.with_cache(read, None, None),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -512,10 +740,7 @@ struct ErrorFrame {
 }
 
 fn stream_usage(usage: &Usage) -> StreamChunk {
-    StreamChunk::Usage(swage_core::TokenUsage {
-        input_tokens: usage.prompt_tokens,
-        output_tokens: usage.completion_tokens,
-    })
+    StreamChunk::Usage(usage.token_usage())
 }
 
 /// What an error frame ends the stream with: its usage where the frame
@@ -635,10 +860,10 @@ impl OpenAiProvider {
             report(CallObservation::ResponseModel(model.clone()));
         }
         if let Some(usage) = &response.usage {
-            report(CallObservation::Usage(swage_core::TokenUsage {
-                input_tokens: usage.prompt_tokens,
-                output_tokens: usage.completion_tokens,
-            }));
+            let terms = self.cache_terms(&body.model);
+            report(CallObservation::Usage(
+                terms.applied_to(usage.token_usage()),
+            ));
         }
         Ok(response)
     }
@@ -810,9 +1035,7 @@ impl OpenAiProvider {
                     parts
                         .iter()
                         .map(|part| match part {
-                            ContentPart::Text { text } => {
-                                OpenAiContentPart::Text { text: text.clone() }
-                            }
+                            ContentPart::Text { text } => OpenAiContentPart::text(text.clone()),
                             ContentPart::ImageUrl { url } => OpenAiContentPart::ImageUrl {
                                 image_url: OpenAiImageUrl { url: url.clone() },
                             },
@@ -928,9 +1151,11 @@ impl OpenAiProvider {
             if urls.is_empty() {
                 continue;
             }
-            parts.push(OpenAiContentPart::Text {
-                text: Self::tool_result_images_line(call_id, position, urls.len()),
-            });
+            parts.push(OpenAiContentPart::text(Self::tool_result_images_line(
+                call_id,
+                position,
+                urls.len(),
+            )));
             parts.extend(urls.into_iter().map(|url| OpenAiContentPart::ImageUrl {
                 image_url: OpenAiImageUrl { url },
             }));
@@ -982,6 +1207,30 @@ impl OpenAiProvider {
         )
     }
 
+    /// The terms of the cache a request to `model` reaches, where the
+    /// endpoint's own report leaves them out.
+    fn cache_terms(&self, model: &str) -> RoutedCacheTerms {
+        match self.config.chat_prompt_cache {
+            ChatPromptCache::RoutedBreakpoints => RoutedCacheTerms::for_model(model),
+            ChatPromptCache::Automatic | ChatPromptCache::SessionKey => RoutedCacheTerms::UNSTATED,
+        }
+    }
+
+    /// Ask the endpoint's prompt cache for `messages` to `model` as the
+    /// endpoint takes it, returning the cache key to send, if any.
+    fn ask_prompt_cache(&self, model: &str, messages: &mut [OpenAiMessage]) -> Option<String> {
+        match self.config.chat_prompt_cache {
+            ChatPromptCache::Automatic => None,
+            ChatPromptCache::SessionKey => crate::attribution::prompt_cache_key(),
+            ChatPromptCache::RoutedBreakpoints => {
+                if let Some(breakpoint) = RoutedCacheTerms::for_model(model).breakpoint {
+                    mark_breakpoints(messages, &breakpoint.marker());
+                }
+                crate::attribution::prompt_cache_key()
+            }
+        }
+    }
+
     /// Build the request body for a text-only completion.
     fn build_request(&self, request: &CompletionRequest, stream: bool) -> ChatCompletionsRequest {
         let model = request
@@ -991,8 +1240,10 @@ impl OpenAiProvider {
             .to_string();
         let tools = Self::convert_tool_definitions(&request.tool_definitions);
 
-        let messages = self.wire_messages(&request.messages, &model);
+        let mut messages = self.wire_messages(&request.messages, &model);
+        let prompt_cache_key = self.ask_prompt_cache(&model, &mut messages);
         ChatCompletionsRequest {
+            prompt_cache_key,
             model,
             effort: chat_effort_fields(
                 request.effort.as_ref(),
@@ -1028,8 +1279,10 @@ impl OpenAiProvider {
         // Convert JSON tool definitions to OpenAI wire format.
         let tools = Self::convert_tool_definitions(&request.tool_definitions);
 
-        let messages = self.wire_messages(&request.messages, &model);
+        let mut messages = self.wire_messages(&request.messages, &model);
+        let prompt_cache_key = self.ask_prompt_cache(&model, &mut messages);
         ChatCompletionsRequest {
+            prompt_cache_key,
             model,
             // ToolCompletionRequest has no per-call effort surface.
             effort: serde_json::Map::new(),
@@ -1598,10 +1851,7 @@ impl LlmProvider for OpenAiProvider {
             })?;
 
         let usage_reported = response.usage.is_some();
-        let usage = response.usage.unwrap_or(Usage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-        });
+        let usage = response.usage.unwrap_or_default();
 
         let (content, finish_reason) = Self::message_outcome(&choice, report);
         Ok(CompletionResponse {
@@ -1637,10 +1887,7 @@ impl LlmProvider for OpenAiProvider {
             })?;
 
         let usage_reported = response.usage.is_some();
-        let usage = response.usage.unwrap_or(Usage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-        });
+        let usage = response.usage.unwrap_or_default();
 
         let tool_calls = choice
             .message
@@ -1681,6 +1928,7 @@ impl LlmProvider for OpenAiProvider {
         };
 
         let document = Self::request_document(&body, true);
+        let cache_terms = self.cache_terms(&body.model);
 
         spawn_stream_forwarder(move |tx| async move {
             let client = match client {
@@ -1776,7 +2024,7 @@ impl LlmProvider for OpenAiProvider {
                             break;
                         }
                         StreamChunk::Usage(reported) => {
-                            if let Some(growth) = usage.growth(reported)
+                            if let Some(growth) = usage.growth(cache_terms.applied_to(reported))
                                 && tx.send(StreamChunk::Usage(growth)).is_err()
                             {
                                 return;
@@ -2092,6 +2340,290 @@ mod tests {
             reader.follow(chunk);
         }
         assert!(reader.text().is_empty());
+    }
+
+    fn conversation(model: &str) -> CompletionRequest {
+        CompletionRequest {
+            effort: None,
+            messages: vec![
+                ChatMessage::new(Role::System, "Be careful."),
+                ChatMessage::new(Role::User, "hello"),
+                ChatMessage::new(Role::Assistant, "hi"),
+                ChatMessage::new(Role::User, "again"),
+            ],
+            model: Some(model.into()),
+            max_tokens: None,
+            temperature: None,
+            stop_sequences: None,
+            metadata: None,
+            tool_definitions: Vec::new(),
+        }
+    }
+
+    /// OpenAI's own endpoint is sent the session's id as the key its prompt
+    /// cache routes by; any other Chat Completions endpoint is sent none.
+    #[tokio::test]
+    async fn openais_own_endpoint_is_sent_the_sessions_prompt_cache_key() {
+        use crate::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
+        for (protocol, base_url, cache) in [
+            (
+                swage_config::Protocol::OpenAi,
+                "https://api.openai.com/v1",
+                ChatPromptCache::SessionKey,
+            ),
+            (
+                swage_config::Protocol::OpenAi,
+                "http://localhost:8080/v1",
+                ChatPromptCache::Automatic,
+            ),
+            (
+                swage_config::Protocol::OpenRouter,
+                "https://openrouter.ai/api/v1",
+                ChatPromptCache::RoutedBreakpoints,
+            ),
+        ] {
+            assert_eq!(ChatPromptCache::for_endpoint(&protocol, base_url), cache);
+        }
+        let session_id = uuid::Uuid::new_v4();
+        let body = |cache: ChatPromptCache| {
+            let provider = OpenAiProvider::from_config(
+                ProviderConfig::new("key", "gpt-6", "https://api.openai.com/v1")
+                    .with_chat_prompt_cache(cache),
+            );
+            COMPLETION_ATTRIBUTION.scope(
+                CompletionAttribution {
+                    session_id,
+                    turn_id: None,
+                },
+                async move {
+                    serde_json::to_value(provider.build_request(&conversation("gpt-6"), true))
+                        .unwrap()
+                },
+            )
+        };
+        assert_eq!(
+            body(ChatPromptCache::SessionKey).await["prompt_cache_key"],
+            session_id.to_string()
+        );
+        assert!(
+            body(ChatPromptCache::Automatic)
+                .await
+                .get("prompt_cache_key")
+                .is_none()
+        );
+    }
+
+    /// Every model but Gemini reached through OpenRouter is sent cache
+    /// breakpoints on the system prompt, the message before the latest
+    /// reply and the last message, a Claude model's asking for Anthropic's
+    /// hour, and the session's key, which keeps the conversation on one
+    /// provider.
+    #[tokio::test]
+    async fn every_model_through_openrouter_is_marked_for_its_cache() {
+        use crate::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
+        let provider = OpenAiProvider::from_config(
+            ProviderConfig::new("key", "x", "https://openrouter.ai/api/v1")
+                .with_chat_prompt_cache(ChatPromptCache::RoutedBreakpoints),
+        );
+        let session_id = uuid::Uuid::new_v4();
+        for (model, breakpoint) in [
+            (
+                "anthropic/claude-sonnet-5-5",
+                serde_json::json!({ "type": "ephemeral", "ttl": "1h" }),
+            ),
+            ("qwen/qwen3-max", serde_json::json!({ "type": "ephemeral" })),
+            (
+                "deepseek/deepseek-v3.2",
+                serde_json::json!({ "type": "ephemeral" }),
+            ),
+        ] {
+            let body = COMPLETION_ATTRIBUTION
+                .scope(
+                    CompletionAttribution {
+                        session_id,
+                        turn_id: None,
+                    },
+                    async {
+                        serde_json::to_value(provider.build_request(&conversation(model), true))
+                    },
+                )
+                .await
+                .unwrap();
+            for (position, text) in [(0, "Be careful."), (1, "hello"), (3, "again")] {
+                assert_eq!(
+                    body["messages"][position]["content"],
+                    serde_json::json!([
+                        { "type": "text", "text": text, "cache_control": breakpoint }
+                    ]),
+                    "{model}: message {position}"
+                );
+            }
+            assert_eq!(body["messages"][2]["content"], "hi");
+            assert_eq!(body["prompt_cache_key"], session_id.to_string());
+        }
+    }
+
+    /// Gemini through OpenRouter caches with only a request's last
+    /// breakpoint, which would fall on the newest message and so move with
+    /// every turn; it caches a repeated prefix by itself, so two successive
+    /// turns of a conversation to it carry no breakpoint at all, and the
+    /// session's key still keeps them on one provider.
+    #[tokio::test]
+    async fn gemini_through_openrouter_is_sent_no_breakpoint_that_moves_each_turn() {
+        use crate::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
+        let provider = OpenAiProvider::from_config(
+            ProviderConfig::new("key", "x", "https://openrouter.ai/api/v1")
+                .with_chat_prompt_cache(ChatPromptCache::RoutedBreakpoints),
+        );
+        let session_id = uuid::Uuid::new_v4();
+        let first = conversation("google/gemini-2.5-pro");
+        let mut second = conversation("google/gemini-2.5-pro");
+        second.messages.extend([
+            ChatMessage::new(Role::Assistant, "hello again"),
+            ChatMessage::new(Role::User, "and once more"),
+        ]);
+        for (turn, request) in [("first", first), ("second", second)] {
+            let body = COMPLETION_ATTRIBUTION
+                .scope(
+                    CompletionAttribution {
+                        session_id,
+                        turn_id: None,
+                    },
+                    async { serde_json::to_value(provider.build_request(&request, true)) },
+                )
+                .await
+                .unwrap();
+            assert!(
+                !body.to_string().contains("cache_control"),
+                "{turn} turn: {body}"
+            );
+            assert_eq!(body["messages"][1]["content"], "hello", "{turn} turn");
+            assert_eq!(body["prompt_cache_key"], session_id.to_string());
+        }
+    }
+
+    /// The part of the prompt a cache served is kept with the usage, under
+    /// OpenAI's and OpenRouter's name and under DeepSeek's, with a write
+    /// where a router reports one.
+    #[test]
+    fn usage_says_how_much_of_the_prompt_the_cache_served() {
+        let usage = |json: &str| serde_json::from_str::<Usage>(json).unwrap().token_usage();
+        assert_eq!(
+            usage(
+                r#"{"prompt_tokens":2006,"completion_tokens":300,"prompt_tokens_details":{"cached_tokens":1920}}"#
+            ),
+            swage_core::TokenUsage::new(2006, 300).with_cache(Some(1920), None, None)
+        );
+        assert_eq!(
+            usage(
+                r#"{"prompt_tokens":900,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":880}}"#
+            ),
+            swage_core::TokenUsage::new(900, 10).with_cache(Some(0), Some(880), None)
+        );
+        assert_eq!(
+            usage(
+                r#"{"prompt_tokens":900,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":880,"cache_write_tokens_details":{"ttl_30m_tokens":880,"ttl_12h_tokens":0}}}"#
+            ),
+            swage_core::TokenUsage::new(900, 10)
+                .with_cache(Some(0), Some(880), Some(0))
+                .with_write_lifetime(Some(30 * 60))
+        );
+        assert_eq!(
+            usage(r#"{"prompt_tokens":64,"completion_tokens":5,"prompt_cache_hit_tokens":60}"#),
+            swage_core::TokenUsage::new(64, 5).with_cache(Some(60), None, None)
+        );
+        assert_eq!(
+            usage(
+                r#"{"prompt_tokens":900,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":0,"cache_creation_input_tokens":880}}"#
+            ),
+            swage_core::TokenUsage::new(900, 10).with_cache(Some(0), Some(880), None),
+            "Alibaba's name for a write"
+        );
+        assert_eq!(
+            usage(r#"{"prompt_tokens":64,"completion_tokens":5}"#),
+            swage_core::TokenUsage::new(64, 5)
+        );
+    }
+
+    /// Through OpenRouter, a write is given the lifetime of the cache the
+    /// model's marked prompt reaches, and a read is said to restart it as
+    /// that cache's provider documents: Claude's hour and Alibaba's five
+    /// minutes are restarted by reads. Gemini, sent no breakpoint, is held
+    /// to no explicit cache's terms. A model whose cache reports its own
+    /// terms, as OpenAI's does, keeps them, and so does a call that wrote
+    /// nothing.
+    #[test]
+    fn a_routed_models_cache_writes_carry_their_providers_terms() {
+        let wrote = |details: &str| {
+            serde_json::from_str::<Usage>(&format!(
+                r#"{{"prompt_tokens":900,"completion_tokens":10,"prompt_tokens_details":{details}}}"#
+            ))
+            .unwrap()
+            .token_usage()
+        };
+        let plain = wrote(r#"{"cached_tokens":20,"cache_write_tokens":880}"#);
+        let terms = |model: &str, usage: &swage_core::TokenUsage| {
+            let applied = RoutedCacheTerms::for_model(model).applied_to(usage.clone());
+            (
+                applied.cache_write_lifetime_seconds,
+                applied.cache_lifetime_renewed_by_reads,
+            )
+        };
+        assert_eq!(
+            terms("anthropic/claude-sonnet-5-5", &plain),
+            (Some(3600), Some(true))
+        );
+        assert_eq!(terms("google/gemini-2.5-pro", &plain), (None, None));
+        assert_eq!(terms("qwen/qwen3-max", &plain), (Some(300), Some(true)));
+        assert_eq!(terms("meta-llama/llama-5", &plain), (None, None));
+        let openai = wrote(
+            r#"{"cached_tokens":0,"cache_write_tokens":880,"cache_write_tokens_details":{"ttl_30m_tokens":0,"ttl_12h_tokens":880}}"#,
+        );
+        assert_eq!(terms("openai/gpt-5.6", &openai), (Some(12 * 60 * 60), None));
+        let read_only = wrote(r#"{"cached_tokens":880,"cache_write_tokens":0}"#);
+        assert_eq!(terms("qwen/qwen3-max", &read_only), (None, Some(true)));
+        let unreported = swage_core::TokenUsage::new(900, 10);
+        assert_eq!(terms("qwen/qwen3-max", &unreported), (None, None));
+    }
+
+    /// A streamed call through OpenRouter reports its writes under the
+    /// terms of the cache its model reaches.
+    #[tokio::test]
+    async fn a_routed_stream_reports_its_caches_terms() {
+        let body = [
+            r#"{"choices":[{"delta":{"content":"Answer."},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":900,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":880}}}"#,
+        ]
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n"))
+        .chain(std::iter::once("data: [DONE]\n\n".to_owned()))
+        .collect::<String>();
+        let server = crate::test_support::serve_sse_once(body);
+        let provider = OpenAiProvider::from_config(
+            ProviderConfig::new("key", "qwen/qwen3-max", server.base_url())
+                .with_chat_prompt_cache(ChatPromptCache::RoutedBreakpoints),
+        );
+        let chunks: Vec<StreamChunk> = provider
+            .stream(CompletionRequest {
+                messages: vec![ChatMessage::new(Role::User, "Go")],
+                ..empty_completion_request()
+            })
+            .collect()
+            .await;
+        let usage = chunks
+            .iter()
+            .find_map(|chunk| match chunk {
+                StreamChunk::Usage(usage) => Some(usage.clone()),
+                _ => None,
+            })
+            .expect("the stream reports its usage");
+        assert_eq!(
+            usage,
+            swage_core::TokenUsage::new(900, 3)
+                .with_cache(Some(0), Some(880), None)
+                .with_write_lifetime(Some(300))
+                .with_lifetime_renewed_by_reads(Some(true))
+        );
     }
 
     /// Wherever a reply opening with a reasoning tag is split into
@@ -4118,9 +4650,9 @@ mod tests {
             matches!(
                 chunks.as_slice(),
                 [
-                    StreamChunk::Usage(swage_core::TokenUsage { input_tokens: 12, output_tokens: 3 }),
+                    StreamChunk::Usage(usage),
                     StreamChunk::Error { message },
-                ] if message == "model crashed"
+                ] if message == "model crashed" && *usage == swage_core::TokenUsage::new(12, 3)
             ),
             "{chunks:?}"
         );

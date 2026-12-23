@@ -15,9 +15,11 @@ use swage_protocol::client::{
 use swage_storage::{NewApprovalRequest, NewAuditEvent, Storage};
 
 use crate::plugin::invocation::{EffectError, InvocationCall, InvocationEffect};
+use crate::tool::nested_tool_runtime::NestedRun;
 use crate::websocket::ServerEvent;
 use swage_tool::{
     admission::Admission,
+    call_stop::CallStop,
     output::ToolOutput,
     question::{AskQuestion, QuestionError, ToolQuestion},
 };
@@ -59,6 +61,13 @@ pub(super) struct RecordedCall {
 pub(crate) struct DispatchFailure {
     pub failure: HostCallFailure,
     pub execution: ToolExecution,
+}
+
+/// A control's call that did not succeed: why, and the result its tool
+/// returned with the failure, where it ran and returned one.
+pub(crate) struct FailedCall {
+    pub failure: HostCallFailure,
+    pub result: Option<Value>,
 }
 
 /// A failure before the call was handed to execution.
@@ -156,8 +165,32 @@ impl ReplyAction {
         parent_call_id: Option<&str>,
         tool: &str,
         arguments: &Value,
-        dispatch: impl FnOnce(String, Admission) -> F,
+        dispatch: impl FnOnce(String, Admission, CallStop) -> F,
     ) -> Result<Value, HostCallFailure>
+    where
+        F: Future<Output = Result<ToolOutput, DispatchFailure>>,
+    {
+        self.call_keeping_result(storage, parent_call_id, tool, arguments, dispatch)
+            .await
+            .map_err(|failed| failed.failure)
+    }
+
+    /// As [`Self::call`], and a call that ran and failed keeps the result
+    /// its tool returned with the failure: a failed command's output.
+    ///
+    /// `dispatch` is handed the call's stop as well. Stopping the action
+    /// raises the stop of a call it made directly and waits, within the
+    /// time a stop allows, for the call to answer with what it had done. A
+    /// call a Python program made (`parent_call_id` set) is stopped by that
+    /// program's host instead, out of the program's own time to answer.
+    pub(crate) async fn call_keeping_result<F>(
+        &self,
+        storage: &Arc<dyn Storage>,
+        parent_call_id: Option<&str>,
+        tool: &str,
+        arguments: &Value,
+        dispatch: impl FnOnce(String, Admission, CallStop) -> F,
+    ) -> Result<Value, FailedCall>
     where
         F: Future<Output = Result<ToolOutput, DispatchFailure>>,
     {
@@ -175,13 +208,16 @@ impl ReplyAction {
                     parent_call_id: parent_call_id.map(str::to_owned),
                     tool: tool.to_owned(),
                     arguments: arguments.clone(),
-                    status: "error",
+                    status: STOPPED_CALL_STATUS,
                     result: Value::String(message.clone()),
                     admitted_as: None,
                 });
-            return Err(HostCallFailure {
-                name: "InterruptedError".into(),
-                message,
+            return Err(FailedCall {
+                failure: HostCallFailure {
+                    name: "InterruptedError".into(),
+                    message,
+                },
+                result: None,
             });
         }
         let admission = Admission::recorded(
@@ -216,42 +252,55 @@ impl ReplyAction {
                 }),
             })
             .await;
+        // Dropped part-way — the execution running the call ended first —
+        // the call is still settled and accounted for, until its settlement
+        // is written below.
+        let mut unfinished = intent.is_ok().then(|| UnfinishedCall {
+            ticket: ticket.take(),
+            action: self,
+            storage,
+            call_id: &call_id,
+            parent_call_id,
+            tool,
+            arguments,
+            admission: &admission,
+            ended: None,
+        });
         let outcome = match &intent {
             Ok(_) => {
-                // Dropped part-way — the execution running the call ended
-                // first — the call is still settled and accounted for.
-                let mut unfinished = UnfinishedCall {
-                    ticket: ticket.take(),
-                    action: self,
-                    storage,
-                    call_id: &call_id,
-                    parent_call_id,
-                    tool,
-                    arguments,
-                    admission: &admission,
-                };
                 // A stopped action stops its calls where they are: a Python
                 // program is ended with its worker, a waiting question is
                 // settled, and the call is accounted as not finished.
                 let stop = self.lifetime.execution_token();
+                let interrupted = || DispatchFailure {
+                    failure: HostCallFailure {
+                        name: "InterruptedError".into(),
+                        message: format!(
+                            "'{tool}' did not finish: {}",
+                            self.lifetime.interruption().unwrap_or("the action ended")
+                        ),
+                    },
+                    // Cut short where it was: a call handed over keeps
+                    // what it ran as, one that never was has none.
+                    execution: ToolExecution::cancelled(true),
+                };
+                let call_stop = CallStop::default();
+                let dispatch = dispatch(call_id.clone(), admission.clone(), call_stop.clone());
+                tokio::pin!(dispatch);
+                // The stop is looked at first, so a call is never polled on
+                // past a stop it has not been asked about.
                 let outcome = tokio::select! {
                     biased;
-                    () = stop.cancelled() => Err(DispatchFailure {
-                        failure: HostCallFailure {
-                            name: "InterruptedError".into(),
-                            message: format!(
-                                "'{tool}' did not finish: {}",
-                                self.lifetime.interruption().unwrap_or("the action ended")
-                            ),
-                        },
-                        // Cut short where it was: a call handed over keeps
-                        // what it ran as, one that never was has none.
-                        execution: ToolExecution::cancelled(true),
-                    }),
-                    outcome = dispatch(call_id.clone(), admission.clone()) => outcome,
+                    () = stop.cancelled(), if parent_call_id.is_none() => {
+                        match call_stop.raise() {
+                            Some(answer_by) => tokio::time::timeout_at(answer_by, &mut dispatch)
+                                .await
+                                .unwrap_or_else(|_| Err(interrupted())),
+                            None => Err(interrupted()),
+                        }
+                    }
+                    outcome = &mut dispatch => outcome,
                 };
-                // Settled below, while the ticket is still held.
-                ticket = unfinished.ticket.take();
                 outcome
             }
             Err(error) => Err(DispatchFailure::from(HostCallFailure {
@@ -268,35 +317,45 @@ impl ReplyAction {
             .map(|invocation| {
                 swage_tool::admission::masked(invocation, &storage.registered_secret_values())
             });
-        let (result, mut error) = match outcome {
+        let (result, mut error, mut returned) = match outcome {
             Ok(output) => {
                 let error =
                     (output.execution.outcome != ToolOutcome::Succeeded).then(|| HostCallFailure {
                         name: "ToolError".into(),
                         message: output.result.to_string(),
                     });
-                (output.result, error)
+                let returned = error.is_some().then(|| output.result.clone());
+                (output.result, error, returned)
             }
             Err(DispatchFailure { failure, .. }) => {
-                (Value::String(failure.message.clone()), Some(failure))
+                (Value::String(failure.message.clone()), Some(failure), None)
             }
         };
-        let status = if error.is_some() { "error" } else { "success" };
+        let mut status = call_status(execution, error.is_some());
         // The settlement is the second half of the call's record: a call that
         // ran is on the record with its outcome even where the action is cut
         // short before its own account is written. A call whose outcome
         // cannot be written did not auditably happen, so the handler is told.
+        let settlement = self.settlement(
+            &call_id,
+            parent_call_id,
+            tool,
+            status,
+            &result,
+            admitted_as.as_ref(),
+        );
+        if let Some(unfinished) = &mut unfinished {
+            // Dropped while the settlement is written, the call is settled
+            // with the outcome it returned.
+            unfinished.ended = Some(EndedCall {
+                status,
+                result: result.clone(),
+                admitted_as: admitted_as.clone(),
+                settlement: settlement.clone(),
+            });
+        }
         if intent.is_ok()
-            && let Err(settlement) = storage
-                .create_audit_event(self.settlement(
-                    &call_id,
-                    parent_call_id,
-                    tool,
-                    status,
-                    &result,
-                    admitted_as.as_ref(),
-                ))
-                .await
+            && let Err(settlement) = storage.create_audit_event(settlement).await
         {
             error = Some(HostCallFailure {
                 name: "HostUnavailableError".into(),
@@ -304,22 +363,30 @@ impl ReplyAction {
                     "'{tool}' ran but its outcome could not be recorded ({settlement})"
                 ),
             });
+            returned = None;
+            status = "error";
         }
         self.calls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(RecordedCall {
-                call_id,
+                call_id: call_id.clone(),
                 parent_call_id: parent_call_id.map(str::to_owned),
                 tool: tool.to_owned(),
                 arguments: arguments.clone(),
-                status: if error.is_some() { "error" } else { "success" },
+                status,
                 result: result.clone(),
                 admitted_as,
             });
+        if let Some(mut unfinished) = unfinished {
+            ticket = unfinished.ticket.take();
+        }
         drop(ticket);
         match error {
-            Some(error) => Err(error),
+            Some(failure) => Err(FailedCall {
+                failure,
+                result: returned,
+            }),
             None => Ok(result),
         }
     }
@@ -377,6 +444,17 @@ struct UnfinishedCall<'a> {
     tool: &'a str,
     arguments: &'a Value,
     admission: &'a Admission,
+    /// How the call ended, once its dispatch has returned, written by the
+    /// drop where the write in hand was dropped first.
+    ended: Option<EndedCall>,
+}
+
+/// A call of the action as it ended: its account and its settlement.
+struct EndedCall {
+    status: &'static str,
+    result: Value,
+    admitted_as: Option<ToolInvocation>,
+    settlement: NewAuditEvent,
 }
 
 impl Drop for UnfinishedCall<'_> {
@@ -384,6 +462,29 @@ impl Drop for UnfinishedCall<'_> {
         let Some(ticket) = self.ticket.take() else {
             return;
         };
+        if let Some(EndedCall {
+            status,
+            result,
+            admitted_as,
+            settlement,
+        }) = self.ended.take()
+        {
+            self.action
+                .calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(RecordedCall {
+                    call_id: self.call_id.to_owned(),
+                    parent_call_id: self.parent_call_id.map(str::to_owned),
+                    tool: self.tool.to_owned(),
+                    arguments: self.arguments.clone(),
+                    status,
+                    result,
+                    admitted_as,
+                });
+            write_settlement(self.storage, ticket, settlement);
+            return;
+        }
         let result = Value::String(format!(
             "'{}' did not finish: what was running it ended first",
             self.tool
@@ -399,7 +500,7 @@ impl Drop for UnfinishedCall<'_> {
             self.call_id,
             self.parent_call_id,
             self.tool,
-            "error",
+            STOPPED_CALL_STATUS,
             &result,
             admitted_as.as_ref(),
         );
@@ -412,19 +513,46 @@ impl Drop for UnfinishedCall<'_> {
                 parent_call_id: self.parent_call_id.map(str::to_owned),
                 tool: self.tool.to_owned(),
                 arguments: self.arguments.clone(),
-                status: "error",
+                status: STOPPED_CALL_STATUS,
                 result,
                 admitted_as,
             });
-        let storage = Arc::clone(self.storage);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ticket = ticket;
-                if let Err(error) = storage.create_audit_event(settlement).await {
-                    tracing::warn!(%error, "cannot record the end of an unfinished reply action call");
-                }
-            });
-        }
+        write_settlement(self.storage, ticket, settlement);
+    }
+}
+
+/// Write a call's settlement on its own, keeping the action open until it
+/// is written. Where the write in hand already landed, the settlement's id
+/// is taken and this one is refused.
+fn write_settlement(
+    storage: &Arc<dyn Storage>,
+    ticket: crate::plugin::invocation::SettlementTicket,
+    settlement: NewAuditEvent,
+) {
+    let storage = Arc::clone(storage);
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async move {
+            let _ticket = ticket;
+            if let Err(error) = storage.create_audit_event(settlement).await {
+                tracing::warn!(%error, "cannot record the end of an unfinished reply action call");
+            }
+        });
+    }
+}
+
+/// The status a call of the action that was stopped, or cut short where it
+/// was, is accounted with.
+const STOPPED_CALL_STATUS: &str = "cancelled";
+
+/// A call's status from how its execution ended: a stopped call is
+/// accounted as stopped, not as failed.
+fn call_status(execution: ToolExecution, failed: bool) -> &'static str {
+    if execution.outcome == ToolOutcome::Cancelled {
+        STOPPED_CALL_STATUS
+    } else if failed {
+        "error"
+    } else {
+        "success"
     }
 }
 
@@ -980,6 +1108,9 @@ impl InvocationEffect for QuestionWait {
 /// the answer already given to that call. A location question belongs to
 /// the reply action.
 pub(crate) struct ActionPythonHost {
+    /// The stops of the program's calls in flight, raised when the program
+    /// is stopped.
+    pub stops: crate::tool::nested_tool_runtime::NestedStops,
     pub action: Arc<ReplyAction>,
     pub dispatcher: Arc<swage_tool::dispatch::ToolDispatcher>,
     pub context: crate::tool_executor::GatewayToolContext,
@@ -989,46 +1120,77 @@ pub(crate) struct ActionPythonHost {
 
 #[async_trait::async_trait]
 impl swage_python::NestedToolHost for ActionPythonHost {
+    fn stop_dispatch(&self, answer_by: tokio::time::Instant) {
+        self.stops.stop_all(answer_by);
+    }
+
     async fn dispatch_tool(
         &self,
         tool_name: &str,
         arguments: Value,
     ) -> Result<Value, swage_python::worker_protocol::WorkerToolError> {
+        let arguments = &arguments;
         self.action
-            .call(
+            .call_keeping_result(
                 &self.storage,
                 Some(&self.parent_call_id),
                 tool_name,
-                &arguments,
-                |call_id, admission| async {
-                    let Some(state) = self.context.app_state() else {
-                        return Err(HostCallFailure {
-                            name: "HostUnavailableError".into(),
-                            message: format!(
-                                "'{tool_name}' was not run: the conversation's questions cannot be reached"
-                            ),
-                        }
-                        .into());
+                arguments,
+                |call_id, admission, stop| async move {
+                    let dispatch = async {
+                        let Some(state) = self.context.app_state() else {
+                            return Err(HostCallFailure {
+                                name: "HostUnavailableError".into(),
+                                message: format!(
+                                    "'{tool_name}' was not run: the conversation's questions cannot be reached"
+                                ),
+                            }
+                            .into());
+                        };
+                        self.action
+                            .dispatch_asking(
+                                state,
+                                &self.dispatcher,
+                                self.context
+                                    .clone()
+                                    .with_call_id(call_id)
+                                    .with_call_admission(admission)
+                                    .with_call_stop(stop.clone()),
+                                tool_name,
+                                arguments.clone(),
+                                Some(&self.parent_call_id),
+                            )
+                            .await
                     };
-                    self.action
-                        .dispatch_asking(
-                            state,
-                            &self.dispatcher,
-                            self.context
-                                .clone()
-                                .with_call_id(call_id)
-                                .with_call_admission(admission),
-                            tool_name,
-                            arguments.clone(),
-                            Some(&self.parent_call_id),
-                        )
-                        .await
+                    let stopped = |message: String, execution| {
+                        Err(DispatchFailure {
+                            failure: HostCallFailure {
+                                name: "InterruptedError".into(),
+                                message,
+                            },
+                            execution,
+                        })
+                    };
+                    match self.stops.run(&stop, dispatch).await {
+                        NestedRun::Ran(dispatched) => dispatched,
+                        NestedRun::NotRun => stopped(
+                            format!("'{tool_name}' was not run: the program was stopped first"),
+                            ToolExecution::cancelled(false),
+                        ),
+                        NestedRun::CutOff => stopped(
+                            format!("'{tool_name}' did not finish: the program was stopped"),
+                            stop.reported_cut_off()
+                                .map_or(ToolExecution::cancelled(true), |how_far| {
+                                    how_far.execution()
+                                }),
+                        ),
+                    }
                 },
             )
             .await
-            .map_err(|failure| swage_python::worker_protocol::WorkerToolError {
-                message: failure.message,
-                result: None,
+            .map_err(|failed| swage_python::worker_protocol::WorkerToolError {
+                message: failed.failure.message,
+                result: failed.result,
             })
     }
 }

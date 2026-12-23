@@ -146,15 +146,20 @@ fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest>
     })
 }
 
-/// Column order: id(0), subject(1), session_id(2), topic_id(3),
-/// approval_id(4), created_at(5).
+/// The columns of a remembered answer, in the order
+/// [`row_to_remembered_answer`] reads them.
+const REMEMBERED_ANSWER_COLUMNS: &str =
+    "id, subject, session_id, topic_id, leaves_out, approval_id, created_at";
+
+/// Column order: [`REMEMBERED_ANSWER_COLUMNS`].
 fn row_to_remembered_answer(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRememberedAnswer> {
     let id: String = row.get(0)?;
     let subject_text: String = row.get(1)?;
     let session_id: Option<String> = row.get(2)?;
     let topic_id: Option<String> = row.get(3)?;
-    let approval_id: Option<String> = row.get(4)?;
-    let created_at: String = row.get(5)?;
+    let leaves_out_text: String = row.get(4)?;
+    let approval_id: Option<String> = row.get(5)?;
+    let created_at: String = row.get(6)?;
     let remembered_for = match (session_id, topic_id) {
         (Some(session_id), _) => RememberedFor::Session {
             session_id: parse_uuid(&session_id)?,
@@ -169,6 +174,7 @@ fn row_to_remembered_answer(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredR
         answer: RememberedAnswer {
             subject: parse_typed_json::<QuestionSubject>(&subject_text, 1)?,
             remembered_for,
+            leaves_out: parse_typed_json::<Vec<Uuid>>(&leaves_out_text, 4)?,
         },
         approval_id: approval_id.as_deref().map(parse_uuid).transpose()?,
         created_at: parse_dt(&created_at)?,
@@ -190,24 +196,30 @@ fn store_remembered_answer(
         RememberedFor::Topic { topic_id } => (None, Some(topic_id.to_string())),
         RememberedFor::Everywhere => (None, None),
     };
+    // The identity of an answer includes the work it leaves out, as the
+    // text this writes: the same lineage always serialises the same way.
+    let leaves_out_text = to_json_text(&answer.leaves_out)?;
     conn.execute(
         "INSERT OR IGNORE INTO remembered_answers
-         (id, subject, session_id, topic_id, approval_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+         (id, subject, session_id, topic_id, leaves_out, approval_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             Uuid::new_v4().to_string(),
             &subject_text,
             &session_id,
             &topic_id,
+            &leaves_out_text,
             approval_id.map(|id| id.to_string()),
             Utc::now().to_rfc3339(),
         ],
     )?;
     conn.query_row(
-        "SELECT id, subject, session_id, topic_id, approval_id, created_at
-         FROM remembered_answers
-         WHERE subject = ?1 AND session_id IS ?2 AND topic_id IS ?3",
-        params![&subject_text, &session_id, &topic_id],
+        &format!(
+            "SELECT {REMEMBERED_ANSWER_COLUMNS}
+             FROM remembered_answers
+             WHERE subject = ?1 AND session_id IS ?2 AND topic_id IS ?3 AND leaves_out = ?4"
+        ),
+        params![&subject_text, &session_id, &topic_id, &leaves_out_text],
         row_to_remembered_answer,
     )
 }
@@ -497,14 +509,14 @@ impl ApprovalStore for SqliteStorage {
         place: QuestionPlace,
     ) -> Result<Vec<StoredRememberedAnswer>, StorageError> {
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, subject, session_id, topic_id, approval_id, created_at
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {REMEMBERED_ANSWER_COLUMNS}
                  FROM remembered_answers
                  WHERE session_id = ?1
                     OR topic_id = ?2
                     OR (session_id IS NULL AND topic_id IS NULL)
-                 ORDER BY created_at ASC",
-            )?;
+                 ORDER BY created_at ASC"
+            ))?;
             let rows = stmt.query_map(
                 params![
                     place.session_id.to_string(),
@@ -519,11 +531,11 @@ impl ApprovalStore for SqliteStorage {
 
     async fn every_remembered_answer(&self) -> Result<Vec<StoredRememberedAnswer>, StorageError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, subject, session_id, topic_id, approval_id, created_at
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {REMEMBERED_ANSWER_COLUMNS}
                  FROM remembered_answers
-                 ORDER BY created_at ASC",
-            )?;
+                 ORDER BY created_at ASC"
+            ))?;
             let rows = stmt.query_map([], row_to_remembered_answer)?;
             rows.collect()
         })
@@ -535,8 +547,10 @@ impl ApprovalStore for SqliteStorage {
             let transaction = conn.unchecked_transaction()?;
             let kept = transaction
                 .query_row(
-                    "SELECT id, subject, session_id, topic_id, approval_id, created_at
-                     FROM remembered_answers WHERE id = ?1",
+                    &format!(
+                        "SELECT {REMEMBERED_ANSWER_COLUMNS}
+                         FROM remembered_answers WHERE id = ?1"
+                    ),
                     params![id.to_string()],
                     row_to_remembered_answer,
                 )
@@ -564,6 +578,7 @@ impl ApprovalStore for SqliteStorage {
                         "kind": kept.answer.subject.kind(),
                         "subject": kept.answer.subject,
                         "remembered_for": kept.answer.remembered_for,
+                        "leaves_out": kept.answer.leaves_out,
                     }),
                 },
             )?;
@@ -589,7 +604,7 @@ mod tests {
     use crate::store::{ApprovalStore, AuditStore, SessionStore, TopicStore};
     use swage_core::ApprovalTimeoutPolicy;
     use swage_protocol::client::question::{
-        AnswerScope, LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer,
+        AnswerScope, AskingWork, LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer,
         RememberedFor,
     };
 
@@ -1073,14 +1088,94 @@ mod tests {
             kept[0].answer.remembered_for,
             RememberedFor::Topic { topic_id }
         );
-        assert!(kept[0].answer.covers(&read_of("/srv/data/in"), &place));
+        assert!(kept[0].answer.leaves_out.is_empty());
+        assert!(
+            kept[0]
+                .answer
+                .covers(&read_of("/srv/data/in"), &place, AskingWork::Unread)
+        );
         assert!(!kept[0].answer.covers(
             &QuestionSubject::Location {
                 path: "/srv/data".to_string(),
                 access: LocationAccess::Write,
             },
-            &place
+            &place,
+            AskingWork::Unread
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_is_kept_with_the_work_it_leaves_out_and_beside_one_that_leaves_none() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (topic_id, session_id) = make_session(&storage, "p").await;
+        let (_, agent_session_id) = make_session(&storage, "q").await;
+        let place = QuestionPlace {
+            session_id,
+            topic_id: Some(topic_id),
+        };
+        let persons =
+            RememberedAnswer::given(read_of("/srv/data"), AnswerScope::Everywhere, &place).unwrap();
+        // A lineage is kept as given: the session above the agent's is one
+        // the store no longer holds.
+        let lineage = vec![agent_session_id, Uuid::new_v4()];
+        let agents = persons.clone().leaving_out(lineage.clone());
+
+        let first = storage.remember_answer(agents.clone(), None).await.unwrap();
+        let again = storage.remember_answer(agents.clone(), None).await.unwrap();
+        assert_eq!(first.id, again.id);
+        assert_eq!(first.answer, agents);
+        let whole = storage
+            .remember_answer(persons.clone(), None)
+            .await
+            .unwrap();
+        assert_ne!(whole.id, first.id);
+
+        let kept = storage.remembered_answers(place).await.unwrap();
+        assert_eq!(kept.len(), 2);
+        let asked_in = |lineage: &[Uuid]| {
+            kept.iter()
+                .filter(|kept| {
+                    kept.answer
+                        .covers(&read_of("/srv/data"), &place, AskingWork::Lineage(lineage))
+                })
+                .map(|kept| kept.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(asked_in(&[session_id]), [first.id, whole.id]);
+        assert_eq!(asked_in(&[Uuid::new_v4(), agent_session_id]), [whole.id]);
+
+        storage.delete_session(agent_session_id).await.unwrap();
+        assert_eq!(
+            storage.forget_answer(first.id).await.unwrap(),
+            Some(agents),
+            "the work left out outlives the agent's session"
+        );
+        let events = storage.list_audit_events().await.unwrap();
+        for kind in ["answer_remembered", "answer_forgotten"] {
+            let event = events
+                .iter()
+                .find(|event| event.event_kind == kind && event.entity_id == first.id.to_string())
+                .unwrap_or_else(|| panic!("an audit event for {kind}"));
+            assert_eq!(
+                event.metadata["leaves_out"],
+                serde_json::json!(lineage),
+                "{kind}"
+            );
+        }
+        let remembered_whole = events
+            .iter()
+            .find(|event| {
+                event.event_kind == "answer_remembered" && event.entity_id == whole.id.to_string()
+            })
+            .expect("an audit event for the person's answer");
+        assert_eq!(
+            remembered_whole.metadata["leaves_out"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            remembered_whole.summary,
+            "answer remembered for every session"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

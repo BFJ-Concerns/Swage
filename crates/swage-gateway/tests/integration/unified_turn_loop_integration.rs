@@ -461,10 +461,7 @@ async fn hook_events_fire_for_gateway_initiated_turns() {
             StreamChunk::Delta {
                 content: "Response".into(),
             },
-            StreamChunk::Usage(swage_core::TokenUsage {
-                input_tokens: 10,
-                output_tokens: 5,
-            }),
+            StreamChunk::Usage(swage_core::TokenUsage::new(10, 5)),
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::Stop),
             },
@@ -530,10 +527,7 @@ async fn streaming_tokens_arrive_through_agent_delegation() {
             StreamChunk::Delta {
                 content: "!".into(),
             },
-            StreamChunk::Usage(swage_core::TokenUsage {
-                input_tokens: 20,
-                output_tokens: 3,
-            }),
+            StreamChunk::Usage(swage_core::TokenUsage::new(20, 3)),
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::Stop),
             },
@@ -601,10 +595,7 @@ async fn multi_round_tool_dispatch_through_unified_path() {
                 StreamChunk::Delta {
                     content: "Echo returned: ping".into(),
                 },
-                StreamChunk::Usage(swage_core::TokenUsage {
-                    input_tokens: 30,
-                    output_tokens: 5,
-                }),
+                StreamChunk::Usage(swage_core::TokenUsage::new(30, 5)),
                 StreamChunk::Done {
                     finish_reason: Some(FinishReason::Stop),
                 },

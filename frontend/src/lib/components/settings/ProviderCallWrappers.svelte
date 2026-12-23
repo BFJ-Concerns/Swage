@@ -10,6 +10,18 @@
   }
 
   let { placement }: Props = $props();
+
+  /** How long an answer is handed on, in the largest whole unit it fills. */
+  function keptFor(seconds: number): string {
+    const units: [number, string][] = [[86_400, "day"], [3_600, "hour"], [60, "minute"]];
+    for (const [size, unit] of units) {
+      if (seconds % size === 0) {
+        const count = seconds / size;
+        return `${count} ${unit}${count === 1 ? "" : "s"}`;
+      }
+    }
+    return `${seconds} second${seconds === 1 ? "" : "s"}`;
+  }
 </script>
 
 <section class="settings-group" aria-label="Around every provider call">
@@ -28,6 +40,16 @@
               <span class="name">{placed.wrapper} · {placed.plugin} · revision {placed.revision}</span>
               {#if placed.problem}
                 <p class="problem" role="alert">Every provider call but a Codex conversation's is stopped: {placed.problem}.</p>
+              {/if}
+              {#if placed.evidence?.length}
+                <div class="evidence">
+                  <span>Before it decides on a call, Swage reads from that provider's address, without your key:</span>
+                  <ul aria-label="What {placed.wrapper} reads from each provider">
+                    {#each placed.evidence as source (source.name)}
+                      <li><code>{source.path}</code> — {source.max_age_seconds === 0 ? "for every call" : `kept for ${keptFor(source.max_age_seconds)}`}</li>
+                    {/each}
+                  </ul>
+                </div>
               {/if}
             </li>
           {/each}
@@ -57,6 +79,14 @@
 
   .problem {
     color: var(--error);
+  }
+
+  .evidence {
+    color: var(--ink-soft);
+  }
+
+  .evidence ul {
+    padding-left: 1.3em;
   }
 
   code {

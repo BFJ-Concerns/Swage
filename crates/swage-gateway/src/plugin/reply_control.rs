@@ -874,6 +874,7 @@ impl ReplyControlHost {
         &self,
         call_id: String,
         admission: swage_tool::admission::Admission,
+        stop: swage_tool::call_stop::CallStop,
         name: &str,
         arguments: &Value,
     ) -> Result<swage_tool::output::ToolOutput, action::DispatchFailure> {
@@ -914,7 +915,8 @@ impl ReplyControlHost {
                     .context
                     .clone()
                     .with_call_id(call_id)
-                    .with_call_admission(admission),
+                    .with_call_admission(admission)
+                    .with_call_stop(stop),
                 name,
                 arguments.clone(),
                 None,
@@ -932,7 +934,7 @@ impl PluginHost for ReplyControlHost {
                 None,
                 name,
                 &arguments,
-                |id, admission| self.dispatch_tool(id, admission, name, &arguments),
+                |id, admission, stop| self.dispatch_tool(id, admission, stop, name, &arguments),
             )
             .await
     }
@@ -1082,7 +1084,7 @@ mod tests {
         F: FnOnce(Arc<SqliteStorage>) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        fixture_with_package(
+        Box::pin(fixture_with_package(
             agent_id,
             config,
             Package {
@@ -1092,7 +1094,7 @@ mod tests {
                 tools: Vec::new(),
             },
             |storage| prepare(Arc::clone(storage)),
-        )
+        ))
         .await
     }
 
@@ -1220,6 +1222,7 @@ mod tests {
                     remembered_for: RememberedFor::Session {
                         session_id: fixture.session_id,
                     },
+                    leaves_out: Vec::new(),
                 },
                 None,
             )
@@ -1275,6 +1278,7 @@ mod tests {
                 scope,
                 reason: None,
             },
+            &[],
         )
         .await
         .expect("the answer is taken");

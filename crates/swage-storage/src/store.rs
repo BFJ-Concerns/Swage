@@ -32,7 +32,7 @@ use crate::model::{
     WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
     WorkspaceAttachment,
 };
-use crate::model::{NewQueuedTurnInput, QueuedTurnInput};
+use crate::model::{NewQueuedTurnInput, PromptCacheObservation, QueuedTurnInput};
 
 // ---------------------------------------------------------------------------
 // Store sub-traits
@@ -374,6 +374,16 @@ pub trait AuditStore: Send + Sync {
         &self,
         filter: AuditEventFilter,
     ) -> Result<Vec<AuditEvent>, StorageError>;
+    /// Keep a provider call's use of its prompt cache.
+    async fn record_prompt_cache_observation(
+        &self,
+        observation: PromptCacheObservation,
+    ) -> Result<(), StorageError>;
+    /// The prompt-cache observations made at or after `since`, oldest first.
+    async fn list_prompt_cache_observations(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<PromptCacheObservation>, StorageError>;
 }
 
 /// Store for durable agent definitions.
@@ -1664,20 +1674,23 @@ pub trait ApprovalStore: Send + Sync {
     /// killed with approvals in flight. Returns the number of rows updated.
     async fn cleanup_orphaned_approvals(&self) -> Result<u64, StorageError>;
 
-    /// Keep an allowing answer the person asked to be remembered, with the
+    /// Keep an allowing answer that was asked to be remembered, with the
     /// question it was given to. This is the one place a remembered answer
-    /// is kept, whatever kind of question it answers. Remembering an answer
-    /// that is already kept returns the kept one.
+    /// is kept, whatever kind of question it answers and whoever gave it.
+    /// Remembering an answer that is already kept returns the kept one; the
+    /// same answer leaving other work out (`RememberedAnswer::leaves_out`)
+    /// is another answer, kept beside it.
     async fn remember_answer(
         &self,
         answer: RememberedAnswer,
         approval_id: Option<Uuid>,
     ) -> Result<StoredRememberedAnswer, StorageError>;
 
-    /// Every remembered answer that applies to a question asked at `place`:
-    /// those remembered for its session, for its topic, and for every
-    /// session. A caller asks each whether it covers the question
-    /// (`RememberedAnswer::covers`).
+    /// Every answer remembered for a question asked at `place`: those
+    /// remembered for its session, for its topic, and for every session,
+    /// whatever work each leaves out. The store cannot tell whose work a
+    /// question is, so a caller asks each answer whether it applies to the
+    /// asking work and covers the question (`RememberedAnswer::covers`).
     async fn remembered_answers(
         &self,
         place: QuestionPlace,
@@ -2842,6 +2855,18 @@ mod tests {
             &self,
             _: AuditEventFilter,
         ) -> Result<Vec<AuditEvent>, StorageError> {
+            unimplemented!()
+        }
+        async fn record_prompt_cache_observation(
+            &self,
+            _: PromptCacheObservation,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn list_prompt_cache_observations(
+            &self,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Vec<PromptCacheObservation>, StorageError> {
             unimplemented!()
         }
     }

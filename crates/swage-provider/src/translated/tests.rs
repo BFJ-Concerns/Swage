@@ -190,10 +190,7 @@ async fn a_turn_round_sends_the_prepared_body_and_streams_the_translated_reply()
     assert_eq!(witness.stop_reason.as_deref(), Some("await_action"));
     assert!(matches!(
         &chunks[5],
-        StreamChunk::Usage(TokenUsage {
-            input_tokens: 12,
-            output_tokens: 5
-        })
+        StreamChunk::Usage(usage) if *usage == TokenUsage::new(12, 5)
     ));
     assert!(matches!(
         &chunks[6],
@@ -637,4 +634,59 @@ fn the_adapter_is_handed_no_mark_of_delivered_material() {
         handed.messages[1].text_content(),
         "The report runs to nine pages."
     );
+}
+
+/// An error from an ordinary, unwrapped call names where the call went
+/// with any key the provider's address carries masked: one that could not
+/// connect, and one whose reply ended before its body.
+#[tokio::test]
+async fn an_ordinary_call_error_names_the_address_with_its_key_masked() {
+    // reqwest leaves an address's user information out of its errors
+    // itself, so the key is carried in the path, where it would show.
+    let key = "sk-notarealkey-12345678";
+    // Nothing listens on the discard port.
+    let unreachable = format!("http://127.0.0.1:9/proxy/{key}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cut_short = format!("http://{}/proxy/{key}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut content_length = 0;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = length.trim().parse::<usize>().unwrap();
+            }
+        }
+        let mut body = vec![0; content_length];
+        reader.read_exact(&mut body).unwrap();
+        // The reply promises more body than it sends before closing.
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 500\r\n\r\n{\"pieces\":")
+            .unwrap();
+    });
+
+    for base_url in [unreachable, cut_short] {
+        let provider = TranslatedProvider::new(
+            ProviderConfig::keyless("engine-a", base_url.clone()),
+            CatalogueTranslator::serving(),
+        );
+        let error = provider
+            .complete(request())
+            .await
+            .expect_err("the call fails");
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains(key), "{base_url}: {shown}");
+        assert!(shown.contains("REDACTED"), "{base_url}: {shown}");
+        assert!(shown.contains("127.0.0.1"), "{base_url}: {shown}");
+    }
+    server.join().unwrap();
 }

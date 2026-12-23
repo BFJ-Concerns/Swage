@@ -99,6 +99,13 @@ pub struct ApprovalDecisionRequest {
     pub reason: Option<String>,
 }
 
+/// The answer a question was settled with.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct ApprovalDecisionResponse {
+    pub approval_id: Uuid,
+    pub decision: approval::ApprovalDecisionValue,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct OperatorGatewaySummary {
@@ -419,6 +426,121 @@ pub struct OperatorUsageResponse {
     pub schedule: Option<UsageAggregate>,
 }
 
+/// How one provider call fared with the prompt cache it could expect: the
+/// earlier requests of its conversation on the same provider and model are
+/// what it could read from the cache, as far as it opens the way one of
+/// them did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCacheVerdict {
+    /// The cache served it: where it extends an earlier request of its
+    /// conversation, all but a little of that request's input.
+    Served,
+    /// It extended an earlier request of its conversation and the cache
+    /// served some of that request's input, but well short of all of it.
+    PartlyServed,
+    /// It extended an earlier request the provider had cached, within that
+    /// cache's lifetime where the provider said what it was, and the cache
+    /// served none of it.
+    Missed,
+    /// It extended an earlier request the provider had cached, after the
+    /// lifetime that cache was last written or read for had run out, and
+    /// the cache served none of it.
+    Lapsed,
+    /// It shared most with an earlier request the provider had cached, or
+    /// may have, but did not extend it: their openings differ at the part
+    /// `changed_at` names, and the cache could serve no more than the
+    /// part before it.
+    Changed,
+    /// The cache served none of it and no earlier request is known to have
+    /// left anything to read: it is its conversation's first on this
+    /// provider and model since the gateway started, outside a
+    /// conversation, its request was not seen, or it follows only requests
+    /// the provider did not cache or said nothing of.
+    NothingToRead,
+    /// The provider said nothing of its cache for this call.
+    Unreported,
+}
+
+/// `GET /api/operator/prompt-cache`: the record of prompt-cache use by
+/// provider and model over the last `days` days (30 unless given).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct PromptCacheRecordQuery {
+    pub days: Option<u32>,
+}
+
+/// How often an opening changed at one part of a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct PromptCacheChange {
+    /// The first part that differed: `tools`, `system`, `settings` (the
+    /// request's other fields, such as its model's thinking or effort) or
+    /// `message <n>`, counting from 0.
+    pub changed_at: String,
+    #[ts(type = "number")]
+    pub calls: u64,
+}
+
+/// One provider and model's record of prompt-cache use.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct PromptCacheModelRecord {
+    pub provider_id: String,
+    pub model: String,
+    /// Calls judged, whether or not their provider reported their usage.
+    #[ts(type = "number")]
+    pub calls: u64,
+    /// Every input token the calls that reported their usage sent, cached
+    /// or not.
+    #[ts(type = "number")]
+    pub input_tokens: u64,
+    /// Of `input_tokens`, those the cache served, which the provider
+    /// charges at its cached rate rather than its full one.
+    #[ts(type = "number")]
+    pub cache_read_tokens: u64,
+    /// Of `input_tokens`, those written to the cache.
+    #[ts(type = "number")]
+    pub cache_write_tokens: u64,
+    /// Of the writes, those kept for the longer, dearer of the two
+    /// lifetimes the provider sells (Anthropic's hour, OpenAI's twelve
+    /// hours).
+    #[ts(type = "number")]
+    pub cache_write_long_tokens: u64,
+    /// The calls of each verdict.
+    pub verdicts: Vec<PromptCacheVerdictCount>,
+    /// Where the openings of the `changed` calls first differed, most
+    /// frequent first.
+    pub changes: Vec<PromptCacheChange>,
+    /// The longest wait, since the cache an extended request left was last
+    /// written or read, after which it still served a call: a floor for
+    /// how long it lasts as this installation reaches it.
+    #[ts(optional, type = "number | null")]
+    pub longest_wait_served_seconds: Option<u64>,
+    /// The shortest wait, since the cache an extended request left was last
+    /// written or read and within any lifetime the provider stated, after
+    /// which it served a call nothing.
+    #[ts(optional, type = "number | null")]
+    pub shortest_wait_missed_seconds: Option<u64>,
+    /// The lifetime the provider said its latest writes got, where it says.
+    #[ts(optional, type = "number | null")]
+    pub stated_lifetime_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct PromptCacheVerdictCount {
+    pub verdict: PromptCacheVerdict,
+    #[ts(type = "number")]
+    pub calls: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct PromptCacheRecordResponse {
+    /// The record's start: calls since then are counted.
+    pub since: DateTime<Utc>,
+    pub models: Vec<PromptCacheModelRecord>,
+}
+
 /// One event of the local audit record, as recorded.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
@@ -647,6 +769,7 @@ pub struct HostingSurface {
     presence: PresenceSnapshotResponse,
     approvals: ApprovalListResponse,
     approval_decision: ApprovalDecisionRequest,
+    approval_decision_response: ApprovalDecisionResponse,
     operator_overview: OperatorOverviewResponse,
     operator_history: OperatorHistoryResponse,
     run_list_query: RunListQuery,
@@ -654,6 +777,8 @@ pub struct HostingSurface {
     run_detail: RunDetailResponse,
     operator_usage_query: OperatorUsageQuery,
     operator_usage: OperatorUsageResponse,
+    prompt_cache_query: PromptCacheRecordQuery,
+    prompt_cache_record: PromptCacheRecordResponse,
     audit_events: AuditEventListResponse,
     agent_definition_scope: AgentDefinitionScopeQuery,
     agent_definition_list: AgentDefinitionListResponse,

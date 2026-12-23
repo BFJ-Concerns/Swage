@@ -1835,9 +1835,13 @@ async fn parent_cancellation_wins_over_a_configured_agent_call_timeout() {
         .await
         .expect("launch cancellable workflow run");
     wait_for_provider_requests(&provider, 1).await;
-    let Json(cancel_requested) = cancel_run(State(state.clone()), Path(run.id))
-        .await
-        .expect("cancel running workflow");
+    let Json(cancel_requested) = cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(run.id),
+    )
+    .await
+    .expect("cancel running workflow");
     assert_eq!(cancel_requested.id, run.id);
     wait_for_terminal(&state, run.id).await;
 
@@ -2500,10 +2504,7 @@ async fn declared_fallback_model_retries_only_before_output_and_records_the_serv
 async fn declared_fallback_reports_spend_from_both_attempts() {
     let (state, storage, _provider, topic_id) = fallback_test_state(vec![
         vec![
-            swage_core::StreamChunk::Usage(swage_core::TokenUsage {
-                input_tokens: 3,
-                output_tokens: 0,
-            }),
+            swage_core::StreamChunk::Usage(swage_core::TokenUsage::new(3, 0)),
             swage_core::StreamChunk::Error {
                 message: "primary refused".into(),
             },
@@ -4058,10 +4059,7 @@ async fn a_call_in_a_scope_with_every_model_switched_off_reaches_no_provider() {
 async fn fallback_uses_its_own_closing_allowance_and_preserves_a_refused_calls_failure() {
     let failed = |tokens, message: &str| {
         vec![
-            swage_core::StreamChunk::Usage(swage_core::TokenUsage {
-                input_tokens: tokens,
-                output_tokens: 0,
-            }),
+            swage_core::StreamChunk::Usage(swage_core::TokenUsage::new(tokens, 0)),
             swage_core::StreamChunk::Error {
                 message: message.into(),
             },

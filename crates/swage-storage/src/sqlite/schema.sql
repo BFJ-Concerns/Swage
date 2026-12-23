@@ -326,6 +326,35 @@ CREATE INDEX idx_audit_events_entity
 CREATE INDEX idx_audit_events_created_at
         ON audit_events(created_at);
 
+-- Each provider call's use of its prompt cache: how much of its input the
+-- cache served and wrote, and how it fared with the cache it could expect
+-- from the earlier requests of its conversation on the same provider and
+-- model. `call_id` is the call's `completion` audit event where it has one;
+-- a call a native harness made inside a turn has an id of its own.
+CREATE TABLE prompt_cache_observations (
+    call_id TEXT NOT NULL PRIMARY KEY,
+    observed_at TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    turn_id TEXT,
+    input_tokens INTEGER CHECK (input_tokens >= 0),
+    cache_read_tokens INTEGER CHECK (cache_read_tokens >= 0),
+    cache_write_tokens INTEGER CHECK (cache_write_tokens >= 0),
+    cache_write_long_tokens INTEGER CHECK (cache_write_long_tokens >= 0),
+    verdict TEXT NOT NULL CHECK (verdict IN (
+        'served', 'partly_served', 'missed', 'lapsed', 'changed', 'nothing_to_read',
+        'unreported'
+    )),
+    changed_at TEXT,
+    wait_ms INTEGER CHECK (wait_ms >= 0),
+    expected_tokens INTEGER CHECK (expected_tokens >= 0),
+    stated_lifetime_seconds INTEGER CHECK (stated_lifetime_seconds >= 0)
+);
+
+CREATE INDEX idx_prompt_cache_observations_observed
+        ON prompt_cache_observations(observed_at);
+
 CREATE TABLE audit_payloads (
     digest TEXT NOT NULL PRIMARY KEY,
     base64 TEXT NOT NULL,
@@ -540,20 +569,29 @@ CREATE INDEX idx_turns_parent_turn_id
 -- every session (neither set); the row goes with its session or its topic.
 -- A skill's answer covers its bundle while the bundle's SHA-384, in 96 hex
 -- digits, is the subject's `digest`.
+-- `leaves_out` is the work among those sessions the answer does not apply
+-- to: a JSON array of session ids, the lineage of the agent that gave the
+-- answer in the person's place, that agent's own session first. It is `[]`
+-- for an answer the person gave. The ids are kept as given and outlive
+-- their sessions, so that what a deleted session started is still left
+-- out. The same answer leaving different work out is a different answer,
+-- and each is kept.
 CREATE TABLE remembered_answers (
     id           TEXT NOT NULL PRIMARY KEY,
     subject      TEXT NOT NULL,
     session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE,
     topic_id     TEXT REFERENCES topics(id) ON DELETE CASCADE,
+    leaves_out   TEXT NOT NULL DEFAULT '[]',
     approval_id  TEXT REFERENCES approval_requests(id) ON DELETE SET NULL,
     created_at   TEXT NOT NULL,
     CHECK (session_id IS NULL OR topic_id IS NULL),
+    CHECK (json_type(leaves_out) IS 'array'),
     CHECK (json_extract(subject, '$.kind') IS NOT 'skill'
            OR length(json_extract(subject, '$.digest')) = 96)
 );
 
 CREATE UNIQUE INDEX idx_remembered_answers_identity
-        ON remembered_answers(subject, COALESCE(session_id, ''), COALESCE(topic_id, ''));
+        ON remembered_answers(subject, COALESCE(session_id, ''), COALESCE(topic_id, ''), leaves_out);
 
 CREATE INDEX idx_remembered_answers_session_id ON remembered_answers(session_id);
 
@@ -721,12 +759,16 @@ CREATE TRIGGER trg_remembered_answer_audit
                 WHEN NEW.session_id IS NOT NULL THEN 'this session'
                 WHEN NEW.topic_id IS NOT NULL THEN 'this topic'
                 ELSE 'every session'
+            END || CASE
+                WHEN NEW.leaves_out = '[]' THEN ''
+                ELSE ', leaving out the work of the agent that gave it'
             END,
             json_object(
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
                 'session_id', NEW.session_id,
                 'topic_id', NEW.topic_id,
+                'leaves_out', json(NEW.leaves_out),
                 'remembered_for', json(CASE
                     WHEN NEW.session_id IS NOT NULL THEN json_object('scope', 'session', 'session_id', NEW.session_id)
                     WHEN NEW.topic_id IS NOT NULL THEN json_object('scope', 'topic', 'topic_id', NEW.topic_id)

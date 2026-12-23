@@ -113,6 +113,12 @@
   const selectedModel = $derived(offeredOverride || (followDefault ? "" : modelFallback));
   let modelSessionId = $state<string | null | undefined>(undefined);
   let modelAgentId = $state<string | undefined>(undefined);
+  // The model the open conversation itself is on. When it changes from
+  // anywhere else — another composer, an agent the person allowed — the
+  // conversation's model is the newer choice, and an unsent choice made
+  // here gives way to it.
+  const conversationModel = $derived(sessionId && !followDefault ? selectedModelId : null);
+  let modelConversationModel = $state<string | null | undefined>(undefined);
 
   // The composer's attachments. Images are a draft that travels with the
   // next message. Files, and the text files of a chosen folder, register at
@@ -523,11 +529,15 @@
   }
 
   $effect(() => {
-    if (sessionId !== modelSessionId || (canSelectAgent && selectedAgentId !== modelAgentId)) {
+    const conversationModelChanged = sessionId === modelSessionId
+      && modelConversationModel !== undefined
+      && conversationModel !== modelConversationModel;
+    if (sessionId !== modelSessionId || (canSelectAgent && selectedAgentId !== modelAgentId) || conversationModelChanged) {
       modelOverride = "";
       modelSessionId = sessionId;
       modelAgentId = selectedAgentId;
     }
+    modelConversationModel = conversationModel;
   });
 
   // Why the last Stop did not reach the turn. The turn keeps running, so this
