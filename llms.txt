@@ -8,6 +8,6 @@
 - [Agents and permissions](agent-docs/agents-and-permissions.md): Conversational and API agent-definition authoring, operator guidance (AGENTS.md), tool permissions, approval mechanics, dispatch-bound grant intersection, effort resolution, topic-targeted session creation, context configuration, voice configuration, experimentation controls, and succession compaction
 - [First session](agent-docs/first-session.md): First-session walkthrough — start a session with or without a topic, optionally attach a workspace, choose the agent it runs under
 - [Interfaces and tooling](agent-docs/interfaces-and-tooling.md): Provider setup and credentials, protocol selection, Settings, turn inspection, conversations, surfaces, devices, gateway lifecycle, API reference, voice and tools
-- [Run in a container](agent-docs/run-in-a-container.md)
+- [Run in a container](agent-docs/run-in-a-container.md): Running a gateway in a container — data volume, bind address and published port, client pairing, what the per-turn sandbox needs, and the settings that deny commands where it cannot run
 - [Workflow engine](agent-docs/workflow-engine.md): Run lifecycle, journal/replay, budget partitions (including per-route), run detail (dispatch, provider rounds, usage, liveness, worktree completion, termination), terminal account (ending, worker partition, partial results, retention), parking, wake gate, worker sessions, cancellation, failure handover, and carried workflows
 <!-- doc-index:end -->

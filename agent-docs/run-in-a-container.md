@@ -1,3 +1,7 @@
+---
+description: Running a gateway in a container — data volume, bind address and published port, client pairing, what the per-turn sandbox needs, and the settings that deny commands where it cannot run
+---
+
 # Run in a container
 
 | Setting | Value |
