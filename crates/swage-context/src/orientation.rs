@@ -237,7 +237,10 @@ running commands belong to the file and shell tools where you have them.",
 /// The opening settles the names against the definition's own instructions,
 /// which may rely on a tool the session lacks. The closing reads for a
 /// delegated agent as it does for one the operator is talking to: what it
-/// says in its reply reaches the operator through whoever sent the work.
+/// says in its reply reaches the operator through whoever sent the work. It
+/// asks for what every line that lists a tool says, since a tool under
+/// several rules is on a line for each and is given only when all of them
+/// change.
 const TOOLS_NOT_GIVEN_HEADING: &str = "## Tools your definition names that you were not given";
 const TOOLS_NOT_GIVEN_OPENING: &str = "\
 You are running as a saved agent, and its definition names tools for you \
@@ -246,10 +249,11 @@ this request, so you cannot call them, even where your instructions rely on \
 them:";
 const TOOLS_NOT_GIVEN_CLOSING: &str = "\
 Whether you are given one of these tools is the operator's decision, and \
-each line says where it is changed. When the work needs one of them, say in \
-your reply which tool you were not given, why, and where that is changed, so \
-that the operator learns of it: from you where they are in this \
-conversation, and otherwise through whoever sent you this work.";
+the lines say where it is changed. When the work needs one of them, say in \
+your reply which tool you were not given and, from every line that lists \
+it, why and where that is changed, so that the operator learns of it: from \
+you where they are in this conversation, and otherwise through whoever sent \
+you this work.";
 
 /// The section on tools not given, for a definition that names any.
 fn tools_not_given_section(tools: &[ToolWithoutEffect]) -> String {

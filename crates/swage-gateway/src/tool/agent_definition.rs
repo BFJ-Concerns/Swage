@@ -261,18 +261,20 @@ async fn without_effect_at_its_scope(
 /// The calling agent reads this having just saved or listed the definition,
 /// and may be about to report the agent as made. The note leaves it nothing
 /// to try: what withholds a tool is the person's to change, and this tool
-/// reaches none of it.
+/// reaches none of it. A name under several rules is on a line for each, so
+/// the note asks for what every line that lists a name says: an agent that
+/// passed on one change would leave the person with a tool still withheld.
 fn without_effect_note(tools: &[ToolWithoutEffect]) -> Option<String> {
     if tools.is_empty() {
         return None;
     }
     Some(format!(
         "As the installation stands, an agent run under this definition is not given these \
-         tools, though the definition names them:\n{}\n\
-         Tell the person which of these names have no effect, why, and where each is \
-         changed, and do not describe the agent as having them. What the installation's \
-         rules or a `config.toml` withhold is the person's to change: no call to `{NAME}` \
-         grants it.",
+         tools, though the definition names them:\n{}\n\n\
+         Tell the person which of these names have no effect and, from every line that \
+         lists a name, why and where that is changed, and do not describe the agent as \
+         having them. What the installation's rules or a `config.toml` withhold is the \
+         person's to change: no call to `{NAME}` grants it.",
         swage_context::tools_without_effect::lines(tools)
     ))
 }
@@ -375,9 +377,10 @@ impl Tool for AgentDefinitionTool {
          agent only where the installation's own tool rules grant it as well, and no call to \
          this tool changes those rules, for the calling agent or for any other. Each \
          definition that `create`, `update` and `list` return carries `tools_without_effect`: \
-         the names in its allow list that give the agent nothing as the installation stands. \
-         Beside a list that is not empty, `tools_without_effect_note` says what leaves each \
-         name without effect, where that is changed, and what to tell the person. \
+         the names in its allow list that give the agent nothing as the installation stands, \
+         each listed once for every rule that has to change before it does. Beside a list \
+         that is not empty, `tools_without_effect_note` says what leaves each name without \
+         effect, where that is changed, and what to tell the person. \
          A `model_id` must \
          be one the gateway's model catalogue configures; a refusal names the configured ids. \
          `light_work` marks the work other agents delegate to this one as light, so that it \
