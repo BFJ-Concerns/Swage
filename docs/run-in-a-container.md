@@ -30,9 +30,13 @@ its agents run stay sandboxed there. It assumes you have a `swage` binary; the
    permission. Install bubblewrap in it, and a set of CA certificates: without
    one the gateway cannot connect to any provider over HTTPS.
 
-5. **Start the gateway and read its report.** At start it says whether this
-   machine can sandbox. If it cannot, go back to step 4, or see
-   [Where the sandbox cannot run](#where-the-sandbox-cannot-run).
+5. **Start the gateway and read what it says of the sandbox.** At start, and in
+   `swage gateway status`, it says so where this machine cannot sandbox
+   commands, or can only in part; it says nothing of the sandbox where all is
+   well. If it cannot, go back to step 4, or see
+   [Where the sandbox cannot run](#where-the-sandbox-cannot-run). For an
+   answer either way, a paired client can ask `GET /api/host/sandbox`, which
+   names no `problem` where the sandbox can run.
 
 6. **Pair each client.** Run `swage gateway pair` inside the container for a
    one-time code and enter it on the client. A browser on the host has to pair
@@ -81,9 +85,8 @@ they run, so a web page or a repository an agent reads could steer them.
 Neither of these takes the place of the denial:
 
 - **A read-only default preset** (`permission_preset = "read_only"`). The
-  person in the conversation, or an agent allowed to change the session's
-  preset, can switch it to **Workspace** without a question, and a topic's own
-  `permission_preset` replaces it.
+  person in the conversation can switch it to **Workspace** without a
+  question, and a topic's own `permission_preset` replaces it.
 - **A review** (`require_approval = ["shell", "python_execute"]`). It pauses a
   call only in a session someone attends. A schedule's or a channel's turn, or
   one that skips questions, runs the call without asking.

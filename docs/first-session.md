@@ -40,9 +40,9 @@ a **Reasoning** entry to read it again. Where there are no calls, open
 **Reasoning** directly. Saved conversations keep these entries too.
 Some providers send only a summary or no readable reasoning at all.
 
-The answer appears as the model writes it, including any
-registered secret it repeats. When the turn ends, the saved answer takes its
-place, with registered secrets masked and any change a hook made.
+The answer appears as the model writes it, including any registered secret
+it repeats. When the turn ends, the saved answer takes its place, with
+registered secrets masked and with any change a hook made.
 
 When the provider names a tool before it finishes writing the arguments,
 open **Preparing** to see the arguments so far and follow them as they
@@ -123,16 +123,16 @@ what happens when multiple workspaces are attached.
 Trust is reversible. **Stop trusting** marks the workspace untrusted without
 removing the attachment: from the next turn the topic's agents get no file
 access to it and its `AGENTS.md` is no longer read. A turn already running
-when you stop trusting it keeps the folder for its file tools until it ends, but its
-sandboxed commands lose it at once. **Trust** on an untrusted row
+when you stop trusting it keeps the folder for its file tools until it ends,
+but its sandboxed commands lose it at once. **Trust** on an untrusted row
 restores the configured access.
 
 **Detach** removes the workspace from the topic entirely, without touching
 the directory. You can detach the workspace sessions are working in: their
 next turns work in the topic's remaining default workspace, or in their
 scratch directory if there is none, and no other attachment becomes the
-default on its own. A turn already working in a folder you detach, or whose
-trust you revoke, has its next sandboxed command refused.
+default on its own. A turn already working in a folder you detach, or stop
+trusting, has its next sandboxed command refused.
 
 ## Choose an agent
 

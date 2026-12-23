@@ -5411,7 +5411,10 @@ ends the action as `interrupted`.
 | Container permissions | Creating user namespaces, which bubblewrap needs and a runtime's default security profile commonly withholds |
 | Installed in the container | `bwrap`, and a CA certificate store, without which no HTTPS connection can be made |
 
-- The gateway reports at start whether the machine can sandbox.
+- `swage gateway start`, the log at start and `swage gateway status` say so
+  where the machine cannot sandbox, the kernel leaves a gap or the SSH agent
+  offered to commands holds no key, and nothing otherwise. `GET /api/host/sandbox` answers either way: `problem` is
+  absent where the sandbox can run, and `limits` lists the gaps.
 - Every client pairs, a browser on the host included: bound to `0.0.0.0` the
   access gate exempts loopback only, and a request through the published port
   arrives from the container's network. Issue a code with
