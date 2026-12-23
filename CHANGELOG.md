@@ -4,12 +4,252 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+## 0.0.8
+
+### Before upgrading
+
+- **llama-swap metadata is no longer read.** Swage ignores a llama-swap
+  listing's `meta.llamaswap` block. A saved listing keeps its answers
+  until the next successful listing read. Before upgrading, check which
+  models get any of the following from that block: their display name,
+  chat availability, token limits, tool use or image input (`name`,
+  `type`, `context`, `output`, `tools`, `input`), or their reasoning
+  support, levels, default, request fields and replay (`reasoning`,
+  `reasoning_levels`, `reasoning_default`, `reasoning_key`,
+  `reasoning_toggle`, `reasoning_replay`). An embedding model identified
+  only by `type` may appear in chat, and a model whose output limit came
+  only from `output` loses that limit. Set what is missing in the model's
+  row in Settings, or use a provider wrapper that writes the answers under
+  `swage` on each listing entry.
+
+- **Calls under a provider wrapper ignore the proxy settings.** A call
+  under a placed wrapper now goes straight to its provider on a connection
+  the gateway opens for that call alone, not through `HTTPS_PROXY` or the
+  other proxy variables. If your machine reaches its providers only
+  through such a proxy, calls under a placed wrapper will fail to connect.
+  If an endpoint can't be reached or its certificate can't be verified,
+  the call now fails before any wrapper is asked, so a wrapper that logs
+  every call no longer sees those calls.
+
+- **Device registration no longer follows redirects.** A device
+  registering with its gateway no longer follows a redirect, matching
+  `swage run`. If the gateway address answers with a redirect (for example
+  a proxy sending `http://` on to `https://`), registration fails and
+  names the status it got. Register the device with the address the
+  redirect leads to.
+
+- **`wss://` links need modern TLS on anything in front of the gateway.**
+  Since 0.0.4, the command line's and devices' WebSocket links use rustls,
+  and they connect only to servers offering TLS 1.2 or 1.3 with an ECDHE
+  or post-quantum key exchange and an AEAD cipher suite. A reverse proxy
+  that offers only DHE or RSA key exchange, only CBC suites, or only TLS
+  1.0/1.1 is refused. The 0.0.6 notes wrongly said nothing that connected
+  before would be refused. Check the TLS settings of anything in front of
+  a gateway you reach over `wss://`.
+
+- **Remembered skill answers for changed skills are dropped.** Upgrading
+  drops an answer remembered for a skill whose files have changed since
+  you answered, or whose directory is gone, and records the drop in the
+  audit trail. Swage asks again the next time the skill is used. To keep
+  such an answer, restore the skill's files as they were before you
+  upgrade. Shipped skills are compared with the files this release ships,
+  so a shipped skill that this release changes is asked about again. Skill
+  answers are now kept against a SHA-384 digest of the skill's files (it
+  was SHA-256). If a skill's files can't be read, the gateway does not
+  start and keeps every answer; start it again once the files can be read.
+
+- **Direct upgrades from 0.0.2 or 0.0.3:** keep the configuration and
+  saved model listings beside the store. A queued request's unique model
+  alias is converted to the key it names. A request that matches neither
+  an available key nor a unique alias is refused when the queue drains;
+  choose an offered model and send it again.
+
+### Changed for agents
+
+- The `topic` tool now names its operations (`list_topics`, `update_topic`
+  and so on) instead of `list` and `update`. As a result, any answer
+  remembered for a topic change is asked again the first time. Its listing
+  no longer includes each topic's security checks; agents read those with
+  `security_settings`.
+
+### Agents can change what you can change
+
+- An agent you grant `topic` can create and delete topics; attach, detach,
+  trust and relink a topic's folders; choose the surfaces a topic's new
+  sessions open with; and rename, describe and tag a topic.
+
+- An agent you grant `conversation` can start, branch, stop and delete
+  conversations, remove attached material, switch a conversation to
+  another model and attach reference material.
+
+- An agent you grant `workflow` can read a saved workflow's script, and
+  stop or resume a workflow run.
+
+- An agent you grant `surface` can read and change any conversation's
+  surfaces and the surface library, including editing and deleting notes.
+  Notes it writes are recorded as its own.
+
+- The `schedule` tool can start a run now and list a schedule's runs.
+
+- An agent you grant `turn_graph` can read the turn graph, compare
+  revisions, propose a revision and put an earlier one back into service.
+
+- An agent you grant `conversation_turn` by name can send, edit and
+  resend, ask again, retry, or run a plugin's reply control in another
+  conversation on your behalf.
+
+- An agent you grant `pending_question` by name can answer a question
+  another conversation is waiting on you for, and have the answer
+  remembered. A remembered answer an agent gave never answers that agent's
+  own work; Settings shows this beside the answer.
+
+- An agent granted the new `session_effort` tool (part of the
+  `session-authoring` bundle) can read and change its own session's
+  effort, and tells you first when the change costs the prompt cache.
+  `model_provider` reads and sets whether a change of effort costs a
+  model's prompt cache.
+
+- Each of these does what the matching screen does and is recorded against
+  the session that made it. An agent can't stop or delete its own
+  conversation, or delete the topic it is in. In a session that reviews
+  actions, Swage asks you before an agent attaches or trusts a folder,
+  sends a message, or answers a question.
+
+### Added
+
+- **Change a session's effort mid-conversation** from the composer's
+  Effort menu. The change applies from the next reply and shows wherever
+  the session is open. Where the change would lose the provider's prompt
+  cache (as it does for Claude models wherever they are served), the
+  composer asks first. Settings says, for each model, whether a change
+  costs the cache. The menu offers only what the chosen model takes:
+  Off/On for a model whose reasoning only switches, the model's own levels
+  where it has them, and no menu where the model takes no effort setting.
+
+- **The assistant edits your memory when you ask.** Ask it to remember,
+  correct or forget something; it changes your memory and says which page
+  it changed and how, citing your message. This works only in
+  conversations you opened, not for delegated agents, workflow workers or
+  scheduled runs. The curator still reads each conversation once it falls
+  quiet.
+
+- **Provider wrappers see the connection before a request leaves.** A
+  wrapper is told the peer address and, over TLS, the session's version,
+  group and cipher suite, the peer's certificates, the SHA-384 digest of
+  its public key, and the RFC 9266 channel binding. A wrapper package can
+  declare paths where a provider publishes evidence about itself. The
+  gateway reads each one over the same connection, records the read and
+  passes the answer to the wrapper, so a wrapper can refuse a provider
+  whose attestation is missing, stale or bound to another connection.
+  Settings → Providers lists the paths each placed wrapper has read.
+
+- A wrapper's request handler receives `purpose` (`listing`,
+  `count_tokens`, `round` or `speech`).
+
+- A model listing entry can describe a model in Swage's own terms under
+  `swage`: reasoning request fields, how far earlier reasoning is sent
+  back, and whether an effort change loses the prompt cache. Settings
+  shows the listing's answer.
+
+- `just data-root-algorithms <data root>` names the algorithm of each hash
+  and key Swage keeps in a data root, and fails on any hash other than
+  SHA-384 or SHA-512. Your own keys and certificates under `secrets` are
+  named but never fail the check, and anything it can't read is listed as
+  unread.
+
+- A turn's context view shows how long preparing a long conversation took,
+  for the whole pass and for each model call in it.
+
 ### Fixed
 
-- A plugin keeps what its script holds between calls after a call that
-  succeeded. Now and then a plugin started afresh as a call ended, so a
-  provider wrapper stopped a call it was reading with a message that it
-  had started afresh, and lost what it kept about other calls.
+- A turn now ends, saying what was refused, once the same call with the
+  same arguments has been refused without running as many times as
+  `max_identical_failures` under `[tools]` allows (three by default).
+  Before, such a turn kept going until stopped.
+
+- Models on OpenAI Responses providers can call tools with only the
+  arguments they need. Tools with optional or mutually exclusive
+  arguments, such as the file reader and the surface writer, used to
+  refuse the call.
+
+- Every connection Swage opens now starts with the post-quantum
+  key-exchange offer, even to a server that agreed a classical exchange
+  last time. This covers `swage run`'s link to a gateway and the webhook
+  and Telegram clients.
+
+- A webhook delivery on a machine whose certificate store can't be read
+  now fails with the reason, instead of breaking every later delivery.
+
+- Messages reach the model exactly as typed, including skill commands,
+  indentation and surrounding whitespace. A skill name inside code
+  (inline, fenced or indented blocks, quotes, lists, table cells) stays
+  text. A skill named in a queued message loads in that message's own
+  turn. **Try again** recognises any failed request, including a batch of
+  queued messages. Choosing a skill from the list keeps the word already
+  typed after the slash.
+
+- `file_list` and `file_search`: `./*.rs` matches only the requested
+  directory, `./**` reaches nested folders, results already found are kept
+  (marked as a partial page) when a subtree is unreadable or a deadline
+  hits, and searches run faster.
+
+- Shell and Python calls keep output collected before Stop or a time
+  limit. Python exceptions show what the program printed. Reading an empty
+  file from line one returns empty text.
+
+- The memory curator no longer overwrites a change made to a page while it
+  was working on that page.
+
+- Diagnosing a session that keeps hitting walls reads its history once,
+  shares it among readers by size, and is no longer cut off at 1,024
+  tokens.
+
+- The composer follows a model switched from another window or by an
+  agent. Reasoning and tool folds stay open when a reply finishes. Folded
+  tool groups say which calls didn't run. Live replies and surface cards
+  stay on their own thread and branch. Surface cards show current titles.
+  A failed surface creation keeps your input. The narrow-window layout is
+  fixed.
+
+- Schedules: editing keeps unchanged fields and the original timetable.
+  The page shows changes from other clients and follows runs past a
+  skipped one. Schedules no longer run as the memory curator.
+
+- Activity separates waiting workflows from running work, and a stopped
+  turn no longer reads as running.
+
+- Settings keeps locally refused edits across navigation and warns before
+  a reload discards them. The save notice no longer covers controls.
+  Models kept on for diagnosis are named and stay on when you switch a
+  group of models off. Settings → Plugins shows whether turn functions are
+  on. A model list read gives up after 30 seconds in total, not 30 seconds
+  per page.
+
+- `swage device connect` explains each failed attempt on standard error
+  and stops at once when interrupted. `swage run` names the input or
+  output that failed, and retries a temporary error after a disconnect
+  without resubmitting the prompt.
+
+- `gateway stop` and `gateway restart` explain why the data root couldn't
+  be opened. Restart checks provider placement and the next start's
+  directory first, and ignores unrelated systemd environment values.
+  Startup errors name the file involved.
+
+- Sandboxed agents are told how SSH authentication works, and the gateway
+  warns when the SSH agent has no identities. A read-only sandbox sees the
+  gateway's provider placement.
+
+- A plugin's reply control can read the conversation's active skill files.
+
+- An ended turn always releases its conversation.
+
+### Connections Swage doesn't secure itself
+
+- The desktop app's own connection to its gateway uses Electron's Chromium
+  TLS, which Electron gives no way to configure, so it does not follow
+  Swage's TLS rules. Programs Swage starts (git, the Codex app server, the
+  browser driven by browser tools, and any command an agent or plugin
+  runs) use their own TLS.
 
 ## 0.0.7
 

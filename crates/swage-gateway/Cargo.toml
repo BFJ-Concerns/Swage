@@ -57,7 +57,7 @@ libc = { workspace = true }
 base64 = { workspace = true }
 rand = { workspace = true }
 tokio-util = { workspace = true }
-reqwest = { version = "0.13", features = ["json", "query"] }
+reqwest = { workspace = true }
 encoding_rs = "0.8"
 mime = "0.3"
 url = { workspace = true }
@@ -73,6 +73,7 @@ chromiumoxide = "0.9.1"
 jsonschema = { workspace = true }
 
 [dev-dependencies]
+swage-outbound-tls = { path = "../swage-outbound-tls", features = ["test-fixtures"] }
 swage-tool = { path = "../swage-tool", features = ["test-fixtures"] }
 swage-gateway = { path = ".", features = ["test-fixtures"] }
 swage-agent = { path = "../swage-agent", features = ["test-fixtures"] }

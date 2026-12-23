@@ -57,6 +57,14 @@ fn typescript_bindings_are_regenerated() {
         RequestDecision::export_all(&cfg).expect("export provider call request decision");
         ProviderCallReply::export_all(&cfg).expect("export provider call reply");
         ReplyDecision::export_all(&cfg).expect("export provider call reply decision");
+        // A handler reads an answer's age as a JavaScript number, which
+        // the isolate hands it: a `bigint` binding would tell its author
+        // otherwise.
+        let evidence = std::fs::read_to_string(
+            repo_root().join("frontend/src/lib/protocol/ProviderEvidence.ts"),
+        )
+        .expect("the evidence binding");
+        assert!(evidence.contains("age_seconds: number"), "{evidence}");
     }
     client::runtime_settings::RuntimeSettings::export_all(&cfg).expect("export runtime settings");
     write_settings_controls();

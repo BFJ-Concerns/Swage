@@ -10,6 +10,7 @@ use futures::StreamExt;
 use serde_json::{Value, json};
 use swage_config::{PlacedWrapper, ProviderCallPlacement};
 use swage_core::{ChatMessage, CompletionRequest, ProviderError, Role, StreamChunk};
+use swage_plugin::EvidenceClock;
 use swage_storage::SqliteStorage;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewThread, NewTopic, TurnState};
@@ -20,6 +21,7 @@ use super::{
     REWRITTEN_EVENT, STOPPED_EVENT,
 };
 use crate::state::AppState;
+use uuid::Uuid;
 
 /// Adds `"attested": true` to each request's JSON body under a header of
 /// its own, refuses a request that asks it to, and marks the reply's text.
@@ -143,14 +145,14 @@ async fn a_call_to_an_endpoint_no_connection_reaches_is_not_put_to_its_wrappers(
     assert!(events(&storage, super::ABANDONED_EVENT).await.is_empty());
 }
 
-/// An endpoint that takes sealed requests only, and answers each with a
-/// sealed completion, whole or as an event stream as the request asks.
 /// The address a connection to `base_url` reaches, as a wrapper is told it.
 fn endpoint_address(base_url: &str) -> String {
     let url = reqwest::Url::parse(base_url).unwrap();
     format!("{}:{}", url.host_str().unwrap(), url.port().unwrap())
 }
 
+/// An endpoint that takes sealed requests only, and answers each with a
+/// sealed completion, whole or as an event stream as the request asks.
 async fn spawn_sealed_endpoint(seen: Arc<Mutex<Seen>>) -> String {
     spawn_endpoint(seen, true).await
 }
@@ -224,7 +226,7 @@ fn config(base_url: &str) -> swage_config::ResolvedConfig {
     config
 }
 
-fn placed(plugin: &str, wrapper: &str, revision: u32) -> PlacedWrapper {
+pub(crate) fn placed(plugin: &str, wrapper: &str, revision: u32) -> PlacedWrapper {
     PlacedWrapper {
         plugin: plugin.to_owned(),
         wrapper: wrapper.to_owned(),
@@ -234,10 +236,21 @@ fn placed(plugin: &str, wrapper: &str, revision: u32) -> PlacedWrapper {
 
 /// A gateway with `packages` installed and `placement` placed around its
 /// provider calls, its provider chain built as a settings save builds it.
-async fn gateway(
+pub(crate) async fn gateway(
     base_url: &str,
     packages: &[(&str, &str)],
     placement: Vec<PlacedWrapper>,
+) -> (AppState, Arc<SqliteStorage>) {
+    gateway_telling_ages_by(base_url, packages, placement, EvidenceClock::default()).await
+}
+
+/// [`gateway`], with the ages of the evidence its wrappers are handed told
+/// by `clock`.
+async fn gateway_telling_ages_by(
+    base_url: &str,
+    packages: &[(&str, &str)],
+    placement: Vec<PlacedWrapper>,
+    clock: EvidenceClock,
 ) -> (AppState, Arc<SqliteStorage>) {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let config = config(base_url);
@@ -264,7 +277,8 @@ async fn gateway(
         InstallCallWrapper::for_placement(ProviderCallPlacement {
             wrappers: placement,
         })
-        .expect("a placement"),
+        .expect("a placement")
+        .telling_ages_by(clock),
     );
     let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
     state.replace_provider(crate::startup::create_state_provider(&state, &config, &keys).await);
@@ -1175,25 +1189,24 @@ async fn a_turn_a_shutdown_ends_while_a_wrapper_decides_is_recorded_interrupted(
     assert!(seen.lock().unwrap().requests.is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_calls_records_are_written_in_the_order_they_were_made() {
-    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
-    let invocations = crate::plugin::invocation::PluginInvocations::default();
-    let record = super::CallRecord {
+/// A call's record kept in `storage`, its request leaving on `connection`.
+fn call_record(
+    storage: &Arc<SqliteStorage>,
+    invocations: &crate::plugin::invocation::PluginInvocations,
+    connection: swage_protocol::plugin::provider_call::PeerConnection,
+) -> super::CallRecord {
+    super::CallRecord {
         scope: super::CallScope {
             purpose: swage_protocol::plugin::provider_call::ProviderCallPurpose::Round,
             call_id: uuid::Uuid::new_v4(),
             attempt_id: None,
             provider: "openai".to_owned(),
-            url: "http://127.0.0.1:1/v1/chat/completions".to_owned(),
+            url: format!("http://{}/v1/chat/completions", connection.address),
             session_id: None,
             turn_id: None,
-            connection: swage_protocol::plugin::provider_call::PeerConnection {
-                address: "127.0.0.1:1".to_owned(),
-                tls: None,
-            },
+            connection,
         },
-        storage: Arc::clone(&storage) as Arc<dyn Storage>,
+        storage: Arc::clone(storage) as Arc<dyn Storage>,
         invocations: invocations.clone(),
         _ticket: invocations.account_ticket(),
         admitted_secrets: Arc::default(),
@@ -1202,7 +1215,21 @@ async fn a_calls_records_are_written_in_the_order_they_were_made() {
         evidence_origins: Mutex::new(Vec::new()),
         settled: std::sync::atomic::AtomicBool::new(false),
         last_write: Mutex::new(None),
-    };
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_calls_records_are_written_in_the_order_they_were_made() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let invocations = crate::plugin::invocation::PluginInvocations::default();
+    let record = call_record(
+        &storage,
+        &invocations,
+        swage_protocol::plugin::provider_call::PeerConnection {
+            address: "127.0.0.1:1".to_owned(),
+            tls: None,
+        },
+    );
     let placed = placed("attested-calls", "attested", 1);
     let decided: Vec<_> = (0..40).map(|_| record.of(&placed).admitted(&[])).collect();
     // The first batch's waiter goes away, as a dropped caller's does, and
@@ -1224,6 +1251,82 @@ async fn a_calls_records_are_written_in_the_order_they_were_made() {
         last_admitted <= abandoned[0].created_at,
         "the abandonment was recorded before the call's admissions"
     );
+}
+
+/// A call to a TLS peer stores its session on every record made before
+/// the request leaves, and the peer's key digest on its evidence reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tls_calls_records_store_its_session() {
+    use swage_protocol::plugin::provider_call::{PeerConnection, TlsSession, TlsVersion};
+    let session = TlsSession {
+        version: TlsVersion::Tls13,
+        group: "X25519MLKEM768".to_owned(),
+        cipher_suite: "TLS_AES_256_GCM_SHA384".to_owned(),
+        certificates: vec!["bGVhZg==".to_owned(), "cm9vdA==".to_owned()],
+        public_key_sha384: "ab".repeat(48),
+        exporter: Some("cd".repeat(32)),
+    };
+    let connection = PeerConnection {
+        address: "203.0.113.7:443".to_owned(),
+        tls: Some(session.clone()),
+    };
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let invocations = crate::plugin::invocation::PluginInvocations::default();
+    let record = call_record(&storage, &invocations, connection.clone());
+    let placed = placed("attested-calls", "attested", 1);
+    let declared = swage_plugin::EvidenceDeclaration {
+        name: "report".to_owned(),
+        path: "/attestation/report".to_owned(),
+        max_age_seconds: 0,
+    };
+    let published = swage_provider::Published {
+        status: reqwest::StatusCode::OK,
+        headers: reqwest::header::HeaderMap::new(),
+        body: bytes::Bytes::from_static(b"report"),
+    };
+    let headers = std::collections::BTreeMap::new();
+    let call = record.of(&placed);
+    assert!(
+        record
+            .write(vec![
+                super::evidence::read_event(
+                    &record,
+                    &placed,
+                    &declared,
+                    &connection,
+                    &published,
+                    "00",
+                ),
+                call.admitted(&[]),
+                call.rewritten(None, &headers, &[]),
+                call.stopped(super::StoppedAt::Request, "refused", &[]),
+                call.abandoned(super::StoppedAt::Request, &[]),
+            ])
+            .await
+    );
+
+    let read = events(&storage, super::evidence::EVIDENCE_READ_EVENT).await;
+    assert_eq!(read[0].metadata["peer_address"], "203.0.113.7:443");
+    assert_eq!(
+        read[0].metadata["peer_public_key_sha384"],
+        session.public_key_sha384
+    );
+    let stored = serde_json::to_value(&connection).unwrap();
+    for kind in [
+        ADMITTED_EVENT,
+        REWRITTEN_EVENT,
+        STOPPED_EVENT,
+        super::ABANDONED_EVENT,
+    ] {
+        let recorded = events(&storage, kind).await;
+        assert_eq!(recorded.len(), 1, "{kind}");
+        assert_eq!(recorded[0].metadata["connection"], stored, "{kind}");
+        assert_eq!(
+            recorded[0].metadata["connection"]["tls"]["public_key_sha384"],
+            session.public_key_sha384,
+            "{kind}"
+        );
+    }
 }
 
 /// Rewrites each request's headers alone, setting the provider's key
@@ -1272,6 +1375,13 @@ async fn a_rewrite_the_transport_refuses_is_recorded_with_its_stop() {
     let rewritten = events(&storage, super::PROPOSED_EVENT).await;
     assert_eq!(rewritten.len(), 1, "{rewritten:?}");
     assert!(rewritten[0].metadata["body"].is_null(), "{rewritten:?}");
+    // The refused rewrite keeps what the wrapper was told when it decided.
+    assert!(
+        rewritten[0].metadata["connection"]["address"]
+            .as_str()
+            .is_some_and(|address| address.starts_with("127.0.0.1:")),
+        "{rewritten:?}"
+    );
     let stopped = events(&storage, STOPPED_EVENT).await;
     assert_eq!(stopped.len(), 1, "{stopped:?}");
     assert_eq!(stopped[0].entity_id, "key-setting-calls");
@@ -2391,13 +2501,46 @@ async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_con
     use sha2::Digest as _;
     let seen = Arc::new(Mutex::new(SeenOnConnections::default()));
     let (base_url, endpoint) = spawn_evidence_endpoint(Arc::clone(&seen), false).await;
-    let (state, storage) = gateway(
+    let clock = EvidenceClock::moved_by_hand();
+    let (state, storage) = gateway_telling_ages_by(
         &base_url,
         &[EVIDENCED],
         vec![placed("evidenced-calls", "evidenced", 1)],
+        clock.clone(),
     )
     .await;
+    // The provider has a key, which its requests carry and its evidence
+    // reads do not.
+    const KEY_VARIABLE: &str = "SWAGE_TEST_EVIDENCED_PROVIDER_KEY";
+    const KEY: &str = "sk-evidenced-0123456789abcdef";
+    // SAFETY: the variable is this test's own, read by nothing else.
+    unsafe { std::env::set_var(KEY_VARIABLE, KEY) };
+    let key = state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Evidenced provider key".into(),
+            material_kind: "provider_key".into(),
+            owner_kind: "service".into(),
+            backend_kind: "env".into(),
+            scope_kind: "gateway".into(),
+            scope_id: None,
+            metadata: None,
+            value: None,
+            external_reference: Some(KEY_VARIABLE.into()),
+        })
+        .await
+        .unwrap();
+    let mut keyed = config(&base_url);
+    keyed
+        .providers
+        .entries
+        .get_mut("hosted")
+        .unwrap()
+        .api_key_secret_ref = Some(key.reference);
+    let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
+    state.replace_provider(crate::startup::create_state_provider(&state, &keyed, &keys).await);
 
+    // The second call is made 7 s after the first.
     for _ in 0..2 {
         let whole = state
             .active_provider()
@@ -2405,6 +2548,7 @@ async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_con
             .await
             .expect("the wrapped call completes");
         assert_eq!(whole.content, "hello");
+        clock.move_on(std::time::Duration::from_secs(7));
     }
 
     let requests = std::mem::take(&mut seen.lock().unwrap().requests);
@@ -2432,8 +2576,16 @@ async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_con
                 !headers.contains_key("authorization"),
                 "{path}: {headers:?}"
             );
+            assert!(
+                !headers.values().any(|value| value
+                    .as_bytes()
+                    .windows(KEY.len())
+                    .any(|run| run == KEY.as_bytes())),
+                "{path}: {headers:?}"
+            );
             continue;
         }
+        assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
         assert_eq!(
             headers["x-report"],
             connection.to_string(),
@@ -2444,15 +2596,9 @@ async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_con
         assert_eq!(headers["x-peer"], endpoint.to_string());
         assert_eq!(headers["x-tls"], "null");
     }
+    // The kept answer is handed on as old as the first call's read of it.
     let (.., second_request_headers) = &requests[4];
-    assert!(
-        second_request_headers["x-keys-age"]
-            .to_str()
-            .unwrap()
-            .parse::<u64>()
-            .unwrap()
-            < 300
-    );
+    assert_eq!(second_request_headers["x-keys-age"], "7");
 
     let reads = events(&storage, super::evidence::EVIDENCE_READ_EVENT).await;
     let read: Vec<_> = reads
@@ -2510,6 +2656,130 @@ async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_con
             "call {call}, {name}"
         );
     }
+    // A kept answer handed on says when it was read, not when it was
+    // handed on.
+    let read_at = |call: usize, name: &str| -> chrono::DateTime<chrono::Utc> {
+        decided[call].metadata["evidence"][name]["read_at"]
+            .as_str()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .unwrap_or_else(|| panic!("call {call}, {name}: {:?}", decided[call].metadata))
+            .into()
+    };
+    assert_eq!(read_at(1, "keys"), read_at(0, "keys"));
+    assert!(read_at(1, "report") >= read_at(0, "keys"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_dropped_while_its_evidence_is_read_is_recorded_abandoned() {
+    use axum::extract::Request;
+    // Answers the report and never the keys, and says when the keys are
+    // asked for.
+    let (asked, mut keys_asked) = tokio::sync::watch::channel(false);
+    let endpoint = Router::new().fallback(move |request: Request| {
+        let asked = asked.clone();
+        async move {
+            if request.uri().path() == "/attestation/keys" {
+                asked.send_replace(true);
+                std::future::pending::<()>().await;
+            }
+            "report".to_owned()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let (state, storage) = gateway(
+        &base_url,
+        &[EVIDENCED],
+        vec![placed("evidenced-calls", "evidenced", 1)],
+    )
+    .await;
+
+    let provider = state.active_provider();
+    let call = tokio::spawn(async move { provider.complete(request("hi")).await });
+    keys_asked.wait_for(|asked| *asked).await.unwrap();
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+
+    // The report's read is recorded, and so is how the call it was read
+    // for ended, though the wrapper's handler was never entered.
+    eventually(|| async { !events(&storage, super::ABANDONED_EVENT).await.is_empty() }).await;
+    let reads = events(&storage, super::evidence::EVIDENCE_READ_EVENT).await;
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    let abandoned = events(&storage, super::ABANDONED_EVENT).await;
+    assert_eq!(abandoned.len(), 1, "{abandoned:?}");
+    assert_eq!(abandoned[0].entity_id, "evidenced-calls");
+    assert_eq!(abandoned[0].metadata["stopped_at"], "request");
+    assert_eq!(
+        abandoned[0].metadata["call_id"],
+        reads[0].metadata["call_id"]
+    );
+    assert_eq!(
+        abandoned[0].metadata["connection"]["address"],
+        endpoint_address(&base_url),
+        "it names the connection the request would have left on"
+    );
+    assert!(
+        abandoned[0].metadata.get("evidence").is_none(),
+        "its evidence was never all gathered"
+    );
+    assert!(
+        events(&storage, "plugin_terminated").await.is_empty(),
+        "no handler was running to be ended"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_answers_read_outlives_the_conversation_it_was_read_for() {
+    let seen = Arc::new(Mutex::new(SeenOnConnections::default()));
+    let (base_url, _) = spawn_evidence_endpoint(Arc::clone(&seen), false).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[EVIDENCED],
+        vec![placed("evidenced-calls", "evidenced", 1)],
+    )
+    .await;
+    let topic = storage.general_scope().await.unwrap();
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        sessions.push(storage.create_session(new_session(topic.id)).await.unwrap());
+    }
+    let call_in = |session: Uuid| {
+        let provider = state.active_provider();
+        swage_provider::attribution::COMPLETION_ATTRIBUTION.scope(
+            swage_provider::attribution::CompletionAttribution {
+                session_id: session,
+                turn_id: None,
+            },
+            async move { provider.complete(request("hi")).await },
+        )
+    };
+
+    call_in(sessions[0].id).await.expect("the first call");
+    assert!(storage.delete_session(sessions[0].id).await.unwrap());
+    call_in(sessions[1].id).await.expect("the second call");
+
+    // The second conversation's decision was made on the keys the first
+    // conversation's call read, and that read is still on record.
+    let decided = events(&storage, REWRITTEN_EVENT).await;
+    assert_eq!(decided.len(), 1, "the first's went with it: {decided:?}");
+    assert_eq!(decided[0].session_id, Some(sessions[1].id));
+    let keys = &decided[0].metadata["evidence"]["keys"];
+    assert_eq!(keys["kept"], true);
+    let reads = events(&storage, super::evidence::EVIDENCE_READ_EVENT).await;
+    let read = reads
+        .iter()
+        .find(|read| read.id == keys["read_event"].as_str().unwrap())
+        .expect("the read the decision names");
+    assert_eq!(read.metadata["evidence"], "keys");
+    assert_eq!(read.session_id, None);
+    // A source read afresh for every call is the conversation's own.
+    let report = &decided[0].metadata["evidence"]["report"];
+    let report_read = reads
+        .iter()
+        .find(|read| read.id == report["read_event"].as_str().unwrap())
+        .expect("the fresh read");
+    assert_eq!(report_read.session_id, Some(sessions[1].id));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2632,14 +2902,16 @@ const AGED: (&str, &str) = (
 async fn an_answers_age_is_taken_as_the_handler_is_entered_and_an_outlived_one_is_read_again() {
     use axum::extract::Request;
     let reads = Arc::new(Mutex::new(Vec::<String>::new()));
-    let kept_reads = Arc::clone(&reads);
+    let clock = EvidenceClock::moved_by_hand();
+    let (kept_reads, kept_clock) = (Arc::clone(&reads), clock.clone());
     let endpoint = Router::new().fallback(move |request: Request| {
-        let reads = Arc::clone(&kept_reads);
+        let (reads, clock) = (Arc::clone(&kept_reads), kept_clock.clone());
         async move {
             let path = request.uri().path().to_owned();
             reads.lock().unwrap().push(path.clone());
+            // The slow read is one the clock moves on 3 s during.
             if path == "/slow" {
-                tokio::time::sleep(std::time::Duration::from_millis(2_200)).await;
+                clock.move_on(std::time::Duration::from_secs(3));
             }
             path
         }
@@ -2647,7 +2919,13 @@ async fn an_answers_age_is_taken_as_the_handler_is_entered_and_an_outlived_one_i
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
-    let (state, storage) = gateway(&base_url, &[AGED], vec![placed("aged-calls", "aged", 1)]).await;
+    let (state, storage) = gateway_telling_ages_by(
+        &base_url,
+        &[AGED],
+        vec![placed("aged-calls", "aged", 1)],
+        clock,
+    )
+    .await;
 
     let error = state
         .active_provider()
@@ -2666,8 +2944,11 @@ async fn an_answers_age_is_taken_as_the_handler_is_entered_and_an_outlived_one_i
             .and_then(|age| age.parse().ok())
             .unwrap_or_else(|| panic!("{reason}"))
     };
-    assert!(age("fresh") >= 2, "{reason}");
-    assert_eq!((age("kept"), age("slow")), (0, 0), "{reason}");
+    assert_eq!(
+        (age("fresh"), age("kept"), age("slow")),
+        (3, 0, 0),
+        "{reason}"
+    );
     assert_eq!(
         *reads.lock().unwrap(),
         ["/fresh", "/kept", "/slow", "/kept"]
@@ -2680,7 +2961,7 @@ async fn an_answers_age_is_taken_as_the_handler_is_entered_and_an_outlived_one_i
     assert_eq!(recorded, ["fresh", "kept", "slow", "kept"]);
 }
 
-/// Declares a source kept for two seconds, one kept for one, and one read
+/// Declares a source kept for five seconds, one kept for two, and one read
 /// for every call, and refuses every call with the ages it was handed.
 const CASCADED: (&str, &str) = (
     r#"
@@ -2693,11 +2974,11 @@ const CASCADED: (&str, &str) = (
     [[provides.provider_wrappers.evidence]]
     name = "first"
     path = "/first"
-    max_age_seconds = 2
+    max_age_seconds = 5
     [[provides.provider_wrappers.evidence]]
     name = "second"
     path = "/second"
-    max_age_seconds = 1
+    max_age_seconds = 2
     [[provides.provider_wrappers.evidence]]
     name = "third"
     path = "/third"
@@ -2716,14 +2997,21 @@ async fn a_kept_answer_outlived_while_another_is_read_again_is_read_again_too() 
     use std::sync::atomic::{AtomicBool, Ordering};
     let reads = Arc::new(Mutex::new(Vec::<String>::new()));
     let slow = Arc::new(AtomicBool::new(false));
-    let (kept_reads, kept_slow) = (Arc::clone(&reads), Arc::clone(&slow));
+    let clock = EvidenceClock::moved_by_hand();
+    let (kept_reads, kept_slow, kept_clock) =
+        (Arc::clone(&reads), Arc::clone(&slow), clock.clone());
     let endpoint = Router::new().fallback(move |request: Request| {
-        let (reads, slow) = (Arc::clone(&kept_reads), Arc::clone(&kept_slow));
+        let (reads, slow, clock) = (
+            Arc::clone(&kept_reads),
+            Arc::clone(&kept_slow),
+            kept_clock.clone(),
+        );
         async move {
             let path = request.uri().path().to_owned();
             reads.lock().unwrap().push(path.clone());
+            // A slow read is one the clock moves on 3 s during.
             if slow.load(Ordering::SeqCst) && (path == "/second" || path == "/third") {
-                tokio::time::sleep(std::time::Duration::from_millis(1_250)).await;
+                clock.move_on(std::time::Duration::from_secs(3));
             }
             path
         }
@@ -2731,10 +3019,11 @@ async fn a_kept_answer_outlived_while_another_is_read_again_is_read_again_too() 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
-    let (state, _storage) = gateway(
+    let (state, _storage) = gateway_telling_ages_by(
         &base_url,
         &[CASCADED],
         vec![placed("cascaded-calls", "cascaded", 1)],
+        clock,
     )
     .await;
     let reason = |error: ProviderError| -> String {
@@ -2756,9 +3045,10 @@ async fn a_kept_answer_outlived_while_another_is_read_again_is_read_again_too() 
     reads.lock().unwrap().clear();
     slow.store(true, Ordering::SeqCst);
 
-    // The second is handed both kept, then reads `third` for 1.25 s, which
-    // outlives `second`; reading `second` again for 1.25 s outlives
-    // `first`, which is checked before `second` and is read again too.
+    // The second is handed both kept, then reads `third` for 3 s, which
+    // outlives `second`'s 2 s and not `first`'s 5 s; reading `second` again
+    // for 3 s more outlives `first`, which is checked before `second` and is
+    // read again too. The clock moves only as the reads move it.
     let reason = reason(
         state
             .active_provider()
@@ -2777,8 +3067,8 @@ async fn a_kept_answer_outlived_while_another_is_read_again_is_read_again_too() 
     assert_eq!((age("first"), age("second")), (0, 0), "{reason}");
 }
 
-/// Declares two sources kept for a second and one read for every call, and
-/// refuses every call with the ages it was handed.
+/// Declares two sources kept for two seconds and one read for every call,
+/// and refuses every call with the ages it was handed.
 const OUTRUN: (&str, &str) = (
     r#"
     name = "outrun-calls"
@@ -2790,11 +3080,11 @@ const OUTRUN: (&str, &str) = (
     [[provides.provider_wrappers.evidence]]
     name = "one"
     path = "/one"
-    max_age_seconds = 1
+    max_age_seconds = 2
     [[provides.provider_wrappers.evidence]]
     name = "two"
     path = "/two"
-    max_age_seconds = 1
+    max_age_seconds = 2
     [[provides.provider_wrappers.evidence]]
     name = "every"
     path = "/every"
@@ -2813,25 +3103,35 @@ async fn answers_whose_reads_outrun_their_ages_are_read_again_once_and_handed_on
     use std::sync::atomic::{AtomicBool, Ordering};
     let reads = Arc::new(Mutex::new(Vec::<String>::new()));
     let slow = Arc::new(AtomicBool::new(false));
-    let (kept_reads, kept_slow) = (Arc::clone(&reads), Arc::clone(&slow));
+    let clock = EvidenceClock::moved_by_hand();
+    let (kept_reads, kept_slow, kept_clock) =
+        (Arc::clone(&reads), Arc::clone(&slow), clock.clone());
     let endpoint = Router::new().fallback(move |request: Request| {
-        let (reads, slow) = (Arc::clone(&kept_reads), Arc::clone(&kept_slow));
+        let (reads, slow, clock) = (
+            Arc::clone(&kept_reads),
+            Arc::clone(&kept_slow),
+            kept_clock.clone(),
+        );
         async move {
             let path = request.uri().path().to_owned();
             reads.lock().unwrap().push(path.clone());
+            // A slow read is one the clock moves on 3 s during.
             if slow.load(Ordering::SeqCst) {
-                tokio::time::sleep(std::time::Duration::from_millis(1_250)).await;
+                clock.move_on(std::time::Duration::from_secs(3));
             }
-            path
+            // Each read answers otherwise, so a record can name which.
+            let count = reads.lock().unwrap().len();
+            format!("{path}#{count}")
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
-    let (state, _storage) = gateway(
+    let (state, storage) = gateway_telling_ages_by(
         &base_url,
         &[OUTRUN],
         vec![placed("outrun-calls", "outrun", 1)],
+        clock,
     )
     .await;
     let refused = || async {
@@ -2850,9 +3150,10 @@ async fn answers_whose_reads_outrun_their_ages_are_read_again_once_and_handed_on
     reads.lock().unwrap().clear();
     slow.store(true, Ordering::SeqCst);
 
-    // Every read now takes longer than either kept answer's second, so each
-    // read again outlives the other. Each is read again once, and the one
-    // read first is handed on with the age the second's read gave it.
+    // Every read now takes 3 s, a second longer than either kept answer's
+    // two, so each read again outlives the other. Each is read again once,
+    // and the one read first is handed on with the age the second's read
+    // gave it, 3 s.
     let reason = refused().await;
     assert_eq!(*reads.lock().unwrap(), ["/every", "/one", "/two"]);
     let age = |name: &str| -> u64 {
@@ -2862,5 +3163,221 @@ async fn answers_whose_reads_outrun_their_ages_are_read_again_once_and_handed_on
             .and_then(|age| age.parse().ok())
             .unwrap_or_else(|| panic!("{reason}"))
     };
-    assert_eq!((age("one"), age("two")), (1, 0), "{reason}");
+    assert_eq!((age("one"), age("two")), (3, 0), "{reason}");
+    // The refusal names the reads made again, not the kept ones they
+    // replaced.
+    let read = events(&storage, super::evidence::EVIDENCE_READ_EVENT).await;
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    let evidence = &stopped.last().unwrap().metadata["evidence"];
+    for name in ["one", "two"] {
+        let latest = read
+            .iter()
+            .rfind(|event| event.metadata["evidence"] == name)
+            .unwrap();
+        let first = read
+            .iter()
+            .find(|event| event.metadata["evidence"] == name)
+            .unwrap();
+        assert_ne!(latest.metadata["sha384"], first.metadata["sha384"]);
+        assert_eq!(evidence[name]["read_event"], latest.id.as_str(), "{name}");
+        assert_eq!(
+            evidence[name]["sha384"], latest.metadata["sha384"],
+            "{name}"
+        );
+        assert_eq!(evidence[name]["kept"], false, "{name}");
+    }
+}
+
+/// A wrapper that keeps one source named `report`, read from `path`, and
+/// passes the answer it was handed on in header `header`.
+fn reporting(plugin: &str, wrapper: &str, path: &str, header: &str) -> (String, String) {
+    (
+        format!(
+            r#"
+    name = "{plugin}"
+    version = "1"
+    description = "Passes on what the provider publishes."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "{wrapper}"
+    [[provides.provider_wrappers.evidence]]
+    name = "report"
+    path = "{path}"
+    max_age_seconds = 300
+    "#
+        ),
+        format!(
+            r#"swage.provide.providerWrapper("{wrapper}", {{
+        request(call) {{
+            return {{ action: "rewrite", headers: {{ "{header}": call.evidence.report.body.text }} }};
+        }},
+    }});"#
+        ),
+    )
+}
+
+/// Two placed wrappers that declare a source by the same name, read from
+/// different paths, are each handed and recorded against their own read,
+/// on the call that read it and on the next that keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_placed_wrapper_is_handed_and_recorded_against_its_own_reads() {
+    let seen = Arc::new(Mutex::new(SeenOnConnections::default()));
+    let (base_url, _) = spawn_evidence_endpoint(Arc::clone(&seen), false).await;
+    let outer = reporting("outer-calls", "outer", "/attestation/keys", "x-outer");
+    let inner = reporting(
+        "inner-calls",
+        "inner",
+        "/attestation/report?fresh=1",
+        "x-inner",
+    );
+    let (state, storage) = gateway(
+        &base_url,
+        &[(&outer.0, &outer.1), (&inner.0, &inner.1)],
+        vec![
+            placed("outer-calls", "outer", 1),
+            placed("inner-calls", "inner", 1),
+        ],
+    )
+    .await;
+    for _ in 0..2 {
+        state
+            .active_provider()
+            .complete(request("hi"))
+            .await
+            .expect("the wrapped call completes");
+    }
+
+    let requests = std::mem::take(&mut seen.lock().unwrap().requests);
+    let paths: Vec<_> = requests.iter().map(|(path, ..)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/attestation/keys",
+            "/attestation/report?fresh=1",
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+        ],
+        "each source is read once and kept for the next call"
+    );
+    let (_, first_connection, _) = &requests[0];
+    for (_, _, headers) in &requests[2..] {
+        assert_eq!(headers["x-outer"], format!("keys-for-{first_connection}"));
+        assert_eq!(headers["x-inner"], first_connection.to_string());
+    }
+
+    let reads = events(&storage, super::evidence::EVIDENCE_READ_EVENT).await;
+    let read_by = |plugin: &str| {
+        let read = reads
+            .iter()
+            .find(|event| event.entity_id == plugin)
+            .unwrap_or_else(|| panic!("{plugin}: {reads:?}"));
+        (read.id.clone(), read.metadata["path"].clone())
+    };
+    let (outer_read, outer_path) = read_by("outer-calls");
+    let (inner_read, inner_path) = read_by("inner-calls");
+    assert_eq!(outer_path, "/attestation/keys");
+    assert_eq!(inner_path, "/attestation/report?fresh=1");
+    let rewritten = events(&storage, REWRITTEN_EVENT).await;
+    assert_eq!(rewritten.len(), 4, "{rewritten:?}");
+    for event in &rewritten {
+        let expected = match event.entity_id.as_str() {
+            "outer-calls" => &outer_read,
+            "inner-calls" => &inner_read,
+            other => panic!("{other}"),
+        };
+        assert_eq!(
+            event.metadata["evidence"]["report"]["read_event"],
+            expected.as_str(),
+            "{event:?}"
+        );
+    }
+}
+
+/// Refuses every call, saying it was handed evidence, once it is.
+const HANDED: (&str, &str) = (
+    r#"
+    name = "handed-calls"
+    version = "1"
+    description = "Refuses every call it is handed evidence for."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "handed"
+    [[provides.provider_wrappers.evidence]]
+    name = "report"
+    path = "/attestation/report?fresh=1"
+    "#,
+    r#"swage.provide.providerWrapper("handed", {
+        request(call) {
+            return { action: "veto", reason: `handed ${call.evidence.report.body.text}` };
+        },
+    });"#,
+);
+
+/// An answer whose read could not be recorded reaches no wrapper: the
+/// read is recorded before its answer is handed on, and the call is
+/// stopped unsent where it cannot be.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_whose_read_is_not_recorded_reaches_no_wrapper() {
+    let seen = Arc::new(Mutex::new(SeenOnConnections::default()));
+    let (base_url, _) = spawn_evidence_endpoint(Arc::clone(&seen), false).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[HANDED],
+        vec![placed("handed-calls", "handed", 1)],
+    )
+    .await;
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER refuse_evidence_read BEFORE INSERT ON audit_events
+                 WHEN NEW.event_kind = 'provider_evidence_read'
+                 BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;",
+            )
+        })
+        .await
+        .unwrap();
+
+    let error = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("stopped");
+    let ProviderError::CallStopped { reason, sent, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert!(!sent);
+    assert!(reason.contains("could not be recorded"), "{reason}");
+    assert!(
+        !reason.contains("handed"),
+        "the wrapper was handed it: {reason}"
+    );
+    let paths: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .map(|(path, ..)| path.clone())
+        .collect();
+    assert_eq!(
+        paths,
+        ["/attestation/report?fresh=1"],
+        "the request never went"
+    );
+    assert!(
+        events(&storage, super::evidence::EVIDENCE_READ_EVENT)
+            .await
+            .is_empty()
+    );
+
+    // With the record kept, the same call reaches the wrapper.
+    storage
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_evidence_read"))
+        .await
+        .unwrap();
+    let error = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("refused");
+    assert!(error.to_string().contains("handed"), "{error}");
 }

@@ -145,42 +145,56 @@ impl DeviceConnection {
         };
         let connector = swage_outbound_tls::websocket_connector(&PeerTrust::for_address(&url))
             .map_err(|error| failed(error.to_string()))?;
-        // No WebSocket settings of the caller's and Nagle's algorithm left
-        // on, as `connect_async` opens one.
-        let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
-            url.as_str(),
-            None,
-            false,
-            Some(connector),
-        )
-        .await
-        .map_err(|error| failed(error.to_string()))?;
-        let (mut sink, mut stream) = socket.split();
-
-        send_frame(
-            &mut sink,
-            &DeviceFrame::Hello {
-                device_id: self.device_id.clone(),
-                shared_token: self.shared_token.clone(),
-                label: self.label.clone(),
-                capabilities: self.capabilities(),
-            },
-        )
-        .await?;
-
-        let heartbeat_interval_secs = match next_gateway_frame(&mut stream).await? {
-            Some(GatewayFrame::Welcome {
-                heartbeat_interval_secs,
-                ..
-            }) => heartbeat_interval_secs,
-            Some(GatewayFrame::Rejected { message }) => return Err(DeviceError::Rejected(message)),
-            Some(other) => {
-                return Err(DeviceError::Protocol(format!(
-                    "expected a welcome, received {}",
-                    frame_kind(&other)
-                )));
-            }
-            None => return Ok(ConnectionEnd::Closed),
+        // Dialling and the greeting give way to a shutdown as soon as it
+        // fires, as serving the connection does: a gateway that accepts the
+        // connection and never welcomes the device holds nothing up.
+        let greeted = async {
+            // No WebSocket settings of the caller's and Nagle's algorithm
+            // left on, as `connect_async` opens one.
+            let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
+                url.as_str(),
+                None,
+                false,
+                Some(connector),
+            )
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+            let (mut sink, mut stream) = socket.split();
+            send_frame(
+                &mut sink,
+                &DeviceFrame::Hello {
+                    device_id: self.device_id.clone(),
+                    shared_token: self.shared_token.clone(),
+                    label: self.label.clone(),
+                    capabilities: self.capabilities(),
+                },
+            )
+            .await?;
+            let heartbeat_interval_secs = match next_gateway_frame(&mut stream).await? {
+                Some(GatewayFrame::Welcome {
+                    heartbeat_interval_secs,
+                    ..
+                }) => heartbeat_interval_secs,
+                Some(GatewayFrame::Rejected { message }) => {
+                    return Err(DeviceError::Rejected(message));
+                }
+                Some(other) => {
+                    return Err(DeviceError::Protocol(format!(
+                        "expected a welcome, received {}",
+                        frame_kind(&other)
+                    )));
+                }
+                None => return Ok(None),
+            };
+            Ok(Some((sink, stream, heartbeat_interval_secs)))
+        };
+        let greeted = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Ok(ConnectionEnd::Shutdown),
+            greeted = greeted => greeted?,
+        };
+        let Some((mut sink, mut stream, heartbeat_interval_secs)) = greeted else {
+            return Ok(ConnectionEnd::Closed);
         };
         tracing::info!(device_id = %self.device_id, %url, "device connected");
 
@@ -676,6 +690,74 @@ mod tests {
 
         shutdown.cancel();
         assert_eq!(device_task.await.unwrap().unwrap(), ConnectionEnd::Shutdown);
+    }
+
+    #[tokio::test]
+    async fn registration_follows_no_redirect() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        // Answers every request with a redirect to itself, counting them.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let counted = Arc::clone(&counted);
+                tokio::spawn(async move {
+                    let mut socket = tokio::io::BufReader::new(socket);
+                    let mut line = String::new();
+                    while socket.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        if line.ends_with("\r\n\r\n") || line == "\r\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let reply = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{address}/elsewhere\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = socket.get_mut().write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let refused = DeviceConnection::register(
+            &format!("http://{address}"),
+            &RegisterDeviceRequest {
+                device_id: "device-a".into(),
+                label: None,
+                kind: "remote".into(),
+                shared_token_secret_ref: "secret:device-a".into(),
+                workspace_root: "/".into(),
+                workspace_roots: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("a redirect is not followed")
+        .to_string();
+        assert!(refused.contains("307"), "{refused}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shutdown_while_the_gateway_has_not_welcomed_the_device_ends_the_link() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let workspace = std::env::temp_dir();
+        let connection = connection(format!("http://{address}"), &workspace);
+        let shutdown = CancellationToken::new();
+        let device_task = {
+            let shutdown = shutdown.clone();
+            tokio::spawn(async move { connection.run(shutdown).await })
+        };
+
+        // The gateway takes the hello and says nothing back.
+        let (_socket, _hello) = accept_device(&listener).await;
+        shutdown.cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(5), device_task)
+            .await
+            .expect("the link ends once it is told to")
+            .unwrap();
+        assert!(ended.is_ok(), "{ended:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

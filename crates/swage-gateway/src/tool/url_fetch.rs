@@ -125,16 +125,7 @@ impl Tool for UrlFetchTool {
         let parsed_url = parse_fetch_url(&url, self.name())?;
         ensure_url_target_is_safe(&parsed_url, self.name()).await?;
 
-        let client = swage_provider::http::build_client_for(parsed_url.as_str(), |builder| {
-            builder
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent(concat!(
-                    "Swage/",
-                    env!("CARGO_PKG_VERSION"),
-                    " (url_fetch tool)"
-                ))
-        })
-        .map_err(|message| ToolError::ExecutionFailed {
+        let client = fetch_client(&parsed_url).map_err(|message| ToolError::ExecutionFailed {
             name: self.name().to_owned(),
             message: format!("Failed to build HTTP client: {message}"),
         })?;
@@ -156,6 +147,21 @@ impl Tool for UrlFetchTool {
         }
         Ok(value)
     }
+}
+
+/// The client a fetch of `url` is made with. It follows no redirect
+/// itself: [`UrlFetchTool::fetch_response`] follows each, once the address
+/// it leads to has met the checks the first did.
+fn fetch_client(url: &reqwest::Url) -> Result<reqwest::Client, String> {
+    swage_provider::http::build_client_for(url.as_str(), |builder| {
+        builder
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!(
+                "Swage/",
+                env!("CARGO_PKG_VERSION"),
+                " (url_fetch tool)"
+            ))
+    })
 }
 
 impl UrlFetchTool {
@@ -801,6 +807,31 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("file:///index.html"), "{message}");
         assert_eq!(message.matches("url_fetch").count(), 1, "{message}");
+    }
+
+    #[tokio::test]
+    async fn the_fetch_client_hands_a_redirect_back_unfollowed() {
+        let endpoint = axum::Router::new()
+            .route(
+                "/moved",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "/landed")],
+                    )
+                }),
+            )
+            .route("/landed", axum::routing::get(|| async { "landed" }));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = reqwest::Url::parse(&format!("http://{}/moved", listener.local_addr().unwrap()))
+            .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let response = fetch_client(&url).unwrap().get(url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(response.headers()[reqwest::header::LOCATION], "/landed");
+        server.abort();
     }
 
     #[tokio::test]

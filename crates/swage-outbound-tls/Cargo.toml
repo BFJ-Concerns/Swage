@@ -21,10 +21,9 @@ aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sy
 # release, so a client's peer is verified as it was when reqwest configured
 # its own TLS.
 rustls-platform-verifier = "0.7"
-# `http2` is named here because `http_client_builder` offers a peer HTTP/2:
-# a client built from it must be able to speak what it offered, whichever
-# crate's features it is compiled with.
-reqwest = { workspace = true, features = ["http2"] }
+# `http_client_builder` offers a peer HTTP/2, which the workspace's reqwest
+# is built to speak.
+reqwest = { workspace = true }
 # The feature is the one that compiles tungstenite's rustls connector. The
 # connector is always handed a configuration made here, so tungstenite's own
 # loading of the machine's roots never runs.
