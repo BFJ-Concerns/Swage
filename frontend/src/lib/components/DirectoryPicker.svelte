@@ -91,7 +91,7 @@
 </script>
 
 <div class="directory-field">
-  <button class="btn small" type="button" onclick={() => void open()} {disabled}>Browse folders…</button>
+  <button class="btn small" type="button" aria-label={label && `Browse folders… ${label}`} onclick={() => void open()} {disabled}>Browse folders…</button>
   <input {id} class="input mono" bind:value aria-label={label} {placeholder} {disabled} autocomplete="off" spellcheck="false" />
 </div>
 <dialog bind:this={chooser} class="float" aria-label="Choose a folder">

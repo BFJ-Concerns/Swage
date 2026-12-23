@@ -547,6 +547,8 @@ describe("TopicSettingsPage", () => {
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
     const input = document.querySelector<HTMLInputElement>('input[aria-label="Replacement path for Source"]')!;
+    expect(buttonNamed("Browse folders…", listItemNamed("Source")).getAttribute("aria-label"))
+      .toBe("Browse folders… Replacement path for Source");
     input.value = "/work/absent";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     await flushUi();
