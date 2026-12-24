@@ -5,9 +5,10 @@
 //! every request from beyond loopback for its token — a bearer header, the
 //! `X-Swage-Token` header, the `swage_token` cookie a paired browser carries,
 //! or a `token` query parameter for a WebSocket a browser cannot add headers
-//! to. A request from the gateway's own machine — over loopback, or from the
-//! one address the gateway is bound to — is always admitted: that machine is
-//! where pairing codes are issued and where the CLI runs.
+//! to. A request from the gateway's own machine is always admitted: that
+//! machine is where pairing codes are issued and where the CLI runs. It
+//! comes over loopback, or, where the gateway is bound to one address and so
+//! may not listen on loopback at all, from any address the machine holds.
 //!
 //! The token lives in one file under the data root, generated once when the
 //! gateway first starts without one. A client gets it by redeeming a
@@ -54,6 +55,8 @@ pub const PAIRING_CODE_LIFETIME: Duration = Duration::minutes(10);
 /// How many wrong codes the pairing route takes before it spends every
 /// outstanding code. Issuing a code starts the count again.
 pub const WRONG_PAIRING_CODES_ALLOWED: u32 = 5;
+/// Where the gateway's own machine asks for a pairing code.
+pub const PAIRING_CODES_PATH: &str = "/api/pair/codes";
 /// Routes every client must reach before it is paired: liveness, pairing
 /// itself, and the device link, whose first frame carries the device's
 /// registered shared token and is refused without it — a device client has
@@ -72,10 +75,9 @@ pub struct AccessGate {
     /// Whether the bound address reaches beyond loopback; `false` means the
     /// gate never applies, whatever the mode.
     beyond_loopback: bool,
-    /// The one address the gateway is bound to, when it is a specific one: a
-    /// request arriving from it comes from the gateway's own machine, which
-    /// a binding to a LAN address alone does not reach over loopback.
-    bound_address: Option<IpAddr>,
+    /// Whether the gateway is bound to one specific address, which its own
+    /// machine does not reach over loopback.
+    bound_to_one_address: bool,
     token: Option<String>,
     pairing: Mutex<PairingCodes>,
 }
@@ -93,7 +95,7 @@ impl AccessGate {
     pub fn open() -> Self {
         Self {
             beyond_loopback: false,
-            bound_address: None,
+            bound_to_one_address: false,
             token: None,
             pairing: Mutex::default(),
         }
@@ -106,7 +108,7 @@ impl AccessGate {
         let token = load_or_create_token(&config_root.join(TOKEN_FILE))?;
         Ok(Self {
             beyond_loopback,
-            bound_address: specific_address(host),
+            bound_to_one_address: is_one_address(host),
             token: Some(token),
             pairing: Mutex::default(),
         })
@@ -116,19 +118,29 @@ impl AccessGate {
     pub(crate) fn with_token(host: &str, token: &str) -> Self {
         Self {
             beyond_loopback: !host_is_loopback(host),
-            bound_address: specific_address(host),
+            bound_to_one_address: is_one_address(host),
             token: Some(token.to_owned()),
             pairing: Mutex::default(),
         }
     }
 
-    /// Whether `peer` is the gateway's own machine: loopback, or the one
-    /// address the gateway is bound to. A dual-stack listener reports an IPv4
-    /// peer as IPv4-mapped IPv6 (`::ffff:127.0.0.1`), so the address is
-    /// compared in its canonical form.
+    /// Whether `peer` is the gateway's own machine: loopback, or, for a
+    /// gateway bound to one address, any address the machine holds now. The
+    /// peer is not always the bound address: a rule that rewrites the source
+    /// of what leaves a network, as Docker adds for each bridge, applies to a
+    /// connection from a bridge's address to itself, and the gateway sees it
+    /// come from another of the machine's addresses. No other machine
+    /// completes a connection from an address this one holds.
+    ///
+    /// A gateway bound to every address is reached over loopback, so there
+    /// only loopback is taken. A dual-stack listener reports an IPv4 peer as
+    /// IPv4-mapped IPv6 (`::ffff:127.0.0.1`), so the address is judged in its
+    /// canonical form.
     fn is_own_machine(&self, peer: IpAddr) -> bool {
         let peer = peer.to_canonical();
-        peer.is_loopback() || self.bound_address == Some(peer)
+        peer.is_loopback()
+            || (self.bound_to_one_address
+                && swage_provider::endpoint_reach::is_this_machines_address(peer))
     }
 
     /// Whether the binding reaches beyond loopback at all.
@@ -211,13 +223,17 @@ pub async fn access_gate_middleware(
     if UNGATED_PATHS.contains(&path) {
         return next.run(request).await;
     }
-    if peer_is_local(gate, &request) || gate.admits(presented_token(&request).as_deref()) {
+    if gate.admits(presented_token(&request).as_deref()) || peer_is_local(gate, &request) {
         return next.run(request).await;
     }
     match mode {
+        AccessGateMode::Token if path == PAIRING_CODES_PATH => {
+            ApiError::new(ErrorCode::Unauthorised, codes_are_issued_elsewhere(peer(&request)))
+                .into_response()
+        }
         AccessGateMode::Token => ApiError::new(
             ErrorCode::Unauthorised,
-            "this gateway is bound beyond loopback and admits paired clients only; redeem a pairing code at /api/pair",
+            "this gateway is bound beyond loopback and admits paired clients only; run `swage gateway pair` on the machine the gateway runs on for a one-time code, and redeem it at /api/pair",
         )
         .into_response(),
         AccessGateMode::Warn => {
@@ -244,17 +260,27 @@ pub fn access_status(state: &AppState, request: &Request<Body>) -> AccessStatusR
     }
 }
 
-/// Issue a pairing code — from the gateway's own machine only: loopback, or
-/// the one address the gateway is bound to.
+/// Why a request for a pairing code from `peer` was refused, and where one
+/// comes from.
+fn codes_are_issued_elsewhere(peer: Option<IpAddr>) -> String {
+    let came_from = peer.map_or_else(String::new, |peer| {
+        format!(" This request came from {}.", peer.to_canonical())
+    });
+    format!(
+        "pairing codes are issued to the gateway's own machine only: run `swage gateway pair` on the machine the gateway runs on, inside its container if it runs in one.{came_from}"
+    )
+}
+
+/// Issue a pairing code — from the gateway's own machine only.
 pub fn issue_pairing_code(
     state: &AppState,
     peer: Option<SocketAddr>,
 ) -> Result<PairingCodeResponse, ApiError> {
     let gate = &state.access_gate;
     if !peer.is_some_and(|addr| gate.is_own_machine(addr.ip())) {
-        return Err(ApiError::forbidden(
-            "pairing codes are issued from the gateway's own machine only",
-        ));
+        return Err(ApiError::forbidden(codes_are_issued_elsewhere(
+            peer.map(|addr| addr.ip()),
+        )));
     }
     Ok(state.access_gate.issue_pairing_code())
 }
@@ -277,25 +303,25 @@ pub fn pair_client(state: &AppState, request: PairClientRequest) -> Result<Respo
     Ok(response)
 }
 
-/// The address the gateway is bound to when it is one specific address;
-/// `None` for loopback and for the wildcard addresses.
-fn specific_address(host: &str) -> Option<IpAddr> {
+/// Whether `host` is one specific address, neither loopback nor a wildcard.
+fn is_one_address(host: &str) -> bool {
     let host = host.trim().trim_start_matches('[').trim_end_matches(']');
     host.parse::<IpAddr>()
-        .ok()
         .map(|ip| ip.to_canonical())
-        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
 }
 
-/// Whether a request came from the gateway's own machine: over loopback, or
-/// from the one address the gateway is bound to — a binding to a LAN address
-/// alone does not listen on loopback, and the machine's own requests to it
-/// arrive from that address.
-fn peer_is_local(gate: &AccessGate, request: &Request<Body>) -> bool {
+/// The address a request came from, where its connection is known.
+fn peer(request: &Request<Body>) -> Option<IpAddr> {
     request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .is_some_and(|ConnectInfo(addr)| gate.is_own_machine(addr.ip()))
+        .map(|ConnectInfo(addr)| addr.ip())
+}
+
+/// Whether a request came from the gateway's own machine.
+fn peer_is_local(gate: &AccessGate, request: &Request<Body>) -> bool {
+    peer(request).is_some_and(|peer| gate.is_own_machine(peer))
 }
 
 /// Whether the request opens a WebSocket, the one client that cannot send a
@@ -474,33 +500,45 @@ mod tests {
             &wildcard,
             &request("/api/topics", &[], Some("[::ffff:192.0.2.9]:1"))
         ));
-        let bound = AccessGate::with_token("::ffff:192.168.1.20", "t");
-        assert!(peer_is_local(
-            &bound,
-            &request("/api/topics", &[], Some("192.168.1.20:1"))
-        ));
     }
 
+    /// An address of this machine's that is not loopback, where it has one.
+    fn own_network_address() -> Option<IpAddr> {
+        crate::handlers::gateway::local_interface_addresses()
+            .unwrap()
+            .into_iter()
+            .find(|address| address.is_ipv4() && !address.is_loopback())
+    }
+
+    /// The machine's own connection to the one bound address may arrive from
+    /// another address it holds, as Docker's masquerading makes one to a
+    /// bridge's address do.
     #[test]
-    fn a_peer_at_the_bound_address_is_the_gateways_own_machine() {
-        let gate = AccessGate::with_token("192.168.1.20", "t");
-        assert!(peer_is_local(
-            &gate,
-            &request("/api/topics", &[], Some("127.0.0.1:1"))
-        ));
-        assert!(peer_is_local(
-            &gate,
-            &request("/api/topics", &[], Some("192.168.1.20:1"))
-        ));
-        assert!(!peer_is_local(
-            &gate,
-            &request("/api/topics", &[], Some("192.168.1.30:1"))
-        ));
-        let wildcard = AccessGate::with_token("0.0.0.0", "t");
-        assert!(!peer_is_local(
-            &wildcard,
-            &request("/api/topics", &[], Some("192.168.1.20:1"))
-        ));
+    fn a_gateway_bound_to_one_address_takes_every_address_it_holds_as_its_own_machine() {
+        // An address no machine holds: what the gate is bound to does not
+        // decide whose the peer is.
+        for bound in ["192.0.2.20", "::ffff:192.0.2.20", "[2001:db8::20]"] {
+            let gate = AccessGate::with_token(bound, "t");
+            let from =
+                |peer: String| peer_is_local(&gate, &request("/api/topics", &[], Some(&peer)));
+            assert!(from("127.0.0.1:1".into()), "{bound}");
+            assert!(!from("192.0.2.30:1".into()), "{bound}");
+            assert!(!from("[2001:db8::30]:1".into()), "{bound}");
+            if let Some(own) = own_network_address() {
+                assert!(from(format!("{own}:1")), "{bound} from {own}");
+                assert!(from(format!("[::ffff:{own}]:1")), "{bound} from {own}");
+            }
+        }
+        // Bound to every address the machine has loopback, and its network
+        // address is asked for the token as any other.
+        if let Some(own) = own_network_address() {
+            let wildcard = AccessGate::with_token("0.0.0.0", "t");
+            let peer = format!("{own}:1");
+            assert!(!peer_is_local(
+                &wildcard,
+                &request("/api/topics", &[], Some(&peer))
+            ));
+        }
     }
 
     #[test]

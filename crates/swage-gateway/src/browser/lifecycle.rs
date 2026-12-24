@@ -11,7 +11,7 @@ use swage_core::ToolError;
 use swage_protocol::plugin::PluginProcessStopReason;
 use tokio::sync::Mutex;
 
-use super::{BrowserHost, render::SnapshotPriority};
+use super::{BrowserHost, OwnPort, render::SnapshotPriority};
 
 const SNAPSHOT_PRIORITY_LOCATION: &str = "browser.snapshot_priority";
 const SNAPSHOT_PRIORITIES: &[(&str, SnapshotPriority)] = &[
@@ -42,17 +42,28 @@ impl BrowserConfig {
 pub(crate) struct BrowserRuntime {
     current: Mutex<Option<Arc<BrowserHost>>>,
     storage: Arc<dyn swage_storage::Storage>,
+    own_port: OwnPort,
 }
 
 impl BrowserRuntime {
     pub fn new(launch: BrowserConfig, storage: Arc<dyn swage_storage::Storage>) -> Self {
+        let own_port = OwnPort::default();
         Self {
-            current: Mutex::new(Some(BrowserHost::with_secrets(
+            current: Mutex::new(Some(BrowserHost::for_gateway(
                 launch,
                 storage.registered_secret_values(),
+                own_port.clone(),
             ))),
             storage,
+            own_port,
         }
+    }
+
+    /// The gateway serves `port`: every browser this slot publishes refuses
+    /// it. Called before the first request is served, so before any browser
+    /// starts.
+    pub fn gateway_serves(&self, port: u16) {
+        self.own_port.serve(port);
     }
 
     /// The save owner completes retirement before publishing the new runtime
@@ -73,9 +84,10 @@ impl BrowserRuntime {
                 .stop_all(PluginProcessStopReason::Superseded)
                 .await;
             drop(state);
-            *current = Some(BrowserHost::with_secrets(
+            *current = Some(BrowserHost::for_gateway(
                 launch,
                 self.storage.registered_secret_values(),
+                self.own_port.clone(),
             ));
         }
     }

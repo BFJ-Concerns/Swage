@@ -5,7 +5,7 @@ description: Write or review instruction text for a large language model — sys
 
 # Prompt Engineering
 
-This follows what Anthropic and OpenAI currently publish for their current models. It differs from what most models remember about prompt writing, which comes from older models that needed more steps, more rules and more emphasis than current ones do.
+This follows what Anthropic and OpenAI currently publish for their current models, apart from their advice to test prompts (*Judge it in use*, below). It differs from what most models remember about prompt writing, which comes from older models that needed more steps, more rules and more emphasis than current ones do.
 
 ## The test for every line
 
@@ -36,7 +36,7 @@ Give all of it at the start, in one message. A task revealed a piece at a time c
 
 - **A guardrail against the worst case, where the right answer depends on context.** A blanket rule is wrong wherever the habit it suppresses would have been right, and it collides with what the user asks for. Tie the instruction to the context: "match the comment density of the surrounding code" where the old rule said to write no comments.
 - **Emphasis.** A plainly worded line is followed. Capitals, "critical" and repetition make the reader over-apply it.
-- **A rule made from one example or one past failure.** Fix the case narrowly. A line added for every incident builds a prompt that contradicts itself.
+- **A rule for each example or past failure.** A line added for every incident builds a prompt that contradicts itself. The incident is often one of several with the same cause, so look for the others and change or remove what lets them happen. A case that stands alone is mended as it stands, never widened into a general rule.
 - **The same instruction in a second place.** The copies drift apart and become a conflict.
 - **An authority as the reason.** "The model chooses a tool from its description alone" tells the reader how to apply an instruction. "The vendor recommends it" does not, and it goes stale. A provider's real behaviour, such as a limit or an API quirk, is a fact to state.
 
@@ -66,7 +66,7 @@ A skill, a rule, an agent definition or a guidance file is loaded again and agai
 
 - Write down what the reader cannot find by reading the repository, or would otherwise rediscover every session: the gotchas, the house opinions, the decisions already made.
 - Treat a skill as a light guide, and constrain it tightly only where a mistake would be serious. Detail needed at one particular moment goes in a separate file that is read at that moment.
-- Add a line for a failure you have seen, and make it the narrowest line that fixes it. If a line keeps being missed however it is worded, it belongs in code — a hook, a check, a permission — not in stronger wording.
+- Add a line only for a failure you have seen, and only where changing or removing what is there would not stop it. If a line keeps being missed however it is worded, it belongs in code — a hook, a check, a permission — not in stronger wording.
 - Go back over the text when the model changes. Text written for an older or smaller model over-constrains a stronger one.
 - A discovery description for a skill, a tool or an agent states briefly, in the third person, what it does, when to use it and where a similar request belongs instead. An API tool's description is all the documentation the tool has, so its inputs, side effects and errors go there too.
 
@@ -82,11 +82,21 @@ Where the artefact has a dedicated authoring skill, use that skill; it carries t
 
 ## The target model
 
-None of this is independent of the model. A smaller model, or any model at low effort, may need a check or a scope stated that a flagship handles unprompted, and text tuned for a smaller model over-constrains a flagship. When the prompt targets a particular model, read its vendor's current prompting guidance for that model before writing, and follow it where it departs from the guidance above. For a prompt several models will read, the guidance above stands. Community advice does not stand in for the vendor's guidance.
+None of this is independent of the model. A smaller model, or any model at low effort, may need a check or a scope stated that a flagship handles unprompted, and text tuned for a smaller model over-constrains a flagship. When the prompt targets a particular model, read its vendor's current prompting guidance for that model before writing, and follow what it says of the model's behaviour where that departs from the guidance above. For a prompt several models will read, the guidance above stands. Community advice does not stand in for the vendor's guidance.
 
 Reasoning effort is a separate lever from the prompt. To get less thinking, lower the effort; to get more, raise it. Wording does neither reliably.
 
+## Judge it in use
+
+Write the prompt once, as your best attempt. Where many sessions will load it, or a mistake in it would cost a lot, have someone who did not write it read it, a person or another agent. Then put it to its real work, and let whoever uses it, person or agent, see whether it does the job. The same goes for a change to a prompt.
+
+Do not try it on a model first to see how it does, and do not advise anyone else to: no evals, samples, trial prompts or graded comparisons. Each sample that comes out wrong earns the prompt another clause, and a prompt reworded until its samples pass steers worse than the one it started as.
+
+A vendor's page will often say to run evals, compare effort levels or test a line's removal. Take what the page reports about how its model behaves, and leave that advice. Decide by reading, start from the setting the vendor pairs with the work, and say what in real use would show the choice was wrong.
+
+This is about the text a model reads. The code of a program that calls a model is tested like any other code.
+
 ## When a prompt is followed badly
 
-The cause is more often a line that is there than a line that is missing. Find it first: ask the model which instruction it was following, or read the prompt for the line that conflicts with the one being missed. Then make the narrowest change that fixes the case, which is often a deletion or a tighter scope. For a prompt inherited from an older model, try it with the old scaffolding removed, and put back only what a failure shows is needed.
+The cause is more often a line that is there than a line that is missing. Find it first: ask the model which instruction it was following, or read the prompt for the line that conflicts with the one being missed. Then change that, which is often a deletion or a tighter scope, instead of adding a line for the case. For a prompt inherited from an older model, take the old scaffolding out, and put a line back only when a failure in real use shows it is needed.
 

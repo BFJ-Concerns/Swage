@@ -4,7 +4,6 @@
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use swage_config::RESERVED_WORKFLOW_AGENT_ID;
 use swage_context::working_norms::ModelFamily;
 use swage_core::ToolError;
 use swage_tool::context::ToolContext;
@@ -14,8 +13,9 @@ use crate::{state::AppState, tool::Tool};
 
 pub const MODEL_LIST_TOOL: &str = "model_list";
 
-/// The calling topic's catalogue for a workflow worker with no agent
-/// override, one entry per model id, sorted by id.
+/// The catalogue the session's own names are read in, its agent's layer
+/// included, one entry per model id, sorted by id, with the model the
+/// conversation is on, which work naming none runs on.
 pub(crate) async fn models_for_session(
     state: &AppState,
     session_id: Uuid,
@@ -32,9 +32,8 @@ pub(crate) async fn models_for_session(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("topic {} was not found", session.topic_id))?;
-    let config =
-        crate::turn::load_session_config(state, &topic.location(), RESERVED_WORKFLOW_AGENT_ID)
-            .map_err(|error| error.to_string())?;
+    let config = crate::turn::load_session_config(state, &topic.location(), &session.agent_id)
+        .map_err(|error| error.to_string())?;
     let mut ids = config.models.entries.keys().cloned().collect::<Vec<_>>();
     ids.sort();
     let mut models = Vec::with_capacity(ids.len());
@@ -58,8 +57,21 @@ pub(crate) async fn models_for_session(
         models.push(model);
     }
     let mut listing = json!({ "models": models });
-    if config.models.entries.contains_key(&config.models.default) {
-        listing["default"] = json!(config.models.default);
+    let conversation = crate::turn::conversation_model(state, &session)
+        .await
+        .map_err(|error| error.to_string())?;
+    // A child's handed model is a key of another catalogue, so it is told
+    // apart from a listed one by the name its provider knows it by.
+    if let Some(conversation) = conversation
+        && let crate::turn::ModelStanding::Offered { entry, .. } = &conversation.standing
+    {
+        listing["conversation_model"] = json!({
+            "id": conversation.key,
+            "model": entry.model_id,
+        });
+        if let Some(family) = ModelFamily::from_model_id(&entry.model_id).name() {
+            listing["conversation_model"]["family"] = json!(family);
+        }
     }
     Ok(listing)
 }
@@ -94,9 +106,10 @@ impl Tool for ModelListTool {
          and the same whichever level was asked. A workflow call that gives `minEffort` is \
          refused rather than served below that level; reasoning that is only switched on is \
          served at no level, so a call to such a model that asks for any level but `off` is \
-         refused by every `minEffort` but `off`. `default` is \
-         the id a workflow call runs on when neither the call nor its script's `defaults` \
-         gives a `model`, an `agent` or a `task`. The listing is read from configuration: it \
+         refused by every `minEffort` but `off`. \
+         `conversation_model` is the model this conversation is on, by the same `id`, \
+         `model` and `family`: a workflow call runs on it when neither the call nor its \
+         script's `defaults` gives a `model`, an `agent` or a `task`. The listing is read from configuration: it \
          uses no provider credential, calls no provider and changes nothing, so a listed \
          model can still be unavailable when a call is made. The providers behind these \
          models, each model's default effort and whether its earlier reasoning is sent back \
@@ -296,7 +309,11 @@ model_id = "claude-opus-5"
             .await
             .expect("model listing");
 
-        assert_eq!(listing["default"], "reviewer");
+        assert_eq!(
+            listing["conversation_model"],
+            json!({"id": "author-only", "model": "claude-opus-5", "family": "claude"}),
+            "work naming no model runs on the conversation's model, never the Default"
+        );
         let models = listing["models"].as_array().expect("models");
         let ids = models
             .iter()
@@ -304,8 +321,17 @@ model_id = "claude-opus-5"
             .collect::<Vec<_>>();
         assert_eq!(
             ids,
-            ["doer", "extra-model", "local", "reviewer", "switched"]
+            [
+                "author-only",
+                "doer",
+                "extra-model",
+                "local",
+                "reviewer",
+                "switched"
+            ],
+            "a name the session gives is read in its own agent's catalogue"
         );
+        let models = &models[1..];
         assert_eq!(models[4]["effort_levels"], json!(["off"]));
         assert_eq!(models[4]["effort_switches_reasoning"], true);
         assert!(
