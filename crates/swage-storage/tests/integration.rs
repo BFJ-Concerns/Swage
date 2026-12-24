@@ -258,7 +258,12 @@ async fn cascade_deletion_from_topic() {
     let deleted = TopicStore::delete(&storage, topic_id)
         .await
         .expect("delete topic");
-    assert!(deleted, "topic should exist and be deleted");
+    assert_eq!(
+        deleted,
+        swage_storage::TopicDeletion::Deleted {
+            sessions: vec![session_id]
+        }
+    );
 
     // Verify all children are gone.
     assert!(
