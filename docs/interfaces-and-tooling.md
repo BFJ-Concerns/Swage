@@ -1679,12 +1679,14 @@ the schedule delivers. While the script goes on failing no further message
 is sent until it has worked again.
 
 The script runs with `sh` as a command of the schedule's own agent: in the
-same folder, under the same permissions and in the same sandbox. Nobody is
+same workspace, under the same permissions and in the same sandbox. Nobody is
 there to answer a question, so an agent that has to ask before it runs a
 command cannot run a script, and the run fails saying so. A schedule that
 starts a new session each time and has no workspace gives its script a
-folder of its own, which it keeps from one run to the next. The time limit
-is the one the agent's commands have unless you set another, up to an hour.
+folder of its own, which it keeps from one run to the next. The agent it
+wakes works in another folder, so have the script write out what a file
+holds and not only its name. The time limit is the one the agent's commands
+have unless you set another, up to an hour.
 
 A small model can still check before each run, with or without a script. It
 runs after the script and is shown the opening of what the script wrote. A

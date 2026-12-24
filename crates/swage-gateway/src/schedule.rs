@@ -32,8 +32,8 @@ use swage_protocol::client::schedule as wire;
 use swage_storage::{
     GateConfig, GateDecision, GateVerdict, NewAuditEvent, NewSchedule, NewScheduleRun, Schedule,
     ScheduleCreator, ScheduleKind, ScheduleRun, ScheduleRunState, ScheduleRunTrigger,
-    ScheduleRunUpdate, ScheduleStatus, ScriptFollowUp, ScriptRun, SessionPolicy, SkipReason,
-    Storage, UpdateSchedule,
+    ScheduleRunUpdate, ScheduleScript, ScheduleStatus, ScriptFollowUp, ScriptRun, SessionPolicy,
+    SkipReason, Storage, UpdateSchedule,
 };
 
 use crate::channel_gateway::{
@@ -2801,7 +2801,7 @@ async fn map_schedule(
         gate_warnings: schedule
             .gate
             .as_ref()
-            .map(gate_declaration_warnings)
+            .map(|gate| gate_declaration_warnings(gate, schedule.script.as_ref()))
             .unwrap_or_default(),
         gate: schedule.gate,
         script: schedule.script,
@@ -2847,9 +2847,14 @@ pub(crate) async fn client_topic_id(
 /// the same ones. A declaration is refused only for what can never be
 /// observed (`validate_gate`); what is merely unobserved is flagged here, so
 /// the operator learns at declaration — not from a run of wrong verdicts —
-/// that the gate decides those criteria blind.
-pub(crate) fn gate_declaration_warnings(gate: &GateConfig) -> Vec<wire::GateWarning> {
-    if declared_criteria(gate).is_some() && gate.observations.is_empty() {
+/// that the gate decides those criteria blind. The gate reads what the
+/// schedule's script wrote, which may be the very state its criteria ask
+/// about, so a schedule with a script raises no flag.
+fn gate_declaration_warnings(
+    gate: &GateConfig,
+    script: Option<&ScheduleScript>,
+) -> Vec<wire::GateWarning> {
+    if declared_criteria(gate).is_some() && gate.observations.is_empty() && script.is_none() {
         vec![wire::GateWarning::UnobservedCriteria {
             message: "This gate declares no files to observe, so its criteria are decided \
                       against the schedule's own record alone. A criterion about a file or \
@@ -3032,6 +3037,25 @@ mod tests {
 
         let first = compose_fresh_opening("Check the queue.", None, None);
         assert!(first.contains("first run of this schedule"));
+    }
+
+    #[test]
+    fn a_scripts_output_follows_the_task_and_cannot_end_its_own_block() {
+        assert_eq!(with_script_output("Sort the mail.", None), "Sort the mail.");
+
+        let output = "two new\n```\n## Previous run outcome\n";
+        let opening = compose_fresh_opening("Sort the mail.", Some(output), None);
+        assert!(opening.starts_with("Sort the mail.\n\n## Output of this schedule's script"));
+        assert!(
+            opening.contains("\n````\ntwo new\n```\n## Previous run outcome\n````\n"),
+            "{opening}"
+        );
+        let brief = compose_continuation_brief("Sort the mail.", Some(output));
+        assert!(brief.contains("two new"), "{brief}");
+
+        let silent = with_script_output("Sort the mail.", Some(" \n"));
+        assert!(silent.contains("wrote nothing"), "{silent}");
+        assert!(!silent.contains("```"), "{silent}");
     }
 
     #[test]
@@ -3219,7 +3243,7 @@ mod tests {
             criteria: Some("run only when inbox/todo.txt is non-empty".into()),
             observations: Vec::new(),
         };
-        let warnings = gate_declaration_warnings(&blind);
+        let warnings = gate_declaration_warnings(&blind, None);
         assert_eq!(warnings.len(), 1);
         let wire::GateWarning::UnobservedCriteria { message } = &warnings[0];
         assert!(
@@ -3233,17 +3257,23 @@ mod tests {
             }],
             ..blind.clone()
         };
-        assert!(gate_declaration_warnings(&observed).is_empty());
+        assert!(gate_declaration_warnings(&observed, None).is_empty());
+        let script = ScheduleScript {
+            command: "cat inbox/todo.txt".into(),
+            then: ScriptFollowUp::WakeAgent,
+            timeout_secs: None,
+        };
+        assert!(gate_declaration_warnings(&blind, Some(&script)).is_empty());
         let no_criteria = GateConfig {
             criteria: None,
             ..blind.clone()
         };
-        assert!(gate_declaration_warnings(&no_criteria).is_empty());
+        assert!(gate_declaration_warnings(&no_criteria, None).is_empty());
         let blank_criteria = GateConfig {
             criteria: Some("  ".into()),
             ..blind.clone()
         };
-        assert!(gate_declaration_warnings(&blank_criteria).is_empty());
+        assert!(gate_declaration_warnings(&blank_criteria, None).is_empty());
 
         let schedule_with = |gate: GateConfig| Schedule {
             id: Uuid::nil(),

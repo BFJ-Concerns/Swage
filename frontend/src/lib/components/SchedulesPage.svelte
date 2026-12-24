@@ -670,7 +670,7 @@
             <label class="under">
               <span>Script</span>
               <textarea class="input script" rows="6" bind:value={scriptCommand} placeholder="./check-inbox.sh" spellcheck="false"></textarea>
-              <small>It runs where the agent works, and can do only what the agent may do without asking.</small>
+              <small>It runs as a command of the agent, and can do only what the agent may do without asking.</small>
             </label>
             <div class="segmented" role="group" aria-label="After the script">
               <button type="button" aria-pressed={scriptThen === "wake_agent"} onclick={() => (scriptThen = "wake_agent")}>Wake the agent</button>

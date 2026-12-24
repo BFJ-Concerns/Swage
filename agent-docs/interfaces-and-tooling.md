@@ -275,8 +275,10 @@ A schedule's `script` (`ScheduleScript`: `command`, `then` one of
 validated and before the gate. `schedule/script.rs` decides what it came to
 (`ScriptResult`), and `turn/unattended_command.rs` runs it: one `shell` call
 through the dispatcher an unattended execution of the schedule's agent gets,
-with approval prompts off, so its folder, permissions, hooks and sandbox are
-resolved where that agent's turns resolve them.
+with approval prompts off, so its workspace, permissions, hooks and sandbox
+are resolved where that agent's turns resolve them. With no workspace, a
+`fresh` schedule's script works in the managed folder named by the schedule's
+id, and the session it opens in the one named by its own.
 
 Exit status 0 with a last output line of `{"wakeAgent": false}` is
 `nothing_to_do` (run `skipped`, `skip_reason` `script`). Any other exit
