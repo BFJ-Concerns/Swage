@@ -7,6 +7,7 @@ use uuid::Uuid;
 use swage_protocol::client::schedule as schedule_wire;
 
 use crate::{
+    config_change::RouteCaller,
     error::{ApiError, Json, Path},
     state::AppState,
 };
@@ -58,15 +59,22 @@ pub async fn resume_schedule(
 
 /// `POST /api/schedules/:id/trigger` — fire a schedule immediately.
 ///
-/// The response carries the recorded run in its terminal state; a failed
-/// or skipped run is reported through the record, not as an HTTP error.
+/// The response carries the run as it was recorded, as soon as it is:
+/// pending, or skipped where an earlier run still holds the schedule. The run
+/// goes on by itself, whatever becomes of the request, and its record in the
+/// schedule's runs says how it ended.
 pub async fn trigger_schedule(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<schedule_wire::TriggerScheduleResponse>), ApiError> {
     Ok((
         StatusCode::ACCEPTED,
-        Json(crate::schedule::trigger_schedule(&state, id).await?),
+        Json(schedule_wire::TriggerScheduleResponse {
+            run: crate::schedule::fire_now(&state, id, caller)
+                .await?
+                .recorded(),
+        }),
     ))
 }
 

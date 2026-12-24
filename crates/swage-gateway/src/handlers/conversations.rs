@@ -10,7 +10,6 @@ use axum::{
 };
 use uuid::Uuid;
 
-use swage_core::GatewayError;
 use swage_protocol::client::conversation::{
     ConversationEffortResponse, ConversationModelResponse, SetConversationEffortRequest,
     SetConversationModelRequest,
@@ -232,32 +231,23 @@ pub async fn delete_conversation(
                 .into(),
         ));
     }
-    // The session's processes stop while the session row still exists, so
-    // each stop is recorded against it; then the row goes.
-    if state
-        .storage
-        .get_session(id)
-        .await
-        .map_err(GatewayError::from)?
-        .is_some()
-    {
-        state.plugins.stop_session(id).await;
-    }
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
-        .with_broadcast(state.broadcast.clone());
-    svc.delete_conversation(id).await?;
-    state.turn_ownership.forget_stopped(id);
-    Ok(StatusCode::NO_CONTENT)
+    crate::stand_in::to_its_end(async move {
+        crate::removal::delete_conversation(&state, id, &caller).await?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// `POST /api/conversations/:id/branches` — create a branch thread.
 pub async fn create_conversation_branch(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(session_id): Path<Uuid>,
     Json(req): Json<CreateConversationBranchRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
-        .with_turn_ownership(state.turn_ownership.clone());
+        .with_turn_ownership(state.turn_ownership.clone())
+        .made_by(caller.acting());
     let resp = svc.create_branch(session_id, req).await?;
     Ok((
         StatusCode::CREATED,
@@ -283,9 +273,11 @@ pub async fn list_conversation_branches(
 /// turns and keeps its history and lineage.
 pub async fn abandon_thread(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(thread_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone());
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
+        .made_by(caller.acting());
     let resp = svc.abandon_thread(thread_id).await?;
     Ok(typed_response(
         state.storage.as_ref(),

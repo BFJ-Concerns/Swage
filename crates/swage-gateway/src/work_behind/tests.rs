@@ -216,6 +216,7 @@ fn agent_in(session_id: Uuid) -> RouteCaller {
         tool: "workflow_question",
         session_id,
         agent_id: "reviewer".into(),
+        turn_id: None,
     }
     .into()
 }
@@ -338,10 +339,12 @@ async fn what_a_schedule_fired_stays_the_work_of_each_agent_that_set_it_going() 
 
     let fired = on.conversation().await;
     let schedule = on.schedule(continuing(fired), None).await;
-    let work = of_session(state, agent).await.unwrap();
-    crate::schedule::trigger_schedule_in(state, schedule, work)
+    crate::schedule::fire_now(state, schedule, agent_in(agent))
         .await
-        .expect("fired");
+        .expect("fired")
+        .begun()
+        .await
+        .expect("begun");
     on.delete_schedule(schedule).await;
 
     for session in [made, changed, resumed, fired] {
@@ -602,4 +605,131 @@ async fn a_turn_that_has_replied_is_behind_what_it_does_until_it_hands_on() {
     };
     assert!(is_agents(Some(turn)).await);
     assert!(!is_agents(None).await);
+}
+
+/// A run is weighed by what was kept with it, so once its conversation is
+/// deleted it is still refused to the work it came from, and to nobody else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_whose_conversation_is_deleted_is_a_strangers_to_answer() {
+    let on = Installation::new().await;
+    let agent = on.conversation().await;
+    let passed_on = on.conversation().await;
+    let stranger = on.conversation().await;
+    on.message_begins_turn(agent, passed_on).await;
+    let run = on.run_from(Some(passed_on)).await;
+    on.delete(passed_on).await;
+
+    assert!(on.refuses(agent, &run).await);
+    assert!(!on.refuses(stranger, &run).await);
+}
+
+/// A reply control the gateway stopped under never recorded its ending. Once
+/// it starts again the control is over: it is behind what the conversation
+/// did while it ran, and nothing it does afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_left_without_an_ending_ends_when_the_gateway_starts() {
+    let on = Installation::new().await;
+    let state = &on.state;
+    let agent = on.conversation().await;
+    let conversation = on.conversation().await;
+    let invocation = Uuid::new_v4();
+    let work = of_session(state, agent).await.unwrap();
+    state
+        .storage
+        .create_audit_event(NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: Some(conversation),
+            entity_kind: "plugin".into(),
+            entity_id: "notes".into(),
+            event_kind: "plugin_reply_control_started".into(),
+            summary: String::new(),
+            metadata: serde_json::json!({"invocation_id": invocation, "control": "tidy"}),
+        })
+        .await
+        .unwrap();
+    keep(state, Some(conversation), REPLY_CONTROL, invocation, &work)
+        .await
+        .unwrap();
+    let during = on.run_from(Some(conversation)).await;
+    assert!(on.refuses(agent, &during).await);
+
+    let ended = crate::plugin::reply_control::end_unfinished(state)
+        .await
+        .unwrap();
+    assert_eq!(ended, 1);
+
+    let after = on.run_from(Some(conversation)).await;
+    assert!(!on.refuses(agent, &after).await);
+    assert!(on.refuses(agent, &during).await);
+    let account = state
+        .storage
+        .list_audit_events_by_session(conversation)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.id == invocation.to_string())
+        .expect("the control's account");
+    assert_eq!(account.metadata["outcome"], "interrupted");
+    assert_eq!(
+        crate::plugin::reply_control::end_unfinished(state)
+            .await
+            .unwrap(),
+        0,
+        "a control is ended once"
+    );
+}
+
+/// Of several controls in several conversations, only those without an
+/// ending are given one.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_controls_without_an_ending_are_ended_when_the_gateway_starts() {
+    let on = Installation::new().await;
+    let state = &on.state;
+    let agent = on.conversation().await;
+    let work = of_session(state, agent).await.unwrap();
+    let mut expected = Vec::new();
+    for conversation in [on.conversation().await, on.conversation().await] {
+        for finished in [true, false, true, false] {
+            let invocation = Uuid::new_v4();
+            let event = |id: Uuid, event_kind: &str, outcome: &str| NewAuditEvent {
+                id: id.to_string(),
+                session_id: Some(conversation),
+                entity_kind: "plugin".into(),
+                entity_id: "notes".into(),
+                event_kind: event_kind.into(),
+                summary: String::new(),
+                metadata: serde_json::json!({
+                    "invocation_id": invocation, "control": "tidy", "outcome": outcome,
+                }),
+            };
+            let started = event(Uuid::new_v4(), "plugin_reply_control_started", "");
+            state.storage.create_audit_event(started).await.unwrap();
+            keep(state, Some(conversation), REPLY_CONTROL, invocation, &work)
+                .await
+                .unwrap();
+            if finished {
+                let ending = event(invocation, "plugin_reply_control_invoked", "completed");
+                state.storage.create_audit_event(ending).await.unwrap();
+            }
+            let outcome = if finished { "completed" } else { "interrupted" };
+            expected.push((conversation, invocation, outcome));
+        }
+    }
+
+    let ended = crate::plugin::reply_control::end_unfinished(state)
+        .await
+        .unwrap();
+    assert_eq!(ended, 4);
+    for (conversation, invocation, outcome) in expected {
+        let endings: Vec<_> = state
+            .storage
+            .list_audit_events_by_session(conversation)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.id == invocation.to_string())
+            .collect();
+        assert_eq!(endings.len(), 1);
+        assert_eq!(endings[0].metadata["outcome"], outcome);
+    }
 }

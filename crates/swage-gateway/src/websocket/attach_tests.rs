@@ -423,7 +423,7 @@ async fn a_view_that_answers_each_heartbeat_keeps_its_conversation() {
             .unwrap();
     }
 
-    assert!(state.active_connections.lock().await.contains(&session_id));
+    assert!(state.view_holds.holds(session_id));
     server.abort();
 }
 
@@ -447,7 +447,7 @@ async fn a_silent_view_loses_its_conversation_before_it_would_dial_again() {
 
     // The gateway's socket is not read, as a dead connection's is not.
     timeout(Duration::from_secs(5), async {
-        while state.active_connections.lock().await.contains(&session_id) {
+        while state.view_holds.holds(session_id) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -499,7 +499,7 @@ async fn a_view_cut_off_after_an_answer_is_released_within_the_gateway_s_limit()
     // The view's own limit ends 1200 ms after the heartbeat it answered;
     // the gateway's 800 ms after the answer.
     timeout(Duration::from_millis(1_000), async {
-        while state.active_connections.lock().await.contains(&session_id) {
+        while state.view_holds.holds(session_id) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -543,7 +543,204 @@ async fn a_view_s_heartbeat_is_not_activity() {
     }
 
     assert!(state.activity_tracker.seconds_since_last_activity() >= 1);
-    assert!(state.active_connections.lock().await.contains(&session_id));
+    assert!(state.view_holds.holds(session_id));
+    server.abort();
+}
+
+/// A socket that asks for a held conversation has the holder asked whether
+/// it is there: the holder is sent a heartbeat at once, long before its next
+/// is due, and the frame it answers with refuses the socket that asked. The
+/// holder keeps the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_is_refused_once_the_holding_view_answers() {
+    let (state, session_id, _root) = state_with_session().await;
+    let (address, server) = serve(state.clone()).await;
+    let url = format!("ws://{address}/ws/{session_id}");
+    let (mut holder, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    assert!(matches!(
+        next_event(&mut holder).await,
+        ServerEvent::Attached {
+            heartbeat_interval_ms: 5_000,
+            ..
+        }
+    ));
+
+    let (mut asking, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let asked = timeout(Duration::from_secs(2), next_event(&mut holder))
+        .await
+        .expect("the holder is asked at once, not at its next heartbeat");
+    assert!(matches!(asked, ServerEvent::Heartbeat));
+    assert!(
+        timeout(Duration::from_millis(100), asking.next())
+            .await
+            .is_err(),
+        "nothing is said of the holder until it has answered"
+    );
+
+    holder
+        .send(Message::Text(r#"{"type":"heartbeat"}"#.into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_event(&mut asking).await,
+        ServerEvent::Error { code, .. } if code == "already_connected"
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(5), asking.next())
+            .await
+            .expect("the refused socket is closed"),
+        None | Some(Ok(Message::Close(_))) | Some(Err(_))
+    ));
+    assert!(state.view_holds.holds(session_id));
+    server.abort();
+}
+
+/// A holder whose connection died without closing answers nothing. The
+/// socket that asked is told nothing of another view: it waits, and is
+/// given the conversation when the gateway lets the silent holder go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_waits_out_a_silent_holder_and_is_given_the_conversation() {
+    let (mut state, session_id, _root) = state_with_session().await;
+    state.view_liveness = quick_liveness();
+    let (address, server) = serve(state.clone()).await;
+    let url = format!("ws://{address}/ws/{session_id}");
+    // The holder's socket stays open and is never read again.
+    let (mut silent, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    assert!(matches!(
+        next_event(&mut silent).await,
+        ServerEvent::Attached { .. }
+    ));
+
+    let (mut asking, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+    assert!(
+        matches!(next_event(&mut asking).await, ServerEvent::Attached { .. }),
+        "the first frame the socket is sent is that it holds the conversation"
+    );
+    server.abort();
+}
+
+/// A socket waiting on a holder is given the conversation the moment the
+/// holder closes, and a message its view sent while it waited is acted on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_socket_takes_over_when_the_holder_closes_and_its_message_is_run() {
+    let (state, session_id) = crate::test_support::make_state_with_session(vec![
+        swage_core::StreamChunk::Delta {
+            content: "Answered.".into(),
+        },
+        swage_core::StreamChunk::Done {
+            finish_reason: Some(swage_core::FinishReason::Stop),
+        },
+    ])
+    .await;
+    let (address, server) = serve(state.clone()).await;
+    let url = format!("ws://{address}/ws/{session_id}");
+    let (mut holder, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    assert!(matches!(
+        next_event(&mut holder).await,
+        ServerEvent::Attached { .. }
+    ));
+
+    let (mut asking, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let client_id = Uuid::new_v4();
+    asking
+        .send(Message::Text(
+            serde_json::json!({"type": "send_message", "content": "Sent while waiting", "client_id": client_id})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), asking.next())
+            .await
+            .is_err(),
+        "the socket waits while the holder neither answers nor goes"
+    );
+
+    // The holder goes without answering: with the default liveness its
+    // silence would not free the conversation for ten seconds.
+    holder.close(None).await.unwrap();
+
+    let attached = timeout(Duration::from_secs(2), next_event(&mut asking))
+        .await
+        .expect("given the conversation as the holder goes");
+    assert!(matches!(attached, ServerEvent::Attached { .. }));
+    let started = timeout(Duration::from_secs(10), async {
+        loop {
+            if let ServerEvent::TurnStarted { client_id, .. } = next_event(&mut asking).await {
+                break client_id;
+            }
+        }
+    })
+    .await
+    .expect("the message sent while waiting starts a turn");
+    assert_eq!(started, Some(client_id));
+    server.abort();
+}
+
+/// A message written to an admitted socket that closes straight after is
+/// still run: a page that has left its conversation sends what waited for
+/// the connection and lets the connection go in one step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_written_as_its_socket_closes_is_run() {
+    let (state, session_id) = crate::test_support::make_state_with_session(vec![
+        swage_core::StreamChunk::Delta {
+            content: "Answered.".into(),
+        },
+        swage_core::StreamChunk::Done {
+            finish_reason: Some(swage_core::FinishReason::Stop),
+        },
+    ])
+    .await;
+    let (address, server) = serve(state.clone()).await;
+    let url = format!("ws://{address}/ws/{session_id}");
+    let (mut view, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    assert!(matches!(
+        next_event(&mut view).await,
+        ServerEvent::Attached { .. }
+    ));
+
+    view.send(Message::Text(
+        serde_json::json!({"type": "send_message", "content": "Sent on the way out"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    view.close(None).await.unwrap();
+
+    let thread = crate::thread_selection::resolve_thread_for_session(
+        state.storage.as_ref(),
+        session_id,
+        None,
+    )
+    .await
+    .unwrap();
+    let recorded = timeout(Duration::from_secs(10), async {
+        loop {
+            let messages = state
+                .storage
+                .list_messages_by_thread(thread.id)
+                .await
+                .unwrap();
+            if messages.len() == 2 {
+                break messages;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the message and its reply are recorded though the view has gone");
+    assert_eq!(
+        recorded
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Sent on the way out", "Answered."],
+        "the message ran once, to the whole of its reply"
+    );
+    assert_eq!(recorded[0].turn_id, recorded[1].turn_id);
     server.abort();
 }
 

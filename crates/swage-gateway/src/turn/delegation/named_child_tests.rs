@@ -1344,3 +1344,127 @@ async fn a_delegation_in_a_scope_with_every_model_switched_off_reaches_no_provid
     assert!(error.to_string().contains("No model is offered"), "{error}");
     assert!(captured.lock().unwrap().is_empty());
 }
+
+/// A named child set going again with `detach` outlives the turn that did
+/// it, and what it does is still that turn's work: here, that of an agent
+/// whose message started the turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_detached_continuation_keeps_whose_message_set_it_going() {
+    let _swage_home = SwageHomeGuard::isolate();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let sender = storage.create_session(new_session(topic.id)).await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    crate::test_support::register_test_agent(storage.as_ref(), "reader").await;
+    let answer = || {
+        vec![
+            StreamChunk::Delta {
+                content: "done".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]
+    };
+    let (provider, _captured) = CapturingMultiRoundProvider::new(vec![answer(), answer()]);
+    let state = AppState::for_test(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let handler = GatewayDelegationHandler::new(state.clone());
+    let mut continued = None;
+    for (sent, mode) in [
+        (false, DelegateCompletionMode::Wait),
+        (true, DelegateCompletionMode::Detach),
+    ] {
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: None,
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        if sent {
+            let work = crate::work_behind::of_session(&state, sender.id)
+                .await
+                .unwrap();
+            crate::work_behind::keep(
+                &state,
+                Some(session.id),
+                crate::work_behind::TURN,
+                turn.id,
+                &work,
+            )
+            .await
+            .unwrap();
+        }
+        let outcome = handler
+            .handle_delegation(
+                "reader",
+                "carry on",
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("reader"),
+                DispatchContextComposition::default(),
+                if sent { "again" } else { "first" },
+                "gateway",
+                turn.id,
+                topic.id,
+                CancellationToken::new(),
+                mode,
+                false,
+            )
+            .await
+            .expect("the child is set going");
+        storage
+            .update_turn_state(turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+        if let DelegationOutcome::Detached(detached) = outcome {
+            continued = Some(detached);
+        }
+    }
+    let continued = continued.expect("the second is detached");
+
+    let kept = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(kept) =
+                crate::work_behind::kept(&state, crate::work_behind::TURN, continued.child_turn_id)
+                    .await
+                    .unwrap()
+            {
+                return kept;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the child's turn keeps whose work it is");
+    assert!(kept.sessions.contains(&sender.id), "{kept:?}");
+    let opened = storage
+        .get_session(continued.child_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let opened = crate::work_behind::opened_in(&opened).expect("the child keeps what opened it");
+    assert_eq!(opened.sessions, vec![session.id]);
+}

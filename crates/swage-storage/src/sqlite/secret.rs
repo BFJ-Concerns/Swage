@@ -12,7 +12,9 @@ use uuid::Uuid;
 
 use swage_core::StorageError;
 
-use crate::model::{NewSecretRecord, SecretRecord};
+use crate::model::{
+    AGENT_OWNER, NewSecretRecord, PERSON_OWNER, SecretChangeMaker, SecretRecord, SecretRotation,
+};
 use crate::sqlite::SqliteStorage;
 use crate::store::SecretStore;
 
@@ -327,6 +329,23 @@ fn create_secret_record(
     })
 }
 
+/// Record an agent's secret as the person's, who has just given it a value,
+/// and take back each grant an agent made of it.
+fn make_the_persons(
+    conn: &Connection,
+    id: Uuid,
+    maker: SecretChangeMaker<'_>,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "UPDATE secrets SET owner_kind = ?2 WHERE id = ?1 AND owner_kind = ?3",
+        params![id.to_string(), PERSON_OWNER, AGENT_OWNER],
+    )?;
+    if conn.changes() > 0 {
+        super::plugin::take_back_agents_grants(conn, id, maker)?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl SecretStore for SqliteStorage {
     fn registered_secret_values(&self) -> swage_core::RegisteredSecretValues {
@@ -398,41 +417,39 @@ impl SecretStore for SqliteStorage {
         .await
     }
 
-    async fn update_secret_value(
+    async fn rotate_secret(
         &self,
         id: Uuid,
-        value: Option<String>,
-        external_reference: Option<String>,
-        metadata: serde_json::Value,
-        owner_kind: &str,
+        rotation: SecretRotation,
+        maker: SecretChangeMaker<'_>,
     ) -> Result<SecretRecord, StorageError> {
-        let owner_kind = owner_kind.to_owned();
         self.with_conn(move |conn| {
             let now = Utc::now();
             let now_str = now.to_rfc3339();
-            let metadata_json = serde_json::to_string(&metadata)
+            let metadata_json = serde_json::to_string(&rotation.metadata)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let result = (|| -> Result<SecretRecord, rusqlite::Error> {
                 conn.execute(
                     "UPDATE secrets
-                     SET external_reference = ?2, metadata_json = ?3, updated_at = ?4,
-                         owner_kind = ?5
+                     SET external_reference = ?2, metadata_json = ?3, updated_at = ?4
                      WHERE id = ?1",
                     params![
                         id.to_string(),
-                        external_reference,
+                        rotation.external_reference,
                         metadata_json,
                         now_str,
-                        owner_kind
                     ],
                 )?;
                 if conn.changes() == 0 {
                     return Err(rusqlite::Error::QueryReturnedNoRows);
                 }
 
-                if let Some(value) = value.as_deref() {
+                if let Some(value) = rotation.value.as_deref() {
                     store_managed_secret_value(conn, id, value, &now_str)?;
+                    if !maker.by_agent {
+                        make_the_persons(conn, id, maker)?;
+                    }
                 }
 
                 let mut stmt = conn.prepare(
@@ -629,12 +646,18 @@ mod tests {
         );
 
         let rotated = storage
-            .update_secret_value(
+            .rotate_secret(
                 created.id,
-                Some("secret-b".into()),
-                None,
-                json!({"backend": "attached_device", "rotated": true}),
-                "operator",
+                SecretRotation {
+                    value: Some("secret-b".into()),
+                    external_reference: None,
+                    metadata: json!({"backend": "attached_device", "rotated": true}),
+                },
+                SecretChangeMaker {
+                    source: "operator_http",
+                    session_id: None,
+                    by_agent: false,
+                },
             )
             .await
             .unwrap();

@@ -947,6 +947,7 @@ mod tests {
             Box::new(OrientationElement::new(
                 SessionEnvironment {
                     workspaces: vec![],
+                    missing_workspaces: vec![],
                     topic_name: "General".into(),
                     topic_description: String::new(),
                     tool_root: crate::orientation::ToolRoot::ManagedScratch(
@@ -1213,6 +1214,7 @@ mod tests {
             Box::new(OrientationElement::new(
                 SessionEnvironment {
                     workspaces: vec![],
+                    missing_workspaces: vec![],
                     topic_name: "Atelier".into(),
                     topic_description: String::new(),
                     tool_root: crate::orientation::ToolRoot::ManagedScratch(

@@ -3,7 +3,8 @@
 //! workflow workers, delegated children — grouped beneath the conversation
 //! or schedule that caused them rather than listed beside it.
 //!
-//! Grouping follows each session's recorded origin to its root: a delegated
+//! Grouping follows each session's recorded origin to its root
+//! ([`crate::session_lineage::root_of`]): a delegated
 //! child to its parent session, a workflow worker to its run and the run to
 //! the session that dispatched it (through any parent runs), a schedule run
 //! to its schedule. A root that is a conversation is shown even when it is
@@ -22,19 +23,10 @@ use swage_protocol::client::conversation::{
 };
 use swage_storage::{SessionActivity, SessionListing, SessionOrigin};
 
-use crate::state::AppState;
-
-/// Origin chains are short (a worker's delegated child of a worker is three
-/// hops); anything deeper is a cycle in the recorded origins, not a lineage.
-const MAX_ORIGIN_HOPS: usize = 16;
-
-/// Where an automated session's lineage ends.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Root {
-    Conversation(Uuid),
-    Schedule(Uuid),
-    WorkflowRun(Uuid),
-}
+use crate::{
+    session_lineage::{Root, root_of},
+    state::AppState,
+};
 
 pub async fn list_recent_sessions(
     state: &AppState,
@@ -99,7 +91,7 @@ pub async fn list_recent_sessions(
         ) {
             continue;
         }
-        let root = root_of(state, &activity.session.id, &activity.session.origin).await?;
+        let root = root_of(state, &activity.session).await?;
         if !groups.contains_key(&root) {
             sources.push(root.clone());
             groups.insert(root.clone(), Vec::new());
@@ -200,76 +192,6 @@ pub(crate) fn wire_origin(origin: &SessionOrigin) -> WireSessionOrigin {
             attended_session_id: *attended_session_id,
         },
     }
-}
-
-/// Follow a session's origin to the conversation, schedule or operator-started
-/// workflow run at the top of its lineage.
-async fn root_of(
-    state: &AppState,
-    session_id: &Uuid,
-    origin: &SessionOrigin,
-) -> Result<Root, GatewayError> {
-    let mut current_session = *session_id;
-    let mut current_origin = origin.clone();
-    for _ in 0..MAX_ORIGIN_HOPS {
-        match current_origin {
-            SessionOrigin::Direct => return Ok(Root::Conversation(current_session)),
-            SessionOrigin::ScheduleRun { schedule_id } => return Ok(Root::Schedule(schedule_id)),
-            SessionOrigin::Delegation { parent_session_id } => {
-                match state.storage.get_session(parent_session_id).await? {
-                    Some(parent) => {
-                        current_session = parent.id;
-                        current_origin = parent.origin;
-                    }
-                    // The parent is gone; the child is the best root left.
-                    None => return Ok(Root::Conversation(parent_session_id)),
-                }
-            }
-            // A curator session files under the conversation it curated; one
-            // that curated nothing in particular (an instruction from
-            // Settings) is its own root.
-            SessionOrigin::MemoryCuration {
-                attended_session_id: Some(attended),
-            } => match state.storage.get_session(attended).await? {
-                Some(parent) => {
-                    current_session = parent.id;
-                    current_origin = parent.origin;
-                }
-                None => return Ok(Root::Conversation(attended)),
-            },
-            SessionOrigin::MemoryCuration {
-                attended_session_id: None,
-            } => return Ok(Root::Conversation(current_session)),
-            SessionOrigin::WorkflowWorker { run_id } => {
-                let mut run_id = run_id;
-                let mut dispatching_session = None;
-                for _ in 0..MAX_ORIGIN_HOPS {
-                    let Some(run) = state.storage.get_workflow_run(run_id).await? else {
-                        break;
-                    };
-                    match run.parent_run_id {
-                        Some(parent_run_id) => run_id = parent_run_id,
-                        None => {
-                            dispatching_session = run.dispatching_session_id;
-                            break;
-                        }
-                    }
-                }
-                match dispatching_session {
-                    Some(session_id) => match state.storage.get_session(session_id).await? {
-                        Some(session) => {
-                            current_session = session.id;
-                            current_origin = session.origin;
-                        }
-                        None => return Ok(Root::Conversation(session_id)),
-                    },
-                    None => return Ok(Root::WorkflowRun(run_id)),
-                }
-            }
-        }
-    }
-    tracing::warn!(%session_id, "session origin chain exceeded {MAX_ORIGIN_HOPS} hops; treating as its own root");
-    Ok(Root::Conversation(*session_id))
 }
 
 #[cfg(test)]
@@ -735,5 +657,146 @@ mod tests {
             panic!("expected the parent conversation as source");
         };
         assert!(session.archived_at.is_some());
+    }
+
+    /// Open a session beneath `parent` as delegating to it does.
+    async fn delegated(
+        state: &AppState,
+        storage: &SqliteStorage,
+        topic_id: Uuid,
+        parent: Uuid,
+    ) -> Uuid {
+        let work = crate::work_behind::of_session(state, parent).await.unwrap();
+        let mut metadata = serde_json::json!({});
+        crate::session_lineage::keep_what_opens(state, parent, &work, &mut metadata)
+            .await
+            .unwrap();
+        storage
+            .create_session(NewSession {
+                origin: SessionOrigin::Delegation {
+                    parent_session_id: parent,
+                },
+                metadata: Some(metadata),
+                ..swage_storage::fixtures::new_session(topic_id)
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
+    /// A worker of a run that `session` dispatched, or that the person
+    /// started, and the run.
+    async fn worker_of(
+        state: &AppState,
+        storage: &SqliteStorage,
+        topic_id: Uuid,
+        session: Option<Uuid>,
+    ) -> (Uuid, Uuid) {
+        let run_id = workflow_run(storage, topic_id, session, None).await;
+        let run = storage.get_workflow_run(run_id).await.unwrap().unwrap();
+        crate::work_behind::keep_as_dispatched(state, &run).await;
+        let origin = SessionOrigin::WorkflowWorker { run_id };
+        (open(storage, topic_id, origin).await, run_id)
+    }
+
+    /// Whatever started a session, deleting the sessions between leaves it
+    /// under the conversation, schedule or run it was found under before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_keeps_its_place_when_the_sessions_between_are_deleted() {
+        let (state, storage) = make_state();
+        let general = storage.general_scope().await.expect("general scope").id;
+
+        let conversation = open(&storage, general, SessionOrigin::Direct).await;
+        let child = delegated(&state, &storage, general, conversation).await;
+        let grandchild = delegated(&state, &storage, general, child).await;
+        let (worker, _) = worker_of(&state, &storage, general, Some(child)).await;
+        let workers_child = delegated(&state, &storage, general, worker).await;
+
+        // An agent's schedule: its runs are found under the schedule, and
+        // not under the agent's conversation, though they are its work.
+        let schedule = storage
+            .create_schedule(NewSchedule {
+                id: Uuid::new_v4(),
+                message: "Look again".into(),
+                status: ScheduleStatus::Active,
+                kind: ScheduleKind::Cron,
+                expression: "0 9 * * *".into(),
+                session_policy: SessionPolicy::Fresh {
+                    topic_id: Some(general),
+                    agent_id: "gateway".into(),
+                },
+                creator: ScheduleCreator::Agent {
+                    agent_id: "gateway".into(),
+                },
+                delivery_routing: serde_json::json!({}),
+                gate: None,
+                next_run_at: None,
+                last_run_at: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        let fired = open(
+            &storage,
+            general,
+            SessionOrigin::ScheduleRun {
+                schedule_id: schedule,
+            },
+        )
+        .await;
+        let agents = crate::work_behind::of_session(&state, conversation)
+            .await
+            .unwrap();
+        crate::work_behind::keep(&state, Some(fired), "session", fired, &agents)
+            .await
+            .unwrap();
+        let fired_child = delegated(&state, &storage, general, fired).await;
+        let (fired_worker, _) = worker_of(&state, &storage, general, Some(fired)).await;
+
+        // A run the person started from its page.
+        let (persons_worker, run) = worker_of(&state, &storage, general, None).await;
+        let persons_child = delegated(&state, &storage, general, persons_worker).await;
+
+        let expected = [
+            (
+                format!("conversation:{conversation}"),
+                vec![grandchild, worker, workers_child],
+            ),
+            (
+                format!("schedule:{schedule}"),
+                vec![fired_child, fired_worker],
+            ),
+            (format!("run:{run}"), vec![persons_child]),
+        ];
+        let assert_placed = async |but: &[Uuid]| {
+            let response = list_recent_sessions(&state, SessionListing::default())
+                .await
+                .expect("listing");
+            let mut listed = entry_ids(&response);
+            for (source, children) in &expected {
+                let at = listed
+                    .iter()
+                    .position(|(listed, _)| listed == source)
+                    .unwrap_or_else(|| panic!("{source} is listed: {listed:?}"));
+                let mut found = listed.remove(at).1;
+                found.retain(|id| ![child, fired, persons_worker].contains(id));
+                found.sort();
+                let mut children: Vec<_> = children
+                    .iter()
+                    .copied()
+                    .filter(|id| !but.contains(id))
+                    .collect();
+                children.sort();
+                assert_eq!(found, children, "{source}");
+            }
+            assert!(listed.is_empty(), "nothing else is listed: {listed:?}");
+        };
+        assert_placed(&[]).await;
+        for between in [child, fired, persons_worker] {
+            storage.delete_session(between).await.unwrap();
+        }
+        assert_placed(&[]).await;
+        storage.delete_session(worker).await.unwrap();
+        assert_placed(&[worker]).await;
     }
 }

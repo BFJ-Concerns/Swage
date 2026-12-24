@@ -1,7 +1,7 @@
 //! Governed secrets (`/api/secrets`): listing, creating, generating,
 //! rotating, revoking, restoring and validating them. Creating, generating
-//! and rotating answer with the value just stored, and nothing else reveals
-//! one. Each change is recorded as made by
+//! and rotating answer the person with the value just stored, and nothing
+//! else reveals one; no answer to an agent does. Each change is recorded as made by
 //! whoever the route serves, and an agent's is held to what an agent may
 //! store and rotate (`crate::secret::SecretManager::made_for`).
 //! A secret a provider sends is in the running providers as it now stands
@@ -114,7 +114,10 @@ pub async fn restore_secret(
 /// `POST /api/secrets/:id/validate` — resolve and validate a governed secret.
 pub async fn validate_secret(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SecretValidationResponse>, ApiError> {
-    Ok(Json(state.secret_manager.validate_secret(id).await?))
+    Ok(Json(
+        state.secret_manager.validate_secret(id, &caller).await?,
+    ))
 }

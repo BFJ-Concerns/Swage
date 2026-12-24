@@ -1796,8 +1796,10 @@ describe("errors that end no turn", () => {
   });
 });
 
-describe("an undeliverable message beside a turn this tab only reads", () => {
-  it("leaves the running request standing", () => {
+describe("a message the page could not send", () => {
+  const reason = "Your message was not sent, because this page could not connect to the gateway.";
+
+  it("is given back beside a turn this tab only reads, which stands", () => {
     const messages: MessageView[] = [{ role: "user", origin: "user", content: "Long task", timestamp: "2026-10-20T10:00:00Z", turn_state: "processing" }];
     const settleUnansweredRequest = vi.fn();
     const sendMessage = vi.fn();
@@ -1810,31 +1812,36 @@ describe("an undeliverable message beside a turn this tab only reads", () => {
     });
     store.startTurn("Follow-up");
     expect(sendMessage).toHaveBeenCalled();
-    const message = "Not connected to the conversation — the message was not sent.";
     store.handleServerEvent({
-      type: "error", code: "not_connected", message, deliveryClientId: sendMessage.mock.lastCall![5],
+      type: "message_refused", client_id: sendMessage.mock.lastCall![5], code: "not_connected", message: reason,
     }, "other-tab");
     expect(settleUnansweredRequest).not.toHaveBeenCalled();
     const stream = store.streamFor("other-tab");
     expect(stream.isStreaming).toBe(true);
     expect(stream.turnError).toBeNull();
-    expect(stream.waitingSends).toEqual([expect.objectContaining({ content: "Follow-up", unconfirmed: message })]);
+    expect(stream.waitingSends).toEqual([]);
+    expect(stream.refusedSends).toEqual([expect.objectContaining({ content: "Follow-up", reason })]);
   });
 
-  it("still ends a send this tab started", () => {
+  it("is given back where it would have started a turn, and no turn is shown as failed", () => {
     const conv = createMockConversationStore();
     const settleUnansweredRequest = vi.fn();
-    const store = createStreamingStore({ conversationStore: { ...conv, settleUnansweredRequest } });
+    const discardOptimisticRequest = vi.fn();
+    const connection = createMockConnectionStore();
+    const store = createStreamingStore({
+      conversationStore: { ...conv, settleUnansweredRequest, discardOptimisticRequest },
+      connectionStore: connection,
+    });
     store.startTurn("question");
-    store.handleServerEvent({ type: "error", code: "not_connected", message: "Not connected" });
+    const clientId = connection.sendMessage.mock.lastCall![5];
+    store.handleServerEvent({ type: "message_refused", client_id: clientId, code: "not_connected", message: reason });
     expect(store.isStreaming).toBe(false);
-    expect(settleUnansweredRequest).toHaveBeenCalledWith({
-      turn_state: "failed",
-      tool_calls: [],
-      client_id: expect.any(String),
-      failure_message: "Not connected",
-      thread_id: null,
-    }, "test-conversation");
+    expect(store.turnError).toBeNull();
+    expect(settleUnansweredRequest).not.toHaveBeenCalled();
+    expect(discardOptimisticRequest).toHaveBeenCalledWith(clientId, "test-conversation");
+    expect(store.streamFor("test-conversation").refusedSends).toEqual([
+      expect.objectContaining({ client_id: clientId, content: "question", reason }),
+    ]);
   });
 });
 
@@ -2055,27 +2062,6 @@ describe("a message sent while a turn runs", () => {
     );
     expect(store.streamFor("conv-1").isStreaming).toBe(true);
     expect(store.streamFor("conv-1").streamedContent).toBe("Answer");
-  });
-
-  it("marks only the follow-up whose delivery failed while a reply streams", () => {
-    const { store, connection, clientId: earlierId } = runningTurn();
-    store.handleServerEvent({ type: "token", content: "Partial" }, "conv-1");
-    store.startTurn("Another follow-up");
-    const deliveryClientId = connection.sendMessage.mock.lastCall![5];
-    const message = "Not connected to the conversation — the message was not sent.";
-    store.handleServerEvent({ type: "error", code: "not_connected", message, deliveryClientId }, "conv-1");
-    store.handleServerEvent({
-      type: "error", code: "not_connected", message, deliveryClientId: "unknown-send",
-    }, "conv-1");
-    const stream = store.streamFor("conv-1");
-    expect(stream.waitingSends).toEqual([
-      expect.objectContaining({ client_id: earlierId, content: "Follow-up" }),
-      expect.objectContaining({ client_id: deliveryClientId, content: "Another follow-up", unconfirmed: message }),
-    ]);
-    expect(stream.waitingSends[0]).not.toHaveProperty("unconfirmed");
-    expect(stream.turnError).toBeNull();
-    expect(stream.isStreaming).toBe(true);
-    expect(stream.streamedContent).toBe("Partial");
   });
 
   it("settles a send from the shared queue in a read of another thread", () => {

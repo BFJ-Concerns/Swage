@@ -367,7 +367,7 @@ impl swage_storage::WorkflowStore for MockStorage {
         &self,
         _: Uuid,
     ) -> Result<Vec<swage_storage::WorkflowRunRecord>, StorageError> {
-        unimplemented!()
+        Ok(Vec::new())
     }
     async fn update_workflow_run_state(
         &self,
@@ -1673,6 +1673,29 @@ impl SessionStore for MockStorage {
         Ok(session.clone())
     }
 
+    async fn change_session_model(
+        &self,
+        id: Uuid,
+        model: String,
+        metadata: Vec<(&'static str, Option<serde_json::Value>)>,
+        records: Vec<swage_storage::NewAuditEvent>,
+    ) -> Result<Session, StorageError> {
+        if !records.is_empty() && self.fail_audit_writes.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed("audit write failed".into()));
+        }
+        for (key, value) in metadata {
+            match value {
+                Some(value) => self.set_session_metadata_key(id, key, value).await?,
+                None => self.clear_session_metadata_key(id, key).await?,
+            };
+        }
+        let session = self.set_session_selected_model(id, Some(model)).await?;
+        for record in records {
+            swage_storage::AuditStore::create_audit_event(self, record).await?;
+        }
+        Ok(session)
+    }
+
     async fn set_session_permission_preset(
         &self,
         id: Uuid,
@@ -2874,6 +2897,7 @@ impl ThreadStore for MockStorage {
         branched_from_message_id: Uuid,
         before: bool,
         unsettled_turn: Option<Uuid>,
+        _made_by: Option<swage_storage::ActingAgent>,
     ) -> Result<swage_storage::ThreadBranch, StorageError> {
         let mut db = self.db.lock().await;
         let parent =
@@ -3170,6 +3194,7 @@ impl swage_storage::SurfaceAnnotationStore for MockStorage {
         _: Uuid,
         _: &str,
         _: &[String],
+        _: &str,
     ) -> Result<(), StorageError> {
         unimplemented!()
     }
@@ -4239,8 +4264,7 @@ impl PluginStore for MockStorage {
         &self,
         _: &swage_storage::model::PluginSecretDeclaration,
         _: Option<Uuid>,
-        _: &str,
-        _: Option<Uuid>,
+        _: swage_storage::model::SecretChangeMaker<'_>,
     ) -> Result<swage_storage::model::PluginSecretGrantChange, StorageError> {
         Err(StorageError::QueryFailed(
             "plugin secret grants require SQLite".into(),
@@ -4648,7 +4672,7 @@ impl ApprovalStore for MockStorage {
         &self,
         id: Uuid,
         _: &str,
-        _: Option<Uuid>,
+        _: Option<swage_storage::ActingAgent>,
     ) -> Result<Option<RememberedAnswer>, StorageError> {
         let mut db = self.db.lock().await;
         let position = db
@@ -4894,6 +4918,20 @@ impl swage_storage::store::AuditStore for MockStorage {
                 filter
                     .session_id
                     .is_none_or(|id| event.session_id == Some(id))
+            })
+            .filter(|event| {
+                filter.involving_session.is_none_or(|id| {
+                    event.session_id == Some(id)
+                        || event.metadata["agent_session_id"] == id.to_string()
+                        || event.metadata["acted_on_session_id"] == id.to_string()
+                        || (matches!(
+                            event.entity_kind.as_str(),
+                            "conversation"
+                                | "session"
+                                | "session_effort"
+                                | "session_permission_preset"
+                        ) && event.entity_id == id.to_string())
+                })
             })
             .filter(|event| {
                 filter
@@ -5667,16 +5705,15 @@ impl swage_storage::store::SecretStore for MockStorage {
         Ok(self.db.lock().await.secrets.get(&id).cloned())
     }
 
-    async fn update_secret_value(
+    async fn rotate_secret(
         &self,
         id: Uuid,
-        value: Option<String>,
-        external_reference: Option<String>,
-        metadata: serde_json::Value,
-        owner_kind: &str,
+        rotation: swage_storage::model::SecretRotation,
+        maker: swage_storage::model::SecretChangeMaker<'_>,
     ) -> Result<swage_storage::SecretRecord, StorageError> {
         let mut db = self.db.lock().await;
-        if let Some(value) = value {
+        let persons_value = rotation.value.is_some() && !maker.by_agent;
+        if let Some(value) = rotation.value {
             db.managed_secret_values.insert(id, value);
         }
         let record = db
@@ -5686,9 +5723,11 @@ impl swage_storage::store::SecretStore for MockStorage {
                 entity: "secret".into(),
                 id: id.to_string(),
             })?;
-        record.external_reference = external_reference;
-        record.metadata = metadata;
-        owner_kind.clone_into(&mut record.owner_kind);
+        record.external_reference = rotation.external_reference;
+        record.metadata = rotation.metadata;
+        if persons_value && record.owner_kind == swage_storage::model::AGENT_OWNER {
+            record.owner_kind = swage_storage::model::PERSON_OWNER.into();
+        }
         record.updated_at = chrono::Utc::now();
         Ok(record.clone())
     }

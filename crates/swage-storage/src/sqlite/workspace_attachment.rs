@@ -112,8 +112,16 @@ impl WorkspaceAttachmentStore for SqliteStorage {
                             None => return Ok(Err(SessionNotFound(session_id))),
                         }
                     }
+                    // A topic's first folder is where its work goes until
+                    // another is made the default.
+                    let is_first: bool = tx.query_row(
+                        "SELECT NOT EXISTS(
+                             SELECT 1 FROM workspace_attachments WHERE topic_id = ?1)",
+                        [topic_id.to_string()],
+                        |row| row.get(0),
+                    )?;
                     let id = insert_workspace(&tx, workspace)?;
-                    if set_as_default {
+                    if set_as_default || is_first {
                         set_default_workspace(&tx, topic_id, Some(&id.to_string()))?;
                     }
                     if let Some(session_id) = active_session_id {

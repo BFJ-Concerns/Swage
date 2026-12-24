@@ -8,3 +8,6 @@ pub const SKILL_NOT_FOUND: &str = "skill_not_found";
 /// message that could not be queued behind the running turn, a skill or
 /// approval request. The error ends no turn: one that is running carries on.
 pub const REQUEST_FAILED: &str = "request_failed";
+/// Another view holds the conversation and answered when asked whether it
+/// was there. Sent as the only frame of a socket the gateway then closes.
+pub const ALREADY_CONNECTED: &str = "already_connected";

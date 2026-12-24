@@ -545,6 +545,20 @@ impl AuditStore for SqliteStorage {
                 predicates.push("session_id = ?");
                 values.push(Box::new(session_id.to_string()));
             }
+            if let Some(session_id) = filter.involving_session {
+                // Each alternative has an index of its own.
+                predicates.push(
+                    "(session_id = ? \
+                      OR json_extract(metadata_json, '$.agent_session_id') = ? \
+                      OR json_extract(metadata_json, '$.acted_on_session_id') = ? \
+                      OR (entity_kind IN ('conversation', 'session', 'session_effort', \
+                                          'session_permission_preset') \
+                          AND entity_id = ?))",
+                );
+                for _ in 0..4 {
+                    values.push(Box::new(session_id.to_string()));
+                }
+            }
             if let Some(entity_kind) = filter.entity_kind {
                 predicates.push("entity_kind = ?");
                 values.push(Box::new(entity_kind));

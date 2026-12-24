@@ -754,6 +754,54 @@ impl SessionStore for SqliteStorage {
             })
     }
 
+    async fn change_session_model(
+        &self,
+        id: Uuid,
+        model: String,
+        metadata: Vec<(&'static str, Option<Value>)>,
+        records: Vec<crate::model::NewAuditEvent>,
+    ) -> Result<Session, StorageError> {
+        let metadata = metadata
+            .into_iter()
+            .map(|(key, value)| Ok((metadata_key_path(key)?, value)))
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        let affected = self
+            .with_conn(move |conn| {
+                let transaction = conn.unchecked_transaction()?;
+                let affected = transaction.execute(
+                    "UPDATE sessions
+                     SET selected_model_id = ?2, unmatched_model_choice = NULL, updated_at = ?3
+                     WHERE id = ?1",
+                    params![id.to_string(), model, Utc::now().to_rfc3339()],
+                )?;
+                if affected == 0 {
+                    return Ok(0);
+                }
+                for (path, value) in metadata {
+                    match value {
+                        Some(value) => transaction.execute(
+                            "UPDATE sessions
+                             SET metadata_json = json_set(COALESCE(metadata_json, '{}'), ?2, json(?3))
+                             WHERE id = ?1",
+                            params![id.to_string(), path, value.to_string()],
+                        )?,
+                        None => transaction.execute(
+                            "UPDATE sessions SET metadata_json = json_remove(metadata_json, ?2)
+                             WHERE id = ?1",
+                            params![id.to_string(), path],
+                        )?,
+                    };
+                }
+                for record in records {
+                    crate::sqlite::audit::insert_audit_event(&transaction, record)?;
+                }
+                transaction.commit()?;
+                Ok(affected)
+            })
+            .await?;
+        self.session_after_metadata_write(id, affected).await
+    }
+
     async fn set_session_permission_preset(
         &self,
         id: Uuid,

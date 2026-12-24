@@ -12,4 +12,9 @@ resolved_at?: string | null, id: string, module_id: string, body: string, tags: 
 /**
  * Who left the note: an agent id, or "user" for the web surface.
  */
-author: string, created_at: string, updated_at: string, };
+author: string,
+/**
+ * Who last changed what the note says, where anybody has: an agent id,
+ * or "user".
+ */
+edited_by?: string | null, created_at: string, updated_at: string, };
