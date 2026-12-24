@@ -58,8 +58,8 @@ pub async fn remove_plugin(
     caller: RouteCaller,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    // Finish stopping the package even if the request disconnects after the
-    // durable removal is recorded.
+    // The person's removal goes ahead though their request disconnects while
+    // it waits for another install to finish.
     tokio::spawn(async move { state.plugins.remove(&name, caller.config_change()).await })
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?

@@ -945,6 +945,44 @@ async fn a_grant_the_person_makes_of_an_agents_secret_outlasts_its_new_value() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_removal_stopped_while_it_waits_for_an_install_removes_nothing() {
+    let fixture = fixture().await;
+    let source = fixture.package().display().to_string();
+    fixture
+        .call(
+            fixture.in_topic,
+            json!({"action": "install", "source_path": source}),
+        )
+        .await
+        .unwrap();
+    let installing = fixture.state.plugins.hold_installs().await;
+    let stopped = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        fixture.call(
+            fixture.in_topic,
+            json!({"action": "remove", "plugin": "greeter"}),
+        ),
+    )
+    .await;
+    assert!(stopped.is_err(), "the removal waits for the install");
+    drop(installing);
+    // A removal still waiting would take its turn before this one.
+    drop(fixture.state.plugins.hold_installs().await);
+    assert!(
+        fixture
+            .state
+            .plugins
+            .list()
+            .await
+            .unwrap()
+            .plugins
+            .iter()
+            .any(|plugin| plugin.name == "greeter"),
+        "the plugin the stopped call named is still installed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_an_agent_removes_is_gone_and_recorded_against_its_session() {
     let fixture = fixture().await;
     let source = fixture.package().display().to_string();
