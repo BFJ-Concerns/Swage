@@ -11,12 +11,13 @@ use swage_protocol::client::routes::{ParameterType, Route};
 use super::{OPERATION, reads};
 
 /// How any resource's tool is called, and what a call does.
-const CALLING: &str = "Each call runs one operation, named in `operation`. The operations are listed below. \
-     One marked as a reading returns what is stored and changes nothing. Every other \
-     operation makes its change when it is called, and the tool asks the person nothing \
-     first. The change is made as the person's own screen makes it: the same checks decide \
-     whether it is accepted, it takes effect as theirs would, and it is recorded in the \
-     audit trail against this session.\n\n\
+const CALLING: &str = "Each call runs one operation, named in `operation`. The operations are \
+     listed below. One marked as a reading returns what is stored and changes nothing. Every \
+     other operation makes its change when it is called. The tool itself does not ask the \
+     person first; a conversation whose permissions have it ask before it acts puts the call to \
+     them, and the change is made once they allow it. The change is made as the person's own \
+     screen makes it: the same checks decide whether it is accepted, it takes effect as theirs \
+     would, and it is recorded in the audit trail against this session.\n\n\
      An operation can take three things. `path` holds the values that say which item it \
      acts on, under the names its line below gives. `query` holds values that narrow a \
      reading. `body` holds what a change sets. To learn what an operation takes, call it \

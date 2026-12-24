@@ -715,34 +715,44 @@
     "CreateSecretRequest": {
       "properties": {
         "backend_kind": {
+          "description": "Where the value lives: `managed`, kept by the gateway, which needs\n`value`; or `env` or `file`, read from the gateway's environment or a\nfile on its host, which needs `external_reference`. An agent stores\nonly a `managed` secret.",
           "type": "string"
         },
         "external_reference": {
+          "description": "The environment variable's name for `env`, or the file's path for\n`file`.",
           "type": [
             "string",
             "null"
           ]
         },
         "material_kind": {
+          "description": "What the credential is: `token`, `password`, `totp_secret`, `ssh_key`,\n`provider_key`, `channel_token`, `device_credential`, `plugin_secret`,\nor a name of your own for another kind. The kinds from `provider_key`\non are ones Swage uses itself and enters on no website.",
           "type": "string"
         },
-        "metadata": true,
+        "metadata": {
+          "description": "Notes kept with the secret and shown with it. For `file`, a\n`json_pointer` here names the JSON field of the file to read."
+        },
         "name": {
+          "description": "What the secret is listed as.",
           "type": "string"
         },
         "owner_kind": {
+          "description": "Whose the secret is. An agent stores one only as `agent`, and may\ngrant only such a secret to a plugin; `operator` is the person's own.",
           "type": "string"
         },
         "scope_id": {
+          "description": "The plugin or provider the scope names, or for `site` the website's\naddress alone, such as `https://example.org`. Left out for `global`.",
           "type": [
             "string",
             "null"
           ]
         },
         "scope_kind": {
+          "description": "What may use the secret: `global` for anything in the installation,\n`plugin` or `provider` for the one `scope_id` names, or `site` for the\none website it may be entered on.",
           "type": "string"
         },
         "value": {
+          "description": "The value to keep, for a `managed` secret.",
           "type": [
             "string",
             "null"
@@ -1279,22 +1289,29 @@
           ]
         },
         "material_kind": {
+          "description": "What the credential is, which decides the form of the value: `token`,\n`provider_key`, `channel_token`, `device_credential`, `plugin_secret`,\n`password` or `totp_secret`. No other kind can be generated.",
           "type": "string"
         },
-        "metadata": true,
+        "metadata": {
+          "description": "Notes kept with the secret and shown with it."
+        },
         "name": {
+          "description": "What the secret is listed as.",
           "type": "string"
         },
         "owner_kind": {
+          "description": "Whose the secret is. An agent stores one only as `agent`, and may\ngrant only such a secret to a plugin; `operator` is the person's own.",
           "type": "string"
         },
         "scope_id": {
+          "description": "The plugin or provider the scope names, or for `site` the website's\naddress alone, such as `https://example.org`. Left out for `global`.",
           "type": [
             "string",
             "null"
           ]
         },
         "scope_kind": {
+          "description": "What may use the secret: `global` for anything in the installation,\n`plugin` or `provider` for the one `scope_id` names, or `site` for the\none website it may be entered on.",
           "type": "string"
         }
       },
@@ -2412,13 +2429,17 @@
     "RotateSecretRequest": {
       "properties": {
         "external_reference": {
+          "description": "Where an `env` or `file` secret is read from now on. An agent cannot\nchange it.",
           "type": [
             "string",
             "null"
           ]
         },
-        "metadata": true,
+        "metadata": {
+          "description": "Replaces the notes kept with the secret; left out, they stay."
+        },
         "value": {
+          "description": "The new value, for a `managed` secret.",
           "type": [
             "string",
             "null"

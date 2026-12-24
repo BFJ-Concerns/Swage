@@ -1095,7 +1095,9 @@ fn generate_material(
         "totp_secret" => ("", BASE32, 20),
         other => {
             return Err(GatewayError::ValidationError(format!(
-                "secret generation is not supported for '{other}'"
+                "A secret of kind '{other}' cannot be generated. Send `material_kind` as one of \
+                 token, provider_key, channel_token, device_credential, plugin_secret, password \
+                 or totp_secret."
             )));
         }
     };

@@ -844,23 +844,48 @@ pub struct GitSignResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct CreateSecretRequest {
+    /// What the secret is listed as.
     pub name: String,
+    /// What the credential is: `token`, `password`, `totp_secret`, `ssh_key`,
+    /// `provider_key`, `channel_token`, `device_credential`, `plugin_secret`,
+    /// or a name of your own for another kind. The kinds from `provider_key`
+    /// on are ones Swage uses itself and enters on no website.
     pub material_kind: String,
+    /// Whose the secret is. An agent stores one only as `agent`, and may
+    /// grant only such a secret to a plugin; `operator` is the person's own.
     pub owner_kind: String,
+    /// Where the value lives: `managed`, kept by the gateway, which needs
+    /// `value`; or `env` or `file`, read from the gateway's environment or a
+    /// file on its host, which needs `external_reference`. An agent stores
+    /// only a `managed` secret.
     pub backend_kind: String,
+    /// What may use the secret: `global` for anything in the installation,
+    /// `plugin` or `provider` for the one `scope_id` names, or `site` for the
+    /// one website it may be entered on.
     pub scope_kind: String,
+    /// The plugin or provider the scope names, or for `site` the website's
+    /// address alone, such as `https://example.org`. Left out for `global`.
     pub scope_id: Option<String>,
+    /// Notes kept with the secret and shown with it. For `file`, a
+    /// `json_pointer` here names the JSON field of the file to read.
     #[ts(optional, type = "unknown | null")]
     pub metadata: Option<Value>,
+    /// The value to keep, for a `managed` secret.
     pub value: Option<String>,
+    /// The environment variable's name for `env`, or the file's path for
+    /// `file`.
     pub external_reference: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct RotateSecretRequest {
+    /// The new value, for a `managed` secret.
     pub value: Option<String>,
+    /// Where an `env` or `file` secret is read from now on. An agent cannot
+    /// change it.
     pub external_reference: Option<String>,
+    /// Replaces the notes kept with the secret; left out, they stay.
     #[ts(optional, type = "unknown | null")]
     pub metadata: Option<Value>,
 }
@@ -870,16 +895,28 @@ pub const MAX_GENERATED_SECRET_LENGTH: usize = 1024;
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct GenerateSecretRequest {
+    /// What the secret is listed as.
     pub name: String,
+    /// What the credential is, which decides the form of the value: `token`,
+    /// `provider_key`, `channel_token`, `device_credential`, `plugin_secret`,
+    /// `password` or `totp_secret`. No other kind can be generated.
     pub material_kind: String,
+    /// Whose the secret is. An agent stores one only as `agent`, and may
+    /// grant only such a secret to a plugin; `operator` is the person's own.
     pub owner_kind: String,
+    /// What may use the secret: `global` for anything in the installation,
+    /// `plugin` or `provider` for the one `scope_id` names, or `site` for the
+    /// one website it may be entered on.
     pub scope_kind: String,
+    /// The plugin or provider the scope names, or for `site` the website's
+    /// address alone, such as `https://example.org`. Left out for `global`.
     pub scope_id: Option<String>,
     /// Requested total length. Shorter values are raised to the minimum for
     /// the material kind. The default is 32 characters.
     #[schemars(range(max = MAX_GENERATED_SECRET_LENGTH))]
     #[ts(optional, type = "number | null")]
     pub length: Option<usize>,
+    /// Notes kept with the secret and shown with it.
     #[ts(optional, type = "unknown | null")]
     pub metadata: Option<Value>,
 }
