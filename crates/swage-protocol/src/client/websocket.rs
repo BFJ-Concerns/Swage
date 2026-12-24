@@ -31,9 +31,11 @@
 //! holder, with a `heartbeat` sent at once, and the socket that asked waits
 //! for its opening frame. A frame from the holder refuses the socket. The
 //! holder closing its socket or falling silent (see *Liveness*) admits it,
-//! the moment the gateway lets the holder go. The wait is therefore never
-//! longer than the gateway waits on a silent view, and what the socket's
-//! view sent while it waited is acted on once it is admitted.
+//! the moment the gateway lets the holder go. The wait on one holder is
+//! therefore never longer than the gateway waits on a silent view. Where
+//! several sockets wait, one is admitted and the rest ask that new holder
+//! in the same way. What a socket's view sent while it waited is acted on
+//! once it is admitted.
 //!
 //! A refused view holds nothing and may dial again. Because a holder that
 //! has just gone can have an answer still on its way, a view takes one

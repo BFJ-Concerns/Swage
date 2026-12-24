@@ -525,16 +525,22 @@ describe("a message sent before the conversation is connected", () => {
       expect(socketsOf("conv-left")[0].readyState).toBe(MockWebSocket.OPEN);
     });
 
-    it("waits through one refusal while out of view, and is sent on the next connection", () => {
+    it("waits through one refusal while out of view, and is sent on the next connection", async () => {
       const { store, unsent } = storeWithEvents();
       store.connectTo("conv-left");
-      refuseLatest();
       store.sendMessage("conv-left", "Follow up", null, undefined, null, "send-id");
       store.connectTo("conv-other");
+      // The socket the message waits for is refused once the person has gone.
+      const [first] = socketsOf("conv-left");
+      first.simulateOpen();
+      first.simulateMessage({ type: "error", code: "already_connected", message: "Already owned" });
+      expect(unsent).toEqual([]);
 
-      socketsOf("conv-left").at(-1)!.simulateAttached();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(socketsOf("conv-left")).toHaveLength(2);
+      socketsOf("conv-left")[1].simulateAttached();
 
-      expect(socketsOf("conv-left").flatMap((socket) => sentFrames(socket))).toEqual([followUp]);
+      expect(socketsOf("conv-left").map((socket) => sentFrames(socket))).toEqual([[], [followUp]]);
       expect(unsent).toEqual([]);
     });
 

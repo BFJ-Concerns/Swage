@@ -732,7 +732,15 @@ async fn a_message_written_as_its_socket_closes_is_run() {
     })
     .await
     .expect("the message and its reply are recorded though the view has gone");
-    assert_eq!(recorded[0].content, "Sent on the way out");
+    assert_eq!(
+        recorded
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Sent on the way out", "Answered."],
+        "the message ran once, to the whole of its reply"
+    );
+    assert_eq!(recorded[0].turn_id, recorded[1].turn_id);
     server.abort();
 }
 
