@@ -1457,6 +1457,82 @@ mod tests {
         assert_eq!(user_inputs, vec!["before", "after"]);
     }
 
+    /// Linking a chat again moves it: the next message reaches the
+    /// conversation the new link opened, in the topic its code named, and
+    /// the one it reached before is left as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chat_linked_again_to_another_topic_reaches_its_new_conversation() {
+        let (base_url, telegram) = start_mock_telegram().await;
+        let client = connect_mock_client(base_url).await;
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = test_state(
+            storage.clone(),
+            MockProvider::new(vec![
+                MockProvider::text_round("first reply"),
+                MockProvider::text_round("second reply"),
+            ]),
+            client.clone(),
+        );
+        let bot_id = client.ensure_bot_id().await.unwrap().to_string();
+        let linked = || async {
+            storage
+                .get_channel_link("telegram", &bot_id, "777")
+                .await
+                .unwrap()
+                .expect("the chat is linked")
+        };
+
+        Box::pin(link_chat(&state, &client, &telegram, 1, 777)).await;
+        telegram.push_update(2, 777, "to the first");
+        Box::pin(poll_once(&state, &client)).await.unwrap();
+        telegram.wait_for_reply("777", "first reply").await;
+        let first = linked().await;
+
+        let topic = swage_storage::TopicStore::create(
+            storage.as_ref(),
+            swage_storage::NewTopic {
+                name: "Moved here".into(),
+                slug: "moved-here".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let code = crate::onboarding::create_channel_link_code(
+            &state,
+            CreateChannelLinkCodeRequest {
+                integration: ExternalChannelIntegration::Telegram,
+                topic_id: Some(topic.id),
+                agent_id: None,
+                home_target: None,
+            },
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        )
+        .await
+        .unwrap()
+        .link_code;
+        telegram.push_update(3, 777, &format!("/link {code}"));
+        Box::pin(poll_once(&state, &client)).await.unwrap();
+        telegram.push_update(4, 777, "to the second");
+        Box::pin(poll_once(&state, &client)).await.unwrap();
+        telegram.wait_for_reply("777", "second reply").await;
+
+        let second = linked().await;
+        assert_eq!(second.topic_id, topic.id);
+        assert_ne!(first.session_id, second.session_id);
+        for (link, said) in [(first, "to the first"), (second, "to the second")] {
+            let threads = storage
+                .list_by_session(link.session_id.unwrap())
+                .await
+                .unwrap();
+            let turns = storage.list_turns_by_thread(threads[0].id).await.unwrap();
+            let heard: Vec<_> = turns
+                .iter()
+                .filter_map(|turn| turn.user_input.as_deref())
+                .collect();
+            assert_eq!(heard, [said]);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn queued_mid_turn_messages_are_presented_together_next_turn() {
         let (base_url, telegram) = start_mock_telegram().await;

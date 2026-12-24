@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{Query, State};
+use axum::extract::{Path as RoutePath, Query, State};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect};
 use axum::routing::get;
@@ -2106,6 +2106,173 @@ async fn the_agents_browser_never_reaches_the_gateways_own_address() {
         Vec::<String>::new(),
         "no request reached the gateway"
     );
+    host.shutdown().await;
+}
+
+/// A page has other ways to a server than opening it: it can have Chromium
+/// fetch a link's destination, or run it out of sight, before the link is
+/// followed. None of them brings back an answer of the gateway's, and the click
+/// that follows, there or to a site the person has not listed, is refused as
+/// any other is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_page_has_the_agents_browser_fetch_the_gateway_ahead_of_a_click() {
+    const TOKEN: &str = "/api/page-token";
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let temp = TempDir::new().expect("temporary gateway root");
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.browser = browser_config(&binary, temp.path(), "localhost".into());
+    let browser_settings = config.runtime.tools.browser.clone();
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let mut state = AppState::new_with_config_root(
+        storage.clone(),
+        storage,
+        Arc::new(ChannelProvider::new("browser-channel-model", vec![])),
+        config,
+        swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        temp.path().to_path_buf(),
+    );
+    let gateway = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind the gateway");
+    let port = gateway.local_addr().unwrap().port();
+    state.serve_on_port(port);
+    let answered = Arc::new(std::sync::Mutex::new(Vec::<(String, u16)>::new()));
+    let router = build_router(state.clone()).layer(axum::middleware::from_fn({
+        let answered = Arc::clone(&answered);
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let answered = Arc::clone(&answered);
+            async move {
+                let uri = request.uri().to_string();
+                let response = next.run(request).await;
+                let status = response.status().as_u16();
+                answered.lock().unwrap().push((uri, status));
+                response
+            }
+        }
+    }));
+    tokio::spawn(async move { axum::serve(gateway, router).await.unwrap() });
+
+    // A site the person has not listed, which no rule may open for the page.
+    let elsewhere = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let unlisted = format!("http://{}/", elsewhere.local_addr().unwrap());
+    let opened_elsewhere = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&opened_elsewhere);
+    let other_site = Router::new().fallback(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        async { ([("cache-control", "max-age=600")], Html("elsewhere")) }
+    });
+    tokio::spawn(async move { axum::serve(elsewhere, other_site).await.unwrap() });
+
+    let token = format!("http://localhost:{port}{TOKEN}");
+    let rules = |kind: &str, url: &str| {
+        serde_json::json!({
+            kind: [{ "source": "list", "urls": [url, unlisted], "eagerness": "immediate" }]
+        })
+        .to_string()
+    };
+    let element = |kind: &str, url: &str| {
+        format!(
+            r#"<script type="speculationrules">{}</script>"#,
+            rules(kind, url)
+        )
+    };
+    let ways: std::collections::BTreeMap<&'static str, String> = [
+        ("prefetch", element("prefetch", &token)),
+        ("prerender", element("prerender", &token)),
+        ("redirected", element("prefetch", "/away")),
+        ("header", String::new()),
+        ("link-prefetch", format!(r#"<link rel="prefetch" as="document" href="{token}">"#)),
+        ("link-prerender", format!(r#"<link rel="prerender" href="{token}">"#)),
+        ("elsewhere-prefetch", format!(r#"<link rel="prefetch" as="document" href="{unlisted}">"#)),
+        ("elsewhere-prerender", format!(r#"<link rel="prerender" href="{unlisted}">"#)),
+        (
+            "worker",
+            format!(
+                r#"<script>new Worker(URL.createObjectURL(new Blob(["fetch('{token}', {{mode: 'no-cors'}})"])))</script>"#
+            ),
+        ),
+    ]
+    .into();
+    let names: Vec<&'static str> = ways.keys().copied().collect();
+    let header_rules = rules("prefetch", &token);
+    let link = token.clone();
+    let server = Router::new()
+        .route(
+            "/way/{name}",
+            get(move |RoutePath(name): RoutePath<String>| {
+                let ahead = &ways[name.as_str()];
+                let href = match name.as_str() {
+                    "redirected" => "/away",
+                    name if name.starts_with("elsewhere") => unlisted.as_str(),
+                    _ => link.as_str(),
+                };
+                let page = Html(format!(
+                    r#"<title>{name}</title><main><p>Under test</p><a href="{href}">Go</a></main>{ahead}"#
+                ));
+                let told = (name == "header")
+                    .then_some([("speculation-rules", r#""/rules""#)]);
+                async move { (told, page) }
+            }),
+        )
+        .route(
+            "/rules",
+            get(move || async move {
+                ([("content-type", "application/speculationrules+json")], header_rules)
+            }),
+        )
+        .route(
+            "/away",
+            get(move || async move { Redirect::temporary(&token) }),
+        );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let test_server = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+
+    let host = state.browser_host_for_tests().await.expect("browser host");
+    let turn = BrowserTurn::new(host.clone(), "fetched-ahead".into(), &browser_settings);
+    for name in names {
+        let page = turn
+            .navigate(&format!("{test_server}/way/{name}"))
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .output;
+        // Time for the browser to fetch what the page asks it to.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let go = extract_ref_for_name(&page, "Go").expect("the link");
+        let clicked = match turn.click(&go).await {
+            Ok((shown, _)) => shown.output,
+            Err(error) => error.to_string(),
+        };
+        // A `<link>` to another site asks it for the page, as an image would,
+        // and the click is held all the same.
+        let is_elsewhere = name.starts_with("elsewhere");
+        let refusal = if is_elsewhere {
+            "Blocked private or metadata destination"
+        } else {
+            "Swage's own address"
+        };
+        assert!(
+            clicked.contains(refusal),
+            "{name}: the click opened the link: {clicked}"
+        );
+        let asked_elsewhere = opened_elsewhere.swap(0, Ordering::SeqCst);
+        assert!(
+            is_elsewhere || asked_elsewhere == 0,
+            "{name}: a rule of the page's opened a site nobody was asked about"
+        );
+    }
+    let given: Vec<_> = answered
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, status)| *status != 403)
+        .cloned()
+        .collect();
+    assert_eq!(given, [], "the gateway answered a request of the browser's");
     host.shutdown().await;
 }
 

@@ -23,6 +23,12 @@ pub struct SkillItem {
     /// off is listed here and nowhere else: no turn is offered it, and it
     /// has no slash command.
     pub switched_on: bool,
+    /// The agents whose own directories hold the skill, where nothing
+    /// else in the scope does: it is offered to them alone. Empty for any
+    /// other skill.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub agents: Vec<String>,
 }
 
 /// Which scope's skills to list.
@@ -34,6 +40,11 @@ pub struct SkillListQuery {
     pub topic_id: Option<Uuid>,
     /// An agent whose own skills to include, from its directory's `skills/`.
     pub agent_id: Option<String>,
+    /// Include as well each skill that only an agent's own directory in the
+    /// scope holds, naming those agents in its `agents`.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub every_agent: bool,
 }
 
 /// Switch a skill on or off for the install.

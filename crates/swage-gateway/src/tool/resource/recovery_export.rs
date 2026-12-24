@@ -1,6 +1,6 @@
 //! The installation's recovery exports, as Settings → Recovery captures
 //! and lists them. Reading a bundle back is the person's: it carries every
-//! managed secret's value.
+//! managed secret's value, and where each other secret is read from.
 
 use swage_tool::configuration;
 
@@ -16,8 +16,11 @@ pub(super) const RECOVERY_EXPORT: ResourceRoutes = ResourceRoutes {
         `create_recovery_export` captures one and returns its summary: its `id`, when it was \
         made, its size and a count of each kind of thing it holds. `list_recovery_exports` \
         returns the same summaries, newest first. Neither returns the bundle, which carries \
-        the value of every secret the gateway holds: the person downloads it, from \
-        Settings → Recovery. Capturing an export saves no file. The gateway keeps the last \
+        the value of every secret the gateway stores itself: the person downloads it, from \
+        Settings → Recovery. A secret read from an environment variable or a file is in the \
+        bundle by the name of the variable or the file's path, without its value, so the \
+        installation set up from it needs that variable or file there too; tell the person \
+        so where they have such secrets. Capturing an export saves no file. The gateway keeps the last \
         twenty in memory and loses them when it restarts, so one that is wanted is \
         downloaded before then.\n\n\
         It applies when the person asks for a recovery export or a way to move or restore \

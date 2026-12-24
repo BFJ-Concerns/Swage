@@ -319,11 +319,20 @@ async fn changed(
 impl Tool for AgentDefinitionTool {
     fn effect(&self, params: &Value) -> swage_tool::session_policy::CallEffect {
         use swage_tool::session_policy::CallEffect;
-        if params.get("action").and_then(Value::as_str) == Some("list") {
-            CallEffect::Observe
-        } else {
-            CallEffect::Act
+        match params.get("action").and_then(Value::as_str) {
+            Some("list") => CallEffect::Observe,
+            // The next sessions run under the chosen agent's instructions and
+            // grants, as with `topic`'s `set_default_agent`, which makes the
+            // same choice and is reviewed the same.
+            Some("set_default" | "clear_default") => CallEffect::Admit,
+            _ => CallEffect::Act,
         }
+    }
+
+    /// Choosing the starting agent and editing a definition are different
+    /// things to allow, so each action is asked about apart.
+    fn approval_action_argument(&self) -> Option<&str> {
+        Some("action")
     }
 
     fn name(&self) -> &str {
@@ -364,7 +373,9 @@ impl Tool for AgentDefinitionTool {
          the installation's, and clearing the installation's leaves the built-in assistant. \
          Where the chosen agent has since been deleted, with no global definition of the \
          same id left in its place, or can no longer be selected, new conversations start \
-         with the built-in assistant until another is chosen.\n\n\
+         with the built-in assistant until another is chosen. A session started afterwards \
+         with no agent named runs under the chosen agent's instructions and tool grants, so \
+         the person may be asked to approve either call.\n\n\
          A definition is stored for every topic unless `scope` is `topic`, which stores it for \
          this session's topic alone, where it hides a global definition with the same id. \
          Every change this tool makes is written to the audit trail with the state before and \
@@ -811,6 +822,40 @@ mod tests {
     /// Whoever saves or lists a definition is told which of its tools the
     /// installation's rules leave without effect, with a note on why, until
     /// those rules name them.
+    /// The starting agent is chosen here and with `topic`, and either is
+    /// reviewed alike: widening what later sessions reach, under a subject
+    /// of its own that no answer to another action covers.
+    #[test]
+    fn choosing_the_starting_agent_is_reviewed_as_the_topic_tool_s_choice_is() {
+        use swage_protocol::client::question::QuestionSubject;
+        use swage_tool::approval_subject::approval_subject;
+        use swage_tool::session_policy::CallEffect;
+
+        let topic = crate::tool::resource::resource_tools()
+            .into_iter()
+            .find(|tool| tool.name() == "topic")
+            .expect("the topic tool");
+        let theirs = topic.effect(&json!({"operation": "set_default_agent"}));
+        assert_eq!(theirs, CallEffect::Admit);
+        for action in ["set_default", "clear_default"] {
+            assert_eq!(
+                AgentDefinitionTool.effect(&json!({"action": action})),
+                theirs
+            );
+            assert_eq!(
+                approval_subject(&AgentDefinitionTool, &json!({"action": action})),
+                QuestionSubject::ToolCall {
+                    tool: NAME.into(),
+                    action: Some(action.into()),
+                }
+            );
+        }
+        assert_eq!(
+            AgentDefinitionTool.effect(&json!({"action": "update"})),
+            CallEffect::Act
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_definition_is_reported_with_the_tools_it_names_without_effect() {
         let (ctx, state, _storage, _) = session_ctx().await;

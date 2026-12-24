@@ -845,6 +845,7 @@ async fn an_action_finishes_and_is_recorded_after_its_request_is_dropped() {
     use swage_storage::ApprovalStore;
 
     let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
+    crate::test_support::refuse_unanswerable_questions(&fixture.storage, &fixture.state).await;
     let state = fixture.state.clone();
     let call = ReplyControlCall {
         session_id: fixture.session_id,
@@ -2206,6 +2207,7 @@ async fn a_run_an_agents_control_starts_is_that_agents() {
         tool: "conversation_turn",
         session_id: agents_session,
         agent_id: "gateway".into(),
+        policy: None,
         turn_id: None,
     }
     .into();
@@ -2309,6 +2311,7 @@ async fn a_control_stops_with_the_agent_that_ran_it() {
         tool: "conversation_turn",
         session_id: agents_session,
         agent_id: "gateway".into(),
+        policy: None,
         turn_id: None,
     }
     .into();

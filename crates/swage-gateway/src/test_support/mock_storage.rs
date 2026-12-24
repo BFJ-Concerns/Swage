@@ -4421,8 +4421,9 @@ impl ApprovalStore for MockStorage {
         Ok(SessionQuestionResult::InTime(()))
     }
 
-    async fn create_approval(
+    async fn create_approval_as(
         &self,
+        id: Uuid,
         approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError> {
         use swage_protocol::client::question::QuestionOwner;
@@ -4442,7 +4443,7 @@ impl ApprovalStore for MockStorage {
                 .map(|thread| thread.session_id),
         };
         let approval_req = ApprovalRequest {
-            id: Uuid::new_v4(),
+            id,
             owner: approval.owner,
             session_id,
             agent_id: approval.agent_id,

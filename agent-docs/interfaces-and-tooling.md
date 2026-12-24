@@ -18,8 +18,9 @@ upgrade's query. `/api/health`, `/api/access`, `/api/pair` and the device
 link `/api/devices/connect` (authenticated by the device's shared token in
 its hello frame) are ungated; assets outside `/api/` are never gated.
 `AccessGate::is_own_machine` takes a loopback peer as the machine's own, and,
-where the gateway is bound to one specific address, a peer at any address the
-machine holds: source rewriting such as Docker's masquerade rule makes a
+where the gateway is bound to one specific address, a peer at any address one
+of the machine's interfaces holds (`swage_provider::own_addresses`; none where
+they cannot be read): source rewriting such as Docker's masquerade rule makes a
 connection to a bridge's own address arrive from another of them. Under a
 wildcard binding only loopback counts.
 
@@ -1494,7 +1495,15 @@ the catalogue.
 When a workspace directory moves on disk, the attachment can be relinked to
 its new path without detaching and re-attaching:
 `PUT /api/topics/{topic_id}/workspaces/{workspace_id}/relink`
-(`RelinkWorkspaceAttachmentRequest`: `path`). Relinking updates only the
+(`RelinkWorkspaceAttachmentRequest`: `path`). An attachment whose path a link
+has since taken somewhere else is listed with `is_missing` true and that
+place in `leads_to`; relinking to it accepts it. In a turn nobody attends,
+which passes reviews by itself, an agent's relink of such an attachment, or
+attach of the place it leads to, is refused (`require_accepted`), unless the
+session allows unanswered reach. An agent's attach or relink
+names the folder's own path: one that leads to another is refused, naming it,
+before the person is asked (`refusal_of_a_link` in
+`service/workspace_attachment.rs`). Relinking updates only the
 path and clears the missing flag; the attachment's label, configured
 permissions, trust state, and default status are preserved.
 

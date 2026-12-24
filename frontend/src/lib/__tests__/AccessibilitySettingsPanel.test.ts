@@ -20,6 +20,7 @@ import {
 import {
   DEFAULT_DISPLAY_PREFERENCES,
   DISPLAY_PREFERENCES_KEY,
+  readDisplayPreferences,
   type DisplayPreferences,
 } from "../display-preferences";
 import { motionEnabled, setMotionEnabled } from "../motion/motion";
@@ -43,6 +44,8 @@ let component: ReturnType<typeof mount> | undefined;
 let stopWatching: (() => void) | undefined;
 
 afterEach(async () => {
+  // A save still being answered would store its choice into the next test.
+  await new Promise((resolve) => setTimeout(resolve, 0));
   stopWatching?.();
   stopWatching = undefined;
   vi.unstubAllGlobals();
@@ -156,7 +159,7 @@ describe("Accessibility settings", () => {
     reset.click();
     flushSync();
 
-    expect(storedPreferences()).toEqual({ ...DEFAULT_DISPLAY_PREFERENCES, ...otherPreferences });
+    expect(readDisplayPreferences()).toEqual({ ...DEFAULT_DISPLAY_PREFERENCES, ...otherPreferences });
     // The gateway is sent the accessibility choices alone.
     const sent = vi.mocked(client.changeSettings).mock.lastCall![0].change.display;
     expect(Object.keys(sent!).sort()).toEqual(

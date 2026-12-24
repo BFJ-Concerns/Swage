@@ -23,7 +23,12 @@ use crate::{
 /// Returns 404 if `topic_id` does not correspond to a known topic.
 /// Returns 400 if `topic_id` is not a valid UUID (axum `Query` extractor
 /// enforces this automatically). Without a `topic_id`, lists the general
-/// scope's skills, including the global and agent layers.
+/// scope's skills, including the global and agent layers. With
+/// `every_agent`, the skills only an agent's own directory in the scope
+/// holds are listed too, each naming its agents.
+///
+/// Returns 422 if `agent_id` is not an agent id: it names a directory the
+/// skills are read from.
 ///
 /// When the Swage config root directory does not exist (e.g. on a fresh
 /// install or in a test environment without `SWAGE_HOME`), returns an empty
@@ -33,6 +38,16 @@ pub async fn list_skills(
     Query(params): Query<SkillListQuery>,
 ) -> Result<Json<SkillListResponse>, ApiError> {
     use swage_config::HierarchyLevel;
+
+    // A workflow worker with no definition runs under a reserved id, which
+    // is no agent's: its conversation lists the scope's skills alone.
+    let agent_id = params
+        .agent_id
+        .as_deref()
+        .filter(|agent_id| *agent_id != swage_config::RESERVED_WORKFLOW_AGENT_ID);
+    if let Some(agent_id) = agent_id {
+        crate::skill::validate_agent_scope_id(agent_id)?;
+    }
 
     // Verify the topic exists — return 404 for unknown IDs. No topic means
     // the general scope.
@@ -53,16 +68,19 @@ pub async fn list_skills(
     // Skill discovery is best-effort beneath the root retained by this gateway.
     let root = state.config_root.clone();
 
-    let skills = crate::skill::discover_every_skill_for_scope(
-        &root,
-        &topic.location(),
-        params.agent_id.as_deref(),
-    );
+    let skills = crate::skill::discover_every_skill_for_scope(&root, &topic.location(), agent_id);
+    let agents_own = if params.every_agent {
+        crate::skill::skills_only_agents_hold(&root, &topic.location(), &skills)
+    } else {
+        Vec::new()
+    };
     let switches = state.skill_switches.current();
 
-    let skill_items: Vec<SkillItem> = skills
+    let mut skill_items: Vec<SkillItem> = skills
         .into_iter()
-        .map(|s| {
+        .map(|skill| (skill, Vec::new()))
+        .chain(agents_own)
+        .map(|(s, agents)| {
             let switched_on = switches.is_on(&s);
             let always_active = s.level == HierarchyLevel::Agent;
             let level = match s.level {
@@ -84,9 +102,12 @@ pub async fn list_skills(
                 always_active,
                 shipped: s.shipped,
                 switched_on,
+                agents,
             }
         })
         .collect();
+    // An agent's own come first, and a stable sort keeps the rest in order.
+    skill_items.sort_by_key(|skill| !skill.always_active);
 
     Ok(Json(SkillListResponse {
         skills: skill_items,

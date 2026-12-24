@@ -130,7 +130,7 @@ pub async fn attach_topic_workspace(
     Path(topic_id): Path<Uuid>,
     Json(req): Json<CreateWorkspaceAttachmentRequest>,
 ) -> Result<(StatusCode, Json<WorkspaceAttachmentResponse>), ApiError> {
-    let svc = WorkspaceAttachmentService::for_caller(state, caller.config_change());
+    let svc = WorkspaceAttachmentService::for_caller(state, caller);
     Ok((
         StatusCode::CREATED,
         Json(svc.attach_workspace(topic_id, req).await?),
@@ -144,7 +144,7 @@ pub async fn update_topic_workspace_trust(
     Path((topic_id, workspace_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateWorkspaceTrustRequest>,
 ) -> Result<Json<WorkspaceAttachmentResponse>, ApiError> {
-    let svc = WorkspaceAttachmentService::for_caller(state, caller.config_change());
+    let svc = WorkspaceAttachmentService::for_caller(state, caller);
     Ok(Json(svc.set_trust(topic_id, workspace_id, req).await?))
 }
 
@@ -155,7 +155,7 @@ pub async fn relink_topic_workspace(
     Path((topic_id, workspace_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<RelinkWorkspaceAttachmentRequest>,
 ) -> Result<Json<WorkspaceAttachmentResponse>, ApiError> {
-    let svc = WorkspaceAttachmentService::for_caller(state, caller.config_change());
+    let svc = WorkspaceAttachmentService::for_caller(state, caller);
     Ok(Json(
         svc.relink_workspace(topic_id, workspace_id, req).await?,
     ))
@@ -167,7 +167,7 @@ pub async fn detach_topic_workspace(
     caller: RouteCaller,
     Path((topic_id, workspace_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    let svc = WorkspaceAttachmentService::for_caller(state, caller.config_change());
+    let svc = WorkspaceAttachmentService::for_caller(state, caller);
     svc.detach_workspace(topic_id, workspace_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

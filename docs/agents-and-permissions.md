@@ -183,13 +183,13 @@ out](#tools-a-wildcard-leaves-out).
 
 | Tool | What it reads or changes |
 |---|---|
-| `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic. |
+| `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic, and choose the agent new conversations there start as, which a session that reviews actions asks you about first, as with `topic`. |
 | `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. Attaching, trusting or relinking a folder, and choosing the starting agent, widen what later sessions can reach, and listing the machine's folders reads outside the session's own, so a session that reviews actions asks you before any of these, even in a sandboxed turn. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
 | `security_settings` | The installation or topic security settings, including the preset for new sessions. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. It reads the permission preset of the session it runs in and cannot change it. The gateway token check is installation-wide. |
 | `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search and when a session is archived, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
-| `channel` | The messaging services an agent can be reached through, the chats already linked, and the link codes not yet used. It can issue a link code, which sends the linked chat's replies back to that chat and nowhere else. A wildcard grant excludes it, because a code lets a messaging account talk to an agent as you do. |
+| `channel` | The messaging services an agent can be reached through, the chats already linked, and which link codes are not yet used, without the codes themselves. It can issue a link code for Telegram, which sends the linked chat's replies back to that chat and nowhere else. A wildcard grant excludes it, because a code lets a messaging account talk to an agent as you do. |
 | `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service. A wildcard grant excludes it, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
 
 ### What `settings` leaves to you
@@ -199,17 +199,20 @@ backend's, by its origin alone, and a provider's key only as whether it has
 one. It cannot:
 
 - attach a key the installation already holds, in an environment variable or a
-  stored secret, to a provider. It can give a provider a key you give it;
+  stored secret, to a provider. It can give a provider a key you give it. You
+  choose a stored secret on the Providers page, and name an environment
+  variable in `config.toml`;
 - change where or how a provider that holds a key sends it: its address, its
   protocol, or whether the key may travel unencrypted;
 - sign a provider in or out, such as Codex;
-- choose a program the gateway runs on its own machine, such as the Python
-  interpreter or the browser, or add hosts the browser may reach beyond its
-  defaults;
+- choose or clear a program the gateway runs on its own machine, such as the
+  Python interpreter or the browser, or change the hosts the browser may reach
+  beyond its defaults. You set these in `config.toml`;
 - point a provider or web search at a private, link-local or metadata address,
   such as those a home or office network uses, or at any address this machine
   holds. The exception is an address whose scheme (`http` or `https`), host
-  and port are those of one you have already given a provider or web search.
+  and port are those of one you have already given a provider or web search, so
+  an agent that changes only the path of a service of yours leaves it in reach.
   Another machine on your network that holds a public address is reached as any
   public address is.
 
@@ -217,6 +220,10 @@ Swage keeps to the last of these on every later call, even if the address
 comes to lead somewhere else. No plugin that builds the requests to an address
 an agent set, or stands around them, is handed a secret you granted it.
 Settings marks such an address until you choose **Trust this address**.
+
+A change that names something that is not a setting is refused, so a misspelt
+name is never reported as saved. Choosing a default model makes its provider
+the default too.
 
 ### Tools outside the bundle
 
@@ -322,7 +329,7 @@ service is used on.
 
 `remembered_answer` lists the answers the installation remembers, as Settings
 → Security shows them, and forgets one, so that what it allowed is asked about
-again. A forgotten answer is recorded as forgotten by you or by the agent, in
+again, unless a wider answer still allows it. A forgotten answer is recorded as forgotten by you or by the agent, in
 the conversation it worked in.
 
 `recovery_export` captures a recovery export and lists those captured, as
@@ -961,7 +968,8 @@ script or plugin process is refused both, whatever `sandbox.network` says:
   `egress_hosts` or not. Under `none` there is nothing to reach. The browser
   an agent drives is refused it too: no page opens or calls any address of
   this machine at that port, by any name, though you list the host for the
-  browser. A listed host's other ports, such as a development server's, open.
+  browser. A page cannot have the browser fetch the gateway ahead of a click
+  either. A listed host's other ports, such as a development server's, open.
 - **Local (Unix) sockets.** The session and system buses, Docker, Podman and
   containerd, a database's socket, a terminal multiplexer, the display: all
   are refused. A command reaches the servers it starts itself, sockets in the

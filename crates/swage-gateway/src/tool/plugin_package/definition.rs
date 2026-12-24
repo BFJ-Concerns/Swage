@@ -126,12 +126,12 @@ pub(super) fn parameters() -> Value {
             "scope": {
                 "type": "string",
                 "enum": ["topic", "install", "none"],
-                "description": "Where the change applies. topic: one topic, this conversation's unless topic_id names another. install: the whole install, every topic that has not switched the plugin off. none, for install only: install without enabling; a plugin installed for the first time is then enabled nowhere, and a new revision serves where the plugin is enabled already. Omitted: this conversation's topic, or the whole install when the conversation has no topic."
+                "description": "Where the change applies. topic: one topic, this conversation's unless topic_id names another. install: the whole install, every topic that has not switched the plugin off. none, for install only: install without enabling; a plugin installed for the first time is then enabled nowhere, and a new revision serves where the plugin is enabled already. Omitted: the topic topic_id names; without topic_id, this conversation's topic, or the whole install when the conversation has no topic."
             },
             "topic_id": {
                 "type": "string",
                 "format": "uuid",
-                "description": "With scope topic, the ID of the topic to change, from the topic list. Omitted: this conversation's topic."
+                "description": "The ID of the topic to change, from the topic list. Given without scope, it means scope topic; with scope install or none it is refused. Omitted with scope topic: this conversation's topic."
             }
         },
         "required": ["action"],
