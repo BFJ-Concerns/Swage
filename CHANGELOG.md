@@ -4,6 +4,303 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+## 0.1.0
+
+### Before upgrading
+
+- **Sandboxed commands can't use local sockets unless you list them.** If
+  your agents' commands use Docker, Podman, a database, the Nix daemon or
+  another service through its Unix socket, name the socket, or its folder,
+  under `[sandbox]` in `config.toml`, for example
+  `local_sockets = ["/run/postgresql"]`. Naming Docker's socket lets a
+  command do anything on the machine that Docker can. Your SSH agent needs
+  no entry.
+
+- **Sandboxed commands can't use the gateway's port number.** With
+  `sandbox.network` at `open` (the default), commands are refused the port
+  the gateway listens on (3000 by default), on every machine. If a command
+  tests a development server on that port, move the server to another port
+  or give the gateway a different one.
+
+- **The browser types a stored secret only where its scope allows.** If an
+  agent signs in to a website with a stored secret, check that the
+  secret's `scope_kind` is `global`, or is `site` with that website's
+  address as its `scope_id`. Otherwise create it again as a `password`
+  with the `site` scope. Provider keys, channel tokens, device
+  credentials, plugin secrets and sign-in tokens are never typed into a
+  page. An answer that let the browser type without asking no longer
+  covers secrets: where typing is reviewed, Swage asks about each secret
+  on each site.
+
+- **Delegated agents run on the conversation's model, not the Default.**
+  They also use the effort chosen for the conversation. Workers of a
+  workflow the conversation starts run on its model too, though not at its
+  effort. If you relied on this work going to the Default, name a model in
+  the agent's definition, its configuration or the task, or mark the work
+  light and choose a Light work model. If the conversation's model has
+  been switched off or removed, the work is refused by name instead of
+  moving to another model.
+
+- **Voice no longer follows the Default model's provider.** If more than
+  one of your providers speaks OpenAI's protocol (OpenAI, OpenAI Responses
+  or OpenRouter) and you use voice, choose the voice provider under
+  Settings → Voice. Until you do, voice is unavailable and says why. With
+  only one such provider, there is nothing to do.
+
+- **An agent can no longer switch a conversation's permission preset.** If
+  a prompt, schedule or skill has an agent do this with
+  `security_settings`, switch it yourself from the conversation's
+  **Permissions** menu, or set the preset that new sessions start under
+  for the topic or the installation. `pending_question` can't approve
+  another conversation's switch to unrestricted either.
+
+- **A wildcard grant no longer includes `turn_graph`.** Grant it by name
+  or through a bundle that lists it.
+
+- **Add the new tools to a saved `configuration` bundle.** If you have
+  ever saved Settings, your `config.toml` holds the `configuration` bundle
+  as your release shipped it. To give agents with that bundle `settings`,
+  `skill`, `channel` and `turn_graph`, add them under Settings → Tools →
+  Tool bundles, or under `[tools.bundles]` in `config.toml`. If you saved
+  Settings before 0.0.8, `session_effort` is missing from
+  `session-authoring` in the same way.
+
+- **If you wrote your own client for the conversation socket:** `token`
+  and `reasoning` frames now arrive as the model writes them, with
+  registered secrets unmasked, so don't log them as safe text. Start the
+  reply again on `output_schema_retry`, and replace the live text with the
+  recorded reply when it arrives. `swage run` output and
+  `/api/turns/follow` stay masked.
+
+### Use Codex, Antigravity or a Claude subscription
+
+- **Codex is a provider again.** Swage runs the Codex program installed on
+  its computer, on a ChatGPT sign-in made in Settings → Providers. Codex
+  runs commands and changes files only as the session's `shell`,
+  `file_edit` and `file_write` grants allow, and only where the session's
+  own commands may. A command that wants to leave Codex's sandbox raises
+  an approval card, as does anything `require_approval` covers; a command
+  you allow may run outside that sandbox. Unrestricted sessions, and those
+  that skip questions, raise no cards. In a scheduled turn, with nobody to
+  ask, commands stay inside Codex's sandbox unless the session is
+  unrestricted, skips its questions or has its sandbox turned off.
+
+- **Run turns on a Google or Claude subscription.** Add an Antigravity or
+  Claude subscription provider in Settings → Providers, and sign in
+  through the program itself (`agy login` or `claude auth login`). Swage
+  never reads or keeps the sign-in. It refuses the turn if the program
+  would use an API key or a cloud provider instead. It can't tell whether
+  a Google sign-in is billed by use through a Google Cloud project.
+  - Claude Code works through the session's tools alone.
+  - Antigravity also has tools of its own. What it does with them is
+    checked against the session's permissions.
+
+- Models on these three kinds of provider serve conversations only.
+  Delegated agents, and work that asks for a single completion, are
+  refused on them. Antigravity and Claude Code turns take text only.
+
+### Agents can change more of what you can change
+
+- **Settings.** An agent granted `settings` can change providers and
+  models, the Default and Light work models, generation presets, voice,
+  tool settings, and Appearance and Accessibility.
+  - It can't attach a key the installation already holds, change where a
+    provider with a key sends it, sign a provider in or out, choose the
+    programs the gateway runs, or widen the hosts the browser may reach.
+  - It can point a provider or web search only at a public address, or at
+    one you already use. Settings marks such an address until you choose
+    **Trust this address**, and no plugin is handed a secret you granted
+    it for calls there.
+  - A Settings page you have open shows an agent's change as it happens
+    and keeps what you are typing.
+
+- **Secrets.** The new `secret` tool lists stored secrets without their
+  values, and stores, generates, rotates, revokes, restores and checks
+  them. A generated value is shown to no one.
+
+- **Skills.** An agent granted `skill` can switch a skill on or off for
+  every topic.
+
+- **Channels.** An agent granted `channel` can read Settings → Channels
+  and issue a code that links a messaging account.
+
+- **Plugins.** `plugin_package` can remove a plugin, and grant it a secret
+  or take the grant away. An agent can grant only a secret an agent
+  stored, and only until you give that secret a value of your own.
+
+- **Topics and conversations.** An agent granted `topic` can choose the
+  agent new conversations start as, and list folders on the gateway's
+  machine to find one to attach. An agent granted `conversation` can read
+  and set another conversation's effort.
+
+- **Remembered answers and recovery.** The new `remembered_answer` tool
+  lists and forgets remembered answers. The new `recovery_export` tool
+  captures and lists recovery exports but never reads one; you download it
+  from Settings → Recovery.
+
+- **Waiting workflow runs.** An agent granted `workflow_question` can
+  answer a run waiting in any topic, but not one its own work started. No
+  agent can answer a run that a conversation started on 0.0.8 or earlier.
+  `POST /api/workflow-runs/{id}/holds` answers a decision hold from any
+  client.
+
+- A `*` grant never includes `settings`, `secret`, `channel`,
+  `turn_graph`, `workflow_question`, `security_settings`,
+  `conversation_turn` or `pending_question`. Grant each by name, or
+  through a bundle that lists it. If the agent's definition sets tool
+  permissions, both that definition and Settings → Tools must grant it.
+
+### Added
+
+- **A Light work model** beside the Default, in Settings → Providers or as
+  `light` under `[models]`. An agent definition or a delegated task can be
+  marked light to run on it, unless a model is named. Workflow wake checks
+  that name no model use it too. With none chosen, light work runs on the
+  conversation's model, or on the Default where it belongs to no
+  conversation.
+
+- **Skill switches.** Settings → Skills switches each skill on or off for
+  every topic. A skill that is off is offered to no agent, has no slash
+  command, and its workflows don't start.
+
+- **Prompt caching on more providers.** Swage now asks Anthropic,
+  OpenRouter and OpenAI to cache the repeated part of a conversation. For
+  Claude models it asks for an hour. Cache use is recorded for each call,
+  and `GET /api/operator/prompt-cache` reports it by provider and model.
+
+- **Secrets for one website.** Create a secret through the API with
+  `scope_kind` `site` and the site's address as `scope_id`, and the
+  browser types it nowhere else.
+
+- **A voice provider setting**, under Settings → Voice.
+
+- **New guides** cover running Swage in a container, prompt caching and
+  installing a build.
+
+### Changed
+
+- **Replies and reasoning appear as the model writes them.** Text is no
+  longer held back to mask a secret, or until the turn ends where a hook
+  or output schema applies. An open conversation can therefore briefly
+  show a registered secret that the model repeats. The saved reply is
+  masked and replaces it when the turn ends.
+
+- **Appearance and Accessibility choices are held by the gateway**, so
+  every browser you use follows them. A browser keeps its own choice
+  wherever the gateway holds none.
+
+- **Browsing for a folder** opens at the nearest folder that still exists
+  and says so. Hidden folders stay out of the list until you ask for them.
+  The keyboard keeps its place in the list, and each browse button names
+  its folder for screen readers.
+
+- **Four development skills ship switched off on new installs:**
+  `assembly`, `commission`, `maestro` and `shakedown`. Upgraded installs
+  keep them on.
+
+- An agent with `pending_question` can't answer a question from a
+  conversation it opened itself. Neither `pending_question` nor
+  `conversation_turn` works in a session whose parent conversation was
+  deleted.
+
+### Changed in what agents are told
+
+This wording has not been tried against a model.
+
+- An agent whose definition names tools it isn't given is now told which
+  ones, why, and where that is changed. The text asks it to say so in its
+  reply when the work needs one. Settings → Agents shows you the same.
+
+- Agents are told that a tool mentioned in another tool's description is
+  theirs only if it is itself offered.
+
+- The `delegate` description says a delegated agent runs on the
+  conversation's model unless its task or its agent names one, and
+  describes the light-work mark.
+
+- The `shell` and `python_execute` descriptions say what a stopped program
+  returns, and how output that is incomplete or isn't UTF-8 is marked.
+
+### Fixed
+
+**Security**
+
+- A sandboxed command can no longer act as you. With the network open, it
+  could call the gateway's own API to read stored secrets, answer
+  approvals or change settings, and could start programs outside the
+  sandbox through your session bus or Docker. Full protection needs Linux
+  7.1 or later. On an older kernel, `swage gateway status` and the web UI
+  name what can't be refused.
+
+- An agent with the browser can no longer have a model provider's key, or
+  a secret kept for something else, typed into any page it has open.
+
+- The browser an agent drives no longer opens a debugging port that other
+  programs on the machine could use to control it.
+
+- `url_fetch` and the browser refuse this machine's own addresses,
+  including a global IPv6 address.
+
+- A form submitted into a frame already loaded from another site is held
+  to the browser's allowed sites. A frame inside such a frame is still not
+  checked.
+
+- Asking for approval of a tool now covers that tool when a bundle has the
+  same name. With a bundle called `shell`, `shell` itself ran without
+  asking.
+
+- A turn graph change that can't be recorded is refused.
+
+**Turns and tools**
+
+- Stop and time limits keep the output that shell and Python programs had
+  already written, and say when some could not be collected. They also end
+  every process a Python program started.
+
+- Output that isn't UTF-8 is saved exactly and marked. Long Python output
+  no longer fills the gateway's memory.
+
+- Calls stopped part-way are shown as stopped, not failed.
+
+- Stop reaches a delegated agent from the moment it starts. An agent
+  working on its own is reported as soon as it ends, without waiting for
+  `turn_end` hooks.
+
+- An agent delegated to on a Codex model is refused even where a provider
+  with an API key has a model of the same ID. It used to run there, and
+  could be billed to you.
+
+- A workflow worker held open with a `task` can take more than one turn.
+
+- Later turns send earlier tool rounds as they were first sent, so the
+  provider's prompt cache can serve more of the conversation.
+
+- A click that opens a page succeeds even if the page holds a frame on a
+  site the browser may not open.
+
+- Reasoning keeps its place between tool calls when you reopen a
+  conversation.
+
+**Gateway**
+
+- Starting a gateway over many old conversations no longer runs a memory
+  pass over all of them at once. At most three passes begin at a time, all
+  on the curator's configured model. Failed passes wait longer before each
+  retry, and archived conversations are left alone until a new turn brings
+  them back.
+
+- Swage builds from source again. The 0.0.8 tag still doesn't build, so
+  build from this release or a later one.
+
+### Connections Swage doesn't secure itself
+
+- The desktop app's connection to its gateway uses Electron's own TLS, so
+  it doesn't follow Swage's TLS rules.
+
+- Programs Swage starts use their own TLS. These include git, Codex,
+  Antigravity, Claude Code, the browser that browser tools drive, and any
+  command or plugin process.
+
 ## 0.0.8
 
 ### Before upgrading
