@@ -289,13 +289,15 @@ call out of every count. Any other call's account is also kept in
 | `partly_served` | It served something, but less than that |
 | `missed` | It served nothing, within any lifetime the provider stated |
 | `lapsed` | It served nothing, past the stated lifetime |
-| `changed` | The request shares only its opening with an earlier one; `changed_at` is the first part that differs: `tools`, `system`, `settings` or `message <n>` from 0 |
+| `changed` | The request differs, before its own last part, from the closest earlier request the provider may hold; `changed_at` is the first part that differs: `tools`, `system`, `settings` or `message <n>` from 0. Decided before the verdicts above, so it stands even where the cache served a shorter earlier request whole |
 | `nothing_to_read` | It served nothing and no earlier request is known to have left anything to read |
 | `unreported` | The provider said nothing of its cache |
 
-`expected_tokens` is the most that any earlier request this one extends is
-known to have left in the cache or, where none is known to have left any, the
-largest input among them. It is null with no such request to compare.
+`expected_tokens` is the most that any earlier request this one extends whole
+is known to have left in the cache or, where none is known to have left any,
+the largest input among them. It is null with no such request to compare, and
+for `changed`. A request that differs only in its own last part, as a branch
+does, is not `changed`: it is judged against the longest request it extends.
 
 A call is judged against earlier requests of the same conversation, provider
 and model held in memory (`crates/swage-gateway/src/prompt_cache.rs`: the
@@ -518,193 +520,121 @@ protocol is the ceiling: over a protocol that cannot carry images
 
 ### Model listing capabilities
 
-`ListedCapabilities` (`swage-protocol/src/client/settings.rs`) is what a
-provider's model listing declares about one model: `name`,
-`context_window`, `output_limit`, `reads_images`, `supports_tools`,
-`effort` (`EffortCapability`), `default_effort`, `effort_parameters`
-(`EffortParameters`), `reasoning_replay`, `reasons` (whether the model
-reasons at all; `Some(false)` answers `accepts_supplied_reasoning` with no,
-source listing), `answers_chat` (`Some(false)` for an embedding,
-speech-recognition or other non-chat entry) and
-`effort_change_costs_cache` (stands between the row's own setting and the
-protocol's default in `ModelEndpointConfig::effort_change_costs_cache`),
-each optional.
-`DiscoveredModel` is `{ id, ..ListedCapabilities }` (flattened), the shape
-Settings discovery and a plugin adapter's `models()` both return.
+A provider's model listing can declare, for each model, any of the fields below.
+A plugin adapter's `models()` returns the same fields beside each `id`
+(`DiscoveredModel`).
 
-- Readers: `settings/model_listing.rs`. `READERS` maps one OpenAI-shaped
-  listing entry to `ListedCapabilities` per format — `read_swage_block`
-  (the entry's `swage` object deserialised field by field as
-  `ListedCapabilities`, a field that fails left unset), OpenRouter's
-  `architecture`/`top_provider`/
-  `supported_parameters`/`reasoning`, `read_reasoning_without_levels`
-  (Chutes `supported_features`, OpenRouter `supported_parameters` naming
-  `reasoning`, Phala `reasoning.default_enabled`: `reasons` and
-  `EffortCapability::Switch`, or `None` where `reasoning.mandatory`), then plain `name`,
-  `context_length`/`context_window`/`max_model_len` and a kind under
-  `type` (`kind_answers_chat`); earlier readers win
-  (`ListedCapabilities::fill_from`). `ListedCapabilities::validated` unsets
-  what cannot be honoured. `strings` drops blank names, so a list of only
-  blank names reads as `None`; `read_listing` returns `None` for a
-  non-empty `data` list with no string `id`.
-- Storage: `ModelListings` (`swage-config/src/model_listing.rs`), saved by
-  the gateway alone in `model-listings.json` beside the global `config.toml`:
-  per provider, the `ListingEndpoint` it was read from (protocol, base URL,
-  adapter, credential reference) and each model id's `ListedModel`
-  (`listed`, `missing`). `config.toml` rows hold only what the owner
-  decided, `offered` (default true, written only as `offered = false`)
-  included; `listed`, `missing_from_listing` and `from_listing` on
-  `ModelEndpointConfig` are `#[serde(skip)]` and filled when the catalogue
-  is served. `ModelEndpointConfig`, `ModelCapabilitiesConfig` and
-  `EffortParameters` are `deny_unknown_fields`: an unknown key in a model
-  row, its `capabilities` or its `effort_parameters` fails the
-  configuration load as a `ConfigProblem`. All are mirrored on `ModelSettings`, where a save ignores the
-  three served fields. `ModelSettings` ↔ `ModelEndpointConfig` convert with
-  `From`.
-- Catalogue: `ModelCatalogConfig::serve` (run by `merge::resolve`, so by
-  every load and overlay; idempotent) combines owner rows with the listings
-  that still match their provider's endpoint. Owner rows take `listed` by
-  `(provider_id, model_id)`; offered ones go to `entries`, switched-off ones
-  to `withheld`. Each non-missing listed model no row names is added to
-  `entries` as `listing_key(provider, model)` = `<provider>/<model>` with
-  `from_listing = true`; a missing one, or one whose listing says
-  `answers_chat = false`, is dropped unless its key is `default`. A
-  `default` nothing serves (listings lost or unread) is served under its
-  listing key, marked `missing_from_listing`, where its key splits into a
-  configured provider and a model id. `merge::resolve` then keeps an
-  owner's `default` and clears `listings.settled_default`, or with none
-  takes `settled_default` while it is offered; a full load
-  (`resolve_layers` with no running base) with still no default calls
-  `ModelCatalogConfig::settle_automatic_default` (Swage's earlier choice
-  while offered, else the same upstream model, else the first key), which
-  records it there. `default_is_automatic()` reads which.
-  `PartialConfig::from(ResolvedConfig)` writes an automatic default as
-  empty so overlays settle it again. `every_row()` is
-  `entries` then `withheld`. Everything that chooses or resolves a model
-  reads `entries`, so a withheld model is offered nowhere. Validation
-  judges every row and refuses a withheld default by name.
-- Writing: `settings::change_catalogue` (behind `change_settings`) edits the
-  Settings document and the listings together. It writes `config.toml`
-  before replacing `model-listings.json`, then applies and records the
-  change. A listing-only change or a save that leaves the owner’s settings
-  unchanged preserves the configuration file and its comments. Publication
-  finishes under the configuration lock if the caller
-  disconnects. The gateway matches listing rows by catalogue key, provider
-  ID and upstream model ID. It omits a matched row from the file while it
-  sets nothing of its own and the save names it as neither the owner's
-  default nor a diagnosis model. Every row in the file belongs to the
-  owner. `settle_default_model` decides the default:
-  `default_model_automatic` on the wire (`SettingsResponse`,
-  `SaveSettingsRequest`, `ModelCatalogueBaseline`) leaves it to Swage, but
-  a `default_model` other than the one in force is the owner's pick; an
-  owner's default the save switches off is replaced by Swage's. While
-  Swage's default stands, the file's `models.default` line is written as it
-  is on disk where the save's rows serve it (an offered row, and an
-  unambiguous key where the row is the listing's), else cleared. `save_settings` sets `providers.default` from the default's
-  row only when the page picked the default. Diagnosis settings are judged
-  by `diagnosis_models_the_save_breaks` against the running and on-disk
-  configuration. A newly named model must be offered. The save refuses an
-  edit that makes an existing diagnosis choice ambiguous, switches it off
-  or removes its owner row or alias. `ModelListings::retain_current` drops a listing whose provider
-  is gone or reaches another endpoint.
-- Output limit: `turn::model_output_limit` is the one rule (caller or
-  preset → own → listed → adapter), used by `output_limit_for_model` for a
-  turn and by `model_provider`'s `InForce::of`, which takes the adapter's
-  answer from `startup::adapter_output_limit` (the running provider where
-  `runtime_serves_route` holds, otherwise the endpoint's learned limit or
-  `documented_output_limit`) and reports `provider` where that differs
-  from the documented figure. The Anthropic adapter keeps limits an
-  endpoint stated in memory over its documented table. Turn-specific
-  adapters share these limits by endpoint until the running provider is
-  replaced. The provider-visible turn record takes the sent limit from the
-  attempt when a resend changes it.
-- Scope-file guard: `settings/scope_files.rs::files_refused_after` runs on a
-  protocol change or a provider's or model's removal, walks
-  `swage_config::discover`/`discover_agents`, and reports each
-  `ConfigProblem` once; `resolve_layers` names an overlay's catalogue
-  refusal against the layer file that brought it (`name_layer_files`).
-- Precedence: `ModelEndpointConfig` resolves each value as own setting →
-  `listed` → protocol default and reports the source (`Sourced<T>`,
-  `CapabilitySource` `model`/`listing`/`protocol_default`; `ModelAnswer`
-  carries `source`): `context_window_in_force`, `output_limit_in_force`,
-  `default_effort_in_force(protocol)` (a listing's on/off default only
-  where the switch is what `served_effort` serves, and a named default only
-  when the effective choices serve its level; callers holding a catalogue
-  entry use `ResolvedConfig::model_default_effort`),
-  `declared_effort`, `effort_parameters`,
-  `served_effort`, `reasoning_replay_in_force` (listing before the drawn
-  session variant), `reads_images`, `supports_tools`. Load validation checks
-  only owner-written contradictions (`owner_effort`,
-  `leaves_switch_field_to_listing`): a `default_effort` is refused only
-  where the row's own `effort` serves no control, and a switch-only
-  `effort` naming no fields takes its switch from the listing. A save that
-  sets or changes a `default_effort` on a row served no control as the
-  catalogue then stands is refused (`unserved_new_default_efforts` in
-  `settings.rs`). Per-model plugin settings are kept for
-  `ModelCatalogConfig::keys_with_settings`: every row, withheld included,
-  and every model a saved listing has named. An unreadable listings file
-  loads as none, and start-up warns.
-- Refresh: `settings/listing_refresh.rs`. `follow_listing` takes a read
-  listing through `ModelListings::follow` (models it no longer names are
-  marked `missing`; another endpoint's listing is replaced) inside
-  `change_catalogue` (`ConfigChangeCaller::MODEL_LISTING`, action
-  `follow_model_listing`, `SettingsEntity::ModelProvider`) and writes
-  nothing when nothing changed. Each read takes a `ListingRead` from
-  `AppState::listing_reads` before its request; `follow_listing` drops a
-  listing older than the provider's latest followed read, and an answer
-  that changes nothing is marked followed under the configuration lock.
-  `SettingsResponse.listed_model_counts` counts each provider's saved
-  listing (models not `missing`, non-chat included) for the provider
-  panel. A default key no listing names is served by
-  `listing_key_readings` only where one provider could have written it.
-  `validation::ambiguous_listing_name` refuses an owner's default or a
-  diagnosis name that no owner row or alias holds and that two providers
-  could have written, whatever the listings hold; a save refuses one it
-  names or makes so (`diagnosis_models_the_save_breaks`). Triggers: `discover_models` for
-  a saved endpoint (no draft, or a draft naming the saved endpoint and
-  credential), and `spawn_periodic_refresh` (at start, then hourly, every
-  provider but those that run an installed program
-  (`Protocol::runs_installed_program`); started in `startup.rs`, aborted at shutdown). A
-  failed read logs and changes nothing. Google reads `GET /v1beta/models`
-  (`settings/google_discovery.rs`), paged, keeping models whose
-  `supportedGenerationMethods` include `generateContent`.
-- Tools: `supports_tools` false → `runtime_launch::tools_offered` swaps the
-  turn's dispatcher for an empty one and records `tools_withheld` (the
-  `ModelAnswer`) in the provider-visible snapshot.
-- Effort fields: `EffortParameters { level, switch, off_level }`, the first
-  two of `RequestParameter { key, placement: body | chat_template_kwargs }`,
-  `off_level` an optional string, carried
-  by `Protocol::carries_effort_parameters` (`openai`, `openrouter`).
-  `EffortCapability::Switch` resolves to `EffortControl::Disabled` for `off`
-  and `EffortControl::Enabled` otherwise; `carries_effort` admits it on
-  `openai` only with a switch field, and on `openrouter` without one, where
-  `ProviderConfig::with_own_reasoning_switch` (set by `concrete_provider`)
-  has `chat_effort_fields` write `Enabled` as `reasoning: {enabled: true}`. `levels_served_as_asked` gives a switch `[off]`
-  alone; `EffortCapability::choices()` (`EffortChoices { levels, switch_on }`)
-  is what Settings (`model_effort_choices`, `effort_choices`), `model_list`
-  and `model_provider` (`effort_switches_reasoning`) and
-  `ListedCapabilities::validated` (`EffortChoices::serves`) read, with
-  `switch_on` the level written for On (`Effort::SWITCH_ON`); Settings'
-  choices come from `ModelEndpointConfig::effort_choices`, which adds
-  `listed_default` (`listed_default_effort`: the listing's default a turn
-  takes, unset where a listing switch's on/off gives way to named levels),
-  and the page labels "From listing" from it; and `ResolvedEffort::served_level` is `None` for `Enabled` as for
-  `Omitted`: the workflow attempt record and the `minEffort` check
-  (`workflow/agent_call.rs`) read it, so a switched-on request counts as
-  no named level. `runtime_launch::resolve_turn_effort` puts the
-  fields on `ResolvedEffort.parameters` for a control that sends something;
-  `openai.rs` `chat_effort_fields` writes them (default level field
-  `reasoning_effort`; `off` without a switch field is sent as the level
-  `EffortParameters::off_level()`: `off_level` where set, else `none`).
-  Of the listing readers only `read_swage_block` sets `effort_parameters`
-  (and so `off_level`) or `reasoning_replay`; `meta.llamaswap`, which holds
-  a llama-swap configuration's free-form `metadata`, is read by none. A
-  plugin supplies those through a provider wrapper that rewrites the
-  listing body into `swage` blocks (Settings discovery's `ListingCall`
-  passes the wrapper; test
-  `a_plugins_wrapper_says_what_a_listed_model_can_do` in
-  `settings/listing_refresh.rs`).
-- Output limit: `OutputLimitSource::Listing` for a limit from `listed`.
+| Field | Says |
+|---|---|
+| `name` | Display name |
+| `context_window`, `output_limit` | Token limits |
+| `reads_images`, `supports_tools` | Whether it takes images, and tools |
+| `effort`, `default_effort` | Its effort control and default level |
+| `effort_parameters` | The request fields the effort goes in: `level`, `switch` and `off_level` |
+| `reasoning_replay` | How far earlier reasoning is sent back |
+| `reasons` | Whether it reasons at all; `false` means it accepts no supplied reasoning |
+| `answers_chat` | `false` for an embedding, speech-recognition or other non-chat model |
+| `effort_change_costs_cache` | Whether a change of effort loses the prompt cache |
+
+**Precedence.** Each value a model is served with is the row's own setting,
+else the listing's, else the protocol's default. `model_provider` and Settings
+report which as `model`, `listing` or `protocol_default`. One exception:
+effort levels Swage documents for the model's ID win over a listing's on/off
+switch for which neither the row nor the listing names a request field. A
+listing's default effort applies only where the model's effort control serves
+that level.
+
+**Formats read.** For each entry the first format that gives a value wins; a
+field in the wrong shape is left unset and the rest still count.
+
+1. The entry's `swage` object, holding the fields above. Only this format can
+   give `effort_parameters`, `reasoning_replay` or
+   `effort_change_costs_cache`.
+2. OpenRouter's `architecture`, `top_provider`, `supported_parameters` and
+   `reasoning`.
+3. A listing that says a model reasons and names no levels: Chutes's
+   `supported_features`, OpenRouter's `supported_parameters` naming
+   `reasoning`, Phala's `reasoning.default_enabled`. It gives an on/off
+   switch, or no control where `reasoning.mandatory` is true.
+4. Plain `name`, `context_length`, `context_window` or `max_model_len`, and
+   `type`.
+
+llama-swap's `meta.llamaswap` is not read. A plugin's provider wrapper can add
+a `swage` object to each entry as the listing passes through it. Google's
+listing (`GET /v1beta/models`) offers the models that serve
+`generateContent`.
+
+**Which file holds what.**
+
+| File | Holds | Written by |
+|---|---|---|
+| `config.toml` | A `[models.entries.<key>]` row for each model the owner decided something about, and the owner's `[models] default`. `offered = false` switches a model off | Settings, `model_provider`, `settings`, or by hand |
+| `model-listings.json`, beside the install's `config.toml` | What each provider last listed, and a default Swage chose | The gateway alone; do not edit it. A file that cannot be read counts as empty, with a warning at start |
+
+An unknown key in a row, its `capabilities` or its `effort_parameters` is a
+configuration problem.
+
+**Which models are offered.** The rows, matched to the listing by provider and
+model ID, and every listed model no row names, under the key
+`<provider>/<model>`. Left out: a model switched off, and one with no row that
+its listing has dropped or says does not answer chat, unless it is the
+default. A model with a row that its listing dropped stays, with
+`missing_from_listing`. A listing counts only for the endpoint, adapter and
+credential it was read from.
+
+**The default model.** The owner's, else one Swage chose
+(`default_model_automatic` in the settings document): its earlier choice while
+that is offered, else the same provider's same upstream model under another
+key, else the first offered key in sort order. A save that names another
+`default_model` makes it the owner's.
+
+**When a listing is read.** At start and hourly for every provider but those
+that run an installed program (Codex, Antigravity, Claude subscription), when
+Settings opens a saved provider's models, on **Read listing**, and
+by `settings`' `discover_provider_models`. No read changes an owner setting or
+`config.toml`. One that changes the saved listing is recorded as a
+`configuration_change` with action `follow_model_listing`. Its source is
+`settings`, with the calling session, for `discover_provider_models`, and
+`model_listing`, with no session, for every other read. A failed read changes
+nothing: one asked for returns the error, and one at start or on the hour is
+logged. A read made with unsaved changes to the provider's endpoint, or with a
+key typed and not saved, returns the models and saves nothing.
+
+**What a save refuses.**
+
+- A Light work model that is not offered, the one in force included.
+- A newly named default or diagnosis model that is not offered.
+- Removing the owner's default in force from `models`, unless the same save
+  names another `default_model` or leaves the choice to Swage (`default_model`
+  `""`, or `default_model_automatic` true). Switching that default off is not
+  refused, nor is removing one Swage chose while `default_model_automatic`
+  stays true: Swage chooses again from what is offered.
+- Switching off, removing or making ambiguous a model that a diagnosis setting
+  names. A diagnosis model that was already unavailable refuses no save that
+  leaves it alone.
+- A default, Light work model or diagnosis model name that two providers could
+  have written, such as `local/sub/alpha` with providers `local` and
+  `local/sub`, until a row says which it is.
+- A new or changed `default_effort` on a model served no effort control.
+- A change of a provider's protocol, or the removal of a provider or model,
+  that breaks a topic's or an agent's `config.toml`. The refusal names each
+  file and setting.
+
+**Effort fields.** `effort_parameters` is honoured on `openai` and
+`openrouter`. Its `level` and `switch` are each `{key, placement}`, with
+`placement` `body` or `chat_template_kwargs`. Without them the level goes in
+`reasoning_effort`, and `off` is sent as `off_level`, else as `none`. An on/off
+switch needs a `switch` field on `openai`; on `openrouter` it goes in
+`reasoning.enabled` where none is named. A model switched on counts as no named
+level for `minEffort`.
+
+**Output limit.** The caller's or preset's, else the row's own, else the
+listing's, else the adapter's. An endpoint that states a lower limit than the
+adapter's documented one is held to it until the gateway rebuilds its provider
+connections; `model_provider` reports that as `provider`.
+
+**Tools.** A model with `supports_tools` false is sent no tools, and the turn's
+record says so under `tools_withheld`.
 
 ### Storage
 
@@ -748,13 +678,16 @@ quoted whole when it fits 4 KiB and what is left of the turn's 16 KiB quote
 budget. Read any other with `material_read`: `id`, optional `offset_bytes`
 (the last result's `next_offset_bytes`) and optional `max_output_bytes`,
 bounded by `[tools] max_output_bytes`. Archived material, and material of
-another session or topic, is neither listed nor readable.
+another session or topic, is left out of the context and refused by
+`material_read`. The requests above, and the `conversation` tool's
+`list_session_materials`, still return archived material with its text.
 
 The composer's **Attach files** and **Attach folder** register text files as
 session material. A folder of more than 500 files, dot-paths aside, is
 rejected whole; empty files, files over 1 MiB and files holding a NUL
-character are skipped. A PNG or JPEG goes with the next message as an
-[image attachment](#image-attachments) instead.
+character are skipped. That leaves out most images, but an SVG is text and is
+registered. A PNG or JPEG chosen with **Attach files** goes with the next
+message as an [image attachment](#image-attachments) instead.
 
 ## Provider setup
 
@@ -775,6 +708,8 @@ provider entry receives its `api_key_secret_ref`. No shell export is needed.
 | Anthropic | `anthropic` | Anthropic Messages |
 | Google | `google` | Google generative language API |
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
+| Codex | `codex` | None: the gateway runs the installed Codex program on a ChatGPT sign-in. See [Provider credentials](#provider-credentials) |
+| Plugin adapter | `plugin` | The endpoint an installed plugin translates for; offered once a plugin declares an adapter. See [Plugin model provider adapters](#plugin-model-provider-adapters) |
 
 The Responses adapter sends each tool with `"strict": false`. The API takes
 a function whose `strict` is omitted as strict, which makes the model fill in
@@ -812,6 +747,14 @@ the selected entry's provider and that provider's saved URL, protocol and
 credential, including when another entry shares the upstream model ID. `[providers] default` does not select the
 provider for a model's turn. A failed selected route surfaces an error naming
 the provider and endpoint instead of silently using another configured route.
+
+`models.light`, the **Light work model** in Settings → Providers, is the key
+of the model that work marked light runs on where nothing names a model for
+it: a `delegate` call or an agent definition with `light_work` set, and a
+wake gate. A topic's or an agent's configuration file overrides it. Empty, or
+in a catalogue that does not offer the key, the mark changes nothing. A key
+that is switched off or names no model is a configuration problem on
+`models.light`.
 
 A conversation's model is the catalogue key in `selected_model_id`
 (`ConversationSummary`, `ConversationDetail`). One created without a key
@@ -2790,7 +2733,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable` or `disable` with `plugin`. Optional on each change: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). `topic_id` with no `scope` is `scope` `topic` on that topic; `topic_id` with `install` or `none` is refused. Neither `scope` nor `topic_id`: the session's topic, or the install for a session in the general scope; `scope` `topic` without `topic_id` in the general scope is refused. A `source_path` outside the places the session may read is refused: call `file_list` on it first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
+| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable`, `disable` or `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`; `revoke_secret` with the first three of those. `revision` is the one `list` gives; any other is refused. A secret to grant must be active, managed, owned by `agent`, and scoped `global` or to the plugin. Each change returns `changed`, a sentence, and all but `remove` return `plugin` as `list` shows it. Optional on `install`, `enable` and `disable`: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). `topic_id` with no `scope` is `scope` `topic` on that topic; `topic_id` with `install` or `none` is refused. Neither `scope` nor `topic_id`: the session's topic, or the install for a session in the general scope; `scope` `topic` without `topic_id` in the general scope is refused. A `source_path` outside the places the session may read is refused: call `file_list` on it first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
 
 ### Session and memory
 
@@ -3029,31 +2972,32 @@ install of the same name activates a new revision using the saved enablement
 choices.
 
 `DELETE /api/plugins/{name}` (`handlers::plugins::remove_plugin` →
-`PluginService::remove`) answers 204; 404 for a name not installed; 422
-where any saved revision's provenance is `shipped`. One storage transaction
-(`remove_plugin`, `swage-storage/src/sqlite/plugin.rs`) deactivates the
-active revision, marks the newest revision `removed`, deletes the name's
-rows in `plugin_enablement`, `plugin_secret_grants` and `plugin_settings`,
-and writes a `plugin_removed` audit event (no session; metadata `revision`,
-`source: "operator_http"`, `enablement_changes` (each cleared decision with
-a null new one), `prior_state` `{settings, secret_bindings}` as they stood,
-`new_state` `{settings: [], secret_bindings: []}`; registered secret values
-masked, refreshed first so a file-backed secret's current value is
-masked). A `plugin_removed` event release 0.0.2 wrote, kept in a store
-carried from it, has no `enablement_changes`: its cleared decisions are
-`prior_state.enablement`, beside `new_state.enablement: []`. The gateway then drops the plugin from the
-installed set and stops its active and retired executions: an isolate is
-stopped, a process plugin's processes with reason `removed`. Revision
-history, the package copies under `<data root>/plugins/<name>/`, the
-secret inventory and earlier audit events stay. A name whose newest
-revision is `removed` is not loaded at start and is absent from
-`GET /api/plugins`, unlike one with only inactive revisions. A later
-install of the name takes the next revision number with no saved
-enablement, settings or bindings, so its request's `enable` alone decides
-where it serves. A running isolate tool call or reply control that the
-removal cuts off fails, its message carrying `the plugin was removed while this was
-running, so it was stopped before it finished; the plugin is no longer
-installed` (`call_interruption::REMOVED`).
+`PluginService::remove`) answers 204; 404 for a name not installed; 422 where
+any saved revision's provenance is `shipped`. One storage transaction
+(`remove_plugin`, `swage-storage/src/sqlite/plugin.rs`) deactivates the active
+revision, marks the newest revision `removed`, deletes the name's rows in
+`plugin_enablement`, `plugin_secret_grants` and `plugin_settings`, and writes
+a `plugin_removed` audit event (metadata `revision`, `source`: `operator_http`
+with no session, or `plugin_package` with the calling session where an agent
+removed it; `enablement_changes` (each cleared decision with a null new one),
+`prior_state` `{settings, secret_bindings}` as they stood, `new_state`
+`{settings: [], secret_bindings: []}`; registered secret values masked,
+refreshed first so a file-backed secret's current value is masked). A
+`plugin_removed` event release 0.0.2 wrote, kept in a store carried from it,
+has no `enablement_changes`: its cleared decisions are
+`prior_state.enablement`, beside `new_state.enablement: []`. The gateway then
+drops the plugin from the installed set and stops its active and retired
+executions: an isolate is stopped, a process plugin's processes with reason
+`removed`. Revision history, the package copies under `<data
+root>/plugins/<name>/`, the secret inventory and earlier audit events stay. A
+name whose newest revision is `removed` is not loaded at start and is absent
+from `GET /api/plugins`, unlike one with only inactive revisions. A later
+install of the name takes the next revision number with no saved enablement,
+settings or bindings, so its request's `enable` alone decides where it serves.
+A running isolate tool call or reply control that the removal cuts off fails,
+its message carrying `the plugin was removed while this was running, so it was
+stopped before it finished; the plugin is no longer installed`
+(`call_interruption::REMOVED`).
 
 Enablement (`InstalledPlugin::enabled_for`): a topic's own answer wins;
 with none, or with no topic ID, the install's answer applies.
@@ -3075,23 +3019,27 @@ graph's composition reached for it (`installation::with_placements` pairs
 them in order), or none while the plugin is enabled nowhere or does not
 load.
 
-`plugin_package` installs and enablements are `CallEffect::Admit`: they
-bring in code the turn's sandbox cannot confine, so a session that reviews
-calls holds them for approval even in a sandboxed turn. A disablement is
-`CallEffect::Act`, reviewed like any other change. Unattended turns and
-sessions that skip questions hold none of them. `source_path` resolves
-through `resolve_context_path`, or through the root a remembered read answer
-opens (`question::remembered_location_root`); any other place is refused
-with `InvalidParameters`, naming no more of the filesystem than the request
-did, and the note says the install will be refused. The tool raises no
-`RequiresLocationApproval`: a place granted after the install's question
-would let the install read a package the question never showed.
+`plugin_package` installs, enablements and secret grants are
+`CallEffect::Admit`: they bring in code the turn's sandbox cannot confine, or
+let that code read a credential, so a session that reviews calls holds them
+for approval even in a sandboxed turn. `disable`, `remove` and `revoke_secret`
+are `CallEffect::Act`, reviewed like any other change. `list` is
+`CallEffect::Observe`. Unattended turns and sessions that skip questions hold
+none of them. `source_path` resolves through `resolve_context_path`, or
+through the root a remembered read answer opens
+(`question::remembered_location_root`); any other place is refused with
+`InvalidParameters`, naming no more of the filesystem than the request did,
+and the note says the install will be refused. The tool raises no
+`RequiresLocationApproval`: a place granted after the install's question would
+let the install read a package the question never showed.
 `Tool::approval_note` reads the package there (or the installed plugin,
-without composing the turn graph) and puts its name, version, profile,
-grants, tools, hooks, placements, secrets and target scope beneath an
-install or enable question. `ToolDispatcher::approval_prompt` builds that question for the
-agent loop and the nested tool runtime alike, through the execution
-strategy, so a gateway tool's note reads `AppState`. The script's `swage.callTool` runs through the
+without composing the turn graph) and puts its name, version, profile, grants,
+tools, hooks, placements, secrets and target scope beneath an install or
+enable question. A removal's note names the plugin and what is cleared, a
+grant's the plugin and the secret; a revocation has none.
+`ToolDispatcher::approval_prompt` builds that question for the agent loop and
+the nested tool runtime alike, through the execution strategy, so a gateway
+tool's note reads `AppState`. The script's `swage.callTool` runs through the
 turn's own dispatcher as a nested call, so a plugin's effects meet the same
 permission, approval and audit gates as the model's. A package whose tool
 takes a built-in tool's name (`PROTECTED_NAMES`, or any tool the dispatcher
