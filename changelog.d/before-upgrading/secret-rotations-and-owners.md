@@ -4,4 +4,4 @@
   secret read from an environment variable or a file, which was stored and
   never used. Creating a secret with the `owner_kind` `agent` is refused,
   since it marks what an agent stored; a secret you had given that owner now
-  has the owner `operator`.
+  has the owner `operator`, and an agent can no longer grant it to a plugin.
