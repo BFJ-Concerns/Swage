@@ -114,6 +114,7 @@ const wsClient = {
   onStatusChange: vi.fn(),
   hasWaitingFrames: vi.fn(() => false),
   onWaitingOver: vi.fn(),
+  takeBackMessages: vi.fn(),
 } satisfies WebSocketClient;
 
 // The shell's host-sandbox notice reads its own route; these tests count

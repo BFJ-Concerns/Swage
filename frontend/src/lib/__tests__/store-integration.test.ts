@@ -72,6 +72,7 @@ function makeMockWsClient() {
     },
     hasWaitingFrames: () => false,
     onWaitingOver: vi.fn(),
+    takeBackMessages: vi.fn(),
   };
 
   return {
