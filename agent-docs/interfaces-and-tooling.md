@@ -75,6 +75,13 @@ accepts `Sec-Fetch-Site: same-origin` or `Sec-Fetch-Site: none`. If
 `Sec-Fetch-Site` is absent, the authority of `Origin` must match `Host` (or
 the request authority) or `X-Forwarded-Host`. A failed check returns 403.
 
+A route that can change anything therefore takes another method than `GET`.
+A browser sends a `GET` for another site's image or link with no `Origin`,
+and to a plain-HTTP network address with no `Sec-Fetch-Site` either, so the
+check could not refuse one. `Route::effect` in `swage-protocol`'s `routes.rs`
+reads every `GET` as changing nothing; `READS_UNDER_ANOTHER_METHOD` there
+names the routes that only read under `POST`.
+
 - A socket presents this run's page token as `page_token` in its query. The
   token is made at each gateway start, kept in memory (`page_token.rs`), and
   issued at `GET /api/page-token` with no CORS header, so only the gateway's

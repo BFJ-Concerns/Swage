@@ -443,10 +443,6 @@ fn api_routes() -> Router<AppState> {
             post(handlers::devices::redeem_device_pairing_code),
         )
         .route(
-            "/api/recovery/export",
-            get(handlers::recovery::export_gateway_recovery),
-        )
-        .route(
             "/api/recovery/exports",
             get(handlers::recovery::list_gateway_recovery_exports)
                 .post(handlers::recovery::capture_gateway_recovery_export),
@@ -747,8 +743,11 @@ fn api_routes() -> Router<AppState> {
         )
         .route(
             "/api/settings/providers/{id}/models",
-            get(handlers::providers::discover_provider_models)
-                .post(handlers::providers::discover_draft_provider_models),
+            post(handlers::providers::discover_draft_provider_models),
+        )
+        .route(
+            "/api/settings/providers/{id}/models/refresh",
+            post(handlers::providers::discover_provider_models),
         )
         .route(
             "/api/settings/provider-capabilities",
@@ -1100,6 +1099,86 @@ mod tests {
             assert!(message.contains("`swage gateway pair`"), "{message}");
             assert!(message.contains("192.0.2.9"), "{message}");
         }
+    }
+
+    /// A page on another site cannot have the gateway read a provider's
+    /// listing and save it, whichever method it sends and whatever its
+    /// browser says of it; the gateway's own page can.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_on_another_site_cannot_have_a_listing_saved() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let endpoint = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"data": [{"id": "newly-listed"}]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let home = crate::test_support::SwageHomeGuard::new();
+        let (state, _) = crate::test_support::make_state_with_storage_and_root(
+            vec![],
+            Arc::new(crate::test_support::MockStorage::new()),
+            Some(home.path().to_path_buf()),
+        )
+        .await;
+        let document = serde_json::from_value(serde_json::json!({
+            "default_provider": "local",
+            "providers": {"local": {"protocol": "openai", "base_url": base_url}},
+            "default_model": "local:fast",
+            "models": {"local:fast": {"provider_id": "local", "model_id": "fast-wire", "aliases": []}},
+            "generation_presets": {},
+        }))
+        .unwrap();
+        crate::settings::save_settings(&state, document)
+            .await
+            .unwrap();
+        let router = build_router(state.clone());
+        let saved = || format!("{:?}", state.active_config().models.listings);
+        let before = saved();
+        assert!(!before.contains("newly-listed"), "{before}");
+
+        let origin = ("origin", "https://elsewhere.example");
+        let site = ("sec-fetch-site", "cross-site");
+        for path in ["models", "models/refresh"] {
+            for method in ["GET", "POST"] {
+                // A `GET` for an image carries no `Origin`, and over plain
+                // HTTP to a network address nothing says a page sent it.
+                let sent: &[&[(&str, &str)]] = match method {
+                    "GET" => &[&[origin, site], &[site], &[]],
+                    _ => &[&[origin, site], &[origin]],
+                };
+                for headers in sent {
+                    let mut request = Request::builder()
+                        .method(method)
+                        .uri(format!("/api/settings/providers/local/{path}"))
+                        .header("host", "127.0.0.1:3000");
+                    for (name, value) in *headers {
+                        request = request.header(*name, *value);
+                    }
+                    let answer = router
+                        .clone()
+                        .oneshot(request.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    let refused = if method == "GET" { 405 } else { 403 };
+                    assert_eq!(answer.status(), refused, "{method} {path} {headers:?}");
+                    assert_eq!(saved(), before, "{method} {path} {headers:?}");
+                }
+            }
+        }
+
+        let own = Request::post("/api/settings/providers/local/models/refresh")
+            .header("host", "127.0.0.1:3000")
+            .header("origin", "http://127.0.0.1:3000")
+            .header(swage_protocol::client::page_token::PAGE_REQUEST_HEADER, "1")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(router.oneshot(own).await.unwrap().status(), 200);
+        server.abort();
+        assert!(saved().contains("newly-listed"), "{}", saved());
     }
 
     /// Every route the protocol manifest names is registered on the router

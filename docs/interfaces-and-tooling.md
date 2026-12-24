@@ -98,7 +98,8 @@ socket token from `/api/page-token`, and the gateway generates a new one
 at each start. Without a recognised page marker, the gateway accepts
 `Sec-Fetch-Site` values of `same-origin` or `none`. If that header is absent,
 it compares the host and port in `Origin` with `Host` or
-`X-Forwarded-Host`. A request that fails the check receives a 403.
+`X-Forwarded-Host`. A request that fails the check receives a 403. No route
+changes anything under the methods it leaves out.
 
 A proxy must pass `Origin`, `Sec-Fetch-Site`, the socket's `page_token`
 query and the `x-swage-page-request` header through unchanged. If the proxy

@@ -122,6 +122,14 @@ async fn get_json(addr: SocketAddr, path: &str) -> (StatusCode, Value) {
     (status, body)
 }
 
+/// Capture an export and download it.
+async fn capture_export(addr: SocketAddr) -> (StatusCode, Value) {
+    let (status, summary) = post_json(addr, "/api/recovery/exports", json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary:?}");
+    let id = summary["id"].as_str().expect("the export's id");
+    get_json(addr, &format!("/api/recovery/exports/{id}")).await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn recovery_exports_are_listed_and_downloadable() {
     let provider = ChannelProvider::new("onboarding-recovery-test", vec![]);
@@ -132,7 +140,7 @@ async fn recovery_exports_are_listed_and_downloadable() {
     assert_eq!(empty_status, StatusCode::OK);
     assert_eq!(empty_body["exports"].as_array().unwrap().len(), 0);
 
-    let (export_status, export_body) = get_json(addr, "/api/recovery/export").await;
+    let (export_status, export_body) = capture_export(addr).await;
     assert_eq!(export_status, StatusCode::OK);
 
     let (list_status, list_body) = get_json(addr, "/api/recovery/exports").await;
@@ -319,7 +327,7 @@ async fn recovery_bundle_exports_and_imports_operator_state_into_fresh_instance(
         "{general_schedule}"
     );
 
-    let (export_status, export_body) = get_json(origin_addr, "/api/recovery/export").await;
+    let (export_status, export_body) = capture_export(origin_addr).await;
     assert_eq!(export_status, StatusCode::OK);
     let exported_general = export_body["schedules"]
         .as_array()
@@ -432,7 +440,7 @@ async fn recovery_bundle_restores_service_after_installation_move() {
     )
     .await;
 
-    let (_, export_body) = get_json(origin_addr, "/api/recovery/export").await;
+    let (_, export_body) = capture_export(origin_addr).await;
 
     let (channel_tx, channel_rx) = tokio::sync::mpsc::channel(10);
     let destination_provider = ChannelProvider::new("onboarding-recovery-test", vec![channel_rx]);

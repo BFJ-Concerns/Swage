@@ -14,7 +14,8 @@ use crate::{
     state::AppState,
 };
 
-/// The saved provider's models. A listing that changes the catalogue is
+/// `POST /api/settings/providers/{id}/models/refresh` — read the saved
+/// provider's models and save what its listing now says. A listing that changes the catalogue is
 /// recorded against the agent that asked, or, for a person at the
 /// Providers page, as the gateway following the listing.
 pub async fn discover_provider_models(
