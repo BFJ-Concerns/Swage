@@ -11,6 +11,8 @@
 //! set changes, and each change to what it places is one
 //! `turn_graph_placements_changed` audit event naming every placement, the
 //! package revision that declared it, what became of it and since when.
+//! What serves a turn or changes the graph remakes it and records so;
+//! reading the graph shows what it would come to and records nothing.
 //!
 //! Composing follows fixed rules, so two packages compose without either
 //! knowing of the other:
@@ -120,6 +122,18 @@ impl TurnGraphService {
         self.compose().await
     }
 
+    /// The composition for someone reading it: as it stands, or as it would
+    /// be remade now. Nothing is kept or recorded, so a stale one is
+    /// recorded by what next serves or changes the graph.
+    pub(super) async fn composition_as_read(&self) -> Arc<Composition> {
+        let current = self.read_composition();
+        let key = self.composition_key();
+        if current.key == Some(key) {
+            return current;
+        }
+        Arc::new(self.remade(key, &current).await)
+    }
+
     /// Remake the composition when it is stale and record what changed.
     /// The caller holds the change lock.
     pub(super) async fn compose(&self) -> Arc<Composition> {
@@ -128,6 +142,25 @@ impl TurnGraphService {
         if previous.key == Some(key) {
             return previous;
         }
+        let composition = Arc::new(self.remade(key, &previous).await);
+        if composition.placements != previous.placements {
+            self.record_placements(
+                composition.graph.revision,
+                &previous.placements,
+                &composition,
+            )
+            .await;
+        }
+        *self
+            .composition
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::clone(&composition);
+        composition
+    }
+
+    /// The active revision with every declared placement composed in, each
+    /// outcome `previous` already held keeping the time it was reached.
+    async fn remade(&self, key: (u64, u32), previous: &Composition) -> Composition {
         let active = self.active();
         let mut composed = active.graph.clone();
         let mut placements = Vec::new();
@@ -154,23 +187,14 @@ impl TurnGraphService {
                 });
             }
         }
-        let composition = Arc::new(Composition {
+        Composition {
             key: Some(key),
             graph: Arc::new(ActiveGraph {
                 revision: active.revision,
                 graph: composed,
             }),
             placements,
-        });
-        if composition.placements != previous.placements {
-            self.record_placements(active.revision, &previous.placements, &composition)
-                .await;
         }
-        *self
-            .composition
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::clone(&composition);
-        composition
     }
 
     /// Take the placements the record last held as the ones the next
