@@ -121,7 +121,8 @@ impl Tool for ShellTool {
                     "minimum": 1,
                     "maximum": MAX_SHELL_TIMEOUT_SECS,
                     "description": format!("Time limit for this call in whole seconds, from 1 to {MAX_SHELL_TIMEOUT_SECS}. Omit for the configured default ({}s locally, device settings apply remotely).", self.timeout.as_secs())
-                }
+                },
+                (swage_tool::run_access::NEEDS): swage_tool::run_access::needs_schema()
             },
             "additionalProperties": false,
             "required": ["command"]
