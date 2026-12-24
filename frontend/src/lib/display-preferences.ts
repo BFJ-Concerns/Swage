@@ -1,38 +1,35 @@
+import type { DisplayConfig } from "./protocol/DisplayConfig";
 import type { SettingsRevision } from "./protocol/SettingsRevision";
-import type { ThemeMode } from "./theme";
+import type { ThemeChoice } from "./protocol/ThemeChoice";
 
-export type DisplayDensity = "compact" | "comfortable";
-export type MessageModelDisplay = "off" | "assistant" | "all";
-export type ConversationRendering = "markdown" | "plain";
-/** Whether things on the page move: follow the system's reduced-motion setting, or override it. */
-export type MotionPreference = "system" | "on" | "off";
-export type BackgroundField = "on" | "off";
-/** Follow the system's contrast setting, or override it. */
-export type ContrastPreference = "system" | "standard" | "more";
-export type TextSize = "smaller" | "standard" | "larger" | "largest";
-export type TextSpacing = "standard" | "wider";
-export type LinkUnderlines = "on-hover" | "always";
+/** One choice made for everything a gateway's display settings can leave unset. */
+export type DisplayPreferences = {
+  [Setting in keyof DisplayConfig]-?: NonNullable<DisplayConfig[Setting]>;
+};
+
+/** Every choice each setting takes. */
+const DISPLAY_CHOICES: {
+  [Setting in keyof DisplayPreferences]: Record<DisplayPreferences[Setting], true>;
+} = {
+  theme: { system: true, light: true, dark: true },
+  density: { compact: true, comfortable: true },
+  message_model_display: { off: true, assistant: true, all: true },
+  conversation_rendering: { markdown: true, plain: true },
+  motion: { system: true, on: true, off: true },
+  background_field: { on: true, off: true },
+  contrast: { system: true, standard: true, more: true },
+  text_size: { smaller: true, standard: true, larger: true, largest: true },
+  text_spacing: { standard: true, wider: true },
+  link_underlines: { "on-hover": true, always: true },
+};
 
 /** The root font size each text size sets, as a share of the browser's own. */
-export const TEXT_SIZE_SCALE: Record<TextSize, number> = {
+export const TEXT_SIZE_SCALE: Record<DisplayPreferences["text_size"], number> = {
   smaller: 0.9,
   standard: 1,
   larger: 1.125,
   largest: 1.25,
 };
-
-export interface DisplayPreferences {
-  theme: ThemeMode;
-  density: DisplayDensity;
-  message_model_display: MessageModelDisplay;
-  conversation_rendering: ConversationRendering;
-  motion: MotionPreference;
-  background_field: BackgroundField;
-  contrast: ContrastPreference;
-  text_size: TextSize;
-  text_spacing: TextSpacing;
-  link_underlines: LinkUnderlines;
-}
 
 export const DISPLAY_PREFERENCES_KEY = "swage:display-preferences";
 export const LEGACY_THEME_KEY = "swage:theme";
@@ -53,7 +50,10 @@ export const DEFAULT_DISPLAY_PREFERENCES: DisplayPreferences = {
 
 /** What this browser stores, shared by its tabs. */
 export interface StoredDisplayPreferences {
+  /** What is drawn: the gateway's choices, and this browser's own where it holds none. */
   preferences: DisplayPreferences;
+  /** The choices made in this browser. Left out, they are the ones drawn. */
+  own?: DisplayPreferences;
   /** The gateway's settings the choices were last taken from; null before any were. */
   revision: SettingsRevision | null;
 }
@@ -74,7 +74,9 @@ export function parseStoredDisplayPreferences(
   page: Window | undefined = globalThis.window,
 ): StoredDisplayPreferences {
   const stored = parseObject(raw);
-  return { preferences: readChoices(stored, readLegacyTheme(page)), revision: readRevision(stored?.revision) };
+  const preferences = readChoices(stored, { ...DEFAULT_DISPLAY_PREFERENCES, ...readLegacyTheme(page) });
+  const own = readChoices(asObject(stored?.own), preferences);
+  return { preferences, own, revision: readRevision(stored?.revision) };
 }
 
 function readRevision(value: unknown): SettingsRevision | null {
@@ -82,35 +84,24 @@ function readRevision(value: unknown): SettingsRevision | null {
   return typeof gateway_run === "string" && typeof number === "number" ? { gateway_run, number } : null;
 }
 
-function readChoices(stored: Record<string, unknown> | null, legacyTheme: ThemeMode | null): DisplayPreferences {
-  return {
-    theme: readTheme(stored?.theme, legacyTheme),
-    density: readOption(stored?.density, ["compact", "comfortable"], "comfortable"),
-    message_model_display: readOption(
-      stored?.message_model_display,
-      ["off", "assistant", "all"],
-      "off",
-    ),
-    conversation_rendering: readOption(
-      stored?.conversation_rendering,
-      ["markdown", "plain"],
-      "markdown",
-    ),
-    motion: readOption(stored?.motion, ["system", "on", "off"], "system"),
-    background_field: readOption(stored?.background_field, ["on", "off"], "on"),
-    contrast: readOption(stored?.contrast, ["system", "standard", "more"], "system"),
-    text_size: readOption(stored?.text_size, ["smaller", "standard", "larger", "largest"], "standard"),
-    text_spacing: readOption(stored?.text_spacing, ["standard", "wider"], "standard"),
-    link_underlines: readOption(stored?.link_underlines, ["on-hover", "always"], "on-hover"),
-  };
+/** Each choice `stored` makes, and the fallback's where it makes none that can be drawn. */
+function readChoices(stored: Record<string, unknown> | null, fallback: DisplayPreferences): DisplayPreferences {
+  const choices = { ...fallback };
+  for (const setting of Object.keys(DISPLAY_CHOICES) as (keyof DisplayPreferences)[]) {
+    const choice = stored?.[setting];
+    if (typeof choice === "string" && Object.hasOwn(DISPLAY_CHOICES[setting], choice)) {
+      (choices[setting] as string) = choice;
+    }
+  }
+  return choices;
 }
 
 /** Store these choices for every tab of this browser, drawing nothing here. */
 export function storeDisplayPreferences(
-  { preferences, revision }: StoredDisplayPreferences,
+  { preferences, own = preferences, revision }: StoredDisplayPreferences,
   page: Window | undefined = globalThis.window,
 ): void {
-  page?.localStorage?.setItem(DISPLAY_PREFERENCES_KEY, JSON.stringify({ ...preferences, revision: revision ?? undefined }));
+  page?.localStorage?.setItem(DISPLAY_PREFERENCES_KEY, JSON.stringify({ ...preferences, own, revision: revision ?? undefined }));
   page?.localStorage?.setItem(LEGACY_THEME_KEY, preferences.theme);
 }
 
@@ -129,25 +120,17 @@ export function announceDisplayPreferences(
 function parseObject(raw: string | null): Record<string, unknown> | null {
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw);
-    return typeof parsed === "object" && parsed !== null ? parsed : null;
+    return asObject(JSON.parse(raw));
   } catch {
     return null;
   }
 }
 
-function readLegacyTheme(page: Window | undefined): ThemeMode | null {
-  return page?.localStorage ? readTheme(page.localStorage.getItem(LEGACY_THEME_KEY), null) : null;
+function asObject(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null ? value as Record<string, unknown> : null;
 }
 
-function readTheme(value: unknown, fallback: ThemeMode | null): ThemeMode {
-  return readOption(value, ["light", "dark", "system"], fallback ?? "system");
-}
-
-function readOption<T extends string>(
-  value: unknown,
-  options: readonly T[],
-  fallback: T,
-): T {
-  return typeof value === "string" && options.includes(value as T) ? (value as T) : fallback;
+function readLegacyTheme(page: Window | undefined): { theme?: ThemeChoice } {
+  const theme = page?.localStorage?.getItem(LEGACY_THEME_KEY);
+  return theme && Object.hasOwn(DISPLAY_CHOICES.theme, theme) ? { theme: theme as ThemeChoice } : {};
 }

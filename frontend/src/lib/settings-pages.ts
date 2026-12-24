@@ -52,10 +52,10 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     ],
   },
   {
-    title: "This browser",
+    title: "Display",
     pages: [
-      { tab: "appearance", title: "Appearance", summary: "Theme, spacing and how conversations are drawn, in this browser." },
-      { tab: "accessibility", title: "Accessibility", summary: "Movement, contrast and text, in this browser." },
+      { tab: "appearance", title: "Appearance", summary: "Theme, spacing and how conversations are drawn." },
+      { tab: "accessibility", title: "Accessibility", summary: "Movement, contrast and text." },
     ],
   },
 ];
