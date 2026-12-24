@@ -130,20 +130,25 @@ pub async fn set_enablement(
     Ok(with_placements(state, summary).await)
 }
 
-/// Delete a topic and discard its in-memory plugin decisions.
+/// Delete a topic and discard its in-memory plugin decisions. Names the
+/// sessions that went with it, or `None` where a workflow run in it is still
+/// open and nothing was deleted.
 pub(crate) async fn delete_topic(
     state: &AppState,
     id: Uuid,
-) -> Result<(), swage_core::GatewayError> {
+) -> Result<Option<Vec<Uuid>>, swage_core::GatewayError> {
     let _installing = state.plugins.install_lock.lock().await;
-    crate::service::TopicService::for_gateway(state)
+    let Some(sessions) = crate::service::TopicService::for_gateway(state)
         .delete_topic(id)
-        .await?;
+        .await?
+    else {
+        return Ok(None);
+    };
     for plugin in state.plugins.write().values_mut() {
         plugin.enabled_topics.remove(&id);
         plugin.disabled_topics.remove(&id);
     }
-    Ok(())
+    Ok(Some(sessions))
 }
 
 /// `summary` with what became of each placement its package declares,

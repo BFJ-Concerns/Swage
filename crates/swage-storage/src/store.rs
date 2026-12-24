@@ -65,11 +65,26 @@ pub trait TopicStore: Send + Sync {
         slug: Option<TopicSlug>,
         tags: Option<Vec<String>>,
     ) -> Result<Topic, StorageError>;
-    /// Delete a topic and cascade its sessions.
-    ///
-    /// Returns `true` if the topic existed and was removed, `false` if not found.
-    /// Returns `StorageError::ConstraintViolation` if called on the default topic.
-    async fn delete(&self, id: Uuid) -> Result<bool, StorageError>;
+    /// Whether [`TopicStore::delete`] would refuse the topic for what it is
+    /// or holds, found by deleting it and putting everything back. A refusal
+    /// is a `StorageError::ConstraintViolation` saying why, in words for the
+    /// person who asked. Workflow runs still open are no refusal: they are
+    /// ended first.
+    async fn check_deletable(&self, id: Uuid) -> Result<(), StorageError>;
+    /// Delete a topic and cascade its sessions, unless a workflow run in it
+    /// is still open. Refuses as [`TopicStore::check_deletable`] does.
+    async fn delete(&self, id: Uuid) -> Result<TopicDeletion, StorageError>;
+}
+
+/// What became of a topic's deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopicDeletion {
+    /// The topic is gone, and with it the sessions named here.
+    Deleted { sessions: Vec<Uuid> },
+    /// There is no such topic.
+    NotFound,
+    /// Nothing was deleted: a workflow run in the topic has not ended.
+    WorkflowRunsOpen,
 }
 
 /// An operator mutation of a topic's workspace attachment.
@@ -2664,7 +2679,10 @@ mod tests {
         ) -> Result<Topic, StorageError> {
             unimplemented!()
         }
-        async fn delete(&self, _: Uuid) -> Result<bool, StorageError> {
+        async fn check_deletable(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn delete(&self, _: Uuid) -> Result<TopicDeletion, StorageError> {
             unimplemented!()
         }
     }

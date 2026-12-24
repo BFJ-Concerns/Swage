@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use swage_core::{ChatMessage, CompletionRequest, GatewayError, Role, StorageError};
 use swage_protocol::client::schedule as wire;
 
@@ -1073,20 +1073,20 @@ pub async fn tick_once(
         let task_state = state.clone();
         handles.push(tokio::spawn(async move {
             let schedule_id = schedule.id;
-            let ended = async {
-                fire(
-                    &task_state,
-                    schedule,
-                    ScheduleRunTrigger::Tick,
-                    Some(now),
-                    FiredBy::CLOCK,
-                )
-                .await?
-                .ended()
-                .await
-            };
-            if let Err(error) = ended.await {
-                tracing::warn!(%schedule_id, %error, "schedule run failed");
+            let fired = fire(
+                &task_state,
+                schedule,
+                ScheduleRunTrigger::Tick,
+                Some(now),
+                FiredBy::CLOCK,
+            )
+            .await;
+            match fired {
+                // An ending that could not be recorded is logged by the firing.
+                Ok(firing) => {
+                    let _ = firing.ended().await;
+                }
+                Err(error) => tracing::warn!(%schedule_id, %error, "schedule run failed"),
             }
         }));
     }
@@ -1329,7 +1329,13 @@ async fn fire(
         notify_schedules_changed(&state);
         record_firing(&state, &by.caller, &schedule, &run).await;
         let _ = recorded_sender.send(run.clone());
-        carry_run(&state, schedule, run, by.fired_in, begun_sender).await
+        let (schedule_id, run_id) = (schedule.id, run.id);
+        // Whoever fired it may be gone by now, so it is said here.
+        carry_run(&state, schedule, run, by.fired_in, begun_sender)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(%schedule_id, %run_id, %error, "a schedule run's ending was not recorded");
+            })
     });
     match recorded.await {
         Ok(recorded) => Ok(Firing {
@@ -1388,24 +1394,27 @@ async fn carry_run(
     begun: oneshot::Sender<ScheduleRun>,
 ) -> Result<ScheduleRun, GatewayError> {
     let run_id = run.id;
+    let opened = Arc::new(OnceLock::new());
     let work = tokio::spawn({
         let state = state.clone();
         let schedule = schedule.clone();
-        async move { run_body(&state, &schedule, &run, fired_in, begun).await }
+        let opened = Arc::clone(&opened);
+        async move { run_body(&state, &schedule, &run, fired_in, begun, &opened).await }
     });
     let outcome = match work.await {
         Ok(result) => result,
         Err(error) => {
             tracing::error!(%run_id, %error, "a schedule run stopped on an internal error");
-            let message = format!("The run stopped on an internal error: {error}");
-            end_abandoned_turn(state, run_id, &message).await?;
             Err(RunFailure {
-                message,
+                message: format!("The run stopped on an internal error: {error}"),
                 output: None,
                 delivery_attempted: false,
             })
         }
     };
+    if let (Err(failure), Some(turn)) = (&outcome, opened.get()) {
+        end_abandoned_turn(state, *turn, &failure.message).await;
+    }
     match outcome {
         Err(RunFailure {
             message,
@@ -1432,25 +1441,37 @@ async fn carry_run(
     }
 }
 
-/// End the turn of a run whose work stopped without ending it, so that its
-/// session takes another.
-async fn end_abandoned_turn(
-    state: &AppState,
-    run_id: Uuid,
-    reason: &str,
-) -> Result<(), GatewayError> {
-    let Some(turn_id) = fetch_run(state, run_id).await?.turn_id else {
-        return Ok(());
-    };
-    if let Some(turn) = state.storage.get_turn(turn_id).await?
-        && !turn.state.is_terminal()
+/// The turn a run opened in its session.
+#[derive(Clone, Copy)]
+struct OpenedTurn {
+    session_id: Uuid,
+    turn_id: Uuid,
+}
+
+/// End the turn of a run that failed without ending it, as any failed turn
+/// ends, so that its session takes another. A turn that started ends itself.
+/// The turn is known by what the run opened and not by the run's record,
+/// which goes with a schedule deleted meanwhile.
+async fn end_abandoned_turn(state: &AppState, opened: OpenedTurn, reason: &str) {
+    let OpenedTurn {
+        session_id,
+        turn_id,
+    } = opened;
+    if let Ok(Some(turn)) = state.storage.get_turn(turn_id).await
+        && turn.state.is_terminal()
     {
-        state
-            .storage
-            .end_turn_with_reason(turn_id, swage_storage::TurnState::Failed, reason)
-            .await?;
+        return;
     }
-    Ok(())
+    let Some(claim) = state.turn_ownership.session(session_id).claim().await else {
+        tracing::warn!(%session_id, %turn_id, "a failed schedule run's turn is still held, and ends with its holder");
+        return;
+    };
+    let owner = claim.start(turn_id, CancellationToken::new());
+    let error = GatewayError::RuntimeError(reason.to_owned());
+    if let Some(permission) = crate::turn::turn_release::hand_off(state, owner, Some(&error)).await
+    {
+        crate::turn_queue::spawn_drain_after(state.clone(), permission);
+    }
 }
 
 /// Everything between a fresh pending run and its terminal outcome: gate
@@ -1464,6 +1485,7 @@ async fn run_body(
     run: &ScheduleRun,
     fired_in: Behind,
     begun: oneshot::Sender<ScheduleRun>,
+    opened: &OnceLock<OpenedTurn>,
 ) -> Result<RunOutcome, RunFailure> {
     // Read as it fires and kept with what the firing starts, since the
     // schedule may be gone before that has finished.
@@ -1600,6 +1622,10 @@ async fn run_body(
         }
         Err(error) => return Err(error.into()),
     };
+    let _ = opened.set(OpenedTurn {
+        session_id,
+        turn_id,
+    });
     state
         .storage
         .update_schedule_run(
@@ -1917,7 +1943,11 @@ async fn fetch_run(state: &AppState, run_id: Uuid) -> Result<ScheduleRun, Gatewa
         .storage
         .get_schedule_run(run_id)
         .await?
-        .ok_or_else(|| GatewayError::ValidationError("schedule run disappeared".into()))
+        .ok_or_else(|| {
+            GatewayError::ValidationError(
+                "the schedule was deleted while its run was under way".into(),
+            )
+        })
 }
 
 /// The most recent finished run's outcome, for the gate and for fresh
@@ -3670,5 +3700,84 @@ mod tests {
         let open = &exact.open_workflow_runs[0];
         assert_eq!(open.pending_events.len(), GATE_DIGEST_WORKFLOW_EVENTS);
         assert!(!open.more_pending_events);
+    }
+
+    /// A message sent while a run's turn was open but not started waits in
+    /// the queue behind it, and runs once the turn is ended for the run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_behind_an_abandoned_turn_runs_once_it_is_ended() {
+        let (mut state, _) = crate::test_support::make_state_with_session(vec![
+            swage_core::StreamChunk::Delta {
+                content: "Here is the answer".into(),
+            },
+            swage_core::StreamChunk::Done {
+                finish_reason: Some(swage_core::FinishReason::Stop),
+            },
+        ])
+        .await;
+        // Only the real store keeps the queue waiting behind an open turn.
+        let storage = Arc::new(swage_storage::sqlite::SqliteStorage::in_memory().unwrap());
+        let topic = swage_storage::store::TopicStore::general_scope(storage.as_ref())
+            .await
+            .unwrap();
+        let session_id = swage_storage::store::SessionStore::create_session(
+            storage.as_ref(),
+            swage_storage::fixtures::new_session(topic.id),
+        )
+        .await
+        .unwrap()
+        .id;
+        let thread = swage_storage::store::ThreadStore::create(
+            storage.as_ref(),
+            swage_storage::model::NewThread {
+                session_id,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+        state.storage = storage.clone();
+        state.topic_store = storage;
+        let turn_id =
+            crate::automated_turn::create_placeholder_turn(&state, session_id, "gateway", "Water")
+                .await
+                .unwrap();
+        crate::turn_queue::queue_input(
+            &state,
+            session_id,
+            thread,
+            crate::turn::TurnInput::text("Is it dry?"),
+            None,
+        )
+        .await
+        .unwrap();
+
+        end_abandoned_turn(
+            &state,
+            OpenedTurn {
+                session_id,
+                turn_id,
+            },
+            "the store could not be written",
+        )
+        .await;
+
+        let ended = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+        assert_eq!(ended.state, swage_storage::TurnState::Failed);
+        tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+            loop {
+                let turns = state.storage.list_turns_by_thread(thread).await.unwrap();
+                if turns
+                    .iter()
+                    .any(|turn| turn.assistant_response.as_deref() == Some("Here is the answer"))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the waiting message is answered");
     }
 }

@@ -48,6 +48,11 @@ export interface WebSocketClient {
    */
   connect(conversationId: string): void;
   send(event: ClientEvent): void;
+  /**
+   * Give back every message still waiting for the connection, with `reason`,
+   * so that none of them is sent.
+   */
+  takeBackMessages(reason: string): void;
   /** Close the connection, giving back first whatever waited to be sent. */
   disconnect(): void;
   onEvent(handler: ServerEventHandler): void;
@@ -486,6 +491,17 @@ export function createWebSocketClient(
         stopWaitingToDial();
         attemptConnect();
       }
+    },
+
+    takeBackMessages(reason: string): void {
+      const messages = waitingFrames.filter(({ frame }) => frame.type === "send_message");
+      if (messages.length === 0) return;
+      waitingFrames = waitingFrames.filter((entry) => !messages.includes(entry));
+      for (const { frame, giveUp } of messages) {
+        clearTimeout(giveUp);
+        reportUnsent(frame, reason);
+      }
+      waitingOver();
     },
 
     disconnect(): void {

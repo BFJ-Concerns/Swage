@@ -61,8 +61,8 @@ pub use store::{
     CurationAssertionStore, DeliveryStore, MaterialStore, MessageStore, ObservationStore,
     OrientationCardStore, PluginStore, ProviderRoundStore, ScheduleStore, SecretStore,
     SessionStore, SessionVariableStore, SkillActivationStore, Storage, SurfaceAnnotationStore,
-    SurfaceStore, TaskDefinitionStore, ThreadStore, ToolCallStore, TopicStore, TurnGraphStore,
-    TurnStore, WorkflowStore, WorkspaceAttachmentStore,
+    SurfaceStore, TaskDefinitionStore, ThreadStore, ToolCallStore, TopicDeletion, TopicStore,
+    TurnGraphStore, TurnStore, WorkflowStore, WorkspaceAttachmentStore,
 };
 
 // The turn queue: messages held behind a running turn.
