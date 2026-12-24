@@ -1,36 +1,39 @@
 // build-verify — the assembly skill's standard unit pipeline:
-// admission-checked restatement (hold), build, cross-family semantic
+// admission-checked restatement (hold), build, independent semantic
 // verification, autonomous fix rounds that converge severe findings before
 // the orchestrator holds, per-finding triage of the residue (hold), then a
 // landing stage that reports a derived result. Verification is a stage,
 // not a decision.
 
 export const meta = {
+  // Each role runs on the model the caller names for it under args.models,
+  // and on the model of the conversation that started the run where none is
+  // named.
   modelRoles: {
-    "workflow.build-verify.builder.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
-    "workflow.build-verify.verifier.claude": {"defaultModel": "anthropic:claude-opus-5-5"}
+    "builder": {"overrideFrom": "/models/builder"},
+    "verifier": {"overrideFrom": "/models/verifier"}
   },
 };
 
 export const defaults = {
-  // Builders ride the flagship GPT tier at low effort: the brief plus the
-  // named exemplar have already decided the path, so the tier carries the
-  // capability and effort stays the cost lever. The builder is one held
+  // Builders run at low effort: the brief plus the named exemplar have
+  // already decided the path, so the model carries the capability and
+  // effort stays the cost lever. The builder is one held
   // worker — restatement, build, fix rounds and a warm landing are turns of
   // a single session — and a held worker's model and effort are fixed when
   // it opens, so fix rounds run at the build pin: the context the worker
   // carries into a fix round substitutes for the search a higher effort
   // would buy, and escalation is what a park and a fresh re-brief are for.
-  // Claude legs are the cross-family verifiers, deliberately below the top
-  // tier (the top tier appears nowhere in assembly pipelines), pinned per
-  // call; the verifier is held too, so every re-verification returns to the
-  // reader that derived the claims. Pinned because per-model effort
-  // defaults are uneven.
-  model: workerModel("workflow.build-verify.builder.gpt"),
+  // The verifier is held too, so every re-verification returns to the
+  // reader that derived the claims. Effort is pinned because per-model
+  // effort defaults are uneven.
+  model: workerModel("builder"),
   effort: "low",
 };
 
 // INPUT (workflow args):
+//   models: optional {builder?, verifier?} — the model each role runs on, by
+//     catalogue key or alias; name two families for a cross-family check
 //   briefPath, worktree, commissionPath, spinePath, verificationPath,
 //   unitDir, mergePolicy ("direct-merge"|"pr"), integrationBranch (PR mode:
 //   the branch this unit's PR targets — the structural branch, or the parent
@@ -58,6 +61,17 @@ if (mergePolicy !== "direct-merge" && mergePolicy !== "pr")
   throw new Error(`unknown mergePolicy: ${JSON.stringify(mergePolicy)} (expected "direct-merge" or "pr")`);
 if (mergePolicy === "pr" && !integrationBranch)
   throw new Error('mergePolicy "pr" requires integrationBranch (the structural branch unit PRs target)');
+
+// What each role ran on, for whoever reads the result: a check counts as
+// cross-family only where both families are known and differ.
+const staffing = {
+  builder: { model: workerModel("builder"), family: workerFamily("builder") },
+  verifier: { model: workerModel("verifier"), family: workerFamily("verifier") },
+};
+staffing.cross_family = Boolean(staffing.builder.family && staffing.verifier.family
+  && staffing.builder.family !== staffing.verifier.family);
+if (!staffing.cross_family)
+  log("[staffing] the builder and the verifier are not known to be of different model families; name models of two families in args.models for a cross-family check");
 
 // ------------------------------------------------------- dispatch record
 // Every dispatch records on the run journal whether it continued a held
@@ -237,7 +251,7 @@ const findingsSchema = {
   },
 };
 
-const verifyPrompt = (refixRound, fixMode) => `You are the cross-family verifier for a built unit. Judge against the brief at ${briefPath}, the accepted restatement, and the orchestrator's rulings below — the latter two hold the brief's standing, and a conflicting ruling supersedes it: delivering what a ruling withheld is the finding, not complying with it. Rulings are listed in the order issued; where two conflict, the later governs. A note that merely records process rather than directing the work is context, not a constraint. Scrutinise a ruling's stated reasoning rather than re-deriving its question.
+const verifyPrompt = (refixRound, fixMode) => `You are the independent verifier for a built unit. Judge against the brief at ${briefPath}, the accepted restatement, and the orchestrator's rulings below — the latter two hold the brief's standing, and a conflicting ruling supersedes it: delivering what a ruling withheld is the finding, not complying with it. Rulings are listed in the order issued; where two conflict, the later governs. A note that merely records process rather than directing the work is context, not a constraint. Scrutinise a ruling's stated reasoning rather than re-deriving its question.
 ${rulings.length ? `\n<orchestrator-rulings>\n${rulings.map((r, i) => `${i + 1}. ${r}`).join("\n")}\n</orchestrator-rulings>\n` : ""}
 <accepted-restatement>
 ${JSON.stringify(sketch)}
@@ -258,12 +272,12 @@ Reply with a single JSON value conforming to the schema. Reason first if you nee
 let fixReport = null;
 const autonomousRounds = [];
 
-// The verifier is a held worker of the opposite family: opened blind to the
+// The verifier is a held worker of its own: opened blind to the
 // builder's session, then continued for every re-verification, so the
 // claims it derived before reading the report are what it re-examines.
-const verifierEnvelope = { model: workerModel("workflow.build-verify.verifier.claude"), effort: "medium", cwd: worktree, label: "verifier" };
+const verifierEnvelope = { model: workerModel("verifier"), effort: "medium", cwd: worktree, label: "verifier" };
 let verifier = await session(verifierEnvelope);
-dispatching("verify", "re-briefed", "cross-family verification is independent by design: a fresh reader of the opposite family, sharing nothing with the builder's session; its re-verifications continue this worker");
+dispatching("verify", "re-briefed", "verification is independent by design: a fresh reader, sharing nothing with the builder's session; its re-verifications continue this worker");
 
 // A verifier turn that exhausts the findings schema returns null: the reader
 // replied, but nothing it said validated as a findings report. That is a
@@ -546,4 +560,4 @@ if (landing && landing.landed && landing.already_integrated === true
 const landingOutcome = !landing || !landing.landed
   ? "landing-blocked"
   : landing.already_integrated === true ? "already-integrated" : "landed";
-return { outcome: landingOutcome, sketch, buildReport, verdict, fixReport, autonomous_rounds: autonomousRounds, issues_findings: issuesFindings, landing };
+return { outcome: landingOutcome, staffing, sketch, buildReport, verdict, fixReport, autonomous_rounds: autonomousRounds, issues_findings: issuesFindings, landing };

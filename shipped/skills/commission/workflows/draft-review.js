@@ -1,30 +1,37 @@
 // draft-review — adversarial review of a near-final contract draft, run
-// across both model families and SIGHTED on the settled decisions so it
+// by two readers and SIGHTED on the settled decisions so it
 // attacks faithful encoding, internal consistency and genuine gaps rather
 // than relitigating decided trade-offs. Returns findings grouped for the main
 // session's reconciliation beat: material findings, reopen-prompts for
 // challenged decisions, traceability gaps, and a held-findings count.
 
 export const meta = {
+  // Each role runs on the model the caller names for it under args.models,
+  // and on the model of the conversation that started the run where none is
+  // named.
   modelRoles: {
-    "workflow.draft-review.worker.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
-    "workflow.draft-review.worker.claude": {"defaultModel": "anthropic:claude-opus-5-5"}
+    "first": {"overrideFrom": "/models/first"},
+    "second": {"overrideFrom": "/models/second"}
   },
 };
 
-// Worker policy — declared once per family; every agent() call spreads its
-// family's pins. The lens,
-// the draft, and the settled decisions decide most of the attack's path, and
-// the merge consolidates a given finding set — so every stage holds the
-// resting level, with Claude's adversarial attack legs priced at high
-// (references/effort-calibration.md). The GPT side pins the flagship:
-// every GPT leg here attacks or adjudicates — review work, which runs the
-// flagship (references/model-selection.md). Pin model and effort together on
-// every call: an unpinned call has no model to ride.
-const FAMILY = {
-  gpt: () => ({ model: workerModel("workflow.draft-review.worker.gpt"), effort: "medium" }),
-  claude: () => ({ model: workerModel("workflow.draft-review.worker.claude"), effort: "high" }),
-};
+const READERS = ["first", "second"];
+// What each reader ran on, for whoever reads the result: a finding counts as
+// cross-family only where both families are known and differ.
+const readers = Object.fromEntries(
+  READERS.map((name) => [name, { model: workerModel(name), family: workerFamily(name) }]),
+);
+const crossFamily = Boolean(readers.first.family && readers.second.family
+  && readers.first.family !== readers.second.family);
+if (!crossFamily)
+  log("[staffing] the two readers are not known to be of different model families; name one of each in args.models.first and args.models.second for a cross-family review");
+
+// Adversarial reading is priced at high effort on a Claude model and at the
+// resting level on any other (references/effort-calibration.md).
+const readerEffort = (name) => (readers[name].family === "claude" ? "high" : "medium");
+const WORKER = Object.fromEntries(
+  READERS.map((name) => [name, () => ({ model: workerModel(name), effort: readerEffort(name) })]),
+);
 
 // Run this shortly before the sign-off read, scaled by the size of the change.
 //   * Attackers SEE: the full draft, the settled decisions (with their examined/provisional
@@ -48,11 +55,13 @@ const FAMILY = {
 //       { "id": "d1", "decision": "...", "status": "examined" | "provisional", "rationale": "..." }
 //     ],
 //     "delta":  "what THIS session changed (scales how hard to push; '' for greenfield)",
+//     "models": { "first": "…", "second": "…" },  // optional: the model each reader runs on, by catalogue key or alias; name two families for a cross-family run
 //     "lenses": ["...", ...]   // optional attack lenses; sensible defaults below
 //   }
 //
-// OUTPUT (the run's result): { lenses, findings[], reviews[] }. Each raw finding carries the
-// lens and model family (`by`) that produced it, so per-lens performance is readable after the
+// OUTPUT (the run's result): { readers, cross_family, lenses, findings[], reviews[] }. readers
+// gives the model and family each of the two ran on. Each raw finding carries the lens and
+// reader (`by`) that produced it, so per-lens performance is readable after the
 // run. The main session reads the merged reviews, applies the reconciliation beat, and
 // relays material items to the human.
 
@@ -228,7 +237,7 @@ const batchBySize = (items, bytes) => {
 
 const mergePrompt = (findings) =>
   `You are consolidating adversarial findings on a near-final contract for the main planning
-session to act on. You did not write the draft. Several reviewers across two model families
+session to act on. You did not write the draft. Several independent reviewers
 produced these findings:
 ${JSON.stringify(findings, null, 2)}
 
@@ -247,7 +256,7 @@ Do not invent severity to promote a weak finding. Confident noise is still noise
 Reply with a single JSON value conforming to the schema. Reason first if you need to, then give the JSON inside a single \`\`\`json fenced code block — every JSON value in your reply is checked against the schema and the LAST valid one is read, so use exactly one fence and put nothing schema-shaped after it. A reply that is the bare JSON value alone, with no prose at all, also works. Never restate the schema or show
 a sample answer; the only JSON value in your reply is your actual answer.`;
 
-// Every lens attacked by BOTH families, so no lens is seen by only one kind. No barrier
+// Every lens attacked by BOTH readers, so no lens is seen by only one. No barrier
 // before the per-lens attacks; the merge collects them all, then feeds its workers in
 // size-bounded batches (see the fan-in guard above) rather than as one raw union.
 // Every dispatch records on the run journal whether it continued a held
@@ -260,30 +269,30 @@ const dispatching = (label, mode, reason) => log(`[dispatch] ${label}: ${mode} �
 phase("attack");
 const lensRuns = [];
 for (let i = 0; i < lenses.length; i++) {
-  for (const family of ["gpt", "claude"]) {
-    lensRuns.push({ lens: lenses[i], family, i });
+  for (const reader of READERS) {
+    lensRuns.push({ lens: lenses[i], reader, i });
   }
 }
-log(`${lensRuns.length} attacks: ${lenses.length} lens(es) x 2 families`);
+log(`${lensRuns.length} attacks: ${lenses.length} lens(es) x 2 readers`);
 
 const raw = (
   await parallel(
     lensRuns.map((r) => () => {
-      dispatching(`attack:${r.family}:${r.i}`, "re-briefed", "one fresh attacker per lens and family: an attacker sharing another lens's context would attack through that lens too, and the per-lens performance the reconciliation reads would blur");
+      dispatching(`attack:${r.reader}:${r.i}`, "re-briefed", "one fresh attacker per lens and reader: an attacker sharing another lens's context would attack through that lens too, and the per-lens performance the reconciliation reads would blur");
       return agent(attackPrompt(r.lens), {
-        ...FAMILY[r.family](),
+        ...WORKER[r.reader](),
         schema: findingSchema,
-        label: `attack:${r.family}:${r.i}`,
-      }).then((res) => (res ? { family: r.family, lens: r.lens, ...res } : null));
+        label: `attack:${r.reader}:${r.i}`,
+      }).then((res) => (res ? { reader: r.reader, lens: r.lens, ...res } : null));
     }),
   )
 ).filter(Boolean);
 
-// Keep lens attribution alongside family attribution: the reconciliation beat
+// Keep lens attribution alongside reader attribution: the reconciliation beat
 // reads per-lens performance (material vs noise), which is impossible to
 // reconstruct once findings are flattened.
 const allFindings = raw.flatMap((r) =>
-  (r.findings || []).map((f) => ({ ...f, lens: r.lens, by: r.family })),
+  (r.findings || []).map((f) => ({ ...f, lens: r.lens, by: r.reader, family: readers[r.reader].family })),
 );
 log(`${allFindings.length} raw findings from ${raw.length}/${lensRuns.length} attackers`);
 
@@ -300,22 +309,22 @@ ${JSON.stringify(partials, null, 2)}
 Reply with a single JSON value conforming to the schema. Reason first if you need to, then give the JSON inside a single \`\`\`json fenced code block — every JSON value in your reply is checked against the schema and the LAST valid one is read, so use exactly one fence and put nothing schema-shaped after it. A reply that is the bare JSON value alone, with no prose at all, also works. Never restate the schema or show
 a sample answer; the only JSON value in your reply is your actual answer.`;
 
-// Cross-family merge: both families consolidate, so neither curates only its own findings.
-// Each family's merge is a tree-reduce: size-bounded batches of raw findings first, then —
+// Both readers consolidate, so neither curates only its own findings.
+// Each reader's merge is a tree-reduce: size-bounded batches of raw findings first, then —
 // only when there was more than one batch — a re-merge of the partials, which are far
 // smaller than the raw union (deduped, material-only) and safely fit one worker.
 phase("merge");
-const treeMerge = async (family) => {
+const treeMerge = async (reader) => {
   const batches = batchBySize(allFindings, MERGE_INPUT_BOUND);
-  if (batches.length > 1) log(`merge:${family} tree-reducing in ${batches.length} batches`);
+  if (batches.length > 1) log(`merge:${reader} tree-reducing in ${batches.length} batches`);
   let level = (
     await parallel(
       batches.map((batch, k) => () => {
-        dispatching(`merge:${family}:${k}`, "re-briefed", "the merge consolidates a given finding set on a fresh worker: an attacker curating its own findings would keep them");
+        dispatching(`merge:${reader}:${k}`, "re-briefed", "the merge consolidates a given finding set on a fresh worker: an attacker curating its own findings would keep them");
         return agent(mergePrompt(batch), {
-          ...FAMILY[family](),
+          ...WORKER[reader](),
           schema: mergeSchema,
-          label: `merge:${family}:${k}`,
+          label: `merge:${reader}:${k}`,
         });
       }),
     )
@@ -331,11 +340,11 @@ const treeMerge = async (family) => {
       await parallel(
         groups.map((group, k) => () => {
           if (group.length === 1) return Promise.resolve(group[0]);
-          dispatching(`remerge:${family}:${round}:${k}`, "re-briefed", "a re-merge combines partials each of which a different worker produced; no single merger holds more than its own batch");
+          dispatching(`remerge:${reader}:${round}:${k}`, "re-briefed", "a re-merge combines partials each of which a different worker produced; no single merger holds more than its own batch");
           return agent(remergePrompt(group), {
-            ...FAMILY[family](),
+            ...WORKER[reader](),
             schema: mergeSchema,
-            label: `remerge:${family}:${round}:${k}`,
+            label: `remerge:${reader}:${round}:${k}`,
           });
         }),
       )
@@ -343,7 +352,7 @@ const treeMerge = async (family) => {
     if (level.length === groups.length && groups.length > 1 && groups.every((g) => g.length === 1)) {
       // No group could shrink further (every partial alone exceeds the bound);
       // stop rather than loop — the last level still unions below.
-      log(`merge:${family} tree-reduce stalled at ${level.length} irreducible partials — falling back to mechanical union`);
+      log(`merge:${reader} tree-reduce stalled at ${level.length} irreducible partials — falling back to mechanical union`);
       break;
     }
   }
@@ -360,10 +369,10 @@ const treeMerge = async (family) => {
 
 const reviews = (
   await parallel(
-    ["gpt", "claude"].map((family) => () =>
-      treeMerge(family).then((m) => (m ? { family, ...m } : null)),
+    READERS.map((reader) => () =>
+      treeMerge(reader).then((m) => (m ? { reader, family: readers[reader].family, ...m } : null)),
     ),
   )
 ).filter(Boolean);
 
-return { lenses, findings: allFindings, reviews };
+return { readers, cross_family: crossFamily, lenses, findings: allFindings, reviews };

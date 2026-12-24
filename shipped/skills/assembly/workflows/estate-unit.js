@@ -1,28 +1,30 @@
 // estate-unit — the assembly skill's estate pipeline: a builder delivers
-// end-to-end tests for a ledger obligation, and a cross-family verifier
+// end-to-end tests for a ledger obligation, and a second worker
 // independently demonstrates the estate property — every new test fails
 // against the baseline behaviour and passes against the current tree —
 // with severe findings converged by autonomous fix rounds before the
 // triage hold. Acceptance is inverted: the tests are the deliverable.
 
 export const meta = {
+  // Each role runs on the model the caller names for it under args.models,
+  // and on the model of the conversation that started the run where none is
+  // named.
   modelRoles: {
-    "workflow.estate-unit.builder.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
-    "workflow.estate-unit.verifier.claude": {"defaultModel": "anthropic:claude-opus-5-5"}
+    "builder": {"overrideFrom": "/models/builder"},
+    "verifier": {"overrideFrom": "/models/verifier"}
   },
 };
 
 export const defaults = {
-  // Builders ride the flagship GPT tier at low effort. The builder is one
+  // Builders run at low effort. The builder is one
   // held worker — restatement, build, fix rounds and a warm landing are
   // turns of a single session — and a held worker's effort is fixed when it
   // opens, so fix rounds run at the build pin: the context the worker
   // carries into a fix round substitutes for the search a higher effort
-  // would buy, and escalation is a park and a fresh re-brief. Claude legs
-  // are the cross-family verifiers, pinned per call; the verifier is held
-  // too, so every re-verification returns to the reader that ran the
+  // would buy, and escalation is a park and a fresh re-brief. The
+  // verifier is held too, so every re-verification returns to the reader that ran the
   // estate demonstration.
-  model: workerModel("workflow.estate-unit.builder.gpt"),
+  model: workerModel("builder"),
   effort: "low",
 };
 
@@ -30,6 +32,8 @@ export const defaults = {
 // verificationPath, unitDir, mergePolicy, integrationBranch (PR mode: the
 // structural branch unit PRs target; required when mergePolicy is "pr"),
 // annexeConfigPath, plus:
+//   models: optional {builder?, verifier?} — the model each role runs on, by
+//     catalogue key or alias; name two families for a cross-family check
 //   proofMode: "baseline" (default) | "mutation".
 //   baselineRef: required in baseline mode — the ref WITHOUT the behaviour
 //     under proof. The fail-before check runs the NEW tests (from the unit
@@ -57,6 +61,17 @@ if (mergePolicy === "pr" && !integrationBranch)
 const proofMode = args.proofMode === "mutation" ? "mutation" : "baseline";
 if (proofMode === "baseline" && !baselineRef)
   throw new Error("estate-unit: baseline proof mode needs baselineRef; pass proofMode:'mutation' when no reachable tree lacks the behaviour");
+// What each role ran on, for whoever reads the result: a check counts as
+// cross-family only where both families are known and differ.
+const staffing = {
+  builder: { model: workerModel("builder"), family: workerFamily("builder") },
+  verifier: { model: workerModel("verifier"), family: workerFamily("verifier") },
+};
+staffing.cross_family = Boolean(staffing.builder.family && staffing.verifier.family
+  && staffing.builder.family !== staffing.verifier.family);
+if (!staffing.cross_family)
+  log("[staffing] the builder and the verifier are not known to be of different model families; name models of two families in args.models for a cross-family check");
+
 // ------------------------------------------------------- dispatch record
 // Every dispatch records on the run journal whether it continued a held
 // worker or re-briefed a fresh one, and why — the choice is this script's,
@@ -214,7 +229,7 @@ const findingsSchema = {
   },
 };
 
-const verifyPrompt = (refixRound, fixMode) => `You are the cross-family verifier for an estate unit. Judge against the brief, the accepted plan, and the orchestrator's rulings below — the latter two hold the brief's standing, and a conflicting ruling supersedes it. Rulings are listed in the order issued; where two conflict, the later governs. A note that merely records process rather than directing the work is context, not a constraint. Scrutinise a ruling's stated reasoning rather than re-deriving its question.
+const verifyPrompt = (refixRound, fixMode) => `You are the independent verifier for an estate unit. Judge against the brief, the accepted plan, and the orchestrator's rulings below — the latter two hold the brief's standing, and a conflicting ruling supersedes it. Rulings are listed in the order issued; where two conflict, the later governs. A note that merely records process rather than directing the work is context, not a constraint. Scrutinise a ruling's stated reasoning rather than re-deriving its question.
 ${rulings.length ? `\n<orchestrator-rulings>\n${rulings.map((r, i) => `${i + 1}. ${r}`).join("\n")}\n</orchestrator-rulings>\n` : ""}
 <accepted-plan>
 ${JSON.stringify(plan)}
@@ -230,13 +245,13 @@ Every command your verdict leans on is evidenced by the command line as executed
 
 Reply with a single JSON value conforming to the schema. Reason first if you need to, then give the JSON inside a single \`\`\`json fenced code block — every JSON value in your reply is checked against the schema and the LAST valid one is read, so use exactly one fence and put nothing schema-shaped after it. A reply that is the bare JSON value alone, with no prose at all, also works. Never restate the schema or show a sample answer; the only JSON value in your reply is your actual answer.`;
 
-// The verifier is a held worker of the opposite family: opened blind to the
+// The verifier is a held worker of its own: opened blind to the
 // builder's session, then continued for every re-verification, so the
 // estate demonstration it ran is what it re-runs against the fix delta.
 const verifier = await session({
-  model: workerModel("workflow.estate-unit.verifier.claude"), effort: "medium", cwd: worktree, label: "verifier",
+  model: workerModel("verifier"), effort: "medium", cwd: worktree, label: "verifier",
 });
-dispatching("verify", "re-briefed", "cross-family verification is independent by design: a fresh reader of the opposite family, sharing nothing with the builder's session; its re-verifications continue this worker");
+dispatching("verify", "re-briefed", "verification is independent by design: a fresh reader, sharing nothing with the builder's session; its re-verifications continue this worker");
 let verdict = await send(verifier, verifyPrompt(null, null), { schema: findingsSchema, label: "verify" });
 if (!verdict) throw new Error("verifier stage returned nothing usable — re-run, never read as clean");
 if (!verdict.examined || !verdict.examined.trim())
@@ -448,4 +463,4 @@ await close(verifier);
 
 // issues_findings — sub-severe findings accepted by default at the land —
 // are the orchestrator's to file to the annexe issue log.
-return { outcome: landing && landing.landed ? "landed" : "landing-blocked", plan, report, verdict, fixReport, autonomous_rounds: autonomousRounds, issues_findings: issuesFindings, landing };
+return { outcome: landing && landing.landed ? "landed" : "landing-blocked", staffing, plan, report, verdict, fixReport, autonomous_rounds: autonomousRounds, issues_findings: issuesFindings, landing };

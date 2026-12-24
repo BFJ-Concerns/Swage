@@ -21,7 +21,7 @@ pub use host::{
     WorkflowHostError, WorktreeCompletion,
 };
 pub use model::EffectKind;
-pub use model_role::ModelRole;
+pub use model_role::{ModelRole, RoleModels};
 pub use recovery::{EffectRecoveryHost, recover_started_effect};
 
 /// The engine identity recorded on durable workflow runs.

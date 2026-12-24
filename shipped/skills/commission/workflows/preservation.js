@@ -1,6 +1,5 @@
-// preservation — two-pass cross-family preservation review for a shed or
-// materially-rewritten contract, in both directions: pass 1 reviewers (both
-// families) BLIND to what changed scan baseline vs candidate for lost intent
+// preservation — two-pass preservation review by two readers for a shed or
+// materially-rewritten contract, in both directions: pass 1 reviewers BLIND to what changed scan baseline vs candidate for lost intent
 // AND extract the candidate's new normative claims; pass 2 adjudicators, now
 // given the deliberate-changes record, sort each blind loss finding into
 // confirmed loss, accounted-for relocation, justified removal, rejected, or
@@ -10,26 +9,32 @@
 // pass missed.
 
 export const meta = {
+  // Each role runs on the model the caller names for it under args.models,
+  // and on the model of the conversation that started the run where none is
+  // named.
   modelRoles: {
-    "workflow.preservation.worker.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
-    "workflow.preservation.worker.claude": {"defaultModel": "anthropic:claude-opus-5-5"}
+    "first": {"overrideFrom": "/models/first"},
+    "second": {"overrideFrom": "/models/second"}
   },
 };
 
-// Worker policy — declared once per family; every agent() call spreads its
-// family's pins. Both passes
-// compare given texts (scan for loss, adjudicate against the record): decided
-// paths that want care rather than search, so the GPT side holds the resting
-// level; Claude's blind scan hunts for what a rewrite silently dropped —
-// adversarial
-// reading, priced at high (references/effort-calibration.md). The GPT side
-// pins the flagship: both passes are review work, which runs the flagship
-// (references/model-selection.md). Pin model and effort together on every
-// call: an unpinned call has no model to ride.
-const FAMILY = {
-  gpt: () => ({ model: workerModel("workflow.preservation.worker.gpt"), effort: "medium" }),
-  claude: () => ({ model: workerModel("workflow.preservation.worker.claude"), effort: "high" }),
-};
+const READERS = ["first", "second"];
+// What each reader ran on, for whoever reads the result: a finding counts as
+// cross-family only where both families are known and differ.
+const readers = Object.fromEntries(
+  READERS.map((name) => [name, { model: workerModel(name), family: workerFamily(name) }]),
+);
+const crossFamily = Boolean(readers.first.family && readers.second.family
+  && readers.first.family !== readers.second.family);
+if (!crossFamily)
+  log("[staffing] the two readers are not known to be of different model families; name one of each in args.models.first and args.models.second for a cross-family review");
+
+// Adversarial reading is priced at high effort on a Claude model and at the
+// resting level on any other (references/effort-calibration.md).
+const readerEffort = (name) => (readers[name].family === "claude" ? "high" : "medium");
+const WORKER = Object.fromEntries(
+  READERS.map((name) => [name, () => ({ model: workerModel(name), effort: readerEffort(name) })]),
+);
 
 // Run this before the sign-off read whenever a run shed something or materially rewrote
 // existing intent.
@@ -53,6 +58,7 @@ const FAMILY = {
 //     "baseline":  "the contract at HEAD (last published) — full text",
 //     "candidate": "the working-tree draft — full text",
 //     "shed_files": [ { "name": "shed/2026-06-17-foo.md", "content": "..." } ],  // part of the candidate
+//     "models": { "first": "…", "second": "…" },  // optional: the model each reader runs on, by catalogue key or alias; name two families for a cross-family run
 //     "deliberate_changes": {        // pass 2 ONLY; never shown to pass 1
 //       "integrated_delta": "what this session set out to change",
 //       "cut_keep_list":    "what beat-2 grounding judged built (shed) vs not-built (kept)",
@@ -62,8 +68,8 @@ const FAMILY = {
 //     }
 //   }
 //
-// OUTPUT (the run's result): { blind_findings[], adjudications: [ { family, adjudications[],
-// claim_adjudications[], additional_issues[] } ] } — one entry per adjudicating family.
+// OUTPUT (the run's result): { readers, cross_family, blind_findings[], adjudications: [ { reader, family, adjudications[],
+// claim_adjudications[], additional_issues[] } ] } — one entry per adjudicating reader.
 // The main session reads both entries, reinstates confirmed losses and additional issues,
 // and takes unsettled additions and collisions back through the handshake (sign-off
 // input, not commentary), surfacing disputed ones to the human.
@@ -313,7 +319,7 @@ a sample answer; the only JSON value in your reply is your actual answer.`;
 // independently, so batch: over the bound, each adjudicator takes size-bounded batches
 // (every batch still sees the full record and shed/ files) and the verdicts union. The
 // additional-issues sweep needs sight of the WHOLE concern set — a batch cannot know
-// what the others covered — so when batching fires it runs as its own call per family
+// what the others covered — so when batching fires it runs as its own call per reader
 // over the full union projected down to compact fields; in the single-batch case the
 // one call does both, as the sweep and the batch see the same complete set.
 // Measured in string length — a close proxy for bytes on this mostly-ASCII JSON,
@@ -388,9 +394,9 @@ Reply with a single JSON value conforming to the schema. Reason first if you nee
 a sample answer; the only JSON value in your reply is your actual answer.`;
 
 // The gains direction's sighted half: every extracted claim, judged against what the
-// conversation settled and against the standing contract. Runs once per family — the
+// conversation settled and against the standing contract. Runs once per reader — the
 // claim set is the union of both blind extractions, deduplicated by the adjudicator
-// (two families extracting the same sentence is convergence, not two claims).
+// (two readers extracting the same sentence is convergence, not two claims).
 const claimsPrompt = (claims) =>
   `You are adjudicating NEW normative claims a blind pass extracted from a contract
 rewrite — sentences the candidate contains that the baseline did not, each one something
@@ -477,8 +483,8 @@ contradicts itself, or is wrong in a way the verdicts cannot express — say so 
 Reply with a single JSON value conforming to the schema. Reason first if you need to, then give the JSON inside a single \`\`\`json fenced code block — every JSON value in your reply is checked against the schema and the LAST valid one is read, so use exactly one fence and put nothing schema-shaped after it. A reply that is the bare JSON value alone, with no prose at all, also works. Never restate the schema or show
 a sample answer; the only JSON value in your reply is your actual answer.`;
 
-// Pass 1: both families scan blind, in parallel. Barrier before adjudication — pass 2
-// waits for the full concern union, then feeds it to each family in bounded batches.
+// Pass 1: both readers scan blind, in parallel. Barrier before adjudication — pass 2
+// waits for the full concern union, then feeds it to each reader in bounded batches.
 // Every dispatch records on the run journal whether it continued a held
 // worker or re-briefed a fresh one, and why — the choice is this script's,
 // made per stage (the shipped set's rule: continue where a later turn
@@ -489,22 +495,22 @@ const dispatching = (label, mode, reason) => log(`[dispatch] ${label}: ${mode} �
 phase("blind-scan");
 const blind = (
   await parallel(
-    ["gpt", "claude"].map((family) => () => {
-      dispatching(`blind:${family}`, "re-briefed", "the blind pass sees only baseline and candidate by construction; nothing earlier in the run exists for it to continue");
+    READERS.map((reader) => () => {
+      dispatching(`blind:${reader}`, "re-briefed", "the blind pass sees only baseline and candidate by construction; nothing earlier in the run exists for it to continue");
       return agent(blindPrompt(), {
-        ...FAMILY[family](),
+        ...WORKER[reader](),
         schema: blindSchema,
-        label: `blind:${family}`,
-      }).then((b) => (b ? { family, ...b } : null));
+        label: `blind:${reader}`,
+      }).then((b) => (b ? { reader, family: readers[reader].family, ...b } : null));
     }),
   )
 ).filter(Boolean);
 
 const concerns = blind.flatMap((b) =>
-  (b.concerns || []).map((c) => ({ ...c, by: b.family })),
+  (b.concerns || []).map((c) => ({ ...c, by: b.reader })),
 );
 const newClaims = blind.flatMap((b) =>
-  (b.new_claims || []).map((c) => ({ ...c, by: b.family })),
+  (b.new_claims || []).map((c) => ({ ...c, by: b.reader })),
 );
 log(
   `${concerns.length} blind concerns, ${newClaims.length} extracted claims from ${blind.length}/2 reviewers`,
@@ -519,11 +525,11 @@ const concernBatches = concerns.length
       "(the blind pass raised no concerns — adjudicate it as a clean pass and run the additional-issues sweep)",
     ];
 if (concernBatches.length > 1) {
-  log(`adjudicating in ${concernBatches.length} size-bounded batches per family`);
+  log(`adjudicating in ${concernBatches.length} size-bounded batches per reader`);
 }
 
-// Pass 2: both families adjudicate the full concern set against the record — in
-// bounded batches, verdicts unioned per family. Single batch: that one call also
+// Pass 2: both readers adjudicate the full concern set against the record — in
+// bounded batches, verdicts unioned per reader. Single batch: that one call also
 // runs the sweep (it sees the complete set). Multiple batches: no batch sweeps;
 // a dedicated whole-set sweep call runs alongside them.
 phase("adjudicate");
@@ -534,42 +540,43 @@ const sweepView = concerns.map(({ lost_intent, kind, where, by }) => ({
   where,
   by,
 }));
-const adjudicate = async (family) => {
+const adjudicate = async (reader) => {
   const runs = concernBatches.map((batch, k) => () => {
-    dispatching(`adjudicate:${family}:${k}`, "re-briefed", "the sighted pass adjudicates the union of BOTH families' concerns against the record, so a blind reviewer continuing into it would grade its own concerns with its own reasoning still in context — the story the blind pass was kept from confirming");
+    dispatching(`adjudicate:${reader}:${k}`, "re-briefed", "the sighted pass adjudicates the union of BOTH readers' concerns against the record, so a blind reviewer continuing into it would grade its own concerns with its own reasoning still in context — the story the blind pass was kept from confirming");
     return agent(adjudicationPrompt(batch, singleBatch), {
-      ...FAMILY[family](),
+      ...WORKER[reader](),
       schema: adjudicationSchema,
-      label: `adjudicate:${family}:${k}`,
+      label: `adjudicate:${reader}:${k}`,
     });
   });
   if (!singleBatch) {
     runs.push(() => {
-      dispatching(`sweep:${family}`, "re-briefed", "the whole-set sweep reads every concern compactly; it runs beside the batched adjudicators rather than after any of them");
+      dispatching(`sweep:${reader}`, "re-briefed", "the whole-set sweep reads every concern compactly; it runs beside the batched adjudicators rather than after any of them");
       return agent(sweepPrompt(sweepView), {
-        ...FAMILY[family](),
+        ...WORKER[reader](),
         schema: adjudicationSchema,
-        label: `sweep:${family}`,
+        label: `sweep:${reader}`,
       });
     });
   }
-  // The gains direction: one dedicated call per family over the full claim
+  // The gains direction: one dedicated call per reader over the full claim
   // union — settled-vs-unsettled needs the record, collisions need the whole
   // contract, and the claim set is small enough not to batch.
   if (newClaims.length) {
     runs.push(() => {
-      dispatching(`claims:${family}`, "re-briefed", "the gains direction reads the full claim union against the record on its own worker; it consumes no other pass's output");
+      dispatching(`claims:${reader}`, "re-briefed", "the gains direction reads the full claim union against the record on its own worker; it consumes no other pass's output");
       return agent(claimsPrompt(newClaims), {
-        ...FAMILY[family](),
+        ...WORKER[reader](),
         schema: adjudicationSchema,
-        label: `claims:${family}`,
+        label: `claims:${reader}`,
       });
     });
   }
   const parts = (await parallel(runs)).filter(Boolean);
   if (parts.length === 0) return null;
   return {
-    family,
+    reader,
+    family: readers[reader].family,
     adjudications: parts.flatMap((p) => p.adjudications || []),
     claim_adjudications: parts.flatMap((p) => p.claim_adjudications || []),
     additional_issues: parts.flatMap((p) => p.additional_issues || []),
@@ -581,15 +588,15 @@ const adjudicate = async (family) => {
 };
 
 const adjudications = (
-  await parallel(["gpt", "claude"].map((family) => () => adjudicate(family)))
+  await parallel(READERS.map((reader) => () => adjudicate(reader)))
 ).filter(Boolean);
 
 // An adjudicator's objection to the record is exactly what a clean-looking
 // verdict set would otherwise bury — surface it before the verdicts are trusted.
 for (const a of adjudications) {
   if (a.record_concerns) {
-    log(`adjudicate:${a.family} raised a concern about the deliberate-changes record itself — read it before acting on the verdicts`);
+    log(`adjudicate:${a.reader} raised a concern about the deliberate-changes record itself — read it before acting on the verdicts`);
   }
 }
 
-return { blind_findings: blind, adjudications };
+return { readers, cross_family: crossFamily, blind_findings: blind, adjudications };

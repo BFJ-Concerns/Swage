@@ -196,4 +196,6 @@ pub async fn update_script(
 const OPERATOR_SURFACE: &str = "operator_http";
 
 #[cfg(test)]
+mod shipped_start_tests;
+#[cfg(test)]
 mod tests;

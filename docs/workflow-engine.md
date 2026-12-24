@@ -110,14 +110,34 @@ the default.
 
 ### Choosing worker models
 
-Declare the roles a workflow uses in `meta.modelRoles`. Each role has a
-`defaultModel` from the Settings catalogue. An optional `when` JSON Schema
-selects the runs that need the role, and `overrideFrom` is an optional JSON
-Pointer into the caller's arguments. An explicit override must resolve.
-Catalogue keys take precedence over unique aliases.
+Declare the roles a workflow uses in `meta.modelRoles`, each with any of:
+
+- `overrideFrom`: a JSON Pointer into the caller's arguments, where a run may
+  name the role's model.
+- `defaultModel`: the model the role takes where the run names none, for a
+  workflow written for one installation's catalogue.
+- `lightWork: true`: the role takes the Light work model, where one is
+  chosen, when neither of those names a model.
+- `when`: a JSON Schema selecting the runs that need the role.
+
+A model the run or the role names must resolve, or the start is refused.
+Catalogue keys take precedence over unique aliases. A role left without a
+model runs on the model its conversation is on, as a call naming no model
+does.
+
+The shipped workflows name no `defaultModel`, so each starts whatever your
+models are called. To put a role on a model of your choice, name it in the
+arguments the workflow's opening comment lists, usually `models`. A workflow
+that checks one reader's work with another says in its result which model
+and family each ran on: name models of two families to have the check cross
+families. `grounding` clears nothing to shed unless its two readers are of
+different families.
 
 The gateway captures every applicable role before starting the script. Use
-`workerModel(role)` to read its catalogue key, including in a defaults header.
+`workerModel(role)` to read its catalogue key, or `null` for a role left
+without a model, including in a defaults header. `workerFamily(role)` reads
+the vendor family (`claude`, `gpt` or `gemini`) of the model the role runs on,
+or `null` where its name shows none.
 The run records those keys separately from the original arguments and reuses
 them on resume. Each child run captures its own applicable roles. If the
 parent catches a role refusal, replay returns the recorded refusal even if
@@ -156,7 +176,7 @@ Every option may be left out:
 |---|---|---|---|
 | `agent` | agent id | none: a bare worker | Runs the call as this agent |
 | `task` | task definition id | none | Gives the worker this task definition; refused when the call continues an earlier session |
-| `model` | catalogue key or alias | the resolved default | The model to run on |
+| `model` | catalogue key or alias | the conversation's model | The model to run on |
 | `fallbackModel` | catalogue key or alias | none | The model used when `model` cannot begin the call; see [Model fallback](#model-fallback) |
 | `effort` | effort level | the effort recorded on the session it continues, else the model's default | Reasoning effort, from `off` to `max` |
 | `minEffort` | effort level | none | Refuses the call where the model would serve less; see [Effort floor](#effort-floor) |

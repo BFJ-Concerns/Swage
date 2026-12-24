@@ -7,14 +7,15 @@ export const meta = {
 export const defaults = {
   // The driver runs at medium effort by default (references/charters.md,
   // Staffing and Escalation). The wave input names the campaign staffing
-  // table's driver model. The floor tier never drives, and text-only
+  // table's driver model; unnamed, drivers run on the model of the
+  // conversation that started the run. The floor tier never drives, and text-only
   // tiers never drive because the driver must see the product's surfaces.
   effort: "medium",
 };
 
 // INPUT (workflow args):
 // {
-//   "driver": { "model", "effort"? },
+//   "driver"?: { "model"?, "effort"? },
 //     // the staffing table's driver row, stated once for the wave — the
 //     // model id selects the family
 //   "charters": [{
@@ -59,8 +60,8 @@ export const defaults = {
 
 const cfg = args || {};
 const driver = cfg.driver || {};
-if (typeof driver.model !== "string" || !driver.model.trim())
-  throw new Error("driver-wave needs driver.model — the staffing table's driver row; the model id names the family");
+if (driver.model != null && (typeof driver.model !== "string" || !driver.model.trim()))
+  throw new Error("driver-wave: driver.model, where given, names the staffing table's driver model");
 const charters = Array.isArray(cfg.charters) ? cfg.charters : [];
 if (!charters.length) throw new Error("driver-wave needs at least one charter");
 
@@ -94,7 +95,7 @@ const results = await parallel(
 
 Work the charter from this workspace only (${c.workspace}) — it is your whole world: launch the product from it, drive at the product's real interface, and record evidence as you go into an evidence/ directory inside it (the step record — what you did, what you observed, what you expected; captures of every user-visible surface you touched; the oracle-card comparisons for output you judged). Flag notable captures at capture time — anything that surprised you, resisted you, or seems worth a stronger judge's eyes — with a line on what seemed notable. Diagnosis is not your job: file what you observed, never why you think the product did it. An observation that fits no expected category is still filed. If you end with zero findings, file an explicit null return: what you drove, what you judged, what you attempted to break, with the evidence trail. Reply with your session report: journey coverage as driven, findings (or the null return), flagged captures, and anything you could not exercise.`,
       {
-        model: c.model ?? driver.model,
+        model: c.model ?? driver.model ?? null,
         ...((c.effort ?? driver.effort) ? { effort: c.effort ?? driver.effort } : {}),
         cwd: c.workspace,
         timeoutMs: c.timeoutMs,

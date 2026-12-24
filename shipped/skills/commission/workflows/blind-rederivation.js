@@ -3,15 +3,19 @@
 // the incumbent design, derives the concerns and the shape from an
 // anchor-audited brief alone — later chunks build on earlier blind output as
 // a fixed contract with explicit licence to propose amendments — then, when
-// the settled design is supplied, both families independently report where
+// the settled design is supplied, two readers independently report where
 // the blind result converges with it (validation) and diverges from it (the
 // findings).
 
 export const meta = {
-  // The comparison role patterns match a character that survives JavaScript trim().
+  // Each role runs on the model the caller names for it under args.models,
+  // and on the model of the conversation that started the run where none is
+  // named. The comparison role patterns match a character that survives
+  // JavaScript trim().
   modelRoles: {
-    "workflow.blind-rederivation.comparison.gpt": {
-      "defaultModel": "openai:gpt-6.1-sol",
+    "designer": {"overrideFrom": "/models/designer"},
+    "first": {
+      "overrideFrom": "/models/first",
       "when": {
         "type": "object",
         "required": ["existing"],
@@ -20,8 +24,8 @@ export const meta = {
         }
       }
     },
-    "workflow.blind-rederivation.comparison.claude": {
-      "defaultModel": "anthropic:claude-opus-5-5",
+    "second": {
+      "overrideFrom": "/models/second",
       "when": {
         "type": "object",
         "required": ["existing"],
@@ -29,21 +33,8 @@ export const meta = {
           "existing": { "type": "string", "pattern": "[^\t-\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]" }
         }
       }
-    },
-    "workflow.blind-rederivation.designer.claude": {"defaultModel": "anthropic:claude-fable-5-1"}
+    }
   },
-};
-
-// Worker policy — declared once per family; every agent() call spreads its
-// family's pins, and call sites override only where a stage's residue earns
-// more, with a comment naming it. The resting posture is the comparison
-// stage: judgement over two decided texts, so the GPT side pins the flagship
-// at the resting level (review work runs the flagship —
-// references/model-selection.md). Pin model and effort together on every
-// call: an unpinned call has no model to ride.
-const FAMILY = {
-  gpt: () => ({ model: workerModel("workflow.blind-rederivation.comparison.gpt"), effort: "medium" }),
-  claude: () => ({ model: workerModel("workflow.blind-rederivation.comparison.claude"), effort: "high" }),
 };
 
 // THE BLINDNESS IS ISOLATION BY CONSTRUCTION, NOT INSTRUCTION.
@@ -85,13 +76,15 @@ const FAMILY = {
 //         "brief": "the anchor-audited brief for this chunk: the open task shape, and every requirement worded as a need, not a mechanism"
 //       }
 //     ],
+//     "models": { "designer": "…", "first": "…", "second": "…" },  // optional: the model each role runs on, by catalogue key or alias; name two families for a cross-family comparison
 //     "existing": "optional: the settled design text to compare against — never shown to designers. Omit it to run derivation only (the greenfield counterpoint case, where the comparison is the conversation itself)."
 //   }
 //
-// OUTPUT (the run's result): { designs[], comparisons[] }. Each design entry carries the
+// OUTPUT (the run's result): { designs[], comparisons[], cross_family }. Each design entry carries the
 // document's file path (in the run directory), the designer's own load-bearing choices,
-// and any amendments it proposed to earlier chunks. Comparisons (one per family, when
-// `existing` was supplied) report convergences, divergences, and open questions. The main
+// and any amendments it proposed to earlier chunks. Comparisons (one per reader, naming the
+// model family it ran on, when `existing` was supplied; cross_family is null without it)
+// report convergences, divergences, and open questions. The main
 // session relays both to the user — convergence as validation, divergence as findings —
 // and the amendments are settled explicitly, never silently absorbed.
 
@@ -282,10 +275,8 @@ a sample answer; the only JSON value in your reply is your actual answer.`;
 
 // Stage 1 — derive, one sustained designer per chunk, in order. Sequential by design:
 // each later chunk builds on the earlier blind output, so there is nothing to fan out.
-// The designer runs the top Claude tier at high effort: a whole-design derivation is
-// drafting whose output steers a build or a pivot — leverage prices the top tier
-// (references/model-selection.md) — and the open design space is the named residue
-// behind high (references/effort-calibration.md).
+// The designer runs at high effort: the open design space of a whole-design
+// derivation is the named residue behind high (references/effort-calibration.md).
 // Every dispatch records on the run journal whether it continued a held
 // worker or re-briefed a fresh one, and why — the choice is this script's,
 // made per stage (the shipped set's rule: continue where a later turn
@@ -301,8 +292,7 @@ for (const chunk of chunks) {
     ? "a later chunk takes the earlier blind output as a fixed contract read from disk, not as its own memory of deriving it: a designer continuing its own session would warp the new chunk around reasoning the contract never recorded"
     : "the first designer opens blind by construction in the empty run directory");
   const result = await agent(designPrompt(chunk, designs), {
-    // Top Claude tier: leverage prices the top tier for whole-design drafting.
-    model: workerModel("workflow.blind-rederivation.designer.claude"),
+    model: workerModel("designer"),
     effort: "high",
     cwd: runDir,
     schema: designSchema,
@@ -314,35 +304,52 @@ for (const chunk of chunks) {
   designs.push({ id: chunk.id, ...result, output_file: `design-${chunk.id}.md` });
 }
 
-// Stage 2 — compare, only when the settled design was supplied. Both families read
+// Stage 2 — compare, only when the settled design was supplied. Two readers take
 // the same pair independently, so the convergence/divergence read is not one
-// family's judgement of another family's output. Comparators read the blind
+// reader's judgement. Comparators read the blind
 // documents from disk — two fixed documents per worker, bounded by construction.
 let comparisons = [];
+let comparisonCrossFamily = null;
 if (existing) {
   phase("compare");
+  const READERS = ["first", "second"];
+  // What each reader ran on, for whoever reads the result: a finding counts as
+  // cross-family only where both families are known and differ.
+  const readers = Object.fromEntries(
+    READERS.map((name) => [name, { model: workerModel(name), family: workerFamily(name) }]),
+  );
+  const crossFamily = Boolean(readers.first.family && readers.second.family
+    && readers.first.family !== readers.second.family);
+  if (!crossFamily)
+    log("[staffing] the two readers are not known to be of different model families; name one of each in args.models.first and args.models.second for a cross-family comparison");
+  comparisonCrossFamily = crossFamily;
+
+  // Adversarial reading is priced at high effort on a Claude model and at the
+  // resting level on any other (references/effort-calibration.md).
+  const readerEffort = (name) => (readers[name].family === "claude" ? "high" : "medium");
   comparisons = (
     await parallel(
-      ["gpt", "claude"].map((family) => () => {
-        dispatching(`compare:${family}`, "re-briefed", "the comparison is a fresh cross-family read of two finished texts; a designer comparing its own document would defend it");
+      READERS.map((reader) => () => {
+        dispatching(`compare:${reader}`, "re-briefed", "the comparison is a fresh read of two finished texts; a designer comparing its own document would defend it");
         return agent(comparisonPrompt(designs), {
-          ...FAMILY[family](),
+          model: workerModel(reader),
+          effort: readerEffort(reader),
           cwd: runDir,
           schema: comparisonSchema,
-          label: `compare:${family}`,
-        }).then((c) => (c ? { family, ...c } : null));
+          label: `compare:${reader}`,
+        }).then((c) => (c ? { reader, family: readers[reader].family, ...c } : null));
       }),
     )
   ).filter(Boolean);
-  // The cross-family read is the point: a lost comparator is a failed run, not a
+  // Two independent reads are the point: a lost comparator is a failed run, not a
   // quietly thinner result the main session would read as complete.
   if (comparisons.length < 2) {
     throw new Error(
-      `comparison incomplete: only ${comparisons.map((c) => c.family).join(", ") || "no"} family returned — re-run before relying on the comparison`,
+      `comparison incomplete: only ${comparisons.map((c) => c.reader).join(", ") || "no"} reader returned — re-run before relying on the comparison`,
     );
   }
 } else {
   log("no settled design supplied — derivation only; the comparison is the conversation's job");
 }
 
-return { designs, comparisons };
+return { designs, comparisons, cross_family: comparisonCrossFamily };

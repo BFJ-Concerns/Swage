@@ -1,28 +1,32 @@
 // grounding — blind cross-family codebase grounding for the shedding run's
-// beat 2: per candidate feature, one model family investigates the code repo
+// beat 2: per candidate feature, one reader investigates the code repo
 // to judge whether it is actually BUILT (blind to what anyone expects or
 // remembers), then — only for the candidates judged built, the shed direction
-// that deletes intent — the OTHER family independently verifies the claim
+// that deletes intent — the OTHER reader independently verifies the claim
 // before it is allowed to shed. Returns a cut/keep list; a feature sheds only
-// on a positive find AND a cross-family confirm.
+// on a positive find AND a cross-family confirm, so a run whose two readers are
+// not known to be of different families keeps everything.
 
 export const meta = {
+  // Each role runs on the model the caller names for it under args.models,
+  // and on the model of the conversation that started the run where none is
+  // named.
   modelRoles: {
-    "workflow.grounding.finder.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
-    "workflow.grounding.finder.claude": {"defaultModel": "anthropic:claude-sonnet-5-5"},
-    "workflow.grounding.verifier.claude": {"defaultModel": "anthropic:claude-opus-5-5"}
+    "first": {"overrideFrom": "/models/first"},
+    "second": {"overrideFrom": "/models/second"}
   },
 };
 
-// Worker policy — declared once per family; every agent() call spreads its
-// family's pins, and call sites override only where a stage's residue earns
-// more, with a comment naming it. The default posture is the find stage:
-// retrieval-shaped code-reading at the resting level. Pin model and effort
-// together on every call: an unpinned call has no model to ride.
-const FAMILY = {
-  gpt: () => ({ model: workerModel("workflow.grounding.finder.gpt"), effort: "medium" }),
-  claude: () => ({ model: workerModel("workflow.grounding.finder.claude"), effort: "medium" }),
-};
+const READERS = ["first", "second"];
+// What each reader ran on, for whoever reads the result: a finding counts as
+// cross-family only where both families are known and differ.
+const readers = Object.fromEntries(
+  READERS.map((name) => [name, { model: workerModel(name), family: workerFamily(name) }]),
+);
+const crossFamily = Boolean(readers.first.family && readers.second.family
+  && readers.first.family !== readers.second.family);
+if (!crossFamily)
+  log("[staffing] the two readers are not known to be of different model families; name one of each in args.models.first and args.models.second for a cross-family confirm, without which nothing sheds");
 
 // This is shedding's beat 2 (see references/shedding-workflow.md).
 // Workers must read the real code: the repo path arrives as an arg and every
@@ -30,7 +34,7 @@ const FAMILY = {
 // the capability in observable terms, never as a claim to confirm.
 //
 // A feature sheds only when the finder says "built" AND the
-// opposite family independently confirms it. Anything else — not-built, partial, unknown, a
+// other reader, of a different family, independently confirms it. Anything else — not-built, partial, unknown, a
 // finder that produced nothing, a verifier that could not confirm — KEEPS the feature. The
 // cross-family verify runs only for the "built" set.
 //
@@ -43,6 +47,7 @@ const FAMILY = {
 // INPUT (pass as the run's args):
 //   {
 //     "repo": "/abs/path/to/code/repo",          // workers read this; REQUIRED
+//     "models": { "first": "…", "second": "…" },  // optional: the model each reader runs on, by catalogue key or alias; name two families for a cross-family run
 //     "candidates": [                             // the beat-1 sweep list
 //       {
 //         "id":      "c1",                         // stable handle for this candidate
@@ -52,7 +57,8 @@ const FAMILY = {
 //     ]
 //   }
 //
-// OUTPUT (the run's result): { repo, cut_keep_list[] }. Each entry carries the verdict
+// OUTPUT (the run's result): { repo, readers, cross_family, cut_keep_list[] }. readers gives
+// the model and family each of the two ran on. Each entry carries the verdict
 // (shed|keep), the finder's build judgement and evidence, and — for the built set — the
 // cross-family verifier's confirmation and evidence. The main session sheds the "shed"
 // entries, keeps and reports the rest, and surfaces any finder/verifier disagreement to the
@@ -71,21 +77,13 @@ const candidates = Array.isArray(cfg.candidates) ? cfg.candidates : [];
 if (!repo) throw new Error("grounding needs a repo path for the workers to investigate");
 if (candidates.length === 0) {
   // An empty sweep is a valid answer — nothing to ground, nothing to shed.
-  return { repo, cut_keep_list: [] };
+  return { repo, readers, cross_family: crossFamily, cut_keep_list: [] };
 }
 
-// Load-balance the finders 50/50 so neither family dominates the fact pool; the verifier is
-// always the OTHER family, so a "built" call is never confirmed only by its own kind.
-const finderFamily = (i) => (i % 2 === 0 ? "gpt" : "claude");
-const opposite = (family) => (family === "gpt" ? "claude" : "gpt");
-
-// Verify is an adversarial re-derivation whose "yes" deletes intent from the
-// contract — the named residue that earns the step up from the declared
-// family pins.
-const VERIFY_OPTS = {
-  gpt: () => ({ ...FAMILY.gpt(), effort: "high" }),
-  claude: () => ({ model: workerModel("workflow.grounding.verifier.claude"), effort: "high" }),
-};
+// Load-balance the finders 50/50 so neither reader dominates the fact pool; the verifier is
+// always the OTHER one, so a "built" call is never confirmed by its own finder.
+const finderFor = (i) => READERS[i % 2];
+const other = (reader) => (reader === "first" ? "second" : "first");
 
 // Keep reply schemas an object with additionalProperties:false and every
 // property required, with explicit "empty when none" conventions — a worker
@@ -155,7 +153,7 @@ Reply with a single JSON value conforming to the schema. Reason first if you nee
 
 const verifyPrompt = (candidate, finding) =>
   `You are independently verifying a claim that a codebase capability is FULLY implemented. A
-prior investigation, by a different model, concluded it is built. Your job is not to agree —
+prior investigation, by another worker, concluded it is built. Your job is not to agree —
 it is to check for yourself and hunt for why that conclusion is WRONG: is it actually only
 partial, stubbed, scaffolded, or absent once you read the code? Confirm it built only if you
 independently find it so.
@@ -184,7 +182,7 @@ empty string when you have nothing, and never pad it.
 Reply with a single JSON value conforming to the schema. Reason first if you need to, then give the JSON inside a single \`\`\`json fenced code block — every JSON value in your reply is checked against the schema and the LAST valid one is read, so use exactly one fence and put nothing schema-shaped after it. A reply that is the bare JSON value alone, with no prose at all, also works. Never restate the schema or show
 a sample answer; the only JSON value in your reply is your actual answer.`;
 
-// One pipeline per candidate: find → (conditionally) cross-family verify. pipeline keeps a
+// One pipeline per candidate: find → (conditionally) verify by the other reader. pipeline keeps a
 // fast candidate moving to verification while a slow one is still being investigated, and
 // items are independent — there is no cross-candidate barrier to wait on.
 // Every dispatch records on the run journal whether it continued a held
@@ -200,19 +198,20 @@ log(`grounding ${items.length} candidate(s) against ${repo}`);
 
 const results = await pipeline(
   items,
-  // Stage 1 — FIND. Load-balanced across both families; each candidate found by one.
+  // Stage 1 — FIND. Load-balanced across both readers; each candidate found by one.
   (item) => {
-    const finder = finderFamily(item.i);
-    dispatching(`find:${finder}:${item.i}`, "re-briefed", "each candidate is found blind by one family; a finder sharing another candidate's context would read the code with expectations");
+    const finder = finderFor(item.i);
+    dispatching(`find:${finder}:${item.i}`, "re-briefed", "each candidate is found blind by one reader; a finder sharing another candidate's context would read the code with expectations");
     return agent(findPrompt(item), {
-      ...FAMILY[finder](),
+      model: workerModel(finder),
+      effort: "medium",
       cwd: repo,
       schema: findingSchema,
       label: `find:${finder}:${item.i}`,
     }).then((finding) => ({ item, finder, finding }));
   },
   // Stage 2 — VERIFY, but only the shed direction. Not-built/partial/unknown keep without
-  // spending a cross-family check; "built" is confirmed by the OTHER family before it sheds.
+  // spending a second check; "built" is confirmed by the OTHER reader before it sheds.
   (prev, item) => {
     if (!prev || !prev.finding) {
       // Finder collapsed after retries — keep conservatively; never shed on no evidence.
@@ -228,7 +227,7 @@ const results = await pipeline(
     }
     const finding = prev.finding;
     if (finding.built !== "built") {
-      // The safe verdicts: keep the feature fully elaborated, no cross-family spend needed.
+      // The safe verdicts: keep the feature fully elaborated, no second check needed.
       return {
         ...prev,
         verifier: null,
@@ -237,10 +236,13 @@ const results = await pipeline(
         reason: `finder judged "${finding.built}"`,
       };
     }
-    const verifier = opposite(prev.finder);
-    dispatching(`verify:${verifier}:${item.i}`, "re-briefed", "the verifier is the opposite family by design and reads the code itself: a finder continuing into its own verification would confirm its own call");
+    const verifier = other(prev.finder);
+    dispatching(`verify:${verifier}:${item.i}`, "re-briefed", "the verifier is the other reader by design and reads the code itself: a finder continuing into its own verification would confirm its own call");
     return agent(verifyPrompt(item, finding), {
-      ...VERIFY_OPTS[verifier](),
+      model: workerModel(verifier),
+      // An adversarial re-derivation whose "yes" deletes intent from the
+      // contract earns the step up from the finders' effort.
+      effort: "high",
       cwd: repo,
       schema: verifySchema,
       label: `verify:${verifier}:${item.i}`,
@@ -249,13 +251,15 @@ const results = await pipeline(
       verifier,
       verification,
       // Shed ONLY on a positive find AND a cross-family confirm. Anything else keeps.
-      verdict: verification && verification.confirmed_built === true ? "shed" : "keep",
+      verdict: crossFamily && verification && verification.confirmed_built === true ? "shed" : "keep",
       reason:
         verification == null
-          ? "cross-family verification inconclusive; kept (built unconfirmed)"
+          ? "verification inconclusive; kept (built unconfirmed)"
           : verification.confirmed_built
-            ? "built (finder) and confirmed built (cross-family verifier)"
-            : `finder said built, but cross-family verifier did not confirm: ${verification.reason}`,
+            ? crossFamily
+              ? "built (finder) and confirmed built (cross-family verifier)"
+              : "built (finder) and confirmed built, but the two readers are not known to be of different model families; kept (a shed needs a cross-family confirm)"
+            : `finder said built, but the verifier did not confirm: ${verification.reason}`,
     }));
   },
 );
@@ -318,4 +322,4 @@ if (flagged.length) {
   log(`${flagged.length} candidate(s) carry a verifier concern about the question itself — read these before acting on the verdicts: ${flagged.map((c) => c.id).join(", ")}`);
 }
 
-return { repo, cut_keep_list };
+return { repo, readers, cross_family: crossFamily, cut_keep_list };

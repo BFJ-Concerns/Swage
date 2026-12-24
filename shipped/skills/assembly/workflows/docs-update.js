@@ -1,36 +1,36 @@
 // docs-update — the assembly skill's documentation pipeline: restatement
 // (hold), a docs refresh written through the project-docs skill,
-// cross-family accuracy verification against the tree, autonomous fix
+// independent accuracy verification against the tree, autonomous fix
 // rounds that converge severe findings before the per-finding triage hold,
 // then a landing stage that merges the unit directly — no PR under either
-// merge policy. The build-verify shape with the writer and verifier
-// families swapped.
+// merge policy. The build-verify shape, with a writer for its builder.
 
 export const meta = {
+  // Each role runs on the model the caller names for it under args.models,
+  // and on the model of the conversation that started the run where none is
+  // named.
   modelRoles: {
-    "workflow.docs-update.writer.claude": {"defaultModel": "anthropic:claude-opus-5-5"},
-    "workflow.docs-update.verifier.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
-    "workflow.docs-update.landing.gpt": {"defaultModel": "openai:gpt-6.1-sol"}
+    "writer": {"overrideFrom": "/models/writer"},
+    "verifier": {"overrideFrom": "/models/verifier"},
+    "landing": {"overrideFrom": "/models/landing"}
   },
 };
 
 export const defaults = {
-  // Families swap relative to build-verify: the writer is a Claude leg
-  // (the default below) and verification crosses to a GPT model pinned per
-  // call, below its family's top tier as verifiers always are. The writer
-  // pin is operator-settled: change it only on the user's word, never as a
-  // modernisation sweep. Writer effort is medium: the brief names the
+  // Writer effort is medium: the brief names the
   // covered units, but what the drift actually is and where each fact's
   // canonical home lies are the writer's own calls. The writer is one held
   // worker — restatement, the write, and every fix round are turns of a
   // single session — and so is the verifier, so each re-verification
-  // returns to the reader that derived the claim list; the landing is a
-  // different model's job and re-briefs.
-  model: workerModel("workflow.docs-update.writer.claude"),
+  // returns to the reader that derived the claim list; the landing needs
+  // neither's memory and re-briefs.
+  model: workerModel("writer"),
   effort: "medium",
 };
 
 // INPUT (workflow args):
+//   models: optional {writer?, verifier?, landing?} — the model each role runs on, by
+//     catalogue key or alias; name two families for a cross-family check
 //   briefPath, worktree, unitDir, mergePolicy ("direct-merge"|"pr"),
 //   integrationBranch (PR mode: required — the branch the unit merges into:
 //   the structural branch, or main for a `Lane: main` unit), annexeConfigPath
@@ -52,6 +52,17 @@ if (mergePolicy !== "direct-merge" && mergePolicy !== "pr")
   throw new Error(`unknown mergePolicy: ${JSON.stringify(mergePolicy)} (expected "direct-merge" or "pr")`);
 if (mergePolicy === "pr" && !integrationBranch)
   throw new Error('mergePolicy "pr" requires integrationBranch (the structural branch unit PRs target)');
+
+// What each role ran on, for whoever reads the result: a check counts as
+// cross-family only where both families are known and differ.
+const staffing = {
+  writer: { model: workerModel("writer"), family: workerFamily("writer") },
+  verifier: { model: workerModel("verifier"), family: workerFamily("verifier") },
+};
+staffing.cross_family = Boolean(staffing.writer.family && staffing.verifier.family
+  && staffing.writer.family !== staffing.verifier.family);
+if (!staffing.cross_family)
+  log("[staffing] the writer and the verifier are not known to be of different model families; name models of two families in args.models for a cross-family check");
 
 // ------------------------------------------------------- dispatch record
 // Every dispatch records on the run journal whether it continued a held
@@ -206,7 +217,7 @@ const findingsSchema = {
   },
 };
 
-const verifyPrompt = (refixRound, fixMode) => `You are the cross-family verifier for a documentation unit. Judge against the brief at ${briefPath}, the accepted restatement, and the orchestrator's rulings below — the latter two hold the brief's standing, and a conflicting ruling supersedes it. Rulings are listed in the order issued; where two conflict, the later governs.
+const verifyPrompt = (refixRound, fixMode) => `You are the independent verifier for a documentation unit. Judge against the brief at ${briefPath}, the accepted restatement, and the orchestrator's rulings below — the latter two hold the brief's standing, and a conflicting ruling supersedes it. Rulings are listed in the order issued; where two conflict, the later governs.
 ${rulings.length ? `\n<orchestrator-rulings>\n${rulings.map((r, i) => `${i + 1}. ${r}`).join("\n")}\n</orchestrator-rulings>\n` : ""}
 <accepted-restatement>
 ${JSON.stringify(sketch)}
@@ -220,10 +231,10 @@ Every command your verdict leans on is evidenced by the command line as executed
 
 Reply with a single JSON value conforming to the schema. Reason first if you need to, then give the JSON inside a single \`\`\`json fenced code block — every JSON value in your reply is checked against the schema and the LAST valid one is read, so use exactly one fence and put nothing schema-shaped after it. A reply that is the bare JSON value alone, with no prose at all, also works. Never restate the schema or show a sample answer; the only JSON value in your reply is your actual answer.`;
 
-// The verifier is a held worker of the opposite family: opened blind to the
+// The verifier is a held worker of its own: opened blind to the
 // writer's session, then continued for every re-verification.
-const verifier = await session({ model: workerModel("workflow.docs-update.verifier.gpt"), cwd: worktree, label: "verifier" });
-dispatching("verify", "re-briefed", "cross-family accuracy audit is independent by design: a fresh reader of the opposite family, sharing nothing with the writer's session; its re-verifications continue this worker");
+const verifier = await session({ model: workerModel("verifier"), cwd: worktree, label: "verifier" });
+dispatching("verify", "re-briefed", "the accuracy audit is independent by design: a fresh reader, sharing nothing with the writer's session; its re-verifications continue this worker");
 let verdict = await send(verifier, verifyPrompt(null, null), { schema: findingsSchema, label: "verify" });
 if (!verdict) throw new Error("verifier stage returned nothing usable — re-run, never read as clean");
 if (!verdict.examined || !verdict.examined.trim())
@@ -411,7 +422,7 @@ const landingSchema = {
 
 // Docs units land by direct merge under either policy — never as a PR. The
 // autonomous PR-review system reviews code PRs only, so a docs PR would wait
-// on a review that never comes; this pipeline's cross-family accuracy audit
+// on a review that never comes; this pipeline's independent accuracy audit
 // and the triage hold are the unit's review of record.
 const landTarget =
   mergePolicy === "direct-merge" ? "the repository's main branch" : `the branch ${integrationBranch}`;
@@ -419,7 +430,7 @@ const landTarget =
 dispatching("land", "re-briefed", "a merge needs no memory of the writing or the audit — report.md carries what it needs, and a fresh worker cannot mistake a draft it remembers for what actually landed");
 const landing = await agent(
   `Land the finished documentation unit by direct merge — open no PR. First read ${annexeConfigPath} for push_policy. The unit branch is checked out in ${worktree}; note its head sha, then merge that head into ${landTarget}. Perform the merge in a checkout of the target branch: the repository worktree where it is already checked out, or a temporary worktree you create (git worktree add) and remove afterwards — never rewrite the target ref without a checkout. A conflicted merge is yours to resolve: keep both sides' content, then run the project's full gate on the resolved tree; the resolution stands only when it is green. Report as blocked ({landed:false, blocked_on:"conflict", detail: what contradicts what}) only a genuine contradiction the sides cannot both keep, or a resolution whose gate stays red; abort the merge before reporting. A fast-forward is a normal success. Push the target branch only if push_policy is "push-on-land"; under "hold-for-user" the merge stays local and detail says so. Reply with {landed, detail, target_head} — landed true only if the unit head is an ancestor of the target branch head (verify with git merge-base --is-ancestor). Reply with the JSON last.`,
-  { model: workerModel("workflow.docs-update.landing.gpt"), schema: landingSchema, cwd: worktree, label: "land", timeoutMs: 1800000 }
+  { model: workerModel("landing"), schema: landingSchema, cwd: worktree, label: "land", timeoutMs: 1800000 }
 );
 
 // Closed on the success path so the journal records intent; a run ending
@@ -429,4 +440,4 @@ await close(verifier);
 
 // issues_findings — sub-severe findings accepted by default at the land —
 // are the orchestrator's to file to the annexe issue log.
-return { outcome: landing && landing.landed ? "landed" : "landing-blocked", sketch, writeReport, verdict, fixReport, autonomous_rounds: autonomousRounds, issues_findings: issuesFindings, landing };
+return { outcome: landing && landing.landed ? "landed" : "landing-blocked", staffing, sketch, writeReport, verdict, fixReport, autonomous_rounds: autonomousRounds, issues_findings: issuesFindings, landing };

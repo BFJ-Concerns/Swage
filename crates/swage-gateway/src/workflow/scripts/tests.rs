@@ -124,10 +124,7 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
         ModelEndpointConfig {
             provider_id: "test-provider".into(),
             model_id: "test-builder-upstream".into(),
-            aliases: vec![
-                "openai:gpt-6.1-sol".into(),
-                "anthropic:claude-opus-5-5".into(),
-            ],
+            aliases: vec!["builder-alias".into()],
             ..Default::default()
         },
     );
@@ -151,10 +148,10 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
         .find(|script| script.name == "build-verify")
         .expect("shipped carried workflow");
     assert_eq!(listed.carrying_skill.as_deref(), Some("assembly"));
-        RouteCaller::default(),
 
     let update_error = update_script(
         State(state.clone()),
+        RouteCaller::default(),
         Path(listed.id),
         Json(UpdateWorkflowScriptRequest {
             source: Some("return 'changed';".into()),
@@ -179,7 +176,8 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
                 "verificationPath": "/workspace/verification.md",
                 "unitDir": "/workspace/unit",
                 "mergePolicy": "direct-merge",
-                "annexeConfigPath": "/workspace/config.toml"
+                "annexeConfigPath": "/workspace/config.toml",
+                "models": {"builder": "builder-alias"}
             }),
             budget: None,
         }),
@@ -199,10 +197,7 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
     assert_eq!(run.carrying_skill.as_deref(), Some("assembly"));
     assert_eq!(run.source.as_deref(), Some(embedded));
     assert_eq!(run.source_hash, source_hash(embedded));
-    assert_eq!(
-        run.models.roles["workflow.build-verify.builder.gpt"],
-        "test-builder"
-    );
+    assert_eq!(run.models.roles["builder"].as_deref(), Some("test-builder"));
     let journal = storage
         .list_workflow_journal(started.id)
         .await
@@ -226,36 +221,6 @@ async fn shipped_blind_rederivation_resolves_only_the_roles_for_its_stages() {
         .find(|file| file.path.ends_with("/blind-rederivation.js"))
         .expect("shipped blind rederivation")
         .contents;
-    let mut config = state.active_config();
-    let designer_role = "workflow.blind-rederivation.designer.claude";
-    let comparison_models = [
-        (
-            "workflow.blind-rederivation.comparison.claude",
-            "anthropic:claude-opus-5-5",
-        ),
-        (
-            "workflow.blind-rederivation.comparison.gpt",
-            "openai:gpt-6.1-sol",
-        ),
-    ];
-    let model_entry = |key: &str| ModelEndpointConfig {
-        provider_id: config.providers.default.clone(),
-        model_id: key.into(),
-        ..Default::default()
-    };
-    config.models.entries.insert(
-        "anthropic:claude-fable-5-1".into(),
-        model_entry("anthropic:claude-fable-5-1"),
-    );
-    let install = |config| {
-        state.replace_runtime(
-            crate::test_support::with_mock_provider_entries(config),
-            state.active_provider(),
-            crate::tool::ToolDispatcher::allow_all(vec![]),
-        );
-    };
-    install(config.clone());
-
     for args in [
         json!({}),
         json!({"existing": null}),
@@ -266,30 +231,20 @@ async fn shipped_blind_rederivation_resolves_only_the_roles_for_its_stages() {
         let bindings = capture_models(&state, topic.id, source, &args, Default::default())
             .await
             .expect("derivation needs only the designer");
-        assert_eq!(bindings.roles.len(), 1, "{args}");
-        assert_eq!(bindings.roles[designer_role], "anthropic:claude-fable-5-1");
+        assert_eq!(
+            bindings.roles,
+            [("designer".to_owned(), None)].into(),
+            "{args}"
+        );
     }
 
     // U+0085 is Unicode whitespace but JavaScript trim() leaves it in the text.
     let args = json!({"existing": " \u{85}\n "});
-    for (role, model) in comparison_models {
-        let error = capture_models(&state, topic.id, source, &args, Default::default())
-            .await
-            .expect_err("comparison requires each comparator at admission");
-        assert!(error.message().contains(role), "{error}");
-        assert!(error.message().contains(model), "{error}");
-        config
-            .models
-            .entries
-            .insert(model.into(), model_entry(model));
-        install(config.clone());
-    }
     let bindings = capture_models(&state, topic.id, source, &args, Default::default())
         .await
-        .expect("comparison can run with both comparators and the designer");
-    assert_eq!(bindings.roles.len(), 3);
-    assert_eq!(bindings.roles[designer_role], "anthropic:claude-fable-5-1");
-    for (role, model) in comparison_models {
-        assert_eq!(bindings.roles[role], model);
-    }
+        .expect("comparison adds the two readers");
+    assert_eq!(
+        bindings.roles.into_keys().collect::<Vec<_>>(),
+        ["designer", "first", "second"]
+    );
 }

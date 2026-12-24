@@ -66,20 +66,26 @@ the caged runtime.
 ### Worker model roles
 
 `meta.modelRoles` maps a role name to a `ModelRole` (`swage-workflow/src/model_role.rs`, unknown
-fields refused): `defaultModel` (required; Settings catalogue key or unique
-alias), `overrideFrom` (optional RFC 6901 JSON Pointer into the original
-arguments) and `when` (optional JSON Schema matched against the original
-arguments; omitted means every run).
+fields refused), every field optional: `defaultModel` (Settings catalogue
+key or unique alias), `lightWork` (the role takes the Light work model),
+`overrideFrom` (RFC 6901 JSON Pointer into the original arguments) and `when`
+(JSON Schema matched against the original arguments; omitted means every
+run). Shipped workflows give no `defaultModel`, since no name is in every
+catalogue; `workflow/scripts/shipped_start_tests.rs` starts each of them.
 
 Before the script runs, `capture_models` (`workflow/staffing.rs`) skips each
 role whose `when` does not match, takes the value at `overrideFrom` when
 present (it must be a non-blank string, or the start is refused) and
 `defaultModel` otherwise, and resolves it against the catalogue
 (`resolve_requested_turn_model`; catalogue keys before unique aliases). A
-role that does not resolve refuses the start with
-"model role '<name>': <reason>". Resolved keys are stored in the run's
-`models.roles`, apart from the arguments, and reused on resume; each child
-run captures its own roles.
+named model that does not resolve refuses the start with
+"model role '<name>': <reason>". Where neither names one, a `lightWork` role
+takes the run catalogue's Light work model if it offers one, and any other
+role takes none, so its work runs where a call naming no model does.
+Resolved keys are stored in the run's `models.roles` (`null` for a role with
+none), and the vendor family of the model each role runs on, where its name
+shows one, in `models.role_families`; both stand apart from the arguments and
+are reused on resume. Each child run captures its own roles.
 
 A run a conversation starts (`workflow_run`, through `conversation_run_models`
 in `workflow/launcher.rs`) and a saved graph workflow run for a
@@ -111,7 +117,9 @@ conversation's turn take their models by two rules:
   run waits. A step run whose turn model is not the conversation's model
   takes the turn's model from the conversation's own catalogue.
 
-A run no conversation started keeps its topic's catalogue and the Default.
+A run no conversation started reads the models it names in its topic's
+workflow catalogue (`models.catalogue_scope` with no agent), whichever agent a
+call is addressed to, and work naming none runs on that catalogue's Default.
 A new call, or held worker opening, settles its model in
 `choose_worker_model` (`workflow/agent_call.rs`), which records who chose it
 (`WorkerModelChoice`) where the choice is made; the choice names the
@@ -134,12 +142,16 @@ any other refusal, once that key is switched off, gone, or names another
 model. A worker on its fallback records the fallback's scope and model
 while that turn runs.
 
-`workerModel(role)` returns a captured key and is defined before the
-defaults header is evaluated, so the header may call it. A name that is not
-a string or not captured throws `InvalidAgentOptionError`
-("no configured worker model for '<name>' at run start"). The bindings are
-read as `run.models` in the run detail response and as `metadata.models` in
-the `workflow_run` start event.
+`workerModel(role)` returns a captured key, or `null` for a role with none,
+which on a call also overrides a model the defaults header gives.
+`workerFamily(role)` returns the captured family or `null`. Both are defined
+before the defaults header is evaluated, so the header may call them. A name
+that is not a string or not captured throws `InvalidAgentOptionError`
+("no model role '<name>' applied when this run started"). The bindings are
+read as `run.models` in the run detail response, where the two scopes are
+`catalogue_topic_id`, `catalogue_agent_id`, `inherited_topic_id` and
+`inherited_agent_id`, and as `metadata.models` in the `workflow_run` start
+event.
 
 ### Defaults header
 
