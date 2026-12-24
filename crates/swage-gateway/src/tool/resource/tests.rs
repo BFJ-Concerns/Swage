@@ -1309,13 +1309,50 @@ async fn a_skill_only_one_agent_has_can_be_switched_off() {
             .contains(&"scouting".to_owned())
     );
 
-    resource_tool("skill")
-        .execute(
-            json!({"operation": "switch_skill", "path": {"name": "scouting"}, "body": {"switched_on": false}}),
-            &context(&state, session_id),
-        )
-        .await
-        .expect("the agent's own skill is found and switched off");
+    let tool = resource_tool("skill");
+    let context = context(&state, session_id);
+    let listed = |query: Value| {
+        let (tool, context) = (&tool, &context);
+        async move {
+            let answer = tool
+                .execute(json!({"operation": "list_skills", "query": query}), context)
+                .await
+                .expect("a listing");
+            answer["skills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|skill| skill["name"] == "scouting")
+                .cloned()
+        }
+    };
+    assert!(listed(json!({})).await.is_none());
+    let own = listed(json!({"agent_id": "scout"})).await.expect("listed");
+    assert_eq!(own["level"], "agent");
+    let found = listed(json!({"every_agent": true})).await.expect("listed");
+    assert_eq!(found["agents"], json!(["scout"]));
+    assert_eq!(found["switched_on"], true);
+
+    // An agent id names a directory, and only an agent's.
+    for elsewhere in ["../../../../elsewhere", "/etc"] {
+        let error = tool
+            .execute(
+                json!({"operation": "list_skills", "query": {"agent_id": elsewhere}}),
+                &context,
+            )
+            .await
+            .expect_err("a path is no agent id");
+        assert!(error.to_string().contains("agent_id"), "{error}");
+    }
+
+    tool.execute(
+        json!({"operation": "switch_skill", "path": {"name": "scouting"}, "body": {"switched_on": false}}),
+        &context,
+    )
+    .await
+    .expect("the agent's own skill is found and switched off");
+    let found = listed(json!({"every_agent": true})).await.expect("listed");
+    assert_eq!(found["switched_on"], false);
     assert!(
         !offered_to(&state, Some("scout"))
             .await

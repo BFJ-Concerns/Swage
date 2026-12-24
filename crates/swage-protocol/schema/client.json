@@ -11435,6 +11435,14 @@
     },
     "SkillItem": {
       "properties": {
+        "agents": {
+          "default": [],
+          "description": "The agents whose own directories hold the skill, where nothing\nelse in the scope does: it is offered to them alone. Empty for any\nother skill.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "always_active": {
           "type": "boolean"
         },
@@ -11497,6 +11505,11 @@
             "string",
             "null"
           ]
+        },
+        "every_agent": {
+          "default": false,
+          "description": "Include as well each skill that only an agent's own directory in the\nscope holds, naming those agents in its `agents`.",
+          "type": "boolean"
         },
         "topic_id": {
           "description": "The topic whose hierarchy to resolve skills against; absent resolves\nthe general scope.",

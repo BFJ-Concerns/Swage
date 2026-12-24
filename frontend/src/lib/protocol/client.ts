@@ -695,10 +695,11 @@ export async function saveSettings(body: SaveSettingsRequest): Promise<SettingsR
 }
 
 /** Read the skills a topic, or the general scope without one, resolves to, each with whether it is switched on. */
-export async function listSkills(topicId?: string | null, agentId?: string | null): Promise<SkillListResponse> {
+export async function listSkills(topicId?: string | null, agentId?: string | null, everyAgent?: boolean): Promise<SkillListResponse> {
   const query = new URLSearchParams();
   if (topicId != null) query.set("topic_id", topicId);
   if (agentId != null) query.set("agent_id", agentId);
+  if (everyAgent !== undefined) query.set("every_agent", String(everyAgent));
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<SkillListResponse>("GET", `/api/skills${suffix}`);
 }
