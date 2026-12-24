@@ -32,15 +32,15 @@ fn effective_agent_response_maps_each_source_scope() {
     }
 
     assert_eq!(
-        effective_agent_definition_response(effective(None, true), None).source_scope,
+        effective_agent_definition_response(effective(None, true), vec![], None).source_scope,
         EffectiveAgentDefinitionSourceScope::BuiltIn
     );
     assert_eq!(
-        effective_agent_definition_response(effective(None, false), None).source_scope,
+        effective_agent_definition_response(effective(None, false), vec![], None).source_scope,
         EffectiveAgentDefinitionSourceScope::Global
     );
     assert_eq!(
-        effective_agent_definition_response(effective(Some(Uuid::new_v4()), false), None)
+        effective_agent_definition_response(effective(Some(Uuid::new_v4()), false), vec![], None)
             .source_scope,
         EffectiveAgentDefinitionSourceScope::Topic
     );
@@ -76,4 +76,65 @@ async fn offers_catalogues_for_existing_workers_and_deleted_agents() {
         assert_eq!(catalogue.default_model.as_deref(), Some("codex"));
         assert!(catalogue.offered.contains_key("codex"));
     }
+}
+
+/// The listing says which of a definition's tools the agent is not given,
+/// and stops saying it once the installation's rules name them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_definition_is_listed_with_the_tools_it_names_without_effect() {
+    async fn without_effect(allow: &[&str]) -> Vec<String> {
+        let mut config = swage_config::ResolvedConfig::default();
+        config.runtime.tools.permissions.allow =
+            allow.iter().map(|tool| (*tool).to_owned()).collect();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = crate::state::AppState::for_test(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            config,
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        state
+            .storage
+            .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                light_work: false,
+                id: "steward".into(),
+                topic_id: None,
+                display_name: "Steward".into(),
+                description: String::new(),
+                instructions: String::new(),
+                model_id: None,
+                tool_permissions: Some(serde_json::json!({
+                    "allow": ["*", "settings", "channel"], "deny": [], "bundles": {},
+                })),
+                skills: Vec::new(),
+                output_schema: None,
+                output_max_retries: None,
+            })
+            .await
+            .unwrap();
+        let general = state.topic_store.general_scope().await.unwrap();
+        let Json(listed) = effective_agent_definitions_for_scope(&state, general.id)
+            .await
+            .unwrap();
+        let steward = listed
+            .definitions
+            .into_iter()
+            .find(|agent| agent.id == "steward")
+            .unwrap();
+        steward
+            .tools_without_effect
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect()
+    }
+
+    assert_eq!(without_effect(&["*"]).await, ["channel", "settings"]);
+    assert_eq!(without_effect(&["*", "settings"]).await, ["channel"]);
+    assert!(
+        without_effect(&["*", "settings", "channel"])
+            .await
+            .is_empty()
+    );
 }

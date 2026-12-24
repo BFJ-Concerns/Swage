@@ -1,7 +1,7 @@
 """Record the schema shipped at a release cut."""
 
 import re
-import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 from textwrap import indent
@@ -13,15 +13,17 @@ CARRIED = "pub(super) const CARRIED: &[Release] = &["
 ALIASES = "pub(super) const SCHEMA_UNCHANGED: &[SchemaUnchanged] = &["
 
 
-def definitions(sql):
-    # Match the store fingerprint's input, ignoring comments outside object
-    # definitions and the order in which independent objects were created.
-    with sqlite3.connect(":memory:") as db:
-        db.executescript(sql)
-        return db.execute(
-            "SELECT type, name, tbl_name, sql FROM sqlite_schema "
-            "WHERE substr(name, 1, 7) <> 'sqlite_' ORDER BY type, name"
-        ).fetchall()
+def fingerprints(*paths):
+    """The form the store gives each file of definitions, by the rule it opens
+    a store by. The storage crate has to build, which the registry stops it
+    doing while an entry names a file that is not there."""
+    printed = subprocess.run(
+        ["cargo", "run", "--quiet", "--locked", "-p", "swage-storage",
+         "--example", "schema_fingerprint", "--", *paths],
+        cwd=SQLITE, stdout=subprocess.PIPE, text=True, check=False)
+    if printed.returncode:
+        sys.exit("the storage crate could not say what form the schema has")
+    return printed.stdout.split()
 
 
 def array_entries(text, marker):
@@ -54,27 +56,33 @@ def record(version):
     aliases = dict(re.findall(
         r'version: "([0-9.]+)",\s+schema_of: "([0-9.]+)"', array_entries(text, ALIASES)
     ))
-    schema = (SQLITE / "schema.sql").read_text()
-    form = definitions(schema)
+    schema = SQLITE / "schema.sql"
     recorded = STEPS / f"{version}.sql"
-    latest = carried[-1] if carried else None
 
     if version in carried or version in aliases:
-        schema_of = aliases.get(version, version)
-        if definitions((STEPS / f"{schema_of}.sql").read_text()) != form:
+        form, recorded_form = fingerprints(
+            schema, STEPS / f"{aliases.get(version, version)}.sql")
+        if recorded_form != form:
             sys.exit(f"release {version} already names a different schema")
         return
-    if latest and definitions((STEPS / f"{latest}.sql").read_text()) == form:
-        if recorded.exists():
-            sys.exit(f"release {version} already has a schema snapshot")
-        entry = f'SchemaUnchanged {{\n    version: "{version}",\n    schema_of: "{latest}",\n}}'
-        registry.write_text(append_entry(text, ALIASES, entry))
-        return
+    if carried:
+        latest = carried[-1]
+        form, latest_form = fingerprints(schema, STEPS / f"{latest}.sql")
+        if latest_form == form:
+            if recorded.exists():
+                sys.exit(f"release {version} already has a schema snapshot")
+            entry = f'SchemaUnchanged {{\n    version: "{version}",\n    schema_of: "{latest}",\n}}'
+            registry.write_text(append_entry(text, ALIASES, entry))
+            return
 
-    if recorded.exists() and definitions(recorded.read_text()) != form:
-        sys.exit(f"release {version} already has a different schema")
-    if not recorded.exists():
-        recorded.write_text(schema)
+    if recorded.exists():
+        form, recorded_form = fingerprints(schema, recorded)
+        if recorded_form != form:
+            sys.exit(f"release {version} already has a different schema")
+    else:
+        recorded.write_text(schema.read_text())
+    # So that a commit of every tracked change takes it: the registry names it.
+    subprocess.run(["git", "add", "--intent-to-add", "--", recorded], cwd=SQLITE, check=True)
     entry = (
         f'Release {{\n    version: "{version}",\n'
         f'    definitions: include_str!("release_steps/{version}.sql"),\n'

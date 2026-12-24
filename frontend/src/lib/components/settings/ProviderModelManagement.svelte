@@ -21,8 +21,9 @@
     modelEffortChoices: SettingsResponse["model_effort_choices"];
     defaultModel: string;
     automaticDefault: boolean;
-    codexUsable: boolean;
-    /** Whether the gateway also reads the listing as it starts and every hour, as it does for every provider but Codex. */
+    /** The account to sign in to before these models can be used, while nobody is. */
+    missingSignIn: string | null;
+    /** Whether the gateway also reads the listing as it starts and every hour, as it does for every provider but one whose turns run in an installed program. */
     listingReadOnItsOwn: boolean;
     supportsReasoningReplay: boolean;
     /** The protocol's answers for a row that sets neither; null until the gateway has answered. */
@@ -50,7 +51,7 @@
     onrefresh: (id: string) => void;
   }
 
-  let { context, providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, codexUsable, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, effortChangeCostsCache, carriesImages, readsImages, supportsTools, selected, query, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
+  let { context, providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, missingSignIn, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, effortChangeCostsCache, carriesImages, readsImages, supportsTools, selected, query, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
 
   /** The provider's rows a search names by model id, listed name or catalogue key. */
   const needle = $derived((selected ? query : "").trim().toLowerCase());
@@ -204,13 +205,13 @@
     <button
       type="button"
       class="btn small"
-      disabled={isPersisting || !codexUsable}
+      disabled={isPersisting || !!missingSignIn}
       onclick={() => onrefresh(providerId)}
       title={listingReadOnItsOwn ? "Ask the provider for its list of models now. Swage also asks when the gateway starts and every hour." : "Ask the provider for its list of models now. For this provider Swage asks only when you do."}
     ><Icon name="retry" /><span>Read listing</span></button>
   </div>
   <p class="models-lead">Models listed for chat are offered wherever a model is chosen. Switch one off to stop offering it; anything set on it is kept.</p>
-  {#if !codexUsable}<p class="sign-in-guidance warning">These models cannot be used until the ChatGPT account is signed in.</p>{/if}
+  {#if missingSignIn}<p class="sign-in-guidance warning">These models cannot be used until the {missingSignIn} is signed in.</p>{/if}
   {#if listingNote}<p class="listing-note" role="status">{listingNote}</p>
   {:else if selected && listedCount !== null}<p class="listing-note" role="status">The provider's listing names {listedCount} {listedCount === 1 ? "model" : "models"}.</p>{/if}
 
@@ -263,7 +264,7 @@
             <button
               type="button"
               class="btn small quiet make-default"
-              disabled={!codexUsable || !offered}
+              disabled={!!missingSignIn || !offered}
               onclick={() => ondefault(modelKey)}
               title={isDefault ? "Swage chose this default. Make it your choice, so it stays the default." : "Use this model for new sessions"}
             >{isDefault ? "Keep as default" : "Make default"}</button>
@@ -338,8 +339,8 @@
 
   <form class="manual" onsubmit={(event) => { event.preventDefault(); addManual(); }}>
     <label for={`${providerId}-manual-model`}>Add a model the listing does not name</label>
-    <input id={`${providerId}-manual-model`} type="text" class="input mono" bind:value={manualModelId} placeholder="model-id" aria-label={`Add model by id for ${providerName}`} autocomplete="off" disabled={!codexUsable} />
-    <button type="submit" class="btn small" disabled={!codexUsable || !manualModelId.trim()}>Add model</button>
+    <input id={`${providerId}-manual-model`} type="text" class="input mono" bind:value={manualModelId} placeholder="model-id" aria-label={`Add model by id for ${providerName}`} autocomplete="off" disabled={!!missingSignIn} />
+    <button type="submit" class="btn small" disabled={!!missingSignIn || !manualModelId.trim()}>Add model</button>
   </form>
 </div>
 

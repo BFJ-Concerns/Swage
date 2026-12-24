@@ -2932,7 +2932,14 @@
         "source_scope": {
           "$ref": "#/$defs/EffectiveAgentDefinitionSourceScope"
         },
-        "tool_permissions": true
+        "tool_permissions": true,
+        "tools_without_effect": {
+          "description": "The tools `tool_permissions` names that the agent is not given in\nthis scope, each with why.",
+          "items": {
+            "$ref": "#/$defs/ToolWithoutEffect"
+          },
+          "type": "array"
+        }
       },
       "required": [
         "id",
@@ -3024,6 +3031,7 @@
       "description": "The expanded tool settings in force for this turn.",
       "properties": {
         "allow": {
+          "description": "What the rules allow: `*` for every tool a wildcard grants, or tools\nby name. A tool `deny` withholds is not listed, nor is `*` where\n`deny` withholds every tool it stands for.",
           "items": {
             "type": "string"
           },
@@ -3038,6 +3046,23 @@
         "require_approval": {
           "items": {
             "$ref": "#/$defs/RequireApprovalEntry"
+          },
+          "type": "array"
+        },
+        "sent": {
+          "description": "The tools the turn's model was sent, by name. Absent from a record\nthat kept only the rules.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "without_effect": {
+          "description": "The tools the agent's definition names that its turns are not sent,\neach with why.",
+          "items": {
+            "$ref": "#/$defs/ToolWithoutEffect"
           },
           "type": "array"
         }
@@ -6962,6 +6987,16 @@
           "type": "string"
         },
         {
+          "const": "antigravity",
+          "description": "Google's Antigravity CLI installed beside the gateway, on the sign-in\nit holds itself.",
+          "type": "string"
+        },
+        {
+          "const": "claude-subscription",
+          "description": "Anthropic's Claude Code installed beside the gateway, on the Claude\nsubscription it is signed in to itself.",
+          "type": "string"
+        },
+        {
           "const": "plugin",
           "description": "An endpoint an installed plugin's provider adapter speaks for.",
           "type": "string"
@@ -7181,10 +7216,12 @@
       "type": "object"
     },
     "ProviderSignInStatus": {
+      "description": "Where a provider's sign-in stands. `not_on_plan` is a program signed in\nwith something other than the person's plan, such as an API key, which is\ngiven no turn.",
       "enum": [
         "signed_out",
         "signing_in",
         "signed_in",
+        "not_on_plan",
         "expired"
       ],
       "type": "string"
@@ -8293,7 +8330,7 @@
           "type": "boolean"
         },
         "environment_passthrough": {
-          "description": "Names of the gateway's environment variables a command started for\nan agent is also given, sandboxed or not. Every other variable of the\ngateway's own stays out of a command's environment, which carries\nonly the development settings (path, home, locale, terminal, tool\ncaches, git configuration), the proxy on the host's network, and\nthese.",
+          "description": "Names of the gateway's environment variables a command started for\nan agent is also given, sandboxed or not. Antigravity, Claude Code\nand the commands Antigravity runs itself are not given them. Every other variable of the\ngateway's own stays out of a command's environment, which carries\nonly the development settings (path, home, locale, terminal, tool\ncaches, git configuration), the proxy on the host's network, and\nthese.",
           "items": {
             "type": "string"
           },
@@ -12722,6 +12759,47 @@
         "effective_root"
       ],
       "type": "object"
+    },
+    "ToolWithoutEffect": {
+      "description": "A name in an agent definition's allow list that gives the agent nothing,\nwith one rule that has to change before it does. A name that takes\nchanges to several rules is listed once for each.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/ToolWithoutEffectReason"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "ToolWithoutEffectReason": {
+      "description": "Why a name in an agent definition's allow list gives the agent nothing.",
+      "oneOf": [
+        {
+          "const": "not_allowed",
+          "description": "The installation's allow rules do not grant the tool. Some tools a\n`*` rule leaves out, so a rule has to name them.",
+          "type": "string"
+        },
+        {
+          "const": "denied",
+          "description": "One of the installation's deny rules withholds the tool.",
+          "type": "string"
+        },
+        {
+          "const": "withheld_by_file",
+          "description": "The configuration file of the topic or of the agent withholds the\ntool: by an allow list, which stands in place of the installation's\nand leaves the tool out, or by a deny list.",
+          "type": "string"
+        },
+        {
+          "const": "installation_bundle",
+          "description": "The name is a tool bundle of the installation's. A definition reads\nonly the bundles it defines itself.",
+          "type": "string"
+        }
+      ]
     },
     "TopicDefaultSurfaceRequest": {
       "description": "Designate a library entry as one of a topic's defaults — the surfaces\nevery new session in the topic opens with.",

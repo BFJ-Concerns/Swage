@@ -1411,6 +1411,25 @@ pub trait ThreadStore: Send + Sync {
         Ok(())
     }
 
+    /// The conversation a maker's program keeps of this thread, when one
+    /// does.
+    async fn get_program_conversation(
+        &self,
+        _id: Uuid,
+    ) -> Result<Option<crate::model::ProgramConversation>, StorageError> {
+        Ok(None)
+    }
+
+    /// Replace what is known of the conversation a maker's program keeps of
+    /// this thread.
+    async fn set_program_conversation(
+        &self,
+        _id: Uuid,
+        _conversation: Option<&crate::model::ProgramConversation>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Delete a thread. Returns `true` if it existed and was removed.
     async fn delete(&self, id: Uuid) -> Result<bool, StorageError>;
 

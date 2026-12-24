@@ -2,11 +2,12 @@
 //!
 //! Placed here because it has one responsibility a reader can hold without
 //! the coordinator: turning what the coordinator resolved into a running
-//! agent — the Codex app-server for a Codex-protocol model, the native agent
-//! otherwise — at the effort the turn asks for, clamped to what the
-//! effective model accepts, with the resolution written into the turn's
-//! audit snapshot and the agent-call attempt recorded before either runtime
-//! may execute. Both runtimes emit into the one projection loop
+//! agent — the Codex app-server for a Codex-protocol model, another maker's
+//! installed program for a model it serves, the native agent otherwise — at
+//! the effort the turn asks for, clamped to what the effective model
+//! accepts, with the resolution written into the turn's audit snapshot and
+//! the agent-call attempt recorded before any runtime may execute. Every
+//! runtime emits into the one projection loop
 //! (turn/projection.rs); what happens after the runtime finishes stays the
 //! coordinator's.
 
@@ -20,6 +21,7 @@ use super::{
     record_agent_call_attempt_before_execution, record_effort_snapshot, record_failed_state,
     record_output_limit_snapshot, resolve_model_catalogue_entry, shutdown_sandbox_guard,
 };
+use crate::installed_program::program::Program;
 use swage_agent::OutboundMessage;
 
 /// Catalogue declaration (the entry's own, else its provider listing's),
@@ -213,6 +215,17 @@ pub(crate) fn requested_effort(
     )
 }
 
+/// The maker's program the selected model's turns run in, and the provider
+/// entry that names it.
+fn installed_program(
+    config: &swage_config::ResolvedConfig,
+) -> Option<(&str, &swage_config::ProviderEndpointConfig, Program)> {
+    let model = config.models.default_model()?;
+    let provider = config.providers.entries.get(&model.provider_id)?;
+    let program = Program::of(&provider.protocol)?;
+    Some((&model.provider_id, provider, program))
+}
+
 /// What the coordinator resolved for starting the turn's runtime: borrowed
 /// where the coordinator keeps using a value afterwards, owned where the
 /// runtime takes it over.
@@ -253,10 +266,10 @@ pub(super) struct RuntimeLaunch<'a> {
     pub(super) admission: Arc<crate::session_authority::Admission>,
 }
 
-/// Start the runtime the turn executes on — the Codex app-server or the
-/// native agent — with the call attempt recorded before either may execute.
-/// Both emit their `AgentEvent`s on `event_tx`; the handle resolves when the
-/// runtime finishes.
+/// Start the runtime the turn executes on — the Codex app-server, another
+/// maker's installed program or the native agent — with the call attempt
+/// recorded before any may execute. Each emits its `AgentEvent`s on
+/// `event_tx`; the handle resolves when the runtime finishes.
 pub(super) async fn launch_turn_runtime(
     state: &AppState,
     launch: RuntimeLaunch<'_>,
@@ -292,10 +305,11 @@ pub(super) async fn launch_turn_runtime(
     let dispatcher = tools_offered(config, dispatcher, report_json);
     let provider = crate::startup::conversation_completion_provider(state, config).await;
     let mut agent_config = agent_config;
-    if !is_codex_turn {
+    let runs_installed_program = config.default_provider_protocol().runs_installed_program();
+    if !runs_installed_program {
         // The output limit is resolved once, here, against the effective
         // model, and its source is written into the turn's audit snapshot.
-        // Codex sets its own.
+        // An installed program sets its own.
         if let Some(resolved) = settle_output_limit(config, provider.as_ref(), &mut agent_config) {
             record_output_limit_snapshot(report_json, resolved);
         }
@@ -357,7 +371,7 @@ pub(super) async fn launch_turn_runtime(
         resolve_turn_effort(
             config,
             &config.models.default,
-            (!is_codex_turn).then_some(provider.as_ref()),
+            (!runs_installed_program).then_some(provider.as_ref()),
             requested,
         )
     });
@@ -419,6 +433,36 @@ pub(super) async fn launch_turn_runtime(
         tokio::spawn(async move {
             let _admission = admission;
             Box::pin(crate::codex::run_turn(codex_state, codex_request)).await
+        })
+    } else if let Some((provider_id, provider, program)) = installed_program(config) {
+        let program_turn = crate::installed_program::ProgramTurn {
+            turn: swage_agent::HostedTurn::new(
+                agent,
+                execution,
+                assembled_messages,
+                event_tx,
+                cancel_token,
+            ),
+            reach,
+            program,
+            command: crate::installed_program::account::command(program, provider),
+            launcher: Arc::new(crate::installed_program::process::Installed),
+            model: model_name.to_owned(),
+            provider_id: provider_id.to_owned(),
+            effort,
+            user_message,
+            model_call_steps,
+            step_failures,
+            failure_wording: failure_wording.clone(),
+        };
+        let program_state = state.clone();
+        tokio::spawn(async move {
+            let _admission = admission;
+            Box::pin(crate::installed_program::run_turn(
+                program_state,
+                program_turn,
+            ))
+            .await
         })
     } else {
         let turn_request = TurnRequest {

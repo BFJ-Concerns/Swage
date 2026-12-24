@@ -3,19 +3,22 @@
 //! gateway and Settings wrote beside its store, as that release wrote them:
 //! an upgrade between releases keeps a data root's configuration, so a
 //! change that refuses one of them, or reads it as saying something else,
-//! fails here. Each fixture comes from a Settings save and a local provider
-//! listing read using the tagged gateway. The files are copied as written.
+//! fails here. Each comes from a Settings save and a local provider's listing
+//! read, made by `just record-release-data-root` as the release is cut, and is
+//! kept as the gateway wrote it.
 
 #![allow(clippy::unwrap_used)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+fn recorded_releases() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/release_data_roots")
+}
 
 /// A data root holding the files release `version` wrote, copied so that
 /// loading can write nothing into the recorded ones.
 fn data_root_as(version: &str) -> tempfile::TempDir {
-    let recorded = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/release_data_roots")
-        .join(version);
+    let recorded = recorded_releases().join(version);
     let root = tempfile::tempdir().expect("a data root");
     for entry in std::fs::read_dir(&recorded).expect("the release's files are recorded") {
         let entry = entry.unwrap();
@@ -62,11 +65,20 @@ fn assert_release_configuration_loads(version: &str) {
 }
 
 #[test]
-fn the_configuration_release_0_0_2_wrote_loads_as_it_was_set() {
-    assert_release_configuration_loads("0.0.2");
+fn the_configuration_each_recorded_release_wrote_loads_as_it_was_set() {
+    for recorded in std::fs::read_dir(recorded_releases()).unwrap() {
+        let version = recorded.unwrap().file_name();
+        assert_release_configuration_loads(version.to_str().unwrap());
+    }
 }
 
+/// The workspace carries the latest release's version until the next is cut,
+/// so a release cut without its files recorded fails on its own commit.
 #[test]
-fn the_configuration_release_0_0_3_wrote_loads_as_it_was_set() {
-    assert_release_configuration_loads("0.0.3");
+fn the_latest_releases_configuration_is_recorded() {
+    let latest = env!("CARGO_PKG_VERSION");
+    assert!(
+        recorded_releases().join(latest).is_dir(),
+        "release {latest} has no files recorded: run `just record-release-data-root {latest}` on its commit"
+    );
 }

@@ -1386,6 +1386,22 @@ impl TurnIsolation {
     }
 }
 
+/// The conversation a maker's program keeps of a thread, by which the next
+/// turn can go on with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramConversation {
+    /// The program's own id for it.
+    pub id: String,
+    /// What the program was run with, which a turn going on with it must
+    /// match.
+    pub setup: String,
+    /// The last turn the conversation holds.
+    pub last_turn_id: Uuid,
+    /// What was said in the thread before the conversation began, as the
+    /// program was told it. The conversation itself does not hold it.
+    pub said_before: String,
+}
+
 /// A single agent turn within a thread.
 ///
 /// Turns belong to a thread (not directly to a session). Each turn captures

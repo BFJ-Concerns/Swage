@@ -4,6 +4,7 @@
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
 
   import { setDefaultAgent } from "../protocol/client";
+  import ToolsWithoutEffect from "./ToolsWithoutEffect.svelte";
 
   interface Props {
     // A topic id edits its override. Null edits the installation default.
@@ -132,6 +133,7 @@
           <div><dt>Model</dt><dd>{selected.model_id || "None of its own: the default model, or when delegated the conversation's"}</dd></div>
           {#if selected.light_work}<div><dt>Work</dt><dd>{selected.model_id ? "Marked light, but its own model wins" : "Light: delegated work runs on the Light work model where one is chosen"}</dd></div>{/if}
           <div><dt>Tool permissions</dt><dd>{#if selected.tool_permissions == null}The install's own{:else}<pre>{formatted(selected.tool_permissions)}</pre>{/if}</dd></div>
+          {#if selected.tools_without_effect?.length}<div><dt>Tools it does not get</dt><dd>Named above, but not given to this agent:<ToolsWithoutEffect tools={selected.tools_without_effect} /></dd></div>{/if}
           <div><dt>Skills</dt><dd>{selected.skills.length ? selected.skills.join(", ") : "None"}</dd></div>
           <div><dt>Output schema</dt><dd>{#if selected.output_schema == null}None{:else}<pre>{formatted(selected.output_schema)}</pre>{/if}</dd></div>
           <div><dt>Output retries</dt><dd>{selected.output_max_retries ?? "The default"}</dd></div>

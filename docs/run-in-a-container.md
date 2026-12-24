@@ -24,17 +24,61 @@ its agents run stay sandboxed there. It assumes you have a `swage` binary; the
 3. **Publish the port to the host's loopback only**, for example with
    `-p 127.0.0.1:3000:3000`, so that no other machine can reach it.
 
-4. **Let the container create user namespaces.** The sandbox runs each command
-   under bubblewrap, in namespaces of its own, which a container runtime's
-   default security profile commonly withholds. Give the container that
-   permission. Install bubblewrap in it, and a set of CA certificates: without
-   one the gateway cannot connect to any provider over HTTPS.
+4. **Give the container what the sandbox needs.** Install the `bubblewrap` and
+   `ca-certificates` packages in it (the names on Debian and Ubuntu). Without
+   the certificates the gateway cannot connect to any provider over HTTPS.
 
-5. **Start the gateway and read its report.** At start it says whether this
-   machine can sandbox. If it cannot, go back to step 4, or see
-   [Where the sandbox cannot run](#where-the-sandbox-cannot-run).
+   Bubblewrap runs each command in namespaces of its own, which a container
+   runtime's default security profile commonly refuses. With Docker, the
+   seccomp profile is the first thing to change: [its default profile denies
+   the calls that create
+   namespaces](https://docs.docker.com/engine/security/seccomp/), and
+   `--security-opt seccomp=<profile.json>` puts one of your own in its place.
+   `--security-opt seccomp=unconfined` turns the profile off, which removes a
+   protection from the whole container. If bubblewrap then reports that it
+   cannot mount `/proc`, Docker's masking of system paths may be the cause;
+   `--security-opt systempaths=unconfined` lifts it. The host may refuse
+   namespaces too, for example through its AppArmor profile or a kernel
+   setting.
 
-6. **Pair each client.** Run `swage gateway pair` inside the container for a
+   To try the sandbox by itself, run this in the container as the user the
+   gateway runs as. It prints nothing where a sandbox can start, and the
+   reason where it cannot:
+
+   ```sh
+   bwrap --unshare-all --die-with-parent --ro-bind / / --dev /dev --proc /proc true
+   ```
+
+5. **Start the gateway.** As the container's main process, use:
+
+   ```sh
+   swage gateway start --foreground
+   ```
+
+   Without `--foreground` the command starts the gateway in the background and
+   exits, which ends a container that runs nothing else. In the foreground the
+   gateway writes to the container's own output, where the runtime's log
+   command shows it.
+
+6. **Check the sandbox.** Run `swage gateway status` in the container. It warns
+   where commands cannot be sandboxed here, or where the kernel leaves
+   something open. If it does, go back to step 4, or see [Where the sandbox
+   cannot run](#where-the-sandbox-cannot-run). A notice that your SSH agent has
+   no identities is a separate matter: the sandbox works, but Git over SSH has
+   no key to use in it. The missing-sandbox warning is given only while Swage's
+   own setting for the sandbox is on, so its absence says nothing on an
+   installation where you have switched the sandbox off.
+
+   Where there is no warning, the gateway can still give you an explicit
+   answer. Ask it from inside the container, where no pairing is needed. The
+   answer has no `problem` where the sandbox can run, and `sandbox_enabled` is
+   `true` where the installation uses it:
+
+   ```sh
+   curl http://127.0.0.1:3000/api/host/sandbox
+   ```
+
+7. **Pair each client.** Run `swage gateway pair` inside the container for a
    one-time code and enter it on the client. A browser on the host has to pair
    too: its requests arrive from the container's network, so the gateway
    treats them as another machine's. See [Pairing beyond
@@ -57,7 +101,7 @@ It also keeps them from the gateway's own API, and from the local sockets of
 programs that would act for you, such as Docker's. That needs a recent kernel,
 and a container runs on its host's; [What a command cannot do as
 you](agents-and-permissions.md#what-a-command-cannot-do-as-you) says which, and
-the report at start names what this one cannot refuse.
+the warning in step 6 names what this one cannot refuse.
 
 ## Where the sandbox cannot run
 
@@ -81,9 +125,8 @@ they run, so a web page or a repository an agent reads could steer them.
 Neither of these takes the place of the denial:
 
 - **A read-only default preset** (`permission_preset = "read_only"`). The
-  person in the conversation, or an agent allowed to change the session's
-  preset, can switch it to **Workspace** without a question, and a topic's own
-  `permission_preset` replaces it.
+  person in the conversation can switch it to **Workspace** without a
+  question, and a topic's own `permission_preset` replaces it.
 - **A review** (`require_approval = ["shell", "python_execute"]`). It pauses a
   call only in a session someone attends. A schedule's or a channel's turn, or
   one that skips questions, runs the call without asking.

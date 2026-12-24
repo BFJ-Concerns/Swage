@@ -4,10 +4,25 @@ description: How Swage defines agents (including conversational authoring and th
 
 # Agents and permissions
 
-Swage governs what every agent session can do through a layered permission
-system: agent definitions narrow what the file-based config cascade grants,
-delegation chains narrow further, and attended sessions can require human
-approval for configured tool calls.
+What an agent is, what it may do, and what it asks you first. Use this page to
+create and configure agents, set their permissions, and understand the sandbox
+their commands run in.
+
+- **Setting up agents:** [definitions](#agent-definitions), [changing the
+  configuration from a conversation](#configuration-in-conversation),
+  [reasoning effort](#effort), [standing instructions in
+  `AGENTS.md`](#operator-guidance-agentsmd), [web
+  search](#search-configuration).
+- **Deciding what they may do:** [permission presets](#permission-presets),
+  [tool permissions](#tool-permission-model), [tools a wildcard leaves
+  out](#tools-a-wildcard-leaves-out), [limits on delegated
+  work](#dispatch-bound-grant-intersection).
+- **Confining commands and answering questions:** [the
+  sandbox](#sandbox-isolation), [a machine that cannot
+  sandbox](#a-machine-that-cannot-sandbox), [approvals](#approval-flow).
+- **Tuning context and voice:** [context](#context-configuration), [summaries
+  of long sessions](#succession-compaction), [voice](#voice-configuration).
+- **Comparing alternatives:** [experimentation](#experimentation-controls).
 
 ## Agent definitions
 
@@ -48,7 +63,9 @@ The overlay:
 - **Instructions** are appended after the configuration's own instructions
   (the merged `instructions/` content), extending them.
 - **Tool permissions** can only narrow the config's grants. A wildcard
-  allow list defers to the other list. Otherwise Swage expands each list's
+  allow list defers to the other list, except for the
+  [tools a wildcard leaves out](#tools-a-wildcard-leaves-out), which both
+  lists have to name. Otherwise Swage expands each list's
   bundles into the tools they hold and keeps the tools both lists then
   name. For example, `browsing` on one list and `browser_navigate` on the
   other keep `browser_navigate`, since the `browsing` bundle holds it.
@@ -139,48 +156,83 @@ A complete creation request:
 }
 ```
 
-`description` is required. `topic_id` scopes the definition to one topic;
-omit it for a global definition. The `tool_permissions` object carries
-`allow`, `deny`, and `bundles`. Supply `"bundles": {}`. Custom bundles belong
-in the configuration cascade, which supplies the bundle definitions used
-to check tool permissions.
-An explicit `require_approval` field is refused before saving, including
-an empty list. Set approval requirements in the config files.
-Optional fields not shown above include `model_id`, `skills`,
-`output_schema`, and `output_max_retries`.
+`description` is required. `topic_id` scopes the definition to one topic; omit
+it for a global definition. The `tool_permissions` object carries `allow`,
+`deny`, and `bundles`. `bundles` says which tools a bundle name in this
+`allow` list stands for. The bundles in **Settings → Tools** are not read
+here, so with `"bundles": {}` name each tool. An explicit `require_approval`
+field is refused before saving, including an empty list. Set approval
+requirements in the config files. Optional fields not shown above are
+`model_id`, `skills`, `output_schema`, `output_max_retries` and `light_work`.
+Set `light_work` to `true` for an agent whose delegated work needs no strong
+model: work another agent hands it then runs on the [Light work
+model](interfaces-and-tooling.md#the-light-work-model), where one is chosen
+and neither the definition nor the task names a model. A conversation you open
+on the agent is not affected.
 
 ## Configuration in conversation
 
-The shipped `configuration` bundle groups the configuration tools. The
-tools can also be granted individually in **Settings → Tools**. Whatever an
-agent changes with one of them is checked, applied and recorded as the same
-change made on the Settings page is, against the conversation that made it.
+The shipped `configuration` bundle groups the tools in this table. They can
+also be granted one by one in **Settings → Tools**. Whatever an agent changes
+with one of them is checked and applied as the same change made on the
+Settings page is, and recorded (see [What is recorded](#what-is-recorded)).
+
+The default `*` does not grant `security_settings`, `settings`, `channel` or
+`turn_graph`. To give an agent one of them, read [Tools a wildcard leaves
+out](#tools-a-wildcard-leaves-out).
 
 | Tool | What it reads or changes |
 |---|---|
 | `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic. |
-| `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
+| `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. Attaching, trusting or relinking a folder, and choosing the starting agent, widen what later sessions can reach, and listing the machine's folders reads outside the session's own, so a session that reviews actions asks you before any of these, even in a sandboxed turn. An agent cannot delete the topic its own conversation is in. |
-| `security_settings` | The installation or topic security settings, including the preset for new sessions. Grant this tool by name or through a named bundle. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. It reads the permission preset of the session it runs in and cannot change it. The gateway token check is installation-wide. |
-| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, and the settings for tools, memory, context and sessions, such as web search and when a session is archived, and how your browsers draw Swage under Appearance and Accessibility, such as the theme, text size, movement and contrast. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway. It reads an address, such as a provider's or the search backend's, by its origin alone, and a provider's key only as whether it has one. It cannot attach a key the installation already holds (an environment variable or a stored secret) to a provider, or change where or how a provider that holds one sends it, its address or whether the key may travel unencrypted: those stay on the Providers page. So does signing a provider in or out, such as Codex. Nor can it choose a program the gateway runs on its own machine, such as the Python interpreter or the browser, or add hosts the browser may reach beyond its defaults. It can point a provider or web search only at a public address, or at a host and port you have already given a provider or web search. It can never reach any other address this machine holds, a global IPv6 address included, or a private, link-local or metadata address such as those a home or office network uses. Another machine on your network that holds a global address is reached as any public address is. Swage keeps to that on every later call, even if the address comes to lead somewhere else. No plugin that builds the requests to an address an agent set, or stands around them, is handed a secret you granted it, and Settings marks such an address until you choose **Trust this address**. Grant this tool by name or through a named bundle: a wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
+| `security_settings` | The installation or topic security settings, including the preset for new sessions. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. It reads the permission preset of the session it runs in and cannot change it. The gateway token check is installation-wide. |
+| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search and when a session is archived, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
-| `channel` | The messaging services an agent can be reached through, the chats already linked, and the link codes not yet used. It can issue a link code, which sends the linked chat's replies back to that chat and nowhere else. Grant this tool by name or through a named bundle: a wildcard grant excludes it, because a code lets a messaging account talk to an agent as you do. |
-| `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service. Grant this tool by name or through a named bundle: a wildcard grant excludes it, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
+| `channel` | The messaging services an agent can be reached through, the chats already linked, and the link codes not yet used. It can issue a link code, which sends the linked chat's replies back to that chat and nowhere else. A wildcard grant excludes it, because a code lets a messaging account talk to an agent as you do. |
+| `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service. A wildcard grant excludes it, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
 
-`conversation`, outside the bundle, lists and reads conversations, starts
-an empty one in a topic or in the general scope, branches one from a
-message, sets a branch aside, stops a running conversation as Stop does,
-deletes one, switches one to another model or another effort, and
-attaches reference material to one or removes it. It changes no
-conversation's agent or permissions, and sends no message. An agent cannot stop or delete the
-conversation it is running in.
+### What `settings` leaves to you
+
+An agent with `settings` reads an address, such as a provider's or the search
+backend's, by its origin alone, and a provider's key only as whether it has
+one. It cannot:
+
+- attach a key the installation already holds, in an environment variable or a
+  stored secret, to a provider. It can give a provider a key you give it;
+- change where or how a provider that holds a key sends it: its address, its
+  protocol, or whether the key may travel unencrypted;
+- sign a provider in or out, such as Codex;
+- choose a program the gateway runs on its own machine, such as the Python
+  interpreter or the browser, or add hosts the browser may reach beyond its
+  defaults;
+- point a provider or web search at a private, link-local or metadata address,
+  such as those a home or office network uses, or at any address this machine
+  holds. The exception is an address whose scheme (`http` or `https`), host
+  and port are those of one you have already given a provider or web search.
+  Another machine on your network that holds a public address is reached as any
+  public address is.
+
+Swage keeps to the last of these on every later call, even if the address
+comes to lead somewhere else. No plugin that builds the requests to an address
+an agent set, or stands around them, is handed a secret you granted it.
+Settings marks such an address until you choose **Trust this address**.
+
+### Tools outside the bundle
+
+`conversation` lists and reads conversations, starts an empty one in a topic
+or in the general scope, branches one from a message, sets a branch aside,
+stops a running conversation as Stop does, deletes one, switches one to
+another model or another effort, and attaches reference material to one or
+removes it. It changes no conversation's agent or permissions, and sends no
+message. An agent cannot stop or delete the conversation it is running in.
 
 Three tools let an agent act in your place in another conversation or in a
-workflow run, where what it does runs with that conversation's or run's
-agents and permissions rather than its own. No shipped bundle holds any of
-them, and a wildcard grant never gives them: grant each by name. In a
-session that reviews actions, each change is asked about first, even in a
-sandboxed turn.
+workflow run, where what it does runs with that conversation's or run's agents
+and permissions rather than its own. No shipped bundle holds any of them and a
+wildcard never grants them: see [Tools a wildcard leaves
+out](#tools-a-wildcard-leaves-out). In a session that reviews actions, each
+change is asked about first, even in a sandboxed turn.
 
 - `conversation_turn` sends a message to another conversation, and with
   `conversation`'s branching does what Edit and resend, Ask again and
@@ -214,88 +266,92 @@ record of the conversation acted in. The record of an answer to a workflow
 run, or of an answer remembered for a topic or everywhere, is kept even when
 the conversation it came from is deleted.
 
-`surface`, outside the bundle, lists and reads any conversation's
-surfaces and the surface library, and makes the changes the surface panel
-and the library make: create and rename a surface, write, move and remove
-its modules, leave, edit, resolve and delete notes, save a surface to the
-library and delete a library entry. A note it leaves or edits is recorded
-as that agent's.
+`surface` lists and reads any conversation's surfaces and the surface library,
+and makes the changes the surface panel and the library make: create and
+rename a surface, write, move and remove its modules, leave, edit, resolve and
+delete notes, save a surface to the library and delete a library entry. A note
+it leaves or edits is recorded as that agent's.
 
-`workflow`, outside the bundle, lists a topic's saved workflows and reads
-one with its script, so that an agent asked to change a workflow can start
-from what is saved; it saves changes with `workflow_save`. It also lists
-and reads workflow runs as Activity shows them, stops a run, and resumes
-an interrupted one. A Stop an agent asks for is recorded as that agent's,
-in its conversation.
+`workflow` lists a topic's saved workflows and reads one with its script, so
+that an agent asked to change a workflow can start from what is saved; it
+saves changes with `workflow_save`. It also lists and reads workflow runs as
+Activity shows them, stops a run, and resumes an interrupted one. A Stop an
+agent asks for is recorded as that agent's, in its conversation.
 
 A graph proposed with `turn_graph` that passes its checks serves at once,
 for every session; one that fails is recorded with the reason, and the
 revision before it goes on serving. No revision is edited or removed. See [The turn graph](interfaces-and-tooling.md#the-turn-graph).
 
-Each of `topic`, `conversation`, `conversation_turn`, `pending_question`,
-`surface`, `workflow`, `workflow_question`, `settings`, `skill`, `channel`,
-`turn_graph`, `secret`, `remembered_answer` and `recovery_export` makes its changes through the routes the screens call, so a
-change made by an agent is checked, applied and recorded as the same change
-made on the screen is, and the screen opened afterwards shows it.
+`plugin_settings` lists, reads and saves the settings sections installed
+plugins declare. For a section that varies by model, it can read or change the
+defaults or one model's override. A read-only session with this grant can list
+and read sections. Saving requires a session that allows changes. See [Reply
+controls and settings
+sections](interfaces-and-tooling.md#reply-controls-and-settings-sections).
 
-`plugin_settings`, outside the bundle, lists, reads and saves the settings
-sections installed plugins declare. For a section that varies by model, it
-can read or change the defaults or one model's override. A read-only
-session with this grant can list and read sections. Saving requires a session that allows changes.
-See [Reply controls and settings sections](interfaces-and-tooling.md#reply-controls-and-settings-sections).
+`plugin_package` lists the installed plugins, installs a package from a path
+on the gateway host, enables or disables a plugin, by default where the
+conversation is, and removes one. It also grants a plugin a secret the plugin
+asks for, or takes the grant away. It grants only a secret an agent stored
+with `secret`, whose value the agent gave or had generated; a secret you
+stored, one you have since given a value of your own, or one read from the
+gateway's environment or a file, is yours to grant on the Plugins page,
+because a plugin's code reads what it is granted and an agent can install the
+plugin it grants to. A plugin runs code outside the sandbox in every turn
+where it is enabled, so in a session that reviews actions the person is asked
+before each install, enablement or secret grant, even in a sandboxed turn. The
+question for an install or enablement says how the plugin runs, its grants,
+tools, hooks, placements and secrets. A disablement, a removal or taking a
+grant away is reviewed like any other action. See [Installing from a
+conversation](interfaces-and-tooling.md#installing-from-a-conversation).
 
-`plugin_package`, also outside the bundle, lists the installed plugins,
-installs a package from a path on the gateway host, enables or disables
-a plugin, by default where the conversation is, and removes one. It also
-grants a plugin a secret the plugin asks for, or takes the grant away. It
-grants only a secret an agent stored with `secret`, whose value the agent
-gave or had generated; a secret you stored, one you have since given a value
-of your own, or one read from the gateway's environment or a file, is
-yours to grant on the Plugins page, because a
-plugin's code reads what it is granted and an agent can install the plugin
-it grants to. A plugin runs code outside
-the sandbox in every turn where it is enabled, so in a session that reviews
-actions the person is asked before each install, enablement or secret
-grant, even in a sandboxed turn. The question for an install or enablement
-says how the plugin runs, its grants, tools, hooks, placements and secrets.
-A disablement, a removal or taking a grant away is reviewed like any other
-action. Its changes are
-recorded as plugin events against the session rather than in configuration
-history. See
-[Installing from a conversation](interfaces-and-tooling.md#installing-from-a-conversation).
+`secret` lists the secrets the gateway keeps, never with their values, and
+stores, rotates, revokes, restores and checks them. The secrets an agent
+stores are managed ones whose value it gives or has generated, owned by
+`agent`. No reading shows a value, to the agent or to you, so a generated
+value is used only through the secret: by a plugin granted it, or by a tool
+given its `secret://` reference. Registering a secret read from the gateway's
+environment or a file on its host, or changing where one is read from, stays
+yours. It can rotate a managed secret you stored by giving its new value, so
+it can put a new key you give it in place. A secret an agent stored becomes
+yours once you give it a new value. A wildcard grant excludes this tool,
+because a rotated or restored secret changes whose account a service is used
+on.
 
-`secret`, outside the bundle, lists the secrets the gateway keeps, never
-with their values, and stores, rotates, revokes, restores and checks them.
-The secrets an agent stores are managed ones whose value it gives or has
-generated, owned by `agent`. No reading shows a value, to the agent or to
-you, so a generated value is used only through the secret: by a plugin
-granted it, or by a tool given its `secret://` reference. Registering a
-secret read from the gateway's environment or a file on its host, or
-changing where one is read from, stays yours. It can rotate a managed secret you stored by giving its new
-value, so it can put a new key you give it in place. A secret an agent
-stored becomes yours once you give it a new value. Grant this tool by
-name: a wildcard grant excludes it, because a rotated or restored secret
-changes whose account a service is used on.
+`remembered_answer` lists the answers the installation remembers, as Settings
+→ Security shows them, and forgets one, so that what it allowed is asked about
+again. A forgotten answer is recorded as forgotten by you or by the agent, in
+the conversation it worked in.
 
-`remembered_answer`, outside the bundle, lists the answers the
-installation remembers, as Settings → Security shows them, and forgets
-one, so that what it allowed is asked about again. A forgotten answer is
-recorded as forgotten by you or by the agent, in the conversation it
-worked in.
-
-`recovery_export`, outside the bundle, captures a recovery export and
-lists those captured, as Settings → Recovery does, each by what it
-counts. An export carries the value of every stored secret, so no agent
-reads one: you download it from Settings → Recovery.
+`recovery_export` captures a recovery export and lists those captured, as
+Settings → Recovery does, each by what it counts. An export carries the value
+of every secret Swage stores itself, so no agent reads one: you download it
+from Settings → Recovery. A secret read from an environment variable or a file
+is in the export by where it is read from, without its value, so the machine
+you move to needs that variable or file too. The gateway keeps the last twenty
+exports in memory, until it restarts.
 
 None of these tools changes the permission preset of a conversation, the
 agent's own or any other. You switch it from the **Permissions** menu in
 the conversation. An agent granted `security_settings` can read the preset it
 runs under, and one asked to change it tells you where to.
 
-Applied changes appear in configuration history with the prior and new
-values and the session that made the change. Provider credentials are
-managed in Settings.
+### What is recorded
+
+Most changes made with these tools appear in **Activity** under **Record**,
+**Setting changes**, with the values before and after and the conversation
+that made them. Changes to the turn graph, secrets, plugins, surfaces and
+remembered answers, and what an agent does in your place, have records of
+their own kinds in the same audit trail.
+
+Branching a conversation, setting a branch aside, stopping a turn, resuming a
+workflow run, creating a surface and choosing the surfaces new sessions in a
+topic open with are in the audit trail too, but the record does not say whether
+you or an agent asked for them. Some changes have no record of their own,
+whether an agent or you make them: creating or deleting a topic, starting or
+deleting a conversation, attaching or archiving reference material, capturing a
+recovery export and restarting the gateway. For all of these, an agent's call
+is still in the record of its own turn.
 
 ## Effort
 
@@ -443,6 +499,7 @@ The resolution rules are:
 | Responses (OpenAI) | Same as Chat Completions | Same |
 | Google | Budget: ids starting `gemini-2.5-flash-lite` `512`–`24576` tokens, other ids starting `gemini-2.5-flash` `1`–`24576` tokens | Yes (those ids only; other Google models declare no control) |
 | Codex | `low`, `medium`, `high`, `xhigh` | No (GPT-5.x models only; others declare no control) |
+| Antigravity, Claude subscription | None of its own: the program's list of models says which levels each takes | No |
 | Plugin | None of its own: a plugin adapter's `models()` declares each model's control, as a listing does | — |
 
 A catalogue entry's `capabilities.effort` overrides both the listing's
@@ -459,7 +516,7 @@ switches it. On an OpenAI-compatible provider, a row that declares a
 switch and names no request field at all is not refused, and the model
 has no effort control until the provider's listing names the field; one
 that names its effort's fields but no switch field is refused. A plugin adapter's provider takes every shape, and a
-Codex provider named levels without `off`. A control the provider's listing
+Codex, Antigravity or Claude subscription provider named levels without `off`. A control the provider's listing
 declares is never refused this way: one the provider cannot carry gives
 the model no control.
 
@@ -488,18 +545,17 @@ cannot be selected for a new session. A shipped workflow's internal roles
 are not standalone agent definitions.
 
 After a reload, the new-session picker lists the default plus authored
-definitions visible in the selected scope. Topic sessions use their topic's
-definitions alongside global ones. Sessions without a topic use general-scope
-definitions alongside global ones. In either case, a definition in the
-selected scope hides a global definition with the same id.
-The `agent_id` field when creating a conversation selects
-the default or a visible authored definition; other choices are refused.
-The same rule governs every other place a caller names an agent to run: a
-delegation from a conversation, a delegate message sent to
-`POST /api/messages`, and a workflow's `agent()` call or held worker that
-names an agent. A name that is not an agent id, not visible in the scope, or
-the memory curator is refused before the agent's files are read. A workflow
-call that names no agent runs the workflow's own bare worker.
+definitions available in the chosen topic: the topic's own alongside the
+global ones, or in **General**, General's own alongside the global ones. A
+topic's own definition, or General's, hides a global definition with the same
+id. The `agent_id` field when creating a conversation selects the default or a
+visible authored definition; other choices are refused. The same rule governs
+every other place a caller names an agent to run: a delegation from a
+conversation, a delegate message sent to `POST /api/messages`, and a
+workflow's `agent()` call or held worker that names an agent. A name that is
+not an agent id, not visible in the scope, or the memory curator is refused
+before the agent's files are read. A workflow call that names no agent runs
+the workflow's own bare worker.
 
 ## Operator guidance (`AGENTS.md`)
 
@@ -590,7 +646,7 @@ reviewed and confined.
 A new session takes its scope's default: `permission_preset` in a topic's
 configuration over the install's, which can also be set under **Settings →
 Security**. The session keeps that preset when the default later changes.
-Switch a session from the **Preset** control in the conversation's session
+Switch a session from the **Permissions** menu in the conversation's session
 bar. A switch to unrestricted waits on a question, shown by the same card as
 every other question and to every client the conversation is open in, until
 you answer it; "don't ask again" is remembered like any other answer. Each
@@ -609,21 +665,51 @@ still refuses changes.
 
 ### Default grants
 
-A fresh configuration allows all tools (`allow: ["*"]`) but
-`security_settings`, `settings`, `channel`, `turn_graph`, `secret`,
-`conversation_turn`, `pending_question` and `workflow_question`, which a wildcard never grants:
-grant each by name or through a bundle that lists it. It denies none and
+A fresh configuration allows all tools (`allow: ["*"]`) but the eight [a
+wildcard leaves out](#tools-a-wildcard-leaves-out). It denies none and
 requires approval for none: inside the workspace, the sandbox and the preset
-decide what runs. A `require_approval` list adds a review to a granted tool
-— an attended session pauses each call until you approve or reject it. A
-Python program's own calls through the `swage` module meet the same review:
-a call that needs one asks its own question, apart from the answer given
-for the `python_execute` call. A turn nobody attends, or one that skips
-questions, reviews neither. This
-default is defined in `ToolPermissionConfig::default()`; a `require_approval`
-list in a global, topic or agent config file replaces it rather than adding
-to it. An agent definition's permission overlay narrows grants only; an
-explicit `require_approval` field is refused before saving.
+decide what runs. A `require_approval` list adds a review to a granted tool —
+an attended session pauses each call until you approve or reject it. A Python
+program's own calls through the `swage` module meet the same review: a call
+that needs one asks its own question, apart from the answer given for the
+`python_execute` call. A turn nobody attends, or one that skips questions,
+reviews neither. This default is defined in `ToolPermissionConfig::default()`;
+a `require_approval` list in a global, topic or agent config file replaces it
+rather than adding to it. An agent definition's permission overlay narrows
+grants only; an explicit `require_approval` field is refused before saving.
+
+### Tools a wildcard leaves out
+
+Eight tools can loosen what holds an agent back, act in your place or change
+the credentials your services use. `*` never grants one of them:
+
+- `security_settings`, `settings`, `channel` and `turn_graph`, which the
+  shipped `configuration` bundle lists;
+- `secret`, `conversation_turn`, `pending_question` and `workflow_question`,
+  which no shipped bundle lists.
+
+An allow list grants one by its own name, or by the name of a bundle that
+lists it. Two allow lists can apply to an agent, and it has the tool only
+where both of them grant it:
+
+1. The installation's, **Tool allow rules** under **Settings → Tools**. An
+   `allow` list under `[tools]` in a topic's or an agent's own `config.toml`
+   takes the place of this one there.
+2. The agent definition's, where the definition sets tool permissions.
+   A `*` in it does not count as naming the tool, and neither does a
+   definition that only denies tools.
+
+For example, to give an agent called Steward every tool `*` grants, and
+`settings` as well, put `*` and `settings` in **Tool allow rules**, and give
+Steward's definition `"allow": ["*", "settings"]`. With `settings` missing
+from either list, Steward is not offered the tool at all.
+
+A name in **Tool allow rules** also gives the tool to every agent whose
+definition sets no tool permissions of its own, the shipped **Assistant**
+among them. To give it to one agent alone, put the `allow` list in that
+agent's own `config.toml` instead (see [How the overlay
+works](#how-the-overlay-works) for where it is) and name the tool in its
+definition as well.
 
 ### Resolution order
 
@@ -652,11 +738,13 @@ tool is rejected at step 2 before the approval check at step 3 is reached.
 
 ### What happens when an agent restricts its allow list
 
-When an agent definition sets a narrow allow list — say
-`allow: ["knowledge_search", "knowledge_orient"]` — the overlay intersects
-it with the config's default `["*"]`. Since `*` on the config side defers to
-the overlay, the effective allow becomes just those two tools. Setting
-`allow: []` yields zero permitted tools — a fully locked-down agent.
+When an agent definition sets a narrow allow list — say `allow:
+["knowledge_search", "knowledge_orient"]` — the overlay intersects it with the
+config's default `["*"]`. Since `*` on the config side defers to the overlay,
+the effective allow becomes just those two tools. The [tools a wildcard leaves
+out](#tools-a-wildcard-leaves-out) are the exception: the config's `*` does
+not cover them. Setting `allow: []` yields zero permitted tools — a fully
+locked-down agent.
 
 ## Dispatch-bound grant intersection
 
@@ -883,8 +971,10 @@ local_sockets = ["/run/postgresql", "~/.colima/default/docker.sock"]
 ```
 
 A command has a `/tmp` of its own, so name a socket kept in the machine's
-`/tmp` itself, such as `/tmp/.s.PGSQL.5432`, or a folder beneath it: naming
-`/tmp` opens none.
+`/tmp` itself, such as `/tmp/.s.PGSQL.5432`, or a folder beneath it. Naming
+`/tmp` does not show a command the machine's `/tmp`; it only lets the command
+connect to sockets in a folder beneath `/tmp` that its turn can already see,
+such as a workspace or a `TMPDIR` kept there.
 
 What listens on a socket runs outside the sandbox, with its own reach. Naming
 Docker's (`/run/docker.sock`) lets a command start a container that can read
@@ -971,7 +1061,10 @@ another variable, name it in `environment_passthrough`, in the install's
 `config.toml`; the list is read once, when the gateway starts, and a
 topic's or an agent's `config.toml` that sets it fails to load. Every name on
 the list is passed as it stands, with no exception for credentials: naming a
-provider key or the secret store's key there hands it to every command.
+provider key or the secret store's key there hands it to every command. The
+programs of an Antigravity or Claude subscription provider are the exception:
+they are given none of the list, so that a key on it is never billed for a
+turn meant to run on your subscription.
 
 ```toml
 [sandbox]
@@ -1118,12 +1211,11 @@ folder's answer would not open, such as `~/.netrc`, is asked about by its
 own path. An agent you
 delegate to in a topic uses the answers given for that topic or everywhere.
 
-The question shows the arguments of the call you are deciding about. Where
-the call would type a stored secret, it also names the secret and the
-address of the page it would go into. The
-**Waiting on you** in **Activity** offers the same answers as the
-conversation. While a question waits you can still send messages, which
-queue for the next turn, and **Stop** the turn.
+The question shows the arguments of the call you are deciding about. Where the
+call would type a stored secret, it also names the secret and the address of
+the page it would go into. **Waiting on you** in **Activity** offers the same
+answers as the conversation. While a question waits you can still send
+messages, which queue for the next turn, and **Stop** the turn.
 
 A denial is never remembered. Every question, from the moment it is asked,
 every answer, and every remembered answer is in the audit trail.
@@ -1152,10 +1244,10 @@ confirmation of a switch to unrestricted belongs to the session, not a
 turn: it stays open across a restart unless its timer ran out meanwhile.
 
 Each kind of question can have a timer of its own, in a table named for the
-kind — `tool_call` (which also times questions about loading a skill or
-running its scripts), `location`, `site`, `unsandboxed` or `unrestricted`
-(the confirmation of a switch to the unrestricted preset). A field the table
-leaves out is taken from `[hitl]`:
+kind — `tool_call` (which also times questions about loading a skill, running
+its scripts, or typing a secret into a website), `location`, `site`,
+`unsandboxed` or `unrestricted` (the confirmation of a switch to the
+unrestricted preset). A field the table leaves out is taken from `[hitl]`:
 
 ```toml
 [hitl]
@@ -1252,12 +1344,13 @@ transcription_model = "whisper-1"   # sent to /audio/transcriptions
 speech_model = "tts-1"              # sent to /audio/speech
 ```
 
-Each key names a model id the provider serves for that audio task. When a
-capability is unavailable — because several providers could serve voice and
-none is named, the named provider is absent, its credentials are unavailable, its protocol has no audio API, or a model id is
-unset — `GET /api/voice/capabilities` reports it with an `unavailable_reason`
-naming what to address (see
-[Interfaces and tooling — Voice capabilities](interfaces-and-tooling.md#voice-capabilities)).
+The last two keys each name a model id the provider serves for that audio
+task. When a capability is unavailable — because several providers could serve
+voice and none is named, the named provider is absent, its credentials are
+unavailable, its protocol has no audio API, or a model id is unset — `GET
+/api/voice/capabilities` reports it with an `unavailable_reason` naming what
+to address (see [Interfaces and tooling — Voice
+capabilities](interfaces-and-tooling.md#voice-capabilities)).
 
 The provider and both ids can be edited in the web UI under
 **Settings → Voice**, which also states the prerequisite (a provider with
@@ -1333,28 +1426,33 @@ In the install's `config.toml`, restart the gateway after changing either
 key; in a topic's or an agent's `config.toml` the change applies from the next
 turn under that scope (see *When changes take effect*).
 
-The shipped locations are `context.assembly`, `context.working_norms`,
-`context.material_quoting` (how much reference material a turn quotes whole),
-`task.prompt`, `prompts.memory_curator`, `prompts.succession_summary` (the
-instruction a conversation summary is written under, selected when a
-session first needs a summary), `prompts.request_judge` (the judge's
-instruction), `turn.closing_account_request` (the request for a final
-account when the model's last round after tool rounds returns none),
-`turn.reasoning_replay_default` (how far earlier reasoning is sent back to
-a model that has no [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)
-setting of its own), `turn.short_replies_default` (whether a model with no
-`short_replies` setting of its own is asked for short replies),
-`turn.recent_result_images` (how many of the most recent
-[images in tool results](interfaces-and-tooling.md#images-in-tool-results)
-a model that reads images is sent as images, where no count is set),
-`browser.snapshot_priority` (what a browser snapshot
-too large for its limit keeps) and `prompts.delivered_material_frame` (the
-frame around material another conversation wrote, such as a delegated
-agent's result, when it reaches the model). Installed plugins add their
-own locations, named by what they share: `slot.<slot>`, `tools.<name>`,
-`providers.<name>`, `reply_controls.<name>`, `hooks.<point>.<function>` and
-`provider_wrappers.<name>` (see
-[plugins](interfaces-and-tooling.md#plugins)); the same `enabled` and
+The shipped locations:
+
+| Location | What it changes | Variants, the default first |
+|---|---|---|
+| `context.assembly` | How a turn's context is put together | The assembly `[context] assembly` names, then those in `[context] alternatives`: see [Alternatives](#alternatives) |
+| `context.working_norms` | The working-norms text a model is given | `authored-v1`, `family-fallback` |
+| `context.material_quoting` | How much reference material a turn quotes whole | `short-whole-v1` |
+| `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
+| `prompts.memory_curator` | The memory curator's instructions | `default` |
+| `prompts.succession_summary` | The instruction a conversation summary is written under, chosen when a session first needs one | `default` |
+| `prompts.request_judge` | The request judge's instruction | `default`, `reach-tiers` |
+| `prompts.delivered_material_frame` | The frame around material another conversation wrote, such as a delegated agent's result | `authored` |
+| `turn.closing_account_request` | The request for a final account when the model's last round after tool rounds returns none | `authored` |
+| `turn.reasoning_replay_default` | How far earlier reasoning is sent back to a model with no [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning) setting of its own | `provider_default` |
+| `turn.short_replies_default` | Whether a model with no [Short replies](interfaces-and-tooling.md#short-replies) setting of its own is asked for short replies | `model_default` |
+| `turn.recent_result_images` | How many of the newest [images in tool results](interfaces-and-tooling.md#images-in-tool-results) a model that reads images is sent as images, where `[tools] recent_result_images` is unset | `authored`, which sends three |
+| `browser.snapshot_priority` | What a browser snapshot too large for its limit keeps | `page-outline`, and `interactive` once the location has an entry of its own |
+
+A location with one variant always serves it, and forcing any other name is
+refused.
+
+Installed plugins add their own locations, named by what they share:
+`slot.<slot>`, `tools.<name>`, `providers.<name>`, `reply_controls.<name>`,
+`hooks.<point>.<function>` and `provider_wrappers.<name>` (see
+[plugins](interfaces-and-tooling.md#plugins)). Their variants are the names of
+the plugins that share the function and, for a slot, the filler the turn graph
+names. The same `enabled` and
 `forced_variant` keys control them.
 
 The request judge is configured at install scope. Set
@@ -1425,28 +1523,14 @@ which stay out. If the final composition ends up genuinely empty (every
 baseline element was declared omitted and the script added nothing else),
 the assembly also falls back to the default.
 
-For shipped locations outside `context.assembly`, the gateway determines
-which variants are available. `context.working_norms` offers `authored-v1`
-(the default) and `family-fallback`. `task.prompt` and
-`prompts.memory_curator` each have a single choice, `definition` and
-`default` respectively. `turn.reasoning_replay_default` has a single choice,
-`provider_default`, and a model's own setting always wins over it.
-`turn.short_replies_default` has a single choice, `model_default`, and a
-model's own setting always wins over it too. `turn.recent_result_images`
-has a single choice, `authored`, which sends three; it is drawn only for a
-model that reads images, and a count set as `recent_result_images` under
-`[tools]` always wins over it.
-
-`browser.snapshot_priority` offers `page-outline` (the default), which keeps
-a page's headings and navigation longest when a snapshot is cut down, and
-`interactive`, which gives them no special place: sections holding links or
-controls are kept longest, and headings or navigation without any are cut
-like prose. Both
-are drawn only once the location has an entry of its own under
-`[experimentation.locations]`; without one, every session uses
-`page-outline`. A session's choice is made the first time one of its
-snapshots from a page with an accessibility tree is too large for its
-limit; a page read as a flat list draws none.
+`browser.snapshot_priority` draws between its two variants only once the
+location has an entry of its own under `[experimentation.locations]`; without
+one, every session uses `page-outline`, which keeps a page's headings and
+navigation longest when a snapshot is cut down. `interactive` gives them no
+special place: sections holding links or controls are kept longest, and
+headings or navigation without any are cut like prose. A session's choice is
+made the first time one of its snapshots from a page with an accessibility tree
+is too large for its limit; a page read as a flat list draws none.
 
 ### Where selections are shown
 

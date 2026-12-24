@@ -78,6 +78,7 @@ swage-outbound-tls = { path = "../swage-outbound-tls", features = ["test-fixture
 swage-tool = { path = "../swage-tool", features = ["test-fixtures"] }
 swage-gateway = { path = ".", features = ["test-fixtures"] }
 swage-agent = { path = "../swage-agent", features = ["test-fixtures"] }
+swage-sandbox = { path = "../swage-sandbox", features = ["test-fixtures"] }
 swage-storage = { path = "../swage-storage", features = ["test-fixtures"] }
 swage-workflow = { path = "../swage-workflow", features = ["test-fixtures"] }
 swage-safety = { path = "../swage-safety" }

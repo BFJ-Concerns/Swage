@@ -136,16 +136,13 @@ async fn install_curator(state: &AppState, root: &std::path::Path, script: &str,
 }
 
 fn system_text(captured: &Captured) -> String {
-    captured
-        .lock()
-        .unwrap()
-        .first()
-        .expect("the curator's turn reached the model")
-        .messages
-        .iter()
-        .filter(|message| message.role() == Role::System)
-        .map(|message| message.text_content())
-        .collect()
+    crate::test_support::system_text(
+        captured
+            .lock()
+            .unwrap()
+            .first()
+            .expect("the curator's turn reached the model"),
+    )
 }
 
 async fn prompt_draws(storage: &SqliteStorage, session_id: Uuid) -> usize {

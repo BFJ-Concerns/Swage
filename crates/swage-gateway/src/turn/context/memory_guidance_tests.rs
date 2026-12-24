@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use swage_core::{CompletionRequest, Role};
+use swage_core::CompletionRequest;
 use tokio::sync::{Mutex, mpsc};
 
 use super::*;
@@ -24,13 +24,7 @@ fn memory_text_and_offer_of(
         .tool_definitions
         .iter()
         .any(|definition| definition["name"] == crate::tool::memory::MEMORY_READ_TOOL);
-    let memory = request
-        .messages
-        .iter()
-        .filter(|message| message.role() == Role::System)
-        .map(ChatMessage::text_content)
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let memory = crate::test_support::system_text(&request);
     assert!(memory.contains("## Memory index"), "{memory}");
     (memory, offered)
 }
