@@ -220,7 +220,7 @@ impl SnapshotExperiment {
         let registered: Vec<_> = crate::experimentation::only_once_configured(
             &self.config,
             SNAPSHOT_PRIORITY_LOCATION,
-            &SNAPSHOT_PRIORITIES,
+            SNAPSHOT_PRIORITIES,
         )
         .iter()
         .map(|(id, _)| *id)
