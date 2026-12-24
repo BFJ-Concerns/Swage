@@ -1257,7 +1257,7 @@ The request fields (`CreateSecretRequest` in `secret.rs`):
 |---|---|---|
 | `name` | Yes | Human-readable label |
 | `material_kind` | Yes | What the secret is — `"provider_key"` for provider credentials |
-| `owner_kind` | Yes | Who owns it — `"operator"`, `"harness"`, etc. |
+| `owner_kind` | Yes | Who owns it — `"operator"`, `"harness"`, etc. `"agent"` is the gateway's mark on a secret an agent stored, and is refused from anyone else with `validation_error` |
 | `backend_kind` | Yes | `"file"`, `"env"`, or `"managed"` |
 | `scope_kind` | Yes | Scope category — `"provider"`, `"plugin"`, `"site"`, `"global"`, etc. |
 | `scope_id` | For `site` | Scope within the category. For `site`, the site's address alone (`https://example.org`), stored as its origin; anything else is refused with `validation_error` |
@@ -1294,7 +1294,15 @@ API key inline in `value`:
 
 Replace the placeholder. The response's `reference` is used verbatim for
 `api_key_secret_ref`. Create echoes the submitted value in `revealed_value`;
-keep that response out of logs and reports.
+keep that response out of logs and reports. An agent's call is answered
+without it.
+
+`POST /api/secrets/{id}/rotate` (`RotateSecretRequest`: `value?`,
+`external_reference?`, `metadata?`) holds the secret to what creation
+checks (`validate_backing` in `secret.rs`) and changes nothing where it
+refuses. A `managed` secret needs a `value` that suits its `material_kind`;
+an `env` or `file` secret refuses a `value`, and keeps the
+`external_reference` and `metadata` the request leaves out.
 
 `POST /api/secrets/generate` (`GenerateSecretRequest`: `name`,
 `material_kind`, `owner_kind`, `scope_kind`, `scope_id?`, `length?`,

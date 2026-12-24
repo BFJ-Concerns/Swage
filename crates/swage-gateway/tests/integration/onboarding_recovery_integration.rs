@@ -319,8 +319,10 @@ async fn recovery_bundle_exports_and_imports_operator_state_into_fresh_instance(
         "{general_schedule}"
     );
 
-    let (export_status, export_body) = get_json(origin_addr, "/api/recovery/export").await;
+    let (export_status, mut export_body) = get_json(origin_addr, "/api/recovery/export").await;
     assert_eq!(export_status, StatusCode::OK);
+    // Whoever edits a bundle can write any owner in it.
+    export_body["secrets"][0]["owner_kind"] = json!("agent");
     let exported_general = export_body["schedules"]
         .as_array()
         .unwrap()
@@ -351,6 +353,19 @@ async fn recovery_bundle_exports_and_imports_operator_state_into_fresh_instance(
     )
     .await;
     assert_eq!(import_status, StatusCode::ACCEPTED, "{import_body:?}");
+
+    let (_, secrets_body) = get_json(destination_addr, "/api/secrets").await;
+    let owners: Vec<_> = secrets_body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|secret| &secret["owner_kind"])
+        .collect();
+    assert!(
+        owners.iter().any(|owner| **owner == "operator")
+            && !owners.iter().any(|owner| **owner == "agent"),
+        "no imported secret is taken for an agent's: {owners:?}"
+    );
 
     let (_, links_body) = get_json(destination_addr, "/api/onboarding/channels").await;
     assert_eq!(links_body["links"][0]["integration"], "dev_dm");

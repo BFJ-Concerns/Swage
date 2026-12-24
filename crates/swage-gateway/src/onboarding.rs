@@ -674,7 +674,13 @@ pub async fn import_gateway_recovery_bundle(
                 id: secret.id,
                 name: secret.name,
                 material_kind: secret.material_kind,
-                owner_kind: secret.owner_kind,
+                // A bundle is a file the person brings, so its word that a
+                // secret is an agent's is not the gateway's own.
+                owner_kind: if secret.owner_kind == crate::secret::AGENT_OWNER {
+                    crate::secret::PERSON_OWNER.into()
+                } else {
+                    secret.owner_kind
+                },
                 backend_kind: secret.backend_kind,
                 scope_kind: secret.scope_kind,
                 scope_id: secret.scope_id,

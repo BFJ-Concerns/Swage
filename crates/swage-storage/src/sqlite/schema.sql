@@ -878,6 +878,10 @@ CREATE TABLE secrets (
     id                 TEXT NOT NULL PRIMARY KEY,
     name               TEXT NOT NULL,
     material_kind      TEXT NOT NULL,
+    -- 'agent' says whose the value is: an agent gave it, or had it generated,
+    -- and no one else has given one since. The gateway writes it only for a
+    -- secret an agent's call stores. Any other owner is the label its creator
+    -- gave.
     owner_kind         TEXT NOT NULL,
     backend_kind       TEXT NOT NULL,
     scope_kind         TEXT NOT NULL,
@@ -1628,6 +1632,9 @@ CREATE TABLE plugin_secret_grants (
     revision      INTEGER NOT NULL,
     declared_name TEXT    NOT NULL,
     secret_id     TEXT    NOT NULL REFERENCES secrets(id),
+    -- Whether an agent made the grant. Such a grant is removed once the
+    -- secret stops being an agent's.
+    made_by_agent INTEGER NOT NULL CHECK (made_by_agent IN (0, 1)),
     PRIMARY KEY (plugin_name, revision, declared_name),
     FOREIGN KEY (plugin_name, revision) REFERENCES plugin_revisions(plugin_name, revision)
 );
