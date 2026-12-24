@@ -1,0 +1,319 @@
+//! What an agent may use, one named thing at a time.
+//!
+//! A [`Resource`] is one thing on one machine: a folder, a tool, a login, a
+//! setting. Everything about what an agent may use is said of one of these,
+//! and nothing keeps a second list of its own: what a run holds, what the
+//! person refused, what waits for their yes, what a call names beside it,
+//! what a refusal says was missing, and what the audit trail says was
+//! decided.
+//!
+//! It is named in one way for an agent and in the record: the text
+//! [`Resource`]'s `Display` writes and `FromStr` reads, such as
+//! `folder:/srv/notes`. A person is shown words made from the fields, which
+//! the client writes from the wire form.
+//!
+//! How a run stands towards one is a [`Standing`], worked out by
+//! `swage_tool::run_access::RunAccess` and nowhere else.
+//!
+//! A new kind of thing is:
+//!
+//! 1. a [`ResourceItem`] variant, with an arm in `Display`, in `FromStr`
+//!    and in [`ResourceItem::covers`];
+//! 2. the consumer that opens it to a run once it is held, and that asks
+//!    `RunAccess` before it does (for a folder, the sandbox policy and the
+//!    file tools);
+//! 3. its arm in the gateway's `TurnAccess::settle` (`turn/access.rs`),
+//!    which until then answers that it cannot be named;
+//! 4. an entry among what waits for a yes, where it does by default.
+
+use std::fmt;
+use std::path::Path;
+use std::str::FromStr;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use super::question::LocationAccess;
+
+/// One thing an agent could use, on the machine that has it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
+pub struct Resource {
+    /// The device that has it, by its registered id. Absent for the machine
+    /// the run works on, which is what an agent means when it names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub machine: Option<String>,
+    pub item: ResourceItem,
+}
+
+/// The kinds of thing an agent could use.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResourceItem {
+    /// A folder and everything in it, except the private places inside it,
+    /// each of which is a folder of its own to ask for.
+    Folder {
+        path: String,
+        access: LocationAccess,
+    },
+    /// A tool, by the name it is registered under.
+    Tool { name: String },
+    /// A stored login, by the name the person gave it.
+    Login { name: String },
+    /// Something a person can change in Swage.
+    Setting { name: String },
+    /// A site the browser opens, by its host name in lower case.
+    Site { host: String },
+    /// A service listening on this machine, by the path of its socket or of
+    /// a folder of sockets.
+    LocalService { path: String },
+    /// Administrator rights.
+    Administrator,
+    /// Running something where Swage's limits do not hold it.
+    Unconfined,
+}
+
+/// How a run stands towards one resource, freest first.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Standing {
+    /// The run has it.
+    Has,
+    /// The run has it as soon as it names it, with nobody asked.
+    CanTake,
+    /// It waits for the person's yes.
+    MustAsk,
+    /// The run cannot have it, and nobody is asked.
+    CannotHave,
+}
+
+/// Why a resource that was named is not open, where the standing alone does
+/// not say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusedBecause {
+    /// The person was asked and said no.
+    Declined,
+    /// The person was asked and the question ended with no answer.
+    Unanswered,
+    /// It waits for a yes and this run has nobody to put the question to.
+    NobodyToAsk,
+    /// There is no such thing on that machine.
+    NotFound,
+    /// Nothing opens this kind of thing to a run by its name, or not on the
+    /// machine named.
+    NotOffered,
+}
+
+/// One resource a call lacked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct LackedResource {
+    /// The resource's name, as a call names it.
+    pub name: String,
+    pub standing: Standing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub because: Option<RefusedBecause>,
+}
+
+/// What a call was refused, in the one form a refusal takes whichever tool
+/// ran into it: the whole of a call's error where nothing ran, and the
+/// `refused` field of a result where a command ran and was stopped at
+/// something.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct ResourceRefusal {
+    /// What the call lacked. Empty where a command was stopped by a limit of
+    /// Swage's and its own complaint does not say at what.
+    pub lacks: Vec<LackedResource>,
+    /// The names of what is open to the run now, of the kinds it lacked.
+    pub open: Vec<String>,
+    /// The call parameter that names more, where the tool takes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub name_in: Option<String>,
+}
+
+impl Resource {
+    /// `item` on the machine the run works on.
+    pub fn here(item: ResourceItem) -> Self {
+        Self {
+            machine: None,
+            item,
+        }
+    }
+
+    /// A folder on the machine the run works on.
+    pub fn folder(path: impl Into<String>, access: LocationAccess) -> Self {
+        Self::here(ResourceItem::Folder {
+            path: path.into(),
+            access,
+        })
+    }
+
+    /// Whether whoever has `self` has `asked`.
+    pub fn covers(&self, asked: &Self) -> bool {
+        self.machine == asked.machine && self.item.covers(&asked.item)
+    }
+}
+
+impl ResourceItem {
+    /// Whether whoever has `self` has `asked`, both on one machine. For
+    /// folders this is the paths and the access alone: what a private place
+    /// or a read-only workspace inside one withholds is
+    /// `swage_tool::filesystem_authority`'s to say.
+    fn covers(&self, asked: &Self) -> bool {
+        match (self, asked) {
+            (
+                Self::Folder { path, access },
+                Self::Folder {
+                    path: asked,
+                    access: asked_access,
+                },
+            ) => access.includes(*asked_access) && Path::new(asked).starts_with(path),
+            (Self::LocalService { path }, Self::LocalService { path: asked }) => {
+                Path::new(asked).starts_with(path)
+            }
+            (
+                Self::Folder { .. }
+                | Self::LocalService { .. }
+                | Self::Tool { .. }
+                | Self::Login { .. }
+                | Self::Setting { .. }
+                | Self::Site { .. }
+                | Self::Administrator
+                | Self::Unconfined,
+                _,
+            ) => self == asked,
+        }
+    }
+}
+
+/// `kind:which`, after `machine::` where it is another machine's. A folder
+/// is named for writing, which includes reading, unless it says
+/// `folder.read`.
+impl fmt::Display for Resource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(machine) = &self.machine {
+            write!(f, "{machine}::")?;
+        }
+        match &self.item {
+            ResourceItem::Folder {
+                path,
+                access: LocationAccess::Write,
+            } => write!(f, "folder:{path}"),
+            ResourceItem::Folder {
+                path,
+                access: LocationAccess::Read,
+            } => write!(f, "folder.read:{path}"),
+            ResourceItem::Tool { name } => write!(f, "tool:{name}"),
+            ResourceItem::Login { name } => write!(f, "login:{name}"),
+            ResourceItem::Setting { name } => write!(f, "setting:{name}"),
+            ResourceItem::Site { host } => write!(f, "site:{host}"),
+            ResourceItem::LocalService { path } => write!(f, "service:{path}"),
+            ResourceItem::Administrator => f.write_str("administrator"),
+            ResourceItem::Unconfined => f.write_str("unconfined"),
+        }
+    }
+}
+
+/// Text that names no resource.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "`{0}` names nothing: a name is its kind, a colon and which one, such as `folder:/srv/notes`"
+)]
+pub struct UnreadableName(pub String);
+
+impl FromStr for Resource {
+    type Err = UnreadableName;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let unreadable = || UnreadableName(text.to_owned());
+        // A path may hold `::` itself, but only after the colon of its kind.
+        let (machine, name) = match text.split_once("::") {
+            Some((machine, name)) if !machine.is_empty() && !machine.contains(':') => {
+                (Some(machine.to_owned()), name)
+            }
+            _ => (None, text),
+        };
+        let item = match name.split_once(':') {
+            None if name == "administrator" => ResourceItem::Administrator,
+            None if name == "unconfined" => ResourceItem::Unconfined,
+            Some((kind, which)) if !which.trim().is_empty() => {
+                let which = which.to_owned();
+                match kind {
+                    "folder" => ResourceItem::Folder {
+                        path: which,
+                        access: LocationAccess::Write,
+                    },
+                    "folder.read" => ResourceItem::Folder {
+                        path: which,
+                        access: LocationAccess::Read,
+                    },
+                    "tool" => ResourceItem::Tool { name: which },
+                    "login" => ResourceItem::Login { name: which },
+                    "setting" => ResourceItem::Setting { name: which },
+                    "site" => ResourceItem::Site {
+                        host: which.to_ascii_lowercase(),
+                    },
+                    "service" => ResourceItem::LocalService { path: which },
+                    _ => return Err(unreadable()),
+                }
+            }
+            _ => return Err(unreadable()),
+        };
+        Ok(Self { machine, item })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(name: &str) -> Resource {
+        name.parse().unwrap()
+    }
+
+    #[test]
+    fn a_name_reads_back_as_the_resource_it_was_written_from() {
+        for name in [
+            "folder:/srv/notes",
+            "folder.read:/srv/notes",
+            "folder:/srv/odd::name",
+            "desktop::folder:/srv/notes",
+            "tool:page_act",
+            "login:Example mail",
+            "setting:voice",
+            "site:example.org",
+            "service:/run/docker.sock",
+            "administrator",
+            "desktop::administrator",
+            "unconfined",
+        ] {
+            assert_eq!(named(name).to_string(), name);
+        }
+        for text in [
+            "",
+            "/srv/notes",
+            "folder:",
+            "file:/srv/notes",
+            "administrator:x",
+        ] {
+            assert!(text.parse::<Resource>().is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn having_one_thing_is_having_what_lies_inside_it_and_nothing_else() {
+        let notes = named("folder:/srv/notes");
+        assert!(notes.covers(&named("folder.read:/srv/notes/in")));
+        assert!(!notes.covers(&named("folder:/srv/notesbook")));
+        assert!(!named("folder.read:/srv/notes").covers(&notes));
+        assert!(!notes.covers(&named("desktop::folder:/srv/notes")));
+        assert!(!notes.covers(&named("service:/srv/notes")));
+        assert!(named("service:/run/app").covers(&named("service:/run/app/a.sock")));
+        assert!(!named("administrator").covers(&named("unconfined")));
+    }
+}

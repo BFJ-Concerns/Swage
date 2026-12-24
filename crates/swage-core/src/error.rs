@@ -343,6 +343,17 @@ pub enum ToolError {
         reason: Option<String>,
     },
 
+    /// The call named something the run does not have and did not get, and
+    /// none of it ran. The model reads the refusal in the form a result
+    /// carries one (`ResourceRefusal`).
+    #[error("tool {name} did not run: {}", lacked(refusal))]
+    ResourceRefused {
+        name: String,
+        /// Boxed for the same reason as [`ToolError::RequiresApproval`]'s
+        /// call.
+        refusal: Box<swage_protocol::client::resource::ResourceRefusal>,
+    },
+
     /// Tool requires human approval before it may execute.
     ///
     /// Returned by the permission check when an allowed tool also appears in
@@ -377,6 +388,15 @@ pub enum ToolError {
         /// variant does not widen every `Result<_, ToolError>` in the tree.
         request: Box<DelegationRequest>,
     },
+}
+
+fn lacked(refusal: &swage_protocol::client::resource::ResourceRefusal) -> String {
+    let names: Vec<_> = refusal
+        .lacks
+        .iter()
+        .map(|lacked| lacked.name.as_str())
+        .collect();
+    format!("it was not given {}", names.join(", "))
 }
 
 /// A call the dispatcher's approval gate paused, whole: what a person is
@@ -493,6 +513,7 @@ impl ToolError {
             | Self::RequiresLocationApproval { .. }
             | Self::RequiresDelegation { .. }
             | Self::Refused { .. }
+            | Self::ResourceRefused { .. }
             | Self::InvalidParameters { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
@@ -511,6 +532,7 @@ impl ToolError {
             | Self::RequiresLocationApproval { .. }
             | Self::RequiresDelegation { .. }
             | Self::Refused { .. }
+            | Self::ResourceRefused { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
             | Self::ExecutionUncertain { .. } => self,
@@ -526,6 +548,7 @@ impl ToolError {
             | Self::RequiresLocationApproval { .. }
             | Self::RequiresDelegation { .. }
             | Self::Refused { .. }
+            | Self::ResourceRefused { .. }
             | Self::AfterExecution { .. } => self,
             _ => Self::AfterExecution {
                 source: Box::new(self),

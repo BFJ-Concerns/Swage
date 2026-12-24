@@ -6,9 +6,9 @@ use super::sandbox_policy::{PolicySource, TurnSandbox};
 use super::{
     AgentConfig, AppState, Arc, GatewayExecutionStrategy, LeakDetector, Mutex, Path, PathBuf,
     RateLimitConfig, RateLimiter, Sandbox, SandboxedExecutor, ServerEvent, Tool, ToolDispatcher,
-    TrustedWorkspacePath, TrustedWorkspacePolicy, Uuid, WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY,
-    build_gateway_advertisement_filter, build_permission_config, mpsc,
-    worker_placement_metadata_present,
+    TrustedWorkspacePath, TrustedWorkspacePolicy, TurnAccess, Uuid,
+    WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY, build_gateway_advertisement_filter,
+    build_permission_config, mpsc, worker_placement_metadata_present,
 };
 use swage_provider::attribution::CompletionAttribution;
 
@@ -1402,6 +1402,30 @@ struct PolicyEnforcingTestSandbox {
 }
 
 #[cfg(test)]
+impl PolicyEnforcingTestSandbox {
+    /// Run a command under the policy's own mounts, without the agent
+    /// process a turn's real sandbox runs it through.
+    async fn shell(&self, command: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let bwrap = swage_sandbox::find_bwrap().map_err(|error| error.to_string())?;
+        let output = swage_sandbox::policy_command(&bwrap, &self.config, &[], &[], None)
+            .map_err(|error| error.to_string())?
+            .args(["--", "sh", "-c", command.as_str().unwrap_or_default()])
+            .output()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({
+            "output": format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            "success": output.status.success(),
+            "exit_code": output.status.code(),
+        }))
+    }
+}
+
+#[cfg(test)]
 #[async_trait::async_trait]
 impl Sandbox for PolicyEnforcingTestSandbox {
     async fn spawn_agent(&mut self) -> Result<(), swage_core::SandboxError> {
@@ -1435,6 +1459,7 @@ impl Sandbox for PolicyEnforcingTestSandbox {
                         .map_err(|error| error.to_string())
                 }
             }
+            ("shell", None) => self.shell(&params["command"]).await,
             _ => Err(format!("unsupported test sandbox tool {tool_name}")),
         };
         Ok(match result {
@@ -1680,6 +1705,18 @@ pub(crate) async fn build_gateway_dispatcher(
         turn_id,
         Some(agent_config.working_directory.clone()),
     )?;
+    // What the turn may use, for everything here that opens something to it.
+    let access = Arc::new(TurnAccess {
+        state: state.clone(),
+        config: config.clone(),
+        agent_config: agent_config.clone(),
+        session_metadata: session_metadata.cloned(),
+        topic_id,
+        active_workspace_attachment_id,
+        session_id,
+        handed_on: None,
+        taken: Default::default(),
+    });
     // The turn's sandbox, and the policy its commands run under: derived
     // from the record here and again whenever the record's grants change,
     // so each tool call runs under the policy a turn starting at that call
@@ -1689,14 +1726,8 @@ pub(crate) async fn build_gateway_dispatcher(
         // would otherwise sit in every future that builds a dispatcher.
         Box::pin(TurnSandbox::start(
             PolicySource {
+                access: Arc::clone(&access),
                 skill_files: skill_files.clone(),
-                state: state.clone(),
-                config: config.clone(),
-                agent_config: agent_config.clone(),
-                session_metadata: session_metadata.cloned(),
-                topic_id,
-                active_workspace_attachment_id,
-                session_id,
                 turn_id,
                 credentials: Arc::clone(&credentials),
             },
@@ -1768,6 +1799,7 @@ pub(crate) async fn build_gateway_dispatcher(
         .then(|| Arc::clone(&turn_sandbox) as Arc<dyn super::GrantedReach>);
     let environment = Arc::new(DispatcherEnvironment {
         skill_files,
+        access,
         call_policy,
         state: state.clone(),
         plugin_completion_config: Arc::new(config.clone()),
@@ -1903,6 +1935,7 @@ impl DelegatedTools {
 
 struct DispatcherEnvironment {
     skill_files: crate::skill::TurnSkillFiles,
+    access: Arc<TurnAccess>,
     call_policy: swage_tool::session_policy::TurnCallPolicy,
     state: AppState,
     plugin_completion_config: Arc<swage_config::ResolvedConfig>,
@@ -1940,6 +1973,7 @@ impl DispatcherEnvironment {
                 Some(state.clone()),
             )
             .with_skill_files(self.skill_files.clone())
+            .with_access(Arc::clone(&self.access))
             .with_plugin_completion_config(Arc::clone(&self.plugin_completion_config))
             .with_admission(admission.clone())
             .with_call_policy(call_policy)
@@ -3021,14 +3055,18 @@ mod tests {
         )
         .unwrap();
         PolicySource {
+            access: Arc::new(TurnAccess {
+                state: state.clone(),
+                config,
+                agent_config,
+                session_metadata: None,
+                topic_id: None,
+                active_workspace_attachment_id: None,
+                session_id: None,
+                handed_on: None,
+                taken: Default::default(),
+            }),
             skill_files: Default::default(),
-            state: state.clone(),
-            config,
-            agent_config,
-            session_metadata: None,
-            topic_id: None,
-            active_workspace_attachment_id: None,
-            session_id: None,
             turn_id: None,
             credentials,
         }

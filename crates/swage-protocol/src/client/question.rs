@@ -28,6 +28,17 @@
 //! in `kind`, `offered_scopes` and `covers`. The stored answers, the event,
 //! the decision route and the card take it from there.
 //!
+//! What an agent asks to use is a [`Resource`], and
+//! [`QuestionSubject::for_resource`] is the one way from it to a question. A
+//! folder, a tool and a site keep the subjects they have always had, so the
+//! answers remembered under those go on allowing them; every other kind is
+//! asked about as [`QuestionSubject::Resource`].
+//!
+//! A new answer to "for whom" is an [`AnswerScope`] and a [`RememberedFor`]
+//! variant of the same name, the field of [`QuestionPlace`] that says which
+//! one a question is asked in, and a nullable column of its own in the
+//! store's `remembered_answers`.
+//!
 //! Only an allowing answer is remembered. A refusal settles the one
 //! question it was given to.
 
@@ -37,6 +48,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
+
+use super::resource::{Resource, ResourceItem};
 
 /// The execution waiting for the person's decision. Only a turn-owned
 /// question can suspend a model turn.
@@ -121,6 +134,9 @@ pub enum QuestionSubject {
         /// such as `https://example.org`.
         site: String,
     },
+    /// Using a named thing of a kind with no subject of its own above
+    /// ([`QuestionSubject::for_resource`]).
+    Resource { resource: Resource },
     /// Running the turn's commands without the sandbox.
     Unsandboxed,
     /// Switching a session to the unrestricted preset, where it asks
@@ -400,11 +416,50 @@ pub struct RememberedAnswerListResponse {
 }
 
 impl QuestionSubject {
+    /// The question whether an agent may use `resource`.
+    pub fn for_resource(resource: &Resource) -> Self {
+        let Resource { machine, item } = resource;
+        match (machine, item) {
+            (None, ResourceItem::Folder { path, access }) => Self::Location {
+                path: path.clone(),
+                access: *access,
+            },
+            (None, ResourceItem::Tool { name }) => Self::ToolCall {
+                tool: name.clone(),
+                action: None,
+            },
+            (None, ResourceItem::Site { host }) => Self::Site { host: host.clone() },
+            _ => Self::Resource {
+                resource: resource.clone(),
+            },
+        }
+    }
+
+    /// What an answer allowing this lets an agent use: what
+    /// [`Self::for_resource`] makes this question from. `None` where the
+    /// answer allows one act and no named thing.
+    pub fn resource(&self) -> Option<Resource> {
+        match self {
+            Self::Location { path, access } => Some(Resource::folder(path, *access)),
+            Self::ToolCall { tool, action: None } => {
+                Some(Resource::here(ResourceItem::Tool { name: tool.clone() }))
+            }
+            Self::Site { host } => Some(Resource::here(ResourceItem::Site { host: host.clone() })),
+            Self::Resource { resource } => Some(resource.clone()),
+            Self::ToolCall { .. }
+            | Self::Skill { .. }
+            | Self::Secret { .. }
+            | Self::Unsandboxed
+            | Self::Unrestricted => None,
+        }
+    }
+
     pub fn kind(&self) -> QuestionKind {
         match self {
-            Self::ToolCall { .. } | Self::Skill { .. } | Self::Secret { .. } => {
-                QuestionKind::ToolCall
-            }
+            Self::ToolCall { .. }
+            | Self::Skill { .. }
+            | Self::Secret { .. }
+            | Self::Resource { .. } => QuestionKind::ToolCall,
             Self::Location { .. } => QuestionKind::Location,
             Self::Site { .. } => QuestionKind::Site,
             Self::Unsandboxed => QuestionKind::Unsandboxed,
@@ -421,7 +476,8 @@ impl QuestionSubject {
             Self::ToolCall { .. }
             | Self::Skill { .. }
             | Self::Location { .. }
-            | Self::Secret { .. } => &[
+            | Self::Secret { .. }
+            | Self::Resource { .. } => &[
                 AnswerScope::Once,
                 AnswerScope::Session,
                 AnswerScope::Topic,
@@ -475,6 +531,9 @@ impl QuestionSubject {
             (Self::Skill { .. }, Self::Skill { .. }) => self == asked,
             (Self::Secret { .. }, Self::Secret { .. }) => self == asked,
             (Self::Site { host }, Self::Site { host: asked }) => host == asked,
+            (Self::Resource { resource }, Self::Resource { resource: asked }) => {
+                resource.covers(asked)
+            }
             (Self::Unsandboxed, Self::Unsandboxed) => true,
             (Self::Unrestricted, Self::Unrestricted) => true,
             (
@@ -483,6 +542,7 @@ impl QuestionSubject {
                 | Self::Location { .. }
                 | Self::Site { .. }
                 | Self::Secret { .. }
+                | Self::Resource { .. }
                 | Self::Unsandboxed
                 | Self::Unrestricted,
                 _,
@@ -565,6 +625,9 @@ mod tests {
             secret(1, "https://example.org"),
             secret(1, "http://example.org"),
             secret(2, "https://example.org"),
+            QuestionSubject::Resource {
+                resource: Resource::here(ResourceItem::Administrator),
+            },
             QuestionSubject::Unsandboxed,
             QuestionSubject::Unrestricted,
         ];
@@ -577,6 +640,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_question_about_a_resource_names_that_resource() {
+        for name in [
+            "folder.read:/srv/data",
+            "tool:shell",
+            "site:example.org",
+            "login:Example mail",
+            "administrator",
+            "desktop::folder:/srv/data",
+        ] {
+            let resource: Resource = name.parse().unwrap();
+            assert_eq!(
+                QuestionSubject::for_resource(&resource).resource(),
+                Some(resource)
+            );
+        }
+        // The subject the answers remembered before resources had names use.
+        assert_eq!(
+            QuestionSubject::for_resource(&"folder:/srv/data".parse().unwrap()),
+            location("/srv/data", LocationAccess::Write)
+        );
     }
 
     #[test]
