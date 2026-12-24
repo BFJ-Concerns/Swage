@@ -11,4 +11,16 @@ input_price_per_mtok: number,
 /**
  * Price of a million output tokens, in microcents.
  */
-output_price_per_mtok: number, };
+output_price_per_mtok: number,
+/**
+ * Price of a million input tokens the provider read from its prompt cache, in microcents. Left out, input the cache served is priced as any other input.
+ */
+cache_read_price_per_mtok: number | null,
+/**
+ * Price of a million input tokens the provider wrote to its prompt cache, in microcents. Left out, input written to the cache is priced as any other input.
+ */
+cache_write_price_per_mtok: number | null,
+/**
+ * Price of a million input tokens the provider wrote to its prompt cache for the longer of the two lifetimes it sells, in microcents. Left out, such a write is priced as any other write to the cache.
+ */
+cache_write_long_price_per_mtok: number | null, };

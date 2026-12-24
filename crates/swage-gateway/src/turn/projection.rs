@@ -607,6 +607,7 @@ pub(super) async fn project_agent_events<T>(
                 incomplete_account,
                 input_tokens,
                 output_tokens,
+                cached_input,
                 structured_output,
                 ..
             } => {
@@ -619,9 +620,16 @@ pub(super) async fn project_agent_events<T>(
                 )
                 .await;
                 // Estimate cost only when both token counts were reported.
+                // Input the provider's prompt cache served or wrote is
+                // priced at the model's cache prices where it has them.
                 let cost_microcents =
                     input_tokens.zip(output_tokens).and_then(|(input, output)| {
-                        pricing_config.compute_cost(model_name, input, output)
+                        pricing_config.compute_cost_with_cache(
+                            model_name,
+                            input,
+                            output,
+                            cached_input,
+                        )
                     });
                 let input_unavailable_reason = input_tokens
                     .is_none()

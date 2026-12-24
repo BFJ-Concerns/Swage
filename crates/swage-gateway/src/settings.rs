@@ -5647,6 +5647,7 @@ mod tests {
                 swage_config::ModelPricing {
                     input_price_per_mtok: 10,
                     output_price_per_mtok: 25,
+                    ..Default::default()
                 },
             )]
             .into_iter()

@@ -940,6 +940,9 @@ async fn run_model(
         turn_id,
         input_tokens: usage_complete.then_some(input_tokens),
         output_tokens: usage_complete.then_some(output_tokens),
+        // Codex reports what its cache served to the record of prompt-cache
+        // use; the turn's cost prices none of it apart.
+        cached_input: Default::default(),
         tool_calls_count: tool_count,
         structured_output: structured_output.clone(),
     });

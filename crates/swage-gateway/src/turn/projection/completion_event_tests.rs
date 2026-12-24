@@ -212,6 +212,7 @@ async fn process_turn_logs_token_usage_at_completion() {
                 swage_config::model::ModelPricing {
                     input_price_per_mtok: 2_000_000,
                     output_price_per_mtok: 4_000_000,
+                    ..Default::default()
                 },
             );
             let config = with_mock_provider_entries(config);
