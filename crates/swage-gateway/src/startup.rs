@@ -1054,6 +1054,16 @@ pub(crate) fn voice_route(
     )
 }
 
+/// Who chose the address speech requests are sent to, which decides where
+/// they may lead; `None` where no provider serves voice.
+pub(crate) fn voice_endpoint_chosen_by(
+    config: &swage_config::ResolvedConfig,
+) -> Option<swage_config::EndpointChosenBy> {
+    voice_provider(config)
+        .ok()
+        .map(|(provider_id, provider)| config.provider_endpoint_chosen_by(provider_id, provider))
+}
+
 /// Whether `protocol` speaks OpenAI's audio API.
 fn serves_audio(protocol: &swage_config::Protocol) -> bool {
     matches!(

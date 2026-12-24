@@ -162,7 +162,7 @@ impl TurnGraphService {
     /// The graph as it stands: the active revision, every one recorded, the
     /// placements serving packages declare and the graph they compose.
     pub async fn list(&self) -> Result<TurnGraphResponse, TurnGraphError> {
-        let composition = self.composition().await;
+        let composition = self.composition_as_read().await;
         Ok(TurnGraphResponse {
             active: composition.graph.revision,
             revisions: self

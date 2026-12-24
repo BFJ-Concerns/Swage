@@ -2054,34 +2054,44 @@
       "CreateSecretRequest": {
         "properties": {
           "backend_kind": {
+            "description": "Where the value lives: `managed`, kept by the gateway, which needs\n`value`; or `env` or `file`, read from the gateway's environment or a\nfile on its host, which needs `external_reference`. An agent stores\nonly a `managed` secret.",
             "type": "string"
           },
           "external_reference": {
+            "description": "The environment variable's name for `env`, or the file's path for\n`file`.",
             "type": [
               "string",
               "null"
             ]
           },
           "material_kind": {
+            "description": "What the credential is: `token`, `password`, `totp_secret`, `ssh_key`,\n`provider_key`, `channel_token`, `device_credential`, `plugin_secret`,\nor a name of your own for another kind. The kinds from `provider_key`\non are ones Swage uses itself and enters on no website.",
             "type": "string"
           },
-          "metadata": true,
+          "metadata": {
+            "description": "Notes kept with the secret and shown with it. For `file`, a\n`json_pointer` here names the JSON field of the file to read."
+          },
           "name": {
+            "description": "What the secret is listed as.",
             "type": "string"
           },
           "owner_kind": {
+            "description": "Whose the secret is. An agent stores one only as `agent`, and may\ngrant only such a secret to a plugin; `operator` is the person's own.",
             "type": "string"
           },
           "scope_id": {
+            "description": "The plugin or provider the scope names, or for `site` the website's\naddress alone, such as `https://example.org`. Left out for `global`.",
             "type": [
               "string",
               "null"
             ]
           },
           "scope_kind": {
+            "description": "What may use the secret: `global` for anything in the installation,\n`plugin` or `provider` for the one `scope_id` names, or `site` for the\none website it may be entered on.",
             "type": "string"
           },
           "value": {
+            "description": "The value to keep, for a `managed` secret.",
             "type": [
               "string",
               "null"
@@ -3606,22 +3616,29 @@
             ]
           },
           "material_kind": {
+            "description": "What the credential is, which decides the form of the value: `token`,\n`provider_key`, `channel_token`, `device_credential`, `plugin_secret`,\n`password` or `totp_secret`. No other kind can be generated.",
             "type": "string"
           },
-          "metadata": true,
+          "metadata": {
+            "description": "Notes kept with the secret and shown with it."
+          },
           "name": {
+            "description": "What the secret is listed as.",
             "type": "string"
           },
           "owner_kind": {
+            "description": "Whose the secret is. An agent stores one only as `agent`, and may\ngrant only such a secret to a plugin; `operator` is the person's own.",
             "type": "string"
           },
           "scope_id": {
+            "description": "The plugin or provider the scope names, or for `site` the website's\naddress alone, such as `https://example.org`. Left out for `global`.",
             "type": [
               "string",
               "null"
             ]
           },
           "scope_kind": {
+            "description": "What may use the secret: `global` for anything in the installation,\n`plugin` or `provider` for the one `scope_id` names, or `site` for the\none website it may be entered on.",
             "type": "string"
           }
         },
@@ -8311,13 +8328,17 @@
       "RotateSecretRequest": {
         "properties": {
           "external_reference": {
+            "description": "Where an `env` or `file` secret is read from now on. An agent cannot\nchange it.",
             "type": [
               "string",
               "null"
             ]
           },
-          "metadata": true,
+          "metadata": {
+            "description": "Replaces the notes kept with the secret; left out, they stay."
+          },
           "value": {
+            "description": "The new value, for a `managed` secret.",
             "type": [
               "string",
               "null"
@@ -11246,7 +11267,7 @@
       },
       "SettingsChangeRequest": {
         "additionalProperties": false,
-        "description": "A change to the install's Settings, naming only what it changes.\n\n`change` is a JSON merge patch (RFC 7396) over the document as a save\ntakes it. That reads as `get_settings` answers, but for what the reading\nreports and a save cannot set: `listed_model_counts`,\n`model_effort_choices`, `sandbox`, `restart_required`, `can_restart`, a\nprovider's `has_credential`, and the security checks, which are changed\nthrough their own routes. A field given a value\ntakes it; an object is merged into the object it names, so\n`{\"sessions\": {\"archive_after_days\": 30}}` changes that one setting and\nkeeps the rest of its section, and `{\"generation_presets\": {\"careful\":\n{\"temperature\": 0.2}}}` adds or changes one preset; `null` removes an\nentry from a map, such as a preset or a provider, or clears a setting\nthat can be unset. A list is replaced whole. Everything the change does\nnot name stays as it stands, read when the change is applied, so a\nchange made meanwhile by someone else is kept. The changed document is\nchecked, saved and applied as a save of the whole is.",
+        "description": "A change to the install's Settings, naming only what it changes.\n\n`change` is a JSON merge patch (RFC 7396) over the document as a save\ntakes it. That reads as `get_settings` answers, but for what the reading\nreports and a save cannot set: `revision`, `listed_model_counts`,\n`model_effort_choices`, `agent_set_addresses`, `restart_required`,\n`can_restart`, a provider's `has_credential`, a model's `listed`,\n`missing_from_listing` and `from_listing`, and `sandbox` and the security\nchecks, which are changed through their own routes. Naming one to set it,\nor a name that is no setting, is refused. A field given a value takes it;\nan object is merged into the object it names, so\n`{\"sessions\": {\"archive_after_days\": 30}}` changes that one setting and\nkeeps the rest of its section, and `{\"generation_presets\": {\"careful\":\n{\"temperature\": 0.2}}}` adds or changes one preset; `null` removes an\nentry from a map, such as a preset or a provider, or clears a setting\nthat can be unset. Where a setting is one of several choices, naming\nanother choice replaces the first: `{\"context\": {\"compaction_threshold\":\n{\"tokens\": 90000}}}` leaves nothing of a threshold in messages. A list is\nreplaced whole. Everything the change does\nnot name stays as it stands, read when the change is applied, so a\nchange made meanwhile by someone else is kept. The changed document is\nchecked, saved and applied as a save of the whole is.",
         "properties": {
           "change": {
             "additionalProperties": true,
@@ -11485,6 +11506,14 @@
       },
       "SkillItem": {
         "properties": {
+          "agents": {
+            "default": [],
+            "description": "The agents whose own directories hold the skill, where nothing\nelse in the scope does: it is offered to them alone. Empty for any\nother skill.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "always_active": {
             "type": "boolean"
           },
@@ -11547,6 +11576,11 @@
               "string",
               "null"
             ]
+          },
+          "every_agent": {
+            "default": false,
+            "description": "Include as well each skill that only an agent's own directory in the\nscope holds, naming those agents in its `agents`.",
+            "type": "boolean"
           },
           "topic_id": {
             "description": "The topic whose hierarchy to resolve skills against; absent resolves\nthe general scope.",
@@ -19069,7 +19103,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "List governed secrets without revealing values."
+        "summary": "List the stored secrets, each with what it is, whose, what may use it and its status, and never its value."
       },
       "post": {
         "operationId": "create_secret",
@@ -19099,7 +19133,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Create a governed secret."
+        "summary": "Store a secret, whose value the gateway keeps or reads from its environment or a file on its host."
       }
     },
     "/api/secrets/generate": {
@@ -19163,7 +19197,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Read a governed secret without revealing its value."
+        "summary": "Read one stored secret as the listing shows it, never its value."
       }
     },
     "/api/secrets/{id}/restore": {
@@ -19195,7 +19229,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Restore a revoked secret."
+        "summary": "Let whatever uses a revoked secret read it again."
       }
     },
     "/api/secrets/{id}/revoke": {
@@ -19227,7 +19261,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Revoke a governed secret."
+        "summary": "Stop everything that uses a secret from reading it, until it is restored."
       }
     },
     "/api/secrets/{id}/rotate": {
@@ -19269,7 +19303,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Rotate a governed secret."
+        "summary": "Replace a stored secret's value, or where an environment or file secret is read from; whatever uses the secret reads the new value from then on."
       }
     },
     "/api/secrets/{id}/validate": {
@@ -19301,7 +19335,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Resolve and validate a governed secret."
+        "summary": "Report whether a secret can be read and its value suits its kind."
       }
     },
     "/api/sessions": {
@@ -19866,6 +19900,14 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "every_agent",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

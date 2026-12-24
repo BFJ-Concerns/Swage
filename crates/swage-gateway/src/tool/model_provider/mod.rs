@@ -973,12 +973,54 @@ mod tests {
         );
     }
 
+    /// The description lists by name the protocols that carry no images and
+    /// send no reasoning back, which has to be all of them.
+    #[test]
+    fn every_protocol_that_carries_no_images_or_reasoning_is_named() {
+        use swage_config::Protocol;
+
+        let parameters = definition::parameters();
+        let told = [
+            definition::DESCRIPTION,
+            parameters["properties"]["reasoning_replay"]["description"]
+                .as_str()
+                .unwrap(),
+            parameters["properties"]["reads_images"]["description"]
+                .as_str()
+                .unwrap(),
+        ];
+        for protocol in [
+            Protocol::OpenAi,
+            Protocol::OpenAiResponses,
+            Protocol::Anthropic,
+            Protocol::Google,
+            Protocol::OpenRouter,
+            Protocol::Codex,
+            Protocol::Antigravity,
+            Protocol::ClaudeSubscription,
+            Protocol::Plugin,
+        ] {
+            assert_eq!(
+                protocol.carries_images(),
+                protocol.supports_reasoning_replay(),
+                "{protocol:?}: the description names one list for both"
+            );
+            if !protocol.carries_images() {
+                let name = serde_json::to_value(&protocol).unwrap();
+                let name = format!("`{}`", name.as_str().unwrap());
+                assert!(told.iter().all(|text| text.contains(&name)), "{name}");
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn earlier_reasoning_updates_are_refused_for_plugin_and_codex_providers() {
+    async fn earlier_reasoning_updates_are_refused_where_none_can_be_sent_back() {
         let (context, state, _session_id, _home) = configured_session().await;
         for protocol in [
             swage_config::Protocol::Plugin,
             swage_config::Protocol::Codex,
+            swage_config::Protocol::Antigravity,
+            swage_config::Protocol::ClaudeSubscription,
         ] {
             let mut config = state.active_config();
             config.providers.entries.get_mut("local").unwrap().protocol = protocol;

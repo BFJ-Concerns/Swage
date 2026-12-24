@@ -14,6 +14,17 @@ use crate::error::ApiError;
 /// connection, the evidence read and the wrapper's decision too.
 const LISTING_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// A listing the provider's endpoint was asked for and did not give. It is
+/// the call's failure and no fault of the settings asked under: whoever
+/// asked is told that the request was made, where a listing refused before
+/// it was sent is told as a refusal ([`ApiError::validation`]).
+pub(super) fn listing_failure(message: impl Into<String>) -> ApiError {
+    ApiError::new(
+        swage_protocol::client::error::ErrorCode::ProviderError,
+        message,
+    )
+}
+
 /// Where a listing goes and what stands around it.
 pub(super) struct ListingCall {
     provider_id: String,
@@ -116,21 +127,24 @@ impl ListingCall {
         );
         let response = tokio::time::timeout_at(self.deadline, Box::pin(sending))
             .await
-            .map_err(|_| ApiError::validation(self.out_of_time()))?
+            .map_err(|_| listing_failure(self.out_of_time()))?
             .map_err(|error| match error {
-                SendError::Stopped(stopped) | SendError::ReplyStopped(stopped) => {
-                    self.stopped(&stopped.reason)
-                }
-                SendError::Redirect { status, .. } => ApiError::validation(format!(
+                SendError::Stopped(stopped) => ApiError::validation(self.stopped(&stopped.reason)),
+                SendError::ReplyStopped(stopped) => listing_failure(self.stopped(&stopped.reason)),
+                SendError::Redirect { status, .. } => listing_failure(format!(
                     "model discovery at {} returned a redirect (HTTP {status})",
                     self.endpoint
                 )),
-                SendError::Withdrawn { .. } => ApiError::validation(format!(
+                SendError::Withdrawn { sent: true, .. } => listing_failure(format!(
+                    "model discovery at {} was withdrawn while it was in flight",
+                    self.endpoint
+                )),
+                SendError::Withdrawn { sent: false, .. } => ApiError::validation(format!(
                     "model discovery at {} was withdrawn before it was sent",
                     self.endpoint
                 )),
                 SendError::Transport(error) => self.failed(error),
-                SendError::Connection(error) => ApiError::validation(format!(
+                SendError::Connection(error) => listing_failure(format!(
                     "model discovery at {} failed: {}",
                     self.endpoint,
                     error.without_url()
@@ -193,13 +207,13 @@ impl ListingCall {
         let mut source = std::error::Error::source(&error);
         while let Some(cause) = source {
             if let Some(OutOfTime(why)) = cause.downcast_ref::<OutOfTime>() {
-                return ApiError::validation(why.clone());
+                return listing_failure(why.clone());
             }
             source = cause.source();
         }
         match stopped_in(&error) {
-            Some(stopped) => self.stopped(&stopped.reason),
-            None => ApiError::validation(format!(
+            Some(stopped) => listing_failure(self.stopped(&stopped.reason)),
+            None => listing_failure(format!(
                 "model discovery at {} answered with an unreadable listing: {}",
                 self.endpoint,
                 error.without_url()
@@ -214,27 +228,24 @@ impl ListingCall {
         if swage_provider::http::reply_is_wrapped(&response)
             && let Err(stopped) = swage_provider::http::failure_text(response, &self.address).await
         {
-            return self.stopped(&stopped.reason);
+            return listing_failure(self.stopped(&stopped.reason));
         }
-        ApiError::validation(format!(
+        listing_failure(format!(
             "model discovery at {} returned HTTP {status}",
             self.endpoint
         ))
     }
 
     fn failed(&self, error: reqwest::Error) -> ApiError {
-        ApiError::validation(format!(
+        listing_failure(format!(
             "model discovery at {} failed: {}",
             self.endpoint,
             error.without_url()
         ))
     }
 
-    fn stopped(&self, reason: &str) -> ApiError {
-        ApiError::validation(format!(
-            "model discovery at {} was stopped: {reason}",
-            self.endpoint
-        ))
+    fn stopped(&self, reason: &str) -> String {
+        format!("model discovery at {} was stopped: {reason}", self.endpoint)
     }
 }
 

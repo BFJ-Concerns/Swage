@@ -235,4 +235,37 @@ mod tests {
             }
         }
     }
+
+    /// The line an operation has in the description names what its `path`
+    /// and `query` take, so neither has to be guessed or asked for.
+    #[test]
+    fn an_operations_line_names_the_values_it_takes() {
+        let manifest = routes();
+        for resource in RESOURCES {
+            let tool = ResourceTool::new(resource, &manifest);
+            for route in &tool.operations {
+                let start = format!("- `{}`", route.operation_id);
+                let line = tool
+                    .description()
+                    .lines()
+                    .find(|line| line.starts_with(&start))
+                    .expect("a line for the operation");
+                let path = route.path_parameters.iter().map(|given| given.name);
+                let query = route.query_parameters.iter().map(|given| &*given.name);
+                for (part, names) in [
+                    ("Path: ", path.collect::<Vec<_>>()),
+                    ("Query: ", query.collect()),
+                ] {
+                    let listed = line.split(part).nth(1).unwrap_or_default();
+                    let listed = listed.split('.').next().unwrap_or_default();
+                    for name in names {
+                        assert!(
+                            listed.contains(&format!("`{name}`")),
+                            "{part}{name}: {line}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

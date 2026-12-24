@@ -5,8 +5,9 @@
 //!
 //! An install may enable the plugin in the same act, so a package is put to
 //! use without a second step. Every summary returned carries the turn-graph
-//! placements the package declares with what became of each, read from the
-//! composition the turn graph serves after the change.
+//! placements the package declares with what became of each: after a change,
+//! from the composition the turn graph then serves; in the list, from what
+//! that composition would be now, and listing records nothing.
 
 use std::path::Path;
 
@@ -29,7 +30,7 @@ pub async fn list(state: &AppState) -> Result<PluginListResponse, PluginServiceE
         response.provider_calls = provider_call_placement(state);
         response
     };
-    let composed = state.turn_graph.placements().await;
+    let composed = state.turn_graph.placements_as_read().await;
     for summary in &mut response.plugins {
         attach_outcomes(summary, &composed);
     }

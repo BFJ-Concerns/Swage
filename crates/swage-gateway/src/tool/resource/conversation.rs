@@ -37,22 +37,22 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         own. The next request on another model cannot reuse what a provider cached for the \
         last one, so it can cost more; say so where the person may not expect it.\n\n\
         A conversation's effort is how hard its model is asked to reason on each turn. \
-        `get_conversation_effort` returns the level chosen for it as `effort`, and leaves \
-        `effort` out where none is chosen and each turn takes its model's default. \
-        `set_conversation_effort` chooses a level, or with `effort` null clears the choice. \
-        A change applies from the conversation's next turn; a turn already running keeps its \
-        own. The levels a model is served at are in `model_list`. On some models a request at \
-        a different effort from the request before it loses the provider's prompt cache, and \
-        the conversation's next turn then pays for the whole conversation again where it \
-        would have read most of it from the cache. That is so where the conversation's model \
-        has `effort_change_costs_cache` true in `model_provider`, and where nothing describes \
-        the model, since the loss cannot then be ruled out. The person's Effort menu asks \
-        them before it makes a change that costs the cache, and `set_conversation_effort` \
-        makes the change as given. So where a change costs the cache and the person has \
-        asked for a different effort without showing that they know of the cost, say what it \
-        costs and make the change once they agree. For this conversation, `session_effort` \
-        reads the effort together with the levels on offer and whether a change costs the \
-        cache.\n\n\
+        `get_conversation_effort` returns the level chosen for it as `effort` and nothing else, \
+        and leaves `effort` out where none is chosen and each turn takes its model's default. \
+        `set_conversation_effort` chooses a level, or with `effort` null clears the choice. A \
+        change applies from the conversation's next turn; a turn already running keeps its own. \
+        The levels a model is served at are in `model_list`, where you have that tool. On some \
+        models a request at a different effort from the request before it loses the provider's \
+        prompt cache, and the conversation's next turn then pays for the whole conversation \
+        again where it would have read most of it from the cache. That is so where the \
+        conversation's model has `effort_change_costs_cache` true in `model_provider`, and \
+        where nothing describes the model or you do not have that tool, since the loss cannot \
+        then be ruled out. The person's Effort menu asks them before it makes a change that \
+        costs the cache, and `set_conversation_effort` makes the change as given. So where a \
+        change costs the cache and the person has asked for a different effort without showing \
+        that they know of the cost, say what it costs and make the change once they agree. For \
+        this conversation, `session_effort`, where you have it, reads the effort together with \
+        the levels on offer and whether a change costs the cache.\n\n\
         Reference material is text attached to a conversation or a topic that its turns \
         read; attaching it takes the text itself, so read a file first to attach what it \
         holds. Archiving material takes it out of the turns from then on; the file or folder \
