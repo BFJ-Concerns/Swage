@@ -612,7 +612,8 @@ the composer skips files with any path segment starting with a dot. It rejects t
 if more than 500 files remain, before checking their size or content. For
 an accepted folder it skips empty files, files over 1 MiB and decoded files
 containing a NUL character. The list under the message field shows the
-session's active material, and **Remove** archives one.
+session's active material, kept current when an agent or another browser
+attaches or removes some, and **Remove** archives one.
 
 Each turn's context carries the active material of its session and, inside a
 topic, of that topic: one entry per material with its title, type, size and

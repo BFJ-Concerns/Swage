@@ -6,7 +6,8 @@ import MessageInput from "../components/MessageInput.svelte";
 import MessageDisplay from "../components/MessageDisplay.svelte";
 import { createStreamingStore, withConversationAutoCreate, type ConversationCreation } from "../stores/streaming";
 import { createConversationStore } from "../stores/conversations";
-import type { CreateMaterialRequest } from "../types";
+import type { WorkSurfaceChannel } from "../api/work-surface";
+import type { CreateMaterialRequest, ServerEvent } from "../types";
 
 vi.mock("../api/conversations", () => ({
   getConversation: vi.fn(async (id: string) => ({ id, agent_id: "assistant", topic_id: null, messages: [], created_at: "2026-10-15T00:00:00Z", last_activity: "2026-10-15T00:00:00Z" })),
@@ -21,23 +22,41 @@ afterEach(() => {
 });
 
 // The gateway's materials routes: each session starts with none, a POST
-// registers one, and archive removes it from the session's active list.
+// registers one, archive takes it off the session's active material, and
+// the session's list gives every material registered for it with its
+// status. `attachElsewhere` and `removeElsewhere` change a session's
+// material as another client or an agent would, with no request from here.
 function materialServer() {
   const created: CreateMaterialRequest[] = [];
   const archived: string[] = [];
+  const records: { id: string; session_id: string; title: string; status: string }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     if (init?.method === "POST" && url.endsWith("/api/materials")) {
       const body = JSON.parse(init.body as string) as CreateMaterialRequest;
       created.push(body);
-      return new Response(JSON.stringify({ ...body, id: `material-${created.length}`, status: "active" }), { status: 200 });
+      const record = { id: `material-${created.length}`, session_id: body.session_id!, title: body.title, status: "active" };
+      records.push(record);
+      return new Response(JSON.stringify({ ...body, ...record }), { status: 200 });
     }
     if (init?.method === "POST" && url.endsWith("/archive")) {
-      archived.push(url.split("/").at(-2)!);
+      const id = url.split("/").at(-2)!;
+      archived.push(id);
+      for (const record of records) if (record.id === id) record.status = "archived";
       return new Response(JSON.stringify({ status: "archived" }), { status: 200 });
     }
-    return new Response(JSON.stringify({ materials: [] }), { status: 200 });
+    const session = /\/api\/sessions\/([^/]+)\/materials$/.exec(url)?.[1];
+    return new Response(JSON.stringify({ materials: records.filter((record) => record.session_id === session) }), { status: 200 });
   }));
-  return { created, archived };
+  return {
+    created,
+    archived,
+    attachElsewhere(sessionId: string, title: string) {
+      records.push({ id: `elsewhere-${records.length + 1}`, session_id: sessionId, title, status: "active" });
+    },
+    removeElsewhere(title: string) {
+      for (const record of records) if (record.title === title) record.status = "archived";
+    },
+  };
 }
 
 async function setup(fresh = false) {
@@ -59,8 +78,19 @@ async function setup(fresh = false) {
     activeConversationId: () => conversations.activeConversation?.id ?? null,
     createConversation,
   });
+  // The gateway's signals, sent by the test to the composer's listeners.
+  const listeners = new Set<(event: ServerEvent) => void>();
+  const openChannel = (): WorkSurfaceChannel => {
+    const own: ((event: ServerEvent) => void)[] = [];
+    return {
+      onSignal(handler) { own.push(handler); listeners.add(handler); },
+      onReconnect() {},
+      close() { own.forEach((handler) => listeners.delete(handler)); },
+    };
+  };
+  const signal = (event: ServerEvent) => listeners.forEach((handler) => handler(event));
   const input = createClassComponent({ component: MessageInput, target: document.body, props: {
-    store: stream, sessionId: fresh ? null : "session-one", modelOptions: ["vision-model"], unavailableModel: null as string | null, modelCatalogueReady: false,
+    store: stream, sessionId: fresh ? null : "session-one", modelOptions: ["vision-model"], unavailableModel: null as string | null, modelCatalogueReady: false, openChannel,
   } });
   mounted.push(() => input.$destroy());
   flushSync();
@@ -68,7 +98,7 @@ async function setup(fresh = false) {
     await vi.waitFor(() => expect(finishCreation).not.toBeNull());
     finishCreation!();
   };
-  return { input, stream, conversations, sendMessage, createConversation, finish, ...server };
+  return { input, stream, conversations, sendMessage, createConversation, finish, signal, ...server };
 }
 
 function choose(files: File[], control = "Attach files") {
@@ -251,6 +281,55 @@ describe("composer attachments", () => {
       ["notes/src/main.rs", "text/plain"],
     ]);
     expect(created[1].relative_path).toMatch(/^composer\/[^/]+\/notes\/src\/main\.rs$/);
+  });
+
+  it("drops a reference removed by anyone else, and shows one they attached, when the gateway signals the session", async () => {
+    const { signal, attachElsewhere, removeElsewhere, sendMessage } = await setup();
+    choose([new File(["Budget first."], "agenda.txt")]);
+    await expectSessionReference("agenda.txt");
+    choose([inFolder("notes/note.txt", "A note.")], "Attach folder");
+    await expectSessionReference("notes/note.txt");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("1 file attached from the folder."));
+
+    // An agent removes both and attaches one of its own.
+    removeElsewhere("agenda.txt");
+    removeElsewhere("notes/note.txt");
+    attachElsewhere("session-one", "minutes.txt");
+    attachElsewhere("session-two", "theirs.txt");
+    // Another session's signal says nothing of this one.
+    signal({ type: "session_updated", session_id: "session-two" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(removeButton("agenda.txt")).not.toBeNull();
+
+    signal({ type: "session_updated", session_id: "session-one" });
+    await expectSessionReference("minutes.txt");
+    expect(removeButton("agenda.txt")).toBeNull();
+    expect(removeButton("notes/note.txt")).toBeNull();
+    expect(removeButton("theirs.txt")).toBeNull();
+    expect(document.body.textContent).not.toContain("attached from the folder");
+
+    // No message carries the list: the gateway reads what is attached for each turn.
+    send("What is left?");
+    expect(sendMessage.mock.calls[0]?.[3]).toBeUndefined();
+  });
+
+  it("answers the signals sent while it attaches a folder with one reading of the list", async () => {
+    const { signal } = await setup();
+    const listings = () => vi.mocked(fetch).mock.calls.filter(([url, init]) => String(url).endsWith("/materials") && init?.method === "GET").length;
+    await vi.waitFor(() => expect(listings()).toBe(1));
+    choose([
+      inFolder("notes/one.txt", "one"),
+      inFolder("notes/two.txt", "two"),
+      inFolder("notes/three.txt", "three"),
+    ], "Attach folder");
+    // The gateway signals the session as each file registers.
+    for (let sent = 0; sent < 3; sent += 1) signal({ type: "session_updated", session_id: "session-one" });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("3 files attached from the folder."));
+    await vi.waitFor(() => expect(listings()).toBe(2));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(listings()).toBe(2);
+    await expectSessionReference("notes/three.txt");
+    expect(document.body.textContent).toContain("3 files attached from the folder.");
   });
 
   it("keeps a second unsent image across the creation of the session the first one starts", async () => {

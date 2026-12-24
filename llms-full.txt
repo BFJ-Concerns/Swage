@@ -2665,7 +2665,9 @@ bounded by `[tools] max_output_bytes`. Archived material, and material of
 another session or topic, is neither listed nor readable.
 
 The composer's **Attach files** and **Attach folder** register text files as
-session material. A folder of more than 500 files, dot-paths aside, is
+session material. Each change to a session's material announces
+`session_updated`, on which a composer open on the session lists it again.
+A folder of more than 500 files, dot-paths aside, is
 rejected whole; empty files, files over 1 MiB and files holding a NUL
 character are skipped. A PNG or JPEG goes with the next message as an
 [image attachment](#image-attachments) instead.

@@ -4,7 +4,7 @@
 use serde_json::json;
 use swage_core::ToolError;
 
-use super::super::tests::{context, resource_tool};
+use super::super::tests::{context, resource_tool, told_the_session_changed};
 use crate::test_support::make_state_with_session;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -111,6 +111,88 @@ async fn an_agent_attaches_reference_material_to_a_conversation() {
             .iter()
             .any(|material| material["id"] == created["id"]),
         "{listed}"
+    );
+}
+
+/// The composer lists the conversation's material and reads it again on
+/// the gateway's session signal. No message carries the list: each turn
+/// reads what is attached when it runs, so material an agent removes is out
+/// of the next turn whatever a composer still shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn material_an_agent_attaches_or_removes_is_told_to_the_open_conversation_and_leaves_its_turns()
+ {
+    let (state, session_id) = super::super::tests::sqlite_state_with_session().await;
+    let tool = resource_tool("conversation");
+    let context = context(&state, session_id);
+    let mut events = state.broadcast.subscribe();
+    let carried_by_the_next_turn = || async {
+        let session = state
+            .storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .expect("the session");
+        let topic = state
+            .topic_store
+            .get(session.topic_id)
+            .await
+            .unwrap()
+            .expect("its topic");
+        crate::material::load_reference_materials(
+            &state.storage,
+            session_id,
+            &topic,
+            swage_context::materials::MaterialReach::ReadByTool,
+            crate::material::MaterialQuoting::AUTHORED,
+        )
+        .await
+        .is_some()
+    };
+
+    let created = tool
+        .execute(
+            json!({"operation": "create_material", "body": {
+                "scope_kind": "session",
+                "session_id": session_id,
+                "title": "Agenda",
+                "relative_path": "agenda.txt",
+                "mime_type": "text/plain",
+                "content_text": "Budget first.",
+            }}),
+            &context,
+        )
+        .await
+        .expect("the material is attached");
+    assert!(
+        told_the_session_changed(&mut events, session_id),
+        "a composer open on the conversation is told of the new material"
+    );
+    assert!(carried_by_the_next_turn().await);
+
+    tool.execute(
+        json!({"operation": "list_session_materials", "path": {"id": session_id}}),
+        &context,
+    )
+    .await
+    .expect("the conversation's material");
+    assert!(
+        !told_the_session_changed(&mut events, session_id),
+        "a reading changes nothing, and tells no view to read again"
+    );
+
+    tool.execute(
+        json!({"operation": "archive_material", "path": {"id": created["id"]}}),
+        &context,
+    )
+    .await
+    .expect("the material is removed");
+    assert!(
+        told_the_session_changed(&mut events, session_id),
+        "a composer open on the conversation is told the material has gone"
+    );
+    assert!(
+        !carried_by_the_next_turn().await,
+        "a turn after the removal carries none of it"
     );
 }
 

@@ -13,7 +13,7 @@
   import { topicSettingsLabels as labels } from "../protocol/settings-labels";
   import { sessionOutcomeLabel } from "../session-outcome";
   import { untrack } from "svelte";
-  import { watchSessionList } from "../gateway-signal-updates";
+  import { watchGatewaySignals, watchSessionList } from "../gateway-signal-updates";
   import WorkspaceAccessOptions from "./WorkspaceAccessOptions.svelte";
   import {
     attachTopicWorkspace,
@@ -34,7 +34,7 @@
   import type { LibraryEntrySummary } from "../protocol/LibraryEntrySummary";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import type { TopicSettingsTab } from "../router";
-  import type { Topic, ConversationSummary, WorkspaceAttachment } from "../types";
+  import type { Topic, ConversationSummary, ServerEvent, WorkspaceAttachment } from "../types";
 
   interface Props {
     topic: Topic | null;
@@ -114,6 +114,8 @@
 
   const topicId = $derived(topic?.id);
   let workspaceLoad = 0;
+  // The read that first fills the page for the topic in view.
+  let firstLoad: Promise<void> = Promise.resolve();
   $effect(() => {
     const selected = topicId;
     untrack(() => {
@@ -123,10 +125,41 @@
       sessionCount = 0;
       relinkDrafts = {};
       isLoading = false;
-      if (selected) void loadTopicSettings();
+      firstLoad = selected ? loadTopicSettings() : Promise.resolve();
     });
     return () => { workspaceLoad += 1; };
   });
+
+  // A folder attached, trusted, moved or detached anywhere else — another
+  // tab, an agent the person allowed — reaches the open page through the
+  // gateway's settings signal.
+  const FOLDER_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set(["settings_changed", "lagged"]);
+  $effect(() => {
+    const selected = topicId;
+    if (!selected) return;
+    return watchGatewaySignals(FOLDER_SIGNALS, async () => {
+      // A change made while the first read was on its way may not be in it.
+      await firstLoad;
+      await refreshWorkspaces(selected);
+    });
+  });
+
+  // Read the topic's folders again without taking the page away. Paths
+  // being typed for folders that have moved stay as typed.
+  async function refreshWorkspaces(selected: string): Promise<void> {
+    const generation = workspaceLoad;
+    try {
+      const workspaceList = await listTopicWorkspaces(selected);
+      if (generation !== workspaceLoad || topic?.id !== selected) return;
+      workspaces = workspaceList;
+      workspacesLoaded = true;
+      relinkDrafts = Object.fromEntries(
+        workspaceList.map((workspace) => [workspace.id, relinkDrafts[workspace.id] ?? ""]),
+      );
+    } catch {
+      // A failed read leaves the folders as they were shown.
+    }
+  }
 
   $effect(() => {
     const topicId = topic?.id;

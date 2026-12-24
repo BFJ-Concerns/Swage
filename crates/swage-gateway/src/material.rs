@@ -62,7 +62,18 @@ pub async fn create_material(
             content_text: request.content_text,
         })
         .await?;
+    announce_session_material_changed(state, material.session_id);
     map_material_response(state, material).await
+}
+
+/// Tell every open view of the session a material is kept for that the
+/// session's material changed, so that a list of it is read again whichever
+/// client or agent made the change. A topic's material is listed by no
+/// view, and its change is told to none.
+fn announce_session_material_changed(state: &AppState, session_id: Option<Uuid>) {
+    if let Some(session_id) = session_id {
+        crate::service::announce_session_updated(&state.broadcast, session_id);
+    }
 }
 
 /// How much of a session's reference material a turn quotes whole in its
@@ -228,6 +239,7 @@ pub async fn archive_material(
     let archive_path = archived_material_path(state, &material).await?;
     move_material_file(&active_path, &archive_path).await?;
     let archived = state.storage.archive_material(material_id).await?;
+    announce_session_material_changed(state, archived.session_id);
     map_material_response(state, archived).await
 }
 
@@ -246,6 +258,7 @@ pub async fn restore_material(
     let active_path = material_active_path(state, &material).await?;
     move_material_file(&archive_path, &active_path).await?;
     let restored = state.storage.restore_material(material_id).await?;
+    announce_session_material_changed(state, restored.session_id);
     map_material_response(state, restored).await
 }
 
@@ -281,6 +294,11 @@ pub async fn promote_material(
             &request.relative_path,
         )
         .await?;
+    // The session it leaves and the one it now belongs to, where they differ.
+    announce_session_material_changed(state, material.session_id);
+    if promoted.session_id != material.session_id {
+        announce_session_material_changed(state, promoted.session_id);
+    }
     map_material_response(state, promoted).await
 }
 
@@ -299,7 +317,7 @@ pub async fn ensure_attachment_material(
     .await?;
     let absolute_path = validate_material_relative_path(&scope.root, &relative_path)?;
     write_material_file(&absolute_path, content_text).await?;
-    if let Some(existing) = state
+    let material = if let Some(existing) = state
         .storage
         .get_material_by_source_attachment(attachment.id)
         .await?
@@ -314,28 +332,32 @@ pub async fn ensure_attachment_material(
                 &relative_path,
             )
             .await?;
-        return state
+        if promoted.session_id != existing.session_id {
+            announce_session_material_changed(state, existing.session_id);
+        }
+        state
             .storage
             .update_material_content(promoted.id, content_text, "text/markdown")
-            .await
-            .map_err(GatewayError::from);
-    }
-    state
-        .storage
-        .create_material(NewMaterial {
-            id: Uuid::new_v4(),
-            scope_kind: attachment.scope_kind.clone(),
-            session_id: attachment.session_id,
-            topic_id: attachment.topic_id,
-            source_kind: MaterialSourceKind::AttachmentIngestion,
-            source_attachment_id: Some(attachment.id),
-            title: attachment.filename.clone(),
-            relative_path,
-            mime_type: "text/markdown".into(),
-            content_text: content_text.to_string(),
-        })
-        .await
-        .map_err(GatewayError::from)
+            .await?
+    } else {
+        state
+            .storage
+            .create_material(NewMaterial {
+                id: Uuid::new_v4(),
+                scope_kind: attachment.scope_kind.clone(),
+                session_id: attachment.session_id,
+                topic_id: attachment.topic_id,
+                source_kind: MaterialSourceKind::AttachmentIngestion,
+                source_attachment_id: Some(attachment.id),
+                title: attachment.filename.clone(),
+                relative_path,
+                mime_type: "text/markdown".into(),
+                content_text: content_text.to_string(),
+            })
+            .await?
+    };
+    announce_session_material_changed(state, material.session_id);
+    Ok(material)
 }
 
 #[derive(Debug, Clone)]

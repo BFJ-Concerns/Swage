@@ -287,6 +287,28 @@ pub(crate) async fn list_topics(
     })
 }
 
+/// Tell every open view that the topics there are, or what one of them is
+/// set up with, changed. A view that shows topics reads them again on this
+/// signal, so a change reaches it whichever client or agent made it.
+pub(crate) fn announce_topics_changed(state: &AppState) {
+    let _ = state
+        .broadcast
+        .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+}
+
+/// Create a topic and tell every open view of the topics.
+pub(crate) async fn create_topic(
+    state: &AppState,
+    request: CreateTopicRequest,
+) -> Result<TopicResponse, GatewayError> {
+    let _update = state.config_updates.lock().await;
+    let topic = TopicService::for_gateway(state)
+        .create_topic(request)
+        .await?;
+    announce_topics_changed(state);
+    Ok(topic)
+}
+
 /// Update the topic's authored fields and attribute the change to its caller.
 pub(crate) async fn update_topic(
     state: &AppState,
@@ -300,9 +322,7 @@ pub(crate) async fn update_topic(
     let topic = service.update_topic(id, request).await?;
     let current = topic_fields(&topic);
     if prior != current {
-        let _ = state
-            .broadcast
-            .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+        announce_topics_changed(state);
         let (source, session_id) = caller.audit_fields();
         record_config_change(
             state,

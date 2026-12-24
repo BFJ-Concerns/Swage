@@ -9899,7 +9899,7 @@
             "type": "object"
           },
           {
-            "description": "A session row may have changed or entered or left a list. Refetch\nsession lists to read the current rows from the gateway.",
+            "description": "A session row may have changed or entered or left a list, or what\nthe session holds beside its messages changed: its model, its\neffort, the material attached to it. Refetch session lists to read\nthe current rows from the gateway, and in a view of the session,\nwhat it shows of those.",
             "properties": {
               "session_id": {
                 "format": "uuid",
@@ -9930,7 +9930,7 @@
             "type": "object"
           },
           {
-            "description": "Topics or install settings changed. Refetch their current readings.",
+            "description": "The topics there are, what a topic is set up with (its folders\namong it), or install settings changed. Refetch their current\nreadings.",
             "properties": {
               "type": {
                 "const": "settings_changed",

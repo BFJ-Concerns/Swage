@@ -127,6 +127,11 @@
   type DraftImage = { name: string; url: string };
   let images = $state<DraftImage[]>([]);
   let materials = $state<{ id: string; title: string }[]>([]);
+  // The session's material is read one list at a time. A change the gateway
+  // signals while a list is being read, or while files are being attached
+  // here, is answered by one more read once that has ended.
+  let materialReads = 0;
+  let materialsStale = false;
   let attachmentError = $state<string | null>(null);
   let attachmentNotice = $state<string | null>(null);
   let pendingReads = $state(0);
@@ -188,6 +193,7 @@
     attachmentGeneration += 1;
     images = [];
     materials = [];
+    materialsStale = false;
     attachmentError = null;
     attachmentNotice = null;
   }
@@ -209,17 +215,40 @@
   }
 
   async function loadMaterials(target: string, generation: number): Promise<void> {
+    materialReads += 1;
     try {
-      const listed = (await listSessionMaterials(target))
+      const all = await listSessionMaterials(target);
+      if (generation !== attachmentGeneration) return;
+      const listed = all
         .filter((material) => material.status === "active")
         .map(({ id, title }) => ({ id, title }));
-      if (generation !== attachmentGeneration) return;
-      // Material registered while the list was loading stays shown.
-      materials = [...listed, ...materials.filter((own) => !listed.some((m) => m.id === own.id))];
+      // Material the list does not know was registered while it was being
+      // read, and stays shown. Material it knows and no longer gives as
+      // active was removed, here or by anyone else, and goes.
+      const known = new Set(all.map((material) => material.id));
+      const shown = [...listed, ...materials.filter((own) => !known.has(own.id))];
+      // A notice of what a folder brought in no longer describes the list.
+      if (materials.some((own) => !shown.some((material) => material.id === own.id))) attachmentNotice = null;
+      materials = shown;
     } catch (error) {
       // Not something the person did: said beside the list, not as an alert.
       if (generation === attachmentGeneration) attachmentNotice = `Could not list this session's files: ${describe(error, "the gateway did not answer")}`;
+    } finally {
+      materialReads -= 1;
+      rereadStaleMaterials();
     }
+  }
+
+  function rereadStaleMaterials(): void {
+    if (!materialsStale || materialReads > 0 || pendingReads > 0 || !sessionId) return;
+    materialsStale = false;
+    void loadMaterials(sessionId, attachmentGeneration);
+  }
+
+  // The session's material changed somewhere: read it again.
+  function refreshMaterials(): void {
+    materialsStale = true;
+    rereadStaleMaterials();
   }
 
   function describe(error: unknown, fallback: string): string {
@@ -306,6 +335,7 @@
     } finally {
       pendingReads -= 1;
       if (generation === attachmentGeneration && errors.length) attachmentError = errors.join("\n");
+      rereadStaleMaterials();
     }
   }
 
@@ -345,6 +375,7 @@
         attachmentNotice = `${attached} file${attached === 1 ? "" : "s"} attached from the folder` +
           (skipped ? `; ${skipped} skipped (not text, empty, over 1 MB, or hidden)` : "") + ".";
       }
+      rereadStaleMaterials();
     }
   }
 
@@ -401,19 +432,24 @@
     }
   });
 
-  // A change made anywhere else — another tab, another client, the gateway
-  // itself — reaches the open session through the gateway's session signal.
+  // A change made anywhere else — another tab, another client, an agent,
+  // the gateway itself — reaches the open session through the gateway's
+  // session signal: its effort, and the material attached to it.
   $effect(() => {
     const id = sessionId;
     if (!id) return;
     const channel = openChannel();
-    const reread = () => void readSessionEffort(id);
+    const reread = () => {
+      void readSessionEffort(id);
+      refreshMaterials();
+    };
     channel.onSignal((event) => {
       if ((event.type === "session_updated" && event.session_id === id) || event.type === "lagged") reread();
     });
     channel.onReconnect(reread);
-    // The effort may have changed while nothing here was listening.
-    reread();
+    // The effort may have changed while nothing here was listening; the
+    // material is listed as the composer comes to the session.
+    void readSessionEffort(id);
     return () => channel.close();
   });
 
@@ -437,6 +473,16 @@
         ? [{ value: "off", label: "Reasoning off" }, { value: switchOn, label: "On" }]
         : choices.levels.map((value) => ({ value, label: effortLabels[value] })),
   );
+  // What "Model's default" comes to for the model the next turn runs on:
+  // the level a turn is served while the session names none, or that
+  // nothing says what it is, in which case no effort is sent and the model
+  // reasons as its provider has it reason.
+  const defaultEffortWords = $derived.by(() => {
+    const served = choices?.served_default;
+    if (served) return switchOn ? (served === "off" ? "Reasoning off" : "On") : effortLabels[served];
+    if (choices && !switchOn && choices.levels.length === 0) return "no effort setting";
+    return "not known";
+  });
   // Whether sending makes the model chosen in the composer the session's
   // own, as the gateway does where the message names a model other than the
   // one the session has chosen, or the session's choice was one it could
@@ -473,16 +519,6 @@
     if (effortMenu) effortMenu.value = value;
   });
 
-  // What "Model's default" comes to for the model the next turn runs on:
-  // the level a turn is served while the session names none, or that
-  // nothing says what it is, in which case no effort is sent and the model
-  // reasons as its provider has it reason.
-  const defaultEffortWords = $derived.by(() => {
-    const served = choices?.served_default;
-    if (served) return switchOn ? (served === "off" ? "Reasoning off" : "On") : effortLabels[served];
-    if (choices && !switchOn && choices.levels.length === 0) return "no effort setting";
-    return "not known";
-  });
   // A draft choice the model now chosen does not serve returns to its
   // default.
   $effect(() => {

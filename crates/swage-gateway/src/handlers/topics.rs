@@ -27,8 +27,7 @@ pub async fn create_topic(
     State(state): State<AppState>,
     Json(req): Json<CreateTopicRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _update = state.config_updates.lock().await;
-    let resp = TopicService::for_gateway(&state).create_topic(req).await?;
+    let resp = crate::service::topic::create_topic(&state, req).await?;
     Ok((StatusCode::CREATED, Json(resp)))
 }
 

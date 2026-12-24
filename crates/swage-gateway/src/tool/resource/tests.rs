@@ -62,6 +62,34 @@ pub(super) async fn sqlite_state_replying(reply: Vec<swage_core::StreamChunk>) -
     (state, session.id)
 }
 
+/// Whether the gateway has told its open views, since `events` was last
+/// read, to read the settings and the topics again.
+pub(super) fn told_to_read_settings_again(
+    events: &mut tokio::sync::broadcast::Receiver<swage_protocol::client::websocket::ServerEvent>,
+) -> bool {
+    std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(
+            event,
+            swage_protocol::client::websocket::ServerEvent::SettingsChanged
+        )
+    })
+}
+
+/// Whether the gateway has told its open views, since `events` was last
+/// read, that `session_id` changed.
+pub(super) fn told_the_session_changed(
+    events: &mut tokio::sync::broadcast::Receiver<swage_protocol::client::websocket::ServerEvent>,
+    session_id: Uuid,
+) -> bool {
+    std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(
+            event,
+            swage_protocol::client::websocket::ServerEvent::SessionUpdated { session_id: told }
+                if told == session_id
+        )
+    })
+}
+
 /// A conversation started as the sidebar starts one, with its first
 /// thread, by an agent calling from `from`.
 pub(super) async fn started_conversation(state: &AppState, from: Uuid) -> Uuid {
@@ -467,14 +495,8 @@ async fn an_agent_changes_how_the_persons_browsers_draw_swage() {
         "what the agent did not name stays unset"
     );
     assert_eq!(changes_by(&state, "settings").await.len(), 1);
-    let announced = std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
-        matches!(
-            event,
-            swage_protocol::client::websocket::ServerEvent::SettingsChanged
-        )
-    });
     assert!(
-        announced,
+        told_to_read_settings_again(&mut events),
         "every browser is told to read the settings again"
     );
 

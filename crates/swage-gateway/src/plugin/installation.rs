@@ -129,7 +129,8 @@ pub async fn set_enablement(
     Ok(with_placements(state, summary).await)
 }
 
-/// Delete a topic and discard its in-memory plugin decisions.
+/// Delete a topic, discard its in-memory plugin decisions and tell every
+/// open view of the topics.
 pub(crate) async fn delete_topic(
     state: &AppState,
     id: Uuid,
@@ -142,6 +143,7 @@ pub(crate) async fn delete_topic(
         plugin.enabled_topics.remove(&id);
         plugin.disabled_topics.remove(&id);
     }
+    crate::service::topic::announce_topics_changed(state);
     Ok(())
 }
 

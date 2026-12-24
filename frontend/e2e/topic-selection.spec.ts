@@ -140,3 +140,65 @@ test("browse, cancel, attach and relink a topic folder", async ({ page, request 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+// What an agent changes, it changes through the routes these requests call,
+// so a change made here reaches the page as an agent's does.
+test("shows a topic, a folder and a conversation's references changed by another client in the pages already open", async ({ page, request }) => {
+  const { rm } = await import("node:fs/promises");
+  const { makeScratchDir } = await import("./scratch-root.mjs");
+  const folder = await makeScratchDir("open-views-folder-");
+  const name = "Atlas open views";
+  let sessionId: string | undefined;
+  let topicId: string | undefined;
+  try {
+    await page.goto("/");
+    await page.getByRole("textbox", { name: "Message" }).fill("Keep these notes to hand.");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await expect(page).toHaveURL(/\/conversations\/[^/]+$/);
+    sessionId = new URL(page.url()).pathname.split("/").at(-1);
+    await expect(page.getByLabel("Assistant message").getByText("Streamed response reached the browser.")).toBeVisible();
+
+    // The person attaches a file. Another client removes it and attaches one of its own.
+    await page.getByLabel("Attach images or files").setInputFiles({ name: "agenda.txt", mimeType: "text/plain", buffer: Buffer.from("Budget first.") });
+    const references = page.getByRole("list", { name: "Attachments" });
+    await expect(references.getByText("agenda.txt")).toBeVisible();
+    const listed = await request.get(`/api/sessions/${sessionId}/materials`);
+    await expect(listed).toBeOK();
+    const [agenda] = (await listed.json()).materials;
+    await expect(await request.post(`/api/materials/${agenda.id}/archive`)).toBeOK();
+    await expect(page.getByText("agenda.txt")).toHaveCount(0);
+    await expect(await request.post("/api/materials", { data: {
+      scope_kind: "session", session_id: sessionId, title: "minutes.txt",
+      relative_path: "elsewhere/minutes.txt", mime_type: "text/plain", content_text: "Agreed.",
+    } })).toBeOK();
+    await expect(references.getByText("minutes.txt")).toBeVisible();
+
+    // Another client makes a topic: the Sessions list's filter offers it.
+    const made = await request.post("/api/topics", { data: { name } });
+    await expect(made).toBeOK();
+    const topic: TopicResponse = await made.json();
+    topicId = topic.id;
+    const filter = page.getByRole("region", { name: "Sessions" }).getByRole("combobox", { name: "Show sessions from" });
+    await expect(filter.getByRole("option", { name })).toBeAttached();
+
+    // Settings, opened afterwards with no reload, lists it, and its Folders
+    // page shows a folder attached while the page is open.
+    await page.getByRole("navigation", { name: "Places" }).getByRole("button", { name: "Settings" }).click();
+    const index = page.getByRole("navigation", { name: "Settings pages" });
+    await index.getByRole("link", { name, exact: true }).click();
+    await page.getByRole("navigation", { name: "This topic’s settings" }).getByRole("button", { name: "Folders" }).click();
+    await expect(page).toHaveURL(new RegExp(`/settings/topic/${topic.slug}/workspaces$`));
+    await expect(page.getByRole("heading", { name: "Attach a folder" })).toBeVisible();
+    await expect(await request.post(`/api/topics/${topic.id}/workspaces`, { data: { path: folder, permissions: ["read"] } })).toBeOK();
+    await expect(page.getByRole("listitem").getByText(folder, { exact: true })).toBeVisible();
+
+    // The topic deleted elsewhere leaves the index.
+    await expect(await request.delete(`/api/topics/${topic.id}`)).toBeOK();
+    topicId = undefined;
+    await expect(index.getByRole("link", { name, exact: true })).toHaveCount(0);
+  } finally {
+    if (sessionId) await request.delete(`/api/conversations/${sessionId}`);
+    if (topicId) await request.delete(`/api/topics/${topicId}`);
+    await rm(folder, { recursive: true, force: true });
+  }
+});
