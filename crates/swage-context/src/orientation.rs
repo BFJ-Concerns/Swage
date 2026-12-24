@@ -7,13 +7,15 @@
 //! (the skills available to activate). Operator instructions layer after it
 //! by priority and extend the baseline rather than replacing it.
 //!
-//! The identity text, the tool preferences, the section on tools not given
-//! and the SSH guidance are instruction text: they steer every session on
-//! the platform, so edits to them are drafting-tier work, not routine
-//! maintenance. A preference names a tool, so it is stated only on a turn
-//! that offers that tool; the section on tools not given is stated only to
-//! a session whose definition names one; the SSH guidance describes the
-//! sandbox, so it is stated only to a session whose commands run inside it.
+//! The identity text, the tool preferences, the section on tools not given,
+//! the paragraphs on missing workspaces and the SSH guidance are
+//! instruction text: they steer every session on the platform, so edits to
+//! them are drafting-tier work, not routine maintenance. A preference names
+//! a tool, so it is stated only on a turn that offers that tool; the section
+//! on tools not given is stated only to a session whose definition names
+//! one; the paragraphs on missing workspaces are stated only to a session
+//! that has one; the SSH guidance describes the sandbox, so it is stated
+//! only to a session whose commands run inside it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -353,6 +355,71 @@ fn sandboxed_ssh_section(agent: SshAgentStatus) -> String {
 /// names the directory tool paths resolve against. "It" is that directory.
 const WORKING_FILES: &str = "Temporary and scratch files go under it rather than in /tmp, so that they stay with this work.";
 
+/// What a missing workspace is, said whenever one is listed. An absent
+/// folder reads most easily as an empty or a deleted project, so this says
+/// what its absence does and does not show.
+const MISSING_WORKSPACES: &str = "\
+A workspace listed as missing is a folder the operator attached that is not \
+at its path now. Most likely it has been moved or renamed, or is on a drive \
+that is not connected. You cannot reach it or see what it holds, so do not \
+take it for empty. Work that does not need it goes on as usual.";
+
+/// What a session does when the missing folder is the one it would work in.
+/// The ban on starting the project again carries its exception, so an
+/// operator who has lost the folder for good can still ask for a new one.
+/// The report is worded for a delegated or unattended agent too.
+const MISSING_WORKING_DIRECTORY: &str = "\
+The missing working directory is where this session's project is kept; the \
+scratch directory stands in for it and is not a copy of it. Do not start the \
+project again, in the scratch directory or at the missing path, unless the \
+operator asks for that knowing the folder is missing: a new copy would pass \
+for the real project and split their work between the two. A part of the \
+work that can be done without the project's files may be done in the scratch \
+directory. Before you do it, tell the operator that the folder is missing, \
+giving its path, and where the work is going instead; once is enough while \
+nothing changes. Where they are not in this conversation, say in the reply \
+you return that the folder is missing, what you put elsewhere and what was \
+not done for want of it, so that it reaches them through whoever sent you \
+this work. The operator can put the folder back, or give its new place under \
+Folders in the topic's settings, and it is the working directory again from \
+the next turn.";
+
+/// How an agent with the `topic` tool finds the folder and points the topic
+/// at it. The listing shows names alone and a relinked folder keeps its
+/// trust, so a doubtful match goes to the operator. The files are within
+/// reach from the next call, before the working directory follows, so the
+/// agent need not end its turn to go on with the work.
+const MISSING_WORKING_DIRECTORY_RELINK: &str = "\
+You can also put this right with the `topic` tool: `list_directories` lists \
+the folders inside any one folder on this machine, for finding where it \
+went, and `relink_topic_workspace` points the topic at the place it is in \
+now. The operator may be asked to approve either. A relinked folder keeps \
+the trust and access it had at the old path, and the listing shows no files, \
+so relink when the name, or what you have been told, settles that it is the \
+same folder; where that is in doubt, put the likely folders to the operator, \
+or name them to whoever sent you this work. Once it is relinked you can go \
+on with the work straight away, giving full paths, since relative ones \
+resolve in the scratch directory until the next turn.";
+
+/// The paragraphs on missing workspaces, for a session that has any. They
+/// name no path, since the workspace lines above them do.
+fn missing_workspaces_guidance(
+    missing: &[MissingWorkspace],
+    offered_tools: &BTreeSet<String>,
+) -> String {
+    let mut paragraphs = vec![MISSING_WORKSPACES];
+    if missing
+        .iter()
+        .any(|workspace| workspace.is_working_directory)
+    {
+        paragraphs.push(MISSING_WORKING_DIRECTORY);
+        if offered_tools.contains("topic") {
+            paragraphs.push(MISSING_WORKING_DIRECTORY_RELINK);
+        }
+    }
+    paragraphs.join("\n\n")
+}
+
 /// The wire names the tool preferences depend on.
 pub fn tools_named_in_preferences() -> impl Iterator<Item = &'static str> {
     TOOL_PREFERENCES.iter().map(|preference| preference.tool)
@@ -435,9 +502,15 @@ impl OrientationElement {
                 place.push_str(&format!("Working directory: {dir}. {WORKING_FILES}\n"));
             }
             ToolRoot::ManagedScratch(dir) => {
-                if self.environment.workspaces.is_empty()
-                    && self.environment.missing_workspaces.is_empty()
+                let missing = &self.environment.missing_workspaces;
+                if missing
+                    .iter()
+                    .any(|workspace| workspace.is_working_directory)
                 {
+                    place.push_str(&format!(
+                        "Tool paths resolve at {dir}, a scratch directory for this work, because the working directory is missing. {WORKING_FILES}\n"
+                    ));
+                } else if self.environment.workspaces.is_empty() && missing.is_empty() {
                     place.push_str(&format!(
                         "No workspace is attached. Tool paths resolve at {dir}, a scratch directory for this work. {WORKING_FILES}\n"
                     ));
@@ -462,14 +535,11 @@ impl OrientationElement {
         }
         for workspace in &self.environment.missing_workspaces {
             let role = if workspace.is_working_directory {
-                ", the working directory"
+                "missing; the working directory when it is there"
             } else {
-                ""
+                "missing"
             };
-            place.push_str(&format!(
-                "Workspace: {}{role} — no longer at this path\n",
-                workspace.path
-            ));
+            place.push_str(&format!("Workspace: {} — {role}\n", workspace.path));
         }
         place.push_str(&format!(
             "Session started: {}\n",
@@ -482,6 +552,13 @@ impl OrientationElement {
             ));
         }
         blocks.push(place.trim_end().to_string());
+
+        if !self.environment.missing_workspaces.is_empty() {
+            blocks.push(missing_workspaces_guidance(
+                &self.environment.missing_workspaces,
+                &self.offered_tools,
+            ));
+        }
 
         if let Some(agent) = self.environment.sandboxed_ssh {
             blocks.push(sandboxed_ssh_section(agent));
