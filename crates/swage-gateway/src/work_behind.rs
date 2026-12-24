@@ -359,6 +359,19 @@ pub(crate) async fn keep(
     if *behind == Behind::NOTHING {
         return Ok(());
     }
+    let metadata = serde_json::to_value(behind)
+        .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
+    write(state, session_id, entity_kind, entity_id, behind, metadata).await
+}
+
+async fn write(
+    state: &AppState,
+    session_id: Option<Uuid>,
+    entity_kind: &str,
+    entity_id: Uuid,
+    behind: &Behind,
+    metadata: serde_json::Value,
+) -> Result<(), GatewayError> {
     state
         .storage
         .create_audit_event(NewAuditEvent {
@@ -372,11 +385,50 @@ pub(crate) async fn keep(
                 behind.sessions.len(),
                 if behind.sessions.len() == 1 { "" } else { "s" }
             ),
-            metadata: serde_json::to_value(behind)
-                .map_err(|error| GatewayError::RuntimeError(error.to_string()))?,
+            metadata,
         })
         .await?;
     Ok(())
+}
+
+/// What a run keeps of the session that dispatches it: the work behind it,
+/// and the lineage its workers' sessions have above them.
+pub(crate) struct Dispatch {
+    behind: Behind,
+    started_in: session_lineage::StartedIn,
+}
+
+impl Dispatch {
+    /// Read while the turn or reply control that dispatches is running.
+    pub(crate) async fn from_session(
+        state: &AppState,
+        session_id: Uuid,
+    ) -> Result<Self, GatewayError> {
+        Ok(Self {
+            behind: of_session(state, session_id).await?,
+            started_in: session_lineage::StartedIn::beneath(state, session_id).await?,
+        })
+    }
+
+    /// Keep it with the run, under no session, since the run outlasts the
+    /// one that dispatched it.
+    pub(crate) async fn keep(&self, state: &AppState, run_id: Uuid) -> Result<(), GatewayError> {
+        let mut metadata = serde_json::json!(self.behind);
+        metadata[session_lineage::STARTED_IN] = serde_json::json!(self.started_in);
+        write(state, None, "workflow_run", run_id, &self.behind, metadata).await
+    }
+}
+
+/// The lineage above the workers of a chain's first run, as the run keeps
+/// it. `None` for one nothing was kept with.
+pub(crate) async fn run_started_in(
+    state: &AppState,
+    run_id: Uuid,
+) -> Result<Option<session_lineage::StartedIn>, GatewayError> {
+    Ok(kept_events(state, "workflow_run", run_id)
+        .await?
+        .iter()
+        .find_map(|event| session_lineage::StartedIn::read(&event.metadata)))
 }
 
 /// Everything kept with the thing `entity_kind` and `entity_id` name.
@@ -385,7 +437,22 @@ pub(crate) async fn kept(
     entity_kind: &str,
     entity_id: Uuid,
 ) -> Result<Option<Behind>, GatewayError> {
-    let events = state
+    Ok(kept_events(state, entity_kind, entity_id)
+        .await?
+        .into_iter()
+        .map(|event| read(event.metadata))
+        .reduce(|mut all, one| {
+            all.add(one);
+            all
+        }))
+}
+
+async fn kept_events(
+    state: &AppState,
+    entity_kind: &str,
+    entity_id: Uuid,
+) -> Result<Vec<swage_storage::AuditEvent>, GatewayError> {
+    Ok(state
         .storage
         .list_audit_events_filtered(AuditEventFilter {
             entity_kind: Some(entity_kind.into()),
@@ -394,14 +461,7 @@ pub(crate) async fn kept(
             limit: usize::MAX,
             ..Default::default()
         })
-        .await?;
-    Ok(events
-        .into_iter()
-        .map(|event| read(event.metadata))
-        .reduce(|mut all, one| {
-            all.add(one);
-            all
-        }))
+        .await?)
 }
 
 fn read(metadata: serde_json::Value) -> Behind {
@@ -435,8 +495,10 @@ pub(crate) async fn keep_with_schedule(
 #[cfg(test)]
 pub(crate) async fn keep_as_dispatched(state: &AppState, run: &WorkflowRunRecord) {
     if let Some(session_id) = run.dispatching_session_id {
-        let behind = of_session(state, session_id).await.expect("its work");
-        keep(state, None, "workflow_run", run.id, &behind)
+        Dispatch::from_session(state, session_id)
+            .await
+            .expect("its work")
+            .keep(state, run.id)
             .await
             .expect("the record is kept");
     }

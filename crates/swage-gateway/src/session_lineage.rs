@@ -47,7 +47,7 @@ pub(crate) const STARTED_IN: &str = "started_in";
 
 /// The lineage above a session, as it keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct StartedIn {
+pub(crate) struct StartedIn {
     /// The sessions above it, nearest first.
     sessions: Vec<Uuid>,
     /// Those that are above it only as the work a conversation was opened in
@@ -55,18 +55,57 @@ struct StartedIn {
     openers: Vec<Uuid>,
     /// Whether the lineage was followed to a session nothing started.
     whole: bool,
+    /// What a person finds the session under. `None` only where the rest of
+    /// the record could not be read either.
+    root: Option<Root>,
 }
 
 impl StartedIn {
+    /// As it stands above whatever `parent` is about to start.
+    pub(crate) async fn beneath(state: &AppState, parent: Uuid) -> Result<Self, GatewayError> {
+        let started_by = lineage(state, parent, Openers::Apart).await?;
+        let mut all = lineage(state, parent, Openers::Counted).await?;
+        all.sessions
+            .retain(|session| !started_by.sessions.contains(session));
+        let root = match state.storage.get_session(parent).await? {
+            Some(parent) => Some(root_of(state, &parent).await?),
+            None => None,
+        };
+        Ok(Self {
+            sessions: started_by.sessions,
+            openers: all.sessions,
+            whole: started_by.whole && all.whole,
+            root,
+        })
+    }
+
     fn of(session: &Session) -> Option<Self> {
-        let kept = session.metadata.as_ref()?.get(STARTED_IN)?;
+        Self::read(session.metadata.as_ref()?)
+    }
+
+    /// The lineage kept under [`STARTED_IN`] in `metadata`.
+    pub(crate) fn read(metadata: &serde_json::Value) -> Option<Self> {
+        let kept = metadata.get(STARTED_IN)?;
         // A record that cannot be read names nobody, and is no evidence of
         // a stranger.
         Some(serde_json::from_value(kept.clone()).unwrap_or(Self {
             sessions: Vec::new(),
             openers: Vec::new(),
             whole: false,
+            root: None,
         }))
+    }
+
+    /// The lineage of `sessions` with this above them.
+    fn above(self, mut sessions: Vec<Uuid>, openers: Openers) -> Lineage {
+        extend(&mut sessions, self.sessions);
+        if openers == Openers::Counted {
+            extend(&mut sessions, self.openers);
+        }
+        Lineage {
+            sessions,
+            whole: self.whole,
+        }
     }
 }
 
@@ -79,23 +118,88 @@ pub(crate) async fn keep_what_opens(
     work: &crate::work_behind::Behind,
     metadata: &mut serde_json::Value,
 ) -> Result<(), GatewayError> {
-    let started_by = lineage(state, parent, Openers::Apart).await?;
-    let mut all = lineage(state, parent, Openers::Counted).await?;
-    all.sessions
-        .retain(|session| !started_by.sessions.contains(session));
-    metadata[STARTED_IN] = serde_json::json!(StartedIn {
-        sessions: started_by.sessions,
-        openers: all.sessions,
-        whole: started_by.whole && all.whole,
-    });
+    metadata[STARTED_IN] = serde_json::json!(StartedIn::beneath(state, parent).await?);
     metadata[crate::work_behind::METADATA_KEY] = serde_json::json!(work);
     Ok(())
 }
 
-/// The sessions above `session` as it keeps them, nearest first, leaving out
-/// the agents that opened a conversation among them.
-pub(crate) fn kept_above(session: &Session) -> Vec<Uuid> {
-    StartedIn::of(session).map_or_else(Vec::new, |kept| kept.sessions)
+/// How far a session's origin is followed to its [`Root`]. A worker's
+/// delegated child of a worker is three hops; anything deeper is a cycle in
+/// the recorded origins, not a lineage.
+const MAX_ORIGIN_HOPS: usize = 16;
+
+/// What a person finds a session under: the conversation, schedule or
+/// operator-started workflow run its origin leads to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Root {
+    Conversation(Uuid),
+    Schedule(Uuid),
+    WorkflowRun(Uuid),
+}
+
+/// The root of `session`, as it was kept when the session or the run it
+/// works for was started, so that no deletion moves a session. Where none
+/// was kept it is followed through what is still stored, to the last session
+/// named.
+///
+/// It ends where a person looks for the session, and a lineage where the
+/// work began: a schedule's run is found under the schedule, though the
+/// schedule may be an agent's work, and a conversation an agent opened is
+/// its own.
+pub(crate) async fn root_of(state: &AppState, session: &Session) -> Result<Root, GatewayError> {
+    let mut current = session.clone();
+    for _ in 0..MAX_ORIGIN_HOPS {
+        if let Some(root) = StartedIn::of(&current).and_then(|kept| kept.root) {
+            return Ok(root);
+        }
+        let above = match current.origin {
+            // A curator session files under the conversation it curated; one
+            // that curated nothing in particular (an instruction from
+            // Settings) is its own root.
+            SessionOrigin::Direct
+            | SessionOrigin::MemoryCuration {
+                attended_session_id: None,
+            } => return Ok(Root::Conversation(current.id)),
+            SessionOrigin::ScheduleRun { schedule_id } => return Ok(Root::Schedule(schedule_id)),
+            SessionOrigin::Delegation { parent_session_id } => parent_session_id,
+            SessionOrigin::MemoryCuration {
+                attended_session_id: Some(attended),
+            } => attended,
+            SessionOrigin::WorkflowWorker { mut run_id } => {
+                let mut dispatching = None;
+                for _ in 0..MAX_ORIGIN_HOPS {
+                    let Some(run) = state.storage.get_workflow_run(run_id).await? else {
+                        break;
+                    };
+                    match run.parent_run_id {
+                        Some(parent_run_id) => run_id = parent_run_id,
+                        None => {
+                            dispatching = run.dispatching_session_id;
+                            break;
+                        }
+                    }
+                }
+                let Some(dispatching) = dispatching else {
+                    return Ok(Root::WorkflowRun(run_id));
+                };
+                if let Some(root) = crate::work_behind::run_started_in(state, run_id)
+                    .await?
+                    .and_then(|kept| kept.root)
+                {
+                    return Ok(root);
+                }
+                dispatching
+            }
+        };
+        match state.storage.get_session(above).await? {
+            Some(session) => current = session,
+            None => return Ok(Root::Conversation(above)),
+        }
+    }
+    let session_id = session.id;
+    tracing::warn!(%session_id, "session origin chain exceeded {MAX_ORIGIN_HOPS} hops; treating as its own root");
+    Ok(Root::Conversation(session_id))
 }
 
 /// How many parents a lineage is followed through. Delegation is bounded
@@ -191,30 +295,20 @@ async fn follow(
     let mut dispatched = None;
     for _ in 0..MAX_LINEAGE_HOPS {
         let Some(session) = state.storage.get_session(current).await? else {
-            // The run's record names what started the turn it was made in as
-            // well, so it says no less than the session would have.
             let kept = match dispatched.take() {
-                Some(run) => crate::work_behind::of_run(state, &run).await?,
-                None => crate::work_behind::Behind {
-                    whole: false,
-                    ..crate::work_behind::Behind::NOTHING
-                },
+                Some(run_id) => crate::work_behind::run_started_in(state, run_id).await?,
+                None => None,
             };
-            extend(&mut sessions, kept.sessions);
-            return Ok(Lineage {
-                sessions,
-                whole: kept.whole,
+            return Ok(match kept {
+                Some(kept) => kept.above(sessions, openers),
+                None => Lineage {
+                    sessions,
+                    whole: false,
+                },
             });
         };
         if let Some(kept) = StartedIn::of(&session) {
-            extend(&mut sessions, kept.sessions);
-            if openers == Openers::Counted {
-                extend(&mut sessions, kept.openers);
-            }
-            return Ok(Lineage {
-                sessions,
-                whole: kept.whole,
-            });
+            return Ok(kept.above(sessions, openers));
         }
         let kept = match &session.origin {
             SessionOrigin::Direct if openers == Openers::Counted => {
@@ -235,7 +329,9 @@ async fn follow(
         if let SessionOrigin::WorkflowWorker { run_id } = session.origin
             && let Some(run) = state.storage.get_workflow_run(run_id).await?
         {
-            dispatched = crate::workflow::originating_run(state, &run).await?;
+            dispatched = crate::workflow::originating_run(state, &run)
+                .await?
+                .map(|run| run.id);
         }
         match parent_session(state, &session.origin).await? {
             // A stored cycle ends where it closes.
