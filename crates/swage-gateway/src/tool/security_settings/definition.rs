@@ -39,6 +39,8 @@ pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
         "require_approval",
         "access_gate",
         "permission_preset",
+        "local_sockets",
+        "egress_hosts",
     ],
 }];
 
@@ -98,6 +100,14 @@ pub(super) fn parameters() -> Value {
                 "type": ["string", "null"],
                 "enum": ["workspace", "read_only", "unrestricted", null],
                 "description": "For save: the preset a new session in the scope starts under. `workspace`, the shipped default, works inside the session's workspace without asking, sandboxed, and asks at its boundary; `read_only` reads without acting; `unrestricted` asks nothing and runs without the sandbox. Sessions already open keep the preset they have."
+            },
+            "local_sockets": {
+                "type": ["array", "null"],
+                "items": { "type": "string" }
+            },
+            "egress_hosts": {
+                "type": ["array", "null"],
+                "items": { "type": "string" }
             }
         },
         "required": ["action", "scope"],
@@ -111,7 +121,9 @@ pub(super) fn parameters() -> Value {
                     { "required": ["sandbox_network"] },
                     { "required": ["require_approval"] },
                     { "required": ["access_gate"] },
-                    { "required": ["permission_preset"] }
+                    { "required": ["permission_preset"] },
+                    { "required": ["local_sockets"] },
+                    { "required": ["egress_hosts"] }
                 ]
             }
         ]

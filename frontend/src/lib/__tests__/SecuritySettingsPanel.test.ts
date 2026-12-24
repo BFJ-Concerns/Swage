@@ -25,7 +25,7 @@ it.each([false, true])("sandbox-only stale form preserves a permanent approval (
   const reading: SecuritySettingsResponse = {
     available_tools: ["shell", "file_write"],
     scope: topic ? { kind: "topic", topic_id: "topic-1" } : { kind: "install" },
-    effective: { permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "warn", require_approval: ["shell", "file_write"] },
+    effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "warn", require_approval: ["shell", "file_write"] },
     overrides: { sandbox_enabled: true, access_gate: topic ? undefined : "warn", require_approval: ["shell", "file_write"] },
     relaxed: [],
   };
@@ -71,7 +71,7 @@ it.each([false, true])("sandbox-only stale form preserves a permanent approval (
 it("sends explicit null only for controls changed to inherit", async () => {
   vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue({
     available_tools: [], scope: { kind: "install" },
-    effective: { permission_preset: "workspace", questions_skipped: false, sandbox_enabled: false, sandbox_network: "open" as const, access_gate: "off", require_approval: [] },
+    effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false, sandbox_enabled: false, sandbox_network: "open" as const, access_gate: "off", require_approval: [] },
     overrides: { sandbox_enabled: false, access_gate: "off", require_approval: [] }, relaxed: [],
   });
   component = mount(SecuritySettingsPanel, { target: document.body });
@@ -84,14 +84,52 @@ it("sends explicit null only for controls changed to inherit", async () => {
   await settle();
   expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({
     sandbox_enabled: null, sandbox_network: null, require_approval: null, access_gate: null,
-    permission_preset: null,
+    permission_preset: null, local_sockets: null, egress_hosts: null,
   });
+});
+
+it.each([false, true])("saves the sockets and hosts a sandboxed command may reach (topic=%s)", async (topic) => {
+  const reading: SecuritySettingsResponse = {
+    available_tools: [], scope: topic ? { kind: "topic", topic_id: "topic-1" } : { kind: "install" },
+    effective: { local_sockets: ["/run/docker.sock"], egress_hosts: [], environment_passthrough: ["EDITOR"], permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open", access_gate: "token", require_approval: [] },
+    overrides: {}, relaxed: [],
+  };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(reading);
+  vi.mocked(api.fetchTopicSecuritySettings).mockResolvedValue(reading);
+  vi.mocked(api.saveInstallSecuritySettings).mockResolvedValue(reading);
+  vi.mocked(api.saveTopicSecuritySettings).mockResolvedValue(reading);
+  component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: topic ? "topic-1" : null } });
+  await settle();
+  const readout = document.querySelector('[aria-label="Effective security checks"]')!;
+  expect(readout.textContent).toContain("Local sockets: /run/docker.sock");
+  expect(readout.textContent).toContain("Variables passed to commands: EDITOR");
+
+  const scope = topic ? "this topic" : "the install";
+  const mode = document.querySelector<HTMLSelectElement>(`[aria-label="Local sockets for ${scope}"]`)!;
+  mode.value = "own"; mode.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  // A scope's own list starts from the one it was following.
+  const sockets = document.querySelector<HTMLTextAreaElement>('[aria-label="Local sockets, one to a line"]')!;
+  expect(sockets.value).toBe("/run/docker.sock");
+  sockets.value = "/run/docker.sock\n\n  ~/db/  \n"; sockets.dispatchEvent(new Event("input", { bubbles: true }));
+  const hosts = document.querySelector<HTMLSelectElement>(`[aria-label="Hosts reached without asking for ${scope}"]`)!;
+  hosts.value = "own"; hosts.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  const names = document.querySelector<HTMLTextAreaElement>('[aria-label="Hosts reached without asking, one to a line"]')!;
+  names.value = "*.example.org"; names.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  const sent = { local_sockets: ["/run/docker.sock", "~/db/"], egress_hosts: ["*.example.org"] };
+  if (topic) expect(api.saveTopicSecuritySettings).toHaveBeenCalledWith("topic-1", sent);
+  else expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith(sent);
 });
 
 it("shows the confinement and questions new unrestricted sessions use", async () => {
   vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue({
     available_tools: ["shell"], scope: { kind: "install" },
     effective: {
+      local_sockets: [], egress_hosts: [], environment_passthrough: [],
       permission_preset: "unrestricted", questions_skipped: false, sandbox_enabled: true,
       sandbox_network: "open", access_gate: "token", require_approval: ["shell"],
     },
@@ -107,7 +145,7 @@ it("shows the confinement and questions new unrestricted sessions use", async ()
 it("confines the sandbox network for the install", async () => {
   vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue({
     available_tools: [], scope: { kind: "install" },
-    effective: { permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open", access_gate: "token", require_approval: [] },
+    effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open", access_gate: "token", require_approval: [] },
     overrides: {}, relaxed: [],
   });
   component = mount(SecuritySettingsPanel, { target: document.body });
@@ -124,7 +162,7 @@ it("follows the install's sandbox saved elsewhere on the page", async () => {
   const reading = (enabled: boolean): SecuritySettingsResponse => ({
     available_tools: ["shell"],
     scope: { kind: "install" },
-    effective: { sandbox_enabled: enabled, sandbox_network: "open", access_gate: "token", require_approval: [], permission_preset: "workspace", questions_skipped: false },
+    effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], sandbox_enabled: enabled, sandbox_network: "open", access_gate: "token", require_approval: [], permission_preset: "workspace", questions_skipped: false },
     overrides: enabled ? {} : { sandbox_enabled: false },
     relaxed: [],
   });
@@ -143,7 +181,7 @@ it("reloads a topic's checks once for a save made elsewhere, and only then", asy
   const reading = (): SecuritySettingsResponse => ({
     available_tools: ["shell"],
     scope: { kind: "topic", topic_id: "topic-1" },
-    effective: { sandbox_enabled: true, sandbox_network: "open", access_gate: "token", require_approval: [], permission_preset: "workspace", questions_skipped: false },
+    effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], sandbox_enabled: true, sandbox_network: "open", access_gate: "token", require_approval: [], permission_preset: "workspace", questions_skipped: false },
     overrides: {},
     relaxed: [],
   });
@@ -163,7 +201,7 @@ function installReading(enabled: boolean): SecuritySettingsResponse {
   return {
     available_tools: ["shell"],
     scope: { kind: "install" },
-    effective: { sandbox_enabled: enabled, sandbox_network: "open", access_gate: "token", require_approval: [], permission_preset: "workspace", questions_skipped: false },
+    effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], sandbox_enabled: enabled, sandbox_network: "open", access_gate: "token", require_approval: [], permission_preset: "workspace", questions_skipped: false },
     overrides: enabled ? {} : { sandbox_enabled: false },
     relaxed: [],
   };
