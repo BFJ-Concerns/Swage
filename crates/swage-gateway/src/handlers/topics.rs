@@ -83,8 +83,11 @@ pub async fn update_topic(
 /// `DELETE /api/topics/:id` — delete a topic.
 ///
 /// Returns 204 No Content on success, 404 if not found, or 409 if refusing
-/// to delete the general scope, or the topic an agent asking for the
-/// deletion is running in, which would delete its own session.
+/// to delete the general scope, a topic holding knowledge that is never
+/// deleted, or the topic an agent asking for the deletion is running in,
+/// which would delete its own session. Also 409 where a workflow run in the
+/// topic has not ended in time, by when what was running has been told to
+/// stop.
 pub async fn delete_topic(
     State(state): State<AppState>,
     caller: RouteCaller,
