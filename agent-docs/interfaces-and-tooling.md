@@ -2677,6 +2677,7 @@ call raises `swage.ToolError`, whose `result` holds any returned data.
 | `browser_navigate` | Open a URL. |
 | `browser_snapshot` | Inspect the current page. |
 | `browser_act` | Click, type, select or scroll on the current page. |
+| `browser_hand_over` | Ask the person to use the current page themselves, for the `reason` given, and wait until they hand it back. |
 
 Set `action` to `click`, `type`, `select` or `scroll`. Use the latest
 snapshot's `ref` to click an element, type `text` into a field or choose
@@ -2686,7 +2687,51 @@ an `option` by exact label or value. To scroll, pass `direction` (`up` or
 a `secret://` reference is typed as the secret's value, only where
 [its scope covers the page](#where-a-tool-may-use-a-secret).
 
-Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
+`browser_hand_over` raises a `sign_in` question on every preset and returns
+a snapshot of the page once the person hands it back. It is refused, with
+nobody asked, in an unattended turn and where the session has no website
+open. While the person has a session's page, because of this or because they
+took it unasked, every browser call of that session is refused before it
+runs (`Slot::with_person` in `browser/session_pages.rs`).
+
+#### Pages the person uses
+
+`browser/person.rs` gives the person a page through the client API, which no
+agent's tool reaches (`GET` and `POST /api/browser-pages`,
+`GET /api/browser-pages/{id}/view`, `POST /api/browser-pages/{id}/input` and
+`/close`; wire types in `swage-protocol`'s `client/browser_page.rs`):
+
+- Opening with a `session_id` takes that session's page as it stands, or
+  opens `address` where it has none. Without one the page belongs to no
+  session. A page already taken is the same page again, so it can be carried
+  on from another device.
+- A view holds a picture and the page's parts, read by a script in an
+  isolated world of the document (`person/read_parts.js`). `view?seen=<stamp>`
+  waits up to 20 seconds for a view with another stamp. Frames of other
+  origins and closed shadow roots are in the picture alone (`parts_missing`).
+- Inputs are pointer, wheel, key and text events, or act on a part by its
+  `reference`. A window the page opens is shown in its place, and a JavaScript
+  dialog is passed on to be answered.
+- The person may open any `http` or `https` address except the gateway's own.
+  Handing a page back adds its host to the session's decided sites.
+- Closing with `finished` hands a session's page back and allows the waiting
+  `sign_in` question. Closing without it closes the page and refuses the
+  question. A page not viewed for 30 minutes is closed.
+- What was typed is held in memory only, as runs of four characters or more,
+  and joins `SiteGate::typed_secrets` when the page is handed back; fields
+  left filled are masked by element. The debug output of these requests names
+  their kind alone, and the log filter caps the browser's transport libraries
+  at `info`, below the level at which they write messages
+  (`startup.rs::build_log_filter`).
+- `browser_page_taken` and `browser_page_returned` audit events (entity kind
+  `browser_page`) record the site's origin, whether it was finished and handed
+  back, and how long it was open.
+
+Chromium starts with `--restore-last-session`, which keeps cookies that name
+no end date across a restart; the saved tabs themselves are deleted first
+(`forget_open_tabs`), so none reopens.
+
+Each browser tool returns a text accessibility snapshot. Over `max_snapshot_bytes`
 (`[tools.browser]`, default `40000`) the snapshot is elided
 (`truncate_snapshot` in `browser/render.rs`):
 

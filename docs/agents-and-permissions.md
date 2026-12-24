@@ -652,7 +652,7 @@ reviewed and confined.
 - **Read-only** refuses every call that would change something — file edits,
   commands, browser actions — and any location outside the workspace or new
   site. Calls that only read, browsing allowed sites included, still run.
-- **Unrestricted** asks nothing and runs commands without the sandbox. A
+- **Unrestricted** asks for no permission and runs commands without the sandbox. A
   location or site it reaches without asking is still recorded in the audit
   trail.
 
@@ -1187,6 +1187,7 @@ you also choose how far your answer reaches.
 | Running without the sandbox | The sandbox could not start (see above) |
 | A secret, on a website | The agent asks the browser to type a stored secret, and the browser's typing needs review |
 | A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
+| Using a page yourself | The agent asks you to do something on a website that only you can, such as signing in with a code (see [Using a website yourself](interfaces-and-tooling.md#using-a-website-yourself)). It is asked under every preset, since nobody else can do it |
 | Switching to unrestricted | You switch the conversation to the unrestricted preset from its session bar |
 
 ### How far an answer reaches

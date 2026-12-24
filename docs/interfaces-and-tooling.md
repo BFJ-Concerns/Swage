@@ -1488,6 +1488,47 @@ secret could have been created with. For a secret read from an environment
 variable or a file, give a new `external_reference` or `metadata` instead:
 a `value` is refused.
 
+### Using a website yourself
+
+Some websites want more than a password: a code sent to your phone, or a
+check that you are a person. Sign in to one of those yourself, in the browser
+your agents use, and it stays signed in for them, after the browser and the
+gateway have restarted too. Swage shows you the page, so it does not matter
+that the gateway's machine has no screen or that you are on a phone. There
+are three ways to it:
+
+- An agent asks you to, in the conversation. **Open the page** on the
+  question takes you to the page as the agent left it, and **Not now** tells
+  the agent that you will not.
+- **Use its browser yourself**, among a session's actions, takes the page its
+  agent has open, whether or not the agent asked.
+- **Settings → Security → Signing in yourself** opens a website with no agent
+  involved.
+
+The page is shown as a picture, which you use with a pointer or by touch, and
+below it as a list of the page's own text, fields and buttons, which work
+from a keyboard, with a screen reader or by voice. To type straight onto the
+picture, click it or press Enter on it; Escape gives the keyboard back. A
+part of the page that belongs to another website, as some "I am not a robot"
+checks do, is in the picture only.
+
+While you have a session's page, its agent can neither see nor use it. When
+you hand it back, the agent carries on from what the page then shows. What
+you typed goes to the website: it is in no record or log. What you typed of
+four characters or more is masked wherever the page repeats it to the agent,
+and so is every field you left filled in. The audit trail records that you
+took a page and handed it back, with the website's address and nothing else
+of the page. Handing a page back also lets that session's agent read the
+website it is on.
+
+A page you leave open closes after thirty minutes without your looking at it,
+and its agent is not given it.
+
+The browser runs on the gateway's machine, so a passkey kept on your phone or
+computer cannot be used there; choose another way to sign in. Nor can you
+download or upload a file, or use a website that asks for a password in a box
+of the browser's own rather than on a page.
+
 ### Where a tool may use a secret
 
 An agent can have the browser type a stored secret into a page without
@@ -2228,8 +2269,10 @@ runtime is found, the gateway logs why and the tool refuses each call with
 that reason.
 
 **Browser** — `browser_navigate` opens a page, `browser_snapshot` reads the
-current page, and `browser_act` takes a `click`, `type`, `select`, or
-`scroll` action. Each returns a text snapshot of the page's accessibility
+current page, `browser_act` takes a `click`, `type`, `select`, or `scroll`
+action, and `browser_hand_over` asks you to do something on the page
+yourself, such as signing in, and waits until you hand it back (see
+[Using a website yourself](#using-a-website-yourself)). Each returns a text snapshot of the page's accessibility
 tree. A snapshot larger than `max_snapshot_bytes` under `[tools.browser]`
 (40,000 bytes by default) is cut down to fit. Where the page gives an
 accessibility tree, whole sections of the page collapse to one line,

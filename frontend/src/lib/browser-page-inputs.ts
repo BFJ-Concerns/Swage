@@ -1,0 +1,105 @@
+// What the person does to the picture of a page, as the inputs the gateway
+// carries out on the page itself.
+import type { BrowserPageInput } from "./protocol/BrowserPageInput";
+import type { BrowserPagePicture } from "./protocol/BrowserPagePicture";
+
+/** Keys that type nothing and go to the page. Any other stays with the person's own browser, or with what draws the page. */
+const PAGE_KEYS = new Set([
+  "Enter", "Tab", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown",
+  "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+]);
+
+/** Letters that, with Control, edit the text of a field: select all, undo and redo. */
+const EDITING_LETTERS = new Set(["a", "z", "y"]);
+
+/**
+ * The input a key press makes on the page, or `null` for one the person's own
+ * browser keeps, such as a new tab. The page's browser takes Control where a
+ * Mac has Command.
+ */
+export function keyInput(event: KeyboardEvent): BrowserPageInput | null {
+  if (event.isComposing) return null;
+  const { key, shiftKey, altKey } = event;
+  // Alt Gr, which types, is reported as Control and Alt held together. On a
+  // Mac, Option alone does the same.
+  const altTypes = /Mac|iP(hone|ad|od)/.test(navigator.platform);
+  const typing = !event.metaKey
+    && (event.getModifierState("AltGraph") || (!event.ctrlKey && (!altKey || altTypes)));
+  if ([...key].length === 1 && typing) return { kind: "text", text: key };
+  const control = event.ctrlKey || event.metaKey;
+  if (PAGE_KEYS.has(key) || (control && !altKey && EDITING_LETTERS.has(key.toLowerCase()))) {
+    return { kind: "key", key, shift: shiftKey, control, alt: altKey, meta: false };
+  }
+  return null;
+}
+
+/** The point of the page under a point of the screen. */
+export function pagePoint(
+  picture: Pick<BrowserPagePicture, "width" | "height">,
+  drawn: Pick<DOMRect, "left" | "top" | "width" | "height">,
+  at: { clientX: number; clientY: number },
+): { x: number; y: number } {
+  const along = (offset: number, shown: number, whole: number) =>
+    shown === 0 ? 0 : Math.min(Math.max((offset / shown) * whole, 0), whole - 1);
+  return {
+    x: along(at.clientX - drawn.left, drawn.width, picture.width),
+    y: along(at.clientY - drawn.top, drawn.height, picture.height),
+  };
+}
+
+/** `next` as part of `last`, where the page would see no difference. */
+function merged(last: BrowserPageInput, next: BrowserPageInput): BrowserPageInput | null {
+  if (last.kind === "text" && next.kind === "text") return { kind: "text", text: last.text + next.text };
+  if (last.kind === "pointer" && next.kind === "pointer" && last.phase === "move" && next.phase === "move") return next;
+  if (last.kind === "scroll" && next.kind === "scroll") {
+    return { ...next, across: last.across + next.across, down: last.down + next.down };
+  }
+  if (last.kind === "resize" && next.kind === "resize") return next;
+  return null;
+}
+
+/**
+ * Sends inputs in the order they were made, one request at a time. What is
+ * done while a request is on its way goes together in the next, so that a
+ * slow connection falls no further behind.
+ */
+export class InputQueue {
+  #waiting: BrowserPageInput[] = [];
+  #sending: Promise<void> | null = null;
+  readonly #send: (inputs: BrowserPageInput[]) => Promise<void>;
+  readonly #failed: (error: unknown) => void;
+
+  constructor(send: (inputs: BrowserPageInput[]) => Promise<void>, failed: (error: unknown) => void) {
+    this.#send = send;
+    this.#failed = failed;
+  }
+
+  /** Resolves once the inputs have been carried out, or could not be. */
+  add(...inputs: BrowserPageInput[]): Promise<void> {
+    for (const input of inputs) {
+      const last = this.#waiting.at(-1);
+      const both = last && merged(last, input);
+      if (both) this.#waiting[this.#waiting.length - 1] = both;
+      else this.#waiting.push(input);
+    }
+    this.#sending ??= this.#drain();
+    return this.#sending;
+  }
+
+  async #drain(): Promise<void> {
+    // What is done at once goes in one request.
+    await null;
+    while (this.#waiting.length > 0) {
+      const inputs = this.#waiting;
+      this.#waiting = [];
+      try {
+        await this.#send(inputs);
+      } catch (error) {
+        // What was done after it was meant for a page that took it.
+        this.#waiting = [];
+        this.#failed(error);
+      }
+    }
+    this.#sending = null;
+  }
+}

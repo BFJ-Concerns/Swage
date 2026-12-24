@@ -25,6 +25,7 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("../protocol/client")>(),
   getPermissionPreset: async () => ({ status: "current", preset: "workspace" }),
   listReplyControls: async () => ({ controls: [] }),
+  openBrowserPage: async ({ session_id }: { session_id: string }) => ({ id: `page-of-${session_id}` }),
 }));
 
 beforeEach(() => {
@@ -429,6 +430,15 @@ describe("ConversationChannel session header controls", () => {
     flushSync(() => buttonWithText("Topic settings")!.click());
     expect(onOpenTopicSettings).toHaveBeenCalledTimes(2);
     expect(actions.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("leads to the session's browser page from its actions", async () => {
+    const onNavigate = vi.fn();
+    const store = makeConversationStore([], null);
+    component = mountChannel(store, undefined, { onNavigate });
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Use its browser yourself")!.click());
+    await vi.waitFor(() => expect(onNavigate).toHaveBeenCalledWith(`/browser/page-of-${store.activeConversation!.id}`));
   });
 
   it("lets a person keep the session or confirm deletion after seeing the warning", async () => {

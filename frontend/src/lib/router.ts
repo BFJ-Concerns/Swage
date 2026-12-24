@@ -54,6 +54,8 @@ export interface Route {
   // Set when the URL names a workflow run, so the run's recorded journal
   // and terminal account can be read back on its own surface.
   workflowRunId: string | null;
+  // Set when the URL is that of the gateway's browser, used by the person.
+  browser: BrowserAddress | null;
   settingsTab: SettingsTab | null;
   settingsTopicSlug: string | null;
   settingsTopicTab: TopicSettingsTab | null;
@@ -79,6 +81,7 @@ function rootRoute(pathname = "/", notFound = false): Route {
     library: false,
     place: null,
     workflowRunId: null,
+    browser: null,
     settingsTab: null,
     settingsTopicSlug: null,
     settingsTopicTab: null,
@@ -129,6 +132,17 @@ function memoryPageAddress(query: URLSearchParams): MemoryPageAddress | null {
 }
 
 /**
+ * A page of the gateway's browser the person has open, or, with no `pageId`,
+ * the form that opens one: for a session and with a website filled in, where
+ * the link names them.
+ */
+export interface BrowserAddress {
+  pageId: string | null;
+  sessionId: string | null;
+  website: string | null;
+}
+
+/**
  * Derive a Route from a URL path, optionally carrying a query string.
  *
  * Recognised patterns:
@@ -141,6 +155,9 @@ function memoryPageAddress(query: URLSearchParams): MemoryPageAddress | null {
  *   /activity                           → what is running and waiting across every session
  *   /schedules                          → the schedules, and their runs
  *   /workflow-runs/:id                  → read back that run's record and terminal account
+ *   /browser                            → open a website in the gateway's browser yourself
+ *                                         (accepts ?session=:id and ?website=:address)
+ *   /browser/:id                        → a page of that browser you have open
  *   /settings/memory?reference=:ref     → the memory settings tab with that page open
  *   /settings/providers?provider=:id    → the providers settings tab with that provider in view
  *   anything else                       → treated as root (unrecognised paths get SPA fallback)
@@ -170,6 +187,17 @@ export function parseRoute(location: string): Route {
     return {
       ...rootRoute(pathname),
       workflowRunId: decodeURIComponent(workflowRunMatch[1]),
+    };
+  }
+  const browserMatch = pathname.match(/^\/browser(?:\/([^/]+))?$/);
+  if (browserMatch) {
+    return {
+      ...rootRoute(pathname),
+      browser: {
+        pageId: browserMatch[1] === undefined ? null : decodeURIComponent(browserMatch[1]),
+        sessionId: query.get("session"),
+        website: query.get("website"),
+      },
     };
   }
   const topicSettingsMatch = pathname.match(

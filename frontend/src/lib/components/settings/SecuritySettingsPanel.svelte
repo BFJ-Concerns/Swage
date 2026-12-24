@@ -11,10 +11,15 @@
   import ApprovalToolPicker from "./ApprovalToolPicker.svelte";
   import RememberedAnswers from "./RememberedAnswers.svelte";
   import WebsitePasswords from "./WebsitePasswords.svelte";
+  import WebsiteSignIn from "./WebsiteSignIn.svelte";
   import { CHECK_LABELS, relaxedBy } from "../../security-settings";
   import { latestSecurityRequest, savedInstallSecurity, securityRequestOrder } from "../../stores/install-security";
 
-  let { topicId = null, onSaved }: { topicId?: string | null; onSaved?: () => void | Promise<void> } = $props();
+  let { topicId = null, onSaved, onNavigate }: {
+    topicId?: string | null;
+    onSaved?: () => void | Promise<void>;
+    onNavigate?: (path: string) => void;
+  } = $props();
   let security = $state<SecuritySettingsResponse | null>(null);
   let sandbox = $state("inherit");
   let network = $state("inherit");
@@ -216,7 +221,10 @@
 </section>
 
 <RememberedAnswers {topicId} />
-{#if !topicId}<WebsitePasswords />{/if}
+{#if !topicId}
+  <WebsitePasswords />
+  <WebsiteSignIn {onNavigate} />
+{/if}
 
 <style>
   .in-force {

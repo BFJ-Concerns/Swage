@@ -18,6 +18,8 @@
   import HostSandboxNotice from "./HostSandboxNotice.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
   import ActivityPage from "./ActivityPage.svelte";
+  import BrowserPages from "./BrowserPages.svelte";
+  import PersonBrowserPage from "./PersonBrowserPage.svelte";
   import SessionIndex from "./SessionIndex.svelte";
   import SettingsIndex from "./SettingsIndex.svelte";
   import SurfacesPane from "./SurfacesPane.svelte";
@@ -219,6 +221,7 @@
     };
   });
 
+  const browser = $derived(route?.browser ?? null);
   const settingsTab = $derived(route?.settingsTab ?? null);
   const settingsTopicSlug = $derived(route?.settingsTopicSlug ?? null);
   const settingsTopicTab = $derived(route?.settingsTopicTab ?? null);
@@ -239,7 +242,7 @@
     Boolean(route?.conversationId && route.conversationId !== activeConversation?.id),
   );
   // Cards name surfaces even before the pane and its library are opened.
-  const sessionInView = $derived(place === "sessions" && !workflowRunId && !libraryMode && !openingConversation
+  const sessionInView = $derived(place === "sessions" && !workflowRunId && !browser && !libraryMode && !openingConversation
     ? activeConversation?.id : undefined);
   const showSurfaces = $derived(Boolean(sessionInView) && surfacesOpen);
   $effect(() => {
@@ -423,6 +426,16 @@
             loadState={workflowRunLoadState}
             errorMessage={workflowRunError}
           />
+        </main>
+      {:else if browser}
+        <main class="scroll-page reading-band" use:fieldClearing>
+          {#if browser.pageId}
+            <PersonBrowserPage pageId={browser.pageId} {onNavigate} />
+          {:else}
+            {#key route}
+              <BrowserPages sessionId={browser.sessionId} website={browser.website} {onNavigate} />
+            {/key}
+          {/if}
         </main>
       {:else if libraryMode}
         <!-- The shared library's catalogue: what is saved, described and
