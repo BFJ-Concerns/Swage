@@ -35,7 +35,7 @@ pub(crate) const NO_PAGE: &str = "This session's browser has no website open, so
      they were not asked. Open the website with `browser_navigate`, go to the step that needs \
      them, then call this again.";
 
-/// The page's address holds a stored secret, so the question cannot say
+/// The website's own address holds a stored secret, so the question cannot say
 /// where the person would be going.
 pub(crate) const SECRET_ADDRESS: &str = "The website's address contains a stored secret, so the person could not be shown where \
      they would be going, and they were not asked. If the website can be reached at an address \
