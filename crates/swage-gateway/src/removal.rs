@@ -118,6 +118,9 @@ pub(crate) async fn remove_topic(
 /// Stop every turn and reply control running in a conversation, wait for
 /// each to end, and stop its plugin processes.
 async fn stop_work(state: &AppState, session_id: Uuid) {
+    // A turn's Stop leaves the hooks told of its end running, and the turn
+    // is not over until they are.
+    let _closed = state.plugin_invocations.close_session(session_id);
     state
         .session_authority
         .transition(session_id)

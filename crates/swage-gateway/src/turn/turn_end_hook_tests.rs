@@ -71,21 +71,33 @@ async fn gateway_with_end_hook_on(
     storage: Arc<swage_storage::SqliteStorage>,
 ) -> (Arc<AppState>, Uuid) {
     let (state, session_id) = gateway_for_hooks(root, provider, config, storage).await;
+    attach_end_hook(
+        &state,
+        root,
+        r#"const model = await swage.model().then(({ model }) => ` on ${model}`, () => "");
+            return { action: `ended ${event.turnId} ${event.state}${model}` };"#,
+    )
+    .await;
+    (state, session_id)
+}
+
+/// Attach a `turn_end` hook that runs `body` on its `event`, and an inbound
+/// hook that vetoes the message `Veto me`.
+async fn attach_end_hook(state: &AppState, root: &std::path::Path, body: &str) {
     let package = root.join("end-hook");
     std::fs::create_dir(&package).unwrap();
     std::fs::write(
         package.join("plugin.toml"),
-        "name = \"end-hook\"\nversion = \"1\"\ndescription = \"Reports each turn's end.\"\nscript = \"plugin.js\"\n[[provides.hooks]]\npoint = \"turn_end\"\nmode = \"observe\"\n[[provides.hooks]]\npoint = \"message_inbound\"\nmode = \"veto\"\n",
+        "name = \"end-hook\"\nversion = \"1\"\ndescription = \"Reports each turn's end.\"\nscript = \"plugin.js\"\ngrants = [\"model\"]\n[[provides.hooks]]\npoint = \"turn_end\"\nmode = \"observe\"\n[[provides.hooks]]\npoint = \"message_inbound\"\nmode = \"veto\"\n",
     )
     .unwrap();
     std::fs::write(
         package.join("plugin.js"),
-        r#"swage.provide.hook("turn_end", async (event) => {
-            const model = await swage.model().then(({ model }) => ` on ${model}`, () => "");
-            return { action: `ended ${event.turnId} ${event.state}${model}` };
-        });
+        format!(
+            r#"swage.provide.hook("turn_end", async (event) => {{ {body} }});
         swage.provide.hook("message_inbound", (event) =>
-            event.content === "Veto me" ? { action: "veto", reason: "not this one" } : { action: "continue" });"#,
+            event.content === "Veto me" ? {{ action: "veto", reason: "not this one" }} : {{ action: "continue" }});"#
+        ),
     )
     .unwrap();
     state.plugins.install(&package, &[], None).await.unwrap();
@@ -116,7 +128,6 @@ async fn gateway_with_end_hook_on(
     ];
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
     assert_eq!(revision.activation, RevisionActivation::Active);
-    (state, session_id)
 }
 
 /// The session's one turn, as recorded.
@@ -888,4 +899,109 @@ async fn stop_plugin_completion(hook: bool) {
     let sent = received.lock().unwrap();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["messages"][0]["content"], "end");
+}
+
+/// Answers a turn, and never answers a plugin's own completion.
+struct SilentToPlugins {
+    turns: crate::test_support::MockProvider,
+    asked: Notify,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for SilentToPlugins {
+    fn model_id(&self) -> &str {
+        self.turns.model_id()
+    }
+
+    async fn complete(
+        &self,
+        _: swage_core::CompletionRequest,
+    ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+        self.asked.notify_one();
+        std::future::pending().await
+    }
+
+    async fn complete_with_tools(
+        &self,
+        request: swage_core::ToolCompletionRequest,
+    ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+        self.turns.complete_with_tools(request).await
+    }
+
+    fn stream(
+        &self,
+        request: swage_core::CompletionRequest,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = swage_core::StreamChunk> + Send>> {
+        self.turns.stream(request)
+    }
+}
+
+/// A turn is over once its end hooks have run, and a Stop leaves them
+/// running. A conversation deleted meanwhile ends them.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_conversation_ends_a_hook_still_running_after_its_turn() {
+    let bound = std::time::Duration::from_secs(10);
+    let root = tempfile::tempdir().unwrap();
+    let provider = Arc::new(SilentToPlugins {
+        turns: crate::test_support::MockProvider::new(
+            crate::test_support::provider_witness_chunks(),
+        ),
+        asked: Notify::new(),
+    });
+    let (state, session_id) = gateway_for_hooks(
+        root.path(),
+        provider.clone(),
+        swage_config::ResolvedConfig::default(),
+        Arc::new(swage_storage::SqliteStorage::in_memory().unwrap()),
+    )
+    .await;
+    attach_end_hook(
+        &state,
+        root.path(),
+        r#"await swage.complete({ messages: [{ role: "user", content: event.turnId }] });"#,
+    )
+    .await;
+    let running = Arc::clone(&state);
+    let turn = tokio::spawn(async move {
+        process_turn(
+            &running,
+            session_id,
+            None,
+            "Hi".to_string(),
+            mpsc::unbounded_channel().0,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+    });
+    tokio::time::timeout(bound, provider.asked.notified())
+        .await
+        .expect("the end hook asks the model");
+    assert!(!turn.is_finished());
+
+    tokio::time::timeout(
+        bound,
+        crate::removal::delete_conversation(
+            &state,
+            session_id,
+            &crate::config_change::RouteCaller::PERSON,
+        ),
+    )
+    .await
+    .expect("the deletion does not wait for the hook's model")
+    .unwrap();
+
+    tokio::time::timeout(bound, turn)
+        .await
+        .expect("the turn is over")
+        .unwrap()
+        .unwrap();
+    assert!(
+        state
+            .storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
