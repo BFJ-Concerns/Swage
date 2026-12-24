@@ -1375,7 +1375,7 @@ value is `LoginDetails`:
 | Detail | Meaning |
 |---|---|
 | `agents` | Ids of the agents that may use it. Absent, any agent may, as far as its preset goes; an empty list lets none. Rows from 0.1.0 have none |
-| `waits_for_yes` | The person is asked before an agent uses it |
+| `waits_for_yes` | The person is asked before an agent uses it, except under the `unrestricted` preset |
 | `kept_until` | `{kind: "date", at}`, `{kind: "conversation", session_id}` or `{kind: "schedule", schedule_id}`. The login is refused from its end on (`SecretManager::active_secret`), and `login::spawn_removal_loop_until_cancelled` removes it within a minute |
 
 `last_used_at` is written where a value is read to be used. A login's name is
@@ -1418,7 +1418,8 @@ returns at once. `GET /api/login-requests?session_id=` lists those waiting.
 agent to `agents` where that is a list, and
 `POST /api/login-requests/{id}/decline` declines. Neither is offered to an
 agent (`THE_PERSONS_ALONE`). Storing a login of the same name in any other way
-settles the request too. The conversation is then queued a message of platform
+settles the request too, as storing one for another conversation's request
+does. The conversation is then queued a message of platform
 origin with the login's name, or word that it was declined. A settled request
 answers `validation_error`. Audit events: `login_request_asked`,
 `login_request_stored`, `login_request_declined`.

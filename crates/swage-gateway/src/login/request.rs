@@ -118,6 +118,8 @@ pub(crate) async fn store(
         return Err(GatewayError::ValidationError(ALREADY_SETTLED.into()));
     };
     carry_on(state, &settled, &login.name).await;
+    // Another conversation may be waiting for the same login.
+    settle_with(state, login.id, &login.name).await?;
     Ok(settled)
 }
 
@@ -133,8 +135,8 @@ pub(crate) async fn decline(state: &AppState, id: Uuid) -> Result<LoginRequest, 
     Ok(declined)
 }
 
-/// Settle every request for a login of this name, once the person has stored
-/// one in Settings and not in the box a conversation showed.
+/// Settle every request still waiting for a login of this name, once the
+/// person has stored one, whether in Settings or for one of the requests.
 pub(crate) async fn settle_with(
     state: &AppState,
     login_id: Uuid,
@@ -192,12 +194,24 @@ async fn tell(state: &AppState, request: &LoginRequest, name: &str) -> Result<()
             request.name
         )
     };
-    let thread = crate::thread_selection::resolve_thread_for_session(
-        state.storage.as_ref(),
-        request.session_id,
-        None,
-    )
-    .await?;
+    let asked_in = match request.turn_id {
+        Some(turn_id) => state.storage.get_turn(turn_id).await?,
+        None => None,
+    }
+    .map(|turn| turn.thread_id);
+    let in_thread = |thread_id| {
+        crate::thread_selection::resolve_thread_for_session(
+            state.storage.as_ref(),
+            request.session_id,
+            thread_id,
+        )
+    };
+    // A branch abandoned since takes no more turns, so the word of it goes to
+    // the main thread.
+    let thread = match in_thread(asked_in).await {
+        Err(_) if asked_in.is_some() => in_thread(None).await,
+        found => found,
+    }?;
     let found_holding = state
         .turn_ownership
         .session(request.session_id)

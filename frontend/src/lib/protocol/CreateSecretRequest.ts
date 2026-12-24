@@ -54,4 +54,4 @@ external_reference?: string | null,
 /**
  * What is kept with a login beside its value.
  */
-details?: LoginDetails | null, };
+details?: LoginDetails, };

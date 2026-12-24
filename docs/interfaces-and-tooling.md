@@ -1511,7 +1511,8 @@ conversation. For each you can say:
   With none, any site or program an agent signs in to can have it.
 - **Who may use it**: any agent as far as its own permissions let it, or only
   the agents you choose. You can also have an agent ask you before it uses
-  the login, whatever its permissions.
+  the login. A conversation you switched to unrestricted asks nothing, this
+  included.
 - **How long it is kept**: until you remove it, to the end of a day, until
   the conversation is archived or deleted, or until a schedule has made its
   last run. A login that has reached its end cannot be used from that moment,
@@ -1581,7 +1582,8 @@ remove_command = 'pass rm --force "swage/$SWAGE_LOGIN_ID"'
 
 The gateway runs them with a shell on its host, outside the sandbox. The first
 is given the login on its standard input, and each finds the login's id in
-`SWAGE_LOGIN_ID` and its name in `SWAGE_LOGIN_NAME`. All three are needed, and
+`SWAGE_LOGIN_ID` and its name in `SWAGE_LOGIN_NAME`. File a login under its
+id, since you can rename it later. All three are needed, and
 an agent cannot change them. Each has a minute to finish, so a store that asks
 to be unlocked has time to be answered. Logins stored before you set them stay
 in Swage.

@@ -8,7 +8,7 @@
  */
 export type LoginsConfig = {
 /**
- * A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID and SWAGE_LOGIN_NAME saying which it is. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.
+ * A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID saying which it is and SWAGE_LOGIN_NAME what it is called. File each login under its id: its name can be changed. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.
  */
 save_command: string,
 /**

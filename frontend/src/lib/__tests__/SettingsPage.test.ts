@@ -241,6 +241,7 @@ describe("SettingsPage", () => {
       memory: payload.memory ?? held.memory,
       judge: payload.judge ?? held.judge,
       attachments: payload.attachments ?? held.attachments,
+      logins: payload.logins ?? held.logins,
       voice: payload.voice ?? held.voice,
       restart_required: true,
       can_restart: false,

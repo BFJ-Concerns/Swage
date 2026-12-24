@@ -906,8 +906,8 @@ pub struct LoginDetails {
     /// as its own permissions let it; an empty list lets none.
     #[serde(default)]
     pub agents: Option<Vec<String>>,
-    /// Whether an agent waits for the person's yes before it uses the login,
-    /// whatever its permissions.
+    /// Whether an agent waits for the person's yes before it uses the login.
+    /// The unrestricted preset asks nothing, so it does not wait.
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub waits_for_yes: bool,

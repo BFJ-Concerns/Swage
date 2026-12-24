@@ -694,13 +694,16 @@ impl SecretManager {
                 .or_else(|| existing.external_reference.clone()),
             metadata,
         };
-        self.mask_from_now(request.value.as_deref());
+        // A value is masked before anything can record it, and only once it is
+        // known to be one that will be kept.
         if elsewhere && let Some(value) = rotation.value.take() {
             validate_resolved_material(&existing.material_kind, &value)?;
+            self.mask_from_now(Some(&value));
             other_store::save(&self.store, existing.id, &existing.name, &value).await?;
             rotation.value_replaced_elsewhere = true;
         }
         validate_rotation(&existing, &rotation)?;
+        self.mask_from_now(rotation.value.as_deref());
         if rotation.external_reference != existing.external_reference {
             other_store::forget_last_value(id);
         }

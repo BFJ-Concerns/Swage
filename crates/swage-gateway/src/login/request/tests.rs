@@ -159,6 +159,32 @@ async fn a_request_can_be_declined_and_is_met_by_a_login_stored_in_settings() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_login_entered_for_one_conversation_answers_every_other_that_waits_for_it() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = make_state_with_session(Vec::new()).await;
+    let topic = state.storage.general_scope().await.unwrap();
+    let other = state
+        .storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    for session_id in [session_id, other.id] {
+        state
+            .occupy_session(session_id, CancellationToken::new())
+            .await;
+    }
+    let request = ask(&state, mail(session_id)).await.unwrap();
+    ask(&state, mail(other.id)).await.unwrap();
+
+    let entered = json!({ "name": "mail", "value": VALUE, "material_kind": "password" });
+    let uri = format!("/api/login-requests/{}/store", request.id);
+    let (status, settled) = call(&state, "POST", &uri, entered).await;
+    assert_eq!(status, StatusCode::OK, "{settled}");
+    let waiting = state.storage.waiting_login_requests(None).await.unwrap();
+    assert!(waiting.is_empty(), "{waiting:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_credential_swage_presents_itself_is_not_asked_for() {
     let (state, session_id) = make_state_with_session(Vec::new()).await;
     for (kind, site) in [

@@ -19,10 +19,10 @@ username?: string | null,
  */
 agents?: Array<string> | null,
 /**
- * Whether an agent waits for the person's yes before it uses the login,
- * whatever its permissions.
+ * Whether an agent waits for the person's yes before it uses the login.
+ * The unrestricted preset asks nothing, so it does not wait.
  */
-waits_for_yes?: boolean | null,
+waits_for_yes?: boolean,
 /**
  * When the login is removed. Left out, it is kept until somebody removes
  * it.

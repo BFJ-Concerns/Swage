@@ -250,6 +250,14 @@
   const overFoot = $derived(Boolean(waitingQuestion) || (loginShowing && Boolean(activeConversation)));
   // How tall that stands, so the conversation can be scrolled clear of it.
   let questionHeight = $state(0);
+  let foot: HTMLElement | undefined = $state();
+  $effect(() => {
+    const node = foot;
+    if (!overFoot || !node) return;
+    const observer = new ResizeObserver(() => { questionHeight = node.clientHeight; });
+    observer.observe(node);
+    return () => observer.disconnect();
+  });
 
   function abandonBranch(): void {
     conversationStore.abandonActiveBranch?.().catch((error: unknown) => {
@@ -407,7 +415,7 @@
     <!-- A waiting question is answerable on every branch, an abandoned one
          included: a reply control there can still ask one. Keyed, so the
          next question waiting starts with a fresh card. -->
-    <div class="question" class:empty={!overFoot} bind:clientHeight={questionHeight}>
+    <div class="question" class:empty={!overFoot} bind:this={foot}>
       {#if waitingQuestion}
         {#key waitingQuestion.approval_id}
           <ApprovalCard approval={waitingQuestion} />

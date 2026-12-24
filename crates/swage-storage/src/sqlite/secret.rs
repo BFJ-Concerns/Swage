@@ -720,6 +720,8 @@ impl SecretStore for SqliteStorage {
         .await
     }
 
+    /// A schedule's last run is recorded a moment after the schedule is marked
+    /// completed, so one that fired within the last minute has not ended yet.
     async fn ended_secrets(&self, now: DateTime<Utc>) -> Result<Vec<SecretRecord>, StorageError> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&format!(
@@ -731,7 +733,9 @@ impl SecretStore for SqliteStorage {
                     OR (kept_until_kind = 'schedule' AND NOT EXISTS (
                             SELECT 1 FROM schedules
                             WHERE schedules.id = secrets.kept_until
-                              AND (schedules.status <> 'completed' OR EXISTS (
+                              AND (schedules.status <> 'completed'
+                                   OR julianday(schedules.last_run_at) > julianday(?1) - 1.0 / 1440
+                                   OR EXISTS (
                                     SELECT 1 FROM schedule_runs
                                     WHERE schedule_runs.schedule_id = schedules.id
                                       AND schedule_runs.state IN ('pending', 'running')))))"

@@ -95,6 +95,7 @@
       </div>
     {/if}
     <label class="choice"><input type="checkbox" bind:checked={draft.waitsForYes} /> Ask me before an agent uses it</label>
+    {#if draft.waitsForYes}<p class="hint">An unrestricted conversation asks nothing, so an agent there uses it without asking.</p>{/if}
   </fieldset>
   <label class="entry" for={`${id}-end`}>
     <span>Keep it</span>

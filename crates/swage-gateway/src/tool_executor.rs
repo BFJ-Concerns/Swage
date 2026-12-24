@@ -584,6 +584,15 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         ctx: &dyn ToolContext,
     ) -> Result<Option<QuestionSubject>, ToolError> {
         if let Some(secret) = self.secret_use(tool, params, ctx).await? {
+            if let Some(access) = &self.access {
+                let call = crate::turn::NamingCall {
+                    tool,
+                    arguments: params,
+                    ctx,
+                    here: self.remote_device().is_none(),
+                };
+                access.refuse_sign_in(&secret.record, call).await?;
+            }
             return Ok(Some(secret.subject()));
         }
         if let Some(message) =

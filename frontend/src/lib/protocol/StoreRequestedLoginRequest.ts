@@ -9,4 +9,4 @@ export type StoreRequestedLoginRequest = { name: string, value: string, material
  * The one website the login may be entered on. Left out, it is kept for
  * any program or website an allowed agent signs in to.
  */
-site?: string | null, details?: LoginDetails | null, };
+site?: string | null, details?: LoginDetails, };

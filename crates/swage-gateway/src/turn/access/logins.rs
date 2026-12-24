@@ -16,7 +16,7 @@ use swage_tool::tool::Tool;
 
 use super::{Decision, NamedBy, NamingCall, TurnAccess, lacked};
 use crate::login::{LoginServer, NoLogin, PROGRAM, add_to, named, resource};
-use crate::secret::is_login;
+use crate::secret::{GLOBAL_SCOPE, SITE_SCOPE, is_login};
 use crate::turn::Uuid;
 
 /// What a turn keeps for its programs' logins until it ends.
@@ -122,12 +122,14 @@ impl TurnAccess {
         }
     }
 
-    /// The logins the turn may use or ask to, with how it stands with each.
+    /// The logins the turn may use or ask to, with how it stands with each. One
+    /// kept for a plugin or a provider is nothing an agent can use.
     pub(crate) async fn offered_logins(&self) -> Vec<(SecretRecord, Standing)> {
         let access = self.now().await;
         self.stored_logins()
             .await
             .into_iter()
+            .filter(|login| [GLOBAL_SCOPE, SITE_SCOPE].contains(&login.scope_kind.as_str()))
             .map(|login| {
                 let standing = access.standing(&resource(&login));
                 (login, standing)
@@ -230,6 +232,25 @@ impl TurnAccess {
                 Ok(username)
             }
         }
+    }
+
+    /// Refuse `call` where the turn cannot have the `login` it would enter in a
+    /// page, before the person is asked about a use no answer would allow.
+    pub(crate) async fn refuse_sign_in(
+        &self,
+        login: &SecretRecord,
+        call: NamingCall<'_>,
+    ) -> Result<(), ToolError> {
+        let access = self.now().await;
+        let wanted = resource(login);
+        let standing = access.standing(&wanted);
+        if !is_login(login) || standing != Standing::CannotHave {
+            return Ok(());
+        }
+        self.record(&wanted, standing, &Decision::Refused(None), call)
+            .await?;
+        let lacks = vec![lacked(&wanted, standing, None)];
+        Err(self.refused(call, lacks, &access).await)
     }
 
     /// Settle that `call` may enter `login` in a page. Which sites it may go
