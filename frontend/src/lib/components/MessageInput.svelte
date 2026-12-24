@@ -473,6 +473,16 @@
     if (effortMenu) effortMenu.value = value;
   });
 
+  // What "Model's default" comes to for the model the next turn runs on:
+  // the level a turn is served while the session names none, or that
+  // nothing says what it is, in which case no effort is sent and the model
+  // reasons as its provider has it reason.
+  const defaultEffortWords = $derived.by(() => {
+    const served = choices?.served_default;
+    if (served) return switchOn ? (served === "off" ? "Reasoning off" : "On") : effortLabels[served];
+    if (choices && !switchOn && choices.levels.length === 0) return "no effort setting";
+    return "not known";
+  });
   // A draft choice the model now chosen does not serve returns to its
   // default.
   $effect(() => {
@@ -843,10 +853,10 @@
               chooseEffort(value);
             }}
             aria-label="Effort"
-            title={sessionId ? "How hard the model reasons, from the next reply on" : "How hard the model reasons"}
+            title={`${sessionId ? "How hard the model reasons, from the next reply on" : "How hard the model reasons"}${choices?.served_default ? "" : ". Nothing says what this model's default is: Swage sends no effort, and the model reasons as its provider has it"}`}
             disabled={!store || (!sessionId && isStreamingHere)}
           >
-            <option value="">Model's default</option>
+            <option value="">Model's default ({defaultEffortWords})</option>
             {#if unofferedEffort}
               <option value={unofferedEffort} disabled>{effortLabels[unofferedEffort]} ({choices ? "not offered by this model" : "this model's levels are unknown"})</option>
             {/if}

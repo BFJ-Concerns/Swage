@@ -427,6 +427,10 @@ among them where the model can switch off. With no levels and no switch,
 or no entry for the model, it offers no level: the menu shows only where a
 session keeps an effort, as a disabled `(not offered by this model)` or
 `(this model's levels are unknown)` option beside **Model's default**.
+**Model's default** carries in brackets what a turn is served while the
+session names no effort: `served_default` as a level (for a switch,
+**Reasoning off** or **On**), `no effort setting` for a model with no
+levels and no switch, and otherwise `not known`.
 Before a session exists the choice is a draft sent as the creation
 request's `effort`, reset to the default when the composer's model does
 not serve it. With a session open, every composer showing the

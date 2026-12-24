@@ -1141,6 +1141,17 @@
           ],
           "description": "The default effort the model's listing gives, where a turn on the\nmodel takes it when nothing else names one. Unset where the listing\ngives none, or gives a reasoning switch's on or off that the control\nserving the model does not take; a reader of the listing's own value\nwould otherwise show a level the listing never named."
         },
+        "served_default": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The effort a turn on the model is served where neither its caller\nnor its session names one: the model's own default, else its\nlisting's, as the model takes it. A level the model lacks is given\nas the level it is clamped to, and a reasoning switch's as the level\nasked, which reads as on unless it is `off`. Unset where no source\ngives a default or no request carries one, and the model then\nreasons as its provider has it reason."
+        },
         "switch_on": {
           "anyOf": [
             {

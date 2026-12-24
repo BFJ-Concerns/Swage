@@ -146,12 +146,14 @@ impl EffortCapability {
                 levels: self.levels_served_as_asked(),
                 switch_on: Some(Effort::SWITCH_ON),
                 listed_default: None,
+                served_default: None,
                 change_costs_cache: false,
             },
             Self::Levels { .. } | Self::Budget { .. } | Self::None => EffortChoices {
                 levels: self.levels_served_as_asked(),
                 switch_on: None,
                 listed_default: None,
+                served_default: None,
                 change_costs_cache: false,
             },
         }
@@ -226,6 +228,16 @@ pub struct EffortChoices {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub listed_default: Option<Effort>,
+    /// The effort a turn on the model is served where neither its caller
+    /// nor its session names one: the model's own default, else its
+    /// listing's, as the model takes it. A level the model lacks is given
+    /// as the level it is clamped to, and a reasoning switch's as the level
+    /// asked, which reads as on unless it is `off`. Unset where no source
+    /// gives a default or no request carries one, and the model then
+    /// reasons as its provider has it reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub served_default: Option<Effort>,
     /// Whether a request at another effort than the conversation's last
     /// one loses the provider's prompt cache, so that the next request
     /// pays for the whole context again

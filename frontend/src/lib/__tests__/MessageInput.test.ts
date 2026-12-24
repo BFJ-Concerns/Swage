@@ -582,7 +582,7 @@ describe("MessageInput", () => {
     expect(effort.closest("label")?.querySelector("span")?.textContent).toBe("Effort");
     expect(effort.closest("label")?.textContent).not.toContain("provider/model-a");
     expect(model.closest("label")?.querySelector("span")?.textContent).toBe("Model");
-    expect(effort.options[0].textContent).toBe("Model's default");
+    expect(effort.options[0].textContent).toBe("Model's default (not known)");
   });
 
   it("lets the named menus shrink and wrap within the field rather than run under Send", () => {
@@ -713,7 +713,50 @@ describe("MessageInput", () => {
 
     it("offers only the levels the chosen model takes", () => {
       mountEffort(undefined, { modelOptions: ["levels"], modelCatalogueReady: true, canSelectAgent: true, effortChoices: choices });
-      expect(offered()).toEqual([["", "Model's default"], ["off", "Reasoning off"], ["low", "Low"], ["high", "High"]]);
+      expect(offered()).toEqual([["", "Model's default (not known)"], ["off", "Reasoning off"], ["low", "Low"], ["high", "High"]]);
+    });
+
+    // A session nobody chose an effort for shows "Model's default", which
+    // tells the person how hard the model will reason only if it says what
+    // that default is.
+    it.each([
+      { served_default: "high" as const, levels: ["off", "low", "high"] as Effort[], words: "High" },
+      { served_default: "off" as const, levels: ["off", "low", "high"] as Effort[], words: "Reasoning off" },
+      { served_default: "low" as const, levels: ["off"] as Effort[], switch_on: "medium" as const, words: "On" },
+      { served_default: "off" as const, levels: ["off"] as Effort[], switch_on: "medium" as const, words: "Reasoning off" },
+      { levels: ["off"] as Effort[], switch_on: "medium" as const, words: "not known" },
+      { levels: ["low", "high"] as Effort[], words: "not known" },
+    ])("names what the model's default comes to: $words", ({ words, ...described }) => {
+      mountEffort(undefined, {
+        modelOptions: ["described"], selectedModelId: "described", modelCatalogueReady: true,
+        sessionId: "session", sessionEffort: null, effortChoices: { described },
+      });
+      expect(effortMenu()!.selectedOptions[0].textContent).toBe(`Model's default (${words})`);
+      const says = effortMenu()!.title.includes("Nothing says what this model's default is");
+      expect(says).toBe(words === "not known");
+    });
+
+    it("names the default of the model chosen in the composer", () => {
+      mountEffort(undefined, {
+        modelOptions: ["own", "next"], selectedModelId: "own", modelCatalogueReady: true,
+        sessionId: "session", sessionEffort: "high",
+        effortChoices: {
+          own: { levels: ["low", "high"], served_default: "low" },
+          next: { levels: ["low", "high"], served_default: "high" },
+        },
+      });
+      expect(offered()[0]).toEqual(["", "Model's default (Low)"]);
+      choose(document.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!, "next");
+      expect(offered()[0]).toEqual(["", "Model's default (High)"]);
+    });
+
+    it("says a model that takes no effort setting has none, beside an effort the session still keeps", () => {
+      mountEffort(undefined, {
+        modelOptions: ["none"], selectedModelId: "none", modelCatalogueReady: true,
+        sessionId: "session", sessionEffort: "high", effortChoices: choices,
+      });
+      expect(offered()).toEqual([["", "Model's default (no effort setting)"]]);
+      expect(effortMenu()!.selectedOptions[0].textContent).toBe("High (not offered by this model)");
     });
 
     it("offers a reasoning switch as off and on, and shows a kept level as on", () => {
@@ -721,7 +764,7 @@ describe("MessageInput", () => {
         modelOptions: ["switch"], selectedModelId: "switch", modelCatalogueReady: true,
         sessionId: "session", sessionEffort: "high", effortChoices: choices,
       });
-      expect(offered()).toEqual([["", "Model's default"], ["off", "Reasoning off"], ["medium", "On"]]);
+      expect(offered()).toEqual([["", "Model's default (not known)"], ["off", "Reasoning off"], ["medium", "On"]]);
       expect(effortMenu()!.selectedOptions[0].textContent).toBe("On");
     });
 
@@ -842,7 +885,7 @@ describe("MessageInput", () => {
         modelOptions: ["unlisted"], selectedModelId: "unlisted", modelCatalogueReady: true,
         sessionId: "session", sessionEffort: "high", effortChoices: choices,
       });
-      expect(offered()).toEqual([["", "Model's default"]]);
+      expect(offered()).toEqual([["", "Model's default (not known)"]]);
       expect(effortMenu()!.selectedOptions[0].textContent).toBe("High (this model's levels are unknown)");
       choose(effortMenu()!, "");
       expect(conversationsApi.setConversationEffort).not.toHaveBeenCalled();

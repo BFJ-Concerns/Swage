@@ -686,7 +686,10 @@ Settings discovery and a plugin adapter's `models()` both return.
   choices come from `ModelEndpointConfig::effort_choices`, which adds
   `listed_default` (`listed_default_effort`: the listing's default a turn
   takes, unset where a listing switch's on/off gives way to named levels),
-  and the page labels "From listing" from it; and `ResolvedEffort::served_level` is `None` for `Enabled` as for
+  and the page labels "From listing" from it, and `served_default`
+  (`default_effort_in_force` through `swage_core::served_effort_level`: the
+  level a turn is served where nothing names one, which the composer's
+  Effort menu shows beside **Model's default**); and `ResolvedEffort::served_level` is `None` for `Enabled` as for
   `Omitted`: the workflow attempt record and the `minEffort` check
   (`workflow/agent_call.rs`) read it, so a switched-on request counts as
   no named level. `runtime_launch::resolve_turn_effort` puts the

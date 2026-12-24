@@ -225,13 +225,10 @@ pub(super) fn served_default_effort(
     let Some(Sourced { value, source }) = default else {
         return (None, None);
     };
-    let resolved = swage_core::resolve_effort(value, served);
-    let level = match resolved.control {
-        swage_core::EffortControl::Omitted => None,
-        swage_core::EffortControl::Enabled => Some(resolved.requested),
-        _ => resolved.served_level(),
-    };
-    (level, Some(source))
+    (
+        swage_core::served_effort_level(value, served),
+        Some(source),
+    )
 }
 
 /// A value and its source as two fields, each null where no source gives one.

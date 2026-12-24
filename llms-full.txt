@@ -428,6 +428,10 @@ among them where the model can switch off. With no levels and no switch,
 or no entry for the model, it offers no level: the menu shows only where a
 session keeps an effort, as a disabled `(not offered by this model)` or
 `(this model's levels are unknown)` option beside **Model's default**.
+**Model's default** carries in brackets what a turn is served while the
+session names no effort: `served_default` as a level (for a switch,
+**Reasoning off** or **On**), `no effort setting` for a model with no
+levels and no switch, and otherwise `not known`.
 Before a session exists the choice is a draft sent as the creation
 request's `effort`, reset to the default when the composer's model does
 not serve it. With a session open, every composer showing the
@@ -2595,7 +2599,10 @@ Settings discovery and a plugin adapter's `models()` both return.
   choices come from `ModelEndpointConfig::effort_choices`, which adds
   `listed_default` (`listed_default_effort`: the listing's default a turn
   takes, unset where a listing switch's on/off gives way to named levels),
-  and the page labels "From listing" from it; and `ResolvedEffort::served_level` is `None` for `Enabled` as for
+  and the page labels "From listing" from it, and `served_default`
+  (`default_effort_in_force` through `swage_core::served_effort_level`: the
+  level a turn is served where nothing names one, which the composer's
+  Effort menu shows beside **Model's default**); and `ResolvedEffort::served_level` is `None` for `Enabled` as for
   `Omitted`: the workflow attempt record and the `minEffort` check
   (`workflow/agent_call.rs`) read it, so a switched-on request counts as
   no named level. `runtime_launch::resolve_turn_effort` puts the
