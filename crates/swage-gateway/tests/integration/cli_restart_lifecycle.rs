@@ -359,6 +359,91 @@ async fn invalid_provider_placement_leaves_the_running_gateway_serving() {
         .await;
 }
 
+/// The run of the gateway serving at the published address, which a restart
+/// changes though its PID stays; `None` while none answers.
+async fn serving_run(probe: &GatewayProbe) -> Option<(RuntimeMetadata, String)> {
+    let metadata = RuntimeMetadata::load_from(&probe.metadata_path()).ok()?;
+    let settings: Value = reqwest::get(format!("{}/api/settings", metadata.address))
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let run = settings["revision"]["gateway_run"].as_str()?.to_owned();
+    Some((metadata, run))
+}
+
+/// A gateway `swage gateway start` left running starts itself again when it
+/// is asked to over its API, as the same process at the same address with the
+/// environment it was started with, and goes on where a fresh start would fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_started_gateway_restarts_itself_and_refuses_where_it_could_not_start_again() {
+    GatewayProbe::new()
+        .journey(async |probe| {
+            probe.start().await;
+            let (first, first_run) = serving_run(probe).await.expect("the gateway serves");
+            let http = reqwest::Client::new();
+            let ask = async |address: &str| {
+                http.post(format!("{address}/api/settings/restart"))
+                    .send()
+                    .await
+                    .expect("the restart route answers")
+            };
+
+            let placement = swage_config::ProviderCallPlacement::path(probe.root.path());
+            let placed = fs::read_to_string(&placement).unwrap();
+            let defaults = probe.root.path().join("service.json");
+            for broken in [&placement, &defaults] {
+                fs::write(broken, "[").unwrap();
+                let refused = ask(&first.address).await;
+                assert!(refused.status().is_client_error());
+                let reason = refused.text().await.unwrap();
+                assert!(reason.contains("could not start again"), "{reason}");
+                assert_eq!(serving_run(probe).await.unwrap().1, first_run);
+                fs::write(&placement, &placed).unwrap();
+            }
+            fs::remove_file(&defaults).unwrap();
+
+            let environment = process_environment(first.pid);
+            let status: Value = ask(&first.address)
+                .await
+                .error_for_status()
+                .expect("the restart is accepted")
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(status["can_restart"], true);
+            let second = loop {
+                match serving_run(probe).await {
+                    Some((metadata, run)) if run != first_run => break metadata,
+                    _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                }
+            };
+            assert_eq!(second.pid, first.pid);
+            assert_eq!(second.address, first.address);
+            // The hold is passed under a variable that names descriptors,
+            // which the detached start passed too. The port the first run
+            // served on is the restart's own to pass.
+            let named = |environment: Vec<u8>| {
+                let mut names: Vec<_> = environment
+                    .split(|byte| *byte == 0)
+                    .filter_map(|entry| entry.split(|byte| *byte == b'=').next())
+                    .map(<[u8]>::to_vec)
+                    .collect();
+                names.retain(|name| name != b"SWAGE_RESTART_PORT");
+                names.sort();
+                names
+            };
+            assert_eq!(named(process_environment(second.pid)), named(environment));
+
+            // The process still answers to the command line's stop.
+            let output = probe.run(&["gateway", "stop", "--force"]).await;
+            probe.assert_success(output);
+            assert!(!probe.metadata_path().exists());
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lock_file_that_cannot_be_opened_is_not_a_running_gateway() {
     let probe = GatewayProbe::new();

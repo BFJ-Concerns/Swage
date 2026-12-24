@@ -352,7 +352,7 @@ pub async fn run_agent_loop(tools: Vec<Box<dyn Tool>>) -> Result<(), SandboxErro
 /// With no bridge to keep running, the governor becomes the program (its
 /// pid, its signals, its exit), so whoever started the governor holds the
 /// program itself; with one, it waits on the program and answers its exit
-/// code.
+/// code, and the program is killed if the governor ends first.
 pub async fn run_sandboxed_command(args: Vec<std::ffi::OsString>) -> Result<i32, SandboxError> {
     confine_process()?;
     let bridge = crate::egress::start_egress_bridge();
@@ -372,6 +372,19 @@ pub async fn run_sandboxed_command(args: Vec<std::ffi::OsString>) -> Result<i32,
     command.args(arguments);
     if let Some(bridge) = &bridge {
         command.envs(bridge.environment());
+    }
+    // Without a sandbox's process namespace nothing else would end the
+    // program with the governor that whoever started it holds.
+    #[cfg(target_os = "linux")]
+    // Safety: prctl is async-signal-safe; this runs between fork and exec in
+    // the child process.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
     let status = command
         .stdin(std::process::Stdio::inherit())

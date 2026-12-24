@@ -155,6 +155,10 @@ fn typescript_bindings_are_regenerated() {
     client::topic::CreateWorkspaceAttachmentRequest::export_all(&cfg)
         .expect("export attach workspace");
     client::plugin::PluginListResponse::export_all(&cfg).expect("export plugin list");
+    client::plugin::ProviderWrapperSettings::export_all(&cfg)
+        .expect("export provider wrapper settings");
+    client::plugin::SaveProviderWrappersRequest::export_all(&cfg)
+        .expect("export save provider wrappers");
     client::plugin::InstallPluginRequest::export_all(&cfg).expect("export install plugin");
     client::plugin::PluginEnablementRequest::export_all(&cfg).expect("export plugin enablement");
     client::plugin::SetPluginSecretBinding::export_all(&cfg).expect("export plugin secret binding");

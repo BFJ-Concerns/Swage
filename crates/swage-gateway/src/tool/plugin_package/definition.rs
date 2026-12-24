@@ -20,7 +20,9 @@ pub(super) const DESCRIPTION: &str = "List the installed plugins, install a plug
      `install` reads the package, checks it, installs it and enables it in the same call. A \
      package whose name is already installed becomes that plugin's new revision. `enable` and \
      `disable` change one scope's answer; a topic's own answer overrides the install's for \
-     that topic. Each returns the plugin as `list` shows it, after the change.\n\n\
+     that topic. Each returns the plugin as `list` shows it, after the change. A wrapper \
+     around provider calls that a plugin offers does nothing until it is placed through \
+     `settings`.\n\n\
      `remove` takes an installed plugin out of the whole install: its tools, steps and hooks \
      stop serving everywhere, and its enablement, its secret grants and its saved settings \
      are cleared. A plugin shipped with Swage cannot be removed, only disabled.\n\n\

@@ -119,6 +119,12 @@ const WRITE_ALLOWED_BASE: u64 = READ_ALLOWED
     | ACCESS_FS_MAKE_REG
     | ACCESS_FS_MAKE_DIR
     | ACCESS_FS_MAKE_SYM
+    // A server the command starts binds its socket where the command writes.
+    // What a command may connect to is `ACCESS_FS_RESOLVE_UNIX`'s to say.
+    | ACCESS_FS_MAKE_SOCK
+    // A named pipe joins the programs that open it and reaches nothing the
+    // command could not already write.
+    | ACCESS_FS_MAKE_FIFO
     | ACCESS_FS_REMOVE_FILE
     | ACCESS_FS_REMOVE_DIR;
 
@@ -136,6 +142,15 @@ const SYSTEM_DEVICE_RULES: &[(&str, u64)] = &[
     ("/dev/urandom", ACCESS_FS_READ_FILE),
     ("/dev/zero", ACCESS_FS_READ_FILE),
 ];
+
+/// Access to the pseudo-terminals a command opens, for a policy whose sandbox
+/// has a `/dev` of its own ([`SandboxConfig::own_devices`]). A terminal is
+/// opened through `ptmx`, named in the directory beside it and sized by an
+/// ioctl.
+const OWN_TERMINALS_RULE: (&str, u64) = (
+    "/dev/pts",
+    ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE | ACCESS_FS_READ_DIR | ACCESS_FS_IOCTL_DEV,
+);
 
 /// Where the broad read rule is rooted: the sandboxed process reads and
 /// executes everything it can see. Private paths are hidden by the mount
@@ -263,6 +278,7 @@ impl LandlockRuleset {
         }
         let device_rules = SYSTEM_DEVICE_RULES
             .iter()
+            .chain(config.own_devices.then_some(&OWN_TERMINALS_RULE))
             .map(|(path, access)| (PathBuf::from(path), *access))
             .collect();
         Self {
@@ -645,6 +661,45 @@ mod tests {
                 .iter()
                 .all(|(path, _)| path != &PathBuf::from("/dev"))
         );
+    }
+
+    /// The host's own terminals are the person's, so a policy without a
+    /// `/dev` of its own names none.
+    #[test]
+    fn terminals_are_granted_only_where_the_sandbox_has_its_own() {
+        let mut config = SandboxConfig::builder()
+            .working_directory("/tmp/agent")
+            .build()
+            .unwrap();
+        let terminals = |config: &SandboxConfig| {
+            LandlockRuleset::new(config)
+                .device_rules
+                .into_iter()
+                .find(|(path, _)| path == &PathBuf::from("/dev/pts"))
+                .map(|(_, access)| access)
+        };
+        assert_eq!(terminals(&config), None);
+        config.own_devices = true;
+        assert_eq!(
+            terminals(&config),
+            Some(
+                ACCESS_FS_READ_FILE
+                    | ACCESS_FS_WRITE_FILE
+                    | ACCESS_FS_READ_DIR
+                    | ACCESS_FS_IOCTL_DEV
+            )
+        );
+    }
+
+    #[test]
+    fn a_write_path_may_hold_a_socket_and_a_named_pipe_and_no_device() {
+        for abi in [1, 5, RESOLVE_UNIX_ABI] {
+            let flags = write_flags_for_abi(abi);
+            assert_ne!(flags & ACCESS_FS_MAKE_SOCK, 0);
+            assert_ne!(flags & ACCESS_FS_MAKE_FIFO, 0);
+            assert_eq!(flags & (ACCESS_FS_MAKE_CHAR | ACCESS_FS_MAKE_BLOCK), 0);
+            assert_eq!(flags & ACCESS_FS_RESOLVE_UNIX, 0);
+        }
     }
 
     // -----------------------------------------------------------------------

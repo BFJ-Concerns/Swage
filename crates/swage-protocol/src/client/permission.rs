@@ -37,6 +37,10 @@ pub enum PermissionPreset {
 }
 
 impl PermissionPreset {
+    /// The way a new install starts on, offered first as it is set up and
+    /// written into its configuration.
+    pub const NEW_INSTALL: Self = Self::Workspace;
+
     /// Capture the initial selection when opening a session. Subsequent turns
     /// take the session's stored selection, even if a default has changed.
     pub fn for_new_session(install: Self, topic: Option<Self>) -> Self {

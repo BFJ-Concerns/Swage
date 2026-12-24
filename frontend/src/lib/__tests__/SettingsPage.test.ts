@@ -55,6 +55,8 @@ vi.mock("../api/settings", () => ({
   fetchProviderSignIn: vi.fn(async () => ({ status: "signed_out", account: null })),
   startProviderSignIn: vi.fn(),
   fetchSettings: vi.fn(),
+  fetchProviderWrappers: vi.fn(async () => ({ file: "", saved: [], restart_required: false, offered: [] })),
+  saveProviderWrappers: vi.fn(),
   restartGateway: vi.fn(),
   saveSettings: vi.fn(),
   trustServiceAddress: vi.fn(),
@@ -1103,7 +1105,7 @@ describe("SettingsPage", () => {
     expect(document.querySelector('form[aria-label="local/disabled"]')).toBeNull();
   });
 
-  it("shows what stands around every provider call, and where it is set, without a control to change it", async () => {
+  it("shows what stands around every provider call, and where the list is kept", async () => {
     vi.mocked(pluginsApi.readPluginListing).mockResolvedValueOnce(listing([], {
       file: "/home/person/.swage/provider-calls.toml",
       wrappers: [
@@ -1138,7 +1140,6 @@ describe("SettingsPage", () => {
     expect(placement.querySelector('[aria-label="What attested reads from each provider"]')).not.toBeNull();
     expect(placement.querySelector('[aria-label="What sealed reads from each provider"]')).toBeNull();
     expect(placement.querySelector('[role="alert"]')?.textContent).toContain("is not installed");
-    expect(placement.querySelectorAll("button, input, select")).toHaveLength(0);
     expect(placement.textContent).toContain("Conversations that run in a maker's installed program, such as Codex, pass through none.");
     expect(pluginsApi.readPluginListing).toHaveBeenCalledTimes(1);
   });
@@ -1153,7 +1154,64 @@ describe("SettingsPage", () => {
     const placement = document.querySelector('[aria-label="Around every provider call"]');
     expect(placement?.textContent).toContain("No provider call wrappers placed");
     expect(placement?.textContent).toContain("/home/person/.swage/provider-calls.toml");
-    expect(placement?.textContent).toContain("restart Swage");
+    expect(placement?.textContent).toContain("No installed plugin offers a wrapper.");
+  });
+
+  it("saves the list of wrappers around provider calls, then restarts Swage to use it", async () => {
+    const attested = { plugin: "attested-calls", wrapper: "attested", revision: 2 };
+    const sealed = { plugin: "sealed-calls", wrapper: "sealed", revision: 3 };
+    const file = "/home/person/.swage/provider-calls.toml";
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([], { file, wrappers: [attested] }));
+    // The plugin has moved to revision 3 since revision 2 was placed.
+    const newer = { ...attested, revision: 3 };
+    vi.mocked(settingsApi.fetchProviderWrappers).mockResolvedValueOnce({
+      file, saved: [{ ...attested, problem: "the plugin is serving revision 3" }], restart_required: false, offered: [newer, sealed],
+    });
+    vi.mocked(settingsApi.saveProviderWrappers).mockResolvedValue({
+      file, saved: [sealed, newer], restart_required: true, offered: [newer, sealed],
+    });
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue({ ...emptySettings(), can_restart: true });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const placement = document.querySelector<HTMLElement>('[aria-label="Around every provider call"]')!;
+    const saved = () => [...placement.querySelectorAll('[aria-label="Saved provider call wrappers"] .name')].map((name) => name.textContent);
+    expect(saved()).toEqual(["attested · attested-calls · revision 2"]);
+    expect(placement.textContent).toContain("Cannot be used now: the plugin is serving revision 3.");
+
+    const adding = placement.querySelector<HTMLSelectElement>('[aria-label="Wrapper to add"]')!;
+    for (const offer of ["attested · attested-calls · revision 3 (replaces the one listed)", "sealed · sealed-calls · revision 3"]) {
+      choose(adding, [...adding.options].find((option) => option.textContent === offer)!.value);
+      await flushUi();
+      buttonNamed("Add wrapper").click();
+      await flushUi();
+    }
+    document.querySelector<HTMLButtonElement>('[aria-label="Move sealed · sealed-calls up"]')!.click();
+    await flushUi();
+    expect(saved()).toEqual(["sealed · sealed-calls · revision 3", "attested · attested-calls · revision 3"]);
+    buttonNamed("Save the list").click();
+    await flushUi();
+    expect(settingsApi.saveProviderWrappers).toHaveBeenCalledWith([sealed, newer]);
+    expect(placement.textContent).toContain("It takes effect when Swage restarts");
+
+    // The page waits for the new run, through the requests that fail while
+    // no gateway answers, and then reads what is in force again.
+    const restarted = { ...emptySettings(), can_restart: true, revision: { gateway_run: "second-run", number: 0 } };
+    vi.mocked(settingsApi.restartGateway).mockImplementation(async () => {
+      vi.mocked(settingsApi.fetchSettings).mockRejectedValueOnce(new Error("Failed to fetch")).mockResolvedValue(restarted);
+      return { restart_required: true, can_restart: true, guidance: "" };
+    });
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([], { file, wrappers: [sealed, newer] }));
+    vi.mocked(settingsApi.fetchProviderWrappers).mockResolvedValueOnce({
+      file, saved: [sealed, newer], restart_required: false, offered: [newer, sealed],
+    });
+    buttonNamed("Restart Swage").click();
+    await flushUi();
+    expect(document.body.textContent).toContain("Restarting Swage…");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Swage restarted."), { timeout: 10_000 });
+    await flushUi();
+    expect(settingsApi.restartGateway).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[aria-label="Around every provider call"] .name')?.textContent).toBe("sealed · sealed-calls · revision 3");
+    expect(document.body.textContent).not.toContain("It takes effect when Swage restarts");
   });
 
   it("says what stands around provider calls is unknown where the listing fails, and reads it again", async () => {
@@ -1847,7 +1905,7 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
     await flushUi();
     const newer = { available_tools: [], scope: { kind: "install" as const },
-      effective: { sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: ["shell"], permission_preset: "workspace" as const, questions_skipped: false },
+      effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: ["shell"], permission_preset: "workspace" as const, questions_skipped: false },
       overrides: { sandbox_enabled: true, require_approval: ["shell"] }, relaxed: [] };
     vi.mocked(settingsApi.saveInstallSecuritySettings).mockResolvedValue(newer);
     await settingsApi.saveInstallSecuritySettings(newer.overrides);
@@ -1866,7 +1924,7 @@ describe("SettingsPage", () => {
   it("leaves an unsaved edit elsewhere on the page as it was when Security saves", async () => {
     const reading: SecuritySettingsResponse = {
       available_tools: ["shell"], scope: { kind: "install" as const },
-      effective: { permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
+      effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
       overrides: {}, relaxed: [],
     };
     vi.mocked(settingsApi.fetchInstallSecuritySettings).mockResolvedValue(reading);
@@ -1907,7 +1965,7 @@ describe("SettingsPage", () => {
     expect(parseRoute("/settings/security").settingsTab).toBe("security");
     const reading: SecuritySettingsResponse = {
       available_tools: ["shell", "file_write"], scope: { kind: "install" as const },
-      effective: { permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
+      effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
       overrides: {}, relaxed: [],
     };
     vi.mocked(settingsApi.fetchInstallSecuritySettings).mockResolvedValue(reading);
@@ -1957,7 +2015,7 @@ describe("SettingsPage", () => {
   it("refuses an approval timeout too large to save instead of saving without it", async () => {
     const reading: SecuritySettingsResponse = {
       available_tools: ["shell"], scope: { kind: "install" as const },
-      effective: { permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
+      effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
       overrides: {}, relaxed: [],
     };
     vi.mocked(settingsApi.fetchInstallSecuritySettings).mockResolvedValue(reading);

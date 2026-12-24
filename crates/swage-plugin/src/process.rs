@@ -30,7 +30,8 @@ use swage_protocol::plugin::{
     PLUGIN_SOCKET_ENV, PluginHostReply, PluginProcessMessage, PluginProcessRequest,
     PluginProcessStopReason,
 };
-use swage_sandbox::{ChildProcessManager, SocketManager};
+use swage_sandbox::egress::EgressProxy;
+use swage_sandbox::{ChildProcessManager, EgressSetup, SocketManager};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
@@ -91,11 +92,23 @@ impl ProcessSpec {
 /// and named in [`PLUGIN_SOCKET_ENV`]. The gateway's launcher wraps the
 /// command in the session's sandbox; [`PlainLauncher`] runs it as it is.
 pub trait ProcessLauncher: Send + Sync {
+    /// `egress` is the socket of the proxy serving [`Self::egress`], for the
+    /// command to reach the network through.
     fn command(
         &self,
         spec: &ProcessSpec,
         socket: &Path,
+        egress: Option<&Path>,
     ) -> Result<tokio::process::Command, PluginError>;
+
+    /// What decides and records the process's connections, where its
+    /// boundary leaves it no other route to the network. One proxy serves
+    /// the process for as long as it runs; each call puts its own launcher's
+    /// setup in place, so a connection is decided and recorded for the turn
+    /// that called last.
+    fn egress(&self) -> Option<EgressSetup> {
+        None
+    }
 
     /// The boundary a process this launcher starts runs under, as a value
     /// two launchers share only when their boundaries are the same. A
@@ -113,6 +126,7 @@ impl ProcessLauncher for PlainLauncher {
         &self,
         spec: &ProcessSpec,
         socket: &Path,
+        _egress: Option<&Path>,
     ) -> Result<tokio::process::Command, PluginError> {
         let mut command = tokio::process::Command::new(&spec.command);
         command.args(&spec.args);
@@ -477,6 +491,9 @@ impl ProcessPlugin {
                 || PluginError::Stopped,
             )
             .await?;
+        if let (Some(proxy), Some(setup)) = (&process.egress, launcher.egress()) {
+            proxy.serve_under(setup);
+        }
         let outcome = process.invoke(tool, params, context, host).await;
         if let Err(PluginError::ProcessExited(_)) = &outcome {
             self.keeper.forget(&context.session_id, &process).await;
@@ -551,6 +568,8 @@ pub struct ServingProcess {
     calls: Mutex<tokio::task::JoinSet<()>>,
     /// Why the process is no longer served, once the reader has ended.
     ending: Mutex<Option<String>>,
+    /// The process's route to the network, where the launcher gave it one.
+    egress: Option<EgressProxy>,
     /// Keeps the socket file until the process is dropped.
     _socket: SocketManager,
 }
@@ -579,7 +598,16 @@ impl ServingProcess {
     ) -> Result<Arc<Self>, PluginError> {
         let (socket, listener) = SocketManager::create("swage-plugin")
             .map_err(|error| PluginError::Process(error.to_string()))?;
-        let command = launcher.command(spec, socket.path())?;
+        let egress = launcher
+            .egress()
+            .map(EgressProxy::start)
+            .transpose()
+            .map_err(|error| PluginError::Process(error.to_string()))?;
+        let command = launcher.command(
+            spec,
+            socket.path(),
+            egress.as_ref().map(EgressProxy::socket_path),
+        )?;
         let mut child = ChildProcessManager::spawn(command)
             .map_err(|error| PluginError::Process(error.to_string()))?;
         let pid = child.pid();
@@ -653,6 +681,7 @@ impl ServingProcess {
             reader: Mutex::new(None),
             calls: Mutex::new(tokio::task::JoinSet::new()),
             ending: Mutex::new(None),
+            egress,
             _socket: socket,
         });
         let reader = {

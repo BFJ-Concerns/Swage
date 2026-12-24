@@ -328,6 +328,14 @@ impl TurnSandbox {
         self.backend
     }
 
+    /// Whether a command is kept from the local sockets the policy does not
+    /// name: by the kernel, or by the mounts of a sandbox that has them.
+    pub(crate) fn refuses_sockets(&self) -> bool {
+        self.live.is_some()
+            && (self.backend == SandboxBackend::Bubblewrap
+                || swage_sandbox::KernelRefusals::here().socket_paths)
+    }
+
     /// Whether the turn's tool calls run in a sandbox process, and so
     /// through this.
     pub(super) fn runs_tools(&self) -> bool {

@@ -143,6 +143,8 @@ fn is_this_machine(address: IpAddr) -> bool {
 /// socket.
 pub struct EgressProxy {
     socket: SocketManager,
+    /// What the next accepted connection is decided and recorded under.
+    setup: Arc<std::sync::RwLock<EgressSetup>>,
     accept_task: JoinHandle<()>,
     /// Flipped when the proxy is dropped; every connection task watches it
     /// and stops, so no accepted connection outlives the sandbox.
@@ -154,12 +156,24 @@ impl EgressProxy {
     pub fn start(setup: EgressSetup) -> Result<Self, SandboxError> {
         let (socket, listener) = SocketManager::create("swage-egress")?;
         let (closing, closed) = tokio::sync::watch::channel(false);
-        let accept_task = tokio::spawn(accept_loop(listener, setup, closed));
+        let setup = Arc::new(std::sync::RwLock::new(setup));
+        let accept_task = tokio::spawn(accept_loop(listener, Arc::clone(&setup), closed));
         Ok(Self {
             socket,
+            setup,
             accept_task,
             closing,
         })
+    }
+
+    /// Decide and record every connection from now on under `setup`: for a
+    /// process that outlives the turn it was started in, whose connections
+    /// belong to the turn that last called it.
+    pub fn serve_under(&self, setup: EgressSetup) {
+        *self
+            .setup
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = setup;
     }
 
     /// The socket path to bind into the sandbox and name in its environment.
@@ -177,13 +191,16 @@ impl Drop for EgressProxy {
 
 async fn accept_loop(
     listener: UnixListener,
-    setup: EgressSetup,
+    setup: Arc<std::sync::RwLock<EgressSetup>>,
     closed: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                let setup = setup.clone();
+                let setup = setup
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
                 let mut closed = closed.clone();
                 tokio::spawn(async move {
                     tokio::select! {
@@ -693,6 +710,29 @@ mod tests {
         // Another port of this machine's is the policy's to decide.
         setup.gateway_port = Some(address.port() ^ 1);
         assert!(ask(&setup, "127.0.0.1", "GET").await.contains("200"));
+    }
+
+    #[tokio::test]
+    async fn a_connection_is_decided_and_recorded_under_the_setup_in_place_when_it_is_made() {
+        let (address, _server) = echo_server().await;
+        let (refusing, first_record) = setup(vec![]);
+        let (allowing, second_record) = setup(vec!["127.0.0.1"]);
+        let proxy = EgressProxy::start(refusing).unwrap();
+        let ask = async || {
+            let mut stream = UnixStream::connect(proxy.socket_path()).await.unwrap();
+            stream
+                .write_all(format!("CONNECT {address} HTTP/1.1\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut answer = String::new();
+            BufReader::new(stream).read_line(&mut answer).await.unwrap();
+            answer
+        };
+        assert!(ask().await.contains("403"));
+        proxy.serve_under(allowing);
+        assert!(ask().await.contains("200"));
+        assert_eq!(first_record.0.lock().unwrap().len(), 1);
+        assert_eq!(second_record.0.lock().unwrap().len(), 1);
     }
 
     #[test]
