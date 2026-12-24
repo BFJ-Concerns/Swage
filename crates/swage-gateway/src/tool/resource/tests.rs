@@ -1380,7 +1380,7 @@ async fn offered_to(state: &AppState, agent: Option<&str>) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_link_code_an_agent_issues_is_recorded_against_its_session() {
+async fn a_link_code_an_agent_issues_is_recorded_against_its_session_and_told_once() {
     let (state, session_id, _home) = sqlite_state().await;
     let tool = resource_tool("channel");
     let context = context(&state, session_id);
@@ -1396,10 +1396,15 @@ async fn a_link_code_an_agent_issues_is_recorded_against_its_session() {
         .execute(json!({"operation": "list_channel_link_codes"}), &context)
         .await
         .expect("a reading");
+    // The listing says a code is waiting and not what it is: the person's
+    // own are listed beside the agent's.
+    assert_eq!(codes[0]["integration"], "telegram", "{codes}");
+    assert_eq!(codes[0]["expires_at"], issued["expires_at"], "{codes}");
     assert!(
-        codes
+        !codes
             .to_string()
-            .contains(issued["link_code"].as_str().unwrap())
+            .contains(issued["link_code"].as_str().unwrap()),
+        "{codes}"
     );
 
     let recorded = changes_by(&state, "channel").await;
