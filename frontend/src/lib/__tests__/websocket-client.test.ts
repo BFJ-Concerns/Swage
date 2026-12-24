@@ -371,14 +371,206 @@ describe("a message sent before the conversation is connected", () => {
     })));
   });
 
-  it("is dropped, unreported, when the view leaves the conversation", () => {
+  it("goes on waiting when the page asks for the conversation again, and is sent once", () => {
     const { client, unsent } = clientWithEvents();
     client.connect("conv-abc");
-    client.send({ type: "send_message", content: "left behind", client_id: "send-id" });
-    client.disconnect();
-
-    vi.advanceTimersByTime(60_000);
+    refuseTwiceRunning();
+    client.send({ type: "send_message", content: "typed under the banner", client_id: "send-id" });
+    // The gateway is still asking the holder; the person presses Reconnect.
+    client.connect("conv-abc");
+    expect(client.hasWaitingFrames()).toBe(true);
     expect(unsent()).toEqual([]);
+
+    latestWs().simulateAttached();
+
+    expect(everySentFrame()).toEqual([
+      { type: "send_message", content: "typed under the banner", client_id: "send-id" },
+    ]);
+    expect(sentFrames()).toHaveLength(1);
+    expect(unsent()).toEqual([]);
+  });
+
+  it("comes back with the reason when the page asks again and another tab still holds the conversation", () => {
+    const { client, unsent } = clientWithEvents();
+    client.connect("conv-abc");
+    refuseTwiceRunning();
+    client.send({ type: "send_message", content: "typed under the banner", client_id: "send-id" });
+    client.connect("conv-abc");
+
+    refuseTwiceRunning();
+
+    expect(unsent()).toEqual([expect.objectContaining({
+      client_id: "send-id",
+      code: "not_connected",
+      message: expect.stringMatching(/open in another tab/),
+    })]);
+    expect(everySentFrame()).toEqual([]);
+  });
+
+  it("keeps its twenty seconds across the page asking again", async () => {
+    const { client, unsent } = clientWithEvents();
+    client.connect("conv-abc");
+    client.send({ type: "send_message", content: "typed while the gateway was down", client_id: "send-id" });
+    await vi.advanceTimersByTimeAsync(15_000);
+    client.connect("conv-abc");
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(unsent()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(unsent()).toEqual([expect.objectContaining({ client_id: "send-id", code: "not_connected" })]);
+  });
+
+  it.each([
+    ["the connection is closed under it", (client: ReturnType<typeof createWebSocketClient>) => client.disconnect()],
+    ["the client is turned to another conversation", (client: ReturnType<typeof createWebSocketClient>) => client.connect("conv-other")],
+  ])("comes back, and is sent nowhere, when %s", (_, leave) => {
+    const { client, unsent } = clientWithEvents();
+    client.connect("conv-abc");
+    client.send({ type: "send_message", content: "typed before connecting", client_id: "send-id" });
+
+    leave(client);
+
+    expect(unsent()).toEqual([{
+      type: "message_refused",
+      client_id: "send-id",
+      code: "not_connected",
+      message: "Your message was not sent, because this conversation is not open here.",
+    }]);
+    expect(client.hasWaitingFrames()).toBe(false);
+    for (const socket of MockWebSocket.instances) {
+      if (socket.readyState !== MockWebSocket.CLOSED) socket.simulateAttached();
+    }
+    expect(everySentFrame()).toEqual([]);
+    // Told once: its twenty seconds no longer run.
+    vi.advanceTimersByTime(60_000);
+    expect(unsent()).toHaveLength(1);
+  });
+
+  it("says when nothing waits any longer: sent, timed out, or given back for another tab", async () => {
+    const over = vi.fn();
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+    client.onWaitingOver(over);
+    const send = (id: string) => client.send({ type: "send_message", content: id, client_id: id });
+
+    client.connect("conv-abc");
+    send("first");
+    send("second");
+    expect(client.hasWaitingFrames()).toBe(true);
+    latestWs().simulateAttached(HEARD_THROUGHOUT);
+    expect(over).toHaveBeenCalledTimes(1);
+    expect(client.hasWaitingFrames()).toBe(false);
+
+    latestWs().simulateUnexpectedClose(1006);
+    send("third");
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(over).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(over).toHaveBeenCalledTimes(2);
+
+    client.connect("conv-abc");
+    send("fourth");
+    refuseTwiceRunning();
+    expect(over).toHaveBeenCalledTimes(3);
+  });
+
+  describe("to a conversation the person then leaves", () => {
+    function storeWithEvents() {
+      const store = createConnectionStore({
+        wsClientFactory: () => createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" }),
+      });
+      const unsent: { conversationId: string; clientId: string | null }[] = [];
+      store.onServerEvent((event, conversationId) => {
+        if (event.type === "message_refused") unsent.push({ conversationId, clientId: event.client_id ?? null });
+      });
+      return { store, unsent };
+    }
+    const socketsOf = (conversationId: string) =>
+      MockWebSocket.instances.filter((socket) => socket.url.includes(`/${conversationId}/ws`));
+    const followUp = { type: "send_message", content: "Follow up", client_id: "send-id" };
+
+    // A message sent behind a turn that runs elsewhere marks no local
+    // stream, so only the waiting message keeps the connection.
+    it.each([
+      ["another conversation", (store: ReturnType<typeof createConnectionStore>) => store.connectTo("conv-other")],
+      ["a page with no conversation", (store: ReturnType<typeof createConnectionStore>) => store.deselect!()],
+    ])("for %s, is sent once on the connection it waited for, which is then let go", (_, leave) => {
+      const { store, unsent } = storeWithEvents();
+      store.connectTo("conv-left");
+      store.sendMessage("conv-left", "Follow up", null, undefined, null, "send-id");
+      leave(store);
+      const [dialled] = socketsOf("conv-left");
+      expect(dialled.readyState).not.toBe(MockWebSocket.CLOSED);
+
+      dialled.simulateAttached();
+
+      expect(sentFrames(dialled)).toEqual([followUp]);
+      expect(unsent).toEqual([]);
+      // Nothing else keeps a conversation that is out of view.
+      expect(dialled.readyState).toBe(MockWebSocket.CLOSED);
+      expect(socketsOf("conv-left")).toHaveLength(1);
+    });
+
+    it("is sent once when the person returns before the connection is made", () => {
+      const { store, unsent } = storeWithEvents();
+      store.connectTo("conv-left");
+      store.sendMessage("conv-left", "Follow up", null, undefined, null, "send-id");
+      store.connectTo("conv-other");
+      store.connectTo("conv-left");
+      expect(socketsOf("conv-left")).toHaveLength(1);
+
+      socketsOf("conv-left")[0].simulateAttached(HEARD_THROUGHOUT);
+
+      expect(sentFrames(socketsOf("conv-left")[0])).toEqual([followUp]);
+      expect(unsent).toEqual([]);
+      expect(store.status).toBe("connected");
+      expect(socketsOf("conv-left")[0].readyState).toBe(MockWebSocket.OPEN);
+    });
+
+    it("waits through one refusal while out of view, and is sent on the next connection", () => {
+      const { store, unsent } = storeWithEvents();
+      store.connectTo("conv-left");
+      refuseLatest();
+      store.sendMessage("conv-left", "Follow up", null, undefined, null, "send-id");
+      store.connectTo("conv-other");
+
+      socketsOf("conv-left").at(-1)!.simulateAttached();
+
+      expect(socketsOf("conv-left").flatMap((socket) => sentFrames(socket))).toEqual([followUp]);
+      expect(unsent).toEqual([]);
+    });
+
+    it("comes back to its own conversation when no connection is made, and the dialling stops", async () => {
+      const { store, unsent } = storeWithEvents();
+      store.connectTo("conv-left");
+      store.sendMessage("conv-left", "Follow up", null, undefined, null, "send-id");
+      store.connectTo("conv-other");
+      socketsOf("conv-left")[0].simulateUnexpectedClose(1006);
+
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      expect(unsent).toEqual([{ conversationId: "conv-left", clientId: "send-id" }]);
+      const dialled = socketsOf("conv-left").length;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(socketsOf("conv-left")).toHaveLength(dialled);
+      expect(socketsOf("conv-left").flatMap((socket) => sentFrames(socket))).toEqual([]);
+    });
+
+    it("comes back when another tab is shown to hold the conversation, and the dialling stops", async () => {
+      const { store, unsent } = storeWithEvents();
+      store.connectTo("conv-left");
+      store.sendMessage("conv-left", "Follow up", null, undefined, null, "send-id");
+      store.connectTo("conv-other");
+      const refuse = (socket: MockWebSocket) => {
+        socket.simulateOpen();
+        socket.simulateMessage({ type: "error", code: "already_connected", message: "Already owned" });
+      };
+      refuse(socketsOf("conv-left")[0]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      refuse(socketsOf("conv-left")[1]);
+
+      expect(unsent).toEqual([{ conversationId: "conv-left", clientId: "send-id" }]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(socketsOf("conv-left")).toHaveLength(2);
+    });
   });
 });
 

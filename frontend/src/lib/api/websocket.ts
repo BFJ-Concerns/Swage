@@ -42,11 +42,23 @@ export type StatusChangeHandler = (
 ) => void;
 
 export interface WebSocketClient {
+  /**
+   * Open `conversationId`, or ask for it afresh. What waits to be sent to
+   * the same conversation goes on waiting.
+   */
   connect(conversationId: string): void;
   send(event: ClientEvent): void;
+  /** Close the connection, giving back first whatever waited to be sent. */
   disconnect(): void;
   onEvent(handler: ServerEventHandler): void;
   onStatusChange(handler: StatusChangeHandler): void;
+  /** Whether something sent here still waits for the connection. */
+  hasWaitingFrames(): boolean;
+  /**
+   * Hear when the last of what waited has been sent or given back, so
+   * that a connection kept only for it can be let go.
+   */
+  onWaitingOver(handler: () => void): void;
 }
 
 export interface WebSocketClientOptions {
@@ -134,6 +146,7 @@ export function createWebSocketClient(
 
   const eventHandlers: ServerEventHandler[] = [];
   const statusHandlers: StatusChangeHandler[] = [];
+  const waitingOverHandlers: (() => void)[] = [];
 
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectDelay = BACKOFF_BASE_MS;
@@ -177,6 +190,9 @@ export function createWebSocketClient(
     for (const handler of eventHandlers) handler(report);
   }
 
+  // Every frame that waits ends in one of two ways: it is written once to
+  // an admitted socket, or it is reported unsent. Whoever takes the frames
+  // owes each of them one or the other.
   function takeWaitingFrames(): ClientEvent[] {
     const waiting = waitingFrames;
     waitingFrames = [];
@@ -186,12 +202,22 @@ export function createWebSocketClient(
     });
   }
 
+  function giveBackWaitingFrames(messageReason: string): void {
+    for (const frame of takeWaitingFrames()) reportUnsent(frame, messageReason);
+  }
+
+  function waitingOver(): void {
+    if (waitingFrames.length > 0) return;
+    for (const handler of waitingOverHandlers) handler();
+  }
+
   function waitForConnection(frame: ClientEvent): void {
     const waiting = {
       frame,
       giveUp: setTimeout(() => {
         waitingFrames = waitingFrames.filter((entry) => entry !== waiting);
         reportUnsent(frame, NOT_SENT_NO_CONNECTION);
+        waitingOver();
       }, SEND_WAIT_MS),
     };
     waitingFrames.push(waiting);
@@ -204,8 +230,10 @@ export function createWebSocketClient(
   // once a handler has connected or disconnected.
   function giveUpWaiting(statusMessage: string, messageReason: string): void {
     const standing = attempt;
-    for (const frame of takeWaitingFrames()) reportUnsent(frame, messageReason);
+    const waited = waitingFrames.length > 0;
+    giveBackWaitingFrames(messageReason);
     if (attempt === standing) emitStatus("error", statusMessage);
+    if (waited && attempt === standing) waitingOver();
   }
 
   function shownHeldElsewhere(): boolean {
@@ -357,6 +385,8 @@ export function createWebSocketClient(
           for (const frame of frames) socket.send(JSON.stringify(frame));
           emitStatus("connected", undefined, frames.some((frame) => frame.type === "send_message"));
           if (ws !== socket) return;
+          if (frames.length > 0) waitingOver();
+          if (ws !== socket) return;
         }
         for (const handler of eventHandlers)
           handler(parsed);
@@ -421,11 +451,13 @@ export function createWebSocketClient(
         previous.close(1000, "switching conversation");
       }
 
+      // Asking again for the same conversation, as Reconnect does, leaves
+      // what waits for it waiting. Nothing waits across conversations.
+      if (id !== conversationId) giveBackWaitingFrames(NOT_SENT_NOT_OPEN);
       conversationId = id;
       reconnectDelay = BACKOFF_BASE_MS;
       refusals = 0;
       cannotOpen = null;
-      takeWaitingFrames();
       stopSilenceWatch();
       attemptConnect();
     },
@@ -457,7 +489,7 @@ export function createWebSocketClient(
     },
 
     disconnect(): void {
-      takeWaitingFrames();
+      giveBackWaitingFrames(NOT_SENT_NOT_OPEN);
       attempt += 1;
       stopSilenceWatch();
       stopWaitingToDial();
@@ -478,6 +510,14 @@ export function createWebSocketClient(
 
     onStatusChange(handler: StatusChangeHandler): void {
       statusHandlers.push(handler);
+    },
+
+    hasWaitingFrames(): boolean {
+      return waitingFrames.length > 0;
+    },
+
+    onWaitingOver(handler: () => void): void {
+      waitingOverHandlers.push(handler);
     },
   };
 }

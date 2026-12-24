@@ -1895,10 +1895,11 @@ look at it. The page says this only once the other tab has answered the
 gateway, so a page you have just left or reloaded is not taken for one.
 
 A message you send while the page is still connecting, or reconnecting,
-waits for the connection and is then sent once. If the page cannot connect
-within twenty seconds, or the conversation is open in another tab, the
-message is not sent: its text goes back into the message box, with the
-reason shown beneath it.
+waits for the connection and is then sent once, whether or not you have
+opened another session or pressed **Reconnect** meanwhile. If the page
+cannot connect within twenty seconds, or the conversation is open in
+another tab, the message is not sent: its text goes back into the message
+box, with the reason shown beneath it.
 
 ## Turn completion states
 

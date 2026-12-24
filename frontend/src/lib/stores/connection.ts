@@ -74,9 +74,16 @@ export function createConnectionStore(
   const streamingConversations = new Set<string>();
   let selectedConversationId: string | null = null;
 
+  // A conversation keeps its client while it is the one in view, while a
+  // turn sent from here runs in it, and while a message sent to it still
+  // waits for its connection: that message goes, or comes back, wherever
+  // the person has gone since.
   function releaseInactiveClients(): void {
     for (const [conversationId, client] of clients) {
-      if (conversationId === selectedConversationId || streamingConversations.has(conversationId)) {
+      if (
+        conversationId === selectedConversationId || streamingConversations.has(conversationId) ||
+        client.hasWaitingFrames()
+      ) {
         continue;
       }
       client.disconnect();
@@ -94,6 +101,7 @@ export function createConnectionStore(
     client.onEvent((event) => {
       for (const handler of serverEventHandlers) handler(event, conversationId);
     });
+    client.onWaitingOver(releaseInactiveClients);
     client.onStatusChange((newStatus, message, sentPendingMessages) => {
       if (clients.get(conversationId) !== client) return;
       if (newStatus === "reconnecting" || newStatus === "error") needsRecovery.add(conversationId);
