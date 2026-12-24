@@ -19,6 +19,7 @@ mod action;
 mod fresh_reply;
 pub(crate) use action::{ActionPythonHost, ReplyAction};
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -631,43 +632,61 @@ pub(crate) async fn end_unfinished(state: &AppState) -> Result<usize, swage_core
                 ..Default::default()
             })
     };
-    let mut ended = 0;
-    for begun in of_kind(
+    // A conversation's records are read once however many controls it ran.
+    let mut begun: HashMap<Option<Uuid>, Vec<String>> = HashMap::new();
+    for event in of_kind(
         Some(crate::work_behind::REPLY_CONTROL),
         None,
         crate::work_behind::EVENT_KIND,
     )
     .await?
     {
-        let invoked = of_kind(None, begun.session_id, INVOKED_EVENT_KIND).await?;
-        if invoked.iter().any(|event| event.id == begun.entity_id) {
-            continue;
-        }
-        let started = of_kind(None, begun.session_id, STARTED_EVENT_KIND)
+        begun
+            .entry(event.session_id)
+            .or_default()
+            .push(event.entity_id);
+    }
+    let mut ended = 0;
+    for (session_id, mut unfinished) in begun {
+        let finished: HashSet<String> = of_kind(None, session_id, INVOKED_EVENT_KIND)
             .await?
             .into_iter()
-            .find(|event| event.metadata["invocation_id"] == begun.entity_id.as_str());
-        let Some(started) = started else { continue };
-        let mut metadata = started.metadata;
-        metadata["outcome"] = "interrupted".into();
-        metadata["error"] = "the gateway stopped before the control's ending was recorded".into();
-        state
-            .storage
-            .create_audit_event(NewAuditEvent {
-                id: begun.entity_id,
-                session_id: begun.session_id,
-                entity_kind: "plugin".to_owned(),
-                entity_id: started.entity_id.clone(),
-                event_kind: INVOKED_EVENT_KIND.to_owned(),
-                summary: format!(
-                    "Reply control {} of plugin {} interrupted on a reply",
-                    metadata["control"].as_str().unwrap_or_default(),
-                    started.entity_id
-                ),
-                metadata,
-            })
-            .await?;
-        ended += 1;
+            .map(|event| event.id)
+            .collect();
+        unfinished.retain(|id| !finished.contains(id));
+        if unfinished.is_empty() {
+            continue;
+        }
+        for started in of_kind(None, session_id, STARTED_EVENT_KIND).await? {
+            let Some(id) = started.metadata["invocation_id"]
+                .as_str()
+                .filter(|id| unfinished.iter().any(|unfinished| unfinished == id))
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let mut metadata = started.metadata;
+            metadata["outcome"] = "interrupted".into();
+            metadata["error"] =
+                "the gateway stopped before the control's ending was recorded".into();
+            state
+                .storage
+                .create_audit_event(NewAuditEvent {
+                    id,
+                    session_id,
+                    entity_kind: "plugin".to_owned(),
+                    entity_id: started.entity_id.clone(),
+                    event_kind: INVOKED_EVENT_KIND.to_owned(),
+                    summary: format!(
+                        "Reply control {} of plugin {} interrupted on a reply",
+                        metadata["control"].as_str().unwrap_or_default(),
+                        started.entity_id
+                    ),
+                    metadata,
+                })
+                .await?;
+            ended += 1;
+        }
     }
     Ok(ended)
 }
