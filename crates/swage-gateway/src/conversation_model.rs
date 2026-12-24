@@ -307,7 +307,7 @@ mod tests {
     }
 
     /// A conversation holding a model with an effort it does not take, as a
-    /// change cut off part-way on 0.0.8 left one.
+    /// change cut off part-way on 0.1.0 or earlier left one.
     #[tokio::test(flavor = "multi_thread")]
     async fn choosing_the_same_model_again_returns_an_effort_it_does_not_take() {
         let (state, session_id) = offered_two().await;

@@ -23,7 +23,7 @@
 //! What started a session is settled as it is opened, and any session above
 //! it may be deleted while it goes on. So a session that work opens keeps
 //! its lineage with it from then ([`STARTED_IN`]), and is read from that: no
-//! deletion shortens a lineage. A session opened by 0.0.8 keeps none, and
+//! deletion shortens a lineage. A session opened by 0.1.0 or earlier keeps none, and
 //! its lineage is followed through the sessions still stored.
 //!
 //! A rule that outlasts the moment it is applied keeps a lineage, since the
