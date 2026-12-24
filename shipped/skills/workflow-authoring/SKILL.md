@@ -562,10 +562,11 @@ named model: a worker and a checker that both leave `model` out run on the
 same one. Take the `family` of the model the worker runs on, which is that of
 `conversation_model` when nothing names one, and name for the check an entry
 of `models` whose `family` differs. An entry whose name matches no known
-family has no `family`, and that alone does not make it a different one. Where the catalogue offers no second family, run the check all
-the same: a fresh worker brings a context that has not seen the first
-worker's reasoning, which is most of the value. Tell whoever gets the result
-that it was a second reading and not a check by another family.
+family has no `family`, and that alone does not make it a different one. Where
+the catalogue offers no second family, run the check all the same: a fresh
+worker brings a context that has not seen the first worker's reasoning, which
+is most of the value. Tell whoever gets the result that it was a second
+reading and not a check by another family.
 
 A model serves the levels in its `effort_levels` as asked and turns any other
 level into one of them, so a call can run at less effort than it asked for

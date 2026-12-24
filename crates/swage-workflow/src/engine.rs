@@ -2364,15 +2364,23 @@ mod tests {
             .0;
 
         let meta = script_meta(example).expect("example role declarations");
-        for (args, checker_model) in [
+        assert!(
+            meta.model_roles
+                .values()
+                .all(|role| role.default_model.is_none()),
+            "the guide's example starts on any installation"
+        );
+        // The checker's model where the check runs: `None` inside for a check
+        // that names none.
+        for (args, checker) in [
             (r#"{"cwd":"/work","area":"request validation"}"#, None),
             (
                 r#"{"cwd":"/work","area":"request validation","check":{}}"#,
-                Some("local:gpt-oss-120b"),
+                Some(None),
             ),
             (
                 r#"{"cwd":"/work","area":"request validation","check":{"model":"second"}}"#,
-                Some("second"),
+                Some(Some("second")),
             ),
         ] {
             let host = Arc::new(SurfaceHost::new());
@@ -2382,11 +2390,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .extend([Ok(finding.clone()), Ok(verdict.clone())]);
-            let finder_model = meta.model_roles["finder"].default_model.as_deref();
-            let mut bindings = role_models(&[("finder", finder_model)]);
-            if let Some(model) = checker_model {
-                bindings.keys.insert("checker".into(), Some(model.into()));
-            }
+            let mut roles = vec![("finder", None)];
+            roles.extend(checker.map(|model| ("checker", model)));
+            let bindings = role_models(&roles);
             let output = WorkflowEngine::new(EngineLimits::default())
                 .execute_with_models(
                     example,
@@ -2400,10 +2406,10 @@ mod tests {
                 .expect("the documented script runs as written");
 
             let requests = host.agent_requests.lock().unwrap();
-            assert_eq!(requests[0].model.as_deref(), Some("local:qwen3-coder"));
-            let expected = if let Some(model) = checker_model {
+            assert_eq!(requests[0].model, None);
+            let expected = if let Some(model) = checker {
                 assert_eq!(requests.len(), 2);
-                assert_eq!(requests[1].model.as_deref(), Some(model));
+                assert_eq!(requests[1].model.as_deref(), model);
                 assert_eq!(requests[1].cwd.as_deref(), Some("/work"));
                 assert!(requests[1].prompt.contains("length unchecked"));
                 json!({"finding": finding, "verdict": verdict, "confirmed": true})
