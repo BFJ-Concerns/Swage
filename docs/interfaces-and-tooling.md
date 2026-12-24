@@ -1643,6 +1643,53 @@ on the gateway host. Then click **Use this path**. Relinking updates the
 path and clears the missing flag; the attachment's label, configured
 permissions, trust state, and default status are preserved.
 
+## Scripts in schedules
+
+A schedule can start each run with a shell script, before any model is
+called. A schedule that looks for something every few minutes then costs
+nothing while there is nothing to find. Set one under **Run a script
+first** when you make or change a schedule on the **Schedules** page, or ask
+an agent for the schedule and have it write the script.
+
+Choose what follows a script that ends without an error:
+
+- **Wake the agent** gives the agent the schedule's instruction and what the
+  script wrote. When the last line the script writes is
+  `{"wakeAgent": false}`, the agent is not woken and the run is recorded as
+  skipped. Any other ending wakes it, one that wrote nothing included.
+- **Send what it wrote** makes the script the whole job. Its output goes
+  where the schedule delivers, with no model called. A script that writes
+  nothing sends nothing.
+
+This script wakes the agent only when the inbox folder holds a file:
+
+```sh
+if [ -z "$(ls inbox)" ]; then
+  echo '{"wakeAgent": false}'
+else
+  ls -l inbox
+fi
+```
+
+A script that ends with an exit status other than 0, runs out of time or
+cannot be run fails its run, and no agent is woken. It is never taken for
+nothing to do. The schedule's card shows the failure and what the script
+wrote, the **Activity** page names the schedule, and a message goes where
+the schedule delivers. While the script goes on failing no further message
+is sent until it has worked again.
+
+The script runs with `sh` as a command of the schedule's own agent: in the
+same folder, under the same permissions and in the same sandbox. Nobody is
+there to answer a question, so an agent that has to ask before it runs a
+command cannot run a script, and the run fails saying so. A schedule that
+starts a new session each time and has no workspace gives its script a
+folder of its own, which it keeps from one run to the next. The time limit
+is the one the agent's commands have unless you set another, up to an hour.
+
+A small model can still check before each run, with or without a script. It
+runs after the script and is shown the opening of what the script wrote. A
+script that is the whole job has no agent to wake, so it takes no check.
+
 ## Delivery targets
 
 A run's output can be routed to one or more destinations. The four target
@@ -1663,11 +1710,15 @@ defaults it to `true`, and a schedule has no originating channel. The
 ### No-delivery records
 
 When a schedule run produces no output delivery, the gateway records a
-no-delivery entry so the run history accounts for every tick. Three
+no-delivery entry so the run history accounts for every tick. These
 outcomes produce this record:
 
 - **Gate skip** — the gate model decided no work was needed. The run is
   marked `skipped` with skip reason `gate`.
+- **Script skip** — the schedule's script said there was nothing to do. The
+  run is marked `skipped` with skip reason `script`.
+- **Nothing written** — a script that is the whole job wrote nothing. The
+  run is marked `completed_empty`.
 - **Overlap skip** — a previous run was still executing when this run came
   due. The run is marked `skipped` with skip reason `overlap`.
 - **Failure before delivery** — the run failed before delivery was

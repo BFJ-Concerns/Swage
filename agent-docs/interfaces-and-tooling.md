@@ -267,6 +267,33 @@ completion can carry a session ID with no turn ID. **What it returned**
 shows tool results and completion content or tool calls, when present.
 A completion error appears in a separate **Error** paragraph.
 
+### Schedule scripts
+
+A schedule's `script` (`ScheduleScript`: `command`, `then` one of
+`wake_agent` and `deliver_output`, `timeout_secs`) runs in `run_body`
+(`crates/swage-gateway/src/schedule.rs`) after the session policy is
+validated and before the gate. `schedule/script.rs` decides what it came to
+(`ScriptResult`), and `turn/unattended_command.rs` runs it: one `shell` call
+through the dispatcher an unattended execution of the schedule's agent gets,
+with approval prompts off, so its folder, permissions, hooks and sandbox are
+resolved where that agent's turns resolve them.
+
+Exit status 0 with a last output line of `{"wakeAgent": false}` is
+`nothing_to_do` (run `skipped`, `skip_reason` `script`). Any other exit
+status 0 is `wake_agent`, or `done` for `deliver_output`. Everything else is
+`failed`, except `stopped`, for a script ended by the gateway stopping, its
+schedule being deleted or its session's permissions narrowing. Both of those
+fail the run.
+
+`schedule_runs.script_json` holds a `ScriptRun`, written as the script
+starts and again as it ends; the run stays `pending` in between.
+`recover_incomplete_schedule_runs` marks one the process went down with as
+`stopped`. An ending also writes a `script_ended` audit event on the
+`schedule_run`. `Schedule.last_script_run` is the newest of them, its output
+cut to an opening. A failure notice goes to the schedule's delivery targets
+for the first `failed` result after one that was not, `stopped` left out of
+the count.
+
 ### Prompt cache
 
 What each request asks of the provider's prompt cache, by protocol:
