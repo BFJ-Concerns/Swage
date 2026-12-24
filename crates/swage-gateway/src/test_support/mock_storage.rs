@@ -653,6 +653,7 @@ pub(crate) struct InMemoryDb {
     pub(crate) workspace_attachments: HashMap<Uuid, WorkspaceAttachment>,
     pub(crate) secrets: HashMap<Uuid, swage_storage::SecretRecord>,
     pub(crate) managed_secret_values: HashMap<Uuid, String>,
+    pub(crate) login_requests: Vec<swage_storage::LoginRequest>,
     pub(crate) provider_rounds: Vec<swage_storage::ProviderRoundRecord>,
     pub(crate) provider_round_reasoning: Vec<(Uuid, swage_storage::ProviderRoundReasoning)>,
     pub(crate) provider_round_text: Vec<(Uuid, swage_storage::ProviderRoundText)>,
@@ -5497,6 +5498,8 @@ fn mock_secret_record(
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
         revoked_at: None,
+        details: secret.details,
+        last_used_at: None,
     };
     (record, secret.value)
 }
@@ -5550,7 +5553,8 @@ impl swage_storage::store::SecretStore for MockStorage {
         maker: swage_storage::model::SecretChangeMaker<'_>,
     ) -> Result<swage_storage::SecretRecord, StorageError> {
         let mut db = self.db.lock().await;
-        let persons_value = rotation.value.is_some() && !maker.by_agent;
+        let persons_value =
+            (rotation.value.is_some() || rotation.value_replaced_elsewhere) && !maker.by_agent;
         if let Some(value) = rotation.value {
             db.managed_secret_values.insert(id, value);
         }
@@ -5598,6 +5602,153 @@ impl swage_storage::store::SecretStore for MockStorage {
         record.updated_at = chrono::Utc::now();
         record.revoked_at = None;
         Ok(record.clone())
+    }
+
+    async fn set_secret_details(
+        &self,
+        id: Uuid,
+        name: String,
+        details: swage_storage::LoginDetails,
+    ) -> Result<swage_storage::SecretRecord, StorageError> {
+        let mut db = self.db.lock().await;
+        let record = db
+            .secrets
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "secret".into(),
+                id: id.to_string(),
+            })?;
+        record.name = name;
+        record.details = details;
+        record.updated_at = chrono::Utc::now();
+        Ok(record.clone())
+    }
+
+    async fn remove_secret(
+        &self,
+        id: Uuid,
+        _maker: swage_storage::model::SecretChangeMaker<'_>,
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        db.managed_secret_values.remove(&id);
+        db.secrets
+            .remove(&id)
+            .map(|_| ())
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "secret".into(),
+                id: id.to_string(),
+            })
+    }
+
+    async fn ended_secrets(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<swage_storage::SecretRecord>, StorageError> {
+        use swage_storage::KeptUntil;
+        let db = self.db.lock().await;
+        Ok(db
+            .secrets
+            .values()
+            .filter(|secret| match &secret.details.kept_until {
+                None => false,
+                Some(KeptUntil::Date { at }) => *at <= now,
+                Some(KeptUntil::Conversation { session_id }) => db
+                    .sessions
+                    .get(session_id)
+                    .is_none_or(|session| session.archived_at.is_some()),
+                Some(KeptUntil::Schedule { schedule_id }) => db
+                    .schedules
+                    .get(schedule_id)
+                    .is_none_or(|schedule| schedule.status == ScheduleStatus::Completed),
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn record_secret_use(
+        &self,
+        id: Uuid,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError> {
+        if let Some(record) = self.db.lock().await.secrets.get_mut(&id) {
+            record.last_used_at = record.last_used_at.max(Some(at));
+        }
+        Ok(())
+    }
+
+    async fn create_login_request(
+        &self,
+        request: swage_storage::NewLoginRequest,
+    ) -> Result<swage_storage::LoginRequest, StorageError> {
+        let request = swage_storage::LoginRequest {
+            id: Uuid::new_v4(),
+            session_id: request.session_id,
+            turn_id: request.turn_id,
+            agent_id: request.agent_id,
+            name: request.name,
+            purpose: request.purpose,
+            material_kind: request.material_kind,
+            username: request.username,
+            site: request.site,
+            state: swage_storage::LoginRequestState::Waiting,
+            secret_id: None,
+            created_at: chrono::Utc::now(),
+            settled_at: None,
+        };
+        self.db.lock().await.login_requests.push(request.clone());
+        Ok(request)
+    }
+
+    async fn get_login_request(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<swage_storage::LoginRequest>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db
+            .login_requests
+            .iter()
+            .find(|request| request.id == id)
+            .cloned())
+    }
+
+    async fn waiting_login_requests(
+        &self,
+        session_id: Option<Uuid>,
+    ) -> Result<Vec<swage_storage::LoginRequest>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db
+            .login_requests
+            .iter()
+            .filter(|request| {
+                session_id.is_none_or(|session| request.session_id == session)
+                    && request.state == swage_storage::LoginRequestState::Waiting
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn settle_login_request(
+        &self,
+        id: Uuid,
+        secret_id: Option<Uuid>,
+    ) -> Result<Option<swage_storage::LoginRequest>, StorageError> {
+        let mut db = self.db.lock().await;
+        Ok(db
+            .login_requests
+            .iter_mut()
+            .find(|request| {
+                request.id == id && request.state == swage_storage::LoginRequestState::Waiting
+            })
+            .map(|request| {
+                request.state = if secret_id.is_some() {
+                    swage_storage::LoginRequestState::Stored
+                } else {
+                    swage_storage::LoginRequestState::Declined
+                };
+                request.secret_id = secret_id;
+                request.settled_at = Some(chrono::Utc::now());
+                request.clone()
+            }))
     }
 
     async fn get_managed_secret_value(&self, id: Uuid) -> Result<Option<String>, StorageError> {

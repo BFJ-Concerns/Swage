@@ -586,6 +586,7 @@ mod tests {
                 metadata: None,
                 value: None,
                 external_reference: Some("SWAGE_TOOL_RESULT_READ_SECRET_TEST".into()),
+                details: Default::default(),
             })
             .await
             .unwrap();

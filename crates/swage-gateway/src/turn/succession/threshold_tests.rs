@@ -297,6 +297,7 @@ async fn token_threshold_triggers_succession_for_a_turn() {
             metadata: None,
             value: Some(secret.into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();

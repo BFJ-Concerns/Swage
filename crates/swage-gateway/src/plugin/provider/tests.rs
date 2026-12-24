@@ -213,6 +213,7 @@ async fn gateway_with_package_config(
             metadata: None,
             value: None,
             external_reference: Some(KEY_VARIABLE.into()),
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -426,6 +427,7 @@ async fn provider_model_discovery_can_read_its_declared_secret() {
             metadata: None,
             value: None,
             external_reference: Some(KEY_VARIABLE.into()),
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -571,6 +573,7 @@ async fn gateway_granting_a_secret(
             metadata: None,
             value: None,
             external_reference: Some(KEY_VARIABLE.into()),
+            details: Default::default(),
         })
         .await
         .unwrap();

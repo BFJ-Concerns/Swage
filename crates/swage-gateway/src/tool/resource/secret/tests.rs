@@ -132,6 +132,7 @@ async fn an_agent_does_not_change_where_a_secret_is_read_from() {
             metadata: None,
             value: None,
             external_reference: Some(file.path().display().to_string()),
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -252,6 +253,7 @@ async fn a_new_value_is_masked_though_another_secret_cannot_be_read() {
             external_reference: None,
             metadata: json!({}),
             value: None,
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -292,6 +294,7 @@ async fn a_rotation_creation_would_refuse_leaves_the_working_value() {
             metadata: None,
             value: Some("ABCDEFGHIJKLMNOP".into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -299,7 +302,7 @@ async fn a_rotation_creation_would_refuse_leaves_the_working_value() {
         (json!({}), "require a value"),
         (json!({"metadata": {"note": "x"}}), "require a value"),
         (json!({"value": "  "}), "must not be empty"),
-        (json!({"value": "not base32"}), "base32"),
+        (json!({"value": "not a key"}), "setup key"),
     ] {
         let by_agent = tool
             .execute(

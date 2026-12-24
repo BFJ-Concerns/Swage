@@ -181,6 +181,7 @@ async fn provider_reply_texts_are_masked_or_left_out() {
             metadata: None,
             value: Some(secret.into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -294,6 +295,7 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
             metadata: None,
             value: Some(secret.into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -664,6 +666,7 @@ async fn secret_refs_stay_out_of_snapshots_and_persisted_tool_arguments() {
             metadata: None,
             value: Some(secret_value.into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -751,6 +754,7 @@ async fn provider_visible_capture_fails_closed_when_secret_inventory_is_unavaila
             metadata: None,
             value: Some(secret_value.into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .expect("create managed secret");

@@ -1466,6 +1466,7 @@ mod tests {
                 metadata: None,
                 value: None,
                 external_reference: Some("SWAGE_COMPLETION_RECORD_SECRET_TEST".into()),
+                details: Default::default(),
             })
             .await
             .unwrap();

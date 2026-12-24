@@ -380,6 +380,7 @@ async fn later_snapshot_masks_registered_secret_before_tool_replay_compaction() 
             metadata: None,
             value: Some(secret),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();

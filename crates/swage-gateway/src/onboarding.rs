@@ -10,8 +10,9 @@ use swage_protocol::client::channel::{
 };
 pub use swage_protocol::client::channel::{ChannelLinkListResponse, ChannelLinkResponse};
 use swage_storage::{
-    ChannelLink, GateConfig, NewChannelLink, NewSchedule, NewSession, NewThread,
-    NewWorkspaceAttachment, ScheduleCreator, ScheduleKind, ScheduleStatus, SessionPolicy,
+    ChannelLink, GateConfig, KeptUntil, LoginDetails, NewChannelLink, NewSchedule, NewSession,
+    NewThread, NewWorkspaceAttachment, ScheduleCreator, ScheduleKind, ScheduleStatus,
+    SessionPolicy,
     model::{Topic, TopicSlug},
 };
 
@@ -120,6 +121,9 @@ pub struct RecoverySecretRecord {
     pub metadata: serde_json::Value,
     pub status: String,
     pub managed_value: Option<String>,
+    /// Absent from a bundle exported before a secret had any.
+    #[serde(default)]
+    pub details: LoginDetails,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +150,10 @@ pub struct RecoveryDeviceRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoveryScheduleRecord {
+    /// The schedule's id where it was exported from, which a secret kept until
+    /// its last run names. Absent in a bundle exported before one could.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
     pub message: String,
     pub status: String,
     pub kind: String,
@@ -494,6 +502,7 @@ async fn gateway_recovery_bundle(state: &AppState) -> Result<GatewayRecoveryBund
                     metadata: secret.metadata,
                     status: secret.status,
                     managed_value,
+                    details: secret.details,
                 });
             }
             records
@@ -524,6 +533,7 @@ async fn gateway_recovery_bundle(state: &AppState) -> Result<GatewayRecoveryBund
         schedules: schedules
             .into_iter()
             .map(|schedule| RecoveryScheduleRecord {
+                id: Some(schedule.id),
                 message: schedule.message,
                 status: schedule.status.to_string(),
                 kind: schedule.kind.to_string(),
@@ -689,6 +699,14 @@ pub async fn import_gateway_recovery_bundle(
         session_map.insert(session.id, imported.id);
     }
 
+    // Settled before the secrets are stored, since one can be kept until a
+    // schedule has made its last run.
+    let schedule_map: HashMap<Uuid, Uuid> = bundle
+        .schedules
+        .iter()
+        .filter_map(|schedule| Some((schedule.id?, Uuid::new_v4())))
+        .collect();
+
     for secret in bundle.secrets {
         state
             .storage
@@ -709,6 +727,7 @@ pub async fn import_gateway_recovery_bundle(
                 external_reference: secret.external_reference,
                 metadata: secret.metadata,
                 value: secret.managed_value,
+                details: with_imported_end(secret.details, &session_map, &schedule_map),
             })
             .await?;
         if secret.status == "revoked" {
@@ -777,7 +796,10 @@ pub async fn import_gateway_recovery_bundle(
             },
         };
         let imported = NewSchedule {
-            id: Uuid::new_v4(),
+            id: schedule
+                .id
+                .and_then(|exported| schedule_map.get(&exported).copied())
+                .unwrap_or_else(Uuid::new_v4),
             message: schedule.message,
             status: parse_recovery_value::<ScheduleStatus>(&schedule.status)?,
             kind: parse_recovery_value::<ScheduleKind>(&schedule.kind)?,
@@ -819,6 +841,26 @@ pub async fn import_gateway_recovery_bundle(
     }
 
     Ok(())
+}
+
+/// What is kept with an exported secret, its end named by the conversation or
+/// schedule this import makes of the one it named. One the bundle has none of
+/// was already gone, so the secret has reached its end.
+fn with_imported_end(
+    mut details: LoginDetails,
+    sessions: &HashMap<Uuid, Uuid>,
+    schedules: &HashMap<Uuid, Uuid>,
+) -> LoginDetails {
+    match &mut details.kept_until {
+        Some(KeptUntil::Conversation { session_id }) => {
+            *session_id = sessions.get(session_id).copied().unwrap_or(*session_id);
+        }
+        Some(KeptUntil::Schedule { schedule_id }) => {
+            *schedule_id = schedules.get(schedule_id).copied().unwrap_or(*schedule_id);
+        }
+        Some(KeptUntil::Date { .. }) | None => {}
+    }
+    details
 }
 
 async fn ensure_fresh_import_target(state: &AppState) -> Result<(), GatewayError> {

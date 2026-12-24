@@ -1042,6 +1042,7 @@ async fn a_hooks_question_names_the_secret_and_none_is_asked_out_of_scope() {
                 metadata: None,
                 value: Some(format!("the value of {name}")),
                 external_reference: None,
+                details: Default::default(),
             })
             .await
             .unwrap();

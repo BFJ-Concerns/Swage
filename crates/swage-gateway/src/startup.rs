@@ -5357,6 +5357,7 @@ mod tests {
                 metadata: None,
                 value: None,
                 external_reference: Some("SWAGE_PROVIDER_SECRET_REF_TEST".into()),
+                details: Default::default(),
             })
             .await
             .expect("secret should be created");
@@ -5429,6 +5430,7 @@ mod tests {
                 metadata: None,
                 value: None,
                 external_reference: Some("SWAGE_PROVIDER_KEY_READ_ONCE_TEST".into()),
+                details: Default::default(),
             })
             .await
             .expect("secret should be created");

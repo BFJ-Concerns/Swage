@@ -255,6 +255,7 @@ async fn git_get_answers_from_the_operators_helper_never_a_registered_secret() {
             metadata: Some(json!({"host": "scratch.example", "username": "operator"})),
             value: Some("fixture-forge-token".into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();

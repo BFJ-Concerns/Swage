@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use swage_core::StorageError;
@@ -10,20 +11,21 @@ use crate::model::{
     ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
     DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
     InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryModule,
-    LibrarySeeding, Material, Message, MessageHistory, ModuleDelivery, ModuleSourceReplacement,
-    NewAgentDefinition, NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent,
-    NewBackgroundJob, NewChannelInboundMessage, NewChannelLink, NewCurationAssertion,
-    NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation, NewLibraryEntry,
-    NewLibraryEntryModule, NewMaterial, NewMessage, NewOrientationCard, NewPluginRevision,
-    NewSchedule, NewScheduleRun, NewSecretRecord, NewSession, NewSourceObservation, NewSurface,
-    NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic,
-    NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
-    NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
-    OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
-    PluginRevisionRecord, PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange,
-    PluginSettingsRecord, ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText,
-    QueuedInputAdmission, QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun,
-    ScheduleRunUpdate, SecretChangeMaker, SecretRecord, SecretRotation, Session, SessionActivity,
+    LibrarySeeding, LoginDetails, LoginRequest, Material, Message, MessageHistory, ModuleDelivery,
+    ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage, NewApprovalRequest,
+    NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage, NewChannelLink,
+    NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation,
+    NewLibraryEntry, NewLibraryEntryModule, NewLoginRequest, NewMaterial, NewMessage,
+    NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleRun, NewSecretRecord,
+    NewSession, NewSourceObservation, NewSurface, NewSurfaceAnnotation, NewSurfaceModule,
+    NewTaskDefinition, NewThread, NewToolCall, NewTopic, NewTurn, NewTurnGraphRevision,
+    NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent, NewWorkflowRunHold,
+    NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment, OrientationCard,
+    OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord,
+    PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord,
+    ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission,
+    QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate,
+    SecretChangeMaker, SecretRecord, SecretRotation, Session, SessionActivity,
     SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable, SkillSwitchRecord,
     SourceCapture, SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation,
     SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
@@ -733,6 +735,44 @@ pub trait SecretStore: AuditStore + Send + Sync {
     ) -> Result<SecretRecord, StorageError>;
     async fn revoke_secret(&self, id: Uuid) -> Result<SecretRecord, StorageError>;
     async fn restore_secret(&self, id: Uuid) -> Result<SecretRecord, StorageError>;
+    /// Change what a secret is listed as and replace what is kept with it.
+    async fn set_secret_details(
+        &self,
+        id: Uuid,
+        name: String,
+        details: LoginDetails,
+    ) -> Result<SecretRecord, StorageError>;
+    /// Delete a secret and its value, taking back every grant of it to a
+    /// plugin and recording each.
+    async fn remove_secret(
+        &self,
+        id: Uuid,
+        maker: SecretChangeMaker<'_>,
+    ) -> Result<(), StorageError>;
+    /// The secrets kept only until something that is now over: a date at or
+    /// before `now`, a conversation that is archived or gone, or a schedule
+    /// that has made its last run or is gone.
+    async fn ended_secrets(&self, now: DateTime<Utc>) -> Result<Vec<SecretRecord>, StorageError>;
+    /// Keep `at` as when the secret was last used, unless a later use is kept.
+    async fn record_secret_use(&self, id: Uuid, at: DateTime<Utc>) -> Result<(), StorageError>;
+    async fn create_login_request(
+        &self,
+        request: NewLoginRequest,
+    ) -> Result<LoginRequest, StorageError>;
+    async fn get_login_request(&self, id: Uuid) -> Result<Option<LoginRequest>, StorageError>;
+    /// The logins `session_id` is waiting for, or with none every session,
+    /// oldest first.
+    async fn waiting_login_requests(
+        &self,
+        session_id: Option<Uuid>,
+    ) -> Result<Vec<LoginRequest>, StorageError>;
+    /// Settle a request that is still waiting, as stored under `secret_id` or,
+    /// with none, as declined. `None` where it was already settled.
+    async fn settle_login_request(
+        &self,
+        id: Uuid,
+        secret_id: Option<Uuid>,
+    ) -> Result<Option<LoginRequest>, StorageError>;
     async fn get_managed_secret_value(&self, id: Uuid) -> Result<Option<String>, StorageError>;
     /// The registered secret values this store masks out of the conversation
     /// records it writes — turn input and replies, messages, tool calls, queued
@@ -3303,6 +3343,49 @@ mod tests {
         async fn restore_secret(&self, _: Uuid) -> Result<SecretRecord, StorageError> {
             unimplemented!()
         }
+        async fn set_secret_details(
+            &self,
+            _: Uuid,
+            _: String,
+            _: LoginDetails,
+        ) -> Result<SecretRecord, StorageError> {
+            unimplemented!()
+        }
+        async fn remove_secret(
+            &self,
+            _: Uuid,
+            _: SecretChangeMaker<'_>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn ended_secrets(&self, _: DateTime<Utc>) -> Result<Vec<SecretRecord>, StorageError> {
+            unimplemented!()
+        }
+        async fn record_secret_use(&self, _: Uuid, _: DateTime<Utc>) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn create_login_request(
+            &self,
+            _: NewLoginRequest,
+        ) -> Result<LoginRequest, StorageError> {
+            unimplemented!()
+        }
+        async fn get_login_request(&self, _: Uuid) -> Result<Option<LoginRequest>, StorageError> {
+            unimplemented!()
+        }
+        async fn waiting_login_requests(
+            &self,
+            _: Option<Uuid>,
+        ) -> Result<Vec<LoginRequest>, StorageError> {
+            unimplemented!()
+        }
+        async fn settle_login_request(
+            &self,
+            _: Uuid,
+            _: Option<Uuid>,
+        ) -> Result<Option<LoginRequest>, StorageError> {
+            unimplemented!()
+        }
         async fn get_managed_secret_value(&self, _: Uuid) -> Result<Option<String>, StorageError> {
             unimplemented!()
         }
@@ -4858,6 +4941,7 @@ mod tests {
                 external_reference: None,
                 metadata: serde_json::json!({}),
                 value: Some("secret".into()),
+                details: LoginDetails::default(),
             }));
             std::mem::drop(t.list_secrets());
             std::mem::drop(t.get_secret(id));
@@ -4865,6 +4949,7 @@ mod tests {
                 id,
                 SecretRotation {
                     value: Some("rotated".into()),
+                    value_replaced_elsewhere: false,
                     external_reference: None,
                     metadata: serde_json::json!({}),
                 },

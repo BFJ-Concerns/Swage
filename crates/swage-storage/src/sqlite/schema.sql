@@ -900,7 +900,21 @@ CREATE TABLE secrets (
     status             TEXT NOT NULL,
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL,
-    revoked_at         TEXT
+    revoked_at         TEXT,
+    purpose            TEXT,
+    username           TEXT,
+    -- The ids of the agents that may use a login, as a JSON list. NULL lets
+    -- any agent use it as far as its own permissions go.
+    agents_json        TEXT,
+    waits_for_yes      INTEGER NOT NULL DEFAULT 0 CHECK (waits_for_yes IN (0, 1)),
+    -- How long the secret is kept: until the date, or until the session or
+    -- schedule named here has ended. NULL keeps it until it is removed.
+    kept_until_kind    TEXT CHECK (kept_until_kind IN ('date', 'conversation', 'schedule')),
+    kept_until         TEXT,
+    -- When the value was last read to be used. Kept here as well as in the
+    -- audit trail because deleting a conversation deletes its records.
+    last_used_at       TEXT,
+    CHECK ((kept_until_kind IS NULL) = (kept_until IS NULL))
 );
 
 CREATE INDEX idx_secrets_scope
@@ -920,6 +934,32 @@ CREATE TABLE managed_secret_values (
     ciphertext_b64  TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );
+
+-- A login an agent asked the person to store: what the agent said of it and
+-- what became of the request. The login's value goes straight into `secrets`
+-- and is never held here.
+CREATE TABLE login_requests (
+    id            TEXT NOT NULL PRIMARY KEY,
+    session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id       TEXT REFERENCES turns(id) ON DELETE SET NULL,
+    agent_id      TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    purpose       TEXT NOT NULL,
+    material_kind TEXT NOT NULL,
+    username      TEXT,
+    site          TEXT,
+    state         TEXT NOT NULL CHECK (state IN ('waiting', 'stored', 'declined')),
+    secret_id     TEXT REFERENCES secrets(id) ON DELETE SET NULL,
+    created_at    TEXT NOT NULL,
+    settled_at    TEXT
+);
+
+CREATE INDEX idx_login_requests_session
+        ON login_requests(session_id, state, created_at);
+
+CREATE INDEX idx_login_requests_turn_id ON login_requests(turn_id);
+
+CREATE INDEX idx_login_requests_secret_id ON login_requests(secret_id);
 
 CREATE TABLE attachments (
     id                TEXT NOT NULL PRIMARY KEY,

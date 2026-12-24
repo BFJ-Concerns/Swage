@@ -505,6 +505,52 @@ runtime_settings! {
         problems
     }
 
+    /// A password store of the person's own that keeps the logins they store
+    /// from then on, in place of Swage's. The gateway runs these commands on
+    /// its host as the person, each with the login's id in `SWAGE_LOGIN_ID`
+    /// and its name in `SWAGE_LOGIN_NAME`.
+    section logins in "automation" as LoginsConfig / PartialLoginsConfig {
+        /// A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID and SWAGE_LOGIN_NAME saying which it is. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.
+        #[schemars(extend("x-settings-host-reach" = true))]
+        save_command: String = String::new() => {
+            label: "Command that saves a login",
+            levels: [Global],
+            input_label: "Save a login with",
+        },
+        /// A shell command that prints a login your own password store keeps. It runs each time the login is used.
+        #[schemars(extend("x-settings-host-reach" = true))]
+        read_command: String = String::new() => {
+            label: "Command that reads a login",
+            levels: [Global],
+            input_label: "Read a login with",
+        },
+        /// A shell command that removes a login from your own password store.
+        #[schemars(extend("x-settings-host-reach" = true))]
+        remove_command: String = String::new() => {
+            label: "Command that removes a login",
+            levels: [Global],
+            input_label: "Remove a login with",
+        },
+    }
+    problems(section) {
+        let commands = [
+            ("save_command", &section.save_command),
+            ("read_command", &section.read_command),
+            ("remove_command", &section.remove_command),
+        ];
+        if commands.iter().all(|(_, command)| command.trim().is_empty()) {
+            return Vec::new();
+        }
+        commands
+            .into_iter()
+            .filter(|(_, command)| command.trim().is_empty())
+            .map(|(field, _)| SettingsProblem {
+                field: field.into(),
+                message: "your own password store needs all three commands, to save, read and remove a login; leave all three empty to have Swage keep logins".into(),
+            })
+            .collect()
+    }
+
     /// Model routes for voice, served by the voice provider's endpoint. An
     /// unset id leaves that capability unavailable; voice never falls back to
     /// the default chat model.
@@ -833,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_reaching_the_host_are_the_browser_and_the_interpreter() {
+    fn the_settings_reaching_the_host_are_the_programs_the_gateway_runs_and_the_browsers_hosts() {
         let path = |path: &[&str]| {
             path.iter()
                 .map(|part| (*part).to_owned())
@@ -842,10 +888,39 @@ mod tests {
         assert_eq!(
             super::host_reach_fields(),
             [
+                path(&["logins", "read_command"]),
+                path(&["logins", "remove_command"]),
+                path(&["logins", "save_command"]),
                 path(&["tools", "browser", "allow_hosts"]),
                 path(&["tools", "browser", "binary_path"]),
                 path(&["tools", "python_execute", "runtime_path"]),
             ]
+        );
+    }
+
+    #[test]
+    fn a_password_store_needs_all_its_commands_or_none() {
+        use super::{LoginsConfig, RuntimeSettings};
+
+        let problems = |save: &str, read: &str, remove: &str| {
+            RuntimeSettings {
+                logins: LoginsConfig {
+                    save_command: save.into(),
+                    read_command: read.into(),
+                    remove_command: remove.into(),
+                },
+                ..RuntimeSettings::default()
+            }
+            .problems()
+            .into_iter()
+            .map(|problem| problem.field)
+            .collect::<Vec<_>>()
+        };
+        assert!(problems("", " ", "").is_empty());
+        assert!(problems("save", "read", "remove").is_empty());
+        assert_eq!(
+            problems("save", "", " "),
+            ["logins.read_command", "logins.remove_command"]
         );
     }
 

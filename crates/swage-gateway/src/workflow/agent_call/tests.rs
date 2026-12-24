@@ -158,6 +158,7 @@ async fn schema_exhaustion_masks_the_whole_final_reply_before_taking_its_suffix(
                 metadata: None,
                 value: None,
                 external_reference: Some(path.to_string_lossy().into_owned()),
+                details: Default::default(),
             })
             .await
             .unwrap();

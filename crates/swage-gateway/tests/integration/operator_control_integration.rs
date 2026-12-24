@@ -582,6 +582,7 @@ async fn operator_overview_lists_sessions_jobs_approvals_channels_and_devices() 
                     metadata: None,
                     value: Some("secret".into()),
                     external_reference: None,
+                    details: Default::default(),
                 })
                 .await
                 .unwrap()

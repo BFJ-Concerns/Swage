@@ -6,7 +6,7 @@
 //! reads that backend **every time** — nothing is copied into a second
 //! store at creation, so material that changes underneath the record (a
 //! harness refreshing its own OAuth tokens) is current at the next access.
-//! Three backends:
+//! Four backends:
 //!
 //! - `managed` — the value is encrypted at rest in the gateway's own store.
 //! - `env` — `external_reference` names an environment variable.
@@ -14,6 +14,19 @@
 //!   `metadata.json_pointer` optionally selects one field of a JSON
 //!   document (RFC 6901), which is how a harness-owned auth store such as
 //!   the Codex CLI's is brought under governance without moving it.
+//! - `command` — `external_reference` is a command line that prints the value
+//!   on the gateway host, which is how a login stays in a password store of
+//!   the person's own (`other_store`).
+//!
+//! These entries are also the one list of the logins the person has trusted
+//! Swage with. A secret of a kind Swage presents for itself, such as a model
+//! provider's key, is shown there and given to nobody. Any other is a login:
+//! beside its value the entry keeps what the login is for, which agents may
+//! use it, whether it waits for the person's yes and how long it is kept.
+//! Whether a run may use one is `crate::login`'s to say.
+
+mod one_time_code;
+mod other_store;
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -26,10 +39,16 @@ use uuid::Uuid;
 use swage_core::{GatewayError, StorageError};
 use swage_storage::{
     NewAuditEvent, NewSecretRecord, SecretRecord, managed_secret_encryption_diagnostics,
-    model::SecretRotation, store::Storage,
+    model::{KeptUntil, LoginDetails, SecretRotation},
+    store::Storage,
 };
 
+use swage_protocol::client::question::QuestionSubject;
+use swage_protocol::client::resource::{Resource, ResourceItem};
+use swage_protocol::client::runtime_settings::LoginsConfig;
 use swage_protocol::hosting::MAX_GENERATED_SECRET_LENGTH;
+
+use one_time_code::OneTimeCodes;
 
 use crate::config_change::{ConfigChangeCaller, HeldConfigChangeCaller, RouteCaller};
 
@@ -37,6 +56,11 @@ use crate::config_change::{ConfigChangeCaller, HeldConfigChangeCaller, RouteCall
 pub const MANAGED_BACKEND: &str = "managed";
 pub const ENV_BACKEND: &str = "env";
 pub const FILE_BACKEND: &str = "file";
+pub const COMMAND_BACKEND: &str = "command";
+
+/// The kind of login whose stored value is a site's setup key and whose use
+/// gives the code that holds at the moment.
+const ONE_TIME_CODES: &str = "totp_secret";
 
 /// The `metadata` key under which a `file` secret names the JSON field to
 /// read. Absent, the whole file (trimmed) is the value.
@@ -64,9 +88,24 @@ const KINDS_SWAGE_PRESENTS: &[(&str, &str)] = &[
     ("oauth_refresh_token", "a sign-in's token"),
 ];
 
+/// What takes a secret of this kind and presents it itself, for one of
+/// [`KINDS_SWAGE_PRESENTS`].
+fn presented_by_swage(material_kind: &str) -> Option<&'static str> {
+    KINDS_SWAGE_PRESENTS
+        .iter()
+        .find(|(kind, _)| *kind == material_kind)
+        .map(|(_, what)| *what)
+}
+
+/// Whether `record` is a login an agent may be allowed to use, and not a
+/// credential Swage presents for itself.
+pub(crate) fn is_login(record: &SecretRecord) -> bool {
+    presented_by_swage(&record.material_kind).is_none()
+}
+
 pub use swage_protocol::hosting::{
-    CreateSecretRequest, GenerateSecretRequest, RotateSecretRequest, SecretListResponse,
-    SecretResponse, SecretValidationResponse,
+    ChangeSecretRequest, CreateSecretRequest, GenerateSecretRequest, RotateSecretRequest,
+    SecretListResponse, SecretRemovalResponse, SecretResponse, SecretValidationResponse,
 };
 
 #[derive(Clone)]
@@ -77,6 +116,9 @@ pub struct SecretManager {
     /// each creation, rotation, revocation and restoration names it, and an
     /// agent's change is held to what an agent may do.
     caller: HeldConfigChangeCaller,
+    /// The password store that keeps the logins somebody stores, where the
+    /// person has named one of their own ([`SecretManager::storing_in`]).
+    store: LoginsConfig,
 }
 
 pub use swage_storage::model::{AGENT_OWNER, PERSON_OWNER};
@@ -118,6 +160,7 @@ pub(crate) fn prepare_secret_creation(
         external_reference: request.external_reference,
         metadata: request.metadata.unwrap_or_else(|| json!({})),
         value: request.value,
+        details: tidy_details(request.details)?,
     })
 }
 
@@ -227,6 +270,7 @@ impl SecretManager {
         Self {
             storage,
             caller: ConfigChangeCaller::OPERATOR_HTTP.into(),
+            store: LoginsConfig::default(),
         }
     }
 
@@ -235,6 +279,16 @@ impl SecretManager {
         Self {
             storage: Arc::clone(&self.storage),
             caller: caller.into(),
+            store: self.store.clone(),
+        }
+    }
+
+    /// This manager keeping the logins it stores in the person's own password
+    /// store, where `store` names one.
+    pub(crate) fn storing_in(self, store: &LoginsConfig) -> Self {
+        Self {
+            store: store.clone(),
+            ..self
         }
     }
 
@@ -287,15 +341,35 @@ impl SecretManager {
     /// Create a secret prepared by [`prepare_secret_creation`] and record it.
     pub(crate) async fn create_prepared(
         &self,
-        prepared: NewSecretRecord,
+        mut prepared: NewSecretRecord,
     ) -> Result<SecretResponse, GatewayError> {
         let value = prepared.value.clone();
         self.mask_from_now(value.as_deref());
-        let record = self
-            .storage
-            .create_secret(prepared)
-            .await
-            .map_err(GatewayError::Storage)?;
+        let is_login = presented_by_swage(&prepared.material_kind).is_none();
+        if is_login {
+            self.refuse_a_taken_name(&prepared.name, prepared.id)
+                .await?;
+            self.refuse_an_end_that_has_come(prepared.details.kept_until.as_ref())
+                .await?;
+        }
+        let elsewhere = is_login
+            && prepared.backend_kind == MANAGED_BACKEND
+            && other_store::is_set(&self.store);
+        if elsewhere && let Some(value) = prepared.value.take() {
+            other_store::save(&self.store, prepared.id, &prepared.name, &value).await?;
+            prepared.backend_kind = COMMAND_BACKEND.into();
+            prepared.external_reference = Some(self.store.read_command.clone());
+        }
+        let (id, name) = (prepared.id, prepared.name.clone());
+        let record = match self.storage.create_secret(prepared).await {
+            Ok(record) => record,
+            Err(error) => {
+                if elsewhere && let Err(left) = other_store::remove(&self.store, id, &name).await {
+                    tracing::warn!(%left, "a login that was not listed is still in the person's password store");
+                }
+                return Err(GatewayError::Storage(error));
+            }
+        };
         self.storage
             .create_audit_event(self.management_event(
                 SecretAuditSubject::from(&record),
@@ -324,6 +398,7 @@ impl SecretManager {
                 metadata: request.metadata,
                 value: Some(generated_value),
                 external_reference: None,
+                details: request.details,
             })
             .await?;
         let id = response.id;
@@ -341,6 +416,203 @@ impl SecretManager {
         self.audit_secret_event(&record, "generated", "secret generated")
             .await?;
         Ok(response)
+    }
+
+    /// Change what a secret is listed as and what is kept with it.
+    ///
+    /// Which agents may use a login, whether it waits for the person's yes and
+    /// how long it is kept are the person's to change once the login exists: an
+    /// agent's change to those is refused, whoever stored the login.
+    pub async fn change_secret(
+        &self,
+        id: Uuid,
+        request: ChangeSecretRequest,
+    ) -> Result<SecretResponse, GatewayError> {
+        let existing = self.required_secret(id).await?;
+        let name = request.name.trim().to_owned();
+        if name.is_empty() {
+            return Err(GatewayError::ValidationError(
+                "secret name must not be empty".into(),
+            ));
+        }
+        let details = tidy_details(request.details)?;
+        let limits = |details: &LoginDetails| {
+            (
+                details.agents.clone(),
+                details.waits_for_yes,
+                details.kept_until.clone(),
+            )
+        };
+        if self.caller.caller().made_by_an_agent() && limits(&details) != limits(&existing.details)
+        {
+            return Err(GatewayError::ValidationError(format!(
+                "Which agents may use \"{}\", whether it waits for a yes and how long it is kept \
+                 are the person's to change, in Settings under Logins. Send `agents`, \
+                 `waits_for_yes` and `kept_until` as they stand to change the rest.",
+                existing.name
+            )));
+        }
+        if is_login(&existing) {
+            if name != existing.name {
+                self.refuse_a_taken_name(&name, id).await?;
+            }
+            if details.kept_until != existing.details.kept_until {
+                self.refuse_an_end_that_has_come(details.kept_until.as_ref())
+                    .await?;
+            }
+        }
+        let changed = self
+            .storage
+            .set_secret_details(id, name, details)
+            .await
+            .map_err(GatewayError::Storage)?;
+        let mut event = self.management_event(
+            SecretAuditSubject::from(&changed),
+            "changed",
+            "changed what is kept with a secret",
+        );
+        event.metadata["previous"] = json!({ "name": existing.name, "details": existing.details });
+        event.metadata["current"] = json!({ "name": changed.name, "details": changed.details });
+        self.storage
+            .create_audit_event(event)
+            .await
+            .map_err(GatewayError::Storage)?;
+        if changed.name != existing.name {
+            self.forget_answers_about(&existing).await?;
+        }
+        Ok(secret_response(changed, None))
+    }
+
+    /// Remove a secret and its value for good.
+    pub async fn remove_secret(&self, id: Uuid) -> Result<SecretRemovalResponse, GatewayError> {
+        let record = self.required_secret(id).await?;
+        self.remove(&record, "removed by hand").await?;
+        self.refresh_registered_values().await;
+        Ok(SecretRemovalResponse {
+            id,
+            name: record.name,
+        })
+    }
+
+    /// Remove each login whose date has come or whose conversation or schedule
+    /// has ended. One that cannot be removed stays, unusable, for the next
+    /// attempt ([`Self::active_secret`]).
+    pub(crate) async fn remove_ended(&self) -> Result<(), GatewayError> {
+        let ended = self
+            .storage
+            .ended_secrets(Utc::now())
+            .await
+            .map_err(GatewayError::Storage)?;
+        if ended.is_empty() {
+            return Ok(());
+        }
+        for record in &ended {
+            if let Err(error) = self.remove(record, "kept only until now").await {
+                tracing::warn!(secret = %record.id, %error, "a login that has reached its end could not be removed; it is not used and is tried again");
+            }
+        }
+        self.refresh_registered_values().await;
+        Ok(())
+    }
+
+    async fn remove(&self, record: &SecretRecord, why: &str) -> Result<(), GatewayError> {
+        if other_store::keeps(&self.store, record) {
+            other_store::remove(&self.store, record.id, &record.name).await?;
+        }
+        self.storage
+            .remove_secret(record.id, self.caller.caller().secret_change_maker())
+            .await
+            .map_err(GatewayError::Storage)?;
+        other_store::forget_last_value(record.id);
+        let mut event = self.management_event(
+            SecretAuditSubject::from(record),
+            "removed",
+            "secret removed",
+        );
+        event.metadata["name"] = json!(record.name);
+        event.metadata["why"] = json!(why);
+        self.storage
+            .create_audit_event(event)
+            .await
+            .map_err(GatewayError::Storage)?;
+        self.forget_answers_about(record).await
+    }
+
+    /// Forget each remembered yes to `record`, so that it does not pass to
+    /// another login that is later given the same name.
+    async fn forget_answers_about(&self, record: &SecretRecord) -> Result<(), GatewayError> {
+        let by_name = QuestionSubject::for_resource(&Resource::here(ResourceItem::Login {
+            name: record.name.clone(),
+        }));
+        let caller = self.caller.caller();
+        let (source, _) = caller.audit_fields();
+        for remembered in self
+            .storage
+            .every_remembered_answer()
+            .await
+            .map_err(GatewayError::Storage)?
+        {
+            if remembered.answer.subject == by_name {
+                self.storage
+                    .forget_answer(remembered.id, source, None)
+                    .await
+                    .map_err(GatewayError::Storage)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a name another login has: a program asks for a login by its
+    /// name, so a name finds one.
+    async fn refuse_a_taken_name(&self, name: &str, id: Uuid) -> Result<(), GatewayError> {
+        let taken = self
+            .storage
+            .list_secrets()
+            .await
+            .map_err(GatewayError::Storage)?
+            .into_iter()
+            .any(|other| other.id != id && is_login(&other) && same_login_name(&other.name, name));
+        if taken {
+            return Err(GatewayError::ValidationError(format!(
+                "There is already a login called \"{name}\". Give this one another name, or change \
+                 the one you have."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuse to keep a login until something that is already over, which
+    /// would remove it at once.
+    async fn refuse_an_end_that_has_come(
+        &self,
+        kept_until: Option<&KeptUntil>,
+    ) -> Result<(), GatewayError> {
+        let over = match kept_until {
+            None => None,
+            Some(KeptUntil::Date { at }) => {
+                (*at <= Utc::now()).then_some("That date has already passed")
+            }
+            Some(KeptUntil::Conversation { session_id }) => self
+                .storage
+                .get_session(*session_id)
+                .await
+                .map_err(GatewayError::Storage)?
+                .is_none_or(|session| session.archived_at.is_some())
+                .then_some("That conversation is archived or deleted"),
+            Some(KeptUntil::Schedule { schedule_id }) => self
+                .storage
+                .get_schedule(*schedule_id)
+                .await
+                .map_err(GatewayError::Storage)?
+                .is_none_or(|schedule| schedule.status == swage_storage::ScheduleStatus::Completed)
+                .then_some("That schedule has made its last run or is deleted"),
+        };
+        match over {
+            Some(over) => Err(GatewayError::ValidationError(format!(
+                "{over}, so the login would be removed at once. Choose how long to keep it."
+            ))),
+            None => Ok(()),
+        }
     }
 
     pub async fn list_secrets(&self) -> Result<SecretListResponse, GatewayError> {
@@ -379,8 +651,10 @@ impl SecretManager {
         request: RotateSecretRequest,
     ) -> Result<SecretResponse, GatewayError> {
         let existing = self.required_secret(id).await?;
+        let elsewhere = other_store::keeps(&self.store, &existing);
         if self.caller.caller().made_by_an_agent()
-            && (existing.backend_kind != MANAGED_BACKEND || request.external_reference.is_some())
+            && ((existing.backend_kind != MANAGED_BACKEND && !elsewhere)
+                || request.external_reference.is_some())
         {
             return Err(GatewayError::ValidationError(
                 "An agent rotates only a managed secret, and only by giving its new `value`. \
@@ -391,15 +665,24 @@ impl SecretManager {
         let metadata = request
             .metadata
             .unwrap_or_else(|| existing.metadata.clone());
-        let rotation = SecretRotation {
+        let mut rotation = SecretRotation {
             value: request.value.clone(),
+            value_replaced_elsewhere: false,
             external_reference: request
                 .external_reference
                 .or_else(|| existing.external_reference.clone()),
             metadata,
         };
-        validate_rotation(&existing, &rotation)?;
         self.mask_from_now(request.value.as_deref());
+        if elsewhere && let Some(value) = rotation.value.take() {
+            validate_resolved_material(&existing.material_kind, &value)?;
+            other_store::save(&self.store, existing.id, &existing.name, &value).await?;
+            rotation.value_replaced_elsewhere = true;
+        }
+        validate_rotation(&existing, &rotation)?;
+        if rotation.external_reference != existing.external_reference {
+            other_store::forget_last_value(id);
+        }
         let rotated = self
             .storage
             .rotate_secret(id, rotation, self.caller.caller().secret_change_maker())
@@ -457,7 +740,7 @@ impl SecretManager {
             .active_secret(&record.reference, caller.session_id())
             .await
         {
-            Ok(record) => self.access(record, caller.session_id(), used).await,
+            Ok(record) => self.read(record, caller.session_id(), used).await,
             Err(error) => Err(error),
         };
         match resolution {
@@ -528,7 +811,63 @@ impl SecretManager {
         site: &str,
     ) -> Result<ResolvedSecret, GatewayError> {
         let record = self.secret_for_site(reference, session_id, site).await?;
-        self.access(record, session_id, json!({"site": site})).await
+        self.access(record, session_id, json!({"site": site}))
+            .await?
+            .as_entered()
+    }
+
+    /// The value of a login as whatever signs in with it takes it, for a
+    /// program of the run `used` describes. Whether the run may have it is
+    /// settled before this is called (`crate::login`).
+    pub(crate) async fn login_value(
+        &self,
+        id: Uuid,
+        session_id: Option<Uuid>,
+        used: Value,
+    ) -> Result<ResolvedSecret, GatewayError> {
+        let reference = self.required_secret(id).await?.reference;
+        let record = self.active_secret(&reference, session_id).await?;
+        self.access(record, session_id, used).await?.as_entered()
+    }
+
+    /// Record that the user name kept with a login was given to a program of
+    /// the run `used` describes.
+    pub(crate) async fn record_username_given(
+        &self,
+        login: &SecretRecord,
+        session_id: Option<Uuid>,
+        used: Value,
+    ) -> Result<(), GatewayError> {
+        self.audit_secret_event_for_session(login, session_id, "accessed", "user name read", used)
+            .await?;
+        self.storage
+            .record_secret_use(login.id, Utc::now())
+            .await
+            .map_err(GatewayError::Storage)?;
+        Ok(())
+    }
+
+    /// Every login that can be used now, as `crate::login` settles which of
+    /// them a run may use.
+    pub(crate) async fn usable_logins(&self) -> Result<Vec<SecretRecord>, GatewayError> {
+        let ended: Vec<Uuid> = self
+            .storage
+            .ended_secrets(Utc::now())
+            .await
+            .map_err(GatewayError::Storage)?
+            .into_iter()
+            .map(|record| record.id)
+            .collect();
+        Ok(self
+            .storage
+            .list_secrets()
+            .await
+            .map_err(GatewayError::Storage)?
+            .into_iter()
+            .filter(|record| {
+                record.status == "active" && is_login(record) && !ended.contains(&record.id)
+            })
+            .collect())
     }
 
     async fn active_secret(
@@ -552,12 +891,50 @@ impl SecretManager {
                 record.name
             )));
         }
+        if record.details.kept_until.is_some()
+            && self
+                .storage
+                .ended_secrets(Utc::now())
+                .await
+                .map_err(GatewayError::Storage)?
+                .iter()
+                .any(|ended| ended.id == record.id)
+        {
+            self.audit_secret_event_for_session(
+                &record,
+                session_id,
+                "access_failed",
+                "secret access failed",
+                json!({"reason": "reached_its_end"}),
+            )
+            .await?;
+            return Err(GatewayError::ValidationError(format!(
+                "\"{}\" was kept only until now and is being removed. The person can store it again.",
+                record.name
+            )));
+        }
         Ok(record)
+    }
+
+    /// Read an active secret's value for something that uses it: the access is
+    /// recorded, and kept as the secret's last use.
+    async fn access(
+        &self,
+        record: SecretRecord,
+        session_id: Option<Uuid>,
+        used: Value,
+    ) -> Result<ResolvedSecret, GatewayError> {
+        let resolved = self.read(record, session_id, used).await?;
+        self.storage
+            .record_secret_use(resolved.record.id, Utc::now())
+            .await
+            .map_err(GatewayError::Storage)?;
+        Ok(resolved)
     }
 
     /// Read an active secret's value and record the access, with `used` in
     /// the event's detail.
-    async fn access(
+    async fn read(
         &self,
         record: SecretRecord,
         session_id: Option<Uuid>,
@@ -610,6 +987,13 @@ impl SecretManager {
             .into_iter()
             .filter(|record| record.status == "active")
         {
+            // Reading one runs the person's command, which a list of values
+            // to mask is no reason to do. Nothing Swage does has given anyone
+            // a value it has not read.
+            if record.backend_kind == COMMAND_BACKEND {
+                values.extend(other_store::last_value(record.id));
+                continue;
+            }
             match self.read_backend_value(&record).await {
                 Ok(BackendValue { value, .. }) if !value.is_empty() => values.push(value),
                 Ok(_) => {}
@@ -708,6 +1092,7 @@ impl SecretManager {
                     metadata: Some(metadata),
                     value: None,
                     external_reference: Some(path),
+                    details: Default::default(),
                 })
                 .await
             }
@@ -757,6 +1142,14 @@ impl SecretManager {
                 })
             }
             FILE_BACKEND => read_file_backend(record).await,
+            COMMAND_BACKEND => {
+                let value = other_store::read(record).await?;
+                self.mask_from_now(Some(&value));
+                Ok(BackendValue {
+                    value,
+                    observed_at: None,
+                })
+            }
             other => Err(GatewayError::ValidationError(format!(
                 "unsupported secret backend '{other}'"
             ))),
@@ -826,6 +1219,67 @@ impl SecretManager {
             .map_err(GatewayError::Storage)?;
         Ok(())
     }
+}
+
+impl ResolvedSecret {
+    /// The value as it is entered to sign in: for one-time codes, the code
+    /// that holds now in place of the key it is made from.
+    fn as_entered(mut self) -> Result<Self, GatewayError> {
+        if self.record.material_kind == ONE_TIME_CODES {
+            self.value = one_time_codes(&self.value)?.at(Utc::now());
+        }
+        Ok(self)
+    }
+}
+
+fn one_time_codes(setup: &str) -> Result<OneTimeCodes, GatewayError> {
+    OneTimeCodes::parse(setup).map_err(|why| {
+        GatewayError::ValidationError(format!(
+            "One-time codes cannot be made from that setup key: {why}. Copy the key again from the \
+             site's page for setting up an authenticator app."
+        ))
+    })
+}
+
+/// Whether two names are one login's: a name is compared without regard to
+/// case, as a person says it.
+pub(crate) fn same_login_name(one: &str, other: &str) -> bool {
+    one.trim().to_lowercase() == other.trim().to_lowercase()
+}
+
+/// What is kept with a login, with empty text left out and each agent named
+/// once.
+fn tidy_details(details: LoginDetails) -> Result<LoginDetails, GatewayError> {
+    let given = |text: Option<String>| {
+        text.map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+    };
+    let agents = match details.agents {
+        None => None,
+        Some(agents) => {
+            let mut named: Vec<String> = Vec::with_capacity(agents.len());
+            for agent in agents {
+                let agent = agent.trim();
+                if agent.is_empty() {
+                    return Err(GatewayError::ValidationError(
+                        "an agent that may use a login is named by its id, which must not be empty"
+                            .into(),
+                    ));
+                }
+                if !named.iter().any(|named| named == agent) {
+                    named.push(agent.to_owned());
+                }
+            }
+            Some(named)
+        }
+    };
+    Ok(LoginDetails {
+        purpose: given(details.purpose),
+        username: given(details.username),
+        agents,
+        waits_for_yes: details.waits_for_yes,
+        kept_until: details.kept_until,
+    })
 }
 
 /// The two tokens the Codex CLI keeps in its auth store, as governed
@@ -926,10 +1380,7 @@ fn file_backend_pointer(metadata: &Value) -> Result<Option<String>, GatewayError
 /// not, in words for the agent that asked and the person who reads them.
 fn covers_site(record: &SecretRecord, site: &str) -> Result<(), String> {
     let name = &record.name;
-    if let Some((_, what)) = KINDS_SWAGE_PRESENTS
-        .iter()
-        .find(|(kind, _)| *kind == record.material_kind)
-    {
+    if let Some(what) = presented_by_swage(&record.material_kind) {
         return Err(format!(
             "the secret '{name}' is {what}, which Swage uses itself and gives to no website, so it was not entered on {site}"
         ));
@@ -972,6 +1423,9 @@ fn site_scope_origin(scope_id: Option<&str>) -> Result<String, GatewayError> {
 
 fn secret_response(record: SecretRecord, revealed_value: Option<String>) -> SecretResponse {
     SecretResponse {
+        presented_by_swage: presented_by_swage(&record.material_kind).map(str::to_owned),
+        details: record.details,
+        last_used_at: record.last_used_at,
         id: record.id,
         name: record.name,
         material_kind: record.material_kind,
@@ -1081,6 +1535,15 @@ fn validate_backing(
                 file_backend_pointer(metadata)?;
             }
         }
+        COMMAND_BACKEND => {
+            if external_reference.is_none_or(|command| command.trim().is_empty()) {
+                return Err(GatewayError::ValidationError(
+                    "A login read by a command needs the command line that prints it, in \
+                     `external_reference`."
+                        .into(),
+                ));
+            }
+        }
         other => {
             return Err(GatewayError::ValidationError(format!(
                 "unsupported secret backend '{other}'"
@@ -1117,17 +1580,8 @@ pub(crate) fn validate_resolved_material(
         )));
     }
     match material_kind {
-        "totp_secret" => {
-            let uppercase = value.to_ascii_uppercase();
-            if uppercase.len() < 16
-                || !uppercase
-                    .chars()
-                    .all(|character| matches!(character, 'A'..='Z' | '2'..='7'))
-            {
-                return Err(GatewayError::ValidationError(
-                    "totp_secret must be a base32-style secret with at least 16 characters".into(),
-                ));
-            }
+        ONE_TIME_CODES => {
+            one_time_codes(value)?;
         }
         "ssh_key" if (!value.contains("BEGIN") || !value.contains("PRIVATE KEY")) => {
             return Err(GatewayError::ValidationError(
@@ -1211,6 +1665,7 @@ pub(crate) mod tests {
                 metadata: None,
                 value: Some("managed-key".into()),
                 external_reference: None,
+                details: Default::default(),
             })
             .await
             .unwrap();
@@ -1227,6 +1682,7 @@ pub(crate) mod tests {
                 metadata: None,
                 value: None,
                 external_reference: Some("SWAGE_ENV_SECRET_TEST".into()),
+                details: Default::default(),
             })
             .await
             .unwrap();
@@ -1261,6 +1717,7 @@ pub(crate) mod tests {
             metadata: pointer.map(|pointer| json!({ FILE_JSON_POINTER_KEY: pointer })),
             value: None,
             external_reference: Some(path.to_string_lossy().into_owned()),
+            details: Default::default(),
         }
     }
 
@@ -1466,6 +1923,7 @@ pub(crate) mod tests {
                 metadata: None,
                 value: Some("registered-now-value".into()),
                 external_reference: None,
+                details: Default::default(),
             })
             .await
             .unwrap();
@@ -1495,6 +1953,7 @@ pub(crate) mod tests {
                 metadata: None,
                 value: Some("managed-value".into()),
                 external_reference: None,
+                details: Default::default(),
             })
             .await
             .unwrap();
@@ -1541,6 +2000,7 @@ pub(crate) mod tests {
                 metadata: None,
                 value: Some("managed-key".into()),
                 external_reference: None,
+                details: Default::default(),
             })
             .await
             .unwrap();
@@ -1580,7 +2040,7 @@ pub(crate) mod tests {
         scope_id: Option<&str>,
     ) -> CreateSecretRequest {
         CreateSecretRequest {
-            name: format!("{material_kind} for {scope_kind}"),
+            name: format!("{material_kind} for {scope_kind} {scope_id:?}"),
             material_kind: material_kind.into(),
             owner_kind: "operator".into(),
             backend_kind: "managed".into(),
@@ -1589,6 +2049,7 @@ pub(crate) mod tests {
             metadata: None,
             value: Some("the-value".into()),
             external_reference: None,
+            details: Default::default(),
         }
     }
 

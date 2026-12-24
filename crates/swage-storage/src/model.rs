@@ -661,6 +661,24 @@ pub struct SecretRecord {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+    pub details: LoginDetails,
+    /// When the value was last read to be used.
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+pub use swage_protocol::hosting::{KeptUntil, LoginDetails, LoginRequest, LoginRequestState};
+
+/// Input for recording a login an agent asks the person to store.
+#[derive(Debug, Clone)]
+pub struct NewLoginRequest {
+    pub session_id: Uuid,
+    pub turn_id: Option<Uuid>,
+    pub agent_id: String,
+    pub name: String,
+    pub purpose: String,
+    pub material_kind: String,
+    pub username: Option<String>,
+    pub site: Option<String>,
 }
 
 /// The owner of a secret whose value is an agent's: an agent gave it, or had
@@ -689,6 +707,9 @@ pub struct SecretChangeMaker<'a> {
 pub struct SecretRotation {
     /// The new value; the stored one is kept where there is none.
     pub value: Option<String>,
+    /// Whether the value was replaced in a store of the person's own, which
+    /// this store reads it from and holds none of.
+    pub value_replaced_elsewhere: bool,
     pub external_reference: Option<String>,
     pub metadata: serde_json::Value,
 }
@@ -706,6 +727,7 @@ pub struct NewSecretRecord {
     pub external_reference: Option<String>,
     pub metadata: serde_json::Value,
     pub value: Option<String>,
+    pub details: LoginDetails,
 }
 
 /// Attachment scope for user-supplied material.

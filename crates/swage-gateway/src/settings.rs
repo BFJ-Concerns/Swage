@@ -2798,6 +2798,7 @@ async fn provider_credential_write(
             metadata: Some(json!({ "provider_id": provider_id })),
             value: Some(value.to_string()),
             external_reference: None,
+            details: Default::default(),
         })?,
     ))))
 }
@@ -4141,6 +4142,7 @@ mod tests {
                     metadata: None,
                     value: None,
                     external_reference: Some(external),
+                    details: Default::default(),
                 })
                 .await
                 .unwrap();

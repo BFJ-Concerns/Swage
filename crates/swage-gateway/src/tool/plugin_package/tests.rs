@@ -731,6 +731,7 @@ async fn stored_secret(state: &AppState, name: &str, owner_kind: &str) -> Uuid {
             metadata: None,
             value: Some(format!("{name}-value")),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap()
@@ -755,6 +756,7 @@ async fn agents_secret(fixture: &Fixture, name: &str) -> Uuid {
             metadata: None,
             value: Some(format!("{name}-value")),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap()

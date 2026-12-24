@@ -263,6 +263,7 @@ async fn a_secret_validated_is_an_access_of_the_agents() {
             metadata: None,
             value: Some("the-stored-value".into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();

@@ -526,6 +526,7 @@ async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
             metadata: None,
             value: Some("the agent's first key".into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();

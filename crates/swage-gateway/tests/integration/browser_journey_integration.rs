@@ -2812,6 +2812,7 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
             metadata: None,
             value: Some("resolved-fixture-password".into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .expect("create secret");
@@ -2826,6 +2827,7 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
             metadata: None,
             value: Some("resolved-fixture-password-longer".into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .expect("register the longer secret");
@@ -3146,6 +3148,7 @@ async fn a_secret_whose_scope_does_not_cover_the_page_is_never_typed() {
                 metadata: None,
                 value: Some(format!("value of {name}")),
                 external_reference: None,
+                details: Default::default(),
             })
             .await
             .expect("create secret");

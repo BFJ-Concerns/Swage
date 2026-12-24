@@ -339,6 +339,7 @@ mod tests {
                 metadata: None,
                 value: None,
                 external_reference: Some(variable.clone()),
+                details: Default::default(),
             })
             .await
             .unwrap();

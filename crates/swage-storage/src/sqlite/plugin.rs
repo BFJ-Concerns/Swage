@@ -410,11 +410,43 @@ pub(super) fn take_back_agents_grants(
     id: Uuid,
     maker: SecretChangeMaker<'_>,
 ) -> rusqlite::Result<()> {
+    take_back_grants(
+        conn,
+        id,
+        "made_by_agent = 1",
+        "Took back an agent's grant of a secret that is now the person's",
+        maker,
+    )
+}
+
+/// Remove every grant of the secret `id`, whoever made it, recording each as
+/// taken back by `maker`, who is removing the secret.
+pub(super) fn take_back_every_grant(
+    conn: &rusqlite::Connection,
+    id: Uuid,
+    maker: SecretChangeMaker<'_>,
+) -> rusqlite::Result<()> {
+    take_back_grants(
+        conn,
+        id,
+        "TRUE",
+        "Took back a grant of a secret that was removed",
+        maker,
+    )
+}
+
+fn take_back_grants(
+    conn: &rusqlite::Connection,
+    id: Uuid,
+    which: &str,
+    summary: &str,
+    maker: SecretChangeMaker<'_>,
+) -> rusqlite::Result<()> {
     let taken_back = conn
-        .prepare(
-            "DELETE FROM plugin_secret_grants WHERE secret_id = ?1 AND made_by_agent = 1
-             RETURNING plugin_name, revision, declared_name",
-        )?
+        .prepare(&format!(
+            "DELETE FROM plugin_secret_grants WHERE secret_id = ?1 AND {which}
+             RETURNING plugin_name, revision, declared_name"
+        ))?
         .query_map([id.to_string()], |row| {
             Ok(PluginSecretDeclaration {
                 plugin_name: row.get(0)?,
@@ -426,14 +458,7 @@ pub(super) fn take_back_agents_grants(
     for declared in &taken_back {
         super::audit::insert_audit_event(
             conn,
-            grant_event(
-                declared,
-                "secret_revoked",
-                "Took back an agent's grant of a secret that is now the person's",
-                Some(id),
-                None,
-                maker,
-            ),
+            grant_event(declared, "secret_revoked", summary, Some(id), None, maker),
         )?;
     }
     Ok(())
@@ -794,6 +819,7 @@ impl PluginStore for SqliteStorage {
             )?;
             if still_current {
                 super::audit::insert_audit_event(&transaction, event)?;
+                super::secret::keep_last_use(&transaction, secret.id, Utc::now())?;
             }
             transaction.commit()?;
             Ok(still_current)

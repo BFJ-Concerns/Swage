@@ -260,6 +260,7 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
             metadata: None,
             value: None,
             external_reference: Some(secret_file.display().to_string()),
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -746,6 +747,7 @@ async fn discarding_a_model_override_masks_a_secret_that_rotated_to_its_value() 
             metadata: None,
             value: None,
             external_reference: Some(secret_file.display().to_string()),
+            details: Default::default(),
         })
         .await
         .unwrap();

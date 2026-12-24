@@ -641,6 +641,7 @@ mod tests {
                 metadata: None,
                 value: None,
                 external_reference: Some(path.display().to_string()),
+                details: Default::default(),
             })
             .await
             .expect("secret should be created")
