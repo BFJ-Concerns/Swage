@@ -715,7 +715,8 @@ the response, and `journal` lists the run's journal entries, each with its
 `id` is `failed_call.journal_entry_id` (and whose `seq` is
 `failed_call.seq`) is the call that failed; its call detail (see
 [Run detail](#run-detail)) gives the worker's dispatch, attempts and
-settlement. The web UI's run page shows the journal but not the handover.
+settlement. The web UI's run page shows the handover under *Handover*, with a
+link to the failed worker's conversation.
 
 ### The handover record
 
