@@ -10,8 +10,9 @@
 export const meta = {
   // Each role runs on the model the caller names for it under args.models,
   // and on the model of the conversation that started the run where none is
-  // named. The comparison role patterns match a character that survives
-  // JavaScript trim().
+  // named, or the topic's default model where no conversation started it.
+  // The comparison role patterns match a character that survives JavaScript
+  // trim().
   modelRoles: {
     "designer": {"overrideFrom": "/models/designer"},
     "first": {

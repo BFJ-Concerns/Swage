@@ -8,8 +8,9 @@ export const defaults = {
   // The driver runs at medium effort by default (references/charters.md,
   // Staffing and Escalation). The wave input names the campaign staffing
   // table's driver model; unnamed, drivers run on the model of the
-  // conversation that started the run. The floor tier never drives, and text-only
-  // tiers never drive because the driver must see the product's surfaces.
+  // conversation that started the run, or the topic's default model where none
+  // did. The floor tier never drives, and text-only tiers never drive because
+  // the driver must see the product's surfaces.
   effort: "medium",
 };
 

@@ -116,14 +116,15 @@ Declare the roles a workflow uses in `meta.modelRoles`, each with any of:
   name the role's model.
 - `defaultModel`: the model the role takes where the run names none, for a
   workflow written for one installation's catalogue.
-- `lightWork: true`: the role takes the Light work model, where one is
-  chosen, when neither of those names a model.
+- `lightWork: true`: the role takes the
+  [Light work model](interfaces-and-tooling.md#the-light-work-model), where
+  one is chosen, when neither of those names a model.
 - `when`: a JSON Schema selecting the runs that need the role.
 
 A model the run or the role names must resolve, or the start is refused.
 Catalogue keys take precedence over unique aliases. A role left without a
-model runs on the model its conversation is on, as a call naming no model
-does.
+model runs where a call naming no model does: on the model its conversation
+is on, or, in a run no conversation started, on the topic's Default.
 
 The shipped workflows name no `defaultModel`, so each starts whatever your
 models are called. To put a role on a model of your choice, name it in the
@@ -149,7 +150,8 @@ the model that conversation is on. A call whose agent or task names a model
 runs on that model instead, and an agent whose definition marks its work light
 runs on the [Light work model](interfaces-and-tooling.md#the-light-work-model)
 where one is chosen. In a run no conversation started, such a call runs on the
-Default where the conversation's model would have served it. The run stays in
+topic's Default where the conversation's model would have served it: the
+installation's, unless the topic's own configuration names another. The run stays in
 the saved workflow's execution scope. Read the captured keys under
 `run.models` in the run detail response, or under `metadata.models` in the
 `workflow_run` start event.
@@ -611,7 +613,8 @@ gate without `criteria` is refused.
 3. A model call evaluates the events against the criteria, constrained to
    a 500-token response. It runs on the `model` the gate names; else on the
    Light work model where one is chosen; else on the model of the
-   conversation that started the run, or on the Default where none did.
+   conversation that started the run, or on the topic's Default where none
+   did.
 4. The model returns `{wake: bool, reasoning: string}`.
 5. On parse failure, the gate fails open (`wake: true`).
 

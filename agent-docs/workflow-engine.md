@@ -207,7 +207,7 @@ with `String()`, so `tools: [42]` requests the name `"42"`. A non-array
 | `task` | string | none | Task definition; refused on a continued `session` (select it when the worker is created). |
 | `tools` | array of tool names | the worker's grants | Call-scoped allow-list, intersected with the dispatching context's and agent's grants: it narrows, never widens. |
 | `skills` | array of skill names | none | Skills resolved before the child starts; they add context, not tool authority. |
-| `model` | catalogue id or alias | the task's or agent's own model, else the Light work model where the agent is marked light and one is chosen, else the starting conversation's model, else (no conversation) the Default | Model to run on. |
+| `model` | catalogue id or alias | the task's or agent's own model, else the Light work model where the agent is marked light and one is chosen, else the starting conversation's model, else (no conversation) the Default of the topic's workflow catalogue | Model to run on. |
 | `fallbackModel` | catalogue id or alias | none | Used only when `model` cannot begin the call. |
 | `effort` | `off` `minimal` `low` `medium` `high` `xhigh` `max` | the continued session's recorded effort, else the model's default | Requested effort, mapped to what the model serves. |
 | `minEffort` | an effort level | none | The call is refused before spawning if the model would serve it below this. |

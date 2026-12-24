@@ -10,7 +10,7 @@
 export const meta = {
   // Each role runs on the model the caller names for it under args.models,
   // and on the model of the conversation that started the run where none is
-  // named.
+  // named, or the topic's default model where no conversation started it.
   modelRoles: {
     "first": {"overrideFrom": "/models/first"},
     "second": {"overrideFrom": "/models/second"}

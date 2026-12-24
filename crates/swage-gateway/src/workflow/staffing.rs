@@ -4,8 +4,8 @@
 //! `defaultModel`, is resolved in the run's catalogue and refuses the start
 //! where that catalogue has no such model. A role marked light takes the
 //! Light work model. Any other role is given none, and its work runs on the
-//! model of the conversation that started the run, as work naming no model
-//! does everywhere: nothing here picks a model nobody chose.
+//! model of the conversation that started the run, or the topic's default
+//! where none did, as work naming no model does everywhere: nothing here picks a model nobody chose.
 
 use serde_json::Value;
 use swage_storage::{WorkflowCatalogueScope, WorkflowRunModels};

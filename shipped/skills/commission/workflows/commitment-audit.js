@@ -11,7 +11,8 @@
 export const meta = {
   // Each role runs on the model the caller names for it under args.models,
   // and on the model of the conversation that started the run where none is
-  // named. A role marked light takes the Light work model before that.
+  // named, or the topic's default model where no conversation started it.
+  // A role marked light takes the Light work model before either.
   modelRoles: {
     "miner.first": {"lightWork": true, "overrideFrom": "/models/first"},
     "miner.second": {"lightWork": true, "overrideFrom": "/models/second"},

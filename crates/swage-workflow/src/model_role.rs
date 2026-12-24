@@ -8,8 +8,8 @@ use serde_json::Value;
 /// A role takes the first of these that names a model: the caller's
 /// argument at `override_from`, `default_model`, and, for a role marked
 /// `light_work`, the Light work model. A role none of them names a model for
-/// runs where any call naming no model does, on the model of the
-/// conversation that started the run.
+/// runs where any call naming no model does: on the model of the conversation
+/// that started the run, or the topic's default where none did.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelRole {

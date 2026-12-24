@@ -1,7 +1,8 @@
 export const meta = {
   name: "shakedown-judgement-wave",
   // Each role runs on the model the caller names for it, and on the model of
-  // the conversation that started the run where none is named.
+  // the conversation that started the run where none is named, or the
+  // topic's default model where no conversation started it.
   modelRoles: {
     "sweep": {"overrideFrom": "/sweep/model"},
     "deep": {"overrideFrom": "/deep/model", "when": {"type": "object", "required": ["sessions"], "properties": {"sessions": {"type": "array", "contains": {"type": "object", "required": ["riskTier"], "properties": {"riskTier": {"const": "high"}}}}}}}
