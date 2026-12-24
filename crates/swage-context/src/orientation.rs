@@ -656,9 +656,12 @@ impl OrientationElement {
         if !self.available_skills.is_empty() {
             let mut skills = String::from("## Skills available in this session\n");
             skills.push_str(if self.offered_tools.contains("skill_activate") {
-                "When a skill fits the task and its instructions are not already in context, \
-                 call `skill_activate` with its name. Resolve relative paths in the instructions \
-                 from the directory it returns.\n"
+                "Each line below gives a skill's name and what it is for, not its instructions. \
+                 When a skill fits the task and you cannot see its instructions, call \
+                 `skill_activate` with its name. You already have them where text beginning \
+                 \"Active skill:\" gives that name, or where the result of an earlier call holds \
+                 them; they stay in force for the whole conversation, so go on from them. Resolve \
+                 relative paths in a skill's instructions from the directory given with them.\n"
             } else {
                 "The operator can load a skill by typing a slash and its name.\n"
             });

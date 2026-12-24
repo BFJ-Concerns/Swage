@@ -12,10 +12,11 @@ pub(crate) const SKILL_ACTIVATE_TOOL: &str = "skill_activate";
 
 /// What the tool answers in place of the instructions a model already has.
 /// Instruction text, read by the model that made the call.
-const ALREADY_ACTIVE_AHEAD: &str = "Already active. Its instructions are in the system context, \
-    ahead of this conversation, and still apply.";
-const ALREADY_ACTIVE_ABOVE: &str = "Already active. Its instructions are earlier in this \
-    conversation, and still apply.";
+const ALREADY_ACTIVE_AHEAD: &str = "Already loaded and still in force. Its instructions are in \
+    the system prompt, where \"Active skill:\" gives its name. Go on from them.";
+const ALREADY_ACTIVE_ABOVE: &str = "Already loaded and still in force. Its instructions are \
+    earlier in this conversation, in the latest `skill_activate` result or platform note that \
+    gives them. Go on from them.";
 
 pub struct SkillActivateTool;
 
@@ -26,7 +27,12 @@ impl Tool for SkillActivateTool {
     }
 
     fn description(&self) -> &str {
-        "Load a skill's instructions and directory for use now and keep it active in this session. \
+        "Load a skill: returns its `instructions` to follow and the `directory` its bundled files \
+         are in. A loaded skill stays in force for the rest of the conversation, so one call is \
+         enough however many tasks it serves. Text beginning \"Active skill:\" is a skill already \
+         loaded for you, which needs no call. While you still have a skill's instructions, a call \
+         returns a `status` saying where they are instead of repeating them. Where a summary has \
+         taken their place, or the skill has been edited since, a call returns them whole.\n\n\
          Use the returned directory to read bundled files and run scripts with the session's tools. \
          The directory is read-only. To use a skill approval, run a bundled script in its own \
          shell call with its absolute path and literal arguments. Sandbox limits still apply."
