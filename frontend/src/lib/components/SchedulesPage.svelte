@@ -38,6 +38,10 @@
     runTriggerWords,
     scheduleRegister,
     scheduleStatusWords,
+    scriptRunWords,
+    scriptTrouble,
+    scriptWords,
+    scriptWrote,
     whenWords,
     type IntervalUnit,
   } from "../schedule-words";
@@ -46,7 +50,9 @@
   import type { RecentSession } from "../protocol/RecentSession";
   import type { Schedule } from "../protocol/Schedule";
   import type { ScheduleRun } from "../protocol/ScheduleRun";
+  import type { ScheduleScript } from "../protocol/ScheduleScript";
   import type { ScheduleSpec } from "../protocol/ScheduleSpec";
+  import type { ScriptFollowUp } from "../protocol/ScriptFollowUp";
   import type { UpdateScheduleRequest } from "../protocol/UpdateScheduleRequest";
   import type { SessionPolicy } from "../protocol/SessionPolicy";
   import type { ServerEvent, Topic } from "../types";
@@ -255,6 +261,14 @@
   let formTopicId = $state("");
   let agentId = $state("");
   let continuedSessionId = $state("");
+  let scriptEnabled = $state(false);
+  let scriptCommand = $state("");
+  let scriptThen = $state<ScriptFollowUp>("wake_agent");
+  // Empty for the time the agent's own commands have.
+  let scriptLimit = $state<number | null>(null);
+  // With a script that is the whole job there is no agent to wake, so
+  // nothing to check first either.
+  const wakesAgent = $derived(!scriptEnabled || scriptThen === "wake_agent");
   let gateEnabled = $state(false);
   let gateModel = $state("");
   let gateCriteria = $state("");
@@ -346,6 +360,13 @@
     gateFiles = (gate?.observations ?? []).map((observation) => observation.path).join("\n");
   }
 
+  function fillScript(script: ScheduleScript | null | undefined): void {
+    scriptEnabled = Boolean(script);
+    scriptCommand = script?.command ?? "";
+    scriptThen = script?.then ?? "wake_agent";
+    scriptLimit = script?.timeout_secs ?? null;
+  }
+
   function timingFields(): string {
     if (kind === "interval") return intervalText(everyCount, everyUnit);
     if (kind === "cron") return cron.trim();
@@ -353,17 +374,23 @@
   }
 
   function gateFields(): string {
-    return gateEnabled ? JSON.stringify([gateModel, gateCriteria, gateFiles]) : "";
+    return gateEnabled && wakesAgent ? JSON.stringify([gateModel, gateCriteria, gateFiles]) : "";
+  }
+
+  function scriptFields(): string {
+    return scriptEnabled ? JSON.stringify([scriptCommand, scriptThen, scriptLimit ?? null]) : "";
   }
 
   let initialTiming = "";
   let initialGate = "";
+  let initialScript = "";
 
   function openForm(schedule: Schedule | null): void {
     editing = schedule;
     formError = null;
     message = schedule?.message ?? "";
     fillGate(schedule?.gate);
+    fillScript(schedule?.script);
     if (schedule) {
       const spec = schedule.spec;
       kind = spec.kind;
@@ -383,6 +410,7 @@
     }
     initialTiming = timingFields();
     initialGate = gateFields();
+    initialScript = scriptFields();
     formOpen = true;
     // The form opens above the list, which may be scrolled out of sight.
     queueMicrotask(() => {
@@ -425,7 +453,7 @@
   }
 
   function gateFromForm(): GateConfig | null {
-    if (!gateEnabled) return null;
+    if (!gateEnabled || !wakesAgent) return null;
     if (!gateModel.trim()) throw new Error("Name the model that makes the check, or switch the check off.");
     return {
       model: gateModel.trim(),
@@ -438,13 +466,23 @@
     };
   }
 
+  function scriptFromForm(): ScheduleScript | null {
+    if (!scriptEnabled) return null;
+    if (!scriptCommand.trim()) throw new Error("Write the script, or switch it off.");
+    const limit = scriptLimit ?? null;
+    if (limit !== null && (!Number.isInteger(limit) || limit < 1)) {
+      throw new Error("Give the script's time limit as a whole number of seconds, or leave it empty.");
+    }
+    return { command: scriptCommand, then: scriptThen, timeout_secs: limit };
+  }
+
   async function save(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     formError = null;
     notice = null;
     const instruction = message.trim();
     if (!instruction) {
-      formError = "Write what the agent is asked to do.";
+      formError = wakesAgent ? "Write what the agent is asked to do." : "Write what the schedule is for.";
       return;
     }
 
@@ -459,6 +497,10 @@
           const gate = gateFromForm();
           patch.gate = gate ? { action: "set", ...gate } : { action: "clear" };
         }
+        if (scriptFields() !== initialScript) {
+          const script = scriptFromForm();
+          patch.script = script ? { action: "set", ...script } : { action: "clear" };
+        }
         if (Object.keys(patch).length === 0) {
           closeForm();
           return;
@@ -468,6 +510,7 @@
       } else {
         const created = await createSchedule({
           message: instruction, spec: specFromForm(), session: sessionFromForm(), routing: null, gate: gateFromForm(),
+          script: scriptFromForm(),
         });
         notice = created.next_run_at
           ? `Schedule made. It first runs ${momentWords(created.next_run_at)}.`
@@ -512,7 +555,11 @@
       <div class="setting">
         <label class="setting-text" for="schedule-message">
           Instruction
-          <small>What the agent is asked to do each time it runs.</small>
+          <small>
+            {wakesAgent
+              ? "What the agent is asked to do each time it runs."
+              : "What the schedule is for. No agent reads it: it names the schedule here and in any message that its script failed."}
+          </small>
         </label>
         <div class="setting-control">
           <textarea id="schedule-message" class="input" rows="3" bind:value={message} placeholder="Read the inbox folder and summarise anything new."></textarea>
@@ -607,35 +654,78 @@
       {/if}
 
       <div class="setting">
-        <span class="setting-text" id="schedule-check">
-          Check first
-          <small>Before each run a small model decides whether there is anything to do. A run it turns down is recorded as skipped and costs almost nothing.</small>
+        <span class="setting-text" id="schedule-script">
+          Run a script first
+          <small>A shell script that starts each run before any model is called, so a check that finds nothing costs nothing.</small>
         </span>
         <div class="setting-control stack">
           <button
             type="button"
             role="switch"
-            aria-checked={gateEnabled}
-            aria-labelledby="schedule-check"
-            onclick={() => (gateEnabled = !gateEnabled)}
+            aria-checked={scriptEnabled}
+            aria-labelledby="schedule-script"
+            onclick={() => (scriptEnabled = !scriptEnabled)}
           ></button>
-          {#if gateEnabled}
+          {#if scriptEnabled}
             <label class="under">
-              <span>Model</span>
-              <input class="input" bind:value={gateModel} placeholder="A model id or alias" spellcheck="false" />
+              <span>Script</span>
+              <textarea class="input script" rows="6" bind:value={scriptCommand} placeholder="./check-inbox.sh" spellcheck="false"></textarea>
+              <small>It runs where the agent works, and can do only what the agent may do without asking.</small>
             </label>
+            <div class="segmented" role="group" aria-label="After the script">
+              <button type="button" aria-pressed={scriptThen === "wake_agent"} onclick={() => (scriptThen = "wake_agent")}>Wake the agent</button>
+              <button type="button" aria-pressed={scriptThen === "deliver_output"} onclick={() => (scriptThen = "deliver_output")}>Send what it wrote</button>
+            </div>
+            {#if scriptThen === "wake_agent"}
+              <p class="setting-note">
+                The agent is given what the script wrote. When there is nothing to do, have the script end with the line
+                <code>{'{"wakeAgent": false}'}</code> and the agent is not woken.
+              </p>
+            {:else}
+              <p class="setting-note">What the script writes is sent as it stands and no model is called. If it writes nothing, nothing is sent.</p>
+            {/if}
+            <p class="setting-note">A script that ends with an error or runs out of time is reported as failed, never taken for nothing to do.</p>
             <label class="under">
-              <span>Run when</span>
-              <textarea class="input" rows="2" bind:value={gateCriteria} placeholder="There is something new to act on."></textarea>
-            </label>
-            <label class="under">
-              <span>Files it reads before deciding</span>
-              <textarea class="input mono" rows="2" bind:value={gateFiles} placeholder="inbox/todo.txt" spellcheck="false"></textarea>
-              <small>One path to a line, from the top of the workspace.</small>
+              <span>Time limit in seconds</span>
+              <input class="input count" type="number" min="1" step="1" bind:value={scriptLimit} />
+              <small>Leave it empty for the limit the agent’s own commands have.</small>
             </label>
           {/if}
         </div>
       </div>
+
+      {#if wakesAgent}
+        <div class="setting">
+          <span class="setting-text" id="schedule-check">
+            Check first
+            <small>Before each run a small model decides whether there is anything to do. A run it turns down is recorded as skipped and costs almost nothing.</small>
+          </span>
+          <div class="setting-control stack">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={gateEnabled}
+              aria-labelledby="schedule-check"
+              onclick={() => (gateEnabled = !gateEnabled)}
+            ></button>
+            {#if gateEnabled}
+              <label class="under">
+                <span>Model</span>
+                <input class="input" bind:value={gateModel} placeholder="A model id or alias" spellcheck="false" />
+              </label>
+              <label class="under">
+                <span>Run when</span>
+                <textarea class="input" rows="2" bind:value={gateCriteria} placeholder="There is something new to act on."></textarea>
+              </label>
+              <label class="under">
+                <span>Files it reads before deciding</span>
+                <textarea class="input mono" rows="2" bind:value={gateFiles} placeholder="inbox/todo.txt" spellcheck="false"></textarea>
+                <small>One path to a line, from the top of the workspace.</small>
+              </label>
+            {/if}
+          </div>
+        </div>
+      {/if}
 
       {#if formError}
         <p class="notice error" role="alert"><span>{formError}</span></p>
@@ -663,6 +753,8 @@
         {@const oneOff = passedOneShot(schedule)}
         {@const busy = busyId === schedule.id}
         {@const runs = runsById[schedule.id] ?? []}
+        {@const lastScript = schedule.last_script_run}
+        {@const trouble = scriptTrouble(schedule)}
         <li class="schedule">
           <div class="schedule-top">
             <p class="instruction">{schedule.message}</p>
@@ -684,6 +776,10 @@
                 {/if}
               </dd>
             </div>
+            {#if schedule.script}
+              <div><dt>Script</dt><dd>{scriptWords(schedule.script)}</dd></div>
+              <div><dt>Script last ran</dt><dd>{lastScript ? scriptRunWords(lastScript) : "Not yet"}</dd></div>
+            {/if}
             {#if schedule.gate}
               <div><dt>Check</dt><dd>{gateWords(schedule.gate)}</dd></div>
             {/if}
@@ -698,6 +794,24 @@
               <dd>{schedule.creator.kind === "agent" ? `the agent ${agentName(schedule.creator.agent_id, schedule.session.policy === "fresh" ? schedule.session.topic_id : undefined)}` : "you"}</dd>
             </div>
           </dl>
+
+          {#if trouble}
+            <p class="notice error" role="note"><span>The script failed. {trouble}</span></p>
+          {/if}
+          {#if schedule.script}
+            <div class="script-reading">
+              <details>
+                <summary>Read the script</summary>
+                <pre>{schedule.script.command}</pre>
+              </details>
+              {#if lastScript && scriptWrote(lastScript)}
+                <details open={trouble !== null}>
+                  <summary>What it last wrote</summary>
+                  <pre>{scriptWrote(lastScript)}</pre>
+                </details>
+              {/if}
+            </div>
+          {/if}
 
           {#each schedule.gate_warnings ?? [] as warning (warning.kind)}
             <p class="notice warning" role="note"><span>{warning.message}</span></p>
@@ -758,6 +872,15 @@
                   {#if outcome}
                     <p class="run-outcome" class:failed={run.state === "failed"}>{outcome}</p>
                   {/if}
+                  {#if run.script?.result === "wake_agent"}
+                    <p class="run-check">The script ran first and handed on to the agent.</p>
+                  {/if}
+                  {#if run.script && scriptWrote(run.script) && scriptWrote(run.script) !== outcome.trim()}
+                    <details>
+                      <summary>What the script wrote</summary>
+                      <pre>{scriptWrote(run.script)}</pre>
+                    </details>
+                  {/if}
                   {#if run.gate && run.state !== "skipped"}
                     <p class="run-check">The check let it run: {run.gate.reasoning}</p>
                   {/if}
@@ -807,6 +930,14 @@
 
   .input.mono {
     max-width: 24rem;
+  }
+
+  /* A script's lines mean something, so a long one scrolls and does not wrap. */
+  textarea.script {
+    max-width: none;
+    font-family: var(--font-mono);
+    white-space: pre;
+    overflow-x: auto;
   }
 
   .setting-note code {
@@ -907,6 +1038,37 @@
 
   .schedule-facts dd {
     color: var(--ink-soft);
+  }
+
+  .script-reading {
+    display: grid;
+    gap: var(--space-2);
+  }
+
+  summary {
+    width: fit-content;
+    color: var(--ink-soft);
+    font-size: var(--font-label-md);
+    cursor: pointer;
+  }
+
+  summary:hover {
+    color: var(--ink);
+  }
+
+  pre {
+    max-height: 24rem;
+    margin-top: var(--space-2);
+    padding: var(--space-3);
+    overflow: auto;
+    border-left: 2px solid var(--ink-faint);
+    background: var(--surface);
+    color: var(--ink-soft);
+    font-family: var(--font-mono);
+    font-size: var(--font-label-md);
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   a {
