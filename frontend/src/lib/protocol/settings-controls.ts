@@ -841,7 +841,7 @@ export const settingsControls = [
         "description": "The gateway-hosted browser.",
         "properties": {
           "allow_hosts": {
-            "description": "Hosts the browser may reach beyond the defaults, private and\nloopback addresses included.",
+            "description": "Hosts the browser may reach beyond the defaults, private and\nloopback addresses included. Swage's own address is refused\nwhatever is listed here.",
             "items": {
               "type": "string"
             },

@@ -667,9 +667,17 @@ plugin and nested Python dispatchers:
   next observation. A frame's document requests are held and decided the
   same way while a `browser_act` call runs, and go on undecided otherwise.
   `watch_sites` hears those of frames in the page's own process and
-  `watch_moved_frames`, on the browser's own DevTools session, those of a
+  `watch_browser`, on the browser's own DevTools session, those of a
   frame Chromium has moved to another process, as it does one that loaded
-  from another site; a frame nested inside such a frame is not held. A
+  from another site; the site of a frame nested inside such a frame is not
+  decided. The gateway's own port on any address of this machine is refused
+  before any of this and whatever `allow_hosts` says
+  (`browser/own_address.rs`): `Hop::decide` refuses a page's document,
+  `WatchedPage::refuses` a frame's whether or not a call runs, and
+  `watch_browser`, which also holds every kind of request to that port, a
+  script's or image's, a nested frame's and a popup's. A name that cannot be
+  looked up is refused at that port. DevTools holds no WebSocket handshake, so
+  one reaches the gateway and meets the same-origin check. A
   refused frame fails the call where it belongs to the document the call
   acted on, as when a form is posted into it. Where it belongs to a page the
   call opened (`in_newer_document`), the call succeeds and the refusal is a
