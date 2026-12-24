@@ -927,7 +927,7 @@ impl Round {
                 self.cached.add(CachedInput {
                     read: usage.cache_read.unwrap_or(0),
                     written: usage.cache_write.unwrap_or(0),
-                    written_for_longer: 0,
+                    written_for_longer: usage.cache_write_long.unwrap_or(0),
                 });
                 record_cache_use(state, request, usage, self.model.as_ref()).await;
             }
@@ -994,7 +994,7 @@ async fn record_cache_use(
     let reported = TokenUsage::new(usage.input, usage.output).with_cache(
         usage.cache_read,
         usage.cache_write,
-        None,
+        usage.cache_write_long,
     );
     let observation = swage_storage::PromptCacheObservation {
         call_id: Uuid::new_v4(),
@@ -1006,7 +1006,7 @@ async fn record_cache_use(
         input_tokens: Some(usage.input),
         cache_read_tokens: usage.cache_read,
         cache_write_tokens: usage.cache_write,
-        cache_write_long_tokens: None,
+        cache_write_long_tokens: usage.cache_write_long,
         verdict: crate::prompt_cache::Judgement::alone(&reported).verdict,
         changed_at: None,
         wait_ms: None,

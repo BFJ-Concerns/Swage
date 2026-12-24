@@ -943,10 +943,12 @@ async fn run_model(
         turn_id,
         input_tokens: usage.map(|usage| usage.input),
         output_tokens: usage.map(|usage| usage.output),
-        // Codex reports what its cache served and nothing of what it wrote.
+        // Codex reports what its cache served and wrote, and nothing of
+        // how long a write is kept.
         cached_input: swage_protocol::client::runtime_settings::CachedInput {
             read: usage.map_or(0, |usage| usage.cached),
-            ..Default::default()
+            written: usage.map_or(0, |usage| usage.cache_written),
+            written_for_longer: 0,
         },
         tool_calls_count: tool_count,
         structured_output: structured_output.clone(),
@@ -970,6 +972,8 @@ struct CallsUsage {
     output: u32,
     /// Of `input`, what the prompt cache served.
     cached: u32,
+    /// Of `input`, what was written to the prompt cache.
+    cache_written: u32,
 }
 
 impl CallsUsage {
@@ -981,6 +985,7 @@ impl CallsUsage {
             input: count("inputTokens")?,
             output: count("outputTokens")?,
             cached: count("cachedInputTokens").unwrap_or(0),
+            cache_written: count("cacheWriteInputTokens").unwrap_or(0),
         })
     }
 
@@ -989,6 +994,7 @@ impl CallsUsage {
             input: self.input.saturating_add(more.input),
             output: self.output.saturating_add(more.output),
             cached: self.cached.saturating_add(more.cached),
+            cache_written: self.cache_written.saturating_add(more.cache_written),
         }
     }
 }
@@ -1093,7 +1099,7 @@ async fn record_cache_use(
     let input_tokens = count("inputTokens");
     let reported = swage_core::TokenUsage::new(input_tokens.unwrap_or(0), 0).with_cache(
         count("cachedInputTokens"),
-        None,
+        count("cacheWriteInputTokens"),
         None,
     );
     let judgement = crate::prompt_cache::Judgement::alone(&reported);
@@ -1109,7 +1115,7 @@ async fn record_cache_use(
         turn_id: Some(request.turn_id()),
         input_tokens,
         cache_read_tokens: reported.cache_read_input_tokens,
-        cache_write_tokens: None,
+        cache_write_tokens: reported.cache_write_input_tokens,
         cache_write_long_tokens: None,
         verdict: judgement.verdict,
         changed_at: None,
@@ -1988,13 +1994,15 @@ mod tests {
 
     /// A turn in which Codex calls its model several times, as one that
     /// uses a tool does, took what those calls took together, and its cost
-    /// is given what Codex's cache served of all of them.
+    /// is given what Codex's cache served and wrote of all of them.
     #[tokio::test]
     async fn a_turn_of_several_model_calls_took_what_they_took_together() {
-        let call = |input: u32, cached: u32| {
+        let call = |input: u32, cached: u32, written: u32| {
             json!({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{
-                "last":{"inputTokens":input,"cachedInputTokens":cached,"outputTokens":100},
-                "total":{"inputTokens":1,"cachedInputTokens":1,"outputTokens":1}
+                "last":{"inputTokens":input,"cachedInputTokens":cached,
+                        "cacheWriteInputTokens":written,"outputTokens":100},
+                "total":{"inputTokens":1,"cachedInputTokens":1,"cacheWriteInputTokens":1,
+                         "outputTokens":1}
             }}})
         };
         let notifications = successful_turn_notifications();
@@ -2007,9 +2015,9 @@ mod tests {
                 "receive":{"method":"turn/start"},
                 "send":[
                     {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
-                    call(10_000, 9000),
-                    call(20_000, 19_000),
-                    call(30_000, 29_000),
+                    call(10_000, 7000, 2000),
+                    call(20_000, 15_000, 4000),
+                    call(30_000, 23_000, 6000),
                     notifications[0].clone(),
                     notifications[1].clone()
                 ]
@@ -2030,14 +2038,20 @@ mod tests {
         let reported: Vec<_> = db
             .prompt_cache_observations
             .iter()
-            .map(|call| (call.input_tokens, call.cache_read_tokens))
+            .map(|call| {
+                (
+                    call.input_tokens,
+                    call.cache_read_tokens,
+                    call.cache_write_tokens,
+                )
+            })
             .collect();
         assert_eq!(
             reported,
             [
-                (Some(10_000), Some(9000)),
-                (Some(20_000), Some(19_000)),
-                (Some(30_000), Some(29_000)),
+                (Some(10_000), Some(7000), Some(2000)),
+                (Some(20_000), Some(15_000), Some(4000)),
+                (Some(30_000), Some(23_000), Some(6000)),
             ]
         );
         let completed: Vec<_> = events
@@ -2058,8 +2072,8 @@ mod tests {
                 Some(60_000),
                 Some(300),
                 swage_protocol::client::runtime_settings::CachedInput {
-                    read: 57_000,
-                    written: 0,
+                    read: 45_000,
+                    written: 12_000,
                     written_for_longer: 0,
                 }
             )]

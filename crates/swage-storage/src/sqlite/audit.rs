@@ -1424,7 +1424,10 @@ mod tests {
             storage.create_audit_event(event).await.unwrap();
         }
         for observation in [
-            reported(first, Some(10_000), Some(9000)),
+            PromptCacheObservation {
+                cache_write_tokens: Some(400),
+                ..reported(first, Some(10_000), Some(9000))
+            },
             reported(first, Some(20_000), Some(19_000)),
             reported(first, Some(30_000), Some(29_000)),
             reported(second, Some(1000), None),
@@ -1469,7 +1472,7 @@ mod tests {
                     output_tokens: Some(300),
                     output_turns: 1,
                     cache_read_tokens: Some(57_800),
-                    cache_write_tokens: None,
+                    cache_write_tokens: Some(400),
                 },
             ]
         );

@@ -355,12 +355,11 @@ model calls the list cannot hold: the program sends its own requests to its
 model, and Swage never sees them. Where such a turn is among what a list
 covers, the page says so above the calls: how many turns ran in which
 program, and what the program reported of the calls it made in them (how
-many, the tokens they read, and what its prompt cache served). The tokens
-the model wrote are counted by the turn, and are given for the turns that
-hold a count of them for every call. Those figures are the program's own
-account and are not in the list's totals. Each
-such turn is also in the record under **Events**, as the event
-`installed_program_turn`.
+many, the tokens they read, and what its prompt cache served and wrote). The
+tokens the model wrote are counted by the turn, and are given for the turns
+that hold a count of them for every call. Those figures are the program's
+own account and are not in the list's totals. Each such turn is also in the
+record under **Events**, as the event `installed_program_turn`.
 
 A call's cost is the provider's own figure where it gave one,
 and otherwise its tokens at the prices set for its model under
@@ -370,7 +369,9 @@ and otherwise its tokens at the prices set for its model under
 `cache_write_long_price_per_mtok`, each in microcents for a million tokens.
 A cache price left out prices that input as any other. A turn that ran in
 an installed program is costed the same way, from the tokens and cache use
-the program reported for each call it made in the turn.
+the program reported for each call it made in the turn. Codex and
+Antigravity do not say how long a write to the cache is kept, so the price
+for the longer lifetime applies to none of theirs.
 
 Each entry under **Setting changes** names the settings that changed, in the
 words Settings uses for them, with their prior and new values. A setting of
