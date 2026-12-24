@@ -1633,7 +1633,9 @@ screen refetches when an entry is saved or removed anywhere.
 In the topic's settings, open the **Folders** tab. On the row of a folder
 that is no longer at its path, click **Browse folders…**, which opens at the
 nearest folder above the old path that is still there, or type the new path
-on the gateway host. Then click **Use this path**. Relinking updates the
+on the gateway host. Where a link has been put in the folder's place, the row
+says where the path leads now and has that place filled in. Then click
+**Use this path**. Relinking updates the
 path and clears the missing flag; the attachment's label, configured
 permissions, trust state, and default status are preserved.
 

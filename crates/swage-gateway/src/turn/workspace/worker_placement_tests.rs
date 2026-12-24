@@ -168,3 +168,45 @@ async fn general_scratch_authorises_worker_placement() {
     assert_eq!(placement.path, permitted);
     assert!(placement.can_write);
 }
+
+/// A worker keeps the directory it was given, and not wherever a link put in
+/// its place leads, though what it was given it under still stands.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_placement_replaced_by_a_link_is_refused() {
+    let root = tempfile::tempdir().expect("root");
+    let root = root.path().canonicalize().unwrap();
+    let (authority, elsewhere) = (root.join("project"), root.join("elsewhere"));
+    let placement = authority.join("part");
+    std::fs::create_dir_all(&placement).unwrap();
+    std::fs::create_dir(&elsewhere).unwrap();
+    let (state, session_id) = make_state_with_session(vec![]).await;
+    let mut session = state
+        .storage
+        .get_session(session_id)
+        .await
+        .expect("session query")
+        .expect("session");
+    session.metadata = Some(serde_json::json!({
+        WORKER_PLACEMENT_CWD_METADATA_KEY: placement,
+        WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY: true,
+        WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY: authority,
+        WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY: Uuid::new_v4(),
+    }));
+    remember_for_test(
+        &state,
+        location_question(&authority, LocationAccess::Write),
+        RememberedFor::Session { session_id },
+    )
+    .await;
+    reauthorise_worker_placement_for_turn(&state, &mut session)
+        .await
+        .expect("the placement stands");
+
+    std::fs::remove_dir(&placement).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &placement).unwrap();
+    let error = reauthorise_worker_placement_for_turn(&state, &mut session)
+        .await
+        .expect_err("the worker was not given where the link leads");
+    assert!(error.to_string().contains("now leads to"), "{error}");
+}

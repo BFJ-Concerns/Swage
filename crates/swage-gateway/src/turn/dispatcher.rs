@@ -10,6 +10,7 @@ use super::{
     build_gateway_advertisement_filter, build_permission_config, mpsc,
     worker_placement_metadata_present,
 };
+use crate::tool::workspace::led_elsewhere;
 use swage_provider::attribution::CompletionAttribution;
 
 pub(super) type GatewayToolAdvertisementFilter = dyn Fn(&dyn Tool) -> bool + Send + Sync;
@@ -780,6 +781,10 @@ pub(super) fn build_sandbox_config_with_placement(
         .clone()
         .flat_map(|policy| policy.active_workspace.iter().chain(&policy.attachments))
         .filter_map(|grant| match grant.path.try_exists() {
+            Ok(true) if led_elsewhere(&grant.path).is_some() => {
+                tracing::warn!(path = %grant.path.display(), "workspace path now leads somewhere else; it is left out of the sandbox");
+                None
+            }
             Ok(true) => Some(TrustedWorkspacePath {
                 path: sandbox_path(&grant.path),
                 ..grant.clone()

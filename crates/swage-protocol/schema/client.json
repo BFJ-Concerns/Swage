@@ -17332,6 +17332,7 @@
           "type": "boolean"
         },
         "is_missing": {
+          "description": "Whether the folder the person attached is not at its path. Agents are\nthen given nothing there.",
           "type": "boolean"
         },
         "is_trusted": {
@@ -17339,6 +17340,13 @@
         },
         "label": {
           "type": "string"
+        },
+        "leads_to": {
+          "description": "The folder the path leads to now, by a link put in its place or above\nit since the person attached it. Relinking the attachment to this path\naccepts it.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "path": {
           "type": "string"

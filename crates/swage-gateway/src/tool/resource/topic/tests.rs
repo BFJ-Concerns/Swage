@@ -355,3 +355,80 @@ async fn an_agent_chooses_another_topics_own_agent_by_its_name() {
         "{read}"
     );
 }
+
+/// The person is asked about the path a call gives, so an agent gives a
+/// folder's own: one that leads somewhere else is refused before anyone is
+/// asked, naming where, and by the change itself if a link comes meanwhile.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_names_the_folder_itself_and_not_a_link_to_it() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let context = context(&state, session_id);
+    let root = tempfile::TempDir::new().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let (folder, link) = (root.join("private"), root.join("seedlings"));
+    std::fs::create_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    let topic_id = state.topic_store.general_scope().await.unwrap().id;
+    let attach = |path: &std::path::Path| {
+        json!({
+            "operation": "attach_topic_workspace",
+            "path": {"id": topic_id},
+            "body": {"path": path},
+        })
+    };
+    let names_the_place = |message: &str| {
+        assert!(
+            message.contains(&format!("leads to '{}'", folder.display())),
+            "{message}"
+        );
+    };
+
+    let refused = super::super::refusal_of_a_linked_folder("topic", &attach(&link));
+    names_the_place(&refused.expect("refused with nobody asked"));
+    assert_eq!(
+        super::super::refusal_of_a_linked_folder("topic", &attach(&folder)),
+        None
+    );
+    let tool = resource_tool("topic");
+    let error = tool
+        .execute(attach(&link), &context)
+        .await
+        .expect_err("the change refuses it too");
+    names_the_place(&error.to_string());
+    let attached = tool
+        .execute(attach(&folder), &context)
+        .await
+        .expect("the folder itself is attached");
+
+    // What the agent reads of the topic says where the folder leads now.
+    let elsewhere = root.join("elsewhere");
+    std::fs::rename(&folder, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
+    let listed = tool
+        .execute(
+            json!({"operation": "list_topic_workspaces", "path": {"id": topic_id}}),
+            &context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed["workspaces"][0]["id"], attached["id"]);
+    assert_eq!(listed["workspaces"][0]["is_missing"], true);
+    assert_eq!(listed["workspaces"][0]["leads_to"], json!(elsewhere));
+
+    // A person may still name a folder by a link of their own.
+    let theirs = crate::service::WorkspaceAttachmentService::from_state(state.clone())
+        .attach_workspace(
+            topic_id,
+            crate::service::CreateWorkspaceAttachmentRequest {
+                path: link.to_string_lossy().into_owned(),
+                label: None,
+                set_as_default: false,
+                active_session_id: None,
+                permissions: vec![],
+            },
+        )
+        .await
+        .expect("the person's own link is followed");
+    assert_eq!(theirs.path, elsewhere.to_string_lossy());
+}

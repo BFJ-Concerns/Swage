@@ -1,4 +1,7 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use uuid::Uuid;
 
@@ -60,7 +63,10 @@ impl WorkspaceAttachmentService {
             refreshed.push(self.refresh_workspace_missing_state(workspace).await?);
         }
         Ok(WorkspaceAttachmentListResponse {
-            workspaces: refreshed.into_iter().map(workspace_to_response).collect(),
+            workspaces: refreshed
+                .into_iter()
+                .map(current_workspace_response)
+                .collect(),
         })
     }
 
@@ -70,7 +76,7 @@ impl WorkspaceAttachmentService {
         topic_id: Uuid,
         req: CreateWorkspaceAttachmentRequest,
     ) -> Result<WorkspaceAttachmentResponse, GatewayError> {
-        let canonical_path = canonical_workspace_path(&req.path)?;
+        let canonical_path = self.folder_named(&req.path)?;
 
         let label = req
             .label
@@ -125,7 +131,7 @@ impl WorkspaceAttachmentService {
         workspace_id: Uuid,
         req: RelinkWorkspaceAttachmentRequest,
     ) -> Result<WorkspaceAttachmentResponse, GatewayError> {
-        let path = canonical_workspace_path(&req.path)?;
+        let path = self.folder_named(&req.path)?;
         self.edit_workspace(
             topic_id,
             workspace_id,
@@ -212,6 +218,20 @@ impl WorkspaceAttachmentService {
             })?
     }
 
+    /// The folder a request to attach or relink names. A person's may name it
+    /// by a link, and is shown where that led. An agent's is asked about by
+    /// the path it gives, so that path is the folder's own: what the person
+    /// allows is then what is attached, whatever becomes of a link meanwhile.
+    fn folder_named(&self, requested: &str) -> Result<String, GatewayError> {
+        let (_, session_id) = self.caller.audit_fields();
+        if session_id.is_some()
+            && let Some(refusal) = refusal_of_a_link(requested)
+        {
+            return Err(GatewayError::ValidationError(refusal));
+        }
+        canonical_workspace_path(requested)
+    }
+
     async fn ensure_topic_exists(&self, topic_id: Uuid) -> Result<(), GatewayError> {
         self.topic_store
             .get(topic_id)
@@ -224,7 +244,7 @@ impl WorkspaceAttachmentService {
         &self,
         workspace: WorkspaceAttachment,
     ) -> Result<WorkspaceAttachment, GatewayError> {
-        let is_missing = workspace_is_missing(&workspace);
+        let is_missing = !matches!(workspace_place(&workspace), Ok(WorkspacePlace::Here));
         if workspace.is_missing == is_missing {
             return Ok(workspace);
         }
@@ -278,6 +298,21 @@ fn canonical_workspace_path(requested: &str) -> Result<String, GatewayError> {
         })
 }
 
+/// Why a request that names a folder by a path leading to another place is
+/// refused, naming that place; `None` where `requested` is the folder's own
+/// path, or leads to none, which attaching it answers for.
+pub(crate) fn refusal_of_a_link(requested: &str) -> Option<String> {
+    let requested = Path::new(requested.trim());
+    let leads_to = requested.canonicalize().ok()?;
+    (leads_to != requested).then(|| {
+        format!(
+            "'{}' leads to '{}'. Give that path, so that the person is asked about the folder agents would be given.",
+            requested.display(),
+            leads_to.display()
+        )
+    })
+}
+
 fn workspace_to_response(workspace: WorkspaceAttachment) -> WorkspaceAttachmentResponse {
     WorkspaceAttachmentResponse {
         id: workspace.id,
@@ -286,6 +321,7 @@ fn workspace_to_response(workspace: WorkspaceAttachment) -> WorkspaceAttachmentR
         path: workspace.path,
         canonical_path: workspace.canonical_path,
         is_missing: workspace.is_missing,
+        leads_to: None,
         path_error: None,
         is_default: workspace.is_default,
         permissions: workspace.permissions,
@@ -303,23 +339,49 @@ pub(crate) fn workspace_path(workspace: &WorkspaceAttachment) -> &Path {
     })
 }
 
-fn workspace_is_missing(workspace: &WorkspaceAttachment) -> bool {
-    !workspace_path(workspace).is_dir()
+/// What is at the path an attachment was granted at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkspacePlace {
+    /// A folder, where the person attached one. One put back after it was
+    /// moved away counts.
+    Here,
+    /// No folder.
+    Gone,
+    /// A folder somewhere else, which the path or a folder above it now leads
+    /// to by a link. The person gave access to the place, not to wherever its
+    /// path is made to point.
+    LeadsTo(PathBuf),
 }
 
-/// Observe attachment availability without updating the stored missing flag.
+/// Look at the path an attachment was granted at. The path is recorded with
+/// every link in it resolved, so one that resolves to anything else now has
+/// had a link put into it since. An error is a path that could not be looked
+/// at, which grants nothing either.
+pub(crate) fn workspace_place(workspace: &WorkspaceAttachment) -> std::io::Result<WorkspacePlace> {
+    let path = workspace_path(workspace);
+    match path.canonicalize() {
+        Ok(found) if !found.is_dir() => Ok(WorkspacePlace::Gone),
+        Ok(found) if found == path => Ok(WorkspacePlace::Here),
+        Ok(found) => Ok(WorkspacePlace::LeadsTo(found)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(WorkspacePlace::Gone),
+        Err(error) => Err(error),
+    }
+}
+
+/// Observe where an attachment's folder is without updating the stored
+/// missing flag.
 pub(super) fn current_workspace_response(
     workspace: WorkspaceAttachment,
 ) -> WorkspaceAttachmentResponse {
-    let path = workspace_path(&workspace);
-    let availability = path.try_exists().map(|_| path.is_dir());
+    let place = workspace_place(&workspace);
     let mut response = workspace_to_response(workspace);
-    match availability {
-        Ok(is_folder) => response.is_missing = !is_folder,
-        Err(error) => {
-            response.is_missing = true;
-            response.path_error = Some(error.to_string());
+    response.is_missing = !matches!(place, Ok(WorkspacePlace::Here));
+    match place {
+        Ok(WorkspacePlace::LeadsTo(place)) => {
+            response.leads_to = Some(place.to_string_lossy().into_owned());
         }
+        Ok(WorkspacePlace::Here | WorkspacePlace::Gone) => {}
+        Err(error) => response.path_error = Some(error.to_string()),
     }
     response
 }

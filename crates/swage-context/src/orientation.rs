@@ -87,6 +87,9 @@ pub struct ReadableWorkspace {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingWorkspace {
     pub path: String,
+    /// The folder the path leads to now, by a link put there since the
+    /// operator attached it.
+    pub leads_to: Option<String>,
     /// Whether tool paths would resolve in it were it there. The session then
     /// has a scratch directory in its stead.
     pub is_working_directory: bool,
@@ -543,7 +546,15 @@ impl OrientationElement {
             } else {
                 "missing"
             };
-            place.push_str(&format!("Workspace: {} — {role}\n", workspace.path));
+            let leads_to = workspace
+                .leads_to
+                .as_ref()
+                .map(|place| format!("; the path now leads to {place}"))
+                .unwrap_or_default();
+            place.push_str(&format!(
+                "Workspace: {} — {role}{leads_to}\n",
+                workspace.path
+            ));
         }
         place.push_str(&format!(
             "Session started: {}\n",
@@ -984,6 +995,7 @@ mod tests {
                 .extend(
                     is_working_directory.map(|is_working_directory| MissingWorkspace {
                         path: "/projects/allotment".into(),
+                        leads_to: None,
                         is_working_directory,
                     }),
                 );

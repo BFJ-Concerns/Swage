@@ -4,6 +4,7 @@
 //! from attached workspaces or managed turn scratch roots. This module keeps
 //! path operations within those runtime-provided boundaries.
 
+use crate::service::WorkspacePlace;
 use serde_json::{Value, json};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -433,7 +434,7 @@ pub fn resolve_context_path(
     ctx: &dyn ToolContext,
     requested: &str,
 ) -> Result<ResolvedToolPath, String> {
-    let working_directory = canonical_existing_root(ctx.working_directory())?;
+    let working_directory = granted_root(ctx, ctx.working_directory())?;
     let allowed_roots = context_roots(ctx)?;
 
     let candidate = if Path::new(requested).is_absolute() {
@@ -463,7 +464,7 @@ pub fn resolve_new_context_path(
     ctx: &dyn ToolContext,
     requested: &str,
 ) -> Result<ResolvedToolPath, String> {
-    let working_directory = canonical_existing_root(ctx.working_directory())?;
+    let working_directory = granted_root(ctx, ctx.working_directory())?;
     let allowed_roots = context_roots(ctx)?;
 
     let candidate = if Path::new(requested).is_absolute() {
@@ -558,23 +559,32 @@ fn require_attachment_write_access(
     // conflicting declarations retain the read-only restriction.
     let effective = attachments
         .iter()
-        .filter(|access| access.grant.is_trusted || !access.grant.can_write)
+        // A folder whose trust was taken away grants no write, but one that is
+        // missing is still not to be made again.
+        .filter(|access| access.grant.is_trusted || !access.grant.can_write || !access.is_present())
         .filter_map(|access| {
-            let root = access
-                .grant
-                .path
-                .canonicalize()
-                .unwrap_or_else(|_| access.grant.path.clone());
+            let root = match &access.place {
+                WorkspacePlace::Here => access.grant.path.clone(),
+                // A folder above it may be a link by now, which the path of
+                // the write was resolved through.
+                WorkspacePlace::Gone => {
+                    resolve_existing_prefix(&access.grant.path, &access.attachment.path)
+                        .unwrap_or_else(|_| access.grant.path.clone())
+                }
+                // A write there lands where the link leads, which another
+                // grant covers or nothing does.
+                WorkspacePlace::LeadsTo(_) => return None,
+            };
             path.starts_with(&root).then_some((root, access))
         })
         .max_by_key(|(root, access)| (root.components().count(), !access.grant.can_write));
-    if let Some((root, access)) = &effective
-        && !access.is_present
+    if let Some((_, access)) = &effective
+        && !access.is_present()
     {
         return Err(failure(format!(
             "Nothing was written: workspace '{}' is no longer at {}, and a write there would start an empty folder in its place",
             access.attachment.label,
-            root.display()
+            access.grant.path.display()
         )));
     }
     if let Some((_, access)) = effective
@@ -916,8 +926,11 @@ fn normalise_path(path: &Path) -> PathBuf {
 }
 
 fn context_roots(ctx: &dyn ToolContext) -> Result<Vec<PathBuf>, String> {
-    let mut roots = vec![canonical_existing_root(ctx.working_directory())?];
+    let mut roots = vec![granted_root(ctx, ctx.working_directory())?];
     for path in ctx.allowed_paths() {
+        if leads_away(ctx, path).is_some() {
+            continue;
+        }
         let root = if !path.exists() {
             resolve_existing_prefix(&normalise_path(path), &path.to_string_lossy())?
         } else if path.is_file() {
@@ -1241,6 +1254,44 @@ fn require_runtime_read_only(
         });
     }
     Ok(())
+}
+
+/// Where `path`, a path access was granted at, leads by now if a link put into
+/// it since takes it somewhere else; `None` while it names the place it did,
+/// whether or not anything is there. A grant is of the place and not of
+/// wherever its path is made to point, and its path is recorded with every
+/// link in it resolved, so any it holds now is a later one.
+pub(crate) fn led_elsewhere(path: &Path) -> Option<PathBuf> {
+    resolve_existing_prefix(path, &path.to_string_lossy())
+        .ok()
+        .filter(|place| place != path)
+}
+
+/// [`led_elsewhere`] for a root of the turn `ctx` serves. The turn's folders
+/// are looked at as it starts; this holds one replaced while it runs. A root
+/// under the data root is the gateway's own, which may itself be reached by a
+/// link, and a context with no gateway behind it leaves the check to its host.
+fn leads_away(ctx: &dyn ToolContext, path: &Path) -> Option<PathBuf> {
+    let state = ctx
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()?
+        .app_state()?;
+    if path.starts_with(&state.config_root) {
+        return None;
+    }
+    led_elsewhere(path)
+}
+
+/// The turn's working folder `path`, or why it is not to be worked in.
+fn granted_root(ctx: &dyn ToolContext, path: &Path) -> Result<PathBuf, String> {
+    match leads_away(ctx, path) {
+        Some(place) => Err(format!(
+            "{} now leads to {}, which this session was not given",
+            path.display(),
+            place.display()
+        )),
+        None => canonical_existing_root(path),
+    }
 }
 
 fn canonical_existing_root(path: &Path) -> Result<PathBuf, String> {
@@ -2053,6 +2104,47 @@ mod private_place_tests {
         .with_app_state(Some(state))
     }
 
+    /// A folder of the turn's that a link replaces while the turn runs opens
+    /// nothing where the link leads, the working folder or another.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_replaced_by_a_link_during_a_turn_opens_nothing_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        for name in ["project", "reference", "private"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("notes.md"), name).unwrap();
+        }
+        let (project, reference) = (dir.join("project"), dir.join("reference"));
+        let gateway = workspace_holding_the_data_root(&dir, vec![]);
+        let mut base = swage_tool::context::MockToolContext::new("agent", gateway.session_id());
+        base.working_directory = project.clone();
+        base.allowed_paths = vec![project.clone(), reference.clone()];
+        let ctx = crate::tool_executor::GatewayToolContext::new(
+            &base,
+            tokio::sync::mpsc::unbounded_channel().0,
+            gateway.storage().clone(),
+        )
+        .with_app_state(gateway.app_state().cloned());
+        let notes = |folder: &Path| folder.join("notes.md").to_string_lossy().into_owned();
+        let replace = |folder: &Path| {
+            std::fs::rename(folder, folder.with_extension("aside")).unwrap();
+            std::os::unix::fs::symlink(dir.join("private"), folder).unwrap();
+        };
+        assert!(resolve_context_path(&ctx, &notes(&reference)).is_ok());
+
+        replace(&reference);
+        assert!(resolve_context_path(&ctx, &notes(&reference)).is_err());
+        assert!(resolve_new_context_path(&ctx, &notes(&reference)).is_err());
+        assert!(resolve_context_path(&ctx, "notes.md").is_ok());
+
+        replace(&project);
+        for requested in ["notes.md".to_owned(), notes(&project)] {
+            let error = resolve_context_path(&ctx, &requested).unwrap_err();
+            assert!(error.contains("now leads to"), "{error}");
+        }
+    }
+
     /// A masked file is asked about itself, and allowing it opens it,
     /// where allowing the directory beside it would not.
     #[tokio::test(flavor = "multi_thread")]
@@ -2451,6 +2543,60 @@ mod regression_tests {
         write(attachments().await, parent.join("notes.md")).expect("the folder above is there");
         std::fs::create_dir(&gone).unwrap();
         write(attachments().await, gone.join("index.html")).expect("the folder is back");
+    }
+
+    /// The folder above a missing one may have been put back as a link, and
+    /// the missing one's own trust taken away: a write into it would make it
+    /// again all the same.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_folder_is_not_made_again_through_a_link_above_or_without_its_trust() {
+        let storage: std::sync::Arc<dyn swage_storage::store::Storage> =
+            std::sync::Arc::new(crate::test_support::MockStorage::new());
+        let topic_id = uuid::Uuid::new_v4();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (work, moved) = (root.join("work"), root.join("moved"));
+        let project = work.join("project");
+        std::fs::create_dir(&work).unwrap();
+        for (label, path, is_trusted) in [
+            ("Work", &work, true),
+            ("Moved", &moved, true),
+            ("Project", &project, false),
+        ] {
+            storage
+                .create_workspace_attachment(swage_storage::model::NewWorkspaceAttachment {
+                    topic_id,
+                    label: label.into(),
+                    path: path.to_string_lossy().into_owned(),
+                    permissions: vec!["read".into(), "write".into()],
+                    is_trusted,
+                })
+                .await
+                .unwrap();
+        }
+        let write = |requested: PathBuf| {
+            let storage = storage.clone();
+            async move {
+                let attachments = crate::turn::load_workspace_attachment_access(&storage, topic_id)
+                    .await
+                    .unwrap();
+                let path = resolve_existing_prefix(&requested, "project").unwrap();
+                require_attachment_write_access(&attachments, &path, "file_write")
+            }
+        };
+        let refused = |result: Result<(), ToolError>| {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("'Project' is no longer at"), "{error}");
+        };
+        refused(write(project.join("index.html")).await);
+
+        std::fs::rename(&work, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &work).unwrap();
+        refused(write(project.join("index.html")).await);
+        write(moved.join("notes.md"))
+            .await
+            .expect("the folder that is there");
     }
 
     #[cfg(unix)]

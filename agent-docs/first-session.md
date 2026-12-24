@@ -88,8 +88,18 @@ nothing for a turn. A missing folder grants nothing and is never created: a
 session whose working folder it is works in its scratch directory, and
 `file_write` into the missing path is refused. The orientation names the
 folder on every turn, and a `platform` message tells the conversation once
-for each disappearance (`turn/missing_workspaces.rs`). A folder back at its
+for each disappearance, and again where the path comes to lead somewhere else
+(`turn/missing_workspaces.rs`). A folder back at its
 path is used from the next turn.
+
+A path access was granted at is recorded with every link resolved, so one that
+resolves to anything else has had a link put into it since, and grants nothing
+(`led_elsewhere` in `tool/workspace.rs`). An attachment so found counts as
+missing, with the place in `leads_to` (`workspace_place`), until it is relinked
+to it. The same is asked of a location the person allowed
+(`SessionAnswers::locations`), of a placed worker's directory, and at each call
+of a running turn, of the file tools' roots and of what its sandbox opens
+(`turn/sandbox_policy.rs`).
 
 ## Attach, trust or detach a workspace
 

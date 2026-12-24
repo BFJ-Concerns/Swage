@@ -2,6 +2,7 @@ use super::{
     AgentConfig, Arc, GatewayToolAdvertisementFilter, Path, PathBuf, PermissionConfig, Tool,
     ToolRequireApprovalEntry, Uuid,
 };
+use crate::service::WorkspacePlace;
 use crate::turn::managed_scratch_workspace;
 use swage_protocol::client::question::LocationAccess;
 pub(crate) use swage_tool::filesystem_authority::WorkspacePathAccess as TrustedWorkspacePath;
@@ -17,8 +18,9 @@ pub(crate) struct TrustedWorkspacePolicy {
     pub(crate) permissions: WorkspacePermissionSummary,
     pub(crate) active_workspace: Option<TrustedWorkspacePath>,
     pub(crate) attachments: Vec<TrustedWorkspacePath>,
-    /// The trusted attachments whose folder is not at its path. They grant
-    /// nothing while they are missing.
+    /// The trusted attachments whose folder is not at its path, one whose
+    /// path now leads somewhere else among them. They grant nothing while
+    /// they are missing.
     pub(crate) missing: Vec<MissingWorkspace>,
     /// Every attachment declared read-only, trusted or not. A sandbox mount
     /// that writes over one holds it read-only, as the file tools refuse a
@@ -32,6 +34,9 @@ pub(crate) struct TrustedWorkspacePolicy {
 pub(crate) struct MissingWorkspace {
     pub(crate) label: String,
     pub(crate) path: PathBuf,
+    /// The folder the path leads to now, by a link put there since the person
+    /// attached it.
+    pub(crate) leads_to: Option<PathBuf>,
     /// Whether the session's tools would work in it were it there.
     pub(crate) is_working_folder: bool,
 }
@@ -61,10 +66,18 @@ pub(crate) async fn summarise_trusted_workspace_permissions(
 pub(crate) struct WorkspaceAttachmentAccess {
     pub(crate) attachment: swage_storage::WorkspaceAttachment,
     pub(crate) grant: TrustedWorkspacePath,
-    /// Whether the folder is at its path, looked at as the access is read. A
+    /// What is at the folder's path, looked at as the access is read. A
     /// folder can go and come back with nobody opening the page that lists
     /// it, so the stored `is_missing` settles nothing here.
-    pub(crate) is_present: bool,
+    pub(crate) place: WorkspacePlace,
+}
+
+impl WorkspaceAttachmentAccess {
+    /// Whether the folder the person attached is at its path: nothing is
+    /// granted there otherwise.
+    pub(crate) fn is_present(&self) -> bool {
+        self.place == WorkspacePlace::Here
+    }
 }
 
 /// Read attachment access once for both runtime grants and target restrictions.
@@ -92,7 +105,10 @@ pub(crate) async fn load_workspace_attachment_access(
                     .any(|permission| permission == "write"),
             };
             WorkspaceAttachmentAccess {
-                is_present: grant.path.is_dir(),
+                place: crate::service::workspace_place(&attachment).unwrap_or_else(|error| {
+                    tracing::warn!(path = %grant.path.display(), %error, "cannot look at an attached folder; it grants nothing");
+                    WorkspacePlace::Gone
+                }),
                 attachment,
                 grant,
             }
@@ -159,7 +175,7 @@ pub(crate) async fn refresh_attachment_roots(
         |grant: &TrustedWorkspacePath| grant.is_trusted && (grant.can_read || grant.can_write);
     for access in attachments
         .iter()
-        .filter(|access| access.is_present && granted(&access.grant))
+        .filter(|access| access.is_present() && granted(&access.grant))
     {
         if !allowed_paths.contains(&access.grant.path) {
             allowed_paths.push(access.grant.path.clone());
@@ -180,18 +196,23 @@ impl TrustedWorkspacePolicy {
                 .map(|access| access.attachment.id)
         });
 
-        for WorkspaceAttachmentAccess {
-            attachment,
-            grant,
-            is_present,
-        } in attachments
-        {
+        for access in attachments {
+            let is_present = access.is_present();
+            let WorkspaceAttachmentAccess {
+                attachment,
+                grant,
+                place,
+            } = access;
             let is_working_folder = Some(attachment.id) == default_workspace_attachment_id;
             if !is_present {
                 if grant.is_trusted && (grant.can_read || grant.can_write) {
                     policy.missing.push(MissingWorkspace {
                         label: attachment.label,
                         path: grant.path,
+                        leads_to: match place {
+                            WorkspacePlace::LeadsTo(place) => Some(place),
+                            WorkspacePlace::Here | WorkspacePlace::Gone => None,
+                        },
                         is_working_folder,
                     });
                 }
@@ -361,6 +382,7 @@ pub(crate) async fn reauthorise_session_worker_placement(
                 "worker placement is missing its immutable cwd".to_string(),
             )
         })?;
+    let recorded_path = PathBuf::from(placement_path);
     let placement_path = tokio::fs::canonicalize(placement_path)
         .await
         .map_err(|error| {
@@ -368,6 +390,15 @@ pub(crate) async fn reauthorise_session_worker_placement(
                 "cannot resolve worker placement cwd: {error}"
             ))
         })?;
+    // It was recorded with every link in it resolved, so another place now is
+    // one nobody gave the worker.
+    if placement_path != recorded_path {
+        return Err(swage_core::GatewayError::ConfigError(format!(
+            "worker placement cwd {} now leads to {}, which the worker was not given",
+            recorded_path.display(),
+            placement_path.display()
+        )));
+    }
     if !placement_path.is_dir() {
         return Err(swage_core::GatewayError::ConfigError(format!(
             "worker placement cwd is not a directory: {}",

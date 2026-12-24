@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde_json::json;
 use swage_core::StreamChunk;
 use swage_storage::model::NewWorkspaceAttachment;
-use swage_storage::store::{SessionStore, Storage};
+use swage_storage::store::{SessionStore, Storage, WorkspaceAttachmentStore};
 use tokio::sync::{Mutex, mpsc};
 
 use super::*;
@@ -186,4 +186,70 @@ async fn a_session_goes_on_in_its_working_folder_when_another_has_gone() {
         session.metadata.unwrap()[TOLD_MISSING_METADATA_KEY],
         json!([reference])
     );
+}
+
+/// A link in a folder's place is told with where it leads, to the person and
+/// the agent, and is not worked in until the person accepts the new place.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_leads_elsewhere_is_told_and_used_once_accepted() {
+    let (provider, captured) = CapturingMultiRoundProvider::new((0..4).map(|_| reply()).collect());
+    let (state, session_id, storage) =
+        make_state_with_tool_provider_and_storage(Arc::new(provider)).await;
+    let topic_id = storage
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let (project, private) = (root.join("allotment"), root.join("private"));
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&private).unwrap();
+    attach(storage.as_ref(), topic_id, &project, true).await;
+    let system = || {
+        let requests = captured.lock().unwrap();
+        requests.last().unwrap().messages[0].text_content()
+    };
+
+    std::fs::remove_dir(&project).unwrap();
+    say(&state, session_id).await;
+    std::os::unix::fs::symlink(&private, &project).unwrap();
+    for _ in 0..2 {
+        say(&state, session_id).await;
+        let system = system();
+        assert!(
+            system.contains(&format!("the path now leads to {}", private.display())),
+            "{system}"
+        );
+        assert!(!system.contains("Working directory: "), "{system}");
+    }
+    let told = notices(storage.as_ref(), session_id).await;
+    assert_eq!(told.len(), 2, "gone, then leading elsewhere: {told:?}");
+    assert!(
+        told[1].contains(&format!(
+            "`{}` now leads to `{}`",
+            project.display(),
+            private.display()
+        )),
+        "{told:?}"
+    );
+
+    let attachment = storage
+        .list_workspace_attachments_by_topic(topic_id)
+        .await
+        .unwrap()
+        .remove(0);
+    storage
+        .relink_workspace_attachment(attachment.id, private.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    say(&state, session_id).await;
+    let system = system();
+    assert!(
+        system.contains(&format!("Working directory: {}", private.display())),
+        "{system}"
+    );
+    assert_eq!(notices(storage.as_ref(), session_id).await.len(), 2);
 }

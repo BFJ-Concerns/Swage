@@ -1483,7 +1483,12 @@ the catalogue.
 When a workspace directory moves on disk, the attachment can be relinked to
 its new path without detaching and re-attaching:
 `PUT /api/topics/{topic_id}/workspaces/{workspace_id}/relink`
-(`RelinkWorkspaceAttachmentRequest`: `path`). Relinking updates only the
+(`RelinkWorkspaceAttachmentRequest`: `path`). An attachment whose path a link
+has since taken somewhere else is listed with `is_missing` true and that
+place in `leads_to`; relinking to it accepts it. An agent's attach or relink
+names the folder's own path: one that leads to another is refused, naming it,
+before the person is asked (`refusal_of_a_link` in
+`service/workspace_attachment.rs`). Relinking updates only the
 path and clears the missing flag; the attachment's label, configured
 permissions, trust state, and default status are preserved.
 

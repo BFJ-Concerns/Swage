@@ -348,7 +348,8 @@ impl SessionAnswers {
     }
 
     /// The locations the person has allowed, each with the access it was
-    /// allowed for.
+    /// allowed for. One whose path has since been made to lead somewhere else
+    /// is left out: the person was asked about the place it named.
     pub(crate) fn locations(&self) -> Vec<(PathBuf, LocationAccess)> {
         self.allowed
             .iter()
@@ -361,6 +362,7 @@ impl SessionAnswers {
                 | QuestionSubject::Unsandboxed
                 | QuestionSubject::Unrestricted => None,
             })
+            .filter(|(path, _)| crate::tool::workspace::led_elsewhere(path).is_none())
             .collect()
     }
 }
@@ -679,6 +681,30 @@ mod tests {
         for other_work in [stranger, started_by_stranger] {
             assert!(covered(Some(other_work)).await, "{other_work}");
         }
+    }
+
+    /// The person was asked about the place a path named. Where a link has
+    /// since been put into the path, the answer opens nothing it leads to,
+    /// whether or not anything is there yet.
+    #[cfg(unix)]
+    #[test]
+    fn a_location_that_leads_elsewhere_is_no_longer_allowed() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("private")).unwrap();
+        let (allowed, unmade) = (root.join("allowed"), root.join("allowed/unmade"));
+        std::fs::create_dir(&allowed).unwrap();
+        let answers = SessionAnswers {
+            allowed: vec![
+                read_of(allowed.to_str().unwrap()),
+                read_of(unmade.to_str().unwrap()),
+            ],
+        };
+        assert_eq!(answers.locations().len(), 2);
+
+        std::fs::remove_dir(&allowed).unwrap();
+        std::os::unix::fs::symlink(root.join("private"), &allowed).unwrap();
+        assert_eq!(answers.locations(), []);
     }
 
     #[test]

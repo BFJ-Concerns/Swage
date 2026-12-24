@@ -97,5 +97,9 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
     ],
 };
 
+/// The operations whose body names, as `path`, a folder the topic's agents
+/// are then given.
+pub(super) const GIVE_A_FOLDER: &[&str] = &["attach_topic_workspace", "relink_topic_workspace"];
+
 #[cfg(test)]
 mod tests;

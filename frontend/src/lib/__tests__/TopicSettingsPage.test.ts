@@ -574,6 +574,21 @@ describe("TopicSettingsPage", () => {
     expect(topicsApi.detachTopicWorkspace).not.toHaveBeenCalled();
   });
 
+  it("says where a folder's path leads now and offers that place to accept", async () => {
+    const replaced = {
+      id: "workspace-1", topic_id: "topic-1", label: "Source", path: "/work/source",
+      canonical_path: "/work/source", is_missing: true, leads_to: "/srv/elsewhere", permissions: ["read", "write"],
+      is_trusted: true, is_default: true, created_at: "2026-05-26T10:00:00Z",
+    };
+    vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValue([replaced]);
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
+    await flushUi();
+    expect(listItemNamed("Source").textContent).toContain("now leads to /srv/elsewhere, which is not the folder you attached");
+    buttonNamed("Use this path", listItemNamed("Source")).click();
+    await flushUi();
+    expect(topicsApi.relinkTopicWorkspace).toHaveBeenCalledWith("topic-1", "workspace-1", "/srv/elsewhere");
+  });
+
   it("retries only a failed surface-library load from the shared alert", async () => {
     const entry = {
       id: "entry-retry", name: "Recovered plan", description: "Planning notes",
