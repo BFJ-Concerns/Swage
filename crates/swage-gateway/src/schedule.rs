@@ -3,14 +3,18 @@
 //!
 //! A schedule carries when to fire (cron, interval, or one-shot), what to
 //! ask (message), which agent runs it and in what kind of session (session
-//! policy), where output goes (delivery routing), and optionally a
-//! cheap-model gate that can decide "no work needed" before the main model
-//! wakes.
+//! policy), where output goes (delivery routing), and optionally what runs
+//! before the main model wakes: a script ([`script`]), which can find that
+//! there is nothing to do or be the whole job itself, and a cheap-model gate
+//! that can decide "no work needed".
 //!
-//! Every due occurrence produces a recorded run — executed, gated out, or
-//! skipped for overlap — so the run history is the complete account of
-//! what the scheduler did and why. Gate verdicts land on the run row *and*
-//! in `audit_events`; state transitions are audited by SQL trigger.
+//! Every due occurrence produces a recorded run — executed, gated out,
+//! settled by its script, or skipped for overlap — so the run history is
+//! the complete account of what the scheduler did and why. Gate verdicts
+//! and script endings land on the run row *and* in `audit_events`; state
+//! transitions are audited by SQL trigger.
+
+mod script;
 
 use chrono::{DateTime, Duration, Utc};
 use cron::Schedule as CronSchedule;
@@ -28,16 +32,18 @@ use swage_protocol::client::schedule as wire;
 use swage_storage::{
     GateConfig, GateDecision, GateVerdict, NewAuditEvent, NewSchedule, NewScheduleRun, Schedule,
     ScheduleCreator, ScheduleKind, ScheduleRun, ScheduleRunState, ScheduleRunTrigger,
-    ScheduleRunUpdate, ScheduleStatus, SessionPolicy, SkipReason, Storage, UpdateSchedule,
+    ScheduleRunUpdate, ScheduleStatus, ScriptFollowUp, ScriptRun, SessionPolicy, SkipReason,
+    Storage, UpdateSchedule,
 };
 
 use crate::channel_gateway::{
-    DeliveryRoutingRequest, deliver_to_targets, resolve_delivery_targets,
+    DeliveryRoutingRequest, DeliveryTarget, deliver_to_targets, resolve_delivery_targets,
 };
 use crate::config_change::{ConfigChange, RouteCaller, config_change_event, write_change};
 use crate::service::ConversationService;
 use crate::state::AppState;
 use crate::work_behind::Behind;
+use script::ScriptOutcome;
 
 const SCHEDULE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 const RUN_HISTORY_RETENTION_INTERVAL: Duration = Duration::hours(1);
@@ -45,6 +51,11 @@ const RUN_HISTORY_RETENTION_INTERVAL: Duration = Duration::hours(1);
 /// Cap on the gate model's reply — a verdict and a sentence or two of
 /// reasoning, not an essay.
 const GATE_MAX_TOKENS: u32 = 500;
+
+/// How much of what a schedule's script wrote the gate is shown, and how
+/// much of it a schedule's own listing carries, in characters. The run keeps
+/// the whole.
+const SCRIPT_EXCERPT_CHARS: usize = 2_000;
 
 // ---------------------------------------------------------------------------
 // Spec parsing
@@ -343,6 +354,7 @@ pub(crate) async fn resolve_create_schedule(
         creator,
         delivery_routing: routing_to_value(&routing)?,
         gate: request.gate,
+        script: request.script,
         next_run_at: parsed.initial_next_run_at(now),
         last_run_at: None,
     })
@@ -439,11 +451,15 @@ async fn resolve_update_schedule(
     if let Some(wire::ScheduleGateUpdate::Set(gate)) = &request.gate {
         validate_gate(state, gate, &existing.session_policy).await?;
     }
-    // Fold the wire tri-state into the storage tri-state: absent leaves the
-    // gate unchanged, `Set` installs it, `Clear` removes it.
+    // Fold the wire tri-states into the storage tri-states: absent leaves
+    // the gate or script unchanged, `Set` installs it, `Clear` removes it.
     let gate = request.gate.map(|update| match update {
         wire::ScheduleGateUpdate::Set(gate) => Some(gate),
         wire::ScheduleGateUpdate::Clear => None,
+    });
+    let script = request.script.map(|update| match update {
+        wire::ScheduleScriptUpdate::Set(script) => Some(script),
+        wire::ScheduleScriptUpdate::Clear => None,
     });
 
     // Re-arm from the new spec. Recomputing status alongside next_run_at is
@@ -463,6 +479,7 @@ async fn resolve_update_schedule(
         expression: parsed.as_ref().map(ParsedSpec::expression),
         delivery_routing: request.routing.as_ref().map(routing_to_value).transpose()?,
         gate,
+        script,
         next_run_at: armed.map(|(_, next)| next),
         last_run_at: None,
     };
@@ -479,6 +496,7 @@ async fn resolve_update_schedule(
             .clone()
             .unwrap_or(existing.delivery_routing),
         gate: update.gate.clone().unwrap_or(existing.gate),
+        script: update.script.clone().unwrap_or(existing.script),
         next_run_at: update.next_run_at.unwrap_or(existing.next_run_at),
         last_run_at: existing.last_run_at,
     };
@@ -627,6 +645,7 @@ fn new_schedule_from_existing(schedule: Schedule) -> NewSchedule {
         creator: schedule.creator,
         delivery_routing: schedule.delivery_routing,
         gate: schedule.gate,
+        script: schedule.script,
         next_run_at: schedule.next_run_at,
         last_run_at: schedule.last_run_at,
     }
@@ -675,6 +694,18 @@ fn validate_schedule_shape(schedule: &NewSchedule) -> Result<(), GatewayError> {
         return Err(GatewayError::ValidationError(
             "schedule expression must not be empty".into(),
         ));
+    }
+    if let Some(script) = &schedule.script {
+        script::validate_script(script)?;
+        // A gate decides whether to wake the agent, and here nothing would.
+        if script.then == ScriptFollowUp::DeliverOutput && schedule.gate.is_some() {
+            return Err(GatewayError::ValidationError(
+                "a schedule whose script is the whole job wakes no agent, so it cannot also have \
+                 a model check before each run: remove the check, or have the script wake the \
+                 agent"
+                    .into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -944,6 +975,7 @@ async fn validate_gate(
         creator: ScheduleCreator::User,
         delivery_routing: serde_json::Value::Null,
         gate: None,
+        script: None,
         next_run_at: None,
         last_run_at: None,
         created_at: Utc::now(),
@@ -1192,9 +1224,9 @@ enum RunOutcome {
     Completed {
         output: String,
     },
-    /// Gated out. `message` records a clean,
-    /// human-readable cause on the run row (gate skips leave it to the
-    /// recorded gate decision instead).
+    /// Gated out, or found to have nothing to do by its script. `message`
+    /// records a clean, human-readable cause on the run row (both leave it
+    /// to the recorded decision instead).
     Skipped {
         reason: SkipReason,
         gate: Option<GateDecision>,
@@ -1453,11 +1485,12 @@ async fn end_abandoned_turn(
     Ok(())
 }
 
-/// Everything between a fresh pending run and its terminal outcome: gate
-/// check, session resolution, turn creation, turn execution, delivery. Every
-/// fallible step propagates its error as a [`RunFailure`] to the single
-/// catch in [`carry_run`]; the one non-failure exit is a busy
-/// session, which hands its brief to the shared turn queue.
+/// Everything between a fresh pending run and its terminal outcome: script,
+/// gate check, session resolution, turn creation, turn execution, delivery.
+/// Every fallible step propagates its error as a [`RunFailure`] to the
+/// single catch in [`carry_run`]. A run ends early and well where its script
+/// did the whole job, or the script or the gate found nothing to do; a busy
+/// session takes the brief into the shared turn queue.
 async fn run_body(
     state: &AppState,
     schedule: &Schedule,
@@ -1469,14 +1502,40 @@ async fn run_body(
     // schedule may be gone before that has finished.
     let mut behind = crate::work_behind::of_schedule(state, schedule).await?;
     behind.add(fired_in);
-    // Stored schedules also need admission before a gate can observe
-    // their target. A continuation resolves its agent again after the gate.
+    // Stored schedules also need admission before a script can run in their
+    // target or a gate observe it. A continuation resolves its agent again after the gate.
     validate_session_policy(state, &schedule.session_policy).await?;
     // The previous outcome feeds both the gate and fresh-session context.
     let previous_outcome = previous_run_outcome(state, schedule.id).await?;
 
+    // The script comes before the gate, since it costs no model call and
+    // what it wrote is something for the gate to go by.
+    let script_output = match &schedule.script {
+        None => None,
+        Some(script) => match script::run_script(state, schedule, script, run.id).await? {
+            ScriptOutcome::Wake { output } => Some(output),
+            ScriptOutcome::NothingToDo => {
+                return Ok(RunOutcome::Skipped {
+                    reason: SkipReason::Script,
+                    gate: None,
+                    message: None,
+                });
+            }
+            ScriptOutcome::Done { output } => {
+                return finish_scripted_job(state, schedule, run.id, output).await;
+            }
+            ScriptOutcome::Failed { message, told } => {
+                return Err(RunFailure {
+                    message,
+                    output: None,
+                    delivery_attempted: told,
+                });
+            }
+        },
+    };
+
     if let Some(gate) = &schedule.gate {
-        let decision = run_gate_check(state, schedule, gate)
+        let decision = run_gate_check(state, schedule, gate, script_output.as_deref())
             .await
             .map_err(|error| RunFailure {
                 // Fail closed: an unreachable gate fails the run visibly
@@ -1534,7 +1593,11 @@ async fn run_body(
                 &behind,
             )
             .await?;
-            let input = compose_fresh_opening(&schedule.message, previous_outcome.as_deref());
+            let input = compose_fresh_opening(
+                &schedule.message,
+                script_output.as_deref(),
+                previous_outcome.as_deref(),
+            );
             (conversation.id, agent_id.clone(), input)
         }
         SessionPolicy::Continuation { session_id } => {
@@ -1542,7 +1605,7 @@ async fn run_body(
             (
                 session.id,
                 session.agent_id,
-                compose_continuation_brief(&schedule.message),
+                compose_continuation_brief(&schedule.message, script_output.as_deref()),
             )
         }
     };
@@ -1657,6 +1720,33 @@ async fn run_body(
             delivery_attempted: true,
         })?;
 
+    Ok(RunOutcome::Completed { output })
+}
+
+/// End a run whose script was the whole job, delivering what it wrote. A
+/// script that wrote nothing has nothing to send.
+async fn finish_scripted_job(
+    state: &AppState,
+    schedule: &Schedule,
+    run_id: Uuid,
+    output: String,
+) -> Result<RunOutcome, RunFailure> {
+    if output.trim().is_empty() {
+        crate::channel_gateway::record_no_delivery(
+            state,
+            run_id,
+            "the schedule's script wrote nothing to send",
+        )
+        .await?;
+        return Ok(RunOutcome::Completed { output });
+    }
+    script::deliver(state, schedule, run_id, &output)
+        .await
+        .map_err(|error| RunFailure {
+            message: format!("This run could not send its output: {error}."),
+            output: Some(output.clone()),
+            delivery_attempted: true,
+        })?;
     Ok(RunOutcome::Completed { output })
 }
 
@@ -1828,11 +1918,7 @@ async fn deliver_run_output(
     turn_id: Uuid,
     output_text: &str,
 ) -> Result<(), GatewayError> {
-    let routing: DeliveryRoutingRequest = serde_json::from_value(schedule.delivery_routing.clone())
-        .map_err(|error| {
-            GatewayError::ValidationError(format!("invalid stored delivery routing: {error}"))
-        })?;
-    let targets = resolve_delivery_targets(None, routing)?;
+    let targets = schedule_targets(schedule)?;
     deliver_to_targets(
         state,
         session_id,
@@ -1847,6 +1933,15 @@ async fn deliver_run_output(
         output_text,
     )
     .await
+}
+
+/// Where a schedule's stored routing sends what its runs produce.
+fn schedule_targets(schedule: &Schedule) -> Result<Vec<DeliveryTarget>, GatewayError> {
+    let routing: DeliveryRoutingRequest = serde_json::from_value(schedule.delivery_routing.clone())
+        .map_err(|error| {
+            GatewayError::ValidationError(format!("invalid stored delivery routing: {error}"))
+        })?;
+    resolve_delivery_targets(None, routing)
 }
 
 async fn skip_run(
@@ -1873,6 +1968,7 @@ async fn skip_run(
     notify_schedules_changed(state);
     let reason = message.as_deref().unwrap_or(match reason {
         SkipReason::Gate => "schedule gate decided no work was needed",
+        SkipReason::Script => "the schedule's script found nothing to do",
         SkipReason::Overlap => "schedule run overlapped an in-flight run",
     });
     crate::channel_gateway::record_no_delivery(state, run_id, reason).await?;
@@ -1940,20 +2036,50 @@ async fn previous_run_outcome(
     }))
 }
 
-fn compose_fresh_opening(message: &str, previous_outcome: Option<&str>) -> String {
+fn compose_fresh_opening(
+    message: &str,
+    script_output: Option<&str>,
+    previous_outcome: Option<&str>,
+) -> String {
+    let task = with_script_output(message, script_output);
     let previous = previous_outcome.unwrap_or("This is the first run of this schedule.");
-    format!("{message}\n\n## Previous run outcome\n\n{previous}")
+    format!("{task}\n\n## Previous run outcome\n\n{previous}")
+}
+
+/// The brief with what the schedule's script wrote set apart after it, where
+/// the schedule has one. The output is fenced by more backticks than it
+/// holds together, so nothing in it can end its own section.
+fn with_script_output(message: &str, script_output: Option<&str>) -> String {
+    let Some(output) = script_output else {
+        return message.to_owned();
+    };
+    if output.trim().is_empty() {
+        return format!(
+            "{message}\n\n## Output of the script that ran before this\n\nIt wrote nothing."
+        );
+    }
+    let longest_run = output
+        .split(|character| character != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let fence = "`".repeat(longest_run.max(2) + 1);
+    format!(
+        "{message}\n\n## Output of the script that ran before this\n\n{fence}\n{}\n{fence}",
+        output.trim_end()
+    )
 }
 
 /// The turn input a continuation run presents: the brief framed as this
 /// run's scheduled task, so the model carries out the brief and does not
 /// pick up unrelated open work from the conversation it continues.
-fn compose_continuation_brief(message: &str) -> String {
+fn compose_continuation_brief(message: &str, script_output: Option<&str>) -> String {
+    let task = with_script_output(message, script_output);
     format!(
         "## Scheduled task\n\nThis turn is a scheduled run in this conversation. Carry out the \
          task below, and only it: the conversation's earlier messages are context for doing it, \
          not work to resume — anything left open there waits for the person who opened \
-         it.\n\n{message}"
+         it.\n\n{task}"
     )
 }
 
@@ -2010,6 +2136,10 @@ struct GateStateDigest {
     /// criteria about a file are decided against this, never guessed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     observations: Vec<DigestObservation>,
+    /// The opening of what the schedule's script wrote just before this
+    /// check, when the schedule has a script.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    script_output: Option<String>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -2428,15 +2558,22 @@ async fn read_gate_state_digest(
         ended_workflow_runs,
         more_ended_workflow_runs,
         observations,
+        script_output: None,
     })
 }
 
 fn digest_excerpt(text: &str) -> String {
+    excerpt(text, GATE_DIGEST_EXCERPT_CHARS)
+}
+
+/// The opening `limit` characters of `text`, and an ellipsis where that is
+/// not all of it.
+fn excerpt(text: &str, limit: usize) -> String {
     let trimmed = text.trim();
-    if trimmed.chars().count() <= GATE_DIGEST_EXCERPT_CHARS {
+    if trimmed.chars().count() <= limit {
         return trimmed.to_string();
     }
-    let mut excerpt: String = trimmed.chars().take(GATE_DIGEST_EXCERPT_CHARS).collect();
+    let mut excerpt: String = trimmed.chars().take(limit).collect();
     excerpt.push('…');
     excerpt
 }
@@ -2445,6 +2582,7 @@ async fn run_gate_check(
     state: &AppState,
     schedule: &Schedule,
     gate: &GateConfig,
+    script_output: Option<&str>,
 ) -> Result<GateDecision, GatewayError> {
     let config = state.active_config();
     let (entry_key, model_id) =
@@ -2457,7 +2595,8 @@ async fn run_gate_check(
                 ))
             })?;
 
-    let digest = read_gate_state_digest(&state.storage, schedule).await?;
+    let mut digest = read_gate_state_digest(&state.storage, schedule).await?;
+    digest.script_output = script_output.map(|output| excerpt(output, SCRIPT_EXCERPT_CHARS));
     let prompt = build_gate_prompt(schedule, gate, &digest);
     let response = crate::startup::catalogue_entry_provider(state, &config, &entry_key)
         .await
@@ -2535,7 +2674,9 @@ fn build_gate_prompt(schedule: &Schedule, gate: &GateConfig, digest: &GateStateD
          the session's workspace right now. Its status is found (with its size and opening \
          excerpt), empty, missing, outside_workspace, unobservable or unreadable, with the \
          reason where there is one. A criterion about a file is decided against that reading, \
-         never assumed.\n\n\
+         never assumed.\n\
+         - `script_output`: where this schedule has a script, the opening of what it wrote when \
+         it ran just before this check.\n\n\
          The workflow lists are bounded, and a flag that is true marks one that was cut \
          short:\n\n\
          - `more_open_workflow_runs`: further workflow runs have not ended, all started before \
@@ -2625,6 +2766,18 @@ async fn map_schedule(
     schedule: Schedule,
 ) -> Result<wire::Schedule, GatewayError> {
     let session = project_session_policy(state, schedule.session_policy).await?;
+    let last_script_run = match &schedule.script {
+        Some(_) => state
+            .storage
+            .latest_script_run(schedule.id)
+            .await?
+            .map(|run| ScriptRun {
+                output: excerpt(&run.output, SCRIPT_EXCERPT_CHARS),
+                errors: excerpt(&run.errors, SCRIPT_EXCERPT_CHARS),
+                ..run
+            }),
+        None => None,
+    };
     Ok(wire::Schedule {
         id: schedule.id,
         message: schedule.message,
@@ -2641,6 +2794,8 @@ async fn map_schedule(
             .map(gate_declaration_warnings)
             .unwrap_or_default(),
         gate: schedule.gate,
+        script: schedule.script,
+        last_script_run,
         next_run_at: schedule.next_run_at,
         last_run_at: schedule.last_run_at,
         created_at: schedule.created_at,
@@ -2719,6 +2874,7 @@ fn map_run(run: ScheduleRun) -> wire::ScheduleRun {
         session_id: run.session_id,
         turn_id: run.turn_id,
         gate: run.gate,
+        script: run.script,
         output_text: run.output_text,
         error_message: run.error_message,
         created_at: run.created_at,
@@ -2782,6 +2938,7 @@ mod tests {
                 session: SessionPolicy::Continuation { session_id },
                 routing: None,
                 gate: None,
+                script: None,
             },
             ScheduleCreator::User,
         )
@@ -2858,18 +3015,18 @@ mod tests {
 
     #[test]
     fn fresh_opening_carries_previous_outcome() {
-        let opening = compose_fresh_opening("Check the queue.", Some("Queue was empty."));
+        let opening = compose_fresh_opening("Check the queue.", None, Some("Queue was empty."));
         assert!(opening.starts_with("Check the queue."));
         assert!(opening.contains("## Previous run outcome"));
         assert!(opening.contains("Queue was empty."));
 
-        let first = compose_fresh_opening("Check the queue.", None);
+        let first = compose_fresh_opening("Check the queue.", None, None);
         assert!(first.contains("first run of this schedule"));
     }
 
     #[test]
     fn continuation_brief_is_framed_as_this_runs_scheduled_task() {
-        let brief = compose_continuation_brief("Append today's note to the log.");
+        let brief = compose_continuation_brief("Append today's note to the log.", None);
         assert!(brief.starts_with("## Scheduled task"));
         assert!(
             brief.contains("only it"),
@@ -2945,6 +3102,7 @@ mod tests {
                     criteria: Some("Run only when new items arrived.".into()),
                     observations: Vec::new(),
                 }),
+                script: None,
                 next_run_at: None,
                 last_run_at: None,
             })
@@ -3090,6 +3248,7 @@ mod tests {
             creator: ScheduleCreator::User,
             delivery_routing: serde_json::Value::Null,
             gate: Some(gate),
+            script: None,
             next_run_at: None,
             last_run_at: None,
             created_at: Utc::now(),
@@ -3189,6 +3348,7 @@ mod tests {
                         file("../escape.txt"),
                     ],
                 }),
+                script: None,
                 next_run_at: None,
                 last_run_at: None,
             })
@@ -3353,6 +3513,7 @@ mod tests {
                     criteria: None,
                     observations: Vec::new(),
                 }),
+                script: None,
                 next_run_at: None,
                 last_run_at: None,
             })
@@ -3419,6 +3580,7 @@ mod tests {
                     criteria: None,
                     observations: Vec::new(),
                 }),
+                script: None,
                 next_run_at: None,
                 last_run_at: None,
             })
@@ -3561,6 +3723,7 @@ mod tests {
                     criteria: Some("Run only when a run awaits a decision.".into()),
                     observations: Vec::new(),
                 }),
+                script: None,
                 next_run_at: None,
                 last_run_at: None,
             })

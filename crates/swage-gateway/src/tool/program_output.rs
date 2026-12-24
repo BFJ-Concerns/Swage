@@ -388,6 +388,20 @@ pub(super) async fn report_streams(
     result["output"] = Value::String(output);
 }
 
+/// What a command wrote to each stream, from the one `output` text
+/// [`report_streams`] makes of the two. The errors begin at the first line
+/// that starts with their label, so a line of ordinary output that starts
+/// the same way, and everything after it, is read as errors.
+pub(crate) fn split_streams(output: &str) -> (&str, &str) {
+    if let Some(errors) = output.strip_prefix("stderr: ") {
+        return ("", errors);
+    }
+    match output.split_once("\nstderr: ") {
+        Some((written, errors)) => (written, errors),
+        None => (output, ""),
+    }
+}
+
 /// How many bytes of each stream fit under `cap` together. Both are kept
 /// whole when they fit. Otherwise the smaller is kept whole where it is
 /// within half the limit and the other takes the rest, and two streams
@@ -409,6 +423,23 @@ pub(super) fn share_output_limit(stdout: usize, stderr: usize, cap: usize) -> (u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_commands_two_streams_are_read_back_from_its_one_output() {
+        for (output, written, errors) in [
+            ("", "", ""),
+            ("two\nlines\n", "two\nlines\n", ""),
+            ("stderr: only this", "", "only this"),
+            (
+                "said\nstderr: went wrong\nbadly",
+                "said",
+                "went wrong\nbadly",
+            ),
+            ("one stderr: in a line", "one stderr: in a line", ""),
+        ] {
+            assert_eq!(split_streams(output), (written, errors), "{output:?}");
+        }
+    }
 
     #[tokio::test]
     async fn a_pipe_still_open_at_the_drain_deadline_keeps_its_saved_prefix() {

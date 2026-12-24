@@ -776,6 +776,7 @@ pub async fn import_gateway_recovery_bundle(
             creator: schedule.creator,
             delivery_routing: schedule.delivery_routing,
             gate: schedule.gate,
+            script: schedule.script,
             next_run_at: schedule.next_run_at,
             last_run_at: schedule.last_run_at,
         };

@@ -25,7 +25,7 @@ pub mod nested_tool_runtime;
 mod output_window;
 pub mod plugin_package;
 pub mod plugin_settings;
-mod program_output;
+pub(crate) mod program_output;
 pub mod python_execute;
 pub mod resource;
 pub(crate) mod result_images;

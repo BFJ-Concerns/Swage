@@ -201,6 +201,7 @@ async fn get_schedule_run_detail(
         turn_id: run.turn_id,
         skip_reason: run.skip_reason,
         gate: run.gate,
+        script: run.script,
         output_text: run.output_text,
         error_message: run.error_message,
         expression: schedule.expression,

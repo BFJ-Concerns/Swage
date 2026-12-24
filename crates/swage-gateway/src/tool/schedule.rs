@@ -353,6 +353,34 @@ impl Tool for ScheduleTool {
                                     gate_model/gate_criteria; clear removes any existing gate. \
                                     Omit to leave the gate unchanged."
                 },
+                "script": {
+                    "type": "string",
+                    "description": "Optional. A shell script, as `sh` reads it, that each run \
+                                    starts with before any model is called. It runs as a shell \
+                                    command of the run's own agent. An exit status other than 0 \
+                                    fails the run. On update, replaces the existing script."
+                },
+                "script_then": {
+                    "type": "string",
+                    "enum": ["wake_agent", "deliver_output"],
+                    "description": "What follows a script that exits 0. wake_agent, the default: \
+                                    the agent is given the task and what the script wrote, unless \
+                                    the last line it wrote is {\"wakeAgent\": false}, which ends \
+                                    the run with nothing to do. deliver_output: the script is the \
+                                    whole job, and what it wrote goes to `routing` with no model \
+                                    called; it cannot be combined with a gate."
+                },
+                "script_timeout_secs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": wire::MAX_SCRIPT_TIMEOUT_SECS,
+                    "description": "How long the script may run, in seconds. Omitted, it has the \
+                                    time a shell command has."
+                },
+                "remove_script": {
+                    "type": "boolean",
+                    "description": "For update only: true removes the schedule's script."
+                },
                 "routing": {
                     "type": "object",
                     "description": "Where each completed run's output should go. Use channel for \
@@ -461,6 +489,7 @@ impl ScheduleTool {
             session,
             routing,
             gate,
+            script: build_script(params, None)?,
         };
         let creator = ScheduleCreator::Agent {
             agent_id: agent_id.to_owned(),
@@ -508,6 +537,7 @@ impl ScheduleTool {
             .map(str::to_owned);
         let gate = build_gate_update(params)?;
         let routing = build_routing(params)?;
+        let script = build_script_update(state, params, schedule_id).await?;
 
         let agent_id = params
             .get("agent_id")
@@ -519,6 +549,7 @@ impl ScheduleTool {
             spec,
             routing,
             gate,
+            script,
         };
         let schedule = crate::schedule::update_schedule_change(
             state,
@@ -792,6 +823,82 @@ fn build_gate(params: &Value) -> Result<Option<wire::GateConfig>, ToolError> {
     }
 }
 
+/// Read a schedule's script from its flat parameters. `existing` is the
+/// script an update changes, which stands for whatever is not given; a new
+/// script wakes the agent unless told otherwise.
+fn build_script(
+    params: &Value,
+    existing: Option<wire::ScheduleScript>,
+) -> Result<Option<wire::ScheduleScript>, ToolError> {
+    let given = |key: &str| params.get(key).filter(|value| !value.is_null());
+    let command = given("script")
+        .map(|command| {
+            command
+                .as_str()
+                .filter(|command| !command.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| invalid(SCHEDULE_TOOL, "'script' is the script's text"))
+        })
+        .transpose()?;
+    let then = given("script_then")
+        .map(|then| {
+            serde_json::from_value::<wire::ScriptFollowUp>(then.clone()).map_err(|_| {
+                invalid(
+                    SCHEDULE_TOOL,
+                    format!("unknown script_then {then}: use wake_agent or deliver_output"),
+                )
+            })
+        })
+        .transpose()?;
+    let timeout_secs = given("script_timeout_secs")
+        .map(|seconds| {
+            seconds.as_u64().ok_or_else(|| {
+                invalid(
+                    SCHEDULE_TOOL,
+                    "'script_timeout_secs' is a whole number of seconds",
+                )
+            })
+        })
+        .transpose()?;
+    if command.is_none() && then.is_none() && timeout_secs.is_none() {
+        return Ok(None);
+    }
+    let Some(command) = command.or_else(|| existing.as_ref().map(|script| script.command.clone()))
+    else {
+        return Err(invalid(
+            SCHEDULE_TOOL,
+            "script_then and script_timeout_secs say how a script runs, and the schedule has \
+             none: give one as 'script'",
+        ));
+    };
+    Ok(Some(wire::ScheduleScript {
+        command,
+        then: then
+            .or(existing.as_ref().map(|script| script.then))
+            .unwrap_or(wire::ScriptFollowUp::WakeAgent),
+        timeout_secs: timeout_secs.or(existing.and_then(|script| script.timeout_secs)),
+    }))
+}
+
+/// Build the script change for an update: none where no script parameter is
+/// given.
+async fn build_script_update(
+    state: &AppState,
+    params: &Value,
+    schedule_id: Uuid,
+) -> Result<Option<wire::ScheduleScriptUpdate>, ToolError> {
+    if params.get("remove_script").and_then(Value::as_bool) == Some(true) {
+        return Ok(Some(wire::ScheduleScriptUpdate::Clear));
+    }
+    let existing = state
+        .storage
+        .get_schedule(schedule_id)
+        .await
+        .map_err(|error| map_service_error(SCHEDULE_TOOL, error.into()))?
+        .and_then(|schedule| schedule.script);
+    Ok(build_script(params, existing)?.map(wire::ScheduleScriptUpdate::Set))
+}
+
 /// Build the gate change for an update from `gate_action`: absent leaves the
 /// gate untouched, `set` installs one from gate_model/gate_criteria, `clear`
 /// removes it.
@@ -924,6 +1031,7 @@ impl Tool for WakeMeLaterTool {
             session: wire::SessionPolicy::Continuation { session_id },
             routing: None,
             gate: None,
+            script: None,
         };
         let creator = ScheduleCreator::Agent {
             agent_id: ctx.agent_id().to_owned(),
@@ -949,7 +1057,53 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
     use swage_storage::{AuditStore, NewSession, SessionStore, SqliteStorage, TopicStore};
+
+    #[test]
+    fn a_scripts_parameters_are_read_and_an_update_keeps_what_it_does_not_name() {
+        let script = build_script(&json!({ "script": "./check.sh" }), None)
+            .unwrap()
+            .expect("a script");
+        assert_eq!(
+            script,
+            wire::ScheduleScript {
+                command: "./check.sh".into(),
+                then: wire::ScriptFollowUp::WakeAgent,
+                timeout_secs: None,
+            }
+        );
+
+        let changed = build_script(
+            &json!({ "script_then": "deliver_output", "script_timeout_secs": 20 }),
+            Some(script.clone()),
+        )
+        .unwrap()
+        .expect("a changed script");
+        assert_eq!(
+            changed,
+            wire::ScheduleScript {
+                command: "./check.sh".into(),
+                then: wire::ScriptFollowUp::DeliverOutput,
+                timeout_secs: Some(20),
+            }
+        );
+
+        assert_eq!(
+            build_script(&json!({ "script": null }), Some(script)).unwrap(),
+            None,
+            "a null is a parameter not given"
+        );
+        for refused in [
+            json!({ "script": "  " }),
+            json!({ "script": 7 }),
+            json!({ "script": "true", "script_then": "both" }),
+            json!({ "script": "true", "script_timeout_secs": -1 }),
+            json!({ "script_then": "deliver_output" }),
+        ] {
+            build_script(&refused, None).expect_err(&refused.to_string());
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_schedule_change_reports_failure_if_its_response_cannot_be_built() {
@@ -987,6 +1141,7 @@ mod tests {
                 },
                 delivery_routing: json!("invalid stored delivery routing"),
                 gate: None,
+                script: None,
                 next_run_at: None,
                 last_run_at: None,
             })
@@ -1066,6 +1221,7 @@ mod tests {
                 },
                 delivery_routing: json!({}),
                 gate: None,
+                script: None,
                 next_run_at: None,
                 last_run_at: None,
             })
@@ -1152,6 +1308,7 @@ mod tests {
                     creator: ScheduleCreator::User,
                     delivery_routing: json!({}),
                     gate,
+                    script: None,
                     next_run_at: None,
                     last_run_at: None,
                 })

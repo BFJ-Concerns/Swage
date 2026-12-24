@@ -375,6 +375,7 @@ pub struct ScheduleRunDetail {
     pub turn_id: Option<Uuid>,
     pub skip_reason: Option<schedule::SkipReason>,
     pub gate: Option<schedule::GateDecision>,
+    pub script: Option<schedule::ScriptRun>,
     pub output_text: Option<String>,
     pub error_message: Option<String>,
     pub expression: String,
