@@ -54,6 +54,7 @@ vi.mock("../api/settings", () => ({
   fetchProviderSecrets: vi.fn(async () => ({ secrets: [] })),
   fetchProviderSignIn: vi.fn(async () => ({ status: "signed_out", account: null })),
   startProviderSignIn: vi.fn(),
+  signOutProvider: vi.fn(),
   fetchSettings: vi.fn(),
   restartGateway: vi.fn(),
   saveSettings: vi.fn(),
@@ -210,6 +211,7 @@ describe("SettingsPage", () => {
     vi.mocked(pluginsApi.readPluginListing).mockReset().mockResolvedValue(listing([]));
     vi.mocked(settingsApi.fetchProviderSecrets).mockReset().mockResolvedValue({ secrets: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(emptySettings());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockReset().mockResolvedValue({ status: "signed_out", account: null });
     vi.mocked(settingsApi.saveSettings).mockImplementation(async (payload: SettingsPayload) => {
       // As the gateway does, keep each section the save does not name.
       const held = [settingsApi.fetchSettings, settingsApi.saveSettings]
@@ -459,7 +461,7 @@ describe("SettingsPage", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     flushSync();
     expect(document.body.textContent).toContain("Sign-in pending");
-    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: { email: "person@example.com", plan: null } });
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: { kind: "subscription", email: "person@example.com", plan: null } });
     await vi.advanceTimersByTimeAsync(2_000);
     flushSync();
     expect(document.body.textContent).toContain("Signed in as person@example.com");
@@ -467,6 +469,162 @@ describe("SettingsPage", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(settingsApi.fetchProviderSignIn).toHaveBeenCalledTimes(checks);
     open.mockRestore();
+  });
+
+  // Two providers on the one Codex, the first of them open.
+  function codexProviders(): SettingsResponse {
+    const settings = emptySettings();
+    for (const [id, name] of [["codex", "Codex"], ["codex-work", "Codex at work"]] as const) {
+      settings.providers[id] = { protocol: "codex", display_name: name, has_credential: false };
+    }
+    settings.default_provider = "codex";
+    return settings;
+  }
+
+  function providerSection(id: string): HTMLElement {
+    return document.querySelector<HTMLElement>(`section[data-provider-id="${id}"]`)!;
+  }
+
+  function pressIn(id: string, name: string): void {
+    const button = [...providerSection(id).querySelectorAll("button")].find((candidate) => candidate.textContent?.trim() === name);
+    if (!button) throw new Error(`Button not found in ${id}: ${name}`);
+    flushSync(() => button.click());
+  }
+
+  const deviceSignIn = { method: "device_code", verification_url: "https://auth.example/device", user_code: "CODE-1234", login_id: "device" } as const;
+  const browserSignIn = { method: "browser", auth_url: "https://auth.example/", login_id: "browser" } as const;
+
+  it("shows a device code beside the provider it signs in to, until another sign-in is started", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label^="Provider Codex at work"]')!.click());
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label^="Provider Codex —"]')!.click());
+    await flushUi();
+
+    vi.mocked(settingsApi.startProviderSignIn).mockResolvedValue(deviceSignIn);
+    pressIn("codex", "Use device code");
+    await flushUi();
+    expect(providerSection("codex").querySelector<HTMLInputElement>(".device-code")?.value).toBe("CODE-1234");
+    expect(providerSection("codex-work").querySelector(".device-code")).toBeNull();
+    expect(providerSection("codex-work").textContent).not.toContain("Sign-in pending");
+
+    vi.mocked(settingsApi.startProviderSignIn).mockResolvedValue(browserSignIn);
+    pressIn("codex", "Sign in with browser");
+    await flushUi();
+    expect(providerSection("codex").querySelector(".device-code")).toBeNull();
+    expect(providerSection("codex").textContent).toContain("Sign-in pending");
+    open.mockRestore();
+  });
+
+  it("takes a device code away once it can no longer be used", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    vi.mocked(settingsApi.startProviderSignIn).mockResolvedValue(deviceSignIn);
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    vi.useFakeTimers();
+    pressIn("codex", "Use device code");
+    await vi.advanceTimersByTimeAsync(14 * 60_000);
+    flushSync();
+    expect(providerSection("codex").querySelector(".device-code")).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    flushSync();
+    expect(providerSection("codex").querySelector(".device-code")).toBeNull();
+    expect(providerSection("codex").textContent).toContain("Signed out");
+    expect(providerSection("codex").textContent).toContain("not finished in time");
+    open.mockRestore();
+  });
+
+  it("clears a failed sign-in check's error once a check goes through", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    vi.mocked(settingsApi.fetchProviderSignIn).mockRejectedValueOnce(new Error("Codex did not answer"));
+    pressIn("codex", "Check now");
+    await flushUi();
+    expect(providerSection("codex").textContent).toContain("Codex did not answer");
+    pressIn("codex", "Check now");
+    await flushUi();
+    expect(document.body.textContent).not.toContain("Codex did not answer");
+  });
+
+  it("lists the models of the provider whose sign-in is checked, whichever was opened last", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    // Closed and opened by hand, so the row stays open beside the other.
+    const heading = document.querySelector<HTMLButtonElement>('button[aria-label^="Provider Codex —"]')!;
+    flushSync(() => heading.click());
+    flushSync(() => heading.click());
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label^="Provider Codex at work"]')!.click());
+    await flushUi();
+    vi.mocked(settingsApi.discoverModels).mockClear();
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: null });
+    pressIn("codex", "Check now");
+    await flushUi();
+    expect(settingsApi.discoverModels).toHaveBeenCalledWith("codex", undefined, undefined);
+  });
+
+  it("stays signed out when a check from before the sign-out answers after it", async () => {
+    const settings = codexProviders();
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: null });
+    vi.mocked(settingsApi.signOutProvider).mockResolvedValue({ status: "signed_out", account: null });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    let answer = (_: Awaited<ReturnType<typeof settingsApi.fetchProviderSignIn>>) => {};
+    vi.mocked(settingsApi.fetchProviderSignIn).mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    pressIn("codex", "Check now");
+    pressIn("codex", "Sign out");
+    await flushUi();
+    answer({ status: "signed_in", account: null });
+    await flushUi();
+    expect(providerSection("codex").querySelector(".credential-status")?.textContent).toBe("Signed out");
+  });
+
+  it.each([
+    { account: { kind: "subscription", email: "person@example.com", plan: "plus" }, says: "your ChatGPT plan (plus)" },
+    { account: { kind: "api_key" }, says: "not to a ChatGPT plan" },
+    { account: { kind: "amazon_bedrock" }, says: "Amazon Web Services account" },
+  ] as const)("says what a Codex provider signed in with $account.kind is billed to", async ({ account, says }) => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(providerSection("codex").textContent).toContain(says);
+  });
+
+  it("lets Claude Code work on what it is set up with once the person says so, and names it", async () => {
+    const settings = emptySettings();
+    settings.providers.claude = { protocol: "claude-subscription", display_name: "Claude", has_credential: false, command: "claude" };
+    settings.default_provider = "claude";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    const account = { kind: "own_setup", named: "ANTHROPIC_AUTH_TOKEN" } as const;
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "not_on_plan", account });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const section = providerSection("claude");
+    expect(section.querySelector(".sign-in-guidance")?.textContent).toContain("set up with ANTHROPIC_AUTH_TOKEN");
+    expect(section.querySelector("#provider-claude-command")).toBeNull();
+
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account });
+    flushSync(() => section.querySelector<HTMLInputElement>("#provider-claude-own-setup")!.click());
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.claude).toMatchObject({ program_setup: true, command: "claude" });
+    await vi.waitFor(() => expect(section.textContent).toContain("Turns are billed to what Claude Code is set up with: ANTHROPIC_AUTH_TOKEN."));
+
+    vi.mocked(settingsApi.saveSettings).mockClear();
+    const command = section.querySelector<HTMLInputElement>("#provider-claude-command")!;
+    command.value = "/opt/tools/claude-through-the-gateway";
+    flushSync(() => command.dispatchEvent(new Event("change", { bubbles: true })));
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.claude.command).toBe("/opt/tools/claude-through-the-gateway");
   });
 
   it("says which address an agent set and lets the person trust it", async () => {
@@ -2366,7 +2524,7 @@ describe("SettingsPage", () => {
     expect(section.textContent).not.toContain("Sign in with browser");
     expect(section.querySelector('input[aria-label^="API key"]')).toBeNull();
 
-    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: { email: "someone@example.com", plan: null } });
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: { kind: "subscription", email: "someone@example.com", plan: null } });
     buttonNamed("Check now").click();
     await flushUi();
     expect(section.textContent).toContain("Signed in as someone@example.com");

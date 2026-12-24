@@ -5,9 +5,11 @@
   import type { ProviderCallPlacement } from "../../protocol/ProviderCallPlacement";
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
+  import type { SignInMethod } from "../../protocol/SignInMethod";
   import { installedProgram } from "../../installed-programs";
   import { offeredModelKeys } from "./offered-models";
   import { providerBaseUrlError } from "./provider-endpoint";
+  import type { DeviceCode } from "./CodexProviderAuthentication.svelte";
   import ProviderConfiguration from "./ProviderConfiguration.svelte";
   import ProviderCreation, { type EndpointDraft, type ProviderAdapterChoice, type ProviderKindDefinition } from "./ProviderCreation.svelte";
   import ProviderDefaultModel from "./ProviderDefaultModel.svelte";
@@ -41,7 +43,12 @@
   // Whether the listing of the endpoint last asked has answered.
   let discovered = $state(false);
   let signInByProvider = $state<Record<string, ProviderSignInState>>({});
-  let deviceCode = $state<{ code: string; verificationUrl: string } | null>(null);
+  // The sign-in waiting on the person, at most one for each provider. What
+  // the page shows of a sign-in in hand is read from here alone, so it goes
+  // when the attempt does.
+  let signInAttempts = $state<Record<string, { deviceCode: DeviceCode | null }>>({});
+  let signInErrors = $state<Record<string, string>>({});
+  const signInStarts = new Map<string, symbol>();
   const signInPolls = new Map<string, ReturnType<typeof setTimeout>>();
 
   let secrets = $state<import("../../protocol/SecretResponse").SecretResponse[]>([]);
@@ -157,16 +164,20 @@
   });
 
   // Someone may have signed in to a provider's program already, so each one
-  // is asked once its provider is saved.
+  // is asked once its provider is saved, and again once a change to what it
+  // is run as has been.
   $effect(() => {
-    for (const [id, provider] of Object.entries(settings.providers)) {
-      if (!installedProgram(provider.protocol)?.signInArguments || !savedProviders[id]) continue;
-      untrack(() => { if (!signInByProvider[id]) void loadSignInState(id); });
+    for (const [id, saved] of Object.entries(savedProviders)) {
+      if (!installedProgram(saved.protocol)) continue;
+      const run = programRun(saved);
+      untrack(() => { if (signInChecks.get(id)?.run !== run) void loadSignInState(id); });
     }
   });
 
   onDestroy(() => {
     discoveryRequest += 1;
+    signInChecks.clear();
+    signInStarts.clear();
     for (const poll of signInPolls.values()) clearTimeout(poll);
     signInPolls.clear();
   });
@@ -178,7 +189,7 @@
     return JSON.stringify([
       provider.protocol, provider.adapter ?? null, provider.base_url ?? null,
       provider.api_key_secret_ref ?? null, provider.api_key_env ?? null, provider.plaintext_credentials ?? "warn",
-      provider.command ?? null, provider.state_dir ?? null,
+      provider.command ?? null, provider.state_dir ?? null, provider.program_setup ?? false,
     ]);
   }
 
@@ -220,7 +231,8 @@
   let discoveredFrom = $state<string | null>(null);
   // Why the selected provider's listing could not be read, while it has no
   // key: said beside its models, since a listing refused for want of a key
-  // is a step not yet taken and not a fault.
+  // is a step not yet taken and not a fault. An installed program's is said
+  // there too, beside its sign-in.
   let listingRefusal = $state<string | null>(null);
   const listingNote = $derived.by(() => {
     const provider = settings.providers[selectedProvider];
@@ -272,6 +284,7 @@
           ...(installedProgram(provider.protocol) ? {
             command: provider.command,
             state_dir: provider.state_dir,
+            program_setup: provider.program_setup,
           } : {}),
         };
     try {
@@ -285,7 +298,8 @@
     } catch (err) {
       if (request === discoveryRequest && source === discoverySource(selectedProvider)) {
         const reason = err instanceof Error ? err.message : "The provider's list of models could not be read.";
-        if (hasKey(provider)) error = reason;
+        if (installedProgram(provider.protocol)) listingRefusal = `The list of models could not be read: ${reason}`;
+        else if (hasKey(provider)) error = reason;
         else listingRefusal = `The provider's list of models could not be read yet, and this provider has no key: ${reason}`;
       }
     }
@@ -298,42 +312,75 @@
     void loadSignInState(id);
   }
 
-  // The latest check of each provider's sign-in, whose answer alone counts.
-  const signInChecks = new Map<string, symbol>();
+  /** What a provider's program is run as, which decides whose sign-in it finds. */
+  function programRun(provider: ProviderSettings): string {
+    return JSON.stringify([
+      provider.protocol, provider.command ?? null, provider.state_dir ?? null, provider.program_setup ?? false,
+    ]);
+  }
+
+  // The latest check of each provider's sign-in, whose answer alone counts,
+  // and what the provider's program was run as for it.
+  const signInChecks = new Map<string, { run: string }>();
 
   async function loadSignInState(id: string): Promise<void> {
     const provider = settings.providers[id];
-    if (!provider || !installedProgram(provider.protocol) || !savedProviders[id]) return;
-    const check = Symbol(id);
+    const saved = savedProviders[id];
+    if (!provider || !installedProgram(provider.protocol) || !saved) return;
+    const check = { run: programRun(saved) };
     signInChecks.set(id, check);
     try {
       const state = await fetchProviderSignIn(id);
       if (signInChecks.get(id) !== check) return;
-      // The gateway reports the account alone: until there is one, a sign-in
-      // begun here is still waiting on the person.
-      signInByProvider[id] = state.status !== "signed_in" && signInPolls.has(id)
-        ? { status: "signing_in", account: null }
-        : state;
-      if (state.status === "signed_in" && selectedProvider === id) void loadModels();
+      delete signInErrors[id];
+      signInByProvider[id] = state;
+      if (state.status !== "signed_in") return;
+      const arrived = id in signInAttempts;
+      endAttempt(id);
+      if (selectedProvider === id) void loadModels();
+      // The person moved to another provider while this one was signed in to.
+      else if (arrived) void discoverModels(id).catch((err) => { signInErrors[id] = wordsOf(err, "The provider's list of models could not be read."); });
     } catch (err) {
       if (signInChecks.get(id) !== check) return;
-      // What an installed program said before may no longer hold.
-      if (installedProgram(provider.protocol)?.signInArguments) delete signInByProvider[id];
-      error = err instanceof Error ? err.message : "The provider's sign-in state could not be read.";
+      // What the program said before may no longer hold.
+      delete signInByProvider[id];
+      signInErrors[id] = wordsOf(err, "The provider's sign-in state could not be read.");
     }
   }
 
-  // A device code can be used for a quarter of an hour, so that is how long a
-  // sign-in is waited for.
-  function pollSignInState(id: string, remaining = 450): void {
+  function wordsOf(err: unknown, otherwise: string): string {
+    return err instanceof Error ? err.message : otherwise;
+  }
+
+  /** Check a provider's sign-in for the person, who is working on that provider. */
+  function checkSignIn(id: string): void {
+    if (selectedProvider !== id) {
+      selectedProvider = id;
+      modelQuery = "";
+    }
+    void loadSignInState(id);
+  }
+
+  // A sign-in is waited for as long as a device code can be used.
+  const SIGN_IN_LASTS_MS = 15 * 60 * 1_000;
+  const SIGN_IN_POLL_MS = 2_000;
+
+  /** Have done with the sign-in in hand for a provider, and with any still being started. */
+  function endAttempt(id: string): void {
+    signInStarts.delete(id);
     clearTimeout(signInPolls.get(id));
+    signInPolls.delete(id);
+    delete signInAttempts[id];
+  }
+
+  function pollSignInState(id: string, until: number): void {
     const poll = setTimeout(async () => {
-      if (remaining <= 1) signInPolls.delete(id);
       await loadSignInState(id);
       if (signInPolls.get(id) !== poll) return;
-      if (signInByProvider[id]?.status === "signing_in") pollSignInState(id, remaining - 1);
-      else signInPolls.delete(id);
-    }, 2_000);
+      if (Date.now() < until) return pollSignInState(id, until);
+      endAttempt(id);
+      signInErrors[id] = "That sign-in was not finished in time. Start another to sign in.";
+    }, Math.max(0, Math.min(SIGN_IN_POLL_MS, until - Date.now())));
     signInPolls.set(id, poll);
   }
 
@@ -341,32 +388,42 @@
     return signInByProvider[id]?.status === "signed_in";
   }
 
-  async function beginSignIn(id: string, method: "browser" | "device_code"): Promise<void> {
+  async function beginSignIn(id: string, method: SignInMethod): Promise<void> {
+    endAttempt(id);
+    delete signInErrors[id];
+    const start = Symbol(id);
+    signInStarts.set(id, start);
     try {
       const response = await startProviderSignIn(id, method);
-      if (response.method === "browser") {
-        window.open(response.auth_url, "_blank", "noopener,noreferrer");
-      } else {
-        deviceCode = { code: response.user_code, verificationUrl: response.verification_url };
-        window.open(response.verification_url, "_blank", "noopener,noreferrer");
-      }
-      signInByProvider[id] = { status: "signing_in", account: null };
-      pollSignInState(id);
+      if (signInStarts.get(id) !== start) return;
+      const [page, deviceCode] = response.method === "browser"
+        ? [response.auth_url, null]
+        : [response.verification_url, { code: response.user_code, verificationUrl: response.verification_url }];
+      window.open(page, "_blank", "noopener,noreferrer");
+      signInAttempts[id] = { deviceCode };
+      pollSignInState(id, Date.now() + SIGN_IN_LASTS_MS);
     } catch (err) {
-      error = err instanceof Error ? err.message : "The sign-in could not be started.";
+      if (signInStarts.get(id) === start) signInErrors[id] = wordsOf(err, "The sign-in could not be started.");
     }
   }
 
-  async function copyDeviceCode(): Promise<void> {
-    if (deviceCode) await navigator.clipboard.writeText(deviceCode.code);
+  async function copyDeviceCode(id: string): Promise<void> {
+    const code = signInAttempts[id]?.deviceCode?.code;
+    if (code) await navigator.clipboard.writeText(code);
   }
 
   async function endSignIn(id: string): Promise<void> {
+    endAttempt(id);
+    // A check already on its way would answer from before the sign-out.
+    const check = { run: signInChecks.get(id)?.run ?? "" };
+    signInChecks.set(id, check);
     try {
-      signInByProvider[id] = await signOutProvider(id);
-      deviceCode = null;
+      const state = await signOutProvider(id);
+      if (signInChecks.get(id) !== check) return;
+      signInByProvider[id] = state;
+      delete signInErrors[id];
     } catch (err) {
-      error = err instanceof Error ? err.message : "The sign-out did not go through.";
+      if (signInChecks.get(id) === check) signInErrors[id] = wordsOf(err, "The sign-out did not go through.");
     }
   }
 
@@ -451,6 +508,10 @@
     for (const modelId of Object.keys(settings.models).sort()) {
       if (settings.models[modelId].provider_id === id) removeModel(modelId);
     }
+    endAttempt(id);
+    signInChecks.delete(id);
+    delete signInByProvider[id];
+    delete signInErrors[id];
     delete settings.providers[id];
     if (settings.default_provider === id) settings.default_provider = defaultModel?.provider_id ?? "";
     if (selectedProvider === id) selectedProvider = providerIds.find((providerId) => providerId !== id) ?? "";
@@ -540,10 +601,10 @@
         {secrets} {secretsError} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
         context={settings.context}
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} saved={!!savedProviders[id]} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
-        {deviceCode} selected={selectedProvider === id} only={providerIds.length === 1} discoveryWaiting={selectedProvider === id && discoveryWaitingForSave(id)} query={modelQuery} {listedCount} listingNote={selectedProvider === id ? listingNote : null} {isPersisting}
+        signInAttempt={signInAttempts[id]} signInError={signInErrors[id]} selected={selectedProvider === id} only={providerIds.length === 1} discoveryWaiting={selectedProvider === id && discoveryWaitingForSave(id)} query={modelQuery} {listedCount} listingNote={selectedProvider === id ? listingNote : null} {isPersisting}
         onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}
         onselect={selectProvider} onquery={updateModelQuery} onrefresh={refreshModels}
-        onbegin={beginSignIn} oncheck={loadSignInState} oncopy={copyDeviceCode} onend={endSignIn}
+        onbegin={beginSignIn} oncheck={checkSignIn} oncopy={copyDeviceCode} onend={endSignIn}
         agentSetAddress={agentSetProviderAddress(id)} ontrustaddress={() => trustProviderAddress(id)}
       />
     {/each}

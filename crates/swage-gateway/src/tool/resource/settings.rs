@@ -38,7 +38,8 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         `plaintext_credentials` policy unless they change them. A provider's program and \
         sign-in directory, the Python interpreter and the browser executable the gateway runs, \
         and the hosts its browser may reach beyond the defaults, are theirs to set in \
-        `config.toml`: no page sets them. An address given to a provider or the search backend \
+        `config.toml`: no page sets them, except Claude Code's program, which the Providers \
+        page sets. An address given to a provider or the search backend \
         is public, or one the person has already given such a service. A change is checked as \
         the Settings page checks a save, and one that is refused says which setting and \
         why.\n\n\
