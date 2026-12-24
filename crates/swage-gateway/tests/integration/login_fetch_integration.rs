@@ -167,7 +167,7 @@ async fn a_command_and_a_python_program_fetch_a_login_by_name() {
             .filter(|event| {
                 event.entity_id == login.id.to_string()
                     && event.event_kind == "accessed"
-                    && event.metadata["by"] == "swage-login"
+                    && event.metadata["detail"]["by"] == "swage-login"
             })
             .count();
         assert_eq!(fetches, 3, "each fetch is on the record");

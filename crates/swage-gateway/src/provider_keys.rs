@@ -302,7 +302,14 @@ where
     let task = async move {
         let _config_update = Arc::clone(&state.config_updates).lock_owned().await;
         let before = state.secret_manager.last_changed(id).await.ok();
-        let changed = change(state.secret_manager.as_ref().clone()).await;
+        let changed = change(
+            state
+                .secret_manager
+                .as_ref()
+                .clone()
+                .storing_in(&state.active_config().runtime.logins),
+        )
+        .await;
         let after = state.secret_manager.last_changed(id).await.ok();
         if before.is_none() || after.is_none() || before != after {
             follow_secret_change(&state, id).await;

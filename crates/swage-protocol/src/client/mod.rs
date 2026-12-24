@@ -54,6 +54,10 @@ use schemars::JsonSchema;
 pub struct ClientSurface {
     secret_list: crate::hosting::SecretListResponse,
     create_secret_request: crate::hosting::CreateSecretRequest,
+    change_secret_request: crate::hosting::ChangeSecretRequest,
+    secret_removal: crate::hosting::SecretRemovalResponse,
+    login_request_list: crate::hosting::LoginRequestListResponse,
+    store_requested_login_request: crate::hosting::StoreRequestedLoginRequest,
     rotate_secret_request: crate::hosting::RotateSecretRequest,
     generate_secret_request: crate::hosting::GenerateSecretRequest,
     secret_validation: crate::hosting::SecretValidationResponse,

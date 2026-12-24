@@ -997,7 +997,16 @@ pub struct LoginRequest {
     pub settled_at: Option<chrono::DateTime<Utc>>,
 }
 
-/// The logins a conversation is waiting for, oldest first.
+/// Whose waiting requests a listing gives.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct LoginRequestQuery {
+    /// One conversation's; every conversation's where none is named.
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
+}
+
+/// The logins agents are waiting for the person to store, oldest first.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 pub struct LoginRequestListResponse {
     pub requests: Vec<LoginRequest>,

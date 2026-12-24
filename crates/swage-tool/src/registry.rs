@@ -60,6 +60,7 @@ const PROTECTED_NAMES: &[&str] = &[
     "delegate",
     "wake_me_later",
     "model_list",
+    "login",
     "plugin_package",
 ];
 

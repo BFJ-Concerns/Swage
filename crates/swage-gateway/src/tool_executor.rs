@@ -112,6 +112,8 @@ pub struct GatewayToolContext {
     /// What a program this call starts on the host fetches logins with
     /// (`crate::login`).
     program_environment: Vec<(String, String)>,
+    /// What the turn may use, where this context was built inside one.
+    turn_access: Option<Arc<crate::turn::TurnAccess>>,
     /// The registered secret this call's parameters named by reference, as
     /// resolved for it: a tool that shows its work, as a browser does in
     /// screenshots, keeps the value out of what it records.
@@ -162,6 +164,7 @@ impl GatewayToolContext {
             call_admission: None,
             call_stop: None,
             program_environment: Vec::new(),
+            turn_access: None,
             resolved_secret: None,
             on_session_behalf: false,
             call_progress: ctx.call_progress().cloned(),
@@ -286,6 +289,11 @@ impl GatewayToolContext {
     /// whose build supplied one.
     pub fn session_dispatcher(&self) -> Option<&Arc<ToolDispatcher>> {
         self.session_dispatcher.as_ref()
+    }
+
+    /// What the turn may use, when this context was built inside one.
+    pub(crate) fn turn_access(&self) -> Option<&Arc<crate::turn::TurnAccess>> {
+        self.turn_access.as_ref()
     }
 
     pub(crate) fn plugin_completion_config(&self) -> Option<&Arc<ResolvedConfig>> {
@@ -555,6 +563,7 @@ impl GatewayExecutionStrategy {
         gateway_ctx.skill_files = self.skill_files.clone();
         gateway_ctx._admission = self.admission.clone();
         gateway_ctx.call_stop = ctx.call_stop().cloned();
+        gateway_ctx.turn_access = self.access.clone();
         gateway_ctx.python_execution = self.python_execution.clone();
         gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
         gateway_ctx

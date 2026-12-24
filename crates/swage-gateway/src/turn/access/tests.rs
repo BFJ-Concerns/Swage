@@ -523,9 +523,9 @@ async fn a_program_fetches_a_login_under_the_sandbox_and_out_of_it() {
             .collect();
         assert_eq!(fetched.len(), 2, "each fetch is on the record");
         for event in fetched {
-            assert_eq!(event.metadata["by"], "swage-login");
-            assert_eq!(event.metadata["agent_id"], "gateway");
-            assert_eq!(event.metadata["turn_id"], json!(turn.turn_id));
+            assert_eq!(event.metadata["detail"]["by"], "swage-login");
+            assert_eq!(event.metadata["detail"]["agent_id"], "gateway");
+            assert_eq!(event.metadata["detail"]["turn_id"], json!(turn.turn_id));
             assert!(event.session_id.is_some());
         }
         let decided = turn.decided().await;

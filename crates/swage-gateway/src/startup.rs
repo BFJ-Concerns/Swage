@@ -650,6 +650,10 @@ async fn run_admitted(
         state.clone(),
         background_shutdown.clone(),
     );
+    let login_removal_handle = crate::login::spawn_removal_loop_until_cancelled(
+        state.clone(),
+        background_shutdown.clone(),
+    );
     // Messages queued behind turns the restart orphaned run now that those
     // turns are settled.
     let startup_queue_handle = {
@@ -776,6 +780,7 @@ async fn run_admitted(
             ("workflow wake", workflow_wake_handle),
             ("attachment ingestion", attachment_handle),
             ("session archive", archive_handle),
+            ("login removal", login_removal_handle),
             ("memory curation", curation_handle),
             ("channel queue", queue_handle),
         ] {
@@ -1539,6 +1544,7 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(WorkflowHoldTool),
         Arc::new(SessionVariableTool),
         Arc::new(crate::tool::session_effort::SessionEffortTool),
+        Arc::new(crate::tool::login::LoginTool),
         // Knowledge-base tools: the topic's gathered external evidence.
         // Host-only; read, capture authoring, and curation authoring are
         // separately grantable.

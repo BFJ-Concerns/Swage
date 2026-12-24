@@ -22,6 +22,7 @@
 //! and to no program: a program could take it anywhere.
 
 mod program;
+pub(crate) mod request;
 mod server;
 
 pub use program::{is_invocation, run_program};
@@ -30,14 +31,39 @@ pub(crate) use server::LoginServer;
 use swage_protocol::client::resource::{Resource, ResourceItem};
 use swage_storage::SecretRecord;
 use swage_tool::run_access::RunAccess;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
-use crate::secret::{GLOBAL_SCOPE, SITE_SCOPE, same_login_name};
+use crate::config_change::ConfigChangeCaller;
+use crate::secret::{GLOBAL_SCOPE, SITE_SCOPE, SecretManager, same_login_name};
+use crate::state::AppState;
 
 /// The command a program fetches a login with.
 pub(crate) const PROGRAM: &str = "swage-login";
 
 /// The variable naming the socket [`PROGRAM`] asks over.
 pub(crate) const SOCKET_ENV: &str = "SWAGE_LOGIN_SOCKET";
+
+/// How often logins that have reached their end are removed. One is unusable
+/// from the moment it ends; this is when its value goes.
+const REMOVAL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Remove each login once its date has come or its conversation or schedule
+/// has ended.
+pub(crate) fn spawn_removal_loop_until_cancelled(
+    state: AppState,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    crate::background_loop::spawn_periodic_loop(
+        REMOVAL_INTERVAL,
+        shutdown,
+        "logins that have reached their end could not be looked for",
+        move || {
+            let secrets = SecretManager::for_changes(&state, ConfigChangeCaller::LOGIN_ENDED);
+            async move { secrets.remove_ended().await }
+        },
+    )
+}
 
 /// `record` as an agent names it and the person is asked about it.
 pub(crate) fn resource(record: &SecretRecord) -> Resource {

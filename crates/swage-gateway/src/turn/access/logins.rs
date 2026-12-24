@@ -122,6 +122,20 @@ impl TurnAccess {
         }
     }
 
+    /// The logins the turn may use or ask to, with how it stands with each.
+    pub(crate) async fn offered_logins(&self) -> Vec<(SecretRecord, Standing)> {
+        let access = self.now().await;
+        self.stored_logins()
+            .await
+            .into_iter()
+            .map(|login| {
+                let standing = access.standing(&resource(&login));
+                (login, standing)
+            })
+            .filter(|(_, standing)| *standing != Standing::CannotHave)
+            .collect()
+    }
+
     /// The names of the logins a program of the turn can fetch now.
     async fn open_logins(&self, access: &RunAccess) -> Vec<String> {
         let logins = self.stored_logins().await;

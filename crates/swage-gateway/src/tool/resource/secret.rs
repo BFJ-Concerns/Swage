@@ -61,10 +61,12 @@ pub(super) const SECRET: ResourceRoutes = ResourceRoutes {
         "get_secret",
         "create_secret",
         "generate_secret",
+        "change_secret",
         "rotate_secret",
         "revoke_secret",
         "restore_secret",
         "validate_secret",
+        "remove_secret",
     ],
     admits: &[],
 };
