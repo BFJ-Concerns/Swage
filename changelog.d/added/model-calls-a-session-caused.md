@@ -7,4 +7,5 @@
   and an empty session field lists the calls that belong to no session.
   Each `completion` audit event now names its `purpose`, and a schedule's
   or workflow run's check is recorded under the session that caused it.
-  `GET /api/operator/model-calls` reads the same list.
+  `GET /api/operator/model-calls` reads the same list. The calls of a
+  provider that runs its turns in an installed program are not in it.

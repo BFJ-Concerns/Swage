@@ -204,7 +204,9 @@ without it those whose event has no session. A caller names what a call is
 for with `swage_provider::attribution::made_for`; `RecordingProvider`
 writes it as the event's `purpose`, and a call made outside a session is
 recorded under the session `MadeFor::caused_by` names while that session
-is stored. The audit API returns complete JSON
+is stored. A turn run in an installed program (`codex/`,
+`installed_program/`) writes no `completion` event, so its calls are not
+listed. The audit API returns complete JSON
 metadata, including inline data URLs. Every Rust audit writer goes through
 `insert_audit_event_at` (`crates/swage-storage/src/sqlite/audit.rs`),
 directly with the time of the change it records or through

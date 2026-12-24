@@ -345,7 +345,9 @@ its model, its tokens, what the provider's prompt cache served and wrote,
 its cost and how it ended; **Everything sent** opens the call's whole
 record. With the session field left empty the list is of the calls that
 belong to no session. A call recorded before purposes were says **Not
-recorded**. A call's cost is the provider's own figure where it gave one,
+recorded**. A provider that runs its turns in an installed program (Codex,
+Antigravity and Claude subscription) sends its own requests, so its calls
+are not in the list; its turns are in the record under **Events**. A call's cost is the provider's own figure where it gave one,
 and otherwise its tokens at the prices set for its model under
 `[pricing.models.<model id>]` in `config.toml`: `input_price_per_mtok` and
 `output_price_per_mtok`, and for input the cache served or stored,

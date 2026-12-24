@@ -608,6 +608,9 @@ async fn run_model(
         turn_id,
         input_tokens: work.usage.map(|(input, _)| input),
         output_tokens: work.usage.map(|(_, output)| output),
+        // A program reports what its cache served to the record of
+        // prompt-cache use; the turn's cost prices none of it apart.
+        cached_input: Default::default(),
         tool_calls_count: work.calls,
         structured_output: structured_output.clone(),
     });
