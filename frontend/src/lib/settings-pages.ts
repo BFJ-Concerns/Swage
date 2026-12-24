@@ -40,7 +40,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     title: "Tools and safety",
     pages: [
       { tab: "tools", title: "Tools", summary: "Web search, the tools agents are offered, how long a question waits, and what a turn is given." },
-      { tab: "security", title: "Security", summary: "The sandbox, and what an agent must ask before doing." },
+      { tab: "security", title: "Security", summary: "The sandbox, what an agent must ask before doing, and the passwords kept for websites." },
       { tab: "recovery", title: "Recovery", summary: "Exports of this install's records, for restoring it elsewhere." },
     ],
   },

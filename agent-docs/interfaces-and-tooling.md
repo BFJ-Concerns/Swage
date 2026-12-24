@@ -1333,6 +1333,10 @@ call before anyone is asked where the secret's scope does not cover it:
 | Any other `scope_kind` | None |
 | `material_kind` in `KINDS_SWAGE_PRESENTS` (`provider_key`, `channel_token`, `device_credential`, `shared_token`, `plugin_secret`, `oauth_access_token`, `oauth_refresh_token`), at any scope | None |
 
+Settings → Security → Website passwords (`WebsitePasswords.svelte`) lists
+the secrets at the `site` scope and stores a `password` at it, giving the
+origin of whatever address is typed as `scope_id`.
+
 An origin is scheme, host and port. A call names one secret at most. A tool
 that names no destination has no reference resolved. A reviewed call is
 bound to the secret and origin the person was asked about (a `secret`

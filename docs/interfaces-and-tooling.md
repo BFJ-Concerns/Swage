@@ -1496,7 +1496,9 @@ field, and otherwise refuses the call, says why and asks nobody:
 
 A site is a scheme, a host and a port: `https://example.org` covers neither
 `http://example.org` nor `https://accounts.example.org`. Keep a password an
-agent signs in with at the `site` scope:
+agent signs in with at the `site` scope: store it under **Settings →
+Security → Website passwords**, which takes the website's address and shows
+the reference to give the agent, or through the API:
 
 ```json
 {
