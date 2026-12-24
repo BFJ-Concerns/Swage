@@ -1267,19 +1267,47 @@ pub(crate) fn led_elsewhere(path: &Path) -> Option<PathBuf> {
         .filter(|place| place != path)
 }
 
-/// [`led_elsewhere`] for a root of the turn `ctx` serves. The turn's folders
-/// are looked at as it starts; this holds one replaced while it runs. A root
-/// under the data root is the gateway's own, which may itself be reached by a
-/// link, and a context with no gateway behind it leaves the check to its host.
+/// [`led_elsewhere`] for a path that may be a folder Swage made for a session
+/// or a worker. Its path hangs off the data root as that is configured, so a
+/// link at the data root, or at one of Swage's own folders beneath it, is the
+/// operator's: they keep those on another disk. Links are judged from the
+/// folder Swage made downwards, and any other path under the data root is the
+/// gateway's own.
+pub(crate) fn led_elsewhere_under(data_root: &Path, path: &Path) -> Option<PathBuf> {
+    if !path.starts_with(data_root) {
+        return led_elsewhere(path);
+    }
+    let holder = holder_of_a_made_folder(data_root, path)?;
+    let below = path.strip_prefix(&holder).ok()?;
+    let expected = holder.canonicalize().ok()?.join(below);
+    led_elsewhere(&expected)
+}
+
+/// The folder under `data_root` in which Swage made the one that `path` is or
+/// is in: a scope's session folders, or one owner's worktrees.
+fn holder_of_a_made_folder(data_root: &Path, path: &Path) -> Option<PathBuf> {
+    let worktrees = data_root.join(crate::worktree::WORKTREES_DIR);
+    if let Ok(below) = path.strip_prefix(&worktrees) {
+        return Some(worktrees.join(below.components().next()?));
+    }
+    let scratch = data_root.join("scratch");
+    path.ancestors()
+        .skip(1)
+        .filter(|folder| folder.starts_with(&scratch))
+        .filter(|folder| folder.ends_with(crate::turn::SESSION_FOLDERS_DIR))
+        .last()
+        .map(Path::to_path_buf)
+}
+
+/// [`led_elsewhere_under`] for a root of the turn `ctx` serves. The turn's
+/// folders are looked at as it starts; this holds one replaced while it runs.
+/// A context with no gateway behind it leaves the check to its host.
 fn leads_away(ctx: &dyn ToolContext, path: &Path) -> Option<PathBuf> {
     let state = ctx
         .as_any()
         .downcast_ref::<crate::tool_executor::GatewayToolContext>()?
         .app_state()?;
-    if path.starts_with(&state.config_root) {
-        return None;
-    }
-    led_elsewhere(path)
+    led_elsewhere_under(&state.config_root, path)
 }
 
 /// The turn's working folder `path`, or why it is not to be worked in.
@@ -2102,6 +2130,50 @@ mod private_place_tests {
             storage as Arc<dyn swage_storage::Storage>,
         )
         .with_app_state(Some(state))
+    }
+
+    /// The folders Swage makes hang off the data root as that is configured,
+    /// which may itself be a link, or hold one. The file tools work there, and
+    /// follow no link put in place of the folder Swage made.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_swage_made_is_worked_in_through_a_linked_data_root() {
+        for (linked, made) in [
+            ("data", "worker-worktrees/owner/worker-0"),
+            ("data", "scratch/topics/garden/sessions/one"),
+            ("data/scratch", "scratch/general/sessions/one"),
+            ("data/worker-worktrees", "worker-worktrees/owner/worker-0"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path().canonicalize().unwrap();
+            let gateway = workspace_holding_the_data_root(&dir, vec![]);
+            let link = dir.join(linked);
+            for folder in [dir.join("disk"), dir.join("private")] {
+                std::fs::create_dir(folder).unwrap();
+            }
+            std::fs::write(dir.join("private/notes.md"), "private").unwrap();
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(dir.join("disk"), &link).unwrap();
+            let folder = dir.join("data").join(made);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("notes.md"), "own").unwrap();
+            let mut base = swage_tool::context::MockToolContext::new("agent", gateway.session_id());
+            base.working_directory = folder.clone();
+            base.allowed_paths = vec![folder.clone()];
+            let ctx = crate::tool_executor::GatewayToolContext::new(
+                &base,
+                tokio::sync::mpsc::unbounded_channel().0,
+                gateway.storage().clone(),
+            )
+            .with_app_state(gateway.app_state().cloned());
+            resolve_context_path(&ctx, "notes.md")
+                .unwrap_or_else(|error| panic!("{linked} {made}: {error}"));
+
+            std::fs::rename(&folder, dir.join("aside")).unwrap();
+            std::os::unix::fs::symlink(dir.join("private"), &folder).unwrap();
+            let error = resolve_context_path(&ctx, "notes.md").unwrap_err();
+            assert!(error.contains("now leads to"), "{linked} {made}: {error}");
+        }
     }
 
     /// A folder of the turn's that a link replaces while the turn runs opens

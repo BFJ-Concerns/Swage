@@ -390,9 +390,8 @@ pub(crate) async fn reauthorise_session_worker_placement(
                 "cannot resolve worker placement cwd: {error}"
             ))
         })?;
-    // It was recorded with every link in it resolved, so another place now is
-    // one nobody gave the worker.
-    if placement_path != recorded_path {
+    // A link put into it since leads to a place nobody gave the worker.
+    if crate::tool::workspace::led_elsewhere_under(&state.config_root, &recorded_path).is_some() {
         return Err(swage_core::GatewayError::ConfigError(format!(
             "worker placement cwd {} now leads to {}, which the worker was not given",
             recorded_path.display(),

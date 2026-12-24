@@ -33,7 +33,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::tool::workspace::led_elsewhere;
+use crate::tool::workspace::{led_elsewhere, led_elsewhere_under};
 use tokio::sync::{RwLock, RwLockReadGuard, watch};
 
 use super::dispatcher::{
@@ -116,6 +116,15 @@ impl PolicySource {
             &self.agent_config,
             self.session_metadata.as_ref(),
         );
+        // The attachments were looked at as they were read; a placed worker's
+        // directory is the one its session recorded.
+        policy.active_workspace.take_if(|grant| {
+            let place = led_elsewhere_under(&self.state.config_root, &grant.path);
+            if let Some(place) = &place {
+                tracing::warn!(path = %grant.path.display(), place = %place.display(), "the turn's folder now leads somewhere else; it is left out of the sandbox");
+            }
+            place.is_some()
+        });
         let answers =
             crate::question::SessionAnswers::load(&self.state, self.session_id, self.topic_id)
                 .await;
@@ -746,6 +755,59 @@ mod tests {
         std::fs::rename(&aside, &folder).unwrap();
         let policy = sandbox.policy().await.unwrap().unwrap();
         assert!(policy.reach().write_paths.contains(&folder));
+    }
+
+    /// A worker's worktree hangs off the data root as that is configured,
+    /// which may be a link: its commands run in it, until a link replaces the
+    /// worktree itself.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worktree_under_a_linked_data_root_is_the_workers_to_write() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let config = sandboxed_turn_config();
+        let (state, topic_id) = sandboxed_gateway(&root, config.clone(), vec![]).await;
+        let (disk, private) = (root.join("disk"), root.join("private"));
+        std::fs::rename(&state.config_root, &disk).unwrap();
+        std::os::unix::fs::symlink(&disk, &state.config_root).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let made = format!(
+            "{}/{}/worker-0",
+            crate::worktree::WORKTREES_DIR,
+            Uuid::new_v4()
+        );
+        let worktree = state.config_root.join(&made);
+        std::fs::create_dir_all(&worktree).unwrap();
+        let source = PolicySource {
+            credentials: crate::git_credential::CredentialServer::start(
+                state.storage.clone(),
+                None,
+                None,
+                Some(state.config_root.clone()),
+            )
+            .unwrap(),
+            state,
+            config,
+            agent_config: AgentConfig::new("worker")
+                .with_workspace(&worktree, vec![worktree.clone()]),
+            skill_files: Default::default(),
+            session_metadata: Some(serde_json::json!({
+                crate::turn::WORKER_PLACEMENT_CWD_METADATA_KEY: worktree,
+                crate::turn::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY: true,
+            })),
+            topic_id: Some(topic_id),
+            active_workspace_attachment_id: None,
+            session_id: None,
+            turn_id: None,
+        };
+        let sandbox = TurnSandbox::start(source, None).await.unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().write_paths.contains(&disk.join(&made)));
+
+        std::fs::remove_dir(&worktree).unwrap();
+        std::os::unix::fs::symlink(&private, &worktree).unwrap();
+        let error = sandbox.policy().await.err().expect("a refusal").to_string();
+        assert!(error.contains("no current workspace grant"), "{error}");
     }
 
     /// The two rules of this module's header, end to end. The policy's
