@@ -198,12 +198,14 @@ pub(crate) fn provider_overview(provider: &ProviderSettings) -> ProviderOverview
 /// ([`swage_protocol::client::runtime_settings::address_fields`]), by its
 /// origin alone, and a provider's key by `has_credential` alone, as records
 /// and tool listings tell them. So no key reaches a model's context from a
-/// URL's path, user, password or query, or by where the key is kept.
+/// URL's path, user, password or query, or by where the key or a sign-in
+/// is kept.
 pub(crate) fn as_told_to_an_agent(mut settings: SettingsResponse) -> SettingsResponse {
     for provider in settings.providers.values_mut() {
         provider.base_url = provider.base_url.as_deref().and_then(told_base_url);
         provider.api_key_env = None;
         provider.api_key_secret_ref = None;
+        provider.state_dir = None;
     }
     let mut runtime =
         serde_json::to_value(&settings.runtime).expect("the runtime settings serialise");
@@ -829,7 +831,10 @@ pub async fn save_settings(
 /// lock. A runtime section it names is first filled with the section's
 /// running values, so naming one setting of a section keeps the others.
 /// The result is then checked, saved, applied and recorded as a save of the
-/// whole is, attributed to `caller`.
+/// whole is, attributed to `caller`. A change that names something it could
+/// not have changed is refused ([`refuse_what_a_change_cannot_carry`]), so
+/// one that succeeds took whole. Choosing the default model moves the
+/// default provider with it, as choosing it on the Settings page does.
 pub async fn apply_settings_change(
     state: &AppState,
     caller: ConfigChangeCaller<'_>,
@@ -858,8 +863,10 @@ pub async fn apply_settings_change(
     change_settings_adopting(state, caller, &adopting, |document| {
         let mut base = serde_json::to_value(&*document)
             .map_err(|error| ApiError::validation(error.to_string()))?;
-        let running = serde_json::to_value(state.active_config().runtime)
+        let config = state.active_config();
+        let running = serde_json::to_value(&config.runtime)
             .map_err(|error| ApiError::validation(error.to_string()))?;
+        refuse_what_a_change_cannot_carry(&config, &base, &running, &change)?;
         let general = swage_protocol::client::runtime_settings::general_save_fields();
         for section in &named {
             if let Some(fields) = general.get(section) {
@@ -874,21 +881,204 @@ pub async fn apply_settings_change(
                 base[section.as_str()] = Value::Object(values);
             }
         }
+        let mut changed = base.clone();
+        merge_patch(&mut changed, Value::Object(change.clone()));
         if made_by == ChangeMadeBy::Agent {
-            refuse_what_an_agent_may_not_reach(&base, &change)?;
+            refuse_what_an_agent_may_not_reach(&base, &changed, &change)?;
         }
-        merge_patch(&mut base, Value::Object(change));
-        *document = serde_json::from_value(base).map_err(|error| {
+        *document = serde_json::from_value(changed).map_err(|error| {
             ApiError::validation(format!(
                 "The change does not fit the Settings document: {error}."
             ))
         })?;
+        clear_what_a_save_would_keep(document, &change)?;
+        settle_the_named_default(document, &change)?;
         Ok(SettingsEdit {
             action: "change_settings",
             summary: format!("changed {}", named.join(", ")),
         })
     })
     .await
+}
+
+/// What a model entry of the Settings document tells of the provider's
+/// listing. The gateway writes these, and a save ignores them.
+const LISTING_REPORTS: [&str; 3] = ["listed", "missing_from_listing", "from_listing"];
+
+/// Refuse a change that names something laying it over the document would
+/// not change: a name the document has no place for, such as a misspelt
+/// setting or one the reading only reports; what a model's listing says of
+/// it; and `null` for what is not there to remove.
+fn refuse_what_a_change_cannot_carry(
+    config: &swage_config::ResolvedConfig,
+    document: &Value,
+    running: &Value,
+    change: &serde_json::Map<String, Value>,
+) -> Result<(), ApiError> {
+    let refuse = |message: String| Err(ApiError::validation(message));
+    if let Some(path) = swage_protocol::client::settings_change::name_without_a_setting(change) {
+        let named = path.join(".");
+        let saved_by_security = path[0] == "sandbox"
+            || path
+                .iter()
+                .try_fold(running, |level, part| level.get(part.as_str()))
+                .is_some();
+        return refuse(if saved_by_security {
+            format!(
+                "`{named}` is one of the security settings, which are read and changed as \
+                 those and not with these settings."
+            )
+        } else {
+            format!(
+                "`{named}` is not a setting a change can name. Name each setting under its \
+                 section, as get_settings shows it; what that reading only reports, such as \
+                 `has_credential`, cannot be set."
+            )
+        });
+    }
+    if change.contains_key("model_baseline") {
+        return refuse(
+            "`model_baseline` belongs to a save of the whole document. A change names only what \
+             it changes."
+                .to_owned(),
+        );
+    }
+    for (section, value) in change {
+        if value.is_null() && running.get(section).is_some() {
+            return refuse(format!(
+                "`{section}` is a whole section, which `null` cannot remove. Name the settings \
+                 in it to change."
+            ));
+        }
+    }
+    for (map, entry) in [
+        ("providers", "provider"),
+        ("models", "model"),
+        ("generation_presets", "generation preset"),
+    ] {
+        for (id, value) in change
+            .get(map)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let held = document[map].get(id);
+            if value.is_null() && held.is_none() {
+                return refuse(format!("There is no {entry} '{id}' in `{map}` to remove."));
+            }
+            if map != "models" {
+                continue;
+            }
+            if value.is_null()
+                && config
+                    .models
+                    .every_row()
+                    .any(|(key, row)| key == id && row.from_listing)
+            {
+                return refuse(format!(
+                    "Model '{id}' is offered by its provider's listing and has nothing of its \
+                     own to remove. Set its `offered` to false to stop offering it."
+                ));
+            }
+            // What the entry already holds may be named again, as a row
+            // copied from a reading names it.
+            if let Some(field) = LISTING_REPORTS.into_iter().find(|field| {
+                value.get(*field).is_some_and(|given| {
+                    held.and_then(|held| held.get(*field))
+                        .map_or_else(|| !says_nothing(given), |held| held != given)
+                })
+            }) {
+                return refuse(format!(
+                    "`models.{id}.{field}` is read from the provider's model listing and cannot \
+                     be set. What the model can do is set in its `capabilities`, and whether it \
+                     is offered by `offered`."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `value` is what a field left out reads as.
+fn says_nothing(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => true,
+        Value::Object(fields) => fields.is_empty(),
+        Value::Array(entries) => entries.is_empty(),
+        _ => false,
+    }
+}
+
+/// Clear each setting `change` gives `null` that a save takes the absence
+/// of as leaving it be: the Light work model, and a provider's
+/// plaintext-credential policy, which returns to its default.
+fn clear_what_a_save_would_keep(
+    document: &mut SaveSettingsRequest,
+    change: &serde_json::Map<String, Value>,
+) -> Result<(), ApiError> {
+    if change.get("light_model").is_some_and(Value::is_null) {
+        document.light_model = Some(String::new());
+    }
+    for (id, provider) in change
+        .get("providers")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        if provider
+            .get("plaintext_credentials")
+            .is_some_and(Value::is_null)
+            && let Some(provider) = document.providers.get_mut(id)
+        {
+            provider.plaintext_credentials = Some(try_wire_from_config(
+                swage_config::PlaintextCredentialPolicy::default(),
+            )?);
+        }
+    }
+    Ok(())
+}
+
+/// Finish the choice of a default model that `change` names, as the
+/// Settings page does when the person picks one: it is a choice, though it
+/// names the model Swage had chosen, and the default provider is the one
+/// serving it.
+fn settle_the_named_default(
+    document: &mut SaveSettingsRequest,
+    change: &serde_json::Map<String, Value>,
+) -> Result<(), ApiError> {
+    let Some(named) = change
+        .get("default_model")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+    else {
+        return Ok(());
+    };
+    if !change.contains_key("default_model_automatic") {
+        document.default_model_automatic = false;
+    }
+    if document.default_model_automatic {
+        return Ok(());
+    }
+    // A name no row has is refused where the save is validated.
+    let Some(serving) = document.models.get(named).or_else(|| {
+        document
+            .models
+            .values()
+            .find(|model| model.aliases.iter().any(|alias| alias == named))
+    }) else {
+        return Ok(());
+    };
+    if let Some(provider) = change.get("default_provider").and_then(Value::as_str)
+        && provider != serving.provider_id
+    {
+        return Err(ApiError::validation(format!(
+            "`default_model` '{named}' is served by provider '{}', and `default_provider` names \
+             '{provider}'. Name `default_model` alone: the default provider follows it.",
+            serving.provider_id
+        )));
+    }
+    document.default_provider.clone_from(&serving.provider_id);
+    Ok(())
 }
 
 /// Who asked for a settings change, which bounds the credentials it may
@@ -917,21 +1107,27 @@ const KEY_TRANSPORT_FIELDS: [&str; 4] =
 /// browser may reach past the private-address checks
 /// ([`swage_protocol::client::runtime_settings::host_reach_fields`]), or a
 /// credential the agent was never given sent wherever it chooses.
+///
+/// `changed` is `document` with `change` laid over it. A setting of the
+/// first kind is judged by whether the two hold different values for it, so
+/// clearing what the person chose is refused as setting it is, whether the
+/// change names the setting or a section holding it.
 fn refuse_what_an_agent_may_not_reach(
     document: &Value,
+    changed: &Value,
     change: &serde_json::Map<String, Value>,
 ) -> Result<(), ApiError> {
     for path in swage_protocol::client::runtime_settings::host_reach_fields() {
-        let (field, sections) = path.split_last().expect("a setting has a name");
-        let given = sections
-            .iter()
-            .try_fold(change, |level, section| level.get(section)?.as_object())
-            .and_then(|section| section.get(field))
-            .is_some_and(|value| !value.is_null());
-        if given {
+        let held_in = |document: &Value| {
+            path.iter()
+                .try_fold(document, |level, part| level.get(part.as_str()))
+                .filter(|value| !says_nothing(value))
+                .cloned()
+        };
+        if held_in(document) != held_in(changed) {
             return Err(ApiError::validation(format!(
-                "An agent cannot set `{}`: it lets the gateway act on its own host past what \
-                 holds a turn back. Ask the person to set it on the Settings page.",
+                "An agent cannot change `{}`: it lets the gateway act on its own host past what \
+                 holds a turn back. The person sets it in the gateway's `config.toml`.",
                 path.join(".")
             )));
         }
@@ -962,10 +1158,15 @@ fn refuse_credentials_an_agent_does_not_hold(
             .into_iter()
             .find(|field| given(field))
         {
+            let the_person = if field == "api_key_secret_ref" {
+                "ask the person to choose the stored secret on the Providers page"
+            } else {
+                "ask the person to set it in the gateway's `config.toml`"
+            };
             return Err(ApiError::validation(format!(
                 "An agent cannot set `{field}` on provider '{id}': it names a credential or a \
                  program this install already holds. Give the provider's key itself as \
-                 `api_key`, or ask the person to set `{field}` on the Providers page."
+                 `api_key`, or {the_person}."
             )));
         }
         let held = &document["providers"][id.as_str()];

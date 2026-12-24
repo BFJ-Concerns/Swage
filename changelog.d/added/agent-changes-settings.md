@@ -7,8 +7,10 @@
   is. It reads a provider's or the search backend's address by its origin
   alone and a provider's key only as whether there is one. It cannot
   attach a key the install already holds to a provider, change where or
-  how a provider holding one sends it, choose the Python interpreter or
-  browser the gateway runs, or add hosts its browser may reach. It points a
+  how a provider holding one sends it, choose or clear the Python
+  interpreter or browser the gateway runs or the hosts its browser may
+  reach. A change naming something that is not a setting is refused, and
+  choosing a default model makes its provider the default too. It points a
   provider or web search only at a public address or one the person has
   already given a provider or web search, and every later call to an
   address an agent set reaches only a public address, or the host and

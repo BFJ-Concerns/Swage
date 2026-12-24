@@ -894,6 +894,7 @@ async fn an_agent_reads_an_address_by_its_origin_and_a_key_by_whether_there_is_o
                 "protocol": "openai",
                 "base_url": "https://fixture-user:fixture-password@provider.example/v1?token=fixture-token",
                 "api_key_env": "SWAGE_TEST_PROVIDER_KEY",
+                "state_dir": "/fixture-home/sign-ins",
             }},
             "tools": {"search": {
                 "provider_type": "searxng",
@@ -934,6 +935,7 @@ async fn an_agent_reads_an_address_by_its_origin_and_a_key_by_whether_there_is_o
             "fixture-token",
             "/v1",
             "SWAGE_TEST_PROVIDER_KEY",
+            "sign-ins",
             "search-password",
             "search-token",
             "/searx",
@@ -1017,6 +1019,29 @@ async fn a_settings_change_the_document_cannot_hold_is_refused_and_changes_nothi
             "archive_after_days",
         ),
         (json!({}), "names no setting"),
+        (json!({"sesions": {"archive_after_days": 30}}), "`sesions`"),
+        (
+            json!({"sessions": {"archive_after_days": 30}, "providers": {"local": {
+                "base_ur": "http://127.0.0.1:65535/v2",
+            }}}),
+            "`providers.local.base_ur`",
+        ),
+        (
+            json!({"models": {"local:fast": {"context_windows": 9000}}}),
+            "`models.local:fast.context_windows`",
+        ),
+        (
+            json!({"models": {"local:fast": {"listed": {"context_window": 9000}}}}),
+            "`models.local:fast.listed`",
+        ),
+        (json!({"restart_required": false}), "`restart_required`"),
+        (json!({"sessions": null}), "`sessions`"),
+        (json!({"providers": {"gone": null}}), "'gone'"),
+        (json!({"generation_presets": {"gone": null}}), "'gone'"),
+        (
+            json!({"default_model": "local:fast", "default_provider": "other"}),
+            "served by provider 'local'",
+        ),
     ] {
         let error = tool
             .execute(
@@ -1033,6 +1058,119 @@ async fn a_settings_change_the_document_cannot_hold_is_refused_and_changes_nothi
     }
     assert!(changes_by(&state, "settings").await.is_empty());
     assert_eq!(state.active_config().runtime.sessions.archive_after_days, 7);
+}
+
+/// What the Settings page does beside saving a choice, an agent's change
+/// does too: the default provider follows the default model, and `null`
+/// clears a setting whose absence from a save would keep it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_does_what_the_same_change_on_the_page_does() {
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let change = |change: Value| {
+        tool.execute(
+            json!({"operation": "change_settings", "body": {"change": change}}),
+            &context,
+        )
+    };
+
+    let chosen = change(json!({
+        "providers": {"second": {
+            "protocol": "openai",
+            "base_url": "http://127.0.0.1:65535/second",
+            "plaintext_credentials": "refuse",
+        }},
+        "models": {"second:deep": {
+            "provider_id": "second", "model_id": "deep-wire", "aliases": ["deep"],
+        }},
+        "default_model": "second:deep",
+        "light_model": "local:fast",
+    }))
+    .await
+    .expect("a second provider whose model is the default");
+    assert_eq!(chosen["default_model"], "second:deep");
+    assert_eq!(chosen["default_provider"], "second");
+    assert_eq!(chosen["default_model_automatic"], false);
+    assert_eq!(chosen["light_model"], "local:fast");
+    assert_eq!(
+        chosen["providers"]["second"]["plaintext_credentials"],
+        "refuse"
+    );
+
+    // An entry copied whole from the reading, its listing's reports and
+    // all, is taken where it changes nothing of them.
+    let mut row = chosen["models"]["second:deep"].clone();
+    row["context_window"] = json!(9000);
+    let cleared = change(json!({
+        "models": {"second:deep": row},
+        "light_model": null,
+        "providers": {"second": {"plaintext_credentials": null}},
+    }))
+    .await
+    .expect("settings cleared");
+    assert_eq!(cleared["models"]["second:deep"]["context_window"], 9000);
+    assert_eq!(cleared["light_model"], "");
+    assert_eq!(
+        cleared["providers"]["second"]["plaintext_credentials"],
+        "warn"
+    );
+    assert_eq!(cleared["default_provider"], "second");
+}
+
+/// Clearing what the person chose of the gateway's own host is theirs, as
+/// setting it is, and naming it as it stands changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_clear_what_the_person_lets_the_gateway_reach_on_its_host() {
+    let (state, session_id, _home) = configured_state().await;
+    crate::settings::apply_settings_change(
+        &state,
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        crate::settings::ChangeMadeBy::Person,
+        json!({"tools": {
+            "python_execute": {"runtime_path": "/opt/python"},
+            "browser": {"binary_path": "/opt/browser", "allow_hosts": ["printer.home"]},
+        }})
+        .as_object()
+        .unwrap()
+        .clone(),
+    )
+    .await
+    .expect("the person's choices");
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let change = |change: Value| {
+        tool.execute(
+            json!({"operation": "change_settings", "body": {"change": {"tools": change}}}),
+            &context,
+        )
+    };
+    for (cleared, says) in [
+        (
+            json!({"python_execute": {"runtime_path": null}}),
+            "`tools.python_execute.runtime_path`",
+        ),
+        (
+            json!({"browser": {"binary_path": null}}),
+            "`tools.browser.binary_path`",
+        ),
+        (
+            json!({"browser": {"allow_hosts": []}}),
+            "`tools.browser.allow_hosts`",
+        ),
+        (json!({"browser": null}), "`tools.browser.allow_hosts`"),
+    ] {
+        let error = change(cleared).await.expect_err("refused");
+        assert!(error.to_string().contains(says), "{error}");
+    }
+
+    change(json!({"browser": {"binary_path": "/opt/browser", "page_idle_secs": 60}}))
+        .await
+        .expect("a change that leaves them as they stand");
+    let browser = state.active_config().runtime.tools.browser;
+    assert_eq!(browser.page_idle_secs, 60);
+    assert_eq!(browser.binary_path.as_deref(), Some("/opt/browser"));
+    assert_eq!(browser.allow_hosts, ["printer.home"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
