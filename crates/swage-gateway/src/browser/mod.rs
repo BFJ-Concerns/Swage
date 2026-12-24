@@ -7,6 +7,7 @@
 mod devtools_pipe;
 pub(crate) mod lifecycle;
 mod own_address;
+pub(crate) mod person;
 mod render;
 mod session_pages;
 
@@ -270,6 +271,9 @@ struct SiteGate {
     /// still waits on that navigation and holds the page's next one behind
     /// it until the next call releases it.
     unfinished_navigation: bool,
+    /// The person has the page: they open what they choose, and only the
+    /// gateway's own address stays shut to it.
+    with_person: bool,
     /// The document a running action acts on. While one runs, child-frame
     /// document requests meet the same site checks as top-level ones, so a
     /// form posting into a frame cannot reach a site the session has not
@@ -687,6 +691,8 @@ pub struct BrowserHost {
     registered_secrets: RegisteredSecretValues,
     /// The gateway's port, which every page is refused on this machine.
     own_port: OwnPort,
+    /// The pages the person is using themselves.
+    with_person: Mutex<person::PersonPages>,
 }
 
 /// Process selection and page reservation change together under this lock.
@@ -781,6 +787,7 @@ impl BrowserHost {
             sites: Arc::new(std::sync::Mutex::new(HashMap::new())),
             registered_secrets,
             own_port,
+            with_person: Mutex::default(),
         })
     }
 
@@ -2535,15 +2542,16 @@ impl Hop {
             return Some(stopped);
         }
         let host = parsed.host_str()?.to_ascii_lowercase();
-        if self
-            .gate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .configured
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&host))
         {
-            return None;
+            let gate = self.gate.lock().unwrap_or_else(|error| error.into_inner());
+            if gate.with_person
+                || gate
+                    .configured
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(&host))
+            {
+                return None;
+            }
         }
         let stopped = |refusal| {
             Some(StoppedNavigation {
@@ -2920,6 +2928,7 @@ async fn spawn_browser(
         })?;
     tighten_profile_permissions(&profile).await?;
     fetch_nothing_ahead(&profile).await?;
+    forget_open_tabs(&profile).await?;
 
     let mut command = chromium_command(&binary, &profile, no_sandbox);
     command.stderr(Stdio::piped());
@@ -3024,6 +3033,10 @@ pub fn chromium_command(
         .arg("--force-renderer-accessibility")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
+        // Many sites keep a sign-in in a cookie that lasts for the browser's
+        // session, which Chromium drops as it starts unless it is carrying on
+        // from where it left off.
+        .arg("--restore-last-session")
         .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -3233,6 +3246,26 @@ async fn fetch_nothing_ahead(profile: &std::path::Path) -> Result<(), ToolError>
             path.display()
         ),
     })
+}
+
+/// Delete the record of the tabs that were open when the browser last ran.
+/// It starts as one carrying on from where it left off
+/// (`chromium_command`), for the sake of its cookies, and would otherwise
+/// open those tabs again: pages of nobody's, loaded with no hold on them.
+async fn forget_open_tabs(profile: &std::path::Path) -> Result<(), ToolError> {
+    let tabs = profile.join("Default").join("Sessions");
+    match tokio::fs::remove_dir_all(&tabs).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(ToolError::ExecutionFailed {
+                name: "browser".to_string(),
+                message: format!(
+                    "failed to clear the browser's last open tabs at '{}': {error}",
+                    tabs.display()
+                ),
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 async fn resolve_object(
@@ -3691,6 +3724,33 @@ pub(crate) mod tests {
             assert!(!request.reported_url.contains("184.216"));
             request.answer(Ok(()));
             assert!(hop.await.is_none());
+        }
+
+        /// The person opens what they choose, with nobody asked, and never
+        /// the gateway.
+        #[tokio::test]
+        async fn the_person_opens_any_site_but_the_gateways_own_address() {
+            let root = tempfile::tempdir().unwrap();
+            let browser = host(root.path());
+            browser.own_port.serve(4917);
+            let decider = Hop {
+                gate: Arc::new(std::sync::Mutex::new(SiteGate {
+                    with_person: true,
+                    ..Default::default()
+                })),
+                session_id: "session".into(),
+                authorities: Arc::clone(&browser.sites),
+                registered_secrets: browser.registered_secrets.clone(),
+                own_port: browser.own_port.clone(),
+            };
+            assert!(decider.decide(PAGE).await.is_none());
+            assert!(decider.decide("http://192.168.1.1/").await.is_none());
+            assert!(
+                decider
+                    .decide("http://127.0.0.1:4917/settings")
+                    .await
+                    .is_some()
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4251,6 +4311,21 @@ pub(crate) mod tests {
             kept(),
             serde_json::json!({"net": {"a": 1, "network_prediction_options": 2}, "b": [2]})
         );
+    }
+
+    #[tokio::test]
+    async fn the_tabs_last_open_are_forgotten_and_the_cookies_kept() {
+        let profile = tempfile::tempdir().unwrap();
+        super::forget_open_tabs(profile.path()).await.unwrap();
+
+        let tabs = profile.path().join("Default/Sessions");
+        let cookies = profile.path().join("Default/Cookies");
+        std::fs::create_dir_all(&tabs).unwrap();
+        std::fs::write(tabs.join("Session_1"), "tabs").unwrap();
+        std::fs::write(&cookies, "cookies").unwrap();
+        super::forget_open_tabs(profile.path()).await.unwrap();
+        assert!(!tabs.exists());
+        assert!(cookies.exists());
     }
 
     #[tokio::test]

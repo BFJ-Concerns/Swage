@@ -1,0 +1,178 @@
+//! Pages of the browser the person uses themselves (`/api/browser-pages`):
+//! taking one, seeing it, acting on it and handing it back.
+//!
+//! What a page shows and what is typed on it pass through here and stay
+//! nowhere: no answer is kept by a cache, and an input goes in a request's
+//! body, never in an address.
+
+use axum::extract::{Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use swage_protocol::client::browser_page::{
+    BrowserPageInputRequest, BrowserPageListResponse, BrowserPageSummary, BrowserPageViewQuery,
+    CloseBrowserPageRequest, OpenBrowserPageRequest,
+};
+use swage_protocol::client::error::ErrorCode;
+use swage_protocol::client::question::{AnswerScope, QuestionSubject};
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::browser::BrowserHost;
+use crate::browser::person::{PersonPageError, Taken, record_closed, record_taken};
+use crate::error::{ApiError, Json, Path};
+use crate::stand_in::to_its_end;
+use crate::state::AppState;
+
+impl From<PersonPageError> for ApiError {
+    fn from(error: PersonPageError) -> Self {
+        let code = match &error {
+            PersonPageError::Closed | PersonPageError::BrowserStopped => ErrorCode::NotFound,
+            PersonPageError::NothingOpen | PersonPageError::Refused(_) => {
+                ErrorCode::ValidationError
+            }
+            PersonPageError::AgentBusy => ErrorCode::Conflict,
+            PersonPageError::NotStarted(_) => ErrorCode::RuntimeError,
+        };
+        ApiError::new(code, error.to_string())
+    }
+}
+
+async fn browser(state: &AppState) -> Result<std::sync::Arc<BrowserHost>, ApiError> {
+    state
+        .browser_runtime
+        .host()
+        .await
+        .ok_or_else(|| ApiError::conflict("Swage is stopping.".into()))
+}
+
+/// `GET /api/browser-pages` — the pages the person has open.
+pub async fn list_browser_pages(
+    State(state): State<AppState>,
+) -> Result<Json<BrowserPageListResponse>, ApiError> {
+    Ok(Json(BrowserPageListResponse {
+        pages: browser(&state).await?.person_pages().await,
+    }))
+}
+
+/// `POST /api/browser-pages` — show the person a page.
+pub async fn open_browser_page(
+    State(state): State<AppState>,
+    Json(request): Json<OpenBrowserPageRequest>,
+) -> Result<Json<BrowserPageSummary>, ApiError> {
+    if let Some(session_id) = request.session_id {
+        state
+            .storage
+            .get_session(session_id)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+            .ok_or_else(|| ApiError::not_found("session", session_id))?;
+    }
+    // A page taken for a client that has gone away is still the person's to
+    // come back to, so it is taken whole.
+    to_its_end(async move {
+        let (page, taken) = browser(&state)
+            .await?
+            .show_to_person(request.session_id, request.address.as_deref())
+            .await?;
+        if taken == Taken::Now {
+            record_taken(state.storage.as_ref(), &page).await;
+        }
+        Ok(Json(page.summary()))
+    })
+    .await
+}
+
+/// `GET /api/browser-pages/{id}/view` — what a page shows, once that is not
+/// what the caller has.
+pub async fn view_browser_page(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<BrowserPageViewQuery>,
+) -> Result<Response, ApiError> {
+    let page = browser(&state).await?.person_page(id).await?;
+    let view = tokio::select! {
+        view = page.view(query.seen.as_deref()) => view?,
+        // Shutdown waits for the requests it is answering.
+        () = state.shutdown_signal.cancelled() => {
+            return Err(PersonPageError::BrowserStopped.into());
+        }
+    };
+    let mut response = Json(view).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+/// `POST /api/browser-pages/{id}/input` — what the person does on a page.
+pub async fn use_browser_page(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<BrowserPageInputRequest>,
+) -> Result<StatusCode, ApiError> {
+    browser(&state)
+        .await?
+        .person_page(id)
+        .await?
+        .act(request.inputs)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/browser-pages/{id}/close` — the person is done with a page. An
+/// agent that asked them to use it hears whether they did what it asked.
+pub async fn close_browser_page(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<CloseBrowserPageRequest>,
+) -> Result<StatusCode, ApiError> {
+    to_its_end(async move {
+        let closed = browser(&state)
+            .await?
+            .close_person_page(id, request.finished)
+            .await?;
+        record_closed(state.storage.as_ref(), &closed).await;
+        // The page is back where the agent finds it before the agent goes on.
+        if let Some(session_id) = closed.session_id {
+            answer_the_agent(&state, session_id, request.finished).await;
+        }
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+/// Answer the question in which `session_id`'s agent asked the person to use
+/// its page, where one is waiting. The page is closed whatever comes of this,
+/// so a question that cannot be answered here is left on the conversation,
+/// where the person can still answer it.
+async fn answer_the_agent(state: &AppState, session_id: Uuid, finished: bool) {
+    let pending = match state.storage.list_all_pending().await {
+        Ok(pending) => pending,
+        Err(error) => {
+            warn!(%error, "the waiting questions could not be read");
+            return;
+        }
+    };
+    let asked = pending.into_iter().filter(|question| {
+        matches!(question.subject, QuestionSubject::SignIn { session_id: asker, .. } if asker == session_id)
+    });
+    for question in asked {
+        let decision = swage_agent::ApprovalDecision {
+            decision: if finished {
+                swage_agent::approval::ApprovalDecisionValue::Approved
+            } else {
+                swage_agent::approval::ApprovalDecisionValue::Rejected
+            },
+            scope: AnswerScope::Once,
+            reason: None,
+        };
+        if let Err(error) =
+            crate::approval_scope::decide_approval(state, &question, decision, &[]).await
+        {
+            warn!(%error, "the agent could not be told that the person is done with its page");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

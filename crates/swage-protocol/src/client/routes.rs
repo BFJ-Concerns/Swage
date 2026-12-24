@@ -25,6 +25,10 @@ use crate::hosting::{
 
 use super::{
     access::{AccessStatusResponse, PairClientRequest, PairClientResponse, PairingCodeResponse},
+    browser_page::{
+        BrowserPageInputRequest, BrowserPageListResponse, BrowserPageSummary, BrowserPageView,
+        BrowserPageViewQuery, CloseBrowserPageRequest, OpenBrowserPageRequest,
+    },
     channel::{
         ChannelLinkCodeListResponse, ChannelLinkCodeResponse, ChannelLinkListResponse,
         CreateChannelLinkCodeRequest,
@@ -2338,6 +2342,91 @@ pub fn routes() -> Vec<Route> {
             request_optional: false,
 
             request: None,
+            response: Response {
+                status: 204,
+                body: None,
+            },
+        },
+        Route {
+            operation_id: "list_browser_pages",
+            method: Method::Get,
+            path: "/api/browser-pages",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "List the pages of the browser the person has open.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<BrowserPageListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "open_browser_page",
+            method: Method::Post,
+            path: "/api/browser-pages",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Show the person a page of the browser to use themselves: the one a conversation's \
+                agent has open, or one at an address. The agent is kept from it until it is closed.",
+            request_optional: false,
+
+            request: schema::<OpenBrowserPageRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<BrowserPageSummary>(),
+            },
+        },
+        Route {
+            operation_id: "view_browser_page",
+            method: Method::Get,
+            path: "/api/browser-pages/{id}/view",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: ordered_query_parameters::<BrowserPageViewQuery>(&["seen"]),
+            summary: "Read what a page the person has open shows. With `seen`, wait for it to change.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<BrowserPageView>(),
+            },
+        },
+        Route {
+            operation_id: "use_browser_page",
+            method: Method::Post,
+            path: "/api/browser-pages/{id}/input",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Click, type and move about on a page the person has open.",
+            request_optional: false,
+
+            request: schema::<BrowserPageInputRequest>(),
+            response: Response {
+                status: 204,
+                body: None,
+            },
+        },
+        Route {
+            operation_id: "close_browser_page",
+            method: Method::Post,
+            path: "/api/browser-pages/{id}/close",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Finish with a page: hand it back to the conversation's agent, or close it undone.",
+            request_optional: false,
+
+            request: schema::<CloseBrowserPageRequest>(),
             response: Response {
                 status: 204,
                 body: None,

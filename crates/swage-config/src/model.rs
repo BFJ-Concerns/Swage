@@ -2732,7 +2732,8 @@ timeout_policy = "reject"
             cfg.bundles.get("browsing").expect("browsing bundle"),
             &vec![
                 "browser_navigate".to_string(),
-                "browser_snapshot".to_string()
+                "browser_snapshot".to_string(),
+                "browser_hand_over".to_string()
             ]
         );
         assert_eq!(

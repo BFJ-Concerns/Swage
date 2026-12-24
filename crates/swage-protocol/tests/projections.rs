@@ -101,6 +101,16 @@ fn typescript_bindings_are_regenerated() {
     client::host::HostSandboxResponse::export_all(&cfg).expect("export host sandbox");
     client::question::RememberedAnswerListResponse::export_all(&cfg)
         .expect("export remembered answers");
+    client::browser_page::BrowserPageListResponse::export_all(&cfg).expect("export browser pages");
+    client::browser_page::OpenBrowserPageRequest::export_all(&cfg)
+        .expect("export opening a browser page");
+    client::browser_page::BrowserPageViewQuery::export_all(&cfg)
+        .expect("export browser page view query");
+    client::browser_page::BrowserPageView::export_all(&cfg).expect("export browser page view");
+    client::browser_page::BrowserPageInputRequest::export_all(&cfg)
+        .expect("export browser page input");
+    client::browser_page::CloseBrowserPageRequest::export_all(&cfg)
+        .expect("export closing a browser page");
     client::permission::SwitchPermissionPresetRequest::export_all(&cfg)
         .expect("export preset switch");
     client::permission::PermissionPresetResponse::export_all(&cfg).expect("export preset");

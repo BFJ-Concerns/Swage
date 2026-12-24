@@ -16,6 +16,7 @@ pub mod agent_definitions;
 pub mod agent_messages;
 pub mod approvals;
 pub mod attachments;
+pub mod browser_pages;
 pub mod channels;
 pub mod conversations;
 pub mod devices;

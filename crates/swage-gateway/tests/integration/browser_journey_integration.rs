@@ -2561,6 +2561,349 @@ async fn real_browser_drives_fixture_and_persists_profile() {
     relaunched.shutdown().await;
 }
 
+/// An agent that meets a sign-in asks the person to do it. They sign in
+/// through the web client's routes, code and all, while the agent is kept
+/// from the page, and it goes on from the page they hand back. Nothing they
+/// typed reaches a model or a record, and the site knows them after the
+/// browser and the gateway have both been started again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_signs_in_for_an_agent_and_the_site_stays_signed_in() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let site = SignInSite::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
+    let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
+    let (finish, finish_round) = tokio::sync::mpsc::channel(4);
+    let provider = ChannelProvider::new(
+        "browser-channel-model",
+        vec![navigate_round, hand_over_round, finish_round],
+    );
+    let (router, addr, host) = start_browser_tool_server(
+        temp.path(),
+        provider,
+        browser.clone(),
+        Arc::clone(&storage),
+    )
+    .await;
+    let (_, body) = http(&router, "POST", "/api/conversations").await;
+    let conversation = body["id"].as_str().expect("conversation id").to_owned();
+    let (mut ws_write, mut ws_read) = connect_ws(addr, &conversation).await;
+    ws_send(
+        &mut ws_write,
+        json!({"type": "subscribe", "channels": ["tools"]}),
+    )
+    .await;
+    ws_send(
+        &mut ws_write,
+        json!({"type": "send_message", "content": "Read my account"}),
+    )
+    .await;
+    for (round, call_id, name, arguments) in [
+        (
+            navigate,
+            "open-account",
+            "browser_navigate",
+            json!({"url": site.url("/account")}),
+        ),
+        (
+            hand_over,
+            "ask-person",
+            "browser_hand_over",
+            json!({"reason": "The site asks you to sign in."}),
+        ),
+    ] {
+        for chunk in [
+            StreamChunk::ToolUse {
+                call_id: call_id.into(),
+                name: name.into(),
+                arguments,
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ] {
+            round.send(chunk).await.expect("send the agent's call");
+        }
+    }
+
+    let question = ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
+    assert_eq!(
+        question["subject"],
+        json!({
+            "kind": "sign_in",
+            "site": site.url(""),
+            "session_id": conversation,
+        })
+    );
+    assert!(
+        question["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("The site asks you to sign in."),
+        "{question}"
+    );
+
+    let (status, page) = send_json(
+        &router,
+        "/api/browser-pages",
+        json!({"session_id": conversation}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["site"], site.url(""));
+    let page = page["id"].as_str().expect("page id").to_owned();
+
+    // The person has it, so no call of the agent's sees it.
+    let agent = BrowserTurn::new(host.clone(), conversation.clone(), &browser);
+    let kept_out = agent.snapshot().await.expect_err("the person has the page");
+    assert!(
+        matches!(kept_out, swage_core::ToolError::BeforeExecution { .. }),
+        "{kept_out}"
+    );
+
+    // From the keyboard alone: a field, Tab to the next, Enter to send.
+    let form = view_until(&router, &page, |view| {
+        part(view, "field", "Password").is_some()
+    })
+    .await;
+    assert!(form["picture"]["jpeg_base64"].is_string(), "{form}");
+    let password = part(&form, "field", "Password").unwrap();
+    assert_eq!(password["secret"], true, "{password}");
+    assert_eq!(password["autocomplete"], "current-password", "{password}");
+    act(
+        &router,
+        &page,
+        json!([
+            {"kind": "fill", "reference": reference(&form, "field", "Email"), "text": "ada@example.org"},
+            {"kind": "key", "key": "Tab"},
+            {"kind": "text", "text": SITE_PASSWORD},
+        ]),
+    )
+    .await;
+    let typed = view_until(&router, &page, |view| {
+        part(view, "field", "Password").is_some_and(|field| field["filled"] == true)
+    })
+    .await;
+    assert!(
+        part(&typed, "field", "Password").unwrap()["value"].is_null(),
+        "a field that hides what is typed tells it to nobody"
+    );
+    act(&router, &page, json!([{"kind": "key", "key": "Enter"}])).await;
+
+    // The second step: a wrong code is told as the page tells it.
+    let second = view_until(&router, &page, |view| part(view, "field", "Code").is_some()).await;
+    let code = part(&second, "field", "Code").unwrap();
+    assert_eq!(code["autocomplete"], "one-time-code", "{code}");
+    assert_eq!(code["input_mode"], "numeric", "{code}");
+    act(
+        &router,
+        &page,
+        json!([
+            {"kind": "fill", "reference": code["reference"], "text": "000000"},
+            {"kind": "press", "reference": reference(&second, "button", "Continue")},
+        ]),
+    )
+    .await;
+    let wrong = view_until(&router, &page, |view| {
+        parts(view).any(|part| part["kind"] == "alert")
+    })
+    .await;
+    assert!(
+        parts(&wrong).any(|part| part["text"] == "That code is wrong."),
+        "{}",
+        wrong["parts"]
+    );
+    // With a pointer: the button is where the page's style puts it.
+    act(
+        &router,
+        &page,
+        json!([
+            {"kind": "fill", "reference": reference(&wrong, "field", "Code"), "text": SITE_CODE},
+            {"kind": "pointer", "phase": "down", "x": 60.0, "y": 20.0},
+            {"kind": "pointer", "phase": "up", "x": 60.0, "y": 20.0},
+        ]),
+    )
+    .await;
+    view_until(&router, &page, |view| {
+        part(view, "heading", "Signed in as Ada").is_some()
+    })
+    .await;
+
+    let (status, body) = send_json(
+        &router,
+        &format!("/api/browser-pages/{page}/close"),
+        json!({"finished": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let handed_back = ws_recv_until(&mut ws_read, |event| {
+        event["type"] == "tool_end" && event["call_id"] == "ask-person"
+    })
+    .await;
+    assert_eq!(handed_back["status"], "success", "{handed_back}");
+    let output = handed_back["result"]["output"].as_str().unwrap();
+    assert!(output.contains("Signed in as Ada"), "{output}");
+    // The page repeats the password, as a careless site might.
+    assert!(output.contains("Your password is"), "{output}");
+    assert_nothing_typed("the page the agent has back", &handed_back.to_string());
+    agent
+        .snapshot()
+        .await
+        .expect("the agent has the page again");
+
+    finish
+        .send(StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        })
+        .await
+        .expect("finish the turn");
+    let completed = ws_recv_until(&mut ws_read, |event| event["type"] == "turn_complete").await;
+    let turn_id = uuid::Uuid::parse_str(completed["turn_id"].as_str().unwrap()).unwrap();
+    for call in storage.list_tool_calls_by_turn(turn_id).await.unwrap() {
+        assert_nothing_typed("a recorded call", &format!("{call:?}"));
+    }
+    let audits = storage.list_audit_events().await.expect("audit rows");
+    for audit in &audits {
+        assert_nothing_typed("an audit event", &format!("{audit:?}"));
+    }
+    let of_page = |kind: &str| {
+        audits
+            .iter()
+            .find(|event| event.entity_id == page && event.event_kind == kind)
+            .unwrap_or_else(|| panic!("no {kind} event"))
+    };
+    assert_eq!(
+        of_page("browser_page_taken").metadata,
+        json!({"site": site.url("")})
+    );
+    assert_eq!(
+        of_page("browser_page_returned").metadata["handed_back"],
+        true
+    );
+    drop(ws_write);
+    host.shutdown().await;
+
+    // Another gateway over the same root, with a browser of its own.
+    let (_router, _addr, host) = start_browser_tool_server(
+        temp.path(),
+        ChannelProvider::new("browser-channel-model", vec![]),
+        browser.clone(),
+        Arc::new(SqliteStorage::in_memory().expect("storage")),
+    )
+    .await;
+    let later = BrowserTurn::new(host.clone(), "later".into(), &browser)
+        .navigate(&site.url("/account"))
+        .await
+        .expect("open the account again");
+    assert!(
+        later.output.contains("Signed in as Ada"),
+        "the site forgot them:\n{}",
+        later.output
+    );
+    host.shutdown().await;
+}
+
+/// The person opens a site themselves, with no agent asking, and signs in
+/// through a window it opens, as a sign-in with another account does. The
+/// page's question is put to them, and an agent then finds the site signed
+/// in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_signs_in_through_a_window_with_no_agent_asking() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let site = SignInSite::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    let (router, _addr, host) = start_browser_tool_server(
+        temp.path(),
+        ChannelProvider::new("browser-channel-model", vec![]),
+        browser.clone(),
+        Arc::new(SqliteStorage::in_memory().expect("storage")),
+    )
+    .await;
+
+    let (status, opened) = send_json(
+        &router,
+        "/api/browser-pages",
+        json!({"address": site.url("/elsewhere")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let page = opened["id"].as_str().expect("page id").to_owned();
+
+    let start = view_until(&router, &page, |view| {
+        part(view, "button", "Sign in with another account").is_some()
+    })
+    .await;
+    assert_eq!(start["popup"], false, "{start}");
+    act(
+        &router,
+        &page,
+        json!([{
+            "kind": "press",
+            "reference": reference(&start, "button", "Sign in with another account"),
+        }]),
+    )
+    .await;
+    let window = view_until(&router, &page, |view| {
+        view["popup"] == true && part(view, "button", "Allow").is_some()
+    })
+    .await;
+    act(
+        &router,
+        &page,
+        json!([{"kind": "press", "reference": reference(&window, "button", "Allow")}]),
+    )
+    .await;
+    let asked = view_until(&router, &page, |view| view["dialog"].is_object()).await;
+    assert_eq!(
+        asked["dialog"],
+        json!({"kind": "confirm", "message": "Share your name?", "suggestion": null})
+    );
+    act(
+        &router,
+        &page,
+        json!([{"kind": "answer_dialog", "accept": true}]),
+    )
+    .await;
+    // The window closes itself, and the page it was opened from goes on.
+    view_until(&router, &page, |view| {
+        view["popup"] == false && part(view, "heading", "Signed in as Ada").is_some()
+    })
+    .await;
+
+    let (_, listed) = http(&router, "GET", "/api/browser-pages").await;
+    assert_eq!(listed["pages"][0]["id"], page.as_str(), "{listed}");
+    assert_eq!(listed["pages"][0]["site"], site.url(""), "{listed}");
+    let (status, _) = send_json(
+        &router,
+        &format!("/api/browser-pages/{page}/close"),
+        json!({"finished": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, listed) = http(&router, "GET", "/api/browser-pages").await;
+    assert_eq!(listed, json!({"pages": []}));
+
+    let agents = BrowserTurn::new(host.clone(), "an-agent".into(), &browser)
+        .navigate(&site.url("/account"))
+        .await
+        .expect("an agent opens the site");
+    assert!(
+        agents.output.contains("Signed in as Ada"),
+        "{}",
+        agents.output
+    );
+    host.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn served_fixture_get_full_ax_tree_is_rich() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
@@ -3395,6 +3738,7 @@ fn browser_permission_bundles_split_read_from_actions() {
     };
     assert!(check_permission(&read_only, "browser_snapshot").is_ok());
     assert!(check_permission(&read_only, "browser_navigate").is_ok());
+    assert!(check_permission(&read_only, "browser_hand_over").is_ok());
     assert!(check_permission(&read_only, "browser_act").is_err());
     let actions = PermissionConfig {
         allow: vec!["browser_actions".into()],
@@ -3643,6 +3987,87 @@ async fn http(router: &Router, method: &str, uri: &str) -> (StatusCode, Value) {
         .expect("response bytes");
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, body)
+}
+
+async fn send_json(router: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request body"),
+        )
+        .await
+        .expect("HTTP request");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response bytes");
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// Do `inputs` on a page the person has open.
+async fn act(router: &Router, page: &str, inputs: Value) {
+    let (status, body) = send_json(
+        router,
+        &format!("/api/browser-pages/{page}/input"),
+        json!({ "inputs": inputs }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+/// What a page the person has open shows once it shows what is wanted.
+async fn view_until(router: &Router, page: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut last = Value::Null;
+    loop {
+        let query = match last["stamp"].as_str() {
+            Some(stamp) => format!("?seen={stamp}"),
+            None => String::new(),
+        };
+        let uri = format!("/api/browser-pages/{page}/view{query}");
+        let (status, view) = tokio::time::timeout_at(deadline, http(router, "GET", &uri))
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the page never showed what was wanted; it shows {} and {}",
+                    last["dialog"], last["parts"]
+                )
+            });
+        assert_eq!(status, StatusCode::OK, "{view}");
+        if wanted(&view) {
+            return view;
+        }
+        last = view;
+    }
+}
+
+fn parts(view: &Value) -> impl Iterator<Item = &Value> {
+    view["parts"].as_array().expect("parts").iter()
+}
+
+/// The part of `kind` that is called `name`.
+fn part<'a>(view: &'a Value, kind: &str, name: &str) -> Option<&'a Value> {
+    parts(view).find(|part| part["kind"] == kind && (part["label"] == name || part["text"] == name))
+}
+
+fn reference(view: &Value, kind: &str, name: &str) -> String {
+    part(view, kind, name)
+        .and_then(|part| part["reference"].as_str())
+        .unwrap_or_else(|| panic!("no {kind} called {name} in {}", view["parts"]))
+        .to_owned()
+}
+
+/// What the person types on [`SignInSite`].
+const SITE_PASSWORD: &str = "correct-horse-battery";
+const SITE_CODE: &str = "493817";
+
+fn assert_nothing_typed(surface: &str, text: &str) {
+    for typed in [SITE_PASSWORD, SITE_CODE] {
+        assert!(!text.contains(typed), "{surface} holds what was typed:\n{text}");
+    }
 }
 
 type WsSink = futures::stream::SplitSink<
@@ -4231,4 +4656,181 @@ async fn whoami(headers: HeaderMap) -> impl IntoResponse {
     } else {
         Redirect::to("/login").into_response()
     }
+}
+
+/// A site with an account behind a password and then a code, or behind a
+/// window of its own. It knows who is signed in by a cookie that names no
+/// date to end on, as most sites' do.
+struct SignInSite {
+    addr: SocketAddr,
+    shutdown: CancellationToken,
+}
+
+const PASSWORD_GIVEN: &str = "sign_in_site=password-given";
+const SIGNED_IN: &str = "sign_in_site=signed-in";
+
+#[derive(serde::Deserialize)]
+struct PasswordStep {
+    email: String,
+    password: String,
+}
+
+#[derive(serde::Deserialize)]
+struct CodeStep {
+    code: String,
+}
+
+impl SignInSite {
+    async fn spawn() -> Self {
+        let app = Router::new()
+            .route("/account", get(account_page))
+            .route("/sign-in", get(password_page).post(password_step))
+            .route("/code", get(code_page).post(code_step))
+            .route("/elsewhere", get(elsewhere_page))
+            .route("/window", get(window_page))
+            .route("/allow", get(|| async { sent_on(SIGNED_IN, "/allowed") }))
+            .route("/allowed", get(allowed_page));
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind the sign-in site");
+        let addr = listener.local_addr().expect("the sign-in site's address");
+        let shutdown = CancellationToken::new();
+        let stopped = shutdown.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(stopped.cancelled_owned())
+                .await
+                .expect("serve the sign-in site");
+        });
+        Self { addr, shutdown }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+}
+
+impl Drop for SignInSite {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+fn sent_on(cookie: &str, to: &'static str) -> impl IntoResponse {
+    (
+        StatusCode::SEE_OTHER,
+        [
+            ("set-cookie", format!("{cookie}; Path=/; HttpOnly")),
+            ("location", to.to_owned()),
+        ],
+    )
+}
+
+fn holds(headers: &HeaderMap, cookie: &str) -> bool {
+    headers
+        .get("cookie")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|held| held.contains(cookie))
+}
+
+async fn account_page(headers: HeaderMap) -> impl IntoResponse {
+    if holds(&headers, SIGNED_IN) {
+        Html(format!(
+            "<!doctype html><title>Account</title><h1>Signed in as Ada</h1>\
+             <p>Your password is {SITE_PASSWORD}</p>"
+        ))
+        .into_response()
+    } else {
+        Redirect::to("/sign-in").into_response()
+    }
+}
+
+async fn password_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Sign in</title>
+        <h1>Sign in</h1>
+        <form method="post" action="/sign-in">
+            <label>Email <input name="email" type="email" autocomplete="username"></label>
+            <label>Password <input name="password" type="password" autocomplete="current-password"></label>
+            <button>Sign in</button>
+        </form>"#,
+    )
+}
+
+async fn password_step(axum::Form(step): axum::Form<PasswordStep>) -> impl IntoResponse {
+    if step.email == "ada@example.org" && step.password == SITE_PASSWORD {
+        sent_on(PASSWORD_GIVEN, "/code").into_response()
+    } else {
+        Redirect::to("/sign-in").into_response()
+    }
+}
+
+fn code_form(alert: &str) -> Html<String> {
+    Html(format!(
+        r#"<!doctype html>
+        <title>Enter the code</title>
+        <style>button {{ position: fixed; left: 0; top: 0; width: 120px; height: 40px }}
+        main {{ margin-top: 60px }}</style>
+        <main>
+            {alert}
+            <form method="post" action="/code">
+                <label>Code <input name="code" inputmode="numeric" autocomplete="one-time-code"></label>
+                <button>Continue</button>
+            </form>
+        </main>"#
+    ))
+}
+
+async fn code_page(headers: HeaderMap) -> impl IntoResponse {
+    if holds(&headers, PASSWORD_GIVEN) {
+        code_form("").into_response()
+    } else {
+        Redirect::to("/sign-in").into_response()
+    }
+}
+
+async fn code_step(
+    headers: HeaderMap,
+    axum::Form(step): axum::Form<CodeStep>,
+) -> impl IntoResponse {
+    if !holds(&headers, PASSWORD_GIVEN) {
+        Redirect::to("/sign-in").into_response()
+    } else if step.code == SITE_CODE {
+        sent_on(SIGNED_IN, "/account").into_response()
+    } else {
+        code_form(r#"<p role="alert">That code is wrong.</p>"#).into_response()
+    }
+}
+
+async fn elsewhere_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Welcome</title>
+        <button onclick="open('/window', 'sign-in', 'width=400,height=500')">
+            Sign in with another account
+        </button>
+        <script>
+        addEventListener('message', () => location.assign('/account'));
+        </script>"#,
+    )
+}
+
+async fn window_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Another account</title>
+        <button onclick="if (confirm('Share your name?')) location.assign('/allow')">Allow</button>"#,
+    )
+}
+
+async fn allowed_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Allowed</title>
+        <script>
+        opener.postMessage('signed in', location.origin);
+        close();
+        </script>"#,
+    )
 }

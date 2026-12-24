@@ -1,5 +1,8 @@
 //! Page reservations outlive the host's lifecycle lock. A reservation pins one
 //! session's slot, including while its first navigation is opening the page.
+//!
+//! A page the person is using themselves is out of its slot, which turns
+//! every call of the agent's away until the page is back in it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,6 +13,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::PageSession;
+use crate::tool::browser::hand_over_definition;
 
 #[derive(Default)]
 pub(super) struct SessionPages {
@@ -18,6 +22,9 @@ pub(super) struct SessionPages {
 
 struct Slot {
     page: Option<PageSession>,
+    /// Whether the person has the page: no agent's call reaches it or opens
+    /// another in its place.
+    with_person: bool,
     last_used: Instant,
     idle: Duration,
 }
@@ -39,6 +46,7 @@ impl SessionPages {
             .or_insert_with(|| PageUse {
                 slot: Arc::new(Mutex::new(Slot {
                     page: None,
+                    with_person: false,
                     last_used: Instant::now(),
                     idle: Duration::ZERO,
                 })),
@@ -59,6 +67,9 @@ impl SessionPages {
                 return true;
             };
             let slot = slot.get_mut();
+            if slot.with_person {
+                return true;
+            }
             if slot.page.is_some() && now.saturating_duration_since(slot.last_used) < slot.idle {
                 return true;
             }
@@ -87,12 +98,38 @@ impl PageUse {
             }),
             result = async {
                 let mut slot = self.slot.lock().await;
+                if slot.with_person {
+                    return Err(ToolError::ExecutionFailed {
+                        name: "browser".to_owned(),
+                        message: hand_over_definition::PAGE_WITH_PERSON.to_owned(),
+                    }
+                    .before_execution());
+                }
                 slot.idle = idle;
                 let Slot { page, last_used, .. } = &mut *slot;
                 let _in_use = RecordRelease(last_used);
                 action(page).await
             } => result,
         }
+    }
+
+    /// Take the page out for the person, or the slot's place for one where
+    /// it has no page. Waits for the call using it to finish.
+    pub(super) async fn lend_to_person(&self) -> Option<PageSession> {
+        let mut slot = self.slot.lock().await;
+        slot.with_person = true;
+        slot.page.take()
+    }
+
+    /// End the person's use of the slot, with the page to leave in it. A page
+    /// left there stays open for at least `idle`; the next call on it sets
+    /// its own.
+    pub(super) async fn return_from_person(&self, page: Option<PageSession>, idle: Duration) {
+        let mut slot = self.slot.lock().await;
+        slot.with_person = false;
+        slot.page = page;
+        slot.idle = slot.idle.max(idle);
+        slot.last_used = Instant::now();
     }
 }
 
