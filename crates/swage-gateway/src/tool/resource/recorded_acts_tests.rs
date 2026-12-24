@@ -256,7 +256,7 @@ async fn a_secret_validated_is_an_access_of_the_agents() {
         .create_secret(crate::secret::CreateSecretRequest {
             name: "service-token".into(),
             material_kind: "api_key".into(),
-            owner_kind: crate::secret::AGENT_OWNER.into(),
+            owner_kind: crate::secret::PERSON_OWNER.into(),
             backend_kind: crate::secret::MANAGED_BACKEND.into(),
             scope_kind: "global".into(),
             scope_id: None,
