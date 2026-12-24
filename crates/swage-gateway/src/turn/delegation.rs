@@ -505,6 +505,20 @@ impl GatewayDelegatedContextAssembler {
             serde_json::json!({ "sessionId": session.id, "turnId": turn_id }),
         )
         .await;
+        // The child's own dispatcher holds every tool it is sent: a plugin's
+        // tool that is a variant joins only once the session and turn exist.
+        let mut effective_tool_permissions = dispatcher.as_ref().map_or_else(
+            || self.effective_tool_permissions.clone(),
+            |dispatcher| {
+                effective_tool_permissions_record(
+                    dispatcher.permissions(),
+                    &dispatcher.enforced_approvals(),
+                    &dispatcher.offered(),
+                    &self.config.tools_without_effect,
+                    dispatcher.registry(),
+                )
+            },
+        );
         // A child on a model that takes no tools is offered none, and its
         // context names none.
         let tools_withheld = super::runtime_launch::tools_withheld(&self.config);
@@ -610,6 +624,7 @@ impl GatewayDelegatedContextAssembler {
             environment,
             available_skills,
             offered_tools,
+            self.config.tools_without_effect.clone(),
             self.config.default_model_id(),
             context_choices.working_norms_scaffold,
             &hierarchy,
@@ -677,7 +692,10 @@ impl GatewayDelegatedContextAssembler {
             branches: Vec::new(),
         });
         super::redact_report_texts(&self.state, &mut assembly_report).await;
-        assembly_report.effective_tool_permissions = Some(self.effective_tool_permissions.clone());
+        if tools_withheld.is_some() {
+            effective_tool_permissions.sent = Some(Vec::new());
+        }
+        assembly_report.effective_tool_permissions = Some(effective_tool_permissions);
         assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {
             effective_root: self.tool_root.path.clone(),
         });
@@ -1506,7 +1524,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                     prompt_decision = Some(decision);
                 }
-                super::apply_task_definition(target_resolved, &definition)
+                super::apply_task_definition(target_resolved, &definition, &self.state.tool_names())
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
             }
             None => target_resolved,
@@ -1683,8 +1701,11 @@ impl DelegationHandler for GatewayDelegationHandler {
         )
         .await
         .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-        let effective_target_resolved =
-            apply_workflow_call_tools(effective_target_resolved, bounds.tools.as_deref());
+        let effective_target_resolved = apply_workflow_call_tools(
+            effective_target_resolved,
+            bounds.tools.as_deref(),
+            &self.state.tool_names(),
+        );
 
         if let Some(existing) = existing_named_child.as_ref() {
             session_metadata = existing.metadata.clone();
@@ -1916,6 +1937,9 @@ impl DelegationHandler for GatewayDelegationHandler {
                 effective_tool_permissions_record(
                     target_dispatcher.permissions(),
                     &target_dispatcher.enforced_approvals(),
+                    &target_dispatcher.offered(),
+                    &target_resolved.tools_without_effect,
+                    target_dispatcher.registry(),
                 ),
                 composition.clone(),
                 target_dispatcher.offered(),

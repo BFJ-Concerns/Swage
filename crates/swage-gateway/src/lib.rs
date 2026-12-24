@@ -172,6 +172,17 @@ pub(crate) mod test_support {
             .collect()
     }
 
+    /// The system text of `request`, its messages in order.
+    pub(crate) fn system_text(request: &swage_core::CompletionRequest) -> String {
+        request
+            .messages
+            .iter()
+            .filter(|message| message.role() == swage_core::Role::System)
+            .map(swage_core::ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
     /// The time `message` says its turn began, where it opened a turn.
     pub(crate) fn turn_time_of(
         message: &swage_core::ChatMessage,
