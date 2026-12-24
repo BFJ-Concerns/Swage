@@ -127,11 +127,13 @@
   type DraftImage = { name: string; url: string };
   let images = $state<DraftImage[]>([]);
   let materials = $state<{ id: string; title: string }[]>([]);
-  // The session's material is read one list at a time. A change the gateway
-  // signals while a list is being read, or while files are being attached
-  // here, is answered by one more read once that has ended.
+  // The session's material is read one list at a time. A change to the
+  // session the gateway signals while a list is being read, or while files
+  // are being attached here, is answered by one more read of its effort and
+  // its material once that has ended: each file a folder registers is
+  // signalled, and the folder is answered once.
   let materialReads = 0;
-  let materialsStale = false;
+  let sessionStale = false;
   let attachmentError = $state<string | null>(null);
   let attachmentNotice = $state<string | null>(null);
   let pendingReads = $state(0);
@@ -193,7 +195,7 @@
     attachmentGeneration += 1;
     images = [];
     materials = [];
-    materialsStale = false;
+    sessionStale = false;
     attachmentError = null;
     attachmentNotice = null;
   }
@@ -235,20 +237,21 @@
       if (generation === attachmentGeneration) attachmentNotice = `Could not list this session's files: ${describe(error, "the gateway did not answer")}`;
     } finally {
       materialReads -= 1;
-      rereadStaleMaterials();
+      rereadStaleSession();
     }
   }
 
-  function rereadStaleMaterials(): void {
-    if (!materialsStale || materialReads > 0 || pendingReads > 0 || !sessionId) return;
-    materialsStale = false;
+  function rereadStaleSession(): void {
+    if (!sessionStale || materialReads > 0 || pendingReads > 0 || !sessionId) return;
+    sessionStale = false;
+    void readSessionEffort(sessionId);
     void loadMaterials(sessionId, attachmentGeneration);
   }
 
-  // The session's material changed somewhere: read it again.
-  function refreshMaterials(): void {
-    materialsStale = true;
-    rereadStaleMaterials();
+  // The session changed somewhere: read its effort and its material again.
+  function refreshSession(): void {
+    sessionStale = true;
+    rereadStaleSession();
   }
 
   function describe(error: unknown, fallback: string): string {
@@ -335,7 +338,7 @@
     } finally {
       pendingReads -= 1;
       if (generation === attachmentGeneration && errors.length) attachmentError = errors.join("\n");
-      rereadStaleMaterials();
+      rereadStaleSession();
     }
   }
 
@@ -375,7 +378,7 @@
         attachmentNotice = `${attached} file${attached === 1 ? "" : "s"} attached from the folder` +
           (skipped ? `; ${skipped} skipped (not text, empty, over 1 MB, or hidden)` : "") + ".";
       }
-      rereadStaleMaterials();
+      rereadStaleSession();
     }
   }
 
@@ -439,14 +442,10 @@
     const id = sessionId;
     if (!id) return;
     const channel = openChannel();
-    const reread = () => {
-      void readSessionEffort(id);
-      refreshMaterials();
-    };
     channel.onSignal((event) => {
-      if ((event.type === "session_updated" && event.session_id === id) || event.type === "lagged") reread();
+      if ((event.type === "session_updated" && event.session_id === id) || event.type === "lagged") refreshSession();
     });
-    channel.onReconnect(reread);
+    channel.onReconnect(refreshSession);
     // The effort may have changed while nothing here was listening; the
     // material is listed as the composer comes to the session.
     void readSessionEffort(id);

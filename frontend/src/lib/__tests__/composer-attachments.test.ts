@@ -7,11 +7,13 @@ import MessageDisplay from "../components/MessageDisplay.svelte";
 import { createStreamingStore, withConversationAutoCreate, type ConversationCreation } from "../stores/streaming";
 import { createConversationStore } from "../stores/conversations";
 import type { WorkSurfaceChannel } from "../api/work-surface";
+import { getConversationEffort } from "../api/conversations";
 import type { CreateMaterialRequest, ServerEvent } from "../types";
 
 vi.mock("../api/conversations", () => ({
   getConversation: vi.fn(async (id: string) => ({ id, agent_id: "assistant", topic_id: null, messages: [], created_at: "2026-10-15T00:00:00Z", last_activity: "2026-10-15T00:00:00Z" })),
   listBranches: vi.fn(async () => []),
+  getConversationEffort: vi.fn(async () => null),
 }));
 
 const mounted: (() => void)[] = [];
@@ -313,10 +315,12 @@ describe("composer attachments", () => {
     expect(sendMessage.mock.calls[0]?.[3]).toBeUndefined();
   });
 
-  it("answers the signals sent while it attaches a folder with one reading of the list", async () => {
+  it("answers the signals sent while it attaches a folder with one reading of the list and of the effort", async () => {
     const { signal } = await setup();
     const listings = () => vi.mocked(fetch).mock.calls.filter(([url, init]) => String(url).endsWith("/materials") && init?.method === "GET").length;
+    const effortReads = vi.mocked(getConversationEffort);
     await vi.waitFor(() => expect(listings()).toBe(1));
+    effortReads.mockClear();
     choose([
       inFolder("notes/one.txt", "one"),
       inFolder("notes/two.txt", "two"),
@@ -324,10 +328,12 @@ describe("composer attachments", () => {
     ], "Attach folder");
     // The gateway signals the session as each file registers.
     for (let sent = 0; sent < 3; sent += 1) signal({ type: "session_updated", session_id: "session-one" });
+    expect(effortReads).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(document.body.textContent).toContain("3 files attached from the folder."));
     await vi.waitFor(() => expect(listings()).toBe(2));
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(listings()).toBe(2);
+    expect(effortReads).toHaveBeenCalledTimes(1);
     await expectSessionReference("notes/three.txt");
     expect(document.body.textContent).toContain("3 files attached from the folder.");
   });
