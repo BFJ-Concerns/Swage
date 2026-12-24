@@ -193,3 +193,86 @@ async fn a_scope_that_cannot_be_deleted_keeps_what_runs_in_it() {
     assert!(!stop.is_cancelled());
     running.turn.abort();
 }
+
+/// A topic holding an orientation card is refused before anything in it is
+/// stopped, and the refusal says what it holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_topic_that_cannot_be_deleted_keeps_what_runs_in_it() {
+    use swage_storage::{ObservationStore, OrientationCardStore};
+
+    let running = running_turn().await;
+    let run = running
+        .storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(running.topic_id))
+        .await
+        .unwrap();
+    running
+        .storage
+        .update_workflow_run_state(run.id, "parked", None, None, None)
+        .await
+        .unwrap();
+    let observation = running
+        .storage
+        .record_observation(swage_storage::NewSourceObservation {
+            topic_id: running.topic_id,
+            origin: swage_storage::ObservationOrigin {
+                url: Some("https://example.test/soil".into()),
+                local_path: None,
+            },
+            retrieved_at: chrono::Utc::now(),
+            body_sha256: "soil".into(),
+            body_bytes: 4,
+            media_type: "text/plain".into(),
+            capture_scope: None,
+        })
+        .await
+        .unwrap();
+    running
+        .storage
+        .create_orientation_card(
+            swage_storage::NewOrientationCard {
+                topic_id: running.topic_id,
+                title: "Soil".into(),
+                content: "The beds are clay.".into(),
+                authored_by: "gateway".into(),
+                observation_ids: vec![observation.id],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let refused = timeout(
+        BOUND,
+        remove_topic(&running.state, running.topic_id, &RouteCaller::PERSON),
+    )
+    .await
+    .expect("the refusal waits for nothing");
+
+    assert!(
+        running
+            .state
+            .turn_ownership
+            .session(running.session_id)
+            .is_held()
+            .await,
+        "the turn is still running"
+    );
+    assert_eq!(
+        running
+            .storage
+            .get_workflow_run(run.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "parked",
+        "the workflow run still waits"
+    );
+    let Err(GatewayError::TopicConflict(reason)) = refused else {
+        panic!("the topic is refused as a conflict, got {refused:?}");
+    };
+    assert!(reason.contains("orientation cards"), "{reason}");
+    assert!(reason.contains("Nothing in it was stopped"), "{reason}");
+    running.turn.abort();
+}

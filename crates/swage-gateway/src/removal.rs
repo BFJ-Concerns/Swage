@@ -8,8 +8,10 @@
 //!
 //! Work may begin between that stop and the deletion, from a message queued
 //! behind the turn that was stopped. It was admitted before the rows went,
-//! so stopping the same conversations again afterwards reaches it, and
-//! nothing is admitted later: admission reads the conversation first.
+//! so stopping the conversations that were deleted again afterwards reaches
+//! it, and nothing is admitted later: admission reads the conversation first.
+
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use swage_core::GatewayError;
@@ -18,7 +20,7 @@ use uuid::Uuid;
 
 use crate::{
     config_change::{Changed, RouteCaller, record_callers_change},
-    service::ConversationService,
+    service::{ConversationService, TopicService},
     state::AppState,
 };
 
@@ -62,30 +64,71 @@ pub(crate) async fn delete_conversation(
     .await
 }
 
+/// How long a topic's deletion waits for the workflow runs in it to end.
+const RUNS_END_WITHIN: Duration = Duration::from_secs(30);
+
+/// The pause between looks at a topic whose workflow runs are ending.
+const RUNS_END_POLL: Duration = Duration::from_millis(25);
+
 /// Delete a topic with its conversations and workflow runs, stopping those
-/// still running.
+/// still running. A topic that cannot be deleted is refused before anything
+/// in it is stopped.
 pub(crate) async fn remove_topic(
     state: &AppState,
     id: Uuid,
     caller: &RouteCaller,
 ) -> Result<(), GatewayError> {
-    // The general scope is never deleted, so nothing in it is stopped.
-    if state
-        .topic_store
-        .get(id)
-        .await?
-        .is_some_and(|topic| topic.is_general)
-    {
-        return Err(GatewayError::TopicConflict(
-            "the general scope is not a topic and cannot be deleted".into(),
-        ));
+    TopicService::for_gateway(state)
+        .check_deletable(id)
+        .await
+        .map_err(|refused| match refused {
+            GatewayError::TopicConflict(why) => {
+                GatewayError::TopicConflict(format!("{why} Nothing in it was stopped."))
+            }
+            other => other,
+        })?;
+    // A run goes on in its record until it has wound down, and is the
+    // topic's until then. Each pass also stops what began since the last.
+    let deadline = Instant::now() + RUNS_END_WITHIN;
+    let sessions = loop {
+        // A run starts conversations of its own, so the runs go first.
+        let unstopped = stop_workflow_runs(state, id, caller).await?;
+        for session in state.storage.list_by_topic(id).await? {
+            stop_work(state, session.id).await;
+        }
+        if let Some(sessions) = crate::plugin::installation::delete_topic(state, id).await? {
+            break sessions;
+        }
+        if Instant::now() >= deadline {
+            return Err(GatewayError::TopicConflict(format!(
+                "The topic was not deleted, because a workflow run in it has not ended{}. \
+                 What was running in it has been told to stop. Try again shortly.",
+                unstopped.map_or_else(String::new, |why| format!(" ({why})"))
+            )));
+        }
+        tokio::time::sleep(RUNS_END_POLL).await;
+    };
+    for session_id in sessions {
+        stop_work(state, session_id).await;
+        state.turn_ownership.forget_stopped(session_id);
     }
-    // A run starts conversations of its own, so the runs go first.
-    for run in state.storage.list_workflow_runs(id).await? {
-        if matches!(run.state.as_str(), "completed" | "failed" | "cancelled") {
+    Ok(())
+}
+
+/// Ask every workflow run open in the topic to stop, for `caller`. Returns
+/// why one could not be asked, such as a run between two states: the next
+/// pass asks it again.
+async fn stop_workflow_runs(
+    state: &AppState,
+    topic_id: Uuid,
+    caller: &RouteCaller,
+) -> Result<Option<String>, GatewayError> {
+    let mut unstopped = None;
+    for run in state.storage.list_workflow_runs(topic_id).await? {
+        if crate::tool::workflow_run_status::is_terminal_run_state(&run.state) {
             continue;
         }
-        crate::workflow::cancel_workflow_run(
+        let stopped = crate::workflow::cancel_workflow_run(
             state,
             run.id,
             WorkflowRunCancellation {
@@ -95,24 +138,12 @@ pub(crate) async fn remove_topic(
                 requested_at: chrono::Utc::now(),
             },
         )
-        .await
-        .map_err(|error| {
-            GatewayError::TopicConflict(format!(
-                "a workflow run in the topic could not be stopped: {}",
-                error.message()
-            ))
-        })?;
+        .await;
+        if let Err(error) = stopped {
+            unstopped = Some(error.message().to_owned());
+        }
     }
-    for session in state.storage.list_by_topic(id).await? {
-        stop_work(state, session.id).await;
-    }
-    let sessions = state.storage.list_by_topic(id).await?;
-    crate::plugin::installation::delete_topic(state, id).await?;
-    for session in sessions {
-        stop_work(state, session.id).await;
-        state.turn_ownership.forget_stopped(session.id);
-    }
-    Ok(())
+    Ok(unstopped)
 }
 
 /// Stop every turn and reply control running in a conversation, wait for

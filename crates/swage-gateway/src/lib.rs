@@ -63,6 +63,7 @@ pub mod device;
 pub mod egress;
 pub mod error;
 pub mod experimentation;
+pub mod fetched_ahead;
 #[cfg(feature = "test-fixtures")]
 pub mod fixtures;
 pub mod handlers;

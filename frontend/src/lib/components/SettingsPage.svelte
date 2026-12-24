@@ -638,7 +638,7 @@
     {:else if tab === "voice" && settings}
       <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} />
     {:else if tab === "tools" && settings}
-      <AutomationSettingsPanel bind:settings bind:bundlesDraft {onNavigate} {refusals} />
+      <AutomationSettingsPanel bind:settings savedSearch={saved?.tools.search} bind:bundlesDraft {onNavigate} {refusals} />
     {:else if tab === "security"}
       <SecuritySettingsPanel onSaved={securitySaved} />
     {:else if tab === "agents"}

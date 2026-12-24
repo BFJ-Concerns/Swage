@@ -271,9 +271,10 @@ async fn a_change_waits_for_approval_and_nothing_happens_without_it() {
 
 /// Preparing a question reads the installed set without composing the
 /// turn graph, so asking records nothing, even while the composition is
-/// stale; reading the list through the installation service composes it.
+/// stale. Neither does listing the plugins; what next serves the graph
+/// composes it and records the change.
 #[tokio::test(flavor = "multi_thread")]
-async fn preparing_a_question_records_no_placement_change() {
+async fn asking_and_listing_record_no_placement_change() {
     let fixture = fixture().await;
     let source = fixture.package();
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -322,10 +323,13 @@ async fn preparing_a_question_records_no_placement_change() {
     crate::plugin::installation::list(&fixture.state)
         .await
         .unwrap();
+    assert_eq!(placement_events().await, before, "listing records nothing");
+
+    fixture.state.turn_graph.served(None).await;
     assert_eq!(
         placement_events().await,
         before + 1,
-        "the list composes the stale graph and records the change"
+        "what next serves the graph records the change"
     );
 }
 

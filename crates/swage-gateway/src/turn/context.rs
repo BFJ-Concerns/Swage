@@ -243,6 +243,10 @@ pub(crate) fn build_session_environment(
                 .iter()
                 .map(|workspace| swage_context::orientation::MissingWorkspace {
                     path: workspace.path.display().to_string(),
+                    leads_to: workspace
+                        .leads_to
+                        .as_ref()
+                        .map(|place| place.display().to_string()),
                     is_working_directory: workspace.is_working_folder,
                 })
                 .collect()

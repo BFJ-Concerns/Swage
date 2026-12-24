@@ -19,8 +19,12 @@ pub(super) const REMEMBERED_ANSWER: ResourceRoutes = ResourceRoutes {
         the person's place also names, in `leaves_out`, the conversations of that agent's own \
         work, whose questions it never answers.\n\n\
         `forget_remembered_answer` forgets the answer its `id` names. Swage then asks the \
-        question again the next time it comes up, in every conversation the answer covered. \
-        Forgetting undoes nothing: what was done while the answer stood stays done.\n\n\
+        question again the next time it comes up, in every conversation the answer covered, \
+        unless another remembered answer still covers it: the same thing allowed more widely, \
+        for the topic or everywhere, or a folder that holds the one asked about. So read the \
+        answers first and look for others that allow the same thing; to have it asked about \
+        again, forget each of them. An answer that also allows other things stops allowing \
+        those too, so say so to the person before forgetting one. Forgetting undoes nothing: what was done while the answer stood stays done.\n\n\
         It applies when the person asks what Swage has stopped asking them about, or asks \
         for something to be asked about again. A question that is waiting now is answered \
         with `pending_question`, and which things are asked about at all is \

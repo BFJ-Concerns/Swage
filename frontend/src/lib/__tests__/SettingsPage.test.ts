@@ -68,7 +68,7 @@ vi.mock("../api/agent-definitions", () => ({
 }));
 
 vi.mock("../api/skills", () => ({
-  listSkills: vi.fn(),
+  listEverySkill: vi.fn(),
 }));
 
 vi.mock("../api/workflows", () => ({
@@ -254,7 +254,7 @@ describe("SettingsPage", () => {
     });
     vi.mocked(agentDefinitionsApi.globalAgentDefinitions).mockResolvedValue({ definitions: [] });
     vi.mocked(agentDefinitionsApi.agentCatalogue).mockResolvedValue({ definitions: [], default_agent: null });
-    vi.mocked(skillsApi.listSkills).mockResolvedValue([]);
+    vi.mocked(skillsApi.listEverySkill).mockResolvedValue([]);
     vi.mocked(workflowApi.listRecoveryExports).mockResolvedValue({ exports: [] });
     vi.mocked(workflowApi.captureRecoveryExport).mockResolvedValue({
       id: "export-1", created_at: "2026-12-20T12:00:00Z", size_bytes: 10, topics: 1, workspaces: 0,
@@ -2705,7 +2705,7 @@ describe("SettingsPage", () => {
     });
     await flushUi();
 
-    expect(skillsApi.listSkills).toHaveBeenCalledWith("selected-topic");
+    expect(skillsApi.listEverySkill).toHaveBeenCalledWith("selected-topic");
     expect(settingsApi.fetchSettings).toHaveBeenCalledTimes(1);
     expect(document.body.textContent).toContain("Commands");
   });

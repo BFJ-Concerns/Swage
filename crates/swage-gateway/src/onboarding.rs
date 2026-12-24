@@ -288,6 +288,10 @@ pub async fn list_channel_links(state: &AppState) -> Result<ChannelLinkListRespo
 
 /// Issue a one-time code that links a messaging account, recorded against
 /// `caller`: the person at a client, or an agent they granted `channel`.
+///
+/// Only Telegram redeems one, by the `/link` message the person sends to
+/// the bot; a code for any other integration would link nothing, so it is
+/// refused.
 pub async fn create_channel_link_code(
     state: &AppState,
     request: CreateChannelLinkCodeRequest,
@@ -295,6 +299,12 @@ pub async fn create_channel_link_code(
 ) -> Result<ChannelLinkCodeResponse, GatewayError> {
     let (source, session_id) = caller.audit_fields();
     let integration = request.integration.as_metadata_value();
+    if request.integration != ExternalChannelIntegration::Telegram {
+        return Err(GatewayError::ValidationError(format!(
+            "link codes are for 'telegram': nothing redeems one for '{integration}', whose chats \
+             its own inbound route opens"
+        )));
+    }
     let expires_at = Utc::now() + Duration::hours(24);
     let link_code = Uuid::new_v4().to_string();
     state
@@ -928,7 +938,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn channel_code_issue_and_list_preserve_each_integration() {
+    async fn a_channel_code_is_issued_and_listed_only_for_an_integration_that_redeems_it() {
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let state = AppState::for_test(
             storage.clone(),
@@ -938,39 +948,39 @@ mod tests {
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
         );
-        for integration in [
-            ExternalChannelIntegration::Telegram,
+        let request = |integration| CreateChannelLinkCodeRequest {
+            integration,
+            topic_id: None,
+            agent_id: None,
+            home_target: None,
+        };
+        let issued = create_channel_link_code(
+            &state,
+            request(ExternalChannelIntegration::Telegram),
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        )
+        .await
+        .unwrap();
+        assert_eq!(issued.integration, "telegram");
+        for unredeemed in [
             ExternalChannelIntegration::DevDm,
             ExternalChannelIntegration::DevThread,
         ] {
-            let issued = create_channel_link_code(
+            let refused = create_channel_link_code(
                 &state,
-                CreateChannelLinkCodeRequest {
-                    integration: integration.clone(),
-                    topic_id: None,
-                    agent_id: None,
-                    home_target: None,
-                },
+                request(unredeemed.clone()),
                 crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
             )
             .await
-            .unwrap();
-            assert_eq!(
-                serde_json::to_value(&issued).unwrap()["integration"],
-                integration.as_metadata_value(),
-                "issued code must identify its integration"
-            );
-            let listed = list_channel_link_codes(&state).await.unwrap();
-            let code = listed
-                .0
-                .iter()
-                .find(|code| code.link_code == issued.link_code)
-                .unwrap();
-            assert_eq!(
-                serde_json::to_value(code).unwrap()["integration"],
-                integration.as_metadata_value(),
-                "listed code must retain its stored integration"
+            .expect_err("nothing redeems such a code");
+            assert!(
+                refused.to_string().contains(unredeemed.as_metadata_value()),
+                "{refused}"
             );
         }
+        let listed = list_channel_link_codes(&state).await.unwrap();
+        assert_eq!(listed.0.len(), 1);
+        assert_eq!(listed.0[0].link_code, issued.link_code);
+        assert_eq!(listed.0[0].integration, "telegram");
     }
 }

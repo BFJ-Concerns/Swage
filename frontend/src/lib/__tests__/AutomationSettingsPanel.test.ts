@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
+
+vi.mock("../api/settings", () => ({ trustServiceAddress: vi.fn() }));
+import { trustServiceAddress } from "../api/settings";
 import AutomationSettingsPanel from "../components/settings/AutomationSettingsPanel.svelte";
 import { emptySettings } from "./fixtures/settings";
 
@@ -49,4 +52,33 @@ it("sets the shell command time limit among the tools", () => {
   const limit = document.querySelector<HTMLInputElement>('[aria-label="Shell command time limit in seconds"]')!;
   expect(limit.value).toBe("30");
   expect(limit.min).toBe("1");
+});
+
+it("offers to trust the search address the gateway holds, and not one still being typed", async () => {
+  const settings = emptySettings();
+  settings.tools.search = { provider_type: "searxng", base_url: "https://search.example.org" };
+  settings.agent_set_addresses = ["tools.search.base_url"];
+  vi.mocked(trustServiceAddress).mockResolvedValue({ ...emptySettings(), agent_set_addresses: [] });
+  component = mount(AutomationSettingsPanel, {
+    target: document.body,
+    props: { settings, savedSearch: { provider_type: "searxng", base_url: "https://search.example.org" } },
+  });
+  flushSync();
+  const trust = () => [...document.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Trust this address");
+  const address = document.querySelector<HTMLInputElement>('[aria-label="Search base URL"]')!;
+  const type = (value: string) => {
+    address.value = value;
+    address.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+  };
+  expect(trust()).toBeDefined();
+
+  type("https://search.example.org/draft");
+  expect(trust()).toBeUndefined();
+
+  type("https://search.example.org");
+  trust()!.click();
+  await vi.waitFor(() => expect(trustServiceAddress).toHaveBeenCalledWith({
+    tools: { search: { base_url: "https://search.example.org" } },
+  }));
 });

@@ -124,8 +124,10 @@ impl Fixture {
         );
     }
 
+    /// The placements as what serves or changes the graph finds them,
+    /// which records what changed.
     async fn placements(&self) -> Vec<DeclaredPlacement> {
-        self.state.turn_graph.list().await.unwrap().placements
+        self.state.turn_graph.placements().await
     }
 
     async fn composed(&self) -> TurnGraph {
@@ -213,6 +215,7 @@ mode = "observe"
         "#,
     );
     fixture.install(&package, None).await;
+    fixture.placements().await;
 
     let listed = fixture.state.turn_graph.list().await.unwrap();
     assert_eq!(listed.active, 0, "no revision was written");
@@ -833,6 +836,40 @@ async fn placements_follow_the_serving_revision_across_upgrades_and_restarts() {
     restarted.load().await.unwrap();
     assert_eq!(restarted.list().await.unwrap().placements, placed);
     assert_eq!(fixture.placement_events().await.len(), recorded);
+}
+
+/// Reading the turn graph shows what the installed set makes of it and
+/// records nothing; what next serves the graph records the change.
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_the_graph_records_no_placement_change() {
+    let fixture = fixture().await;
+    let name = fixture
+        .step_package("read-step", "read_step", "context_program", "before")
+        .await;
+    let read = fixture.state.turn_graph.list().await.unwrap();
+    assert_eq!(read.placements.len(), 1);
+    assert!(
+        read.composed
+            .steps
+            .iter()
+            .any(|step| step.id == "read_step")
+    );
+    assert!(fixture.placement_events().await.is_empty());
+
+    fixture.state.turn_graph.served(None).await;
+    assert_eq!(fixture.placement_events().await.len(), 1);
+
+    fixture
+        .state
+        .plugins
+        .set_enablement(&name, None, false, None)
+        .await
+        .unwrap();
+    let read = fixture.state.turn_graph.list().await.unwrap();
+    assert!(read.placements.is_empty());
+    assert_eq!(fixture.placement_events().await.len(), 1);
+    fixture.state.turn_graph.served(None).await;
+    assert_eq!(fixture.placement_events().await.len(), 2);
 }
 
 /// A package that declares no placement leaves the served graph exactly as

@@ -47,7 +47,7 @@ describe("SkillsPanel", () => {
     const catalogue = document.querySelector('section[aria-label="Resolved skills"]');
     await vi.waitFor(() => expect(catalogue?.querySelectorAll('[role="list"] button')).toHaveLength(2));
 
-    expect(fetchSpy).toHaveBeenCalledWith("/api/skills?topic_id=topic%20id%2F1", { method: "GET" });
+    expect(fetchSpy).toHaveBeenCalledWith("/api/skills?topic_id=topic%20id%2F1&every_agent=true", { method: "GET" });
     const [research, notes] = catalogue?.querySelectorAll<HTMLButtonElement>('[role="list"] button') ?? [];
     expect(research).toHaveAccessibleName("Research This topic· Shipped with Swage Gather primary sources.");
     expect(notes).toHaveAccessibleName("Notes Every topic Maintain project notes.");
@@ -91,6 +91,28 @@ describe("SkillsPanel", () => {
     await vi.waitFor(() => expect(catalogue?.textContent?.trim()).toBe(message));
 
     expect(document.querySelector("article")).toBeNull();
+  });
+
+  it("lists a skill only an agent's own directory holds, names the agent and switches it off", async () => {
+    const scouting = skill("scouting", { description: "Scout ahead.", level: "agent", always_active: true, agents: ["scout"] });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+      String(input).endsWith("/switch")
+        ? new Response(JSON.stringify({ name: "scouting", switched_on: false }), { status: 200 })
+        : new Response(JSON.stringify({ skills: [scouting, skill("notes")] }), { status: 200 }));
+    component = mount(SkillsPanel, { target: document.body, props: { topicId: null } });
+    const detail = await vi.waitFor(() => {
+      const found = document.querySelector<HTMLElement>('article[aria-label="scouting details"]');
+      expect(found).not.toBeNull();
+      return found!;
+    });
+    expect(detailFacts(detail)).toEqual(expect.arrayContaining([
+      ["Applies to", "Agent scout"],
+      ["When it loads", "In every turn"],
+    ]));
+
+    const toggle = detail.querySelector<HTMLButtonElement>('[role="switch"]');
+    toggle?.click();
+    await vi.waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "false"));
   });
 
   it("switches a skill off for every topic and says so", async () => {

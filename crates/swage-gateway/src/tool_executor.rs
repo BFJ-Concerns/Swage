@@ -557,7 +557,9 @@ impl GatewayExecutionStrategy {
 impl ToolExecutionStrategy for GatewayExecutionStrategy {
     /// A call that would hand a secret to a site is asked about as that,
     /// and one the secret's scope does not cover is refused with nobody
-    /// asked. A sandboxed call of a skill is asked about as the skill.
+    /// asked. So is one that would attach a folder by a path leading to
+    /// another, since the question names the path the call gives. A sandboxed
+    /// call of a skill is asked about as the skill.
     async fn review_subject(
         &self,
         tool: &dyn Tool,
@@ -566,6 +568,14 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
     ) -> Result<Option<QuestionSubject>, ToolError> {
         if let Some(secret) = self.secret_use(tool, params, ctx).await? {
             return Ok(Some(secret.subject()));
+        }
+        if let Some(message) =
+            crate::tool::resource::refusal_of_a_linked_folder(tool.name(), params)
+        {
+            return Err(ToolError::InvalidParameters {
+                name: tool.name().to_owned(),
+                message,
+            });
         }
         let Some(state) = self
             .app_state

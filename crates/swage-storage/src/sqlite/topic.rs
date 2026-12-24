@@ -7,7 +7,7 @@ use swage_core::StorageError;
 
 use crate::model::{NewTopic, Topic, TopicSlug};
 use crate::sqlite::SqliteStorage;
-use crate::store::TopicStore;
+use crate::store::{TopicDeletion, TopicStore};
 
 // ---------------------------------------------------------------------------
 // Row mapping
@@ -231,43 +231,136 @@ impl TopicStore for SqliteStorage {
         .await
     }
 
-    async fn delete(&self, id: Uuid) -> Result<bool, StorageError> {
-        // Pre-flight: fetch the topic to check existence and guard the general
-        // scope, which every topicless session belongs to.
+    async fn check_deletable(&self, id: Uuid) -> Result<(), StorageError> {
+        self.attempt_deletion(id, true).await.map(drop)
+    }
+
+    async fn delete(&self, id: Uuid) -> Result<TopicDeletion, StorageError> {
+        self.attempt_deletion(id, false).await
+    }
+}
+
+impl SqliteStorage {
+    /// Delete the topic in one transaction, or, as a `rehearsal`, do the
+    /// same and put it back: whatever would refuse the deletion then refuses
+    /// the rehearsal, with nothing changed.
+    async fn attempt_deletion(
+        &self,
+        id: Uuid,
+        rehearsal: bool,
+    ) -> Result<TopicDeletion, StorageError> {
+        // Every topicless session belongs to the general scope.
         match self.get(id).await? {
-            None => return Ok(false),
-            Some(ref p) if p.is_general => {
+            None => return Ok(TopicDeletion::NotFound),
+            Some(topic) if topic.is_general => {
                 return Err(StorageError::ConstraintViolation(
-                    "the general scope is not a topic and cannot be deleted".into(),
+                    "The general scope is not a topic and cannot be deleted.".into(),
                 ));
             }
             Some(_) => {}
         }
 
-        // Sessions cascade via the FK ON DELETE CASCADE defined in the schema.
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            crate::sqlite::turn_queue::record_discarded_api_requests(
-                &tx,
-                crate::sqlite::turn_queue::QueueRemoval::Topic,
-                id,
-            )?;
-            let affected =
-                tx.execute("DELETE FROM topics WHERE id = ?1", params![id.to_string()])?;
-            if affected > 0 {
-                super::plugin::clear_topic_enablement(&tx, id)?;
+            if !rehearsal && has_open_workflow_runs(&tx, id)? {
+                return Ok(Ok(TopicDeletion::WorkflowRunsOpen));
             }
-            tx.commit()?;
-            Ok(affected > 0)
+            match delete_topic_rows(&tx, id) {
+                Ok(deletion) => {
+                    if !rehearsal {
+                        tx.commit()?;
+                    }
+                    Ok(Ok(deletion))
+                }
+                Err(rusqlite::Error::SqliteFailure(failure, _))
+                    if failure.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    Ok(Err(StorageError::ConstraintViolation(refusal(&tx, id)?)))
+                }
+                Err(error) => Err(error),
+            }
         })
-        .await
+        .await?
     }
+}
+
+fn has_open_workflow_runs(tx: &rusqlite::Transaction<'_>, id: Uuid) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM workflow_runs
+             WHERE topic_id = ?1 AND state NOT IN ('completed', 'failed', 'cancelled'))",
+        params![id.to_string()],
+        |row| row.get(0),
+    )
+}
+
+fn delete_topic_rows(tx: &rusqlite::Transaction<'_>, id: Uuid) -> rusqlite::Result<TopicDeletion> {
+    let sessions = tx
+        .prepare("SELECT id FROM sessions WHERE topic_id = ?1")?
+        .query_map(params![id.to_string()], |row| {
+            parse_uuid(&row.get::<_, String>(0)?)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    crate::sqlite::turn_queue::record_discarded_api_requests(
+        tx,
+        crate::sqlite::turn_queue::QueueRemoval::Topic,
+        id,
+    )?;
+    // A schedule outlives the session its run is in where it has since been
+    // pointed elsewhere. A run left open would hold it for good.
+    tx.execute(
+        "UPDATE schedule_runs
+         SET state = 'failed', error_message = 'target session deleted', completed_at = ?2
+         WHERE state IN ('pending', 'running')
+           AND session_id IN (SELECT id FROM sessions WHERE topic_id = ?1)",
+        params![id.to_string(), Utc::now().to_rfc3339()],
+    )?;
+    // Sessions cascade via the FK ON DELETE CASCADE defined in the schema.
+    if tx.execute("DELETE FROM topics WHERE id = ?1", params![id.to_string()])? == 0 {
+        return Ok(TopicDeletion::NotFound);
+    }
+    super::plugin::clear_topic_enablement(tx, id)?;
+    Ok(TopicDeletion::Deleted { sessions })
+}
+
+/// Why the store would not delete the topic: what it holds that is never
+/// deleted, or that something outside it still uses it.
+fn refusal(tx: &rusqlite::Transaction<'_>, id: Uuid) -> rusqlite::Result<String> {
+    let mut held = Vec::new();
+    for (what, rows) in [
+        ("orientation cards", "orientation_cards WHERE topic_id = ?1"),
+        ("citations", "knowledge_citations WHERE topic_id = ?1"),
+        (
+            "curation assertions",
+            "knowledge_curation_assertions WHERE topic_id = ?1",
+        ),
+    ] {
+        if tx.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM {rows})"),
+            params![id.to_string()],
+            |row| row.get(0),
+        )? {
+            held.push(what);
+        }
+    }
+    let why = match held.as_slice() {
+        [] => "something outside it still uses what it holds".to_owned(),
+        [only] => format!("it holds {only}, which are never deleted"),
+        [first @ .., last] => format!(
+            "it holds {} and {last}, which are never deleted",
+            first.join(", ")
+        ),
+    };
+    Ok(format!("This topic cannot be deleted, because {why}."))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sqlite::SqliteStorage;
+    use crate::store::{
+        CitationStore, CurationAssertionStore, ObservationStore, ScheduleStore, SessionStore,
+        WorkflowStore,
+    };
 
     #[tokio::test(flavor = "multi_thread")]
     async fn create_and_get_topic() {
@@ -577,7 +670,7 @@ mod tests {
             .unwrap();
 
         let deleted = storage.delete(created.id).await.unwrap();
-        assert!(deleted, "delete should return true for an existing topic");
+        assert_eq!(deleted, TopicDeletion::Deleted { sessions: vec![] });
 
         let fetched = storage.get(created.id).await.unwrap();
         assert!(
@@ -591,7 +684,7 @@ mod tests {
         let storage = SqliteStorage::in_memory().unwrap();
         let nonexistent = Uuid::new_v4();
         let result = storage.delete(nonexistent).await.unwrap();
-        assert!(!result, "delete on unknown id should return false");
+        assert_eq!(result, TopicDeletion::NotFound);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -604,5 +697,159 @@ mod tests {
             result.is_err(),
             "deleting the general scope should return an error"
         );
+    }
+
+    async fn garden(storage: &SqliteStorage) -> (Uuid, Uuid) {
+        let topic = storage
+            .create(NewTopic {
+                name: "Garden".into(),
+                slug: "garden".into(),
+            })
+            .await
+            .unwrap();
+        let session = storage
+            .create_session(crate::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        (topic.id, session.id)
+    }
+
+    /// What a topic holds that is never deleted is found, and named, by the
+    /// check and by the deletion alike, and both leave the topic whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_topic_holding_knowledge_is_refused_with_what_it_holds() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (topic_id, session_id) = garden(&storage).await;
+        let observation = storage
+            .record_observation(crate::NewSourceObservation {
+                topic_id,
+                origin: crate::ObservationOrigin {
+                    url: Some("https://example.test/soil".into()),
+                    local_path: None,
+                },
+                retrieved_at: Utc::now(),
+                body_sha256: "soil".into(),
+                body_bytes: 4,
+                media_type: "text/plain".into(),
+                capture_scope: None,
+            })
+            .await
+            .unwrap();
+        storage.check_deletable(topic_id).await.unwrap();
+
+        storage
+            .add_curation_assertion(crate::NewCurationAssertion {
+                topic_id,
+                observation_id: observation.id,
+                kind: crate::CurationAssertionKind::Stale,
+                target_observation_id: None,
+            })
+            .await
+            .unwrap();
+        let derivation = storage
+            .add_extraction(observation.id, "the beds are clay".into(), "test".into())
+            .await
+            .unwrap();
+        storage
+            .add_citation(crate::NewKnowledgeCitation {
+                topic_id,
+                observation_id: observation.id,
+                derivation_version: derivation.version,
+                quoted_text: "clay".into(),
+            })
+            .await
+            .unwrap();
+
+        let expected = "This topic cannot be deleted, because it holds citations and \
+                        curation assertions, which are never deleted.";
+        for refused in [
+            storage.check_deletable(topic_id).await.unwrap_err(),
+            storage.delete(topic_id).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(&refused, StorageError::ConstraintViolation(why) if why == expected),
+                "{refused:?}"
+            );
+        }
+        assert!(storage.get_session(session_id).await.unwrap().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_topic_is_deleted_only_once_its_workflow_runs_have_ended() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (topic_id, session_id) = garden(&storage).await;
+        let run = storage
+            .create_workflow_run(crate::fixtures::new_workflow_run(topic_id))
+            .await
+            .unwrap();
+
+        storage.check_deletable(topic_id).await.unwrap();
+        assert_eq!(
+            storage.delete(topic_id).await.unwrap(),
+            TopicDeletion::WorkflowRunsOpen
+        );
+        assert!(storage.get_session(session_id).await.unwrap().is_some());
+
+        assert!(
+            storage
+                .try_transition_workflow_run_state(run.id, "running", "cancelled")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            storage.delete(topic_id).await.unwrap(),
+            TopicDeletion::Deleted {
+                sessions: vec![session_id]
+            }
+        );
+    }
+
+    /// A schedule pointed at another topic while its run waited in this one
+    /// goes on firing once this one is deleted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_waiting_in_a_deleted_topic_is_ended() {
+        use crate::{NewScheduleRun, ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate};
+
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (topic_id, session_id) = garden(&storage).await;
+        let elsewhere = storage.general_scope().await.unwrap().id;
+        let schedule = storage
+            .create_schedule(crate::NewSchedule {
+                id: Uuid::new_v4(),
+                message: "Water the beds.".into(),
+                status: crate::ScheduleStatus::Active,
+                kind: crate::ScheduleKind::Interval,
+                expression: "every 1 hour".into(),
+                session_policy: crate::SessionPolicy::Fresh {
+                    topic_id: Some(elsewhere),
+                    agent_id: "gateway".into(),
+                },
+                creator: crate::ScheduleCreator::User,
+                delivery_routing: serde_json::json!({}),
+                gate: None,
+                next_run_at: None,
+                last_run_at: None,
+            })
+            .await
+            .unwrap();
+        let pending = || NewScheduleRun::pending(schedule.id, ScheduleRunTrigger::Manual, None);
+        let run = storage.create_schedule_run(pending()).await.unwrap();
+        storage
+            .update_schedule_run(
+                run.id,
+                ScheduleRunUpdate {
+                    session_id: Some(session_id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        storage.delete(topic_id).await.unwrap();
+
+        let ended = storage.get_schedule_run(run.id).await.unwrap().unwrap();
+        assert_eq!(ended.state, ScheduleRunState::Failed);
+        assert!(ended.completed_at.is_some());
+        storage.create_schedule_run(pending()).await.unwrap();
     }
 }

@@ -5,11 +5,13 @@
 //! turn derives it when its dispatcher is built and again at the first tool
 //! call after [`SandboxGrants::changed`] — never during a call — so at every
 //! call the turn's sandbox is the one a turn starting at that moment would be
-//! given. Where the derivation comes out different, [`TurnSandbox`] starts a
-//! sandbox under the new policy, records the change as a
-//! `sandbox_policy_changed` audit event on the turn, puts the new sandbox in
-//! the old one's place and shuts the old one down; a Python worker, started
-//! per call, takes the policy as it stands at its call.
+//! given. It derives again as well where a path the policy opens has come to
+//! lead somewhere else, which no change to the record tells of. Where the
+//! derivation comes out different, [`TurnSandbox`] starts a sandbox under the
+//! new policy, records the change as a `sandbox_policy_changed` audit event
+//! on the turn, puts the new sandbox in the old one's place and shuts the old
+//! one down; a Python worker, started per call, takes the policy as it stands
+//! at its call.
 //!
 //! Two rules make a change reach the turns that are running:
 //!
@@ -31,6 +33,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::tool::workspace::{led_elsewhere, led_elsewhere_under};
 use tokio::sync::{RwLock, RwLockReadGuard, watch};
 
 use super::dispatcher::{
@@ -113,6 +116,15 @@ impl PolicySource {
             &self.agent_config,
             self.session_metadata.as_ref(),
         );
+        // The attachments were looked at as they were read; a placed worker's
+        // directory is the one its session recorded.
+        policy.active_workspace.take_if(|grant| {
+            let place = led_elsewhere_under(&self.state.config_root, &grant.path);
+            if let Some(place) = &place {
+                tracing::warn!(path = %grant.path.display(), place = %place.display(), "the turn's folder now leads somewhere else; it is left out of the sandbox");
+            }
+            place.is_some()
+        });
         let answers =
             crate::question::SessionAnswers::load(&self.state, self.session_id, self.topic_id)
                 .await;
@@ -241,14 +253,39 @@ fn same_reach(left: &swage_sandbox::SandboxConfig, right: &swage_sandbox::Sandbo
     }
 }
 
+/// The paths `reach` opens that hold no link, so that one put into them later
+/// is told by looking. A path that already holds one, such as a file of the
+/// operator's ssh configuration, is theirs as it stands.
+fn places_opened(reach: &swage_sandbox::SandboxConfig) -> Vec<std::path::PathBuf> {
+    reach
+        .write_paths
+        .iter()
+        .chain(&reach.read_only_paths)
+        .filter(|path| led_elsewhere(path).is_none())
+        .cloned()
+        .collect()
+}
+
 /// The policy and the sandbox a turn's calls run in, as last derived.
 struct Live {
+    /// What the policy opens, by paths that named it when this was derived
+    /// ([`places_opened`]).
+    places: Vec<std::path::PathBuf>,
     /// The count of changes this was derived at.
     revision: u64,
     policy: Arc<TurnPolicy>,
     /// The running sandbox, or none where the build is the test harness's
     /// and tools run in the test process.
     sandbox: Option<Arc<dyn Sandbox>>,
+}
+
+impl Live {
+    /// Whether every path the policy opens still names the place it did.
+    /// Nothing tells of a folder replaced by a link, and a process started
+    /// under the policy would be given wherever the link leads.
+    fn is_where_it_was(&self) -> bool {
+        self.places.iter().all(|path| led_elsewhere(path).is_none())
+    }
 }
 
 /// A turn's sandbox for the whole turn: each tool call runs in the sandbox
@@ -320,6 +357,7 @@ impl TurnSandbox {
             isolation: build.isolation,
             runs_tools: build.sandbox.is_some(),
             live: Some(RwLock::new(Live {
+                places: places_opened(policy.reach()),
                 revision,
                 policy,
                 sandbox: build.sandbox,
@@ -369,13 +407,13 @@ impl TurnSandbox {
         };
         {
             let current = live.read().await;
-            if current.revision == self.grants.revision() {
+            if current.revision == self.grants.revision() && current.is_where_it_was() {
                 return Ok(Some(current));
             }
         }
         let mut current = live.write().await;
         let revision = self.grants.revision();
-        if current.revision != revision {
+        if current.revision != revision || !current.is_where_it_was() {
             self.derive_again(&mut current, revision).await?;
         }
         Ok(Some(current.downgrade()))
@@ -396,6 +434,7 @@ impl TurnSandbox {
         }
         let reach = self.source.reach().await?;
         if same_reach(&reach, current.policy.reach()) {
+            current.places = places_opened(&reach);
             current.revision = revision;
             return Ok(());
         }
@@ -433,6 +472,7 @@ impl TurnSandbox {
             return Err(swage_core::SandboxError::Unavailable { message });
         }
         let replaced = std::mem::replace(&mut current.sandbox, build.sandbox);
+        current.places = places_opened(policy.reach());
         current.policy = policy;
         current.revision = revision;
         if let Some(replaced) = replaced
@@ -676,6 +716,106 @@ mod tests {
             assert_eq!(output.stdout, original.as_bytes());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
         }
+    }
+
+    /// Nothing tells of a folder replaced by a link while a turn runs, so the
+    /// next command looks: the folder's grant does not follow the link.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_replaced_by_a_link_leaves_a_running_turns_policy() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let (folder, private) = (root.join("folder"), root.join("private"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let config = sandboxed_turn_config();
+        let (state, topic_id) = sandboxed_gateway(&root, config.clone(), vec![]).await;
+        attach_working_folder(&state, topic_id, &folder, &["read", "write"]).await;
+        let source = PolicySource {
+            credentials: crate::git_credential::CredentialServer::start(
+                state.storage.clone(),
+                None,
+                None,
+                Some(state.config_root.clone()),
+            )
+            .unwrap(),
+            state,
+            config,
+            agent_config: AgentConfig::new("gateway").with_workspace(&folder, vec![folder.clone()]),
+            skill_files: Default::default(),
+            session_metadata: None,
+            topic_id: Some(topic_id),
+            active_workspace_attachment_id: None,
+            session_id: None,
+            turn_id: None,
+        };
+        let sandbox = TurnSandbox::start(source, None).await.unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().write_paths.contains(&folder));
+
+        let aside = root.join("aside");
+        std::fs::rename(&folder, &aside).unwrap();
+        std::os::unix::fs::symlink(&private, &folder).unwrap();
+        let error = sandbox.policy().await.err().expect("a refusal").to_string();
+        assert!(error.contains("no current workspace grant"), "{error}");
+
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::rename(&aside, &folder).unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().write_paths.contains(&folder));
+    }
+
+    /// A worker's worktree hangs off the data root as that is configured,
+    /// which may be a link: its commands run in it, until a link replaces the
+    /// worktree itself.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worktree_under_a_linked_data_root_is_the_workers_to_write() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let config = sandboxed_turn_config();
+        let (state, topic_id) = sandboxed_gateway(&root, config.clone(), vec![]).await;
+        let (disk, private) = (root.join("disk"), root.join("private"));
+        std::fs::rename(&state.config_root, &disk).unwrap();
+        std::os::unix::fs::symlink(&disk, &state.config_root).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let made = format!(
+            "{}/{}/worker-0",
+            crate::worktree::WORKTREES_DIR,
+            Uuid::new_v4()
+        );
+        let worktree = state.config_root.join(&made);
+        std::fs::create_dir_all(&worktree).unwrap();
+        let source = PolicySource {
+            credentials: crate::git_credential::CredentialServer::start(
+                state.storage.clone(),
+                None,
+                None,
+                Some(state.config_root.clone()),
+            )
+            .unwrap(),
+            state,
+            config,
+            agent_config: AgentConfig::new("worker")
+                .with_workspace(&worktree, vec![worktree.clone()]),
+            skill_files: Default::default(),
+            session_metadata: Some(serde_json::json!({
+                crate::turn::WORKER_PLACEMENT_CWD_METADATA_KEY: worktree,
+                crate::turn::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY: true,
+            })),
+            topic_id: Some(topic_id),
+            active_workspace_attachment_id: None,
+            session_id: None,
+            turn_id: None,
+        };
+        let sandbox = TurnSandbox::start(source, None).await.unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().write_paths.contains(&disk.join(&made)));
+
+        std::fs::remove_dir(&worktree).unwrap();
+        std::os::unix::fs::symlink(&private, &worktree).unwrap();
+        let error = sandbox.policy().await.err().expect("a refusal").to_string();
+        assert!(error.contains("no current workspace grant"), "{error}");
     }
 
     /// The two rules of this module's header, end to end. The policy's

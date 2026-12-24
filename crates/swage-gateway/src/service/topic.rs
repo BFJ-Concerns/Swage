@@ -12,7 +12,7 @@ use crate::state::AppState;
 use swage_core::GatewayError;
 use swage_storage::{
     model::{NewTopic, TopicSlug},
-    store::TopicStore,
+    store::{TopicDeletion, TopicStore},
 };
 
 pub use swage_protocol::client::topic::{
@@ -222,21 +222,38 @@ impl TopicService {
         self.topic_to_response(topic)
     }
 
-    /// Delete a topic.
+    /// Refuse a topic that cannot be deleted: the general scope, or one
+    /// holding what is never deleted. Changes nothing.
+    pub async fn check_deletable(&self, id: Uuid) -> Result<(), GatewayError> {
+        self.topic_store
+            .check_deletable(id)
+            .await
+            .map_err(refused_deletion)
+    }
+
+    /// Delete a topic, naming the sessions that went with it, or `None`
+    /// where a workflow run in it is still open and nothing was deleted.
     ///
-    /// Returns 404 if not found. Returns a conflict error if called on the
-    /// general scope. The topic directory on disk is preserved.
-    pub async fn delete_topic(&self, id: Uuid) -> Result<(), GatewayError> {
-        let found = self.topic_store.delete(id).await.map_err(|e| match e {
-            swage_core::StorageError::ConstraintViolation(msg) => GatewayError::TopicConflict(msg),
-            other => GatewayError::Storage(other),
-        })?;
-
-        if !found {
-            return Err(GatewayError::TopicNotFound { id });
+    /// Returns 404 if not found, and refuses as [`Self::check_deletable`]
+    /// does. The topic directory on disk is preserved.
+    pub async fn delete_topic(&self, id: Uuid) -> Result<Option<Vec<Uuid>>, GatewayError> {
+        match self
+            .topic_store
+            .delete(id)
+            .await
+            .map_err(refused_deletion)?
+        {
+            TopicDeletion::Deleted { sessions } => Ok(Some(sessions)),
+            TopicDeletion::WorkflowRunsOpen => Ok(None),
+            TopicDeletion::NotFound => Err(GatewayError::TopicNotFound { id }),
         }
+    }
+}
 
-        Ok(())
+fn refused_deletion(error: swage_core::StorageError) -> GatewayError {
+    match error {
+        swage_core::StorageError::ConstraintViolation(why) => GatewayError::TopicConflict(why),
+        other => GatewayError::Storage(other),
     }
 }
 

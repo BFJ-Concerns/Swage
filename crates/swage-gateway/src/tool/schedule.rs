@@ -1023,6 +1023,7 @@ mod tests {
             tool: SCHEDULE_TOOL,
             session_id,
             agent_id: "gateway".into(),
+            policy: None,
             turn_id: None,
         }
     }

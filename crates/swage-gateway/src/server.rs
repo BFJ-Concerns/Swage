@@ -160,6 +160,11 @@ pub fn build_router(state: AppState) -> Router {
             std::sync::Arc::clone(&state.page_token),
             crate::same_origin::same_origin_middleware,
         ))
+        // Refuse what a browser asks for ahead of a click, by whichever
+        // route (crate::fetched_ahead).
+        .layer(middleware::from_fn(
+            crate::fetched_ahead::refuse_fetched_ahead,
+        ))
         // Emit a tracing span for every inbound request.
         .layer(TraceLayer::new_for_http())
         // Assign a UUID request_id to each request; the ID is inherited by all
@@ -1028,7 +1033,7 @@ mod tests {
     async fn a_gateway_bound_to_one_network_address_pairs_from_its_own_machine() {
         use std::net::SocketAddr;
 
-        let addresses: Vec<_> = crate::handlers::gateway::local_interface_addresses()
+        let addresses: Vec<_> = swage_provider::own_addresses::interface_addresses()
             .unwrap()
             .into_iter()
             .filter(|address| address.is_ipv4() && !address.is_loopback())

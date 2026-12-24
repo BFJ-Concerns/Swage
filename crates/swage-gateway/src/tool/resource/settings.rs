@@ -18,26 +18,31 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         links, the background pattern, whether replies are drawn from their Markdown, and \
         which messages name their model.\n\n\
         `get_settings` returns every setting under the section and name that `change_settings` \
-        takes, except that an address, such as a provider's or the search backend's `base_url`, \
-        reads as its origin alone and a provider's key only as `has_credential`, so name an \
-        address only to change it. `change_settings` changes only what its body names and keeps \
-        everything else as it stands: the body is `{\"change\": {...}}`, where a setting given a value takes it, an \
+        takes. An address, such as a provider's or the search backend's `base_url`, reads as \
+        its origin alone, so name one only to change it. Some of what it returns is reported \
+        and cannot be set: `revision`, `listed_model_counts`, `model_effort_choices`, \
+        `agent_set_addresses`, `sandbox`, `restart_required`, `can_restart`, a provider's \
+        `has_credential`, and a model's `listed`, `missing_from_listing` and `from_listing`. A \
+        change naming one of those to set it, or a name that is no setting, is refused. \
+        `change_settings` changes only what its body names and keeps everything else as it \
+        stands: the body is `{\"change\": {...}}`, where a setting given a value takes it, an \
         object is merged into the object it names, `null` removes an entry such as a preset or \
         a provider or clears a setting that can be unset, and a list replaces the list. So \
         `{\"change\": {\"sessions\": {\"archive_after_days\": 30}}}` changes that one setting. \
+        Choosing `default_model` makes the provider that serves it the default provider too. \
         The Appearance and Accessibility choices are in the `display` section. One that is \
-        unset or `null` there leaves each browser to its own choice, which cannot be read \
-        here. \
+        unset or `null` there leaves each browser to its own choice, which cannot be read here. \
         A provider's key is given as `api_key` in that provider's entry; it is stored as a \
-        secret and never read back. A key the install already holds, in an environment variable \
-        or a stored secret, is the person's to attach on the Providers page, and a \
-        provider holding one keeps its endpoint and its `plaintext_credentials` policy unless \
-        they change them. The Python interpreter and the browser executable the gateway runs, \
-        and the hosts its browser may reach beyond the defaults, are the person's to choose. An \
-        address given to a provider or the search backend is public, or one the person has \
-        already given such a service. A \
-        change is checked as the Settings page checks a save, \
-        and one that is refused says which setting and why.\n\n\
+        secret and never read back. A stored secret the install already holds is the person's \
+        to attach on the Providers page, and a key in an environment variable is theirs to name \
+        in `config.toml`; a provider holding either keeps its endpoint and its \
+        `plaintext_credentials` policy unless they change them. A provider's program and \
+        sign-in directory, the Python interpreter and the browser executable the gateway runs, \
+        and the hosts its browser may reach beyond the defaults, are theirs to set in \
+        `config.toml`: no page sets them. An address given to a provider or the search backend \
+        is public, or one the person has already given such a service. A change is checked as \
+        the Settings page checks a save, and one that is refused says which setting and \
+        why.\n\n\
         The wrappers around provider calls are a list of their own, outside `get_settings`. A \
         wrapper is a plugin's: every request the gateway sends a model provider passes through \
         each one in the list's order, the reply passes back in reverse, and a wrapper can \

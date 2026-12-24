@@ -14,6 +14,9 @@ use swage_protocol::client::question::LocationAccess;
 /// child. Keyed by name; each entry records the child's agent, session, and
 /// thread.
 pub(crate) const DELEGATED_CHILDREN_METADATA_KEY: &str = "delegated_children";
+/// The folder of a scope's scratch directory that holds one folder for each
+/// session.
+pub(crate) const SESSION_FOLDERS_DIR: &str = "sessions";
 pub(crate) const WORKER_PLACEMENT_CWD_METADATA_KEY: &str = "worker_placement_cwd";
 /// Where a session's tool output is saved, recorded where that is not the
 /// session's own managed scratch directory (`session_tool_output_directory`).
@@ -341,7 +344,7 @@ pub(super) fn managed_scratch_workspace(
 ) -> PathBuf {
     scope
         .scratch_dir(config_root)
-        .join("sessions")
+        .join(SESSION_FOLDERS_DIR)
         .join(session_id.to_string())
 }
 
@@ -360,7 +363,7 @@ pub(crate) fn session_tool_output_directory(
     session_id: Uuid,
     session_metadata: Option<&serde_json::Value>,
 ) -> PathBuf {
-    let managed = scope.scratch_dir(config_root).join("sessions");
+    let managed = scope.scratch_dir(config_root).join(SESSION_FOLDERS_DIR);
     session_metadata
         .and_then(|metadata| metadata.get(TOOL_OUTPUT_DIRECTORY_METADATA_KEY))
         .and_then(serde_json::Value::as_str)
