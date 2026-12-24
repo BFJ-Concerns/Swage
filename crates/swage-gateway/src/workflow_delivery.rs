@@ -417,6 +417,7 @@ mod tests {
                 title: "Daily delivery".into(),
                 library_entry_id: None,
             },
+            "user",
         )
         .await
         .unwrap();
@@ -542,6 +543,7 @@ mod tests {
                 title: "Other surface".into(),
                 library_entry_id: None,
             },
+            "user",
         )
         .await
         .unwrap();

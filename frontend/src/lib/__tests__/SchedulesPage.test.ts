@@ -480,8 +480,23 @@ describe("SchedulesPage", () => {
     await flushUi();
 
     expect(operatorApi.triggerSchedule).toHaveBeenCalledWith("schedule-1");
-    expect(document.querySelector('[role="status"]')?.textContent).toContain("Run started: finished.");
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("Run started.");
     expect(buttonIn(item, "Hide its runs")).toBeDefined();
+  });
+
+  it.each([
+    ["running", "Run started."],
+    ["skipped", "The run was skipped."],
+    ["failed", "The run failed."],
+  ] as const)("says what came of asking for a run that is %s", async (state, words) => {
+    vi.mocked(operatorApi.triggerSchedule).mockResolvedValueOnce({ run: { ...RUN, id: "run-2", state } });
+    render();
+    await flushUi();
+
+    buttonIn(scheduleItem("Review the queue."), "Run now")!.click();
+    await flushUi();
+
+    expect(document.querySelector('[role="status"]')?.textContent).toContain(words);
   });
 
   it("pauses an active schedule and resumes a paused one", async () => {

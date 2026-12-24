@@ -582,6 +582,15 @@ fn require_attachment_write_access(
             path.starts_with(&root).then_some((root, access))
         })
         .max_by_key(|(root, access)| (root.components().count(), !access.grant.can_write));
+    if let Some((root, access)) = &effective
+        && !access.is_present
+    {
+        return Err(failure(format!(
+            "Nothing was written: workspace '{}' is no longer at {}, and a write there would start an empty folder in its place",
+            access.attachment.label,
+            root.display()
+        )));
+    }
     if let Some((_, access)) = effective
         && !access.grant.can_write
     {
@@ -2415,6 +2424,47 @@ mod regression_tests {
             ),
             "output grant exposed earlier scratch content: {outside:?}"
         );
+    }
+
+    /// A write into an attached folder that is not at its path is refused,
+    /// where it would otherwise make the folder again with one file in it,
+    /// also when a folder above it is attached for writing.
+    #[tokio::test]
+    async fn a_write_into_a_missing_attached_folder_is_refused() {
+        let storage: std::sync::Arc<dyn swage_storage::store::Storage> =
+            std::sync::Arc::new(crate::test_support::MockStorage::new());
+        let topic_id = uuid::Uuid::new_v4();
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let gone = parent.join("allotment");
+        for (label, path) in [("Work", &parent), ("Allotment", &gone)] {
+            storage
+                .create_workspace_attachment(swage_storage::model::NewWorkspaceAttachment {
+                    topic_id,
+                    label: label.into(),
+                    path: path.to_string_lossy().into_owned(),
+                    permissions: vec!["read".into(), "write".into()],
+                    is_trusted: true,
+                })
+                .await
+                .unwrap();
+        }
+        let write = |attachments: Vec<crate::turn::WorkspaceAttachmentAccess>, path: PathBuf| {
+            require_attachment_write_access(&attachments, &path, "file_write")
+        };
+        let attachments = || async {
+            crate::turn::load_workspace_attachment_access(&storage, topic_id)
+                .await
+                .unwrap()
+        };
+
+        let refused = write(attachments().await, gone.join("index.html"))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("'Allotment' is no longer at"), "{refused}");
+        write(attachments().await, parent.join("notes.md")).expect("the folder above is there");
+        std::fs::create_dir(&gone).unwrap();
+        write(attachments().await, gone.join("index.html")).expect("the folder is back");
     }
 
     #[cfg(unix)]

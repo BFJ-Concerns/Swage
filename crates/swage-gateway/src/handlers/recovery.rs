@@ -9,6 +9,7 @@ use axum::{extract::State, http::StatusCode};
 use uuid::Uuid;
 
 use crate::{
+    config_change::RouteCaller,
     error::{ApiError, Json, Path},
     onboarding::{ImportGatewayRecoveryRequest, RecoveryExportListResponse, RecoveryExportSummary},
     state::AppState,
@@ -18,10 +19,11 @@ use crate::{
 /// with its summary, which names the id it is downloaded by.
 pub async fn capture_gateway_recovery_export(
     State(state): State<AppState>,
+    caller: RouteCaller,
 ) -> Result<(StatusCode, Json<RecoveryExportSummary>), ApiError> {
     Ok((
         StatusCode::CREATED,
-        Json(crate::onboarding::capture_gateway_recovery_export(&state).await?),
+        Json(crate::onboarding::capture_gateway_recovery_export(&state, &caller).await?),
     ))
 }
 

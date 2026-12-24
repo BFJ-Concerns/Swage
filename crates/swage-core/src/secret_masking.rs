@@ -33,6 +33,23 @@ impl RegisteredSecretValues {
             .unwrap_or_else(|poison| poison.into_inner()) = Arc::new(values);
     }
 
+    /// Add one value to the set, which a later [`Self::replace`] keeps only
+    /// if it names it too.
+    pub fn include(&self, value: &str) {
+        if value.is_empty() {
+            return;
+        }
+        let mut values = self
+            .values
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if values.iter().any(|held| held == value) {
+            return;
+        }
+        let at = values.partition_point(|held| held.len() >= value.len());
+        Arc::make_mut(&mut *values).insert(at, value.to_owned());
+    }
+
     /// The values as they stand, longest first.
     pub fn current(&self) -> Arc<Vec<String>> {
         Arc::clone(
@@ -1031,6 +1048,16 @@ mod tests {
         let mut text = "see xxabcxx and abc".to_string();
         assert!(set.mask(&mut text));
         assert_eq!(text, "see [REDACTED_SECRET] and [REDACTED_SECRET]");
+    }
+
+    #[test]
+    fn a_value_added_to_the_set_is_masked_in_its_place_among_the_rest() {
+        let set = RegisteredSecretValues::default();
+        set.replace(vec!["abc".into()]);
+        for value in ["xxabcxx", "b", "abc", ""] {
+            set.include(value);
+        }
+        assert_eq!(*set.current(), ["xxabcxx", "abc", "b"]);
     }
 
     #[test]

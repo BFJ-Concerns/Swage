@@ -134,6 +134,7 @@ fn test_environment() -> swage_context::orientation::SessionEnvironment {
         topic_description: String::new(),
         tool_root: swage_context::orientation::ToolRoot::ManagedScratch("/scratch/session".into()),
         workspaces: vec![],
+        missing_workspaces: vec![],
         started_at: chrono::Utc::now(),
         channel: None,
         sandboxed_ssh: None,

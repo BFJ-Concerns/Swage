@@ -10,9 +10,9 @@ use swage_core::StorageError;
 use swage_protocol::client::plugin::{PluginInstallEnablement, PluginSettingsSection};
 
 use crate::model::{
-    NewAuditEvent, NewPluginRevision, PluginEnablementRecord, PluginRevisionRecord,
+    AGENT_OWNER, NewAuditEvent, NewPluginRevision, PluginEnablementRecord, PluginRevisionRecord,
     PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord,
-    SecretRecord, plugin_settings_audit_state,
+    SecretChangeMaker, SecretRecord, plugin_settings_audit_state,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::PluginStore;
@@ -377,6 +377,68 @@ fn removed_settings(
         .collect()
 }
 
+/// The record of one change to what `declared` is granted.
+fn grant_event(
+    declared: &PluginSecretDeclaration,
+    kind: &str,
+    summary: &str,
+    previous: Option<Uuid>,
+    granted: Option<Uuid>,
+    maker: SecretChangeMaker<'_>,
+) -> NewAuditEvent {
+    NewAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        session_id: maker.session_id,
+        entity_kind: "plugin".into(),
+        entity_id: declared.plugin_name.clone(),
+        event_kind: kind.into(),
+        summary: summary.into(),
+        metadata: serde_json::json!({
+            "revision": declared.revision,
+            "declared_name": declared.name,
+            "previous_secret_id": previous,
+            "secret_id": granted,
+            "source": maker.source,
+        }),
+    }
+}
+
+/// Remove every grant an agent made of the secret `id`, recording each as
+/// taken back by `maker`, whose change made the secret the person's.
+pub(super) fn take_back_agents_grants(
+    conn: &rusqlite::Connection,
+    id: Uuid,
+    maker: SecretChangeMaker<'_>,
+) -> rusqlite::Result<()> {
+    let taken_back = conn
+        .prepare(
+            "DELETE FROM plugin_secret_grants WHERE secret_id = ?1 AND made_by_agent = 1
+             RETURNING plugin_name, revision, declared_name",
+        )?
+        .query_map([id.to_string()], |row| {
+            Ok(PluginSecretDeclaration {
+                plugin_name: row.get(0)?,
+                revision: row.get(1)?,
+                name: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for declared in &taken_back {
+        super::audit::insert_audit_event(
+            conn,
+            grant_event(
+                declared,
+                "secret_revoked",
+                "Took back an agent's grant of a secret that is now the person's",
+                Some(id),
+                None,
+                maker,
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl PluginStore for SqliteStorage {
     async fn record_plugin_revision(
@@ -603,8 +665,7 @@ impl PluginStore for SqliteStorage {
         &self,
         declared: &PluginSecretDeclaration,
         secret_id: Option<Uuid>,
-        source: &str,
-        session_id: Option<Uuid>,
+        maker: SecretChangeMaker<'_>,
     ) -> Result<PluginSecretGrantChange, StorageError> {
         self.with_conn(|conn| {
             let transaction = conn.unchecked_transaction()?;
@@ -618,15 +679,27 @@ impl PluginStore for SqliteStorage {
                 return Ok(PluginSecretGrantChange::StaleRevision);
             }
 
-            let previous: Option<String> = transaction.query_row(
-                "SELECT secret_id FROM plugin_secret_grants
+            let previous: Option<(String, bool)> = transaction.query_row(
+                "SELECT secret_id, made_by_agent FROM plugin_secret_grants
                  WHERE plugin_name = ?1 AND revision = ?2 AND declared_name = ?3",
                 params![declared.plugin_name, declared.revision, declared.name],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional()?;
-            let previous = previous.as_deref().map(parse_uuid).transpose()?;
+            let made_by_agent = previous.as_ref().is_some_and(|(_, by_agent)| *by_agent);
+            let previous = previous.map(|(id, _)| parse_uuid(&id)).transpose()?;
 
             if let Some(id) = secret_id {
+                if maker.by_agent {
+                    let agents: bool = transaction.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM secrets WHERE id = ?1
+                         AND owner_kind = ?2 AND backend_kind = 'managed')",
+                        params![id.to_string(), AGENT_OWNER],
+                        |row| row.get(0),
+                    )?;
+                    if !agents {
+                        return Ok(PluginSecretGrantChange::NotAnAgentsSecret);
+                    }
+                }
                 let available: bool = transaction.query_row(
                     "SELECT EXISTS (SELECT 1 FROM secrets WHERE id = ?1 AND status = 'active'
                      AND (scope_kind = 'global' OR (scope_kind = 'plugin' AND scope_id = ?2)))",
@@ -637,17 +710,25 @@ impl PluginStore for SqliteStorage {
                     return Ok(PluginSecretGrantChange::UnavailableSecret);
                 }
             }
-            if previous == secret_id {
+            let becomes_the_persons = made_by_agent && !maker.by_agent;
+            if previous == secret_id && !becomes_the_persons {
                 return Ok(PluginSecretGrantChange::Applied);
             }
 
             let (kind, summary) = if let Some(id) = secret_id {
                 transaction.execute(
-                    "INSERT INTO plugin_secret_grants (plugin_name, revision, declared_name, secret_id)
-                     VALUES (?1, ?2, ?3, ?4)
+                    "INSERT INTO plugin_secret_grants (plugin_name, revision, declared_name, secret_id, made_by_agent)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT (plugin_name, revision, declared_name)
-                     DO UPDATE SET secret_id = excluded.secret_id",
-                    params![declared.plugin_name, declared.revision, declared.name, id.to_string()],
+                     DO UPDATE SET secret_id = excluded.secret_id,
+                                   made_by_agent = excluded.made_by_agent",
+                    params![
+                        declared.plugin_name,
+                        declared.revision,
+                        declared.name,
+                        id.to_string(),
+                        maker.by_agent
+                    ],
                 )?;
                 ("secret_granted", "Granted a declared secret to a plugin")
             } else {
@@ -658,21 +739,10 @@ impl PluginStore for SqliteStorage {
                 )?;
                 ("secret_revoked", "Revoked a declared secret from a plugin")
             };
-            super::audit::insert_audit_event(&transaction, NewAuditEvent {
-                id: Uuid::new_v4().to_string(),
-                session_id,
-                entity_kind: "plugin".into(),
-                entity_id: declared.plugin_name.clone(),
-                event_kind: kind.into(),
-                summary: summary.into(),
-                metadata: serde_json::json!({
-                    "revision": declared.revision,
-                    "declared_name": declared.name,
-                    "previous_secret_id": previous,
-                    "secret_id": secret_id,
-                    "source": source,
-                }),
-            })?;
+            super::audit::insert_audit_event(
+                &transaction,
+                grant_event(declared, kind, summary, previous, secret_id, maker),
+            )?;
             transaction.commit()?;
             Ok(PluginSecretGrantChange::Applied)
         }).await

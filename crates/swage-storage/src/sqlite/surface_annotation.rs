@@ -47,13 +47,14 @@ pub(crate) fn row_to_annotation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sur
         body: row.get(3)?,
         tags: decode_tags(&tags),
         author: row.get(5)?,
+        edited_by: row.get(9)?,
         created_at: parse_dt(&created)?,
         updated_at: parse_dt(&updated)?,
     })
 }
 
-pub(crate) const COLUMNS: &str =
-    "id, surface_id, module_id, body, tags, author, created_at, updated_at, resolved_at";
+pub(crate) const COLUMNS: &str = "id, surface_id, module_id, body, tags, author, created_at, updated_at, \
+     resolved_at, edited_by";
 
 #[async_trait]
 impl SurfaceAnnotationStore for SqliteStorage {
@@ -94,6 +95,7 @@ impl SurfaceAnnotationStore for SqliteStorage {
                 body: annotation.body,
                 tags: annotation.tags,
                 author: annotation.author,
+                edited_by: None,
                 created_at: now,
                 updated_at: now,
             })
@@ -136,14 +138,17 @@ impl SurfaceAnnotationStore for SqliteStorage {
         id: Uuid,
         body: &str,
         tags: &[String],
+        edited_by: &str,
     ) -> Result<(), StorageError> {
+        let edited_by = edited_by.to_owned();
         let body = body.to_owned();
         let tags = encode_tags(tags);
         self.with_conn(move |conn| {
             let now_str = Utc::now().to_rfc3339();
             conn.execute(
-                "UPDATE surface_annotations SET body = ?1, tags = ?2, updated_at = ?3 WHERE id = ?4",
-                params![&body, &tags, &now_str, id.to_string()],
+                "UPDATE surface_annotations
+                 SET body = ?1, tags = ?2, updated_at = ?3, edited_by = ?4 WHERE id = ?5",
+                params![&body, &tags, &now_str, &edited_by, id.to_string()],
             )?;
             conn.execute(
                 "UPDATE surfaces SET updated_at = ?1
@@ -332,7 +337,12 @@ mod tests {
             .unwrap();
 
         storage
-            .update_surface_annotation(annotation.id, "after", &["settled".to_string()])
+            .update_surface_annotation(
+                annotation.id,
+                "after",
+                &["settled".to_string()],
+                "assistant",
+            )
             .await
             .unwrap();
 
@@ -344,6 +354,11 @@ mod tests {
         assert_eq!(read.body, "after");
         assert_eq!(read.tags, vec!["settled"], "tags are replaced, not merged");
         assert_eq!(read.created_at, annotation.created_at, "identity survives");
+        assert_eq!(
+            (read.author.as_str(), read.edited_by.as_deref()),
+            ("user", Some("assistant")),
+            "the note keeps who left it and says who changed it"
+        );
     }
 
     /// The deletion's audit event goes through the audit writer: a large

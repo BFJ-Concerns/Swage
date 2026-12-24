@@ -4,7 +4,7 @@
 use serde_json::json;
 
 use super::super::tests::{context, resource_tool, sqlite_state_with_session};
-use crate::secret::{AGENT_OWNER, CreateSecretRequest, MANAGED_BACKEND};
+use crate::secret::{CreateSecretRequest, MANAGED_BACKEND};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_captures_an_export_and_reads_only_its_summary() {
@@ -15,7 +15,7 @@ async fn an_agent_captures_an_export_and_reads_only_its_summary() {
         .create_secret(CreateSecretRequest {
             name: "service-token".into(),
             material_kind: "api_key".into(),
-            owner_kind: AGENT_OWNER.into(),
+            owner_kind: "operator".into(),
             backend_kind: MANAGED_BACKEND.into(),
             scope_kind: "global".into(),
             scope_id: None,

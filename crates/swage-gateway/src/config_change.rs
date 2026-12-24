@@ -85,6 +85,15 @@ impl<'a> ConfigChangeCaller<'a> {
         (self.source, self.session_id)
     }
 
+    /// Who a store that changes a secret or a grant is told made the change.
+    pub(crate) fn secret_change_maker(&self) -> swage_storage::model::SecretChangeMaker<'a> {
+        swage_storage::model::SecretChangeMaker {
+            source: self.source,
+            session_id: self.session_id,
+            by_agent: self.made_by_an_agent(),
+        }
+    }
+
     /// Whether an agent made the change: only an agent's tool makes one
     /// inside a conversation, and only such a change carries its session.
     pub(crate) fn made_by_an_agent(&self) -> bool {
@@ -141,6 +150,8 @@ pub struct AgentCaller {
     /// The agent that made the call, which a record naming its author by
     /// agent, as a surface's does, names.
     pub agent_id: std::sync::Arc<str>,
+    /// The turn the call was made in, where it was made in one.
+    pub turn_id: Option<Uuid>,
 }
 
 impl AgentCaller {
@@ -150,7 +161,17 @@ impl AgentCaller {
             tool,
             session_id: calling_session(tool, context)?,
             agent_id: context.agent_id().into(),
+            turn_id: context.turn_id(),
         })
+    }
+
+    /// This agent, as the audit record of what it does names it.
+    pub(crate) fn acting(&self) -> swage_storage::ActingAgent {
+        swage_storage::ActingAgent {
+            agent_id: self.agent_id.to_string(),
+            session_id: self.session_id,
+            turn_id: self.turn_id,
+        }
     }
 }
 
@@ -178,6 +199,9 @@ impl AgentCaller {
 pub struct RouteCaller(Option<AgentCaller>);
 
 impl RouteCaller {
+    /// The person at a client, which every caller is that names no agent.
+    pub const PERSON: Self = Self(None);
+
     /// The attribution a configuration service records the change under.
     pub fn config_change(&self) -> ConfigChangeCaller<'static> {
         match &self.0 {
@@ -197,6 +221,11 @@ impl RouteCaller {
     /// The agent the route is serving; `None` for the person at a client.
     pub fn agent(&self) -> Option<&AgentCaller> {
         self.0.as_ref()
+    }
+
+    /// The agent the route is serving, as an audit record names it.
+    pub(crate) fn acting(&self) -> Option<swage_storage::ActingAgent> {
+        self.agent().map(AgentCaller::acting)
     }
 
     /// Who a record that names its author by agent says made the change:
@@ -265,15 +294,67 @@ pub async fn record_config_change(
     record_config_change_in(state.storage.as_ref(), change).await
 }
 
+/// What a change was made to, as [`record_callers_change`] records it.
+pub(crate) struct Changed<'a> {
+    pub entity_kind: &'a str,
+    pub entity_id: Uuid,
+    /// The conversation it is, or belongs to, which the record is found
+    /// from. `None` for what belongs to none.
+    pub conversation: Option<Uuid>,
+}
+
+/// Record a change `caller` made to a thing that may outlast every
+/// conversation, or that ends with the change: the record is filed under no
+/// session, so deleting one never takes it, and names the agent, its
+/// session and its turn where an agent made the change.
+///
+/// `summary` says what was done; `prior_state` and `new_state` are as
+/// [`ConfigChange`] has them.
+pub(crate) async fn record_callers_change(
+    state: &AppState,
+    caller: &RouteCaller,
+    changed: Changed<'_>,
+    action: &str,
+    summary: &str,
+    prior_state: Option<serde_json::Value>,
+    new_state: Option<serde_json::Value>,
+) -> Result<(), GatewayError> {
+    let mut event = config_change_event(ConfigChange {
+        entity_kind: changed.entity_kind,
+        entity_id: &changed.entity_id.to_string(),
+        action,
+        source: caller.config_change().source,
+        session_id: None,
+        summary,
+        prior_state,
+        new_state,
+    });
+    if let Some(agent) = caller.acting() {
+        agent.name_in(&mut event.metadata);
+    }
+    if let Some(session_id) = changed.conversation {
+        swage_storage::name_acted_on(session_id, &mut event.metadata);
+    }
+    write_change(state.storage.as_ref(), event).await
+}
+
 /// [`record_config_change`], for a service that holds the store rather than
 /// the gateway's state.
 pub async fn record_config_change_in(
     storage: &dyn swage_storage::store::Storage,
     change: ConfigChange<'_>,
 ) -> Result<(), GatewayError> {
-    let summary = change.summary.to_owned();
+    write_change(storage, config_change_event(change)).await
+}
+
+/// Write the record of a change already made.
+pub(crate) async fn write_change(
+    storage: &dyn swage_storage::store::Storage,
+    event: swage_storage::NewAuditEvent,
+) -> Result<(), GatewayError> {
+    let summary = event.summary.clone();
     storage
-        .create_audit_event(config_change_event(change))
+        .create_audit_event(event)
         .await
         .map(|_| ())
         .map_err(|error| {

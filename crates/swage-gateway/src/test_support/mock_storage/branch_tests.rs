@@ -613,6 +613,7 @@ async fn the_mock_copies_ending_and_call_settlement_as_sqlite_does() {
                             sqlite_anchor,
                             before,
                             held.then_some(sqlite_turn),
+                            None,
                         )
                         .await
                         .unwrap();
@@ -622,6 +623,7 @@ async fn the_mock_copies_ending_and_call_settlement_as_sqlite_does() {
                             mock_anchor,
                             before,
                             held.then_some(mock_turn),
+                            None,
                         )
                         .await
                         .unwrap();

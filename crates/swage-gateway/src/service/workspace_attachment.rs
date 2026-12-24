@@ -64,7 +64,9 @@ impl WorkspaceAttachmentService {
         })
     }
 
-    /// Attach a folder and record the grant, including any default or active selection.
+    /// Attach a folder and record the grant, including any default or active
+    /// selection. A topic's first folder becomes its default whoever attaches
+    /// it and whether or not they ask.
     pub async fn attach_workspace(
         &self,
         topic_id: Uuid,
@@ -174,6 +176,13 @@ impl WorkspaceAttachmentService {
                 WorkspaceAttachmentEdit::Detach => ("detach_workspace", "detached workspace"),
             },
         };
+        // A folder attached as a conversation's own is found from there.
+        let chosen_in = match &change {
+            WorkspaceAttachmentChange::Attach {
+                active_session_id, ..
+            } => *active_session_id,
+            WorkspaceAttachmentChange::Edit { .. } => None,
+        };
         let (source, session_id) = self.caller.audit_fields();
         let storage = Arc::clone(&self.storage);
         let grants = self.state.sandbox_grants.clone();
@@ -189,7 +198,7 @@ impl WorkspaceAttachmentService {
                             } else {
                                 summary_prefix.to_owned()
                             };
-                            Ok(config_change_event(ConfigChange {
+                            let mut event = config_change_event(ConfigChange {
                                 entity_kind: "workspace_attachment",
                                 entity_id: &workspace.id.to_string(),
                                 action,
@@ -198,7 +207,11 @@ impl WorkspaceAttachmentService {
                                 summary: &summary,
                                 prior_state: prior.map(workspace_snapshot).transpose()?,
                                 new_state: new.map(workspace_snapshot).transpose()?,
-                            }))
+                            });
+                            if let Some(session_id) = chosen_in {
+                                swage_storage::name_acted_on(session_id, &mut event.metadata);
+                            }
+                            Ok(event)
                         }),
                     )
                     .await
@@ -294,7 +307,8 @@ fn workspace_to_response(workspace: WorkspaceAttachment) -> WorkspaceAttachmentR
     }
 }
 
-fn workspace_path(workspace: &WorkspaceAttachment) -> &Path {
+/// Where an attachment's folder is granted.
+pub(crate) fn workspace_path(workspace: &WorkspaceAttachment) -> &Path {
     Path::new(if workspace.canonical_path.is_empty() {
         &workspace.path
     } else {
@@ -303,17 +317,18 @@ fn workspace_path(workspace: &WorkspaceAttachment) -> &Path {
 }
 
 fn workspace_is_missing(workspace: &WorkspaceAttachment) -> bool {
-    !workspace_path(workspace).exists()
+    !workspace_path(workspace).is_dir()
 }
 
 /// Observe attachment availability without updating the stored missing flag.
 pub(super) fn current_workspace_response(
     workspace: WorkspaceAttachment,
 ) -> WorkspaceAttachmentResponse {
-    let availability = workspace_path(&workspace).try_exists();
+    let path = workspace_path(&workspace);
+    let availability = path.try_exists().map(|_| path.is_dir());
     let mut response = workspace_to_response(workspace);
     match availability {
-        Ok(exists) => response.is_missing = !exists,
+        Ok(is_folder) => response.is_missing = !is_folder,
         Err(error) => {
             response.is_missing = true;
             response.path_error = Some(error.to_string());

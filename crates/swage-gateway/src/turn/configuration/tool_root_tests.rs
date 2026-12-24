@@ -196,6 +196,7 @@ fn agent_workspace_uses_active_workspace_and_attachment_grants() {
     std::fs::create_dir_all(&attachment_workspace).unwrap();
 
     let policy = TrustedWorkspacePolicy {
+        missing: Vec::new(),
         read_only_limits: Vec::new(),
         remembered_locations: Vec::new(),
         permissions: WorkspacePermissionSummary {

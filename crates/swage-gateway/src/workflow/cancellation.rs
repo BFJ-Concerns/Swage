@@ -79,10 +79,27 @@ async fn recorded_request(
         .transpose()
 }
 
+/// The record of a Stop asked of run `id`. `dispatched_from` is the
+/// conversation whose work started the run
+/// ([`super::dispatching_session`]), which the record is found from.
 pub(super) fn cancellation_request_event(
     id: Uuid,
+    dispatched_from: Option<Uuid>,
     cancellation: &swage_protocol::client::workflow::WorkflowRunCancellation,
 ) -> NewAuditEvent {
+    let mut metadata = serde_json::to_value(cancellation).expect("cancellation serialises");
+    // An agent's Stop is found from its conversation as its other acts are.
+    if let (Some(agent_id), Some(session_id)) = (&cancellation.actor, cancellation.session_id) {
+        swage_storage::ActingAgent {
+            agent_id: agent_id.clone(),
+            session_id,
+            turn_id: None,
+        }
+        .name_in(&mut metadata);
+    }
+    if let Some(session_id) = dispatched_from {
+        swage_storage::name_acted_on(session_id, &mut metadata);
+    }
     NewAuditEvent {
         id: Uuid::new_v4().to_string(),
         session_id: None,
@@ -90,7 +107,7 @@ pub(super) fn cancellation_request_event(
         entity_id: id.to_string(),
         event_kind: "cancellation_requested".into(),
         summary: format!("Workflow cancellation requested ({})", cancellation.source),
-        metadata: serde_json::to_value(cancellation).expect("cancellation serialises"),
+        metadata,
     }
 }
 
@@ -100,6 +117,7 @@ pub(super) fn cancellation_request_event(
 /// whose ending was not written end as cancelled.
 fn drain_stop_event(
     id: Uuid,
+    dispatched_from: Option<Uuid>,
     cancellation: &swage_protocol::client::workflow::WorkflowRunCancellation,
 ) -> NewAuditEvent {
     NewAuditEvent {
@@ -108,17 +126,22 @@ fn drain_stop_event(
             "Workflow Stop requested while its work drained ({})",
             cancellation.source
         ),
-        ..cancellation_request_event(id, cancellation)
+        ..cancellation_request_event(id, dispatched_from, cancellation)
     }
 }
 
 pub(super) async fn record_cancellation_request(
     storage: &dyn Storage,
     id: Uuid,
+    dispatched_from: Option<Uuid>,
     cancellation: &swage_protocol::client::workflow::WorkflowRunCancellation,
 ) -> Result<(), ApiError> {
     storage
-        .create_audit_event(cancellation_request_event(id, cancellation))
+        .create_audit_event(cancellation_request_event(
+            id,
+            dispatched_from,
+            cancellation,
+        ))
         .await
         .map_err(internal)?;
     Ok(())
@@ -130,7 +153,7 @@ pub async fn cancel_run(
     Path(id): Path<Uuid>,
 ) -> Result<Json<WorkflowRun>, ApiError> {
     let (source, actor) = match caller.agent() {
-        Some(agent) => ("agent request", Some(agent.tool.to_owned())),
+        Some(agent) => ("agent request", Some(agent.agent_id.to_string())),
         None => ("API request", None),
     };
     let cancellation = swage_protocol::client::workflow::WorkflowRunCancellation {
@@ -187,6 +210,9 @@ async fn cancel_detached(
         if crate::tool::workflow_run_status::is_terminal_run_state(&run.state) {
             return run_wire(run);
         }
+        let dispatched_from = super::dispatching_session(state, &run)
+            .await
+            .map_err(internal)?;
         let expected_state = match run.state.as_str() {
             "parked" => Some("parked"),
             "interrupted" => Some("interrupted"),
@@ -218,9 +244,9 @@ async fn cancel_detached(
                     // A generation already stopping takes no second request.
                     if !generation.is_stopped() {
                         let event = if generation.result_taken() {
-                            drain_stop_event(id, &cancellation)
+                            drain_stop_event(id, dispatched_from, &cancellation)
                         } else {
-                            cancellation_request_event(id, &cancellation)
+                            cancellation_request_event(id, dispatched_from, &cancellation)
                         };
                         state
                             .storage
@@ -257,6 +283,9 @@ pub(super) async fn cancel_without_engine(
     cancellation: &swage_protocol::client::workflow::WorkflowRunCancellation,
     record_request: bool,
 ) -> Result<Option<WorkflowRun>, ApiError> {
+    let dispatched_from = super::dispatching_session(state, run)
+        .await
+        .map_err(internal)?;
     let outcome = WorkflowRunOutcome {
         expected_state,
         state: "cancelled",
@@ -265,7 +294,11 @@ pub(super) async fn cancel_without_engine(
         error: None,
         cancellation: Some(cancellation.clone()),
         events: if record_request {
-            vec![cancellation_request_event(run.id, cancellation)]
+            vec![cancellation_request_event(
+                run.id,
+                dispatched_from,
+                cancellation,
+            )]
         } else {
             Vec::new()
         },

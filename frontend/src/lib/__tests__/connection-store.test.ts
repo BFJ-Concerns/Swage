@@ -55,6 +55,8 @@ function createMockWsClient(): MockWsClient {
     onStatusChange: vi.fn((handler) => {
       statusHandler = handler;
     }),
+    hasWaitingFrames: vi.fn(() => false),
+    onWaitingOver: vi.fn(),
 
     triggerStatus: (s, message) => statusHandler?.(s, message),
     triggerEvent: (e) => eventHandler?.(e),
