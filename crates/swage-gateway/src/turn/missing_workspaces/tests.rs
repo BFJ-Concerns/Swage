@@ -87,15 +87,14 @@ async fn a_gone_project_folder_is_told_once_each_time_it_goes_and_never_made() {
     let (project, moved) = (root.join("allotment"), root.join("mill-lane"));
     std::fs::create_dir(&project).unwrap();
     attach(storage.as_ref(), topic_id, &project, true).await;
-    // What the model was told of where it is, on its latest request.
+    // What the model was last told of where it is, on its latest request.
     let place = || {
         let requests = captured.lock().unwrap();
-        requests.last().unwrap().messages[0]
-            .text_content()
-            .split_once("## Where you are")
+        let request = requests.last().unwrap().messages.iter().rev();
+        request
+            .map(swage_core::ChatMessage::text_content)
+            .find_map(|text| Some(text.split_once("## Where you are")?.1.to_owned()))
             .expect("the request says where the session is")
-            .1
-            .to_owned()
     };
     let working_in = format!("Working directory: {}", project.display());
 

@@ -931,6 +931,7 @@ async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
             outcome: swage_agent::ProviderRoundOutcome::Responded { tool_calls: 0 },
         })
         .unwrap();
+    let skill_files = Default::default();
     // A listener still owns a sender after the runtime has returned.
     let projection = crate::turn::projection::project_agent_events(
         &state,
@@ -948,6 +949,7 @@ async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
             initial_model: None,
             failure_wording: &wording,
             workflow_observer: None,
+            skill_files: &skill_files,
         },
         event_rx,
         tokio::spawn(async { 42 }),

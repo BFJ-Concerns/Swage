@@ -1,6 +1,7 @@
 use super::{
     AppState, BTreeMap, ChatMessage, GatewayError, HashMap, HashSet, Role, ToolCall,
-    ToolCallRecord, ToolResult, Uuid, provider_record::known_secret_values,
+    ToolCallRecord, ToolResult, Uuid, opening::StandingOpening,
+    provider_record::known_secret_values,
 };
 use swage_core::secret_masking::{REDACTED_SECRET, mask_json_strings, mask_record_text};
 use swage_core::{NativeReasoning, build_tool_round_messages_with_reasoning};
@@ -21,8 +22,10 @@ pub(super) async fn rebuild_thread_history_messages(
         None,
         Some(&[]),
         &swage_core::DeliveredMaterialFrame::authored(),
+        None,
     )
     .await
+    .map(|history| history.messages)
 }
 
 #[cfg(test)]
@@ -37,8 +40,75 @@ pub(super) async fn rebuild_thread_history_messages_with_secrets(
         None,
         Some(secret_values),
         &swage_core::DeliveredMaterialFrame::authored(),
+        None,
     )
     .await
+    .map(|history| history.messages)
+}
+
+/// The conversation so far, for the turn about to be sent.
+pub(super) struct RebuiltHistory {
+    /// As a turn that opens afresh sends it.
+    pub messages: Vec<ChatMessage>,
+    /// As a turn that keeps the standing opening sends it: with what the
+    /// turns since told of it, and the instructions of the skills loaded in
+    /// them whole, since neither is in that opening. `None` where there is
+    /// nothing of the kind.
+    pub under_opening: Option<Vec<ChatMessage>>,
+    /// The message a change this turn tells goes on, by its place in either.
+    pub tell_on: Option<usize>,
+}
+
+impl RebuiltHistory {
+    /// Each form with [`keep_reasoning_sent_back`] applied, which leaves
+    /// every message in its place.
+    pub(super) fn keep_reasoning_sent_back(
+        self,
+        config: &swage_config::ResolvedConfig,
+        reach: swage_core::ReasoningReplay,
+    ) -> Self {
+        Self {
+            messages: keep_reasoning_sent_back(self.messages, config, reach),
+            under_opening: self
+                .under_opening
+                .map(|messages| keep_reasoning_sent_back(messages, config, reach)),
+            tell_on: self.tell_on,
+        }
+    }
+}
+
+/// [`rebuild_thread_history_messages_with_retrieval`] for the turn `turn_id`,
+/// under the opening the thread stands on.
+pub(super) async fn rebuild_history_under_opening(
+    state: &AppState,
+    thread_id: Uuid,
+    retrieval: swage_core::ReplayRetrieval,
+    frame: &swage_core::DeliveredMaterialFrame,
+    turn_id: Uuid,
+    standing: Option<&StandingOpening>,
+) -> Result<RebuiltHistory, GatewayError> {
+    let secret_values = replay_secret_values(state, thread_id).await;
+    rebuild_thread_history(
+        state.storage.as_ref(),
+        thread_id,
+        Some(retrieval),
+        secret_values.as_deref(),
+        frame,
+        Some((turn_id, standing)),
+    )
+    .await
+}
+
+/// The registered values masked in what is replayed; `None` where they could
+/// not be read, and nothing that might hold one is replayed.
+async fn replay_secret_values(state: &AppState, thread_id: Uuid) -> Option<Vec<String>> {
+    match known_secret_values(state).await {
+        Ok(values) => Some(values),
+        Err(_) => {
+            tracing::warn!(%thread_id, "omitting replayed arguments and results because secret redaction is unavailable");
+            None
+        }
+    }
 }
 
 pub(super) async fn rebuild_thread_history_messages_with_retrieval(
@@ -47,21 +117,17 @@ pub(super) async fn rebuild_thread_history_messages_with_retrieval(
     retrieval: swage_core::ReplayRetrieval,
     frame: &swage_core::DeliveredMaterialFrame,
 ) -> Result<Vec<ChatMessage>, GatewayError> {
-    let secret_values = match known_secret_values(state).await {
-        Ok(values) => Some(values),
-        Err(_) => {
-            tracing::warn!(%thread_id, "omitting replayed arguments and results because secret redaction is unavailable");
-            None
-        }
-    };
+    let secret_values = replay_secret_values(state, thread_id).await;
     rebuild_thread_history(
         state.storage.as_ref(),
         thread_id,
         Some(retrieval),
         secret_values.as_deref(),
         frame,
+        None,
     )
     .await
+    .map(|history| history.messages)
 }
 
 /// Keep every attempt in the transcript. In model history the newest
@@ -111,7 +177,8 @@ async fn rebuild_thread_history(
     retrieval: Option<swage_core::ReplayRetrieval>,
     secret_values: Option<&[String]>,
     frame: &swage_core::DeliveredMaterialFrame,
-) -> Result<Vec<ChatMessage>, GatewayError> {
+    for_turn: Option<(Uuid, Option<&StandingOpening>)>,
+) -> Result<RebuiltHistory, GatewayError> {
     let mut stored_history = storage.list_messages_by_thread(thread_id).await?;
     stored_history.retain(|message| message.history == swage_storage::MessageHistory::Replay);
     // Each message a turn was sent carries the time the turn began, the
@@ -169,6 +236,8 @@ async fn rebuild_thread_history(
     // Where each message from the person sits in the rebuild, and where
     // each turn's own part of it begins.
     let mut person_messages: Vec<usize> = Vec::new();
+    // The first message each turn was sent, which a change it told goes on.
+    let mut first_sent: HashMap<Uuid, usize> = HashMap::new();
     let mut turn_starts: HashMap<Uuid, usize> = HashMap::new();
     let mut turns_with_rounds: HashSet<Uuid> = HashSet::new();
     let mut rebuilt = Vec::new();
@@ -301,6 +370,7 @@ async fn rebuild_thread_history(
                     && let Some(&began) = turn_began.get(&turn_id)
                 {
                     rebuilt_message = swage_context::turn_time::stamped(rebuilt_message, began);
+                    first_sent.entry(turn_id).or_insert(rebuilt.len());
                 }
                 if rebuilt_message.is_from_person() {
                     person_messages.push(rebuilt.len());
@@ -378,7 +448,119 @@ async fn rebuild_thread_history(
         }
     }
 
-    Ok(rebuilt)
+    // A change is told on the first message its turn was sent. A turn that
+    // sent none of its own was sent the person's last message before it, and
+    // one whose input a later retry replaced is spoken for by that retry.
+    let tell_on = |turn_id: Uuid| {
+        let before = |start: usize| {
+            person_messages
+                .iter()
+                .rev()
+                .find(|&&index| index < start)
+                .copied()
+        };
+        let position = turn_position.get(&turn_id).copied();
+        first_sent
+            .get(&turn_id)
+            .copied()
+            .or_else(|| {
+                let start = turn_starts.get(&turn_id).copied();
+                start.and_then(before)
+            })
+            .or_else(|| {
+                first_sent
+                    .iter()
+                    .filter(|(other, _)| turn_position.get(other).copied() > position)
+                    .map(|(_, &index)| index)
+                    .min()
+            })
+            .or_else(|| before(rebuilt.len()))
+    };
+    let mut under_opening = None;
+    if let Some((_, Some(standing))) = for_turn {
+        let opened_at = turn_position.get(&standing.opened_by).copied();
+        let mut messages = rebuilt.clone();
+        let mut differs = carry_skills_whole(
+            storage,
+            &mut messages,
+            turns
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| Some(*position) >= opened_at)
+                .map(|(_, turn)| turn.id),
+            &turn_starts,
+            secret_values,
+        )
+        .await?;
+        for (turn_id, note) in &standing.notes {
+            if let Some(index) = tell_on(*turn_id) {
+                messages[index] = swage_context::opening::noted(messages[index].clone(), note);
+                differs = true;
+            }
+        }
+        under_opening = differs.then_some(messages);
+    }
+    let tell_on = for_turn.and_then(|(turn_id, _)| tell_on(turn_id));
+    Ok(RebuiltHistory {
+        messages: rebuilt,
+        under_opening,
+        tell_on,
+    })
+}
+
+/// Put back whole, in `messages`, the instructions each skill loaded in one
+/// of `turns` was answered with; whether there were any.
+async fn carry_skills_whole(
+    storage: &dyn swage_storage::store::Storage,
+    messages: &mut [ChatMessage],
+    turns: impl Iterator<Item = Uuid>,
+    turn_starts: &HashMap<Uuid, usize>,
+    secret_values: Option<&[String]>,
+) -> Result<bool, GatewayError> {
+    let loads_a_skill = |message: &ChatMessage| {
+        message.tool_replay().is_some_and(|replay| {
+            replay.iter().any(|part| {
+                matches!(part, swage_core::ToolReplayPart::ToolCall { name, .. }
+                    if name == crate::tool::skill_activate::SKILL_ACTIVATE_TOOL)
+            })
+        })
+    };
+    let Some(secret_values) = secret_values.filter(|_| messages.iter().any(loads_a_skill)) else {
+        return Ok(false);
+    };
+    let mut carried = false;
+    for turn_id in turns {
+        let Some(&start) = turn_starts.get(&turn_id) else {
+            continue;
+        };
+        let end = turn_starts
+            .values()
+            .copied()
+            .filter(|&other| other > start)
+            .min()
+            .unwrap_or(messages.len());
+        if !messages[start..end].iter().any(loads_a_skill) {
+            continue;
+        }
+        let whole: HashMap<String, String> = storage
+            .list_tool_calls_by_turn(turn_id)
+            .await?
+            .iter()
+            .filter(|record| record.tool == crate::tool::skill_activate::SKILL_ACTIVATE_TOOL)
+            .filter_map(|record| {
+                let mut result = crate::tool::tool_result_read::whole_model_result(record)?;
+                mask_record_text(&mut result, secret_values);
+                Some((record.call_id.clone(), result))
+            })
+            .collect();
+        for message in &mut messages[start..end] {
+            carried |= !whole.is_empty();
+            *message = message
+                .clone()
+                .with_result_contents(|call_id| whole.get(call_id).cloned());
+        }
+    }
+    Ok(carried)
 }
 
 /// The rounds a turn that left no row ran, rebuilt as a turn interrupted

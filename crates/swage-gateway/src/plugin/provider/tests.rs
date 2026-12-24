@@ -1503,15 +1503,23 @@ deny = ["variant_hidden"]
         assert_eq!(sent.len(), 4, "{sent:?}");
         assert_eq!(sent[2].0, "next");
         assert_eq!(sent[3].0, "first");
-        for (_, body) in &sent[2..] {
-            assert!(
-                !body["actions"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|tool| tool["name"] == "variant_echo")
-            );
-        }
+        let lists = |body: &Value| {
+            body["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == "variant_echo")
+        };
+        assert!(!lists(&sent[3].1));
+        // The first conversation goes on opening with the tools it was sent,
+        // and is told that this one is no longer its to call.
+        assert!(lists(&sent[2].1));
+        let told = sent[2].1.to_string();
+        let told = told
+            .rsplit_once("not yours to call now:")
+            .expect("the withdrawn tool is told of")
+            .1;
+        assert!(told.contains("variant_echo"), "{told}");
     }
     let draws = storage
         .list_audit_events_by_session(session_id)

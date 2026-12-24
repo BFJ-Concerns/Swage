@@ -6,8 +6,8 @@
 //! and a person who moved their project has to learn that from Swage before
 //! they read what was done there. It is given once for each disappearance.
 //! The session keeps the paths it has been told of, and a folder that comes
-//! back leaves that list, so its going again is told again. The agent reads
-//! the folder's absence in its orientation on every turn.
+//! back leaves that list, so its going again is told again. The agent is told
+//! of the folder's absence as of any other change to where it is.
 
 use std::collections::BTreeSet;
 

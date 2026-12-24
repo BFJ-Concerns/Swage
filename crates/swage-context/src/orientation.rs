@@ -24,6 +24,7 @@ use swage_core::{ChatMessage, Role};
 use swage_protocol::client::context::ToolWithoutEffect;
 
 use crate::element::{ContextElement, built_in_first_sentence_preview};
+use crate::opening::{OpeningPart, OpeningText};
 use crate::tokeniser::Tokeniser;
 use crate::tools_without_effect;
 
@@ -474,8 +475,14 @@ impl OrientationElement {
         self
     }
 
-    fn render(&self) -> String {
-        let mut blocks = vec![IDENTITY.to_string()];
+    /// The blocks in reading order, each a part a conversation can be told
+    /// of alone when it changes.
+    fn blocks(&self) -> Vec<OpeningPart> {
+        let mut blocks = vec![OpeningPart::new(
+            "identity",
+            "What Swage is and how your tools work",
+            IDENTITY,
+        )];
 
         let mut preferences = vec![PREFERENCES_OPENING];
         preferences.extend(
@@ -484,15 +491,27 @@ impl OrientationElement {
                 .filter(|preference| self.offered_tools.contains(preference.tool))
                 .map(|preference| preference.sentence),
         );
-        blocks.push(preferences.join(" "));
+        blocks.push(OpeningPart::new(
+            "tool_preferences",
+            "Choosing between your tools",
+            preferences.join(" "),
+        ));
 
         if !self.tools_without_effect.is_empty() {
-            blocks.push(tools_not_given_section(&self.tools_without_effect));
+            blocks.push(OpeningPart::new(
+                "tools_not_given",
+                "Tools your definition names that you were not given",
+                tools_not_given_section(&self.tools_without_effect),
+            ));
         }
 
-        blocks.push(format!(
-            "{SECRETS_HEADING}\n{SECRETS_OPENING} {}",
-            secret_resolution_sentence(&self.offered_tools, &self.secret_reference_parameters)
+        blocks.push(OpeningPart::new(
+            "registered_secrets",
+            "Registered secrets",
+            format!(
+                "{SECRETS_HEADING}\n{SECRETS_OPENING} {}",
+                secret_resolution_sentence(&self.offered_tools, &self.secret_reference_parameters)
+            ),
         ));
 
         let mut place = String::from("## Where you are\n");
@@ -555,17 +574,25 @@ impl OrientationElement {
                 channel.channel_name, channel.constraints
             ));
         }
-        blocks.push(place.trim_end().to_string());
+        blocks.push(OpeningPart::new("place", "Where you are", place.trim_end()));
 
         if !self.environment.missing_workspaces.is_empty() {
-            blocks.push(missing_workspaces_guidance(
-                &self.environment.missing_workspaces,
-                &self.offered_tools,
+            blocks.push(OpeningPart::new(
+                "missing_workspaces",
+                "Missing workspaces",
+                missing_workspaces_guidance(
+                    &self.environment.missing_workspaces,
+                    &self.offered_tools,
+                ),
             ));
         }
 
         if let Some(agent) = self.environment.sandboxed_ssh {
-            blocks.push(sandboxed_ssh_section(agent));
+            blocks.push(OpeningPart::new(
+                "ssh",
+                "SSH from your commands",
+                sandboxed_ssh_section(agent),
+            ));
         }
 
         if !self.available_skills.is_empty() {
@@ -580,10 +607,21 @@ impl OrientationElement {
             for skill in &self.available_skills {
                 skills.push_str(&format!("- {} — {}\n", skill.name, skill.trigger));
             }
-            blocks.push(skills.trim_end().to_string());
+            blocks.push(OpeningPart::new(
+                "available_skills",
+                "Skills available in this session",
+                skills.trim_end(),
+            ));
         }
 
-        blocks.join("\n\n")
+        blocks
+    }
+
+    fn text(&self) -> OpeningText {
+        OpeningText {
+            parts: self.blocks(),
+            separator: "\n\n",
+        }
     }
 }
 
@@ -599,7 +637,11 @@ impl ContextElement for OrientationElement {
     }
 
     fn content(&self) -> Vec<ChatMessage> {
-        vec![ChatMessage::new(Role::System, self.render())]
+        vec![ChatMessage::new(Role::System, self.text().joined())]
+    }
+
+    fn opening_text(&self) -> Option<OpeningText> {
+        Some(self.text())
     }
 
     fn token_count(&self, tokeniser: &dyn Tokeniser) -> usize {

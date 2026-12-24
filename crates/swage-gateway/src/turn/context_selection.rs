@@ -224,21 +224,14 @@ impl TurnAssembler for ContextProgram<'_> {
     ) -> Result<AssemblyOutput, String> {
         let edited = self.run_before_steps(elements).await?;
 
-        let mut output = if let Some(edited) = edited {
+        let output = if let Some(edited) = edited {
             let mut output = self.assemble_body(&edited.elements).await;
             output.report.declared_omissions.extend(edited.left_out);
             output
         } else {
             self.assemble_body(elements).await
         };
-        output = self.run_after_steps(output).await?;
-        // A context program or a step can omit an active skill. Account for
-        // the instructions that actually survived the entire composition.
-        output.report.loaded_skills = elements
-            .iter()
-            .flat_map(|element| element.loaded_skills(&output.messages))
-            .collect();
-        Ok(output)
+        self.run_after_steps(output).await
     }
 }
 
@@ -352,6 +345,7 @@ pub(super) struct ContextChoices {
     pub(super) assembly_name: String,
     pub(super) working_norms_scaffold: swage_context::working_norms::WorkingNormsScaffold,
     pub(super) material_quoting: crate::material::MaterialQuoting,
+    pub(super) opening: super::opening::OpeningPolicy,
 }
 
 const WORKING_NORMS_AUTHORED_V1: &str = "authored-v1";
@@ -438,6 +432,9 @@ pub(super) async fn select_context_assembly(
         assembly_name: decision.variant,
         working_norms_scaffold,
         material_quoting,
+        opening: super::opening::select_policy(state, &config.experimentation, session_id, turn_id)
+            .await
+            .map_err(|error| GatewayError::ConfigError(error.to_string()))?,
     })
 }
 

@@ -17,6 +17,7 @@ use swage_core::quoted_text::verbatim_quote;
 use swage_core::{ChatMessage, Role};
 
 use crate::element::{ContextElement, built_in_first_sentence_preview};
+use crate::opening::{OpeningPart, OpeningText};
 use crate::tokeniser::Tokeniser;
 
 /// One active material as the element lists it.
@@ -108,29 +109,47 @@ impl MaterialsElement {
         Self { materials, reach }
     }
 
-    fn render(&self) -> String {
+    /// What reference material is, then an entry for each. An entry carries
+    /// the space that sets it apart from the next, which differs with
+    /// whether it is quoted.
+    fn parts(&self) -> Vec<OpeningPart> {
         let route = match self.reach {
             MaterialReach::ReadByTool => READ_ROUTE,
             MaterialReach::QuotedOnly => QUOTED_ONLY,
         };
-        let mut text = format!("{STANDING} {route}");
-        text.push_str("\n\n## Reference material\n\n");
-        for material in &self.materials {
-            text.push_str(&format!(
-                "- {} ({}, {} bytes, attached to {}; id {})\n",
-                material.title.trim(),
+        let mut parts = vec![OpeningPart::new(
+            "standing",
+            "Reference material",
+            format!("{STANDING} {route}\n\n## Reference material\n\n"),
+        )];
+        parts.extend(self.materials.iter().map(|material| {
+            let title = material.title.trim();
+            let mut entry = format!(
+                "- {title} ({}, {} bytes, attached to {}; id {})\n",
                 material.mime_type,
                 material.byte_count,
                 material.scope.label(),
                 material.id
-            ));
+            );
             if let Some(inline) = &material.inline_text {
-                text.push('\n');
-                text.push_str(&verbatim_quote(inline));
-                text.push_str("\n\n");
+                entry.push('\n');
+                entry.push_str(&verbatim_quote(inline));
+                entry.push_str("\n\n");
             }
+            OpeningPart::new(
+                &material.id,
+                format!("The reference material {title}"),
+                entry,
+            )
+        }));
+        if let Some(last) = parts.last_mut() {
+            last.text.truncate(last.text.trim_end().len());
         }
-        text.trim_end().to_string()
+        parts
+    }
+
+    fn render(&self) -> String {
+        self.parts().into_iter().map(|part| part.text).collect()
     }
 }
 
@@ -145,6 +164,13 @@ impl ContextElement for MaterialsElement {
 
     fn content(&self) -> Vec<ChatMessage> {
         vec![ChatMessage::new(Role::System, self.render())]
+    }
+
+    fn opening_text(&self) -> Option<OpeningText> {
+        Some(OpeningText {
+            parts: self.parts(),
+            separator: "",
+        })
     }
 
     fn token_count(&self, tokeniser: &dyn Tokeniser) -> usize {

@@ -1517,6 +1517,7 @@ The shipped locations:
 |---|---|---|
 | `context.assembly` | How a turn's context is put together | The assembly `[context] assembly` names, then those in `[context] alternatives`: see [Alternatives](#alternatives) |
 | `context.working_norms` | The working-norms text a model is given | `authored-v1`, `family-fallback` |
+| `context.opening` | Whether a conversation goes on [opening as it was first sent](#what-a-conversation-opens-with) | `kept-as-first-sent`, and `built-each-turn` once the location has an entry of its own |
 | `context.material_quoting` | How much reference material a turn quotes whole | `short-whole-v1` |
 | `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
 | `prompts.memory_curator` | The memory curator's instructions | `default` |
@@ -1623,6 +1624,9 @@ When a location is selected:
   forced only while `experimentation.locations` has a
   `"browser.snapshot_priority"` key. An invalid pin fails the snapshot call
   with "the browser snapshot settings are invalid".
+- `context.opening` offers `built-each-turn` on the same condition
+  (`experimentation::only_once_configured`): it rewrites the opening on
+  every change, so a provider re-reads the whole conversation.
 
 ### Where selections are shown
 
@@ -1639,13 +1643,47 @@ Experimentation settings cascade through the file hierarchy (Global → Topic
 file can force a variant the global file leaves to chance, and an agent file
 can disable a location the topic file enables.
 
+## What a conversation opens with
+
+A request opens with the tool definitions, then the system messages the
+elements render. A turn sends the opening its thread already stands on, so a
+provider's prompt cache serves the whole conversation; `turn::opening`
+settles it for ordinary and delegated turns alike.
+
+- Each element gives its text as keyed parts (`ContextElement::opening_text`).
+  `turn_openings` records the elements of a turn that opens afresh, as sent,
+  with the digest of each tool definition and the provider and model;
+  `sent_tool_definitions` holds the definitions by digest.
+- A later turn sends the recorded elements and compares what they would say
+  now with what the model has been told, part by part
+  (`swage_context::opening::changes`). What differs is told once, as a text
+  part on the turn's first user message ahead of its time, recorded in
+  `turn_openings.told_text` and replayed with that message.
+- A withdrawn tool keeps its definition in the request, is told as withdrawn,
+  and is refused by the dispatcher as any tool not offered is.
+- A turn opens afresh, for the reason in the report's `opening.opened_for`:
+  `first`, the thread had no opening; `model`, another provider or model
+  answers; `tools`, a tool was added or its definition altered; `compaction`,
+  a summary took the place of earlier messages; `unrecoverable`, the record
+  cannot give back the bytes that were sent, as when a value in it has since
+  been registered as a secret and its part has changed.
+- An element that returns no `opening_text` is built for each turn: memory,
+  the history, a succession summary, and an element a step wrote. The text a
+  context program or an authored assembly makes of the elements is its own.
+- `skill_activate` results since the opening's turn replay whole. While the
+  instructions are in what the model is sent
+  (`TurnSkillFiles::set_carried`), a further call returns `name`, `directory`
+  and `status`, without `instructions`.
+
 ## Succession compaction
 
 When a turn's assembled message list exceeds the configured
 `compaction_threshold` (default: 100 messages), the turn runs on a successor:
 the older part of the conversation history is replaced by a summary, the newer
 part is kept verbatim, and every other context element — orientation, norms,
-prompts, briefings, skills — is rendered afresh from its sources.
+prompts, briefings, skills — is rendered afresh from its sources, and is
+what the conversation [opens with](#what-a-conversation-opens-with) from then
+on.
 
 Kept history opens on a message from the person
 (`ChatMessage::is_from_person`: a user-role message that is not a replayed

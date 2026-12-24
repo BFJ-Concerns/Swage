@@ -488,6 +488,29 @@ CREATE TABLE context_snapshots (
     created_at  TEXT NOT NULL
 );
 
+-- What a turn's requests opened with ahead of the conversation, where the
+-- turn sent it for the first time, and what the turn told the model had
+-- changed since. A conversation goes on opening as its latest `opening_json`
+-- says, with the changes told by that turn and the turns after it standing in
+-- its messages. A turn that did neither has no row.
+CREATE TABLE turn_openings (
+    turn_id      TEXT NOT NULL PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+    opening_json TEXT CHECK (json_valid(opening_json)),
+    -- Why the turn opened afresh.
+    opened_for   TEXT,
+    changes_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(changes_json)),
+    -- The words the changes were told in, sent again with the turn's message.
+    told_text    TEXT,
+    CHECK ((opening_json IS NULL) = (opened_for IS NULL))
+);
+
+-- Each definition of a tool that an opening sent, by the digest the opening
+-- names it by. Many conversations send the same one, so it is held once.
+CREATE TABLE sent_tool_definitions (
+    digest          TEXT NOT NULL PRIMARY KEY,
+    definition_json TEXT NOT NULL CHECK (json_valid(definition_json))
+);
+
 CREATE TABLE active_skills (
     session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     skill_name    TEXT NOT NULL,

@@ -202,6 +202,9 @@ pub struct ToolDispatcher {
     /// The session's preset as this turn applies it. Without one, the grants
     /// and their approval entries alone decide.
     call_policy: Option<TurnCallPolicy>,
+    /// The definitions a request carries where they are not the offered
+    /// tools' own: see [`ToolDispatcher::with_sent_definitions`].
+    sent_definitions: Option<Vec<Value>>,
 }
 
 /// The review a call of `tool` with `params` meets at dispatch: the session
@@ -304,6 +307,7 @@ impl ToolDispatcher {
             call_hook: None,
             advertisement_filter: None,
             call_policy: None,
+            sent_definitions: None,
         }
     }
 
@@ -336,6 +340,7 @@ impl ToolDispatcher {
             call_hook: None,
             advertisement_filter: None,
             call_policy: None,
+            sent_definitions: None,
         }
     }
 
@@ -523,6 +528,15 @@ impl ToolDispatcher {
         self
     }
 
+    /// Send `definitions` with each request in place of the offered tools'
+    /// own, so that a conversation goes on sending the list it was first
+    /// sent when a tool in it is withdrawn. What may be called is untouched:
+    /// a call to a tool that is listed and not offered is refused.
+    pub fn with_sent_definitions(mut self, definitions: Vec<Value>) -> Self {
+        self.sent_definitions = Some(definitions);
+        self
+    }
+
     /// The tools this dispatcher offers the model, by name: registered,
     /// permitted (an approval requirement keeps a granted tool offered), and
     /// admitted by the advertisement filter — the names `tool_definitions`
@@ -559,6 +573,9 @@ impl ToolDispatcher {
     /// only when a direct, wildcard, or bundle-expanded allow entry grants it;
     /// execution then pauses for human approval before the tool runs.
     pub fn tool_definitions(&self) -> Vec<serde_json::Value> {
+        if let Some(sent) = &self.sent_definitions {
+            return sent.clone();
+        }
         self.registry
             .list()
             .into_iter()

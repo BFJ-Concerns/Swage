@@ -413,12 +413,18 @@ running.
 
 The panel opens with a summary line — the assembly's name, the request's
 total tokens and how long assembly took — and a table of elements, each with
-its source, an estimated token count and, where recorded, its full text.
+its source, an estimated token count and, where recorded, its full text. The
+last row is what the tools' definitions add to each request; open it for each
+tool's own size.
 **Tool settings** is always shown: whether the turn's commands ran
 sandboxed, off by configuration or without the sandbox and why, and, where
 recorded, the turn's tool permissions and workspace root. Around them, these
 sections appear when there is something to show:
 
+- **Opening** — whether the turn sent what an earlier turn did ahead of the
+  conversation, or why it was sent afresh, and what the turn told the model
+  had changed: see [What a conversation opens
+  with](agents-and-permissions.md#what-a-conversation-opens-with).
 - **Effective request** — the selected model and provider, the attempt that
   served the turn and its endpoint, the effort requested and the level and
   control sent (with any note on a clamp), and the configured and remaining
@@ -1875,7 +1881,9 @@ and a reference to the stored result. A note explains that the earlier turn
 received the whole result. When `tool_result_read` is offered, the note tells
 the model to pass the exact `full_result_ref` as `reference` to read it again;
 otherwise it explains that the current record omits the remaining content.
-Short results need no note. These notes describe the reading turn's available
+Short results need no note, and the instructions a skill was loaded with are
+sent whole: see [What a conversation opens
+with](agents-and-permissions.md#what-a-conversation-opens-with). These notes describe the reading turn's available
 tools and are never stored with the result.
 
 Stopping a turn ends a shell command running inside the sandbox — in both

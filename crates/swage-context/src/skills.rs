@@ -7,9 +7,10 @@
 use std::path::PathBuf;
 
 use swage_config::model::HierarchyLevel;
-use swage_core::{ChatMessage, Role};
+use swage_core::{ChatMessage, ContentPart, Role, ToolReplayPart};
 
 use crate::element::ContextElement;
+use crate::opening::{OpeningPart, OpeningText};
 use crate::tokeniser::Tokeniser;
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -39,7 +40,96 @@ pub struct ActiveSkill {
 
 // ── Element ───────────────────────────────────────────────────────────────────
 
+/// The element name active skills go under.
+pub const SKILLS_ELEMENT: &str = "skills";
+
+/// What sets one skill's instructions apart from the next.
+const SKILL_BREAK: &str = "\n\n---\n\n";
+
+/// Where the instructions of a skill are in what a model is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarriedBy {
+    /// Ahead of the conversation, in the system context.
+    Opening,
+    /// In the conversation: the result of the call that loaded it, or the
+    /// note that told the model of it.
+    Conversation,
+}
+
+/// The skills sorted for assembly: agent-level first (stable), then the
+/// others in ascending `activation_order`.
+fn in_reading_order(skills: &[ActiveSkill]) -> Vec<&ActiveSkill> {
+    let mut sorted: Vec<&ActiveSkill> = skills.iter().collect();
+    // The stable sort leaves insertion order as the tiebreaker.
+    sorted.sort_by_key(|skill| {
+        (
+            !skill.is_agent_level,
+            if skill.is_agent_level {
+                0
+            } else {
+                skill.activation_order
+            },
+        )
+    });
+    sorted
+}
+
+/// The names of the `active` skills whose instructions `messages` carry
+/// whole, in reading order. A context program can leave a skill out, and a
+/// summary can take the place of the messages that held one.
+pub fn loaded_skills(active: &[ActiveSkill], messages: &[ChatMessage]) -> Vec<String> {
+    in_reading_order(active)
+        .into_iter()
+        .filter(|skill| skill.carried_by(messages).is_some())
+        .map(|skill| skill.name.clone())
+        .collect()
+}
+
 impl ActiveSkill {
+    /// The skill's part of the text ahead of a conversation.
+    pub fn opening_part(&self) -> OpeningPart {
+        OpeningPart::new(
+            &self.name,
+            format!("The skill {}", self.name),
+            self.render(),
+        )
+    }
+
+    /// What `skill_activate` answers when it loads the skill.
+    pub fn activation_result(&self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.name,
+            "directory": self.source_directory,
+            "instructions": self.instructions,
+        })
+    }
+
+    /// Where `messages` carry this skill's instructions whole and as they
+    /// now stand; `None` where they do not.
+    pub fn carried_by(&self, messages: &[ChatMessage]) -> Option<CarriedBy> {
+        let rendered = self.render();
+        if messages.iter().any(|message| {
+            message.role() == Role::System && message.text_content().contains(&rendered)
+        }) {
+            return Some(CarriedBy::Opening);
+        }
+        let loaded = self.activation_result();
+        messages
+            .iter()
+            .any(|message| {
+                message.content().iter().any(|part| {
+                    matches!(part, ContentPart::Text { text }
+                        if crate::opening::is_change_note(text) && text.contains(&rendered))
+                }) || message.tool_replay().is_some_and(|replay| {
+                    replay.iter().any(|part| {
+                        matches!(part, ToolReplayPart::ToolResult { content, .. }
+                            if activation_result_in(content).as_ref() == Some(&loaded))
+                    })
+                })
+            })
+            .then_some(CarriedBy::Conversation)
+    }
+
     fn render(&self) -> String {
         format!(
             "Active skill: {}. A relative path in its instructions names a file in the skill's own directory, {}; join the two to open it.\n\n{}",
@@ -48,6 +138,15 @@ impl ActiveSkill {
             self.instructions
         )
     }
+}
+
+/// The [`ActiveSkill::activation_result`] a tool result holds whole. An
+/// account of its approval may stand on the lines before it.
+pub fn activation_result_in(result: &str) -> Option<serde_json::Value> {
+    let last = result.rsplit_once('\n').map_or(result, |(_, last)| last);
+    serde_json::from_str::<serde_json::Value>(last)
+        .ok()
+        .filter(|value| value["name"].is_string() && value["instructions"].is_string())
 }
 
 /// A context element carrying the instructions of all currently active skills.
@@ -76,25 +175,14 @@ impl SkillsElement {
         Self { skills }
     }
 
-    /// Return the skills sorted for assembly: agent-level first (stable),
-    /// then the others in ascending `activation_order`.
     fn sorted_skills(&self) -> Vec<&ActiveSkill> {
-        let mut agent: Vec<&ActiveSkill> =
-            self.skills.iter().filter(|s| s.is_agent_level).collect();
-        let mut user: Vec<&ActiveSkill> =
-            self.skills.iter().filter(|s| !s.is_agent_level).collect();
-
-        // Stable sort within groups preserves insertion order as a tiebreaker.
-        user.sort_by_key(|s| s.activation_order);
-
-        agent.append(&mut user);
-        agent
+        in_reading_order(&self.skills)
     }
 }
 
 impl ContextElement for SkillsElement {
     fn name(&self) -> &str {
-        "skills"
+        SKILLS_ELEMENT
     }
 
     /// Priority 75: below system prompts (100) but above topic memory (50).
@@ -119,7 +207,7 @@ impl ContextElement for SkillsElement {
             .iter()
             .map(|skill| skill.render())
             .collect::<Vec<_>>()
-            .join("\n\n---\n\n");
+            .join(SKILL_BREAK);
 
         vec![ChatMessage::new(Role::System, &combined)]
     }
@@ -132,25 +220,16 @@ impl ContextElement for SkillsElement {
         tokeniser.count_messages(&self.content())
     }
 
-    fn loaded_skills(&self, messages: &[ChatMessage]) -> Vec<String> {
-        // A context program can combine system messages or keep just
-        // some of the instructions. Check each rendered skill separately.
-        if self.skills.is_empty() {
-            return Vec::new();
-        }
-        let system: Vec<_> = messages
-            .iter()
-            .filter(|message| message.role() == Role::System)
-            .map(ChatMessage::text_content)
-            .collect();
-        self.sorted_skills()
-            .into_iter()
-            .filter(|skill| {
-                let rendered = skill.render();
-                system.iter().any(|text| text.contains(&rendered))
-            })
-            .map(|skill| skill.name.clone())
-            .collect()
+    /// Each skill is a part, so a conversation is told of one alone.
+    fn opening_text(&self) -> Option<OpeningText> {
+        Some(OpeningText {
+            parts: self
+                .sorted_skills()
+                .into_iter()
+                .map(ActiveSkill::opening_part)
+                .collect(),
+            separator: SKILL_BREAK,
+        })
     }
 
     /// Human-readable provenance listing each active skill with its level and
@@ -234,23 +313,70 @@ mod tests {
     // ── Tests ─────────────────────────────────────────────────────────────────
 
     #[test]
-    fn only_skills_carried_into_the_system_context_are_reported() {
-        let element = SkillsElement::new(vec![
+    fn only_skills_whose_instructions_are_sent_whole_are_reported() {
+        let active = [
             user_skill("research", "Find evidence.", 1),
             agent_skill("notes", "Take notes."),
-        ]);
-        let messages = element.content();
-        assert_eq!(element.loaded_skills(&messages), ["notes", "research"]);
-        assert!(element.loaded_skills(&[]).is_empty());
+        ];
+        let messages = SkillsElement::new(active.to_vec()).content();
+        assert_eq!(loaded_skills(&active, &messages), ["notes", "research"]);
+        assert!(loaded_skills(&active, &[]).is_empty());
         let copy = ChatMessage::new(Role::User, messages[0].text_content());
-        assert!(element.loaded_skills(&[copy]).is_empty());
+        assert!(
+            loaded_skills(&active, &[copy]).is_empty(),
+            "a person's paste of the instructions loads nothing"
+        );
         let combined = ChatMessage::new(
             Role::System,
             format!("Context\n{}", messages[0].text_content()),
         );
-        assert_eq!(element.loaded_skills(&[combined]), ["notes", "research"]);
-        let retained = ChatMessage::new(Role::System, element.skills[0].render());
-        assert_eq!(element.loaded_skills(&[retained]), ["research"]);
+        assert_eq!(loaded_skills(&active, &[combined]), ["notes", "research"]);
+        let retained = ChatMessage::new(Role::System, active[0].render());
+        assert_eq!(loaded_skills(&active, &[retained]), ["research"]);
+    }
+
+    #[test]
+    fn a_skill_loaded_in_the_conversation_is_carried_while_its_result_is_whole() {
+        let skill = user_skill("research", "Find evidence.", 1);
+        let result = |content: String| {
+            swage_core::build_tool_round_messages(
+                &[swage_core::ToolCall {
+                    call_id: "call".into(),
+                    name: "skill_activate".into(),
+                    arguments: serde_json::json!({ "name": "research" }),
+                }],
+                &[swage_core::ToolResult {
+                    call_id: "call".into(),
+                    content,
+                    is_error: false,
+                }],
+                "",
+            )
+        };
+        let whole = skill.activation_result().to_string();
+        for sent in [whole.clone(), format!("Approved by the operator.\n{whole}")] {
+            assert_eq!(
+                skill.carried_by(&result(sent)),
+                Some(CarriedBy::Conversation)
+            );
+        }
+        let shortened = swage_core::compact_tool_result_for_model(&whole, false);
+        assert_eq!(skill.carried_by(&result(shortened)), None);
+
+        let changed = user_skill("research", "Find better evidence.", 1);
+        assert_eq!(changed.carried_by(&result(whole)), None);
+
+        let told = crate::opening::change_note(&crate::opening::changes(
+            &Default::default(),
+            &[crate::opening::KeptElement::of(
+                &SkillsElement::new(vec![skill.clone()]),
+                &Default::default(),
+            )
+            .unwrap()],
+        ))
+        .unwrap();
+        let message = crate::opening::noted(ChatMessage::new(Role::User, "Hello"), &told);
+        assert_eq!(skill.carried_by(&[message]), Some(CarriedBy::Conversation));
     }
 
     /// Empty skill list produces no messages — zero-token no-op in assembly.

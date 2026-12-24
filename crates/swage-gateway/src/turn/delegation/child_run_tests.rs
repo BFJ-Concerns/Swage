@@ -1073,10 +1073,11 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         .map(ChatMessage::text_content)
         .collect::<Vec<_>>()
         .join("\n\n");
+    let first = next_child_request_text.rfind("Task-defined delegated instruction.");
+    let edited = next_child_request_text.find("Edited task-defined delegated instruction.");
     assert!(
-        next_child_request_text.contains("Edited task-defined delegated instruction.")
-            && !next_child_request_text.contains("\n\nTask-defined delegated instruction."),
-        "a subsequent child turn must re-resolve the edited task definition: {next_child_request_text}"
+        first.is_some() && first < edited,
+        "a subsequent child turn is told the edited task definition after what it was first sent: {next_child_request_text}"
     );
 
     assert_delegation_fails_before_child_creation(

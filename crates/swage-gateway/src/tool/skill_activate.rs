@@ -2,17 +2,27 @@
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use swage_context::skills::CarriedBy;
 use swage_core::ToolError;
 use swage_tool::{context::ToolContext, session_policy::CallEffect, tool::ToolDisplayHints};
 
 use super::Tool;
+
+pub(crate) const SKILL_ACTIVATE_TOOL: &str = "skill_activate";
+
+/// What the tool answers in place of the instructions a model already has.
+/// Instruction text, read by the model that made the call.
+const ALREADY_ACTIVE_AHEAD: &str = "Already active. Its instructions are in the system context, \
+    ahead of this conversation, and still apply.";
+const ALREADY_ACTIVE_ABOVE: &str = "Already active. Its instructions are earlier in this \
+    conversation, and still apply.";
 
 pub struct SkillActivateTool;
 
 #[async_trait]
 impl Tool for SkillActivateTool {
     fn name(&self) -> &str {
-        "skill_activate"
+        SKILL_ACTIVATE_TOOL
     }
 
     fn description(&self) -> &str {
@@ -105,11 +115,18 @@ impl Tool for SkillActivateTool {
             }
         })?;
         gateway.skill_files.activate(state, skill);
-        Ok(json!({
-            "name": name,
-            "directory": skill.source_path.parent(),
-            "instructions": skill.instructions,
-        }))
+        let skill = crate::turn::active_skill_from_definition(skill, 0);
+        Ok(match gateway.skill_files.carry(&skill) {
+            None => skill.activation_result(),
+            Some(place) => json!({
+                "name": name,
+                "directory": skill.source_directory,
+                "status": match place {
+                    CarriedBy::Opening => ALREADY_ACTIVE_AHEAD,
+                    CarriedBy::Conversation => ALREADY_ACTIVE_ABOVE,
+                },
+            }),
+        })
     }
 }
 
@@ -154,20 +171,28 @@ mod tests {
         let resolve =
             |path: &std::path::Path| resolve_context_path(&context, path.to_str().unwrap());
         assert!(resolve(&reference).is_err());
-        for _ in 0..2 {
-            let result = SkillActivateTool
-                .execute(json!({"name":"notes"}), &context)
-                .await
-                .unwrap();
-            assert_eq!(
-                result["instructions"].as_str().unwrap().trim(),
-                "Topic body"
-            );
-            assert_eq!(
-                result["directory"],
-                json!(root.path().join("general/skills/notes"))
-            );
-        }
+        let load = || SkillActivateTool.execute(json!({"name":"notes"}), &context);
+        let first = load().await.unwrap();
+        assert_eq!(first["instructions"].as_str().unwrap().trim(), "Topic body");
+        assert_eq!(first["directory"], json!(notes));
+        let again = load().await.unwrap();
+        assert_eq!(again.get("instructions"), None, "{again}");
+        assert_eq!(again["status"], ALREADY_ACTIVE_ABOVE);
+        assert_eq!(again["directory"], json!(notes));
+        // A summary takes the instructions with the conversation it replaces,
+        // and a skill rewritten since is not the one the model has.
+        context.skill_files.conversation_summarised();
+        assert_eq!(load().await.unwrap(), first);
+        std::fs::write(
+            notes.join("SKILL.md"),
+            "---\ndescription: Notes\n---\nRewritten body\n",
+        )
+        .unwrap();
+        let rewritten = load().await.unwrap();
+        assert_eq!(
+            rewritten["instructions"].as_str().unwrap().trim(),
+            "Rewritten body"
+        );
         let own = SkillActivateTool
             .execute(json!({"name":"own"}), &context)
             .await

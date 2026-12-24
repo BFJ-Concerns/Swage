@@ -27,10 +27,11 @@ use crate::model::{
     SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable, SkillSwitchRecord,
     SourceCapture, SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation,
     SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
-    TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState,
-    UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord,
-    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
-    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
+    TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord,
+    TurnState, UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord,
+    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
+    WorkspaceAttachment,
 };
 use crate::model::{NewQueuedTurnInput, PromptCacheObservation, QueuedTurnInput};
 
@@ -1509,6 +1510,33 @@ pub trait SkillSwitchStore: Send + Sync {
     ) -> Result<SkillSwitchRecord, StorageError>;
 }
 
+/// Store for what each conversation's requests open with, ahead of the
+/// conversation itself.
+#[async_trait]
+pub trait TurnOpeningStore: Send + Sync {
+    /// Record what a turn is about to open with or tell, replacing an
+    /// earlier record of the same turn. `definitions` are the tools'
+    /// definitions an opening names, by digest; one already held is left.
+    async fn record_turn_opening(
+        &self,
+        record: TurnOpeningRecord,
+        definitions: Vec<(String, serde_json::Value)>,
+    ) -> Result<(), StorageError>;
+
+    /// The thread's records in the order its turns were written, from the
+    /// latest that holds an opening on. Empty where none does.
+    async fn standing_turn_openings(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<Vec<TurnOpeningRecord>, StorageError>;
+
+    /// The definitions held under `digests`; one that is not held is absent.
+    async fn sent_tool_definitions(
+        &self,
+        digests: &[String],
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>, StorageError>;
+}
+
 /// Store for per-session skill activation state.
 ///
 /// Tracks which skills are currently active for a session. State survives
@@ -2541,6 +2569,7 @@ pub trait Storage:
     + MessageStore
     + ToolCallStore
     + ContextSnapshotStore
+    + TurnOpeningStore
     + SkillActivationStore
     + SkillSwitchStore
     + ApprovalStore
@@ -2583,6 +2612,7 @@ impl<T> Storage for T where
         + MessageStore
         + ToolCallStore
         + ContextSnapshotStore
+        + TurnOpeningStore
         + SkillActivationStore
         + SkillSwitchStore
         + ApprovalStore
@@ -3929,6 +3959,31 @@ mod tests {
             _: NewAuditEvent,
         ) -> Result<SkillSwitchRecord, StorageError> {
             Err(StorageError::QueryFailed("stub".into()))
+        }
+    }
+
+    #[async_trait]
+    impl TurnOpeningStore for StubStorage {
+        async fn record_turn_opening(
+            &self,
+            _: TurnOpeningRecord,
+            _: Vec<(String, serde_json::Value)>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+
+        async fn standing_turn_openings(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<TurnOpeningRecord>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn sent_tool_definitions(
+            &self,
+            _: &[String],
+        ) -> Result<std::collections::HashMap<String, serde_json::Value>, StorageError> {
+            unimplemented!()
         }
     }
 

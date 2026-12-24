@@ -1,0 +1,394 @@
+//! What each turn of a conversation opens with, as the provider is sent it,
+//! when something it was told has changed since the turn before.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use swage_core::{ChatMessage, CompletionRequest, FinishReason, Role, StreamChunk, ToolReplayPart};
+use swage_storage::store::{ThreadStore, TurnStore};
+use tokio::sync::{Mutex, mpsc};
+use uuid::Uuid;
+
+use crate::state::AppState;
+use crate::subscription::SubscriptionState;
+use crate::test_support::{
+    CapturingMultiRoundProvider, MockStorage, echo_tool, make_state_with_provider_and_root,
+    sandboxed_turn_config,
+};
+use crate::tool::{Tool, ToolDispatcher, skill_activate::SkillActivateTool};
+use crate::turn::{TurnInput, process_turn};
+
+fn says(text: &str) -> Vec<StreamChunk> {
+    vec![
+        StreamChunk::Delta {
+            content: text.into(),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        },
+    ]
+}
+
+fn calls(call_id: &str, tool: &str, arguments: serde_json::Value) -> Vec<StreamChunk> {
+    vec![
+        StreamChunk::ToolUse {
+            call_id: call_id.into(),
+            name: tool.into(),
+            arguments,
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ]
+}
+
+struct Conversation {
+    root: tempfile::TempDir,
+    state: AppState,
+    storage: Arc<MockStorage>,
+    session_id: Uuid,
+    captured: Arc<std::sync::Mutex<Vec<CompletionRequest>>>,
+}
+
+impl Conversation {
+    async fn new(rounds: Vec<Vec<StreamChunk>>) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("AGENTS.md"), "Answer briefly.").unwrap();
+        let (provider, captured) = CapturingMultiRoundProvider::new(rounds);
+        let storage = Arc::new(MockStorage::new());
+        let (state, session_id) = make_state_with_provider_and_root(
+            Arc::new(provider),
+            Arc::clone(&storage),
+            Some(root.path().to_owned()),
+        )
+        .await;
+        let conversation = Self {
+            root,
+            state,
+            storage,
+            session_id,
+            captured,
+        };
+        conversation.configure(|_| {});
+        conversation
+    }
+
+    fn root(&self) -> &Path {
+        self.root.path()
+    }
+
+    /// Run the later turns under the usual configuration as `change` leaves
+    /// it, with the same tools installed.
+    fn configure(&self, change: impl FnOnce(&mut swage_config::ResolvedConfig)) {
+        let mut config = sandboxed_turn_config();
+        change(&mut config);
+        self.state.replace_runtime(
+            config,
+            self.state.active_provider(),
+            ToolDispatcher::allow_all(vec![
+                Arc::new(echo_tool()) as Arc<dyn Tool>,
+                Arc::new(SkillActivateTool),
+            ]),
+        );
+    }
+
+    fn write_skill(&self, name: &str, body: &str) {
+        let directory = self.root().join("skills").join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("SKILL.md"),
+            format!("---\ndescription: About {name}\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    async fn turn(&self, words: &str) {
+        process_turn(
+            &self.state,
+            self.session_id,
+            None,
+            TurnInput::from(words),
+            mpsc::unbounded_channel().0,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .expect("the turn completes");
+    }
+
+    fn requests(&self) -> Vec<CompletionRequest> {
+        self.captured.lock().unwrap().clone()
+    }
+
+    /// Each turn's account of its opening, the earliest turn's first.
+    async fn accounts(&self) -> Vec<serde_json::Value> {
+        let thread = self
+            .storage
+            .list_by_session(self.session_id)
+            .await
+            .unwrap()
+            .remove(0);
+        let turns = self.storage.list_turns_by_thread(thread.id).await.unwrap();
+        let db = self.storage.db.lock().await;
+        turns
+            .iter()
+            .map(|turn| {
+                let report: serde_json::Value =
+                    serde_json::from_str(&db.snapshots[&turn.id].0).unwrap();
+                report["opening"].clone()
+            })
+            .collect()
+    }
+}
+
+/// `message` as an adapter sends it: its id and the time it was made are
+/// Swage's own and reach no provider.
+fn as_sent(message: &ChatMessage) -> serde_json::Value {
+    let mut message = serde_json::to_value(message).unwrap();
+    let fields = message.as_object_mut().unwrap();
+    fields.remove("id");
+    fields.remove("created_at");
+    message
+}
+
+/// Everything a request holds ahead of the conversation, in the order a
+/// provider reads it.
+fn opening(request: &CompletionRequest) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    (
+        request.tool_definitions.clone(),
+        request
+            .messages
+            .iter()
+            .take_while(|message| message.role() == Role::System)
+            .map(as_sent)
+            .collect(),
+    )
+}
+
+/// Whether `later` goes on from exactly what `earlier` sent.
+fn goes_on_from(later: &CompletionRequest, earlier: &CompletionRequest) -> bool {
+    later.tool_definitions == earlier.tool_definitions
+        && later.messages.len() > earlier.messages.len()
+        && later
+            .messages
+            .iter()
+            .zip(&earlier.messages)
+            .all(|(later, earlier)| as_sent(later) == as_sent(earlier))
+}
+
+fn last_words(request: &CompletionRequest) -> String {
+    request.messages.last().unwrap().text_content()
+}
+
+fn system_text(request: &CompletionRequest) -> String {
+    request
+        .messages
+        .iter()
+        .filter(|message| message.role() == Role::System)
+        .map(ChatMessage::text_content)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn result_of(request: &CompletionRequest, call: &str) -> String {
+    request
+        .messages
+        .iter()
+        .filter_map(ChatMessage::tool_replay)
+        .flatten()
+        .find_map(|part| match part {
+            ToolReplayPart::ToolResult {
+                call_id, content, ..
+            } if call_id == call => Some(content.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the request holds no result of {call}"))
+}
+
+#[tokio::test]
+async fn a_change_between_two_turns_is_told_after_the_conversation_and_not_over_its_opening() {
+    let conversation = Conversation::new(vec![
+        says("One."),
+        says("Two."),
+        says("Three."),
+        says("Four."),
+    ])
+    .await;
+    conversation.turn("First").await;
+    std::fs::write(conversation.root().join("AGENTS.md"), "Answer at length.").unwrap();
+    conversation.write_skill("filing", "File it.");
+    conversation.turn("Second").await;
+    conversation.turn("Third").await;
+    std::fs::remove_file(conversation.root().join("AGENTS.md")).unwrap();
+    conversation.turn("Fourth").await;
+
+    let requests = conversation.requests();
+    assert!(system_text(&requests[0]).contains("Answer briefly."));
+    for request in &requests[1..] {
+        assert_eq!(opening(request), opening(&requests[0]));
+    }
+    for pair in requests.windows(2) {
+        assert!(goes_on_from(&pair[1], &pair[0]));
+    }
+    let told = last_words(&requests[1]);
+    assert!(told.starts_with("Second"), "{told}");
+    assert!(told.contains("Answer at length."), "{told}");
+    assert!(told.contains("About filing"), "{told}");
+    assert!(
+        !told.contains("Answer briefly."),
+        "only what it says now is told: {told}"
+    );
+    let unchanged = last_words(&requests[2]);
+    assert!(!unchanged.contains("Answer at length."), "{unchanged}");
+    let gone = last_words(&requests[3]);
+    assert!(gone.contains("AGENTS.md"), "{gone}");
+
+    let accounts = conversation.accounts().await;
+    assert_eq!(accounts[0]["opened_for"], "first");
+    assert!(
+        accounts
+            .iter()
+            .all(|account| account["first_sent_by"] == accounts[0]["first_sent_by"])
+    );
+    let told: Vec<_> = accounts
+        .iter()
+        .map(|account| account["told"].as_array().map_or(0, Vec::len))
+        .collect();
+    assert_eq!(told, [0, 2, 0, 1]);
+}
+
+#[tokio::test]
+async fn a_tool_withdrawn_mid_conversation_stays_listed_and_is_refused() {
+    let conversation = Conversation::new(vec![
+        says("One."),
+        calls("refused", "echo", serde_json::json!({"text": "hello"})),
+        says("Two."),
+        calls("allowed", "echo", serde_json::json!({"text": "hello"})),
+        says("Three."),
+    ])
+    .await;
+    conversation.turn("First").await;
+    conversation.configure(|config| {
+        config.runtime.tools.permissions.deny = vec!["echo".into()];
+    });
+    conversation.turn("Second").await;
+    conversation.configure(|_| {});
+    conversation.turn("Third").await;
+
+    let requests = conversation.requests();
+    for request in &requests[1..] {
+        assert_eq!(opening(request), opening(&requests[0]));
+    }
+    assert!(goes_on_from(&requests[1], &requests[0]));
+    let withdrawn = last_words(&requests[1]);
+    assert!(withdrawn.contains("echo"), "{withdrawn}");
+    let refusal = result_of(&requests[2], "refused");
+    assert!(!refusal.contains("\"output\""), "{refusal}");
+    let restored = last_words(&requests[3]);
+    assert!(restored.contains("echo"), "{restored}");
+    assert!(result_of(&requests[4], "allowed").contains("hello"));
+}
+
+#[tokio::test]
+async fn a_tool_added_mid_conversation_opens_it_afresh_with_nothing_left_to_tell() {
+    let conversation = Conversation::new(vec![says("One."), says("Two."), says("Three.")]).await;
+    conversation.configure(|config| {
+        config.runtime.tools.permissions.deny = vec!["echo".into()];
+    });
+    conversation.turn("First").await;
+    conversation.configure(|_| {});
+    std::fs::write(conversation.root().join("AGENTS.md"), "Answer at length.").unwrap();
+    conversation.turn("Second").await;
+    conversation.turn("Third").await;
+
+    let requests = conversation.requests();
+    assert!(requests[1].tool_definitions.len() > requests[0].tool_definitions.len());
+    assert!(system_text(&requests[1]).contains("Answer at length."));
+    assert!(!last_words(&requests[1]).contains("Answer at length."));
+    assert!(goes_on_from(&requests[2], &requests[1]));
+    let accounts = conversation.accounts().await;
+    assert_eq!(accounts[1]["opened_for"], "tools");
+    assert_eq!(accounts[2]["first_sent_by"], accounts[1]["first_sent_by"]);
+}
+
+#[tokio::test]
+async fn a_skill_loaded_in_a_conversation_is_sent_once_and_leaves_its_opening_alone() {
+    let load = |call: &str| {
+        calls(
+            call,
+            "skill_activate",
+            serde_json::json!({"name": "filing"}),
+        )
+    };
+    let conversation = Conversation::new(vec![
+        load("first"),
+        load("again"),
+        says("One."),
+        load("next-turn"),
+        says("Two."),
+        load("changed"),
+        says("Three."),
+    ])
+    .await;
+    // Longer than a later turn is given of an ordinary result.
+    let body = format!("File it under F. {}", "Then again. ".repeat(400));
+    conversation.write_skill("filing", &body);
+    conversation.turn("First").await;
+    conversation.turn("Second").await;
+    conversation.write_skill("filing", "File it under G.");
+    conversation.turn("Third").await;
+
+    let requests = conversation.requests();
+    for request in &requests[1..] {
+        assert_eq!(opening(request), opening(&requests[0]));
+    }
+    assert!(result_of(&requests[1], "first").contains(body.trim_end()));
+    for (request, call) in [(2, "again"), (4, "next-turn")] {
+        let answer: serde_json::Value =
+            serde_json::from_str(&result_of(&requests[request], call)).unwrap();
+        assert_eq!(answer["name"], "filing");
+        assert!(answer["status"].is_string(), "{answer}");
+        assert!(answer.get("instructions").is_none(), "{answer}");
+    }
+    assert_eq!(
+        result_of(&requests[3], "first"),
+        result_of(&requests[1], "first"),
+        "the next turn repeats the instructions as they were given"
+    );
+    assert!(!last_words(&requests[3]).contains("Then again."));
+    assert!(last_words(&requests[5]).contains("File it under G."));
+}
+
+#[tokio::test]
+async fn another_model_opens_the_conversation_afresh() {
+    let conversation = Conversation::new(vec![says("One."), says("Two.")]).await;
+    conversation.turn("First").await;
+    std::fs::write(conversation.root().join("AGENTS.md"), "Answer at length.").unwrap();
+    conversation.configure(|config| {
+        config.set_default_model_id("another-model".into());
+    });
+    conversation.turn("Second").await;
+    assert_eq!(conversation.accounts().await[1]["opened_for"], "model");
+}
+
+#[tokio::test]
+async fn a_conversation_set_to_build_its_opening_each_turn_does() {
+    let conversation = Conversation::new(vec![says("One."), says("Two.")]).await;
+    let build_each_turn = |config: &mut swage_config::ResolvedConfig| {
+        config.experimentation.locations.insert(
+            crate::experimentation::LOCATION_CONTEXT_OPENING.into(),
+            swage_config::model::ExperimentLocationConfig {
+                enabled: true,
+                forced_variant: Some("built-each-turn".into()),
+            },
+        );
+    };
+    conversation.configure(build_each_turn);
+    conversation.turn("First").await;
+    std::fs::write(conversation.root().join("AGENTS.md"), "Answer at length.").unwrap();
+    conversation.turn("Second").await;
+    let requests = conversation.requests();
+    assert!(system_text(&requests[1]).contains("Answer at length."));
+    assert!(!last_words(&requests[1]).contains("Answer at length."));
+    assert!(conversation.accounts().await[1].is_null());
+}
