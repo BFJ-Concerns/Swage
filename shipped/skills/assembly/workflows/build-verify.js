@@ -305,6 +305,7 @@ const verifyTurn = async (label, prompt) => {
 // after reading the exhausted turns, never as a clean result.
 const verificationFailed = (label) => ({
   outcome: "verification-failed",
+  staffing,
   reason: `the verifier produced no schema-valid findings report at stage ${label} across two readers; their replies are in the run record under labels ${label} and ${label}:retry`,
   sketch, buildReport, verdict: null, fixReport, autonomous_rounds: autonomousRounds, landing: null,
 });
@@ -403,7 +404,7 @@ while (true) {
     },
     ["land", "fix", "park"]
   );
-  if (triage.verdict === "park") return { outcome: "parked", sketch, buildReport, verdict, fixReport, autonomous_rounds: autonomousRounds };
+  if (triage.verdict === "park") return { outcome: "parked", staffing, sketch, buildReport, verdict, fixReport, autonomous_rounds: autonomousRounds };
 
   // Validate the same disposition contract for landing and repair. A land
   // carrying fixes requests repair first; only a later decision can land it.

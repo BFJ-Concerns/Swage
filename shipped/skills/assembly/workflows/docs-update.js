@@ -333,7 +333,7 @@ while (true) {
     },
     ["land", "fix", "park"]
   );
-  if (triage.verdict === "park") return { outcome: "parked", sketch, writeReport, verdict, fixReport, autonomous_rounds: autonomousRounds };
+  if (triage.verdict === "park") return { outcome: "parked", staffing, sketch, writeReport, verdict, fixReport, autonomous_rounds: autonomousRounds };
 
   // Validate the same disposition contract for landing and repair. A land
   // carrying fixes requests repair first; only a later decision can land it.

@@ -346,7 +346,7 @@ while (true) {
     autonomous_rounds: autonomousRounds,
     autonomous_note: handover || "no severe findings remain; a land may leave sub-severe findings undispositioned — they return in the envelope as issues_findings for the annexe issue log",
   }, ["land", "fix", "park"]);
-  if (triage.verdict === "park") return { outcome: "parked", plan, report, verdict, fixReport, autonomous_rounds: autonomousRounds };
+  if (triage.verdict === "park") return { outcome: "parked", staffing, plan, report, verdict, fixReport, autonomous_rounds: autonomousRounds };
 
   // Validate the same disposition contract for landing and repair. A land
   // carrying fixes requests repair first; only a later decision can land it.
