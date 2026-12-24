@@ -404,9 +404,8 @@ pub struct GatewayState {
     /// In-memory liveness evidence for workflow workers which have not yet
     /// written their terminal journal result.
     pub active_workflow_workers: Arc<Mutex<HashMap<Uuid, swage_workflow::WorkerLiveness>>>,
-    /// Set of session_ids that currently have an active WebSocket connection.
-    /// Prevents duplicate connections to the same conversation.
-    pub active_connections: Arc<AsyncMutex<HashSet<Uuid>>>,
+    /// The conversations a view's socket holds, one view each.
+    pub view_holds: crate::websocket::ViewHolds,
     /// Each session's attached views and the frames of its running turn.
     pub(crate) session_listeners: Arc<AsyncMutex<HashMap<Uuid, SessionListeners>>>,
     /// How often a view's socket is sent a heartbeat and how long it may
@@ -725,7 +724,7 @@ impl AppState {
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             workflow_shutdown: CancellationToken::new(),
             active_workflow_workers: Arc::new(Mutex::new(HashMap::new())),
-            active_connections: Arc::new(AsyncMutex::new(HashSet::new())),
+            view_holds: crate::websocket::ViewHolds::default(),
             session_listeners: Arc::new(AsyncMutex::new(HashMap::new())),
             view_liveness: ViewLiveness::default(),
             tool_dispatcher: tool_dispatcher.clone(),
