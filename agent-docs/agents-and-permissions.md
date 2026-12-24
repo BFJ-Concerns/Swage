@@ -655,13 +655,15 @@ plugin and nested Python dispatchers:
   ordinary review (`SessionPolicy::check_call`). Unattended turns and turns
   that skip questions are not reviewed.
 - Unrestricted turns the sandbox off for the turn (recorded as
-  `SandboxDisabled`) and allows unanswered location reach, writing a
-  `reach_allowed_unanswered` audit event for each.
-- A browser call decides a new site through `SessionPolicy::site`
-  (`tool/browser.rs`): a host in the browser's `allow_hosts`, or one a
-  remembered answer covers, opens; otherwise an attended workspace turn asks
-  a `site` question, read-only and unattended turns refuse, and unrestricted
-  opens it and records `reach_allowed_unanswered`. The browser host holds
+  `SandboxDisabled`) and allows unanswered location reach, recorded
+  as a `resource_decided` event with the decision `had`.
+- Opening an address in the browser names its site, and `reach_site`
+  (`tool/browser.rs`) decides it by the run's account (`TurnAccess::now`), as
+  a shell command's `needs` is: a site in `allow_hosts`, or one a remembered
+  answer covers, opens; a run that can take it has it, recorded as `taken`; one
+  that has to ask puts a `site` question where somebody attends and is refused
+  where nobody does. A site decided this way, or listed, may be on this machine
+  or a private network. The browser host holds
   every top-level document request a page makes — the address, a redirect,
   a form submission, a navigation on load (`browser/mod.rs`, Fetch
   interception) — unsent until its host is configured or decided. While a
@@ -714,7 +716,9 @@ plugin and nested Python dispatchers:
   allowed its own site. A preset
   switch forgets the decided hosts (`forget_sites`), so a changed preset or attendance
   decides each site again; configured hosts and remembered answers still
-  open without asking. Each hop also meets the address checks. A remote device that runs the browser
+  open without asking. Each hop
+  to a site nobody decided, such as one a page redirects to while no call
+  runs, also meets the address checks. A remote device that runs the browser
   itself is not consulted.
 - Read-only refuses reach beyond the workspace before the judge runs.
 - A nested Python call meets the gates a model's own call meets
@@ -728,7 +732,7 @@ plugin and nested Python dispatchers:
   questions are skipped). A location outside the grants
   (`SessionPolicy::unanswered`) is refused under read-only and in an
   unattended workspace turn, and allowed and recorded as
-  `reach_allowed_unanswered` under unrestricted or when questions are
+  `resource_decided` (`had`) under unrestricted or when questions are
   skipped.
 - The Codex harness (`codex/`) follows the preset within the grants. What
   Codex does by itself is confined to the reach of the session's own commands
@@ -987,17 +991,46 @@ asks that rule and compares no preset or list of its own.
 `TurnAccess` (`swage-gateway/src/turn/access.rs`) is the live account of one
 turn. A call names what it lacks in `needs`, which the execution strategy
 takes out before the tool sees the call; `TurnAccess::obtain` takes each thing,
-asks for it, or refuses the call with none of it run, and writes a
-`resource_decided` audit event for each decision. What a turn takes ends with
-the turn. A refusal is a `ResourceRefusal` in the field `refused`, whether it
-is a call's error or part of the result of a command that was stopped
+asks for it, or refuses the call with none of it run. What a turn takes ends
+with the turn. A refusal is a `ResourceRefusal` in the field `refused`, whether
+it is a call's error or part of the result of a command that was stopped
 (`TurnAccess::explain`).
 
-Folders named beside a `shell` call are held this way, and the sandbox policy
-is derived from them. The file tools, the dispatcher's grants and review, the
-browser's sites, local sockets, a plugin's process and the programs that run a
-turn still decide by the rules under
-[permission presets](#permission-presets).
+| Kind | How it is named | What opens it |
+|---|---|---|
+| `folder:` | In `needs`, of `shell`, `python_execute`, `file_write` and `file_edit`. A file tool that raises a location is answered by `TurnAccess::reach_place`: a folder to write in that was not named is refused with its name, since a path is easily mistaken | The sandbox policy, and `GatewayToolContext::taken_places` for the file tools |
+| `folder.read:` | Nothing to name under `takes_what_it_needs`, where a command reads it anyway; otherwise by the file tool that reads there | The same |
+| `tool:` | By calling it (`ToolExecutionStrategy::have_tool`), or in `needs`. It is offered to the model from the next round. The tools a wildcard leaves out are never had this way | The dispatcher |
+| `site:` | By opening an address on it, in the browser or, for a site on this machine or a private network, `url_fetch`; or in `needs`, for a command under `sandbox.network = "proxy"` | The browser's site gate, `url_fetch`, the egress proxy. The gateway's own address stays shut |
+| `service:` | In `needs`, by a socket's path or a folder of them | `SandboxPolicy::reachable_sockets` |
+| `unconfined` | In `needs`, for the one command or program | The execution strategy, which runs that call on the host |
+
+`login:`, `setting:` and `administrator` can be named, and are answered that
+nothing opens them yet.
+
+A run starts with its workspaces, the answers the person gave, the tools its
+configuration grants, and the entries of `tools.browser.allow_hosts`,
+`sandbox.egress_hosts` and `sandbox.local_sockets`. Being given the home folder
+for writing gives what programs keep there, the entries whose names start with
+a dot and the files directly in it (`run_access::programs_keep`); each other
+folder in it is asked for by its own name. A folder around a private place does
+not open it, and neither does a folder around a socket that acts as root
+(`ROOT_SERVICES`), such as Docker's.
+
+Every decision is one `resource_decided` audit event on the turn, the same for
+a command, a file tool and a program that runs the turn. Its metadata holds the
+`resource` by name (null where a command was stopped at something it did not
+name), the `standing`, the `decision`, the `scope` of a yes, `because` for a
+refusal, whether the configured judge answered (`judged`), the `preset`, whether
+`limits_handed_on` applied, the `tool` and the `call_id`. A review of a tool's
+own call is recorded the same way, against the tool. The decisions are:
+
+| `decision` | |
+|---|---|
+| `had` | Had only because of how the run runs; once for each thing in a turn |
+| `taken` | Had by naming it, with nobody asked |
+| `asked` | The person has been asked. What they said is an event of its own, so one with none after it is a question left waiting |
+| `allowed`, `refused` | What was decided |
 
 #### Refusing what acts as the person
 
@@ -1031,13 +1064,15 @@ served outside the sandbox, under every `sandbox.network` value:
   starts, and the command sandbox starts once more if one goes in between. `/run/user/<uid>` is masked
   whether or not the gateway has `XDG_RUNTIME_DIR`.
 
-`tool/sandbox_refusal.rs` adds `sandbox_refused` to the result of a call that
-runs something (`CallEffect::Run`) and failed or reads like a refusal, where
-the call or its output names a socket the policy refuses or the gateway's port. It says
-what was refused and what the person can change. A program that names no path
-gets no such field.
+`tool/sandbox_refusal.rs` reads the result of a call that runs something
+(`CallEffect::Run`) and failed or reads like a refusal. A socket the call or
+its output names and the policy refuses is among the things its `refused` says
+were lacking. The gateway's port, which nothing opens, is said in words in
+`sandbox_refused`. A program that names no path gets neither.
 
-A plugin's process is held by the same policy. Under `proxy` it has the
+A plugin's process is held by the same policy, derived as each call is made
+(`TurnSandbox::process_placement`). A process running under another is started
+again for the next call. Under `proxy` it has the
 recording proxy a command has, and each connection is decided and recorded
 under the turn that last called the process. A process serves one
 conversation, so no other topic's `egress_hosts` decide its connections.

@@ -863,7 +863,7 @@ are readable and runnable but not writable, and so is the folder of each
 skill active in the turn. A grant that names the data
 root reopens it.
 
-Writes go only to the workspace (when its grant allows), the workspace's
+Unless an agent is given another folder, writes go only to the workspace (when its grant allows), the workspace's
 git metadata where a linked worktree keeps it outside the tree, temporary
 space, the shared build and package caches under the home (`~/.cache`,
 the `registry` and `git` caches in Cargo's home — `CARGO_HOME`, else
@@ -889,6 +889,47 @@ The child receives only named settings from the gateway's environment
 the install lists in `environment_passthrough` (below), and no provider
 credential unless that list names one. Nothing inside the sandbox calls a model: the child runs
 the turn's tool calls, and the gateway makes every model request itself.
+
+### When an agent lacks something
+
+An agent that is stopped is told what stopped it, what is open to it, and how
+to name the one thing it lacks. How the conversation runs decides what happens
+when it does:
+
+| How it runs | What the agent names |
+|---|---|
+| Only what you gave it | You are asked, where you are there to answer |
+| Gets what it needs | It has it, unless it is on the list below, which you are asked about |
+| No limits, but asks about the short list | It has everything, unless it is on the list below |
+| No limits | It has everything |
+
+What it takes, and what you allow once, ends with the turn. It names one thing
+at a time: there is no way to ask for everything. What you refused by name, in
+a deny list or by attaching a folder for reading only, stays refused however it
+runs.
+
+| What it can name | How far it reaches |
+|---|---|
+| A folder to write in | That folder and what is inside it. Your home folder is the exception: it opens the files directly in it and the folders whose names start with a dot, where programs keep their settings. Your own folders, such as Documents, are each named |
+| A tool | That tool. The tools [a wildcard leaves out](#tools-a-wildcard-leaves-out) are only ever yours to grant |
+| A website on this machine or your network, such as a development server | That site, in the browser and when it fetches a page. Swage's own address is never opened |
+| A local service, by its socket | That socket, or the folder of sockets it named |
+| Running without the sandbox | The one command that asked for it |
+
+This is the short list. Each waits for your yes, except under **No limits**:
+
+- the private places listed under [Bubblewrap](#bubblewrap), and Swage's own
+  data;
+- the sockets of Docker, Podman, containerd and CRI-O, which act as root;
+- a tool on your `require_approval` list;
+- running without the sandbox.
+
+Where nobody is there to answer, such as in a schedule's run, the agent is
+refused instead and told so.
+
+**Activity** has one record for each thing an agent had, took, asked you for or
+was refused, whether a command, a file tool or a program such as Codex needed
+it.
 
 ### Git on the operator's behalf
 
@@ -980,11 +1021,12 @@ Everything outside the sandbox works as before: the `swage` command, the web
 UI, pairing, your own scripts, reverse proxies and tunnels.
 
 Where a command's output shows that it was refused one of these and names the
-socket or the port, its result tells the agent that the sandbox refused it and
-what you could change.
+socket or the port, its result tells the agent that the sandbox refused it. An
+agent can have a local service for the rest of its turn by naming its socket:
+see [When an agent lacks something](#when-an-agent-lacks-something).
 
-To let commands use a service through its local socket, add the socket, or a
-folder of them, to **Local sockets** under **Settings → Security**, for the
+To let every command use a service through its local socket, add the socket, or
+a folder of them, to **Local sockets** under **Settings → Security**, for the
 install or a topic. An agent granted `security_settings` can add it too. The
 list is `local_sockets` in that scope's `config.toml`:
 
