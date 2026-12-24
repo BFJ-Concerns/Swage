@@ -225,7 +225,7 @@ Use **Settings → Providers** to store a governed credential, or configure
 [Provider credentials](docs/interfaces-and-tooling.md#provider-credentials)
 for secret backends, the labelled legacy `api_key_env` route and supported
 Codex-family API routes. [Codex auth store](docs/interfaces-and-tooling.md#codex-auth-store)
-gives the disabled integration's credential location.
+says where Codex keeps its sign-in.
 
 ### Sandboxing and approvals
 

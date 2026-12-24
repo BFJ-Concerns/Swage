@@ -1,7 +1,8 @@
 //! What a maker's program says of itself between turns: whether someone is
 //! signed in to it, and which models it offers them.
 //!
-//! The person signs in through the program, in a terminal. Swage asks the
+//! The person signs in through the program, in a terminal, or for Codex from
+//! Settings, which has the program do it ([`super::codex`]). Swage asks the
 //! program where that stands, as anyone at the terminal could, and never
 //! opens what the program keeps of it.
 
@@ -11,13 +12,14 @@ use std::path::Path;
 use serde_json::Value;
 use swage_config::ProviderEndpointConfig;
 use swage_protocol::client::provider_signin::{
-    ProviderAccount, ProviderSignInState, ProviderSignInStatus,
+    ProviderAccount, ProviderAccountKind, ProviderSignInState, ProviderSignInStatus,
 };
 use swage_protocol::client::settings::DiscoveredModel;
 
 use super::process::{Installed, Launch, Launcher};
-use super::program::{Failure, Program, Task, start};
-use super::{antigravity, claude};
+use super::program::{Failure, Heard, Program, Task, start};
+use super::{antigravity, claude, codex};
+use crate::state::AppState;
 
 /// How long a program has to answer about itself.
 const ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
@@ -33,45 +35,97 @@ pub(crate) fn command(program: Program, provider: &ProviderEndpointConfig) -> St
         .to_owned()
 }
 
-/// What a person runs in a terminal to sign in to the program.
-pub(super) fn sign_in_command(program: Program, command: &str) -> String {
+/// What a person does to sign in to the program, as an instruction that a
+/// full stop, or what to do next, can follow.
+pub(super) fn how_to_sign_in(program: Program, command: &str) -> String {
+    let in_a_terminal =
+        |login: &str| format!("Run `{command} {login}` in a terminal on that computer to sign in");
     match program {
-        Program::Antigravity => format!("{command} login"),
-        Program::ClaudeCode => format!("{command} auth login"),
+        Program::Antigravity => in_a_terminal("login"),
+        Program::ClaudeCode => in_a_terminal("auth login"),
+        Program::Codex => "Open Settings, then Providers, to sign in".to_owned(),
     }
 }
 
+/// Whether `provider` may run its program on whatever that is set up with.
+pub(crate) fn on_own_setup(program: Program, provider: &ProviderEndpointConfig) -> bool {
+    provider.program_setup && program.may_use_own_setup()
+}
+
 pub(crate) async fn sign_in_state(
+    state: &AppState,
     program: Program,
     provider: &ProviderEndpointConfig,
 ) -> Result<ProviderSignInState, String> {
-    state_from(&Installed, program, &command(program, provider)).await
+    if program == Program::Codex {
+        return codex::sign_in_state(state).await;
+    }
+    state_from(
+        &Installed,
+        program,
+        &command(program, provider),
+        on_own_setup(program, provider),
+    )
+    .await
 }
 
 async fn state_from(
     launcher: &dyn Launcher,
     program: Program,
     command: &str,
+    on_own_setup: bool,
 ) -> Result<ProviderSignInState, String> {
-    let (status, email) = match answered(program, sign_in(launcher, program, command, None)).await?
-    {
-        SignIn::OnPlan { email } => (ProviderSignInStatus::SignedIn, Some(email)),
-        SignIn::NotOnPlan { .. } => (ProviderSignInStatus::NotOnPlan, None),
+    let asked = sign_in(launcher, program, command, None, on_own_setup);
+    let (status, account) = match answered(program, asked).await? {
+        SignIn::OnPlan { email } => (
+            ProviderSignInStatus::SignedIn,
+            Some(ProviderAccount {
+                kind: ProviderAccountKind::Subscription,
+                email,
+                plan: None,
+                named: None,
+            }),
+        ),
+        SignIn::NotOnPlan { how } => (
+            if on_own_setup {
+                ProviderSignInStatus::SignedIn
+            } else {
+                ProviderSignInStatus::NotOnPlan
+            },
+            Some(ProviderAccount {
+                kind: ProviderAccountKind::OwnSetup,
+                email: None,
+                plan: None,
+                named: Some(how),
+            }),
+        ),
         SignIn::None => (ProviderSignInStatus::SignedOut, None),
     };
-    Ok(ProviderSignInState {
-        status,
-        account: email.map(|email| ProviderAccount { email, plan: None }),
-    })
+    Ok(ProviderSignInState { status, account })
 }
 
 /// Stop a turn that would not run on the person's plan. A program works on
 /// whatever it is set up with, a key or a cloud account included, and says
 /// nothing of it while it works, so only its word that it is on the plan
-/// lets the turn go on.
-pub(super) async fn ensure_on_plan(program: Program, task: &Task<'_>) -> Result<(), Failure> {
-    let asked = sign_in(task.launcher, program, task.command, Some(task.directory));
+/// lets the turn go on, or the person's that it may work on whatever that is
+/// (`on_own_setup`), which the turn's record then names.
+pub(super) async fn ensure_allowed(
+    program: Program,
+    task: &Task<'_>,
+    on_own_setup: bool,
+) -> Result<(), Failure> {
+    let asked = sign_in(
+        task.launcher,
+        program,
+        task.command,
+        Some(task.directory),
+        on_own_setup,
+    );
     match tokio::time::timeout(ANSWER_LIMIT, asked).await {
+        Ok(Ok(SignIn::NotOnPlan { how })) if on_own_setup => {
+            task.hear(Heard::WorksOn(how));
+            Ok(())
+        }
         Ok(Ok(SignIn::NotOnPlan { how })) => Err(Failure::NotOnPlan(how)),
         Ok(Ok(SignIn::OnPlan { .. })) => Ok(()),
         Ok(Ok(SignIn::None)) => Err(Failure::SignedOut),
@@ -103,10 +157,13 @@ async fn sign_in(
     program: Program,
     command: &str,
     directory: Option<&Path>,
+    on_own_setup: bool,
 ) -> Result<SignIn, Failure> {
     let args: Vec<OsString> = match program {
+        // Codex answers over the connection its turns run on.
+        Program::Codex => return Err(unclear()),
         Program::Antigravity => ["login", "--status"].map(Into::into).into(),
-        Program::ClaudeCode => claude::NO_SETTINGS
+        Program::ClaudeCode => claude::settings_read(on_own_setup)
             .iter()
             .chain(&["auth", "status"])
             .map(Into::into)
@@ -128,6 +185,7 @@ async fn sign_in(
     let sign_in = match program {
         Program::Antigravity => antigravity_sign_in(&format!("{}\n{}", output.text, output.errors)),
         Program::ClaudeCode => claude_sign_in(&output.text),
+        Program::Codex => Err(unclear()),
     }?;
     // A program may end with an error to say that nobody is signed in, and
     // not where somebody is.
@@ -190,6 +248,12 @@ fn claude_sign_in(output: &str) -> Result<SignIn, Failure> {
         .or(service.filter(|service| *service != "firstParty"))
         .or(method)
         .unwrap_or("a sign-in it does not name");
+    // A token it was given, which is how a gateway is most often signed in
+    // to. The program does not say where it sends it.
+    let how = match how {
+        "oauth_token" => "a token it was given (oauth_token)",
+        how => how,
+    };
     Ok(SignIn::NotOnPlan {
         how: how.to_owned(),
     })
@@ -197,13 +261,18 @@ fn claude_sign_in(output: &str) -> Result<SignIn, Failure> {
 
 /// Every model the program offers, with the levels each takes.
 pub(crate) async fn models(
+    state: &AppState,
     program: Program,
     provider: &ProviderEndpointConfig,
 ) -> Result<Vec<DiscoveredModel>, String> {
     let command = command(program, provider);
     match program {
         Program::Antigravity => answered(program, antigravity::models(&Installed, &command)).await,
-        Program::ClaudeCode => answered(program, claude::models(&Installed, &command)).await,
+        Program::ClaudeCode => {
+            let on_own_setup = on_own_setup(program, provider);
+            answered(program, claude::models(&Installed, &command, on_own_setup)).await
+        }
+        Program::Codex => codex::models(state).await,
     }
 }
 
@@ -296,7 +365,7 @@ mod tests {
         }
         assert_eq!(
             read(said("oauth_token", "firstParty")),
-            not_on_plan("oauth_token")
+            not_on_plan("a token it was given (oauth_token)")
         );
         for service in ["bedrock", "vertex", "foundry", "mantle"] {
             for method in ["third_party", "claude.ai"] {
@@ -329,8 +398,40 @@ mod tests {
                 format!("echo 'Signed in as someone@example.com (Google OAuth).'\nexit {exit}\n");
             std::fs::write(&program, script).unwrap();
             let command = program.to_str().unwrap();
-            let state = state_from(&ThroughAShell, Program::Antigravity, command).await;
+            let state = state_from(&ThroughAShell, Program::Antigravity, command, false).await;
             assert_eq!(state.is_ok(), taken, "exit {exit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_set_up_another_way_is_signed_in_once_the_person_says_it_may_be_used() {
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("claude");
+        // Answers as a gateway's token does, and says which settings it was
+        // told to read.
+        std::fs::write(
+            &program,
+            r#"[ "$1 $2" = "--setting-sources user" ] && source=user_settings || source=a_launcher
+echo "{\"loggedIn\":true,\"authMethod\":\"$source\",\"apiProvider\":\"firstParty\"}"
+"#,
+        )
+        .unwrap();
+        for (on_own_setup, status, named) in [
+            (false, ProviderSignInStatus::NotOnPlan, "a_launcher"),
+            (true, ProviderSignInStatus::SignedIn, "user_settings"),
+        ] {
+            let state = state_from(
+                &ThroughAShell,
+                Program::ClaudeCode,
+                program.to_str().unwrap(),
+                on_own_setup,
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.status, status);
+            let account = state.account.unwrap();
+            assert_eq!(account.kind, ProviderAccountKind::OwnSetup);
+            assert_eq!(account.named.as_deref(), Some(named));
         }
     }
 
@@ -361,6 +462,6 @@ mod tests {
         assert_eq!(command(program, &named(None)), "claude");
         assert_eq!(command(program, &named(Some(" "))), "claude");
         let own = command(program, &named(Some("/opt/claude")));
-        assert_eq!(sign_in_command(program, &own), "/opt/claude auth login");
+        assert!(how_to_sign_in(program, &own).contains("`/opt/claude auth login`"));
     }
 }

@@ -3408,6 +3408,7 @@ mod tests {
                             base_url: Some(primary_base_url),
                             command: None,
                             state_dir: None,
+                            program_setup: false,
                             plaintext_credentials: Default::default(),
                         },
                     ),
@@ -3423,6 +3424,7 @@ mod tests {
                             base_url: Some(secondary_base_url),
                             command: None,
                             state_dir: None,
+                            program_setup: false,
                             plaintext_credentials: Default::default(),
                         },
                     ),
@@ -3538,6 +3540,7 @@ mod tests {
                         base_url: None,
                         command: None,
                         state_dir: None,
+                        program_setup: false,
                         plaintext_credentials: Default::default(),
                     },
                 )]
@@ -3643,6 +3646,7 @@ mod tests {
             base_url: Some("https://provider.invalid".into()),
             command: None,
             state_dir: None,
+            program_setup: false,
             plaintext_credentials: Default::default(),
         };
         let model = model("provider", "test-model");
@@ -3737,6 +3741,7 @@ mod tests {
                             base_url: Some("http://localhost/openai".to_string()),
                             command: None,
                             state_dir: None,
+                            program_setup: false,
                             plaintext_credentials: Default::default(),
                         },
                     ),
@@ -3752,6 +3757,7 @@ mod tests {
                             base_url: Some("http://localhost/anthropic".to_string()),
                             command: None,
                             state_dir: None,
+                            program_setup: false,
                             plaintext_credentials: Default::default(),
                         },
                     ),
@@ -3804,6 +3810,7 @@ mod tests {
             base_url: Some(base_url),
             command: None,
             state_dir: None,
+            program_setup: false,
             plaintext_credentials: Default::default(),
         }
     }
@@ -5371,6 +5378,7 @@ mod tests {
             base_url: Some("https://provider.invalid".into()),
             command: None,
             state_dir: None,
+            program_setup: false,
             plaintext_credentials: Default::default(),
         };
         let model = swage_config::ModelEndpointConfig {

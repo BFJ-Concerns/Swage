@@ -29,8 +29,14 @@
 //! store carried from 0.0.8 or before takes this step too. It holds only a
 //! person's creations and grants, so its secrets and grants are all carried
 //! as the person's.
+//!
+//! Which Codex thread a conversation was held in was kept in columns of its
+//! own. The next form keeps it as it keeps every installed program's, beside
+//! what the thread was opened with, which 0.1.0 did not record in full. The
+//! conversation's next turn on Codex starts a new thread, handed everything
+//! said.
 
-use super::{ColumnValue, Step};
+use super::{ColumnValue, LeftBehind, Step};
 
 pub(super) const STEP: Step = Step {
     values: &[
@@ -66,6 +72,16 @@ pub(super) const STEP: Step = Step {
                       = plugin_secret_grants.declared_name
                 ORDER BY event.rowid DESC LIMIT 1
             ), 1)",
+        },
+    ],
+    left_behind: &[
+        LeftBehind {
+            what: "threads.codex_thread_id",
+            because: "a new Codex thread is started for the conversation, handed all its messages",
+        },
+        LeftBehind {
+            what: "threads.codex_thread_setup_json",
+            because: "it describes the thread `codex_thread_id` named",
         },
     ],
     afterwards: KEEP_AGENTS_PLUGINS_FROM_THE_PERSONS_SECRETS,
@@ -369,6 +385,22 @@ mod tests {
             ]
             .map(|(kind, of)| (kind.to_owned(), of.to_owned()))
         );
+    }
+
+    #[test]
+    fn a_conversation_held_on_codex_is_carried_and_starts_a_new_codex_thread() {
+        let rows = r#"INSERT INTO threads (id, session_id, agent_id, codex_thread_id,
+                                           codex_thread_setup_json, created_at, updated_at)
+                      VALUES ('held', 'session', 'gateway', 'codex-thread', '{"tools":[]}', 'now', 'now');"#;
+        let (_directory, store) = carried("0.1.0", rows);
+        let kept: Vec<(String, Option<String>)> = store
+            .prepare("SELECT id, program_conversation_json FROM threads")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kept, [("held".to_owned(), None)]);
     }
 
     /// 0.0.8 let no agent store or grant a secret, and took `agent` as a

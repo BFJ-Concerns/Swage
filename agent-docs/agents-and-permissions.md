@@ -265,6 +265,7 @@ Refused from an agent:
 |---|---|
 | Python `runtime_path`, browser `binary_path`, browser `allow_hosts` | Setting or clearing |
 | A provider's `api_key_env`, `api_key_secret_ref`, `command` or `state_dir` | Unless `null`. Give a key the agent has as `api_key` |
+| A provider's `program_setup` (whether Claude Code may run turns on whatever it is set up with, not only the person's subscription) | Any new value: it decides what turns are billed to |
 | A provider's `base_url`, `protocol`, `adapter` or `plaintext_credentials`, to a new value | Where the provider holds a key or any field of the row above. Removing the provider is allowed |
 | A provider's `base_url`, the search backend's `base_url` | Where the address resolves to a private, loopback, link-local or metadata address or one this machine holds, unless its scheme, host and port are already a provider's or the search backend's in the person's settings |
 
@@ -729,21 +730,20 @@ plugin and nested Python dispatchers:
   unattended workspace turn, and allowed and recorded as
   `reach_allowed_unanswered` under unrestricted or when questions are
   skipped.
-- The Codex harness (`codex/`) follows the preset within the grants. What
-  Codex does by itself is confined to the reach of the session's own commands
-  and to the actions whose tools (`shell`, `file_edit`, `file_write`) are
-  granted, each for itself (`codex/confinement.rs`; the table is under the
-  Codex provider in `interfaces-and-tooling.md`). Read-only gives it no
-  commands and declines every file change. No preset starts it without its
-  sandbox, but a command it was given leave to run may run outside it. The
-  commands and file changes it asks to make are judged as calls of those tools
-  (`ToolDispatcher::review_action`), and raise the same questions.
-- Turns in Antigravity and Claude Code (`installed_program/`) follow the
-  preset by the same review. Claude Code is started without tools of its own,
-  so all it does is a call of the session's tools. Antigravity asks leave for
-  each action of its own, which is judged as `shell`, `file_read`,
-  `file_write` or `file_edit` (`installed_program/requests.rs`). Its command
-  counts as confined only where every root of the session is writable with
+- Turns in Codex, Antigravity and Claude Code (`installed_program/`) follow the
+  preset by one review (`installed_program/requests.rs`): each action a
+  program asks leave for is judged as the session's tools it amounts to
+  (`ToolDispatcher::review_action`), and raises the same questions.
+  What Codex does without asking is confined to the reach of the session's own
+  commands and to the actions whose tools (`shell`, `file_edit`,
+  `file_write`) are granted, each for itself
+  (`installed_program/codex/confinement.rs`; the table is under the Codex
+  provider in `interfaces-and-tooling.md`). Read-only gives it no commands and
+  declines every file change. No preset starts it without its sandbox, but a
+  command it was given leave to run may run outside it. Claude Code is started
+  without tools of its own, so all it does is a call of the session's tools.
+  Antigravity asks leave for each action of its own, which is judged as
+  `shell`, `file_read`, `file_write` or `file_edit`. Its command counts as confined only where every root of the session is writable with
   nothing narrower inside it (`reach::holds_whole`) and the command does not
   ask to leave Antigravity's sandbox.
 
@@ -1363,8 +1363,9 @@ already written is kept: `record_turn_questions_stopped` and
 `update_approval_state` change only a pending row. Where nothing else
 wrote one (a delegation's cancel, shutdown, or a Stop whose listing or
 write of the questions failed, which is logged and not retried), the
-agent's approval gate writes `TURN_STOPPED_REASON` ("its turn was stopped
-before it was answered"). The question about running without the sandbox
+agent's approval gate writes `WORK_STOPPED_REASON` ("the work it was about
+was stopped before it was answered"), as it does for a question an installed
+program stopped waiting on while its turn went on. The question about running without the sandbox
 (`turn/sandbox_approval.rs`) is settled by its own gate, which reads
 `cancellation_reason` under the same slot lock: "stopped by the person"
 when the person's Stop is on that running turn, otherwise "turn

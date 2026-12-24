@@ -549,6 +549,11 @@ pub struct ProviderSettings {
     #[ts(optional, as = "Option<_>")]
     pub adapter: Option<String>,
     pub state_dir: Option<PathBuf>,
+    /// Whether an installed program may work on whatever it is set up with,
+    /// such as a gateway or an API key, and not only on the person's plan.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub program_setup: bool,
     /// The provider's plaintext-credential policy; `warn` when unset.
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
@@ -581,6 +586,12 @@ pub struct SaveProviderSettings {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub state_dir: Option<PathBuf>,
+    /// Whether an installed program may work on whatever it is set up with,
+    /// such as a gateway or an API key, and not only on the person's plan;
+    /// left out, the running value stands (`false` for a new provider).
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub program_setup: Option<bool>,
     /// The provider's plaintext-credential policy; left out, the running
     /// value stands (`warn` for a new provider).
     #[serde(default)]

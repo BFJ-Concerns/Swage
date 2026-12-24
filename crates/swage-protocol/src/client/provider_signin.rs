@@ -37,8 +37,8 @@ pub enum StartProviderSignInResponse {
 
 /// Where a provider's sign-in stands. `not_on_plan` is a program signed in
 /// with something other than the person's plan, such as an API key, which is
-/// given no turn.
-#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+/// given no turn until the person says it may work on that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderSignInStatus {
     SignedOut,
@@ -48,11 +48,28 @@ pub enum ProviderSignInStatus {
     Expired,
 }
 
+/// What the account a provider's turns run on is billed as. `own_setup` is
+/// whatever an installed program is set up with beside a plan, such as a
+/// gateway or a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAccountKind {
+    Subscription,
+    ApiKey,
+    AmazonBedrock,
+    GoogleCloud,
+    OwnSetup,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ProviderAccount {
+    pub kind: ProviderAccountKind,
     pub email: Option<String>,
     pub plan: Option<String>,
+    /// The program's own name for what it works on, such as a workspace or
+    /// where a key came from.
+    pub named: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

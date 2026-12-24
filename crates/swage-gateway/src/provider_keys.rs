@@ -618,6 +618,7 @@ mod tests {
             base_url: Some("https://provider.invalid".into()),
             command: None,
             state_dir: None,
+            program_setup: false,
             plaintext_credentials: Default::default(),
         }
     }

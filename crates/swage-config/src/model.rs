@@ -92,6 +92,10 @@ pub struct ProviderEndpointConfig {
     pub adapter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_dir: Option<PathBuf>,
+    /// Whether an installed program may work on whatever it is set up with,
+    /// such as a gateway or an API key, and not only on the person's plan.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub program_setup: bool,
     /// How long a held worker's session may sit idle on this route before a
     /// continued turn stops being the cheaper move. Routes differ — a proxy
     /// holding a prompt cache for minutes and a metered key holding none do
@@ -118,6 +122,7 @@ impl Default for ProviderEndpointConfig {
             command: None,
             adapter: None,
             state_dir: None,
+            program_setup: false,
             worker_staleness_threshold_ms: None,
             plaintext_credentials: PlaintextCredentialPolicy::Warn,
         }

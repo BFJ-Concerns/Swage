@@ -231,7 +231,6 @@ fn installed_program(
 /// runtime takes it over.
 pub(super) struct RuntimeLaunch<'a> {
     pub(super) config: &'a swage_config::ResolvedConfig,
-    pub(super) is_codex_turn: bool,
     pub(super) session_id: Uuid,
     pub(super) thread_id: Uuid,
     pub(super) prepared_turn_id: Uuid,
@@ -266,8 +265,8 @@ pub(super) struct RuntimeLaunch<'a> {
     pub(super) admission: Arc<crate::session_authority::Admission>,
 }
 
-/// Start the runtime the turn executes on — the Codex app-server, another
-/// maker's installed program or the native agent — with the call attempt
+/// Start the runtime the turn executes on — a maker's installed program or
+/// the native agent — with the call attempt
 /// recorded before any may execute. Each emits its `AgentEvent`s on
 /// `event_tx`; the handle resolves when the runtime finishes.
 pub(super) async fn launch_turn_runtime(
@@ -276,7 +275,6 @@ pub(super) async fn launch_turn_runtime(
 ) -> Result<JoinHandle<Result<OutboundMessage, AgentError>>, GatewayError> {
     let RuntimeLaunch {
         config,
-        is_codex_turn,
         session_id,
         thread_id,
         prepared_turn_id,
@@ -408,33 +406,7 @@ pub(super) async fn launch_turn_runtime(
         turn_id: prepared_turn_id,
         topic_id: Some(topic_id),
     };
-    let handle = if is_codex_turn {
-        let codex_request = crate::codex::CodexTurnRequest {
-            turn: swage_agent::HostedTurn::new(
-                agent,
-                execution,
-                assembled_messages,
-                event_tx,
-                cancel_token,
-            ),
-            reach,
-            model: model_name.to_owned(),
-            provider_id: config
-                .models
-                .default_model()
-                .map(|model| model.provider_id.clone()),
-            effort,
-            user_message,
-            model_call_steps,
-            step_failures,
-            failure_wording: failure_wording.clone(),
-        };
-        let codex_state = state.clone();
-        tokio::spawn(async move {
-            let _admission = admission;
-            Box::pin(crate::codex::run_turn(codex_state, codex_request)).await
-        })
-    } else if let Some((provider_id, provider, program)) = installed_program(config) {
+    let handle = if let Some((provider_id, provider, program)) = installed_program(config) {
         let program_turn = crate::installed_program::ProgramTurn {
             turn: swage_agent::HostedTurn::new(
                 agent,
@@ -447,6 +419,7 @@ pub(super) async fn launch_turn_runtime(
             program,
             command: crate::installed_program::account::command(program, provider),
             launcher: Arc::new(crate::installed_program::process::Installed),
+            on_own_setup: crate::installed_program::account::on_own_setup(program, provider),
             model: model_name.to_owned(),
             provider_id: provider_id.to_owned(),
             effort,

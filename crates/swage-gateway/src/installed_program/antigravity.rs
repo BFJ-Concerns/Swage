@@ -9,18 +9,24 @@
 
 use std::path::{Path, PathBuf};
 
+use async_trait::async_trait;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use serde_json::{Value, json};
+use swage_agent::{OwnCall, OwnCallEnd};
 use swage_core::{Effort, ToolCall};
+use swage_protocol::client::conversation::ToolExecution;
 use swage_protocol::client::settings::{DiscoveredModel, EffortCapability, ListedCapabilities};
 use tokio::sync::oneshot;
 
-use super::link::SERVER_NAME;
+use super::account;
+use super::link::{SERVER_NAME, ToolLink};
 use super::process::{Launch, Launcher, Running};
-use super::program::{CallUsage, Failure, Heard, Task, count, start};
-use super::requests::{ActionKind, Asked, OwnAction};
+use super::program::{CallUsage, Failure, Heard, Program, Task, Worker, count, start};
+use super::requests::{
+    ActionKind, Asked, COMMAND_TOOL, EDIT_TOOL, OwnAction, READ_TOOL, WRITE_TOOL,
+};
 
 /// The program's folder of settings for turns run here, beside its others.
 const SETTINGS_FOLDER: &str = "swage";
@@ -72,7 +78,19 @@ fn put_settings(home: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(super) async fn run(task: &Task<'_>) -> Result<(), Failure> {
+/// Antigravity at a turn's work.
+pub(super) struct Antigravity;
+
+#[async_trait]
+impl Worker for Antigravity {
+    async fn run(&self, task: &Task<'_>) -> Result<(), Failure> {
+        account::ensure_allowed(Program::Antigravity, task, false).await?;
+        let link = ToolLink::for_task(task).await?;
+        run(task, &link).await
+    }
+}
+
+async fn run(task: &Task<'_>, link: &ToolLink) -> Result<(), Failure> {
     let home = task
         .launcher
         .home()
@@ -100,6 +118,7 @@ pub(super) async fn run(task: &Task<'_>) -> Result<(), Failure> {
     )?;
     let mut work = Work {
         task,
+        link,
         running,
         home,
         conversation: String::new(),
@@ -119,6 +138,7 @@ type Answer<'a> = BoxFuture<'a, Option<Value>>;
 
 struct Work<'a> {
     task: &'a Task<'a>,
+    link: &'a ToolLink,
     running: Running,
     home: PathBuf,
     conversation: String,
@@ -150,8 +170,8 @@ impl Work<'_> {
             "mcpServers": [{
                 "type": "http",
                 "name": SERVER_NAME,
-                "url": task.link.url,
-                "headers": [{ "name": "Authorization", "value": task.link.authorization }],
+                "url": self.link.url,
+                "headers": [{ "name": "Authorization", "value": self.link.authorization }],
             }],
             "_meta": { "antigravity": { "systemPrompt": { "append": task.instructions } } },
         });
@@ -273,23 +293,66 @@ impl Work<'_> {
                 if matches!(update["status"].as_str(), Some("completed" | "failed"))
                     && !is_session_call(update) =>
             {
-                self.task.hear(Heard::Did(json!({
-                    "id": update["toolCallId"],
-                    "name": update["name"],
-                    "input": update["rawInput"],
-                    "output": update["rawOutput"],
-                    "status": update["status"],
-                })));
+                self.did(update);
             }
             _ => {}
         }
+    }
+
+    /// Tell the turn of something the program did itself, as the call of the
+    /// session's tool it amounts to.
+    fn did(&self, update: &Value) {
+        let (name, input) = (&update["name"], &update["rawInput"]);
+        let path = &input["Path"];
+        let (tool, arguments, summary) = match name.as_str().unwrap_or("action") {
+            "run_command" => (
+                COMMAND_TOOL,
+                json!({ "command": input["CommandLine"] }),
+                &input["CommandLine"],
+            ),
+            "read_file" => (READ_TOOL, json!({ "path": path }), path),
+            "write_file" => (
+                WRITE_TOOL,
+                json!({ "path": path, "content": input["Content"] }),
+                path,
+            ),
+            _ if update["kind"] == "edit" => (EDIT_TOOL, input.clone(), path),
+            other => (other, input.clone(), path),
+        };
+        self.task.hear(Heard::Did {
+            call: OwnCall {
+                id: update["toolCallId"].as_str().unwrap_or_default().to_owned(),
+                tool: tool.to_owned(),
+                arguments,
+                summary: summary.as_str().map(str::to_owned),
+            },
+            end: OwnCallEnd {
+                result: update["rawOutput"].clone(),
+                execution: if update["status"] == "completed" {
+                    ToolExecution::succeeded()
+                } else {
+                    ToolExecution::failed()
+                },
+                duration_ms: None,
+            },
+            item: json!({
+                "id": update["toolCallId"],
+                "name": name,
+                "input": input,
+                "output": update["rawOutput"],
+                "status": update["status"],
+            }),
+        });
     }
 
     fn note_model(&self, options: &Value) {
         let options = options["configOptions"].as_array().into_iter().flatten();
         for option in options.filter(|option| option["id"] == "model") {
             if let Some(model) = option["currentValue"].as_str() {
-                self.task.hear(Heard::Model(model.to_owned()));
+                self.task.hear(Heard::Model {
+                    model: model.to_owned(),
+                    provider: None,
+                });
             }
         }
     }
@@ -318,12 +381,12 @@ impl Work<'_> {
         let since = |now: Option<u32>, before: Option<u32>| {
             now.map(|now| now.saturating_sub(before.unwrap_or_default()))
         };
-        self.task.hear(Heard::ModelCall(CallUsage {
+        self.task.hear(Heard::ModelCall(Some(CallUsage {
             input: now.input.saturating_sub(before.input),
             output: now.output.saturating_sub(before.output),
             cache_read: since(now.cache_read, before.cache_read),
             cache_write: since(now.cache_write, before.cache_write),
-        }));
+        })));
     }
 
     /// Answer a request for leave once the turn has.
@@ -358,7 +421,7 @@ impl Work<'_> {
                     arguments => arguments.clone(),
                 },
             };
-            let link = self.task.link;
+            let link = self.link;
             self.answers.push(Box::pin(async move {
                 link.run_ahead(tool).await.then(|| answer(true))
             }));
@@ -367,7 +430,7 @@ impl Work<'_> {
         let (sender, decided) = oneshot::channel();
         let asked = self.task.asks.send(Asked::Action {
             action: OwnAction {
-                kind: self.action(call),
+                parts: vec![self.action(call)],
                 request: call.clone(),
             },
             answer: sender,
@@ -408,6 +471,7 @@ impl Work<'_> {
         match (call["name"].as_str(), call["kind"].as_str()) {
             (Some("run_command"), _) => ActionKind::Command {
                 shown: json!({ "command": input["CommandLine"] }),
+                directory: None,
                 confined: input["BypassSandbox"] != true,
             },
             (Some("read_file"), _) => ActionKind::Read {
@@ -421,7 +485,7 @@ impl Work<'_> {
                 paths: touched(call),
                 shown: json!({ "changes": call["content"] }),
             },
-            _ => ActionKind::Other,
+            _ => ActionKind::Never("it is nothing a tool of the session does"),
         }
     }
 }

@@ -95,14 +95,15 @@ pub(crate) enum ApprovalGateOutcome {
     Rejected { feedback: String },
     /// Approval expired before execution and the policy interrupts the turn.
     TimedOut,
-    /// The gate was interrupted without a timeout decision.
-    Interrupted,
+    /// The gate, of this approval, was interrupted without a timeout decision.
+    Interrupted(Uuid),
 }
 
-/// Why a question was left unanswered when its turn was stopped and nothing
-/// recorded who stopped it: an agent cancelling its delegation, or the
-/// gateway shutting down.
-pub const TURN_STOPPED_REASON: &str = "its turn was stopped before it was answered";
+/// Why a question was left unanswered when the work that raised it was
+/// stopped and nothing recorded who stopped it: an agent cancelling its
+/// delegation, the gateway shutting down, or a program the turn runs in
+/// giving up on what it had asked.
+pub const WORK_STOPPED_REASON: &str = "the work it was about was stopped before it was answered";
 
 /// Model-facing tool result for a call the person denied. The decision is
 /// stated in fixed words; the UI's reason string describes which control was

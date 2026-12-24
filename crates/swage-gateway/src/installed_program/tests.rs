@@ -154,12 +154,22 @@ impl crate::turn::GrantedReach for Workspace {
 #[derive(Default)]
 struct Steps {
     fails: bool,
+    /// Text to take out of every message there is.
+    takes_out: Option<&'static str>,
     failures: Arc<crate::turn_graph::steps::StepFailurePolicy>,
 }
 
 #[async_trait::async_trait]
 impl ModelCallSteps for Steps {
     async fn before(&self, _: usize, mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+        if let Some(text) = self.takes_out {
+            messages = messages
+                .into_iter()
+                .map(|message| {
+                    ChatMessage::new(message.role(), message.text_content().replace(text, ""))
+                })
+                .collect();
+        }
         messages.insert(0, system("Added by a step."));
         messages
     }
@@ -188,6 +198,9 @@ struct Session {
     program: Program,
     sign_in: Option<&'static str>,
     provider_id: &'static str,
+    /// Whether the person lets the program work on whatever it is set up
+    /// with.
+    on_own_setup: bool,
     steps: Option<Arc<Steps>>,
     /// Whether the session's files are on this machine.
     here: bool,
@@ -218,6 +231,18 @@ impl Ran {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The last the request handed to the program is known to have come to.
+    fn attempt(&self) -> &ProviderAttemptRecord {
+        self.events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                AgentEvent::ProviderAttempt { record, .. } => Some(record),
+                _ => None,
+            })
+            .expect("the turn handed its program a request")
     }
 
     fn questions(&self) -> Vec<&str> {
@@ -251,8 +276,10 @@ impl Session {
                 Program::ClaudeCode => {
                     r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}"#
                 }
+                Program::Codex => unreachable!("Codex serves its turns from one process"),
             }),
             provider_id: "subscription",
+            on_own_setup: false,
             steps: None,
             here: true,
             schema: None,
@@ -370,6 +397,7 @@ impl Session {
             program: self.program,
             command: self.program.default_command().to_owned(),
             launcher: playing.clone(),
+            on_own_setup: self.on_own_setup,
             model: "a-model".to_owned(),
             provider_id: self.provider_id.to_owned(),
             effort: Some(swage_core::resolve_effort(
@@ -953,6 +981,137 @@ async fn a_program_that_would_bill_another_way_is_not_given_the_turn() {
     }
 }
 
+/// A program whose person lets it work on a gateway or a key it is set up with
+/// does so, reading the settings they keep that in and none of their hooks,
+/// and the turn's record says what it worked on.
+#[tokio::test]
+async fn a_program_let_work_on_its_own_setup_runs_the_turn_and_the_record_names_it() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.sign_in =
+        Some(r#"{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}"#);
+    let refused = session.run(vec![user("Hello?")], "Hello?", []).await;
+    let error = refused.result.as_ref().unwrap_err().to_string();
+    assert!(error.contains("Settings, under Providers"), "{error}");
+    assert_eq!(refused.attempt().outcome, ProviderAttemptOutcome::NotSent);
+
+    session.on_own_setup = true;
+    let ran = session
+        .run(
+            vec![user("Hello?")],
+            "Hello?",
+            [claude_replies("kept", "Hello.", |stage, _| {
+                assert_eq!(stage.argument("--setting-sources").unwrap(), "user");
+                assert_eq!(
+                    stage.argument("--settings").unwrap(),
+                    r#"{"disableAllHooks":true}"#
+                );
+            })],
+        )
+        .await;
+    assert_eq!(ran.reply(), "Hello.");
+    let attempt = ran.attempt();
+    assert_eq!(attempt.outcome, ProviderAttemptOutcome::Succeeded);
+    assert_eq!(
+        attempt.request.as_ref().unwrap()["works_on"],
+        "a token it was given (oauth_token)"
+    );
+}
+
+/// The program's own conversation holds what was said as it was said, so
+/// where a step takes something out of it the program is handed the rest
+/// afresh, on that turn and the one after.
+#[tokio::test]
+async fn what_a_step_takes_out_of_earlier_messages_does_not_reach_the_program() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    let mut context = vec![user("My address is 1 High Street."), assistant("Noted.")];
+    session
+        .run(
+            context[..1].to_vec(),
+            "My address is 1 High Street.",
+            [claude_replies("kept", "Noted.", |_, _| {})],
+        )
+        .await;
+    session.steps = Some(Arc::new(Steps {
+        takes_out: Some("1 High Street"),
+        ..Steps::default()
+    }));
+    context.push(user("Go on."));
+    session
+        .run(
+            context.clone(),
+            "Go on.",
+            [claude_replies("without", "Gone on.", |stage, prompt| {
+                assert_eq!(stage.argument("--resume"), None);
+                assert_eq!(prompt, "Go on.");
+                let told = stage.argument_file("--append-system-prompt-file");
+                assert!(told.contains("My address is ."), "{told}");
+                assert!(!told.contains("High Street"), "{told}");
+            })],
+        )
+        .await;
+    session.steps = None;
+    context.extend([assistant("Rewritten."), user("And again.")]);
+    session
+        .run(
+            context,
+            "And again.",
+            [claude_replies("whole", "Done.", |stage, _| {
+                assert_eq!(stage.argument("--resume"), None);
+            })],
+        )
+        .await;
+}
+
+/// A call of the model cut off by a Stop took what it had been counted at.
+#[tokio::test]
+async fn a_stopped_turn_counts_the_call_in_hand() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.stops_at_an_open_question = true;
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(|mut stage: Stage| async move {
+                stage.everything_heard().await;
+                stage.say(claude_opens("kept")).await;
+                claude_says(&mut stage, "m1", "One moment.").await;
+                stage
+                    .say(json!({ "type": "stream_event", "event": {
+                        "type": "message_start",
+                        "message": {
+                            "id": "m2", "model": "claude-a",
+                            "usage": { "input_tokens": 300, "output_tokens": 1 },
+                        },
+                    }}))
+                    .await;
+                let config: Value =
+                    serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+                let server = &config["mcpServers"]["session"];
+                // The question it raises stops the turn, so nothing answers.
+                let _ = reqwest::Client::new()
+                    .post(server["url"].as_str().unwrap())
+                    .header(
+                        "Authorization",
+                        server["headers"]["Authorization"].as_str().unwrap(),
+                    )
+                    .json(&json!({
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": { "name": "shell", "arguments": { "command": "make" } },
+                    }))
+                    .send()
+                    .await;
+            })],
+        )
+        .await;
+    assert!(matches!(ran.result, Err(AgentError::Cancelled)));
+    assert_eq!(ran.attempt().outcome, ProviderAttemptOutcome::Interrupted);
+    let turn = session.turn(ran.turn_id).await;
+    assert_eq!(
+        (turn.input_tokens, turn.output_tokens),
+        (Some(540), Some(6))
+    );
+}
+
 /// A reply of the wrong shape is corrected in the same conversation, so the
 /// calls already made are not made again.
 #[tokio::test]
@@ -1219,10 +1378,51 @@ async fn what_antigravity_does_itself_is_put_to_the_person_as_the_session_s_tool
     let mut allowed: Vec<_> = actions
         .iter()
         .filter(|action| action["allowed"] == true)
-        .map(|action| action["reviewed_as"]["tool"].as_str().unwrap())
+        .map(|action| action["reviewed_as"][0]["tool"].as_str().unwrap())
         .collect();
     allowed.sort_unstable();
     assert_eq!(allowed, ["file_read", "shell"]);
+}
+
+/// What the program did itself is told as the calls of the session's tools it
+/// amounts to, beside whatever leave it was given for them.
+#[tokio::test]
+async fn what_antigravity_does_itself_is_shown_and_recorded_as_calls() {
+    let mut session = Session::new(Program::Antigravity).await;
+    session.answers = vec![ApprovalDecisionValue::Approved];
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(|mut stage: Stage| async move {
+                let (prompt, _) = antigravity_opens(&mut stage).await;
+                assert!(leave_for(&mut stage, command("make")).await);
+                let mut done = command("make");
+                done["sessionUpdate"] = "tool_call_update".into();
+                done["status"] = "completed".into();
+                done["rawOutput"] = "built".into();
+                stage
+                    .say(json!({
+                        "jsonrpc": "2.0", "method": "session/update",
+                        "params": { "update": done },
+                    }))
+                    .await;
+                antigravity_ends(&mut stage, &prompt, "Built.").await;
+            })],
+        )
+        .await;
+    assert_eq!(ran.result.as_ref().unwrap().tool_calls_count, 1);
+    let calls = session
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool, "shell");
+    assert!(ran.events.iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolEnd { call_id, status, .. } if call_id == "c1" && status == "success"
+    )));
 }
 
 #[tokio::test]

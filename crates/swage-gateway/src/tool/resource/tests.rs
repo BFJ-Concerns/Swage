@@ -368,6 +368,13 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
             "`plaintext_credentials`",
         ),
         (
+            json!({"providers": {"program": {
+                "protocol": "claude-subscription",
+                "program_setup": true,
+            }}}),
+            "`program_setup`",
+        ),
+        (
             json!({"tools": {"python_execute": {"runtime_path": "/workspace/python"}}}),
             "`tools.python_execute.runtime_path`",
         ),
@@ -405,6 +412,7 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
         Some("https://provider.example/v1")
     );
     assert!(!held.providers.entries.contains_key("elsewhere"));
+    assert!(!held.providers.entries.contains_key("program"));
     assert!(held.runtime.tools.python_execute.runtime_path.is_none());
     assert!(held.runtime.tools.browser.binary_path.is_none());
     assert!(held.runtime.tools.browser.allow_hosts.is_empty());

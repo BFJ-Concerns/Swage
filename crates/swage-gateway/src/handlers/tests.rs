@@ -93,6 +93,7 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
             api_key: Some("fixture-key".into()),
             command: None,
             state_dir: None,
+            program_setup: None,
             plaintext_credentials: None,
         })
         .send()

@@ -723,7 +723,7 @@ mod approval_tests {
             (
                 matches!(
                     outcome,
-                    Ok(crate::approval::ApprovalGateOutcome::Interrupted)
+                    Ok(crate::approval::ApprovalGateOutcome::Interrupted(_))
                 ),
                 agent
                     .storage
@@ -2096,12 +2096,7 @@ impl Agent {
         // zero, so a reader can tell "spent nothing" from "cannot say".
         let mut usage_reported = false;
         let mut total_tool_calls: u32 = 0;
-        // Keyed by the tool and its arguments with every object's keys
-        // sorted, so a call whose arguments differ only in key order is the
-        // same call. Each holds how many times it failed and whether every
-        // one of those was refused without running.
-        let mut identical_failures: std::collections::HashMap<(String, Vec<u8>), (u32, bool)> =
-            Default::default();
+        let mut identical_failures = tool_call::IdenticalFailures::default();
         let mut tool_position: i32 = 0;
         let mut round = 0usize;
         let mut incomplete_reason;
@@ -2205,40 +2200,7 @@ impl Agent {
                     tool_position += 1;
                     total_tool_calls += 1;
 
-                    // The same call failing again and again ends the turn at
-                    // the bound, saying what failed. A call refused before it
-                    // ran counts in every turn: nothing it changes can make
-                    // the same arguments pass, and a person watching cannot
-                    // tell a model correcting itself from one that will
-                    // never stop. A call that ran and failed counts only in
-                    // a turn nobody attends, since a command that fails, a
-                    // test run among them, can fairly be run again once the
-                    // work it checks has changed.
-                    let refused = settled.outcome
-                        == Some(swage_protocol::client::conversation::ToolOutcome::Refused);
-                    if settled.is_error
-                        && settled.outcome.is_some()
-                        && (refused || !self.config.approval_prompts_enabled)
-                    {
-                        let identity = (
-                            call.name.clone(),
-                            swage_core::canonical_json_bytes(&call.arguments),
-                        );
-                        let (failures, all_refused) =
-                            identical_failures.entry(identity).or_insert((0, true));
-                        *failures += 1;
-                        *all_refused &= refused;
-                        if *failures >= self.config.max_identical_tool_failures.clamp(1, 100) {
-                            return Err(AgentError::RepeatedToolFailure(
-                                repeated_tool_failure_reason(
-                                    &call.name,
-                                    *failures,
-                                    *all_refused,
-                                    &settled.content,
-                                ),
-                            ));
-                        }
-                    }
+                    identical_failures.note(call, &settled, &self.config)?;
 
                     // By the result's place: calls of a round can share an id.
                     if !settled.images.is_empty() {
@@ -3415,26 +3377,6 @@ fn tool_dispatch_result(
     }
 }
 
-/// What a turn ended by the same call failing again and again tells the
-/// person: which tool, how many times, whether none of those times ran,
-/// and the last call's result.
-fn repeated_tool_failure_reason(tool: &str, times: u32, all_refused: bool, last: &str) -> String {
-    let times = match times {
-        1 => "once".to_owned(),
-        2 => "twice".to_owned(),
-        n => format!("{n} times"),
-    };
-    if all_refused {
-        format!(
-            "Stopped after `{tool}` was refused {times} for the same arguments without running. The last refusal: {last}"
-        )
-    } else {
-        format!(
-            "Stopped after `{tool}` failed {times} with the same arguments. The last call's result: {last}"
-        )
-    }
-}
-
 /// Render a tool failure exactly as it will appear in the model's next message.
 ///
 /// Tool implementations may use this boundary to verify that actionable error
@@ -4002,7 +3944,7 @@ impl Agent {
                 Ok((feedback, true, "expired".to_string()).into())
             }
             ApprovalGateOutcome::TimedOut => Err(AgentError::ApprovalTimedOut),
-            ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
+            ApprovalGateOutcome::Interrupted(_) => Err(AgentError::Cancelled),
         }
     }
 
@@ -4542,7 +4484,7 @@ impl Agent {
                         Ok((feedback, true, "expired".to_string()).into())
                     }
                     ApprovalGateOutcome::TimedOut => Err(AgentError::ApprovalTimedOut),
-                    ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
+                    ApprovalGateOutcome::Interrupted(_) => Err(AgentError::Cancelled),
                 }
             }
             Err(swage_core::ToolError::RequiresLocationApproval { request }) => {
@@ -4854,7 +4796,7 @@ impl Agent {
         // The turn is ended by whoever holds its partial reply, in the same
         // write as that reply (`end_turn_with_reply`).
         Ok(if cancelled {
-            crate::approval::ApprovalGateOutcome::Interrupted
+            crate::approval::ApprovalGateOutcome::Interrupted(approval_id)
         } else {
             crate::approval::ApprovalGateOutcome::TimedOut
         })
@@ -5072,7 +5014,7 @@ impl Agent {
                 // Stop does); this reason is kept only where nobody did.
                 self.interrupt_approval_gate(
                     approval.id,
-                    crate::approval::TURN_STOPPED_REASON,
+                    crate::approval::WORK_STOPPED_REASON,
                     true,
                 )
                 .await
@@ -5087,7 +5029,7 @@ impl Agent {
                     )
                     .await?
                 {
-                    return Ok(ApprovalGateOutcome::Interrupted);
+                    return Ok(ApprovalGateOutcome::Interrupted(approval.id));
                 }
                 if !d.scope.is_once() && approval.subject == subject {
                     approval_scope.remember(subject);
@@ -5115,7 +5057,7 @@ impl Agent {
                     )
                     .await?
                 {
-                    return Ok(ApprovalGateOutcome::Interrupted);
+                    return Ok(ApprovalGateOutcome::Interrupted(approval.id));
                 }
                 let _ = event_tx.send(AgentEvent::ApprovalConfirmed {
                     approval_id: approval.id,
@@ -5149,7 +5091,7 @@ impl Agent {
                             )
                             .await?
                         {
-                            return Ok(ApprovalGateOutcome::Interrupted);
+                            return Ok(ApprovalGateOutcome::Interrupted(approval.id));
                         }
                         Ok(ApprovalGateOutcome::Expired {
                             feedback: "Tool call rejected: approval timed out".into(),

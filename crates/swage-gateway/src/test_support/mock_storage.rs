@@ -619,8 +619,6 @@ pub(crate) struct InMemoryDb {
     pub(crate) devices: HashMap<String, DeviceRegistration>,
     pub(crate) channel_links: HashMap<(String, String, String), ChannelLink>,
     pub(crate) threads: HashMap<Uuid, Thread>,
-    pub(crate) codex_thread_ids: HashMap<Uuid, String>,
-    pub(crate) codex_thread_setup_json: HashMap<Uuid, String>,
     pub(crate) program_conversations: HashMap<Uuid, swage_storage::model::ProgramConversation>,
     pub(crate) turns: HashMap<Uuid, Turn>,
     /// Each turn's id in the order it was written.
@@ -2812,54 +2810,6 @@ impl ThreadStore for MockStorage {
             Some(conversation) => conversations.insert(id, conversation.clone()),
             None => conversations.remove(&id),
         };
-        Ok(())
-    }
-
-    async fn get_codex_thread_id(&self, id: Uuid) -> Result<Option<String>, StorageError> {
-        Ok(self.db.lock().await.codex_thread_ids.get(&id).cloned())
-    }
-
-    async fn set_codex_thread_id(
-        &self,
-        id: Uuid,
-        codex_thread_id: Option<&str>,
-    ) -> Result<(), StorageError> {
-        let mut db = self.db.lock().await;
-        match codex_thread_id {
-            Some(value) => {
-                db.codex_thread_ids.insert(id, value.to_string());
-            }
-            None => {
-                db.codex_thread_ids.remove(&id);
-            }
-        }
-        Ok(())
-    }
-
-    async fn get_codex_thread_setup_json(&self, id: Uuid) -> Result<Option<String>, StorageError> {
-        Ok(self
-            .db
-            .lock()
-            .await
-            .codex_thread_setup_json
-            .get(&id)
-            .cloned())
-    }
-
-    async fn set_codex_thread_setup_json(
-        &self,
-        id: Uuid,
-        setup_json: Option<&str>,
-    ) -> Result<(), StorageError> {
-        let mut db = self.db.lock().await;
-        match setup_json {
-            Some(value) => {
-                db.codex_thread_setup_json.insert(id, value.to_string());
-            }
-            None => {
-                db.codex_thread_setup_json.remove(&id);
-            }
-        }
         Ok(())
     }
 

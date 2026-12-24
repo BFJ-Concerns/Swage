@@ -4,18 +4,21 @@
 //! own tools stand down, since each has a counterpart among them that
 //! already answers to the session's grants, sandbox and record. The
 //! program's settings files are left out for the same reason, and because
-//! the session gives its instructions itself. The program signs in, calls
-//! Anthropic and runs its agent as it always does.
+//! the session gives its instructions itself, unless the person says it is to
+//! work on what they set it up with, which the files can hold. The program
+//! signs in, calls Anthropic and runs its agent as it always does.
 
 use std::ffi::OsString;
 
+use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use swage_protocol::client::settings::{DiscoveredModel, EffortCapability, ListedCapabilities};
 use tokio::io::AsyncWriteExt;
 
+use super::account;
 use super::link::{SERVER_NAME, ToolLink};
 use super::process::{Launch, Launcher, Running};
-use super::program::{CallUsage, Failure, Heard, Task, count, start};
+use super::program::{CallUsage, Failure, Heard, Program, Task, Worker, count, start};
 
 /// What the program is told in its environment.
 fn environment() -> Vec<(&'static str, OsString)> {
@@ -37,12 +40,20 @@ fn environment() -> Vec<(&'static str, OsString)> {
     .into()
 }
 
-/// Leaves out the program's settings files, which can also choose what it
-/// signs in with.
-pub(super) const NO_SETTINGS: &[&str] = &["--setting-sources", ""];
+/// Which of the program's settings files it reads: none, since they can also
+/// choose what it signs in with, or the person's own where they said it may
+/// work on what it is set up with. A project's are never read: whoever wrote
+/// the project is not the person.
+pub(super) fn settings_read(on_own_setup: bool) -> [&'static str; 2] {
+    ["--setting-sources", if on_own_setup { "user" } else { "" }]
+}
+
+/// Keeps out of a turn what the person's settings would have the program run
+/// beside it.
+const NO_HOOKS: &[&str] = &["--settings", r#"{"disableAllHooks":true}"#];
 
 /// The arguments every run in lines of JSON shares, beside
-/// [`NO_SETTINGS`].
+/// [`settings_read`].
 const SPEAKS_JSON: &[&str] = &[
     "-p",
     "--verbose",
@@ -51,10 +62,11 @@ const SPEAKS_JSON: &[&str] = &[
     "--strict-mcp-config",
 ];
 
-fn speaks_json() -> Vec<OsString> {
+fn speaks_json(on_own_setup: bool) -> Vec<OsString> {
     SPEAKS_JSON
         .iter()
-        .chain(NO_SETTINGS)
+        .chain(&settings_read(on_own_setup))
+        .chain(NO_HOOKS.iter().filter(|_| on_own_setup))
         .map(Into::into)
         .collect()
 }
@@ -87,7 +99,22 @@ async fn private_file(
     Ok(path.into())
 }
 
-pub(super) async fn run(task: &Task<'_>) -> Result<(), Failure> {
+/// Claude Code at a turn's work.
+pub(super) struct ClaudeCode {
+    /// Whether it may work on whatever it is set up with.
+    pub(super) on_own_setup: bool,
+}
+
+#[async_trait]
+impl Worker for ClaudeCode {
+    async fn run(&self, task: &Task<'_>) -> Result<(), Failure> {
+        account::ensure_allowed(Program::ClaudeCode, task, self.on_own_setup).await?;
+        let link = ToolLink::for_task(task).await?;
+        run(task, &link, self.on_own_setup).await
+    }
+}
+
+async fn run(task: &Task<'_>, link: &ToolLink, on_own_setup: bool) -> Result<(), Failure> {
     let unwritten = |error: std::io::Error| {
         Failure::NotStarted(format!(
             "what it needs to start could not be written: {error}"
@@ -97,7 +124,7 @@ pub(super) async fn run(task: &Task<'_>) -> Result<(), Failure> {
         .prefix("swage-turn-")
         .tempdir()
         .map_err(unwritten)?;
-    let config = mcp_config(task.link).to_string();
+    let config = mcp_config(link).to_string();
     let config = private_file(files.path(), "tools.json", &config)
         .await
         .map_err(unwritten)?;
@@ -105,7 +132,7 @@ pub(super) async fn run(task: &Task<'_>) -> Result<(), Failure> {
         .await
         .map_err(unwritten)?;
 
-    let mut args = speaks_json();
+    let mut args = speaks_json(on_own_setup);
     let mut arg = |name: &str, value: OsString| args.extend([name.into(), value]);
     arg("--model", task.model.into());
     if let Some(effort) = task.effort {
@@ -201,7 +228,16 @@ impl Said {
                 self.message = text(&event["message"], "id");
                 self.usage.clear();
                 self.count(&event["message"]["usage"]);
-                task.hear(Heard::Model(text(&event["message"], "model")));
+                task.hear(Heard::Model {
+                    model: text(&event["message"], "model"),
+                    provider: None,
+                });
+                // Where the turn is stopped before the message ends, this is
+                // all there is to say of what the call took.
+                if !self.usage.is_empty() {
+                    let usage = call_usage(&self.usage.clone().into());
+                    task.hear(Heard::Counting(usage));
+                }
             }
             "content_block_start" => self.block = event["index"].as_u64().unwrap_or_default(),
             "content_block_delta" => {
@@ -220,7 +256,7 @@ impl Said {
                 self.count(&event["usage"]);
                 if !self.usage.is_empty() {
                     let usage = std::mem::take(&mut self.usage);
-                    task.hear(Heard::ModelCall(call_usage(&usage.into())));
+                    task.hear(Heard::ModelCall(Some(call_usage(&usage.into()))));
                 }
             }
             _ => {}
@@ -282,8 +318,9 @@ fn finished(result: &Value) -> Result<(), Failure> {
 pub(super) async fn models(
     launcher: &dyn Launcher,
     command: &str,
+    on_own_setup: bool,
 ) -> Result<Vec<DiscoveredModel>, Failure> {
-    let mut args = speaks_json();
+    let mut args = speaks_json(on_own_setup);
     args.extend(["--input-format", "stream-json", "--no-session-persistence"].map(Into::into));
     let mut running = start(
         launcher,

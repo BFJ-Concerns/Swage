@@ -412,6 +412,7 @@ async fn model_discovery_works_without_a_certificate_store(root: &std::path::Pat
                 api_key: None,
                 command: None,
                 state_dir: None,
+                program_setup: None,
                 plaintext_credentials: None,
             })
             .send()
