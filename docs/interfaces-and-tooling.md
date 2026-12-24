@@ -328,8 +328,26 @@ filters for session, entity and event kind. Recorded tool calls
 (`completion`) show the model, stop reason, token usage and returned content,
 including responses that hit the output limit. Both name the session they
 ran in. An entry with returned content shows it under **What it returned**.
-**Setting changes**, **Variants chosen** and **Turn context** are the
-record's other views.
+**Model calls**, **Setting changes**, **Variants chosen** and **Turn
+context** are the record's other views.
+
+**Model calls** lists every call to a model that a session caused: its own
+and those of the agents it delegated to, the workflow runs it started and
+the memory passes that read it. **Model calls** in a session's actions menu
+opens the list for that session. Each call shows whose work it was, what it
+was for (an agent's turn, a summary of earlier conversation, the judge
+answering for a request, a schedule's or a workflow run's check, and so on),
+its model, its tokens, what the provider's prompt cache served and wrote,
+its cost and how it ended; **Everything sent** opens the call's whole
+record. With the session field left empty the list is of the calls that
+belong to no session. A call recorded before purposes were says **Not
+recorded**. A call's cost is the provider's own figure where it gave one,
+and otherwise its tokens at the prices set for its model under
+`[pricing.models.<model id>]` in `config.toml`: `input_price_per_mtok` and
+`output_price_per_mtok`, and for input the cache served or stored,
+`cache_read_price_per_mtok`, `cache_write_price_per_mtok` and
+`cache_write_long_price_per_mtok`, each in microcents for a million tokens.
+A cache price left out prices that input as any other.
 
 Each entry under **Setting changes** names the settings that changed, in the
 words Settings uses for them, with their prior and new values. A setting of

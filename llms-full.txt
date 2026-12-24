@@ -2102,7 +2102,18 @@ one stays text.
 
 The **Record** view of the Activity page reads `GET /api/operator/history`
 (`OperatorHistoryResponse`) and the filterable audit record
-(`GET /api/operator/audit-events`). The audit API returns complete JSON
+(`GET /api/operator/audit-events`). Its **Model calls** view
+(`ModelCalls.svelte`, addressed as `/activity?calls=<session id>` or
+`?calls=none`) reads `GET /api/operator/model-calls`
+(`crates/swage-gateway/src/model_calls.rs`), which lists `completion`
+events as `ModelCallListResponse`: with `session_id`, those of the session
+and of every session its work set going (delegations, memory passes and the
+workers of its workflow runs, found by `list_sessions_set_going_by`), and
+without it those whose event has no session. A caller names what a call is
+for with `swage_provider::attribution::made_for`; `RecordingProvider`
+writes it as the event's `purpose`, and a call made outside a session is
+recorded under the session `MadeFor::caused_by` names while that session
+is stored. The audit API returns complete JSON
 metadata, including inline data URLs. Every Rust audit writer goes through
 `insert_audit_event_at` (`crates/swage-storage/src/sqlite/audit.rs`),
 directly with the time of the change it records or through
