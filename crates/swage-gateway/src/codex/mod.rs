@@ -1,5 +1,6 @@
 //! Gateway policy adapter for Codex App Server turns.
 
+mod calls;
 mod confinement;
 mod requests;
 mod turns;
@@ -406,7 +407,9 @@ pub async fn run_turn(
 ///
 /// A thread keeps the tools and settings it started with while Codex has it
 /// loaded, so one that started with others is left behind for a new one,
-/// which is handed the conversation whole.
+/// which is handed the conversation whole. So is one started by an app server
+/// that has since stopped: only starting a thread asks for its raw events,
+/// and without them what its sandbox stopped is in no record ([`calls`]).
 async fn open_thread(
     state: &AppState,
     request: &CodexTurnRequest,
@@ -425,8 +428,8 @@ async fn open_thread(
         .get_codex_thread_setup_json(request.thread_id())
         .await?;
     let opened = swage_agent::ProviderRoundOutcome::Responded { tool_calls: 0 };
-    if let Some(thread_id) =
-        stored_thread_id.filter(|_| stored_setup_json.as_deref() == Some(&setup_json))
+    if let Some(thread_id) = stored_thread_id
+        .filter(|id| stored_setup_json.as_deref() == Some(&setup_json) && client.has_started(id))
     {
         let params = json!({
             "threadId": thread_id,
@@ -452,6 +455,7 @@ async fn open_thread(
         "cwd": request.turn.config().working_directory,
         "developerInstructions": developer_instructions,
         "ephemeral": false,
+        "experimentalRawEvents": true,
         "dynamicTools": tools,
     });
     let response = request.ask_codex(client, 0, "thread/start", params).await?;
@@ -463,6 +467,7 @@ async fn open_thread(
         .and_then(Value::as_str)
         .ok_or_else(|| provider_error("thread/start response omitted the thread id"))?
         .to_string();
+    client.note_started(&thread_id);
     // A thread without a setup is never resumed, so whichever of these writes
     // is the last to land, no thread is taken for one of another setup.
     state
@@ -559,6 +564,7 @@ async fn run_model(
     // Items by the thread that has them and their id. A request names the
     // item it is about, which was announced before it.
     let mut items = HashMap::<(String, String), Value>::new();
+    let mut calls = calls::ModelCalls::default();
     for attempt in 0..=config.max_output_retries {
         reply.awaits_steps = request.serves_after();
         let round = attempt as usize + 1;
@@ -689,6 +695,7 @@ async fn run_model(
             }
             match notification.method.as_str() {
                 "item/started" | "item/updated" => {
+                    calls.announced(params);
                     if let Some(key) = item_key(params, "/item/id") {
                         items.insert(key, params["item"].clone());
                     }
@@ -705,19 +712,20 @@ async fn run_model(
                 // What Codex did for the turn is in its record, whichever of
                 // its agents did it.
                 "item/completed" => {
-                    let _ = record_audit(
-                        &state.storage,
-                        turn.execution().session_id,
-                        turn_id,
-                        "codex_item",
-                        params["item"]["type"].as_str().unwrap_or("item"),
-                        json!({
-                            "codex_thread_id":params["threadId"],
-                            "codex_turn_id":params["turnId"],
-                            "item":params["item"],
-                        }),
-                    )
-                    .await;
+                    calls.announced(params);
+                    let item = &params["item"];
+                    let summary = item["type"].as_str().unwrap_or("item");
+                    record_item(state, turn, params, summary, item).await;
+                }
+                "rawResponseItem/completed" => {
+                    if let Some(call) = calls.passed(params) {
+                        let summary = call["name"]
+                            .as_str()
+                            .or_else(|| call["type"].as_str())
+                            .unwrap_or("call");
+                        record_item(state, turn, params, summary, &call).await;
+                    }
+                    continue;
                 }
                 _ => {}
             }
@@ -1022,6 +1030,32 @@ async fn record_audit(
         .map(|_| ())
 }
 
+/// Record a piece of Codex's work, which `params` says the thread and turn of.
+async fn record_item(
+    state: &AppState,
+    turn: &HostedTurn,
+    params: &Value,
+    summary: &str,
+    item: &Value,
+) {
+    let recorded = record_audit(
+        &state.storage,
+        turn.execution().session_id,
+        turn.execution().turn_id,
+        "codex_item",
+        summary,
+        json!({
+            "codex_thread_id":params["threadId"],
+            "codex_turn_id":params["turnId"],
+            "item":item,
+        }),
+    )
+    .await;
+    if let Err(error) = recorded {
+        tracing::warn!(%error, summary, "failed to record a piece of Codex's work");
+    }
+}
+
 fn reported_model(request: &CodexTurnRequest, response: &Value) -> Option<TurnServingModel> {
     Some(TurnServingModel {
         model_id: response["model"].as_str()?.to_owned(),
@@ -1207,6 +1241,9 @@ mod tests {
         /// The Codex thread the conversation has, and what it was started
         /// with.
         kept_thread: Option<(String, String)>,
+        /// Whether the app server serving the turn is the one that started
+        /// the kept thread.
+        same_server: bool,
     }
 
     struct Ran {
@@ -1267,6 +1304,7 @@ mod tests {
                 stops_at_an_open_question: false,
                 grants_change_at_a_question: false,
                 kept_thread: None,
+                same_server: true,
             }
         }
 
@@ -1313,6 +1351,10 @@ mod tests {
             let (server_read, server_write) = tokio::io::split(server_side);
             let client =
                 AppServerClient::new(client_write, client_read, std::time::Duration::from_secs(2));
+            if let Some((codex_thread, _)) = self.kept_thread.as_ref().filter(|_| self.same_server)
+            {
+                client.note_started(codex_thread);
+            }
             state.codex_supervisor = swage_codex::AppServerSupervisor::with_client(
                 swage_codex::AppServerConfig::codex("/tmp/swage-codex-scenario".into()),
                 client,
@@ -3992,14 +4034,64 @@ mod tests {
         }));
     }
 
+    /// Codex announces no item for a command its sandbox stopped. The call
+    /// and its answer are recorded once, beside the items Codex announces.
+    #[tokio::test]
+    async fn a_command_codex_s_sandbox_stopped_is_in_the_turn_s_record() {
+        let raw = |item: Value| json!({"jsonrpc":"2.0","method":"rawResponseItem/completed","params":{"item":item}});
+        let call = |id: &str, cmd: &str| {
+            raw(
+                json!({"type":"function_call","name":"exec_command","call_id":id,
+                "arguments":json!({"cmd":cmd}).to_string()}),
+            )
+        };
+        let answer = |id: &str, output: &str| {
+            raw(json!({"type":"function_call_output","call_id":id,"output":output}))
+        };
+        let item = |method: &str| {
+            json!({"jsonrpc":"2.0","method":method,"params":{
+                "item":{"id":"ran","type":"commandExecution","command":"ls"}
+            }})
+        };
+        let mut events = vec![
+            call("ran", "ls"),
+            item("item/started"),
+            item("item/completed"),
+            answer("ran", "a"),
+            call("stopped", "cat /home/me/.ssh/id"),
+            answer("stopped", "Permission denied"),
+        ];
+        events.extend(successful_turn_notifications());
+        let ran = Scripted::new(json!({"steps":[opening(), turn_sending(events)]}))
+            .run()
+            .await;
+        ran.result.as_ref().expect("the turn completes");
+        let recorded = ran.storage.list_audit_events().await.unwrap();
+        let recorded: Vec<_> = recorded
+            .iter()
+            .filter(|event| event.event_kind == "codex_item")
+            .collect();
+        let named = |name: &str| {
+            let mut events = recorded.iter().filter(|event| event.summary == name);
+            let event = events.next().expect("the command is recorded");
+            assert!(events.next().is_none(), "{name} is recorded once");
+            event.metadata["item"].clone()
+        };
+        assert_eq!(named("commandExecution")["command"], "ls");
+        let stopped = named("exec_command");
+        assert_eq!(stopped["arguments"], r#"{"cmd":"cat /home/me/.ssh/id"}"#);
+        assert_eq!(stopped["output"], "Permission denied");
+    }
+
     /// A conversation goes on with its Codex thread while the thread's tools
     /// and settings are what the session now gives. One started under other
     /// grants is left for a new one, since Codex keeps what a loaded thread
     /// started with.
     #[tokio::test]
     async fn a_thread_started_under_other_grants_is_not_resumed() {
-        let run = |opening: Value, kept_thread, read_only_paths| {
+        let run = |opening: Value, kept_thread, read_only_paths, same_server| {
             Scripted {
+                same_server,
                 dispatcher: attended_workspace(permissions(&["*"], &[])),
                 reach: swage_sandbox::SandboxConfig {
                     read_only_paths,
@@ -4013,7 +4105,7 @@ mod tests {
             }
             .run()
         };
-        let first = run(opening(), None, Vec::new()).await;
+        let first = run(opening(), None, Vec::new(), true).await;
         first.result.as_ref().expect("the first turn completes");
         let setup = {
             let db = first.storage.db.lock().await;
@@ -4028,7 +4120,7 @@ mod tests {
             }},
             "send":opening()["send"]
         });
-        let same = run(resumed, kept.clone(), Vec::new()).await;
+        let same = run(resumed, kept.clone(), Vec::new(), true).await;
         same.result.as_ref().expect("the thread is resumed");
 
         let narrowed = json!({
@@ -4037,8 +4129,17 @@ mod tests {
             }},
             "send":opening()["send"]
         });
-        let changed = run(narrowed, kept, vec!["/work/reference".into()]).await;
+        let reference = vec!["/work/reference".into()];
+        let changed = run(narrowed, kept.clone(), reference, true).await;
         changed.result.as_ref().expect("a new thread is started");
+
+        // Nor is one an app server that has since stopped had started.
+        let raw = json!({
+            "receive":{"method":"thread/start","params":{"experimentalRawEvents":true}},
+            "send":opening()["send"]
+        });
+        let restarted = run(raw, kept, Vec::new(), false).await;
+        restarted.result.as_ref().expect("a new thread is started");
     }
 
     /// A Codex that does not say its thread runs under the session's

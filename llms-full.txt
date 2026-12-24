@@ -3029,8 +3029,11 @@ What Codex may do without a request is `Confinement`
   question. Its commands get the variable names `constructed_environment`
   gives a sandboxed command.
 - Codex ignores `config` on a thread it has loaded, so a thread is resumed only
-  while `threads.codex_thread_setup_json` (tools and settings) is unchanged;
-  otherwise a new one is started. A response that does not name the `session`
+  while `threads.codex_thread_setup_json` (tools and settings) is unchanged
+  and the app server that started it still runs
+  (`AppServerClient::has_started`); otherwise a new one is started, and is
+  handed the conversation. A resumed thread cannot be asked for the raw events
+  the record needs (below). A response that does not name the `session`
   profile as active fails the turn before anything is sent to the model.
 - The profile is fixed for the turn, since Codex takes no narrower one while a
   turn runs. When `SandboxGrants` changes, the reach is derived again
@@ -3043,6 +3046,11 @@ leave the sandbox asks.
 
 Codex's own commands and file changes, and those of the agents it starts,
 are recorded as `codex_item` audit events and do not appear as tool calls in the conversation.
+Codex announces no item for a command its sandbox stopped as it started, so
+threads are started with `experimentalRawEvents`, and a call its model made
+that was answered with no item announced is recorded from those
+(`codex/calls.rs`): the event's summary is the tool's name, such as
+`exec_command`, and its `item` is the call with its answer under `output`.
 
 GPT/Codex-family models are also reachable by API key: `openai-responses`
 where they are served over Responses, `openai` only for an endpoint serving
