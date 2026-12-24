@@ -592,6 +592,51 @@ async fn replayed_posts_and_gates_return_recorded_results_without_reexecution() 
     );
 }
 
+/// A gate that says nothing worth waking for is refused before anything is
+/// recorded or asked, whatever is pending. One a run already recorded so
+/// still replays to its recorded verdict.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_without_criteria_is_refused_unless_the_run_already_recorded_it() {
+    let provider = Arc::new(ScriptedGateProvider {
+        replies: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        calls: AtomicUsize::new(0),
+    });
+    let (storage, state, run) = event_gate_fixture(Arc::clone(&provider)).await;
+    let (tx, task) = spawn_event_loop(state.clone(), run.id, run.topic_id, vec![]);
+    for criteria in ["", " \n"] {
+        let refused = send_gate(&tx, criteria).await.expect_err("refused");
+        assert!(refused.contains("needs `criteria`"), "{refused}");
+    }
+    drop(tx);
+    task.await.expect("host loop");
+    assert!(
+        storage
+            .list_workflow_journal(run.id)
+            .await
+            .expect("journal")
+            .is_empty()
+    );
+
+    // With nothing pending a gate answers without a model, so an accepted
+    // gate's record, its criteria then blanked, stands for an older run's.
+    let (tx, task) = spawn_event_loop(state.clone(), run.id, run.topic_id, vec![]);
+    let live = send_gate(&tx, "wake on any escalation")
+        .await
+        .expect("gate");
+    drop(tx);
+    task.await.expect("host loop");
+    let mut recorded = storage
+        .list_workflow_journal(run.id)
+        .await
+        .expect("journal");
+    recorded[0].request["criteria"] = "".into();
+    recorded[0].args_hash = swage_workflow::journal_args_hash(&recorded[0].request);
+    let (tx, task) = spawn_event_loop(state, run.id, run.topic_id, recorded);
+    assert_eq!(send_gate(&tx, "").await.expect("replayed gate"), live);
+    drop(tx);
+    task.await.expect("host loop");
+}
+
 fn agent_layer(state: &AppState, agent: &str, text: &str) {
     let dir = swage_core::ScopeLocation::General.agent_dir(&state.config_root, agent);
     std::fs::create_dir_all(&dir).expect("agent directory");

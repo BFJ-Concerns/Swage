@@ -1650,6 +1650,7 @@ mod tests {
                 title: "Channel board".into(),
                 library_entry_id: None,
             },
+            "user",
         )
         .await
         .unwrap();
@@ -1940,6 +1941,7 @@ mod tests {
                 title: "Deliveries".into(),
                 library_entry_id: None,
             },
+            "user",
         )
         .await
         .unwrap();

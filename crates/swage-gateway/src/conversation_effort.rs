@@ -22,7 +22,7 @@ use swage_storage::model::Session;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
-use crate::config_change::{ConfigChange, ConfigChangeCaller, record_config_change};
+use crate::config_change::{ConfigChange, ConfigChangeCaller, config_change_event, write_change};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -38,7 +38,7 @@ pub(crate) struct EffortChanges {
 }
 
 impl EffortChanges {
-    async fn take_turn(&self, session_id: Uuid) -> OwnedMutexGuard<()> {
+    pub(crate) async fn take_turn(&self, session_id: Uuid) -> OwnedMutexGuard<()> {
         let turn = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             match sessions.get(&session_id).and_then(Weak::upgrade) {
@@ -114,37 +114,55 @@ pub(crate) async fn apply(
     })
 }
 
-/// Return the conversation's chosen effort to its model's default where
-/// the model just made the conversation's own, `key` in `config`, does not
-/// take it. A change of model already costs the
-/// provider's whole cache, so the person is not asked again. An effort the
-/// new model takes, and a model the catalogue cannot describe, leave it.
-/// Returns the session as it now stands.
-pub(crate) async fn fit_to_selected_model(
-    state: &AppState,
-    session: Session,
+/// The effort a conversation that chose `effort` keeps once the model `key`
+/// in `config` is its own: none, for the model's default, where the model
+/// does not take it. A change of model already costs the provider's whole
+/// cache, so the person is not asked again. An effort the model takes, and a
+/// model the catalogue cannot describe, leave it.
+pub(crate) fn fitted_to_model(
+    effort: Option<Effort>,
     config: &swage_config::ResolvedConfig,
     key: &str,
-    caller: ConfigChangeCaller<'_>,
-) -> Result<Session, GatewayError> {
+) -> Option<Effort> {
     let Some(model) = config.models.entries.get(key) else {
-        return Ok(session);
+        return effort;
     };
     let Some(provider) = config.providers.entries.get(&model.provider_id) else {
-        return Ok(session);
+        return effort;
     };
     let choices = model.effort_choices(&provider.protocol);
-    let fitted = change(state, session.id, caller, |current| {
-        chosen_effort(current).filter(|level| choices.serves(*level))
+    effort.filter(|level| choices.serves(*level))
+}
+
+/// The record of a change of a conversation's chosen effort.
+pub(crate) fn change_event(
+    session_id: Uuid,
+    prior: Option<Effort>,
+    next: Option<Effort>,
+    caller: ConfigChangeCaller<'_>,
+) -> swage_storage::NewAuditEvent {
+    let describe = |effort: Option<Effort>| {
+        effort.map_or_else(|| "its model's default".to_owned(), |e| e.to_string())
+    };
+    let (source, actor_session) = caller.audit_fields();
+    config_change_event(ConfigChange {
+        entity_kind: swage_tool::configuration::SESSION_EFFORT.kind(),
+        entity_id: &session_id.to_string(),
+        action: "set_session_effort",
+        source,
+        session_id: actor_session.or(Some(session_id)),
+        summary: &format!(
+            "session effort changed from {} to {}",
+            describe(prior),
+            describe(next)
+        ),
+        prior_state: Some(serde_json::json!({ "effort": prior })),
+        new_state: Some(serde_json::json!({ "effort": next })),
     })
-    .await?;
-    Ok(fitted.map_or(session, |fitted| fitted.session))
 }
 
 /// What [`change`] found and left.
 struct Changed {
-    /// The session as the store now holds it.
-    session: Session,
     /// The effort chosen before the change.
     previous: Option<Effort>,
     /// Whether the change kept a different effort.
@@ -169,12 +187,11 @@ async fn change(
     let next = next(&session);
     if prior == next {
         return Ok(Some(Changed {
-            session,
             previous: prior,
             changed: false,
         }));
     }
-    let changed = match next {
+    match next {
         Some(effort) => {
             state
                 .storage
@@ -192,31 +209,13 @@ async fn change(
                 .await?
         }
     };
-    let describe = |effort: Option<Effort>| {
-        effort.map_or_else(|| "its model's default".to_owned(), |e| e.to_string())
-    };
-    let (source, actor_session) = caller.audit_fields();
-    record_config_change(
-        state,
-        ConfigChange {
-            entity_kind: swage_tool::configuration::SESSION_EFFORT.kind(),
-            entity_id: &session_id.to_string(),
-            action: "set_session_effort",
-            source,
-            session_id: actor_session.or(Some(session_id)),
-            summary: &format!(
-                "session effort changed from {} to {}",
-                describe(prior),
-                describe(next)
-            ),
-            prior_state: Some(serde_json::json!({ "effort": prior })),
-            new_state: Some(serde_json::json!({ "effort": next })),
-        },
+    write_change(
+        state.storage.as_ref(),
+        change_event(session_id, prior, next, caller),
     )
     .await?;
     crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(Some(Changed {
-        session: changed,
         previous: prior,
         changed: true,
     }))

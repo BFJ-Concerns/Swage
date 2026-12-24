@@ -56,18 +56,20 @@ report that a skill does not trigger, over-triggers, or is not followed also rea
 5. **Validate** what was produced: read its fields back against the loader's contract, then
    load it the way the repository does — its test suite, a loader check, or a run of the
    product — and confirm the skill is found with its description intact. Where nothing can
-   load it here, the read-back is the check, and the summary says so.
+   load it here, the read-back is the check, and the summary says so. Where the loader's code
+   and its behaviour seem to differ, go by the behaviour.
 6. **Review** at the weight the change earns — `references/review.md` (*Choosing the weight*)
    lists the rungs and their triggers; blast radius sets the minimum and the user may raise
    it, never lower it. Reconcile every finding against the text before acting on it; a
    defended survival is a valid outcome.
-7. **Test the behaviour** only when a named uncertainty needs an observation to settle it or
-   the user asks: a run in which the skill should be selected, and one in which it should
-   not. A changed description or trigger set, and the removal of inherited scaffolding, are
-   named uncertainties. Treat the loader's code as the first source of truth and runtime
-   behaviour as the tie-breaker.
-8. **Summarise** what changed, what was verified, each default taken in place of an answer,
+7. **Summarise** what changed, what was verified, each default taken in place of an answer,
    and what remains uncertain.
+
+Do not try the skill out on a model to see how it does: no trigger probes, sample prompts or
+graded comparisons. Text reworded until its samples pass gains a clause each time and steers
+worse. Readers check a change and real use confirms it, so where something remains uncertain the
+summary says what to look for when the skill is next used. A bundled script's own tests are run as
+for any code.
 
 Jump in at whichever stage the user has already reached, but not past the intake the change
 earns.
@@ -87,7 +89,6 @@ behaviour-bearing text:
    or settings the format offers?
 7. For import and update: is the list of what must remain true (derived from reading the
    skill) complete and correct?
-8. Beyond the review rung the change earns, does the user want a selection test?
 
 If questions 1 to 3 cannot be answered from the request, ask rather than assume.
 
@@ -99,6 +100,9 @@ If questions 1 to 3 cannot be answered from the request, ask rather than assume.
 - **Every instruction earns its place.** The test: would the agent get this wrong without it?
   If not, cut it. A step, check, or gate also names the failure it prevents, and a change
   that touches an existing one holds it to the same test.
+- **A fault is one example.** A complaint, a failed session or a review finding shows one case.
+  Look for others that would keep surfacing, and change or remove what lets them happen before
+  adding a clause or an exception. A case that stands alone is mended as it stands.
 - **Gotchas by applicability.** A concrete environment fact that defies reasonable assumptions
   is the highest-value content a skill carries. One that bites in every use of the skill goes
   in the main file; one tied to a single mode or moment goes at the top of that moment's
@@ -149,12 +153,11 @@ answers whether to invoke, never how the skill works.
 - Where behaviour must be deterministic rather than hoped for — a forbidden action, a
   validation that must run — prefer what the runtime can enforce (a tool grant, a check in
   code) over stronger prose.
-- Use concrete, realistic prompts in any test cases you write.
 
 ## Workspace
 
 Author the skill in place, where the loader reads it. Anything transient — the unchanged copy
-of a skill being imported or updated, review prompts and reports, test transcripts — goes in
+of a skill being imported or updated, review prompts and reports — goes in
 a per-task directory you create with `mktemp -d` and delete when the task ends.
 
 ## Checklist

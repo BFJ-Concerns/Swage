@@ -17,6 +17,7 @@ use crate::{
         UpdateWorkspaceTrustRequest, WorkspaceAttachmentListResponse, WorkspaceAttachmentResponse,
         WorkspaceAttachmentService,
     },
+    stand_in,
     state::AppState,
 };
 
@@ -25,10 +26,13 @@ use crate::{
 /// Returns 201 Created with the topic's metadata, or 409/422 on error.
 pub async fn create_topic(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Json(req): Json<CreateTopicRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _update = state.config_updates.lock().await;
-    let resp = TopicService::for_gateway(&state).create_topic(req).await?;
+    let resp = stand_in::to_its_end(async move {
+        Ok(crate::service::topic::create_topic(&state, req, &caller).await?)
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
@@ -100,8 +104,11 @@ pub async fn delete_topic(
             ));
         }
     }
-    crate::plugin::installation::delete_topic(&state, id).await?;
-    Ok(StatusCode::NO_CONTENT)
+    stand_in::to_its_end(async move {
+        crate::service::topic::delete_topic(&state, id, &caller).await?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// `GET /api/topics/:id/workspaces` — list workspaces attached to a topic.

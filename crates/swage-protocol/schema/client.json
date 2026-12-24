@@ -622,7 +622,7 @@
       "description": "The gateway-hosted browser.",
       "properties": {
         "allow_hosts": {
-          "description": "Hosts the browser may reach beyond the defaults, private and\nloopback addresses included.",
+          "description": "Hosts the browser may reach beyond the defaults, private and\nloopback addresses included. Swage's own address is refused\nwhatever is listed here.",
           "items": {
             "type": "string"
           },
@@ -12213,6 +12213,14 @@
           "format": "date-time",
           "type": "string"
         },
+        "edited_by": {
+          "default": null,
+          "description": "Who last changed what the note says, where anybody has: an agent id,\nor \"user\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "id": {
           "format": "uuid",
           "type": "string"
@@ -16650,14 +16658,14 @@
       "description": "Catalogue keys recorded when the workflow was admitted.",
       "properties": {
         "catalogue_agent_id": {
-          "description": "The calling agent whose catalogue layers apply to a graph-invoked run.",
+          "description": "The agent whose layer of that catalogue applies, for a run a\nconversation started.",
           "type": [
             "string",
             "null"
           ]
         },
         "catalogue_topic_id": {
-          "description": "The calling topic supplying the catalogue for a graph-invoked run.",
+          "description": "The topic whose catalogue a model the run names is read in.",
           "format": "uuid",
           "type": [
             "string",
@@ -16665,20 +16673,48 @@
           ]
         },
         "inherited": {
+          "description": "The model of the conversation that started the run, which work naming\nno model runs on.",
           "type": [
             "string",
             "null"
           ]
         },
-        "roles": {
+        "inherited_agent_id": {
+          "description": "The agent whose layer of that catalogue `inherited` comes from.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inherited_topic_id": {
+          "description": "The topic whose catalogue `inherited` is read in, where the run\nrecorded one for it.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role_families": {
           "additionalProperties": {
             "type": "string"
           },
+          "description": "The vendor family of the model each role runs on, where it is known.",
+          "type": "object"
+        },
+        "roles": {
+          "additionalProperties": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": "Each of the script's model roles, with the catalogue key it was given\nor null where the role names no model and runs on the run's own.",
           "type": "object"
         }
       },
       "required": [
-        "roles"
+        "roles",
+        "role_families"
       ],
       "type": "object"
     },

@@ -231,7 +231,8 @@ pub async fn answer_hold(
             &state,
             &caller,
             stand_in::Act {
-                session_id: None,
+                session_id: dispatching,
+                outlasts_session: true,
                 entity_kind: "workflow_run",
                 entity_id: id.to_string(),
                 action: "answer_workflow_run_hold",

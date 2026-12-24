@@ -77,6 +77,10 @@ class Failed(Exception):
     pass
 
 
+class NoSuchRoute(Failed):
+    """The gateway serves nothing by that method and path."""
+
+
 class Unanswered(Failed):
     """A request the gateway gave no answer to."""
 
@@ -221,7 +225,8 @@ class Gateway:
             with urllib.request.urlopen(request, timeout=60) as response:
                 text = response.read()
         except urllib.error.HTTPError as error:
-            raise Failed(f"{method} {path} answered {error.code}: "
+            failed = NoSuchRoute if error.code in (404, 405) else Failed
+            raise failed(f"{method} {path} answered {error.code}: "
                          f"{error.read().decode(errors='replace')}") from None
         except (OSError, http.client.HTTPException) as error:
             raise Unanswered(f"{method} {path} got no answer: {error!r}") from None
@@ -271,9 +276,19 @@ SAVED_AS_SHOWN = ("judge", "attachments", "voice", "observability", "context", "
                   "hitl", "communication", "display", "sessions")
 
 
+def read_listing(gateway):
+    """Have the gateway read the provider's models and save them. Release
+    0.0.8 and those before it do so under GET."""
+    provider = "/api/settings/providers/local/models"
+    try:
+        gateway.call("POST", f"{provider}/refresh")
+    except NoSuchRoute:
+        gateway.call("GET", provider)
+
+
 def save_settings(gateway):
     """The save in Settings that every recorded configuration holds."""
-    gateway.call("GET", "/api/settings/providers/local/models")
+    read_listing(gateway)
     shown = gateway.call("GET", "/api/settings")
     provider = shown["providers"]["local"]
     provider.pop("has_credential")

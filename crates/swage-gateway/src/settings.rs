@@ -2610,6 +2610,7 @@ async fn provider_credential_write(
                 "This credential is read from its {source}. Update it there instead of pasting a replacement key."
             )));
         }
+        crate::secret::validate_resolved_material(&existing.material_kind, value)?;
         return Ok(Some(CredentialWrite::Rotate {
             id,
             value: value.to_string(),

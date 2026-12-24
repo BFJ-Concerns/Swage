@@ -404,9 +404,8 @@ pub struct GatewayState {
     /// In-memory liveness evidence for workflow workers which have not yet
     /// written their terminal journal result.
     pub active_workflow_workers: Arc<Mutex<HashMap<Uuid, swage_workflow::WorkerLiveness>>>,
-    /// Set of session_ids that currently have an active WebSocket connection.
-    /// Prevents duplicate connections to the same conversation.
-    pub active_connections: Arc<AsyncMutex<HashSet<Uuid>>>,
+    /// The conversations a view's socket holds, one view each.
+    pub view_holds: crate::websocket::ViewHolds,
     /// Each session's attached views and the frames of its running turn.
     pub(crate) session_listeners: Arc<AsyncMutex<HashMap<Uuid, SessionListeners>>>,
     /// How often a view's socket is sent a heartbeat and how long it may
@@ -476,8 +475,9 @@ pub struct GatewayState {
     /// The placement file the gateway read at startup, held for sandbox mounts.
     pub(crate) provider_call_placement_file: Option<Arc<swage_sandbox::HeldFile>>,
     /// The port this gateway serves, once startup has bound it. Sandboxed
-    /// commands are refused it (turn/sandbox_policy.rs).
-    pub gateway_port: Option<u16>,
+    /// commands are refused it (turn/sandbox_policy.rs), as is the browser an
+    /// agent drives (browser/own_address.rs).
+    pub(crate) gateway_port: Option<u16>,
     /// The turn graph's revisions and the one that serves.
     pub turn_graph: Arc<crate::turn_graph::TurnGraphService>,
     /// Which skills are switched on for the install.
@@ -729,7 +729,7 @@ impl AppState {
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             workflow_shutdown: CancellationToken::new(),
             active_workflow_workers: Arc::new(Mutex::new(HashMap::new())),
-            active_connections: Arc::new(AsyncMutex::new(HashSet::new())),
+            view_holds: crate::websocket::ViewHolds::default(),
             session_listeners: Arc::new(AsyncMutex::new(HashMap::new())),
             view_liveness: ViewLiveness::default(),
             tool_dispatcher: tool_dispatcher.clone(),
@@ -995,6 +995,13 @@ impl AppState {
                 listeners.remove(&session_id);
             }
         }
+    }
+
+    /// The gateway serves `port`: refuse it to all that runs for an agent on
+    /// this machine, since a request from here is taken as the person's.
+    pub fn serve_on_port(&mut self, port: u16) {
+        self.gateway_port = Some(port);
+        self.browser_runtime.gateway_serves(port);
     }
 
     /// What this machine's sandbox probe found, probing on first read.

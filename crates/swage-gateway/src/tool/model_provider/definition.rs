@@ -61,9 +61,10 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      on, in place of the model it would otherwise run on. Work is light where an agent \
      definition marks the agent's delegated work so and where a `delegate` call marks its \
      task so, and a workflow's check on whether events sent to it should wake it is light \
-     where it names no model. Work for which a model is named, by an agent definition or a \
-     task definition, runs on that model whether or not it is marked. With no Light work \
-     model chosen, light work runs as unmarked work \
+     where it names no model. A workflow's model role marked `lightWork` is light where the \
+     run names no model for it and the role gives no `defaultModel`. Work for which a model \
+     is named, by an agent definition or a task definition, runs on that model whether or not \
+     it is marked. With no Light work model chosen, light work runs as unmarked work \
      does, on its conversation's model, or on the default model where it belongs to no \
      conversation, and is never refused for want of one. A topic whose own configuration \
      names a default model or a Light work model overrides the installation's for its \

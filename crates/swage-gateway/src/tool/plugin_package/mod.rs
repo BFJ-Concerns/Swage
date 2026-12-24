@@ -208,18 +208,10 @@ impl super::Tool for PluginPackageTool {
             }
             Request::Remove { plugin } => {
                 let caller = ConfigChangeCaller::from_tool(NAME, context)?;
-                // Finish stopping the plugin's execution even if the call is
-                // abandoned once the removal is recorded, as the route does.
-                let plugins = std::sync::Arc::clone(&state.plugins);
-                let removing = plugin.clone();
-                tokio::spawn(async move { plugins.remove(&removing, caller).await })
+                state
+                    .plugins
+                    .remove(&plugin, caller)
                     .await
-                    .map_err(|error| ToolError::ExecutionFailed {
-                        name: NAME.into(),
-                        message: format!(
-                            "The removal stopped before it finished ({error}). Check with list before repeating the call."
-                        ),
-                    })?
                     .map_err(service_error)?;
                 Ok(json!({ "changed": format!("Removed plugin {plugin}.") }))
             }

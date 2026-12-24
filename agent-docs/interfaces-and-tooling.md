@@ -12,12 +12,16 @@ repository).
 
 `crates/swage-gateway/src/access_gate.rs` is an axum layer on every `/api/`
 route. It applies only when the bound host is not loopback, and admits a
-request that comes from the gateway's own machine (loopback, or the one
-specific address bound) or presents the token: `Authorization: Bearer`,
+request that comes from the gateway's own machine or presents the token: `Authorization: Bearer`,
 `X-Swage-Token`, the `swage_token` cookie, or `token` in a WebSocket
 upgrade's query. `/api/health`, `/api/access`, `/api/pair` and the device
 link `/api/devices/connect` (authenticated by the device's shared token in
 its hello frame) are ungated; assets outside `/api/` are never gated.
+`AccessGate::is_own_machine` takes a loopback peer as the machine's own, and,
+where the gateway is bound to one specific address, a peer at any address the
+machine holds: source rewriting such as Docker's masquerade rule makes a
+connection to a bridge's own address arrive from another of them. Under a
+wildcard binding only loopback counts.
 
 - The token is `gateway-token` in the data root, created `0600` at startup
   when absent.
@@ -75,6 +79,13 @@ accepts `Sec-Fetch-Site: same-origin` or `Sec-Fetch-Site: none`. If
 `Sec-Fetch-Site` is absent, the authority of `Origin` must match `Host` (or
 the request authority) or `X-Forwarded-Host`. A failed check returns 403.
 
+A route that can change anything therefore takes another method than `GET`.
+A browser sends a `GET` for another site's image or link with no `Origin`,
+and to a plain-HTTP network address with no `Sec-Fetch-Site` either, so the
+check could not refuse one. `Route::effect` in `swage-protocol`'s `routes.rs`
+reads every `GET` as changing nothing; `READS_UNDER_ANOTHER_METHOD` there
+names the routes that only read under `POST`.
+
 - A socket presents this run's page token as `page_token` in its query. The
   token is made at each gateway start, kept in memory (`page_token.rs`), and
   issued at `GET /api/page-token` with no CORS header, so only the gateway's
@@ -90,8 +101,8 @@ the request authority) or `X-Forwarded-Host`. A failed check returns 403.
 A proxy in front of the gateway must pass `Origin`, `Sec-Fetch-Site`, the
 `page_token` query and the header through unchanged. Pairing admission uses
 the socket peer address from `ConnectInfo<SocketAddr>`. A proxy that connects
-from loopback or the gateway's bound address is exempt from pairing on every
-forwarded request. Enforce downstream access at that proxy.
+from loopback, or from any address of the machine when the gateway is bound
+to one, is exempt from pairing on every forwarded request. Enforce downstream access at that proxy.
 
 ## Outbound TLS
 
@@ -1261,7 +1272,7 @@ The request fields (`CreateSecretRequest` in `secret.rs`):
 |---|---|---|
 | `name` | Yes | Human-readable label |
 | `material_kind` | Yes | What the secret is — `"provider_key"` for provider credentials |
-| `owner_kind` | Yes | Who owns it — `"operator"`, `"harness"`, etc. |
+| `owner_kind` | Yes | Who owns it — `"operator"`, `"harness"`, etc. `"agent"` is the gateway's mark on a secret an agent stored, and is refused from anyone else with `validation_error` |
 | `backend_kind` | Yes | `"file"`, `"env"`, or `"managed"` |
 | `scope_kind` | Yes | Scope category — `"provider"`, `"plugin"`, `"site"`, `"global"`, etc. |
 | `scope_id` | For `site` | Scope within the category. For `site`, the site's address alone (`https://example.org`), stored as its origin; anything else is refused with `validation_error` |
@@ -1298,7 +1309,15 @@ API key inline in `value`:
 
 Replace the placeholder. The response's `reference` is used verbatim for
 `api_key_secret_ref`. Create echoes the submitted value in `revealed_value`;
-keep that response out of logs and reports.
+keep that response out of logs and reports. An agent's call is answered
+without it.
+
+`POST /api/secrets/{id}/rotate` (`RotateSecretRequest`: `value?`,
+`external_reference?`, `metadata?`) holds the secret to what creation
+checks (`validate_backing` in `secret.rs`) and changes nothing where it
+refuses. A `managed` secret needs a `value` that suits its `material_kind`;
+an `env` or `file` secret refuses a `value`, and keeps the
+`external_reference` and `metadata` the request leaves out.
 
 `POST /api/secrets/generate` (`GenerateSecretRequest`: `name`,
 `material_kind`, `owner_kind`, `scope_kind`, `scope_id?`, `length?`,
@@ -1328,6 +1347,10 @@ call before anyone is asked where the secret's scope does not cover it:
 | `scope_kind` `global` | Any |
 | Any other `scope_kind` | None |
 | `material_kind` in `KINDS_SWAGE_PRESENTS` (`provider_key`, `channel_token`, `device_credential`, `shared_token`, `plugin_secret`, `oauth_access_token`, `oauth_refresh_token`), at any scope | None |
+
+Settings → Security → Website passwords (`WebsitePasswords.svelte`) lists
+the secrets at the `site` scope and stores a `password` at it, giving the
+origin of whatever address is typed as `scope_id`.
 
 An origin is scheme, host and port. A call names one secret at most. A tool
 that names no destination has no reference resolved. A reviewed call is
@@ -1443,7 +1466,7 @@ module grain — there is no per-surface or intra-module positioning.
 `tags` for `POST /api/surfaces/{surface_id}/annotations`. To update,
 send `{body, tags?}` to `POST /api/surface-annotations/{annotation_id}`.
 The update replaces both fields, with omitted `tags` defaulting to an
-empty list. The displaced text survives in the surface's provenance trail.
+empty list, and `edited_by` names who made it beside the note's `author`. The displaced text survives in the surface's provenance trail.
 
 To close a note and keep it in the record, send
 `POST /api/surfaces/{surface_id}/annotations/{annotation_id}/resolve`
@@ -1854,9 +1877,13 @@ Get the conversation ID from `GET /api/conversations` or the response to
 `POST /api/conversations`. Open a WebSocket at
 `ws://<gateway>/api/conversations/<id>/ws` (use `wss://` over TLS). The
 socket is a view of the conversation, and the gateway admits one view per
-conversation at a time. A second socket receives an `error` event with code
-`already_connected`, then closes. It may dial again, and is admitted once
-the holding view has closed its socket or fallen silent. When pairing is
+conversation at a time. A second socket has the gateway ask the holding view
+for a sign that it is there, with a `heartbeat` sent at once, and waits for
+its first frame. Once the holder answers, the second socket receives an
+`error` event with code `already_connected`, then closes. It may dial again.
+If the holder closes its socket or falls silent instead, the second socket
+is admitted at that moment and its first frame is `attached`. Send nothing
+you mean the gateway to act on before `attached`. When pairing is
 required, send the gateway token in the upgrade's `Authorization: Bearer <token>`
 header and on the HTTP request. See [Access gate beyond loopback](#access-gate-beyond-loopback)
 for other token carriers. The frames and their order are the contract in
@@ -2706,7 +2733,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 |---|---|
 | `workflow_run` | Start a workflow by name. |
 | `workflow_list` | List workflows available to the session. |
-| `model_list` | `model_list.rs` — the session's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from `turn::runtime_launch::effort_capability_for_model`). |
+| `model_list` | `model_list.rs` — the model the conversation is on (`conversation_model`) and the calling agent's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from `turn::runtime_launch::effort_capability_for_model`). |
 | `workflow_save` | Save a workflow script for future runs. |
 | `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
 | `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |
@@ -2725,7 +2752,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::trigger_schedule`, spawned, so the call answers `started` before the run ends); `runs` lists the schedule's recorded runs. |
+| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped` or `failed` where it never began; `runs` lists the schedule's recorded runs. |
 | `wake_me_later` | Schedule a later wake for this session. |
 
 ### Definition authoring
@@ -3579,5 +3606,7 @@ the conversation store's `openBranch`. Audit events, all with the session:
 | `plugin_reply_control_call_settled` | after each tool call, with `admitted_as` where the call ran as other than raised | the call has run; the handler is told it failed (`HostUnavailableError`) |
 | `plugin_reply_control_invoked` | after the handler, with `outcome` `succeeded`, `fresh_reply_not_started` (the handler finished but the fresh reply it asked for was refused), `failed` or `interrupted`, every call, and `fresh_reply` (`data` with `thread_id` and `turn_id`, or `not_started`) | the action's effects stand unrecorded; the request returns 500 |
 
-A question timer running out under `interrupt`, or the gateway stopping,
-ends the action as `interrupted`.
+A question timer running out under `interrupt`, the gateway stopping, or
+the stopping of the agent that ran the control ends the action as
+`interrupted`. One the gateway could not record the ending of is recorded
+as `interrupted` when it next starts (`reply_control::end_unfinished`).

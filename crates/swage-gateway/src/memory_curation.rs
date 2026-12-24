@@ -455,6 +455,15 @@ async fn create_curator_session(
     topic_id: Uuid,
     attended_session_id: Option<Uuid>,
 ) -> Result<Uuid, GatewayError> {
+    let metadata = match attended_session_id {
+        Some(attended) => {
+            let work = crate::work_behind::of_session(state, attended).await?;
+            let mut metadata = json!({});
+            crate::session_lineage::keep_what_opens(state, attended, &work, &mut metadata).await?;
+            Some(metadata)
+        }
+        None => None,
+    };
     let session = state
         .storage
         .create_session(NewSession {
@@ -463,7 +472,7 @@ async fn create_curator_session(
             origin: SessionOrigin::MemoryCuration {
                 attended_session_id,
             },
-            metadata: None,
+            metadata,
             active_workspace_attachment_id: None,
         })
         .await?;

@@ -61,6 +61,7 @@ mod dispatcher_settlement;
 mod entry_points;
 mod history;
 mod inbound_hooks;
+mod missing_workspaces;
 mod operator_guidance;
 pub(crate) mod ownership;
 mod projection;
@@ -1507,6 +1508,26 @@ async fn coordinate_turn(
     ))
     .await;
 
+    // A placed worker works in the directory it was given, whatever becomes
+    // of the topic's folders.
+    if tool_root.source != ToolRootSource::WorkerPlacement {
+        record_failed_turn_on_error(
+            state,
+            session_id,
+            prepared_turn_id,
+            heap_future::build(|| {
+                missing_workspaces::tell_missing_workspaces(
+                    state,
+                    &session,
+                    thread_id,
+                    &workspace_policy.missing,
+                )
+            })
+            .await,
+        )
+        .await?;
+    }
+
     // Step 7: Deliver detached delegations' results still waiting for this
     // thread (turn/detached_delivery.rs).
     // A storage failure here fails the turn — with the same explicit cleanup
@@ -2347,41 +2368,54 @@ async fn finish_ended_turn(
     }
 }
 
-/// Cancel the active turn for a session.
+/// Cancel the active turn for a session, as the person's Stop.
 ///
 /// Returns an error if there is no active turn to cancel.
 pub async fn cancel_turn(state: &AppState, session_id: Uuid) -> Result<(), GatewayError> {
+    cancel_turn_for(state, session_id, STOPPED_BY_PERSON.into())
+        .await
+        .map(|_| ())
+}
+
+/// Cancel the active turn for a session and name it. `reason` says who
+/// stopped it, and is what each question it was waiting on is settled with.
+///
+/// Returns an error if there is no active turn to cancel.
+pub(crate) async fn cancel_turn_for(
+    state: &AppState,
+    session_id: Uuid,
+    reason: std::borrow::Cow<'static, str>,
+) -> Result<Uuid, GatewayError> {
     let state = state.clone();
     let stopped = tokio::spawn(async move {
+        let recorded = reason.clone();
         state
             .turn_ownership
             .session(session_id)
-            .stop(async |turn_id| record_questions_stopped(&state, turn_id).await)
+            .stop(reason, async |turn_id| {
+                record_questions_stopped(&state, turn_id, &recorded).await;
+            })
             .await
     })
     .await
     .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
-    if stopped.is_some() {
-        Ok(())
-    } else {
-        Err(GatewayError::WebSocketError(format!(
-            "no active turn for session {session_id}"
-        )))
-    }
+    stopped.ok_or_else(|| {
+        GatewayError::WebSocketError(format!("no active turn for session {session_id}"))
+    })
 }
 
 /// Why a question was left unanswered when the person stopped its turn.
 pub(crate) const STOPPED_BY_PERSON: &str = "stopped by the person";
 
-/// Settle the questions `turn_id` is waiting on as stopped by the person,
+/// Settle the questions `turn_id` is waiting on as stopped for `reason`,
 /// before the turn is cancelled, so the turn's own settlement finds them
-/// decided and keeps the person's reason. A question the write misses is
+/// decided and keeps the reason. A question the write misses is
 /// settled by the turn's cancellation as stopped before it was answered;
 /// the Stop goes ahead either way.
-async fn record_questions_stopped(state: &AppState, turn_id: Uuid) {
+async fn record_questions_stopped(state: &AppState, turn_id: Uuid, reason: &str) {
     if let Err(error) = state
         .storage
-        .record_turn_questions_stopped(turn_id, STOPPED_BY_PERSON)
+        .record_turn_questions_stopped(turn_id, reason)
         .await
     {
         tracing::warn!(%error, %turn_id, "could not record the stopped turn's questions");

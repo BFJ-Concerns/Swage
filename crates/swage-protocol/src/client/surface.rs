@@ -190,6 +190,11 @@ pub struct SurfaceAnnotationView {
     pub tags: Vec<String>,
     /// Who left the note: an agent id, or "user" for the web surface.
     pub author: String,
+    /// Who last changed what the note says, where anybody has: an agent id,
+    /// or "user".
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub edited_by: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

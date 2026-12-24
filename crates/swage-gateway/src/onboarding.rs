@@ -17,6 +17,7 @@ use swage_storage::{
 
 use crate::{
     channel_gateway::{DeliveryTarget, ExternalChannelIntegration},
+    config_change::RouteCaller,
     device::{DeviceResponse, RegisterDeviceRequest, register_remote_device},
     state::{AppState, PairingCodeRecord},
 };
@@ -396,24 +397,15 @@ pub async fn redeem_device_pairing_code(
     Ok(crate::device::device_response(device))
 }
 
-/// Capture a recovery export, as [`export_gateway_recovery_bundle`] does,
-/// and answer with its summary alone: what it holds, counted, and the id
-/// it is downloaded by. The bundle carries every managed secret's value, so
+/// Capture a recovery export and answer with its summary alone: what it
+/// holds, counted, and the id it is downloaded by. The bundle carries every managed secret's value, so
 /// whoever is answered this way never reads it.
 pub async fn capture_gateway_recovery_export(
     state: &AppState,
+    caller: &RouteCaller,
 ) -> Result<RecoveryExportSummary, GatewayError> {
     let bundle = gateway_recovery_bundle(state).await?;
-    record_recovery_export(state, bundle).await
-}
-
-/// Capture a recovery export and answer with the bundle itself.
-pub async fn export_gateway_recovery_bundle(
-    state: &AppState,
-) -> Result<GatewayRecoveryBundle, GatewayError> {
-    let bundle = gateway_recovery_bundle(state).await?;
-    record_recovery_export(state, bundle.clone()).await?;
-    Ok(bundle)
+    record_recovery_export(state, caller, bundle).await
 }
 
 /// What an export of the installation holds as it stands.
@@ -577,8 +569,11 @@ pub async fn get_gateway_recovery_export(
 }
 
 /// Keep `bundle` among this process's exports and answer with its summary.
+/// Keep an export for download and record its capture as `caller`'s, by what
+/// it counts and never by what it holds.
 async fn record_recovery_export(
     state: &AppState,
+    caller: &RouteCaller,
     bundle: GatewayRecoveryBundle,
 ) -> Result<RecoveryExportSummary, GatewayError> {
     let size_bytes = serde_json::to_vec(&bundle)
@@ -596,6 +591,23 @@ async fn record_recovery_export(
         devices: bundle.devices.len(),
         schedules: bundle.schedules.len(),
     };
+
+    crate::config_change::record_callers_change(
+        state,
+        caller,
+        crate::config_change::Changed {
+            entity_kind: swage_tool::configuration::RECOVERY_EXPORT.kind(),
+            entity_id: summary.id,
+            conversation: None,
+        },
+        "capture_gateway_recovery_export",
+        "Captured a recovery export",
+        None,
+        Some(serde_json::to_value(&summary).map_err(|error| {
+            GatewayError::ConfigError(format!("recovery export failed: {error}"))
+        })?),
+    )
+    .await?;
 
     let mut exports = state.recovery_exports.lock().await;
     exports.push(RecoveryExportSnapshot {
@@ -674,7 +686,13 @@ pub async fn import_gateway_recovery_bundle(
                 id: secret.id,
                 name: secret.name,
                 material_kind: secret.material_kind,
-                owner_kind: secret.owner_kind,
+                // A bundle is a file the person brings, so its word that a
+                // secret is an agent's is not the gateway's own.
+                owner_kind: if secret.owner_kind == crate::secret::AGENT_OWNER {
+                    crate::secret::PERSON_OWNER.into()
+                } else {
+                    secret.owner_kind
+                },
                 backend_kind: secret.backend_kind,
                 scope_kind: secret.scope_kind,
                 scope_id: secret.scope_id,

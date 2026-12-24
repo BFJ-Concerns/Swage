@@ -326,7 +326,7 @@ once that client has paired: run `swage gateway pair` on the gateway's
 machine for a one-time code and enter it on the client, which remembers the
 gateway's token from then on. A few wrong codes spend every outstanding code.
 Requests from the gateway's own machine need no pairing when they arrive over
-loopback or from the one address the gateway is bound to; bound to every
+loopback or the gateway is bound to one address of that machine; bound to every
 address (`0.0.0.0`), a browser on the same machine that uses its network
 address still pairs. The gate is a token,
 not authentication for the public internet, so bind only to a trusted private

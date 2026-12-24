@@ -579,6 +579,7 @@ async fn a_stop_accepted_while_the_run_parks_ends_it() {
     crate::workflow::cancellation::record_cancellation_request(
         storage.as_ref(),
         run.id,
+        None,
         &cancellation,
     )
     .await

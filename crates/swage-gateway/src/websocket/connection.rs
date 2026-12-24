@@ -9,7 +9,6 @@ use futures::{SinkExt, StreamExt};
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
-use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::websocket::{ClientEvent, ConversationSocketQuery};
 use swage_storage::store::SecretStore;
 
@@ -20,7 +19,8 @@ use crate::{
     subscription::SubscriptionState,
 };
 
-use super::{ServerEvent, dispatch_client_message_on_view};
+use super::hold::HeldConversation;
+use super::{ServerEvent, dispatch_client_message_on_view, error_codes};
 
 // ---------------------------------------------------------------------------
 // Route handler
@@ -30,7 +30,10 @@ use super::{ServerEvent, dispatch_client_message_on_view};
 ///
 /// Returns `None` if the upgrade can proceed, or `Some(error)` if it
 /// should be rejected. Extracted so the precondition logic can be tested
-/// independently of the WebSocket upgrade machinery.
+/// independently of the WebSocket upgrade machinery. Whether another view
+/// holds the conversation is no precondition: it is settled on the upgraded
+/// socket ([`hold_conversation`]), where the answer can be waited for and
+/// a browser can read it.
 pub(crate) async fn check_upgrade_preconditions(
     state: &AppState,
     session_id: Uuid,
@@ -58,22 +61,14 @@ pub(crate) async fn check_upgrade_preconditions(
         }
     }
 
-    if state.active_connections.lock().await.contains(&session_id) {
-        return Some(ApiError::new(
-            ErrorCode::AlreadyConnected,
-            format!("conversation {session_id} already has an active connection"),
-        ));
-    }
-
     None
 }
 
 /// Axum route handler for `GET /api/conversations/:id/ws`.
 ///
-/// Missing conversations fail the upgrade. An existing connection refuses
-/// ownership with an error event after the upgrade, then closes the socket
-/// without registering another client. The query names the channels in force
-/// from the socket's first frame.
+/// Missing conversations fail the upgrade. The upgraded socket is given the
+/// conversation, or told that another view holds it and closed. The query
+/// names the channels in force from the socket's first frame.
 pub async fn ws_handler(
     State(state): State<AppState>,
     Path(session_id): Path<Uuid>,
@@ -81,32 +76,62 @@ pub async fn ws_handler(
     ws: WebSocketUpgrade,
 ) -> Response {
     if let Some(rejection) = check_upgrade_preconditions(&state, session_id).await {
-        if rejection.code() == ErrorCode::AlreadyConnected {
-            return ws.on_upgrade(move |socket| refuse_duplicate(socket, session_id));
-        }
         return rejection.into_response();
     }
 
     ws.on_upgrade(move |socket| async move {
-        if !state.active_connections.lock().await.insert(session_id) {
-            refuse_duplicate(socket, session_id).await;
+        let Some((socket, held, asked)) = hold_conversation(&state, socket, session_id).await
+        else {
             return;
-        }
+        };
         crate::presence::record_client_connected(&state, session_id).await;
-        handle_connection(socket, state, session_id, query.channel_names()).await;
+        handle_connection(
+            socket,
+            state,
+            session_id,
+            query.channel_names(),
+            held,
+            asked,
+        )
+        .await;
     })
 }
 
-async fn refuse_duplicate(mut socket: WebSocket, session_id: Uuid) {
-    // Browsers hide HTTP upgrade refusals. Send the reason after upgrade.
-    let event = ServerEvent::Error {
-        code: "already_connected".into(),
-        message: format!("conversation {session_id} already has an active connection"),
-    };
-    if let Ok(frame) = serde_json::to_string(&event) {
-        let _ = socket.send(Message::Text(frame.into())).await;
+/// Give `socket` the conversation, or refuse it where another view is
+/// holding the conversation now.
+///
+/// A hold alone does not say that its view is there: a connection can die
+/// without closing, and its hold stands until the gateway has heard nothing
+/// on it for the silence limit. So the holder is asked, and the socket
+/// waits for one of two things. A frame from the holder says it is there,
+/// and the socket is refused. The holder letting go, by closing or by
+/// falling silent, frees the conversation, and the socket takes it. The
+/// socket is not read meanwhile, so a frame its view sent early is acted on
+/// once it is admitted.
+async fn hold_conversation(
+    state: &AppState,
+    mut socket: WebSocket,
+    session_id: Uuid,
+) -> Option<(WebSocket, HeldConversation, mpsc::UnboundedReceiver<()>)> {
+    loop {
+        let holder = match state.view_holds.take(session_id) {
+            Ok((held, asked)) => return Some((socket, held, asked)),
+            Err(holder) => holder,
+        };
+        if holder.is_there().await {
+            // Browsers hide HTTP upgrade refusals, so the reason is sent
+            // on the upgraded socket.
+            let event = ServerEvent::Error {
+                code: error_codes::ALREADY_CONNECTED.to_string(),
+                message: format!("conversation {session_id} already has an active connection"),
+            };
+            if let Ok(frame) = serde_json::to_string(&event) {
+                let _ = socket.send(Message::Text(frame.into())).await;
+            }
+            let _ = socket.send(Message::Close(None)).await;
+            return None;
+        }
     }
-    let _ = socket.send(Message::Close(None)).await;
 }
 
 /// Handle an established WebSocket connection for a conversation.
@@ -117,12 +142,16 @@ async fn refuse_duplicate(mut socket: WebSocket, session_id: Uuid) {
 ///
 /// If the client disconnects while a turn is active, the turn continues in the
 /// background and writes its result to storage. `channels` are the channel
-/// names the upgrade's query gave.
+/// names the upgrade's query gave. `held` is the view's hold on the
+/// conversation, let go when the connection ends, and `asked` yields for
+/// each heartbeat the socket is to send.
 async fn handle_connection(
     socket: WebSocket,
     state: AppState,
     session_id: Uuid,
     channels: Vec<String>,
+    held: HeldConversation,
+    heartbeat_rx: mpsc::UnboundedReceiver<()>,
 ) {
     let (mut ws_sink, mut ws_stream) = socket.split();
 
@@ -140,9 +169,9 @@ async fn handle_connection(
     let bcast_rx = state.broadcast.subscribe();
     // Channel that turn processing and subscription changes use in FIFO order.
     let (tx, rx) = mpsc::unbounded_channel::<ViewFrame>();
-    // Priority channel for liveness heartbeats so a replay backlog never delays
-    // a heartbeat past the gateway's silence limit.
-    let (heartbeat_tx, heartbeat_rx) = mpsc::unbounded_channel::<()>();
+    // Heartbeats reach the forwarding task on `heartbeat_rx`, a channel of
+    // their own, so a replay backlog never delays one past the gateway's
+    // silence limit.
     // Everything the session's turns send reaches this connection through
     // the same channel, lossless and in order, after the frame that says the
     // view holds the conversation and the running turn so far.
@@ -260,16 +289,18 @@ async fn handle_connection(
                 break false;
             }
 
-            _ = heartbeat.tick() => {
-                let _ = heartbeat_tx.send(());
-            }
+            _ = heartbeat.tick() => held.ask(),
 
             msg = ws_stream.next() => {
-                // Any frame is the view being heard from.
+                // Any frame is the view being heard from, but the one that
+                // says it is going: that one is no sign that it is there.
                 if matches!(msg, Some(Ok(_))) {
                     fallen_silent
                         .as_mut()
                         .reset(tokio::time::Instant::now() + liveness.gateway_silence_limit());
+                }
+                if !matches!(msg, None | Some(Err(_)) | Some(Ok(Message::Close(_)))) {
+                    held.heard();
                 }
                 match msg {
                     None => break false,
@@ -299,7 +330,7 @@ async fn handle_connection(
     drop(dispatch_tx);
     stop_forwarding.cancel();
     crate::presence::record_client_disconnected(&state, session_id).await;
-    state.active_connections.lock().await.remove(&session_id);
+    drop(held);
 
     if peer_closed
         && let Ok(sink) = forward_task.await

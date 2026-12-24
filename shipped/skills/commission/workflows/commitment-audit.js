@@ -1,39 +1,45 @@
 // commitment-audit — pre-sign-off audit of a draft commitment register:
-// cheap cross-family miners extract every want the human voiced from the
+// two sets of cheap miners extract every want the human voiced from the
 // conversation's own transcript files (with read receipts), a blind
-// cross-family diff returns the wants no commitment covers (the exclusion
-// diff the human signs over), and both families record the cheapest
+// diff by two readers returns the wants no commitment covers (the exclusion
+// diff the human signs over), and both readers record the cheapest
 // implementation that survives the whole register, judged per in-scope line
 // (hollow verdicts, to disposition before signature). Recorded, fail-visible
 // gates: a missing leg is reported as a gap, never absorbed into a
 // clean-looking result.
 
 export const meta = {
+  // Each role runs on the model the caller names for it under args.models,
+  // and on the model of the conversation that started the run where none is
+  // named, or the topic's default model where no conversation started it.
+  // A role marked light takes the Light work model before either.
   modelRoles: {
-    "workflow.commitment-audit.miner.gpt": {"defaultModel": "openai:gpt-6-luna"},
-    "workflow.commitment-audit.miner.claude": {"defaultModel": "anthropic:claude-sonnet-5-5"},
-    "workflow.commitment-audit.diff.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
-    "workflow.commitment-audit.diff.claude": {"defaultModel": "anthropic:claude-sonnet-5-5"},
-    "workflow.commitment-audit.hollow.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
-    "workflow.commitment-audit.hollow.claude": {"defaultModel": "anthropic:claude-opus-5-5"}
+    "miner.first": {"lightWork": true, "overrideFrom": "/models/first"},
+    "miner.second": {"lightWork": true, "overrideFrom": "/models/second"},
+    "reader.first": {"overrideFrom": "/models/first"},
+    "reader.second": {"overrideFrom": "/models/second"}
   },
 };
 
-// Worker policy — declared once per family; every agent() call spreads its
-// family's pins, and stages override only where their residue earns more,
-// with a comment naming it. The default posture is the mining stage:
-// high-volume verbatim extraction where judgement is not the bottleneck, so
-// the GPT side pins the volume tier and Claude the cheap tier, both at the
-// floor — the brief decides the path. Pin model and effort together on every
-// call: an unpinned call has no model to ride.
-const FAMILY = {
-  gpt: () => ({ model: workerModel("workflow.commitment-audit.miner.gpt"), effort: "low" }),
-  claude: () => ({ model: workerModel("workflow.commitment-audit.miner.claude"), effort: "low" }),
-};
+const READERS = ["first", "second"];
+// What each reader ran on, for whoever reads the result: a finding counts as
+// cross-family only where both families are known and differ.
+const readers = Object.fromEntries(
+  READERS.map((name) => [name, { model: workerModel(`reader.${name}`), family: workerFamily(`reader.${name}`) }]),
+);
+const crossFamily = Boolean(readers.first.family && readers.second.family
+  && readers.first.family !== readers.second.family);
+if (!crossFamily)
+  log("[staffing] the two readers are not known to be of different model families; name one of each in args.models.first and args.models.second for a cross-family audit");
+
+// Mining is high-volume verbatim extraction where judgement is not the
+// bottleneck, so it runs at low effort on a light model; the diff and the
+// hollow test are judgement whose miss signs a vacuous contract, so they run
+// on the readers' own models at medium.
 
 // Run this before the sign-off read of any round that worked product intent
 // (see SKILL.md, Sign-off — the trigger is the conversation's intent, not
-// whether a line's bytes changed). Both families must be reachable — the
+// whether a line's bytes changed). Name models of two families under `models`: the
 // point of
 // mining and judging cross-family is that correlated blind spots in one
 // family do not silently agree with themselves; the degraded single-family
@@ -51,39 +57,42 @@ const FAMILY = {
 //     "commitments": [                                          // REQUIRED; the WHOLE draft register, bare
 //       { "id": "C1", "text": "the full commitment line, falsifier included" }
 //     ],
+//     "models": { "first": "…", "second": "…" },  // optional: the model each reader works on
+//                                  // throughout, by catalogue key or alias; mining takes
+//                                  // the Light work model where none is named
 //     "hollow_ids": ["C7", "C9"]   // optional: scope the hollow stage to these
 //                                  // ids (lines created/changed this round plus
 //                                  // any never audited). Omitted = every line.
 //   }
 //
 // OUTPUT (the run's result):
-//   { mined_wants[], mining_gaps[], exclusion_diff[], diff_concerns[], diff_gaps[], hollow_verdicts[] }.
-//   - mined_wants: every want either family extracted, with its verbatim quote.
+//   { readers, cross_family, mined_wants[], mining_gaps[], exclusion_diff[], diff_concerns[], diff_gaps[], hollow_verdicts[] }.
+//   - mined_wants: every want either reader extracted, with its verbatim quote.
 //   - mining_gaps: legs that failed, could not fully read their transcript, or
 //     twice returned zero wants (a zero-want leg is retried once before the gap
 //     is recorded — a commission conversation that voices nothing is rare
 //     enough that an empty pool is presumed a mining failure until confirmed) —
-//     while non-empty, the exclusion diff is NOT the two-family union it claims;
+//     while non-empty, the exclusion diff is NOT the two-reader union it claims;
 //     re-run the failed legs, confirm a genuinely wantless transcript with the
 //     user, or treat the audit as degraded.
 //   - exclusion_diff: wants neither matched by the diff stage to any commitment —
 //     every entry a want a human voiced, carrying its verbatim quote — each
 //     settled with the human (a new line, a hold, a non-binding tail
 //     mention or IDEAS.md entry, or a deliberate exclusion carried onto the
-//     sign-off read); the union of both families' unmatched sets, deduplicated
+//     sign-off read); the union of both readers' unmatched sets, deduplicated
 //     by the adjudicating session, not here.
-//   - diff_concerns: per-family remarks about the matching question itself (a
+//   - diff_concerns: per-reader remarks about the matching question itself (a
 //     want that is not capability-shaped, lists mis-framed) — read them, but
 //     they are never wants and never enter the exclusion diff.
-//   - diff_gaps: families whose differ collapsed, plus the case where no mined
+//   - diff_gaps: readers whose differ collapsed, plus the case where no mined
 //     wants reached the diff at all — same rule as mining_gaps.
-//   - hollow_verdicts: per in-scope commitment, BOTH families' cheapest
-//     implementations that survive the WHOLE register; a line either family
+//   - hollow_verdicts: per in-scope commitment, BOTH readers' cheapest
+//     implementations that survive the WHOLE register; a line either reader
 //     judged hollow is dispositioned before signature (sharpened, recorded as
 //     covered by siblings, or accepted as a residual — SKILL.md, Sign-off), a
 //     verdict's covered_by_siblings names register lines that already defeat
 //     the cheap reading, and a line with no
-//     verdict from a family is degraded (one family) or unaudited (both) —
+//     verdict from a reader is degraded (one reader) or unaudited (both) —
 //     a check still owed, never a pass.
 // Read out_of_scope_concerns fields before trusting the verdicts beside them.
 
@@ -96,19 +105,6 @@ if (commitments.length === 0) throw new Error("commitment-audit needs the draft 
 const hollowScope = hollowIds
   ? commitments.filter((c) => hollowIds.includes(c.id))
   : commitments;
-
-// Judgement stages step up from the mining floor: the diff is a careful read
-// of two lists (mid effort, volume tier still suffices); the hollow test is
-// adversarial judgement whose miss signs a vacuous contract — the named
-// residue that earns the flagship/opus step.
-const DIFF_OPTS = {
-  gpt: () => ({ model: workerModel("workflow.commitment-audit.diff.gpt"), effort: "medium" }),
-  claude: () => ({ model: workerModel("workflow.commitment-audit.diff.claude"), effort: "medium" }),
-};
-const HOLLOW_OPTS = {
-  gpt: () => ({ model: workerModel("workflow.commitment-audit.hollow.gpt"), effort: "medium" }),
-  claude: () => ({ model: workerModel("workflow.commitment-audit.hollow.claude"), effort: "medium" }),
-};
 
 // Keep reply schemas an object with additionalProperties:false and every
 // declared property required, each with an explicit empty-value convention —
@@ -293,10 +289,10 @@ capability-shaped, or hollow/not-hollow would mislead either way — say so in
 Reply with a single JSON value conforming to the schema. Reason first if you need to, then give the JSON inside a single \`\`\`json fenced code block — every JSON value in your reply is checked against the schema and the LAST valid one is read, so use exactly one fence and put nothing schema-shaped after it. A reply that is the bare JSON value alone, with no prose at all, also works. Never restate the schema or show
 a sample answer; the only JSON value in your reply is your actual answer.`;
 
-// Stage 1 — MINE. Every transcript read independently by BOTH families, so a
-// want one family's reading habitually drops is caught by the other; the union
+// Stage 1 — MINE. Every transcript read independently by BOTH readers, so a
+// want one reading habitually drops is caught by the other; the union
 // is deliberately over-inclusive. Failed or partial legs are RECORDED, not
-// filtered away: a mined pool missing a leg is not the two-family union. A
+// filtered away: a mined pool missing a leg is not the two-reader union. A
 // completed read that returns ZERO wants is treated the same way: a commission
 // conversation that voices nothing is rare enough that an empty list is
 // presumed a mining failure — the leg is retried once, and a second zero is
@@ -310,23 +306,24 @@ a sample answer; the only JSON value in your reply is your actual answer.`;
 const dispatching = (label, mode, reason) => log(`[dispatch] ${label}: ${mode} — ${reason}`);
 
 phase("mine");
-log(`mining ${transcripts.length} transcript file(s) with both families`);
+log(`mining ${transcripts.length} transcript file(s) with both readers`);
 const mineLegs = [];
 for (const path of transcripts) {
-  for (const family of ["gpt", "claude"]) {
-    mineLegs.push({ path, family });
+  for (const reader of READERS) {
+    mineLegs.push({ path, reader });
   }
 }
 const runMineLegs = (legs, retry) =>
   parallel(
     legs.map((leg) => () => {
-      dispatching(`mine:${leg.family}`, "re-briefed", retry
+      dispatching(`mine:${leg.reader}`, "re-briefed", retry
         ? "a zero-want read is presumed a mining failure, so the retry is a fresh read of the transcript rather than a continuation that would re-affirm the empty result"
-        : "each transcript is read independently by both families; a miner sharing another's context would inherit the drops the other family's read makes");
+        : "each transcript is read independently by both readers; a miner sharing another's context would inherit the drops the other read makes");
       return agent(minePrompt(leg.path), {
-        ...FAMILY[leg.family](),
+        model: workerModel(`miner.${leg.reader}`),
+        effort: "low",
         schema: mineSchema,
-        label: `mine:${leg.family}`,
+        label: `mine:${leg.reader}`,
       }).then((r) => ({ ...leg, result: r }));
     }),
   );
@@ -338,48 +335,48 @@ mined.forEach((m, i) => {
   const leg = m || mineLegs[i];
   const r = m && m.result;
   if (!r) {
-    mining_gaps.push({ path: leg.path, family: leg.family, gap: "worker collapsed; leg produced nothing" });
+    mining_gaps.push({ path: leg.path, reader: leg.reader, gap: "worker collapsed; leg produced nothing" });
     return;
   }
   if (r.read_complete !== true) {
-    mining_gaps.push({ path: leg.path, family: leg.family, gap: `incomplete read: ${r.read_note || "no detail given"}` });
+    mining_gaps.push({ path: leg.path, reader: leg.reader, gap: `incomplete read: ${r.read_note || "no detail given"}` });
   }
   if (r.wants.length === 0) {
-    zeroWantLegs.push({ path: leg.path, family: leg.family });
+    zeroWantLegs.push({ path: leg.path, reader: leg.reader });
     return;
   }
-  for (const w of r.wants) minedWants.push({ ...w, family: leg.family });
+  for (const w of r.wants) minedWants.push({ ...w, reader: leg.reader });
 });
 if (zeroWantLegs.length) {
   log(`${zeroWantLegs.length} zero-want leg(s) — retrying once before recording a gap`);
   const retried = await runMineLegs(zeroWantLegs, true);
   retried.forEach((m, i) => {
-    const leg = (m && { path: m.path, family: m.family }) || zeroWantLegs[i];
+    const leg = (m && { path: m.path, reader: m.reader }) || zeroWantLegs[i];
     const r = m && m.result;
     if (!r) {
-      mining_gaps.push({ path: leg.path, family: leg.family, gap: "worker collapsed on the zero-want retry; leg produced nothing" });
+      mining_gaps.push({ path: leg.path, reader: leg.reader, gap: "worker collapsed on the zero-want retry; leg produced nothing" });
       return;
     }
     if (r.read_complete !== true) {
-      mining_gaps.push({ path: leg.path, family: leg.family, gap: `incomplete read on retry: ${r.read_note || "no detail given"}` });
+      mining_gaps.push({ path: leg.path, reader: leg.reader, gap: `incomplete read on retry: ${r.read_note || "no detail given"}` });
     }
     if (r.wants.length === 0) {
       mining_gaps.push({
         path: leg.path,
-        family: leg.family,
+        reader: leg.reader,
         gap: "zero wants twice from this transcript — confirm the conversation genuinely voices none before treating the exclusion diff as complete",
       });
       return;
     }
-    for (const w of r.wants) minedWants.push({ ...w, family: leg.family });
+    for (const w of r.wants) minedWants.push({ ...w, reader: leg.reader });
   });
 }
 log(
-  `${minedWants.length} want(s) mined (pre-dedup, both families)` +
-    (mining_gaps.length ? `; ${mining_gaps.length} leg gap(s) — the pool is NOT the two-family union` : ""),
+  `${minedWants.length} want(s) mined (pre-dedup, both readers)` +
+    (mining_gaps.length ? `; ${mining_gaps.length} leg gap(s) — the pool is NOT the two-reader union` : ""),
 );
 
-// Stage 2 — DIFF, blind and cross-family. Each family's differ sees only the
+// Stage 2 — DIFF, blind and by both readers. Each differ sees only the
 // two bare lists — no miner reasoning, no draft context — because a checker
 // handed reasoning alongside the lists rationalises a mismatch. The exclusion
 // diff is the UNION of both unmatched sets: dedup and disposition belong to
@@ -393,70 +390,71 @@ if (minedWants.length === 0) {
   // A diff over an empty pool can only return a clean-looking nothing; record
   // the vacuity instead of dispatching it.
   diff_gaps.push({
-    family: "both",
+    reader: "both",
     gap: "no mined wants reached the diff — the exclusion diff is vacuous until the mining gaps above are resolved or a wantless conversation is confirmed",
   });
   log("diff skipped: no mined wants — recorded as a gap, not a clean diff");
 } else {
   const diffResults = await parallel(
-    ["gpt", "claude"].map((family) => () => {
-      dispatching(`diff:${family}`, "re-briefed", "the differ sees only the two bare lists by design: a miner continuing into the diff would carry the reasoning that rationalises a mismatch");
+    READERS.map((reader) => () => {
+      dispatching(`diff:${reader}`, "re-briefed", "the differ sees only the two bare lists by design: a miner continuing into the diff would carry the reasoning that rationalises a mismatch");
       return agent(diffPrompt(minedWants, commitments), {
-        ...DIFF_OPTS[family](),
+        model: workerModel(`reader.${reader}`),
+        effort: "medium",
         schema: diffSchema,
-        label: `diff:${family}`,
-      }).then((r) => ({ family, result: r }));
+        label: `diff:${reader}`,
+      }).then((r) => ({ reader, result: r }));
     }),
   );
   diffResults.forEach((d, i) => {
-    const family = d ? d.family : ["gpt", "claude"][i];
+    const reader = d ? d.reader : READERS[i];
     const r = d && d.result;
     if (!r) {
-      diff_gaps.push({ family, gap: "differ collapsed; this family's diff is missing" });
+      diff_gaps.push({ reader, gap: "differ collapsed; this reader's diff is missing" });
       return;
     }
     // Commentary about the question itself stays out of the want list: the
     // exclusion diff carries only quoted human wants.
-    for (const u of r.unmatched) exclusion_diff.push({ ...u, family });
+    for (const u of r.unmatched) exclusion_diff.push({ ...u, reader });
     if ((r.out_of_scope_concerns || "").trim()) {
-      diff_concerns.push({ family, concern: r.out_of_scope_concerns.trim() });
+      diff_concerns.push({ reader, concern: r.out_of_scope_concerns.trim() });
     }
   });
   log(
-    `${exclusion_diff.length} unmatched want(s) across both families` +
+    `${exclusion_diff.length} unmatched want(s) across both readers` +
       (diff_concerns.length ? `; ${diff_concerns.length} differ concern(s) about the question — read before adjudicating` : "") +
-      (diff_gaps.length ? `; ${diff_gaps.length} differ gap(s) — the diff is NOT cross-family` : ""),
+      (diff_gaps.length ? `; ${diff_gaps.length} differ gap(s) — the diff is NOT the two-reader union` : ""),
   );
 }
 
-// Stage 3 — HOLLOW. BOTH families judge every in-scope line, verdicts
-// reconciled conservatively by the session: hollow if either family says so.
-// Per-line single-family judgement was rejected — it hands each line one
-// family's blind spots, which is what the cross-family design exists to avoid.
+// Stage 3 — HOLLOW. BOTH readers judge every in-scope line, verdicts
+// reconciled conservatively by the session: hollow if either says so. One
+// reader a line would hand each line that reader's blind spots.
 // Each judge sees the WHOLE register and asks whether the cheapest compliant
 // implementation survives all lines together: an interlocked register's lines
 // deliberately bind each other, so a complaint the sibling lines already
 // answer is a covered_by_siblings record, not a hollow verdict.
 phase("hollow");
-log(`hollow-testing ${hollowScope.length}/${commitments.length} line(s), both families each`);
+log(`hollow-testing ${hollowScope.length}/${commitments.length} line(s), both readers each`);
 const hollowLegs = [];
 for (const line of hollowScope) {
-  for (const family of ["gpt", "claude"]) {
-    hollowLegs.push({ line, family });
+  for (const reader of READERS) {
+    hollowLegs.push({ line, reader });
   }
 }
 const hollowResults = await parallel(
   hollowLegs.map((leg) => () => {
-    dispatching(`hollow:${leg.family}:${leg.line.id}`, "re-briefed", "each line is judged fresh by both families against the whole register; the hollow test runs on a stronger tier than the mining, so no miner could continue into it");
+    dispatching(`hollow:${leg.reader}:${leg.line.id}`, "re-briefed", "each line is judged fresh by both readers against the whole register; a miner continuing into it would carry its transcript's account of what the line was meant to say");
     return agent(hollowPrompt(leg.line, commitments), {
-      ...HOLLOW_OPTS[leg.family](),
+      model: workerModel(`reader.${leg.reader}`),
+      effort: "medium",
       schema: hollowSchema,
-      label: `hollow:${leg.family}:${leg.line.id}`,
+      label: `hollow:${leg.reader}:${leg.line.id}`,
     }).then((r) => ({ ...leg, verdict: r }));
   }),
 );
-// One entry per line×family; a null verdict is a check still owed, never a
-// pass — the session treats a one-family line as degraded and a no-family
+// One entry per line×reader; a null verdict is a check still owed, never a
+// pass — the session treats a one-reader line as degraded and a no-reader
 // line as unaudited.
 const hollow_verdicts = hollowLegs.map((leg, i) => {
   const r = hollowResults[i];
@@ -464,7 +462,8 @@ const hollow_verdicts = hollowLegs.map((leg, i) => {
   return v
     ? {
         id: leg.line.id,
-        family: leg.family,
+        reader: leg.reader,
+        family: readers[leg.reader].family,
         cheapest_implementation: v.cheapest_implementation,
         hollow: v.hollow,
         covered_by_siblings: (v.covered_by_siblings || "").trim() || null,
@@ -473,11 +472,12 @@ const hollow_verdicts = hollowLegs.map((leg, i) => {
       }
     : {
         id: leg.line.id,
-        family: leg.family,
+        reader: leg.reader,
+        family: readers[leg.reader].family,
         cheapest_implementation: null,
         hollow: null,
         covered_by_siblings: null,
-        reason: "worker produced no verdict; this family's check is still owed, not passed",
+        reason: "worker produced no verdict; this reader's check is still owed, not passed",
         out_of_scope_concerns: null,
       };
 });
@@ -485,7 +485,7 @@ const hollow_verdicts = hollowLegs.map((leg, i) => {
 const hollowLines = new Set(hollow_verdicts.filter((v) => v.hollow === true).map((v) => v.id));
 const owedLines = new Set(hollow_verdicts.filter((v) => v.hollow === null).map((v) => v.id));
 log(
-  `${hollowLines.size}/${hollowScope.length} line(s) judged hollow by at least one family` +
+  `${hollowLines.size}/${hollowScope.length} line(s) judged hollow by at least one reader` +
     (owedLines.size ? `; ${owedLines.size} line(s) carry an owed check (worker collapse)` : ""),
 );
 const flagged = hollow_verdicts.filter((v) => v.out_of_scope_concerns);
@@ -494,6 +494,8 @@ if (flagged.length) {
 }
 
 return {
+  readers,
+  cross_family: crossFamily,
   mined_wants: minedWants,
   mining_gaps,
   exclusion_diff,

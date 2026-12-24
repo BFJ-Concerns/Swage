@@ -455,11 +455,11 @@ describe("TopicSettingsPage", () => {
     await tick();
     buttonNamed("Attach the folder").click();
     await flushUi();
-    expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", { path: "/work/new", label: undefined, permissions: ["read", "write"], set_as_default: false });
+    expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", { path: "/work/new", label: undefined, permissions: ["read", "write"] });
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(2);
   });
 
-  it("uses the first attached workspace as the working folder and honours access choices", async () => {
+  it("attaches the first folder with the access chosen for it", async () => {
     vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValue([]);
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
@@ -475,7 +475,7 @@ describe("TopicSettingsPage", () => {
     buttonNamed("Attach the folder").click();
     await flushUi();
     expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", {
-      path: "/work/first", label: undefined, permissions: ["read"], set_as_default: true,
+      path: "/work/first", label: undefined, permissions: ["read"],
     });
   });
 

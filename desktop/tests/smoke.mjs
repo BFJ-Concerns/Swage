@@ -197,21 +197,6 @@ function createMockGateway() {
       return;
     }
 
-    if (request.method === "GET" && pathname === "/api/recovery/export") {
-      writeJson(response, 200, {
-        version: 1,
-        topics: [topic],
-        workspaces: [],
-        sessions: [],
-        secrets: [],
-        channel_links: [],
-        devices: [],
-        scheduled_jobs: [],
-        heartbeats: [],
-      });
-      return;
-    }
-
     if (
       request.method === "GET"
       && pathname === `/api/topics/${topic.id}/sessions`
@@ -298,15 +283,25 @@ function createMockGateway() {
       return;
     }
 
+    const channels = (url.searchParams.get("channels") ?? "").split(",").filter(Boolean);
     websocketServer.handleUpgrade(request, socket, head, (ws) => {
-      websocketServer.emit("connection", ws, conversationId);
+      websocketServer.emit("connection", ws, conversationId, channels);
     });
   });
 
-  websocketServer.on("connection", (ws, conversationId) => {
+  websocketServer.on("connection", (ws, conversationId, channels) => {
     const sockets = socketsByConversation.get(conversationId) ?? new Set();
     sockets.add(ws);
     socketsByConversation.set(conversationId, sockets);
+    // The gateway's first frame on a socket it admits; the page sends
+    // nothing before it. This stand-in sends no heartbeats, so it names a
+    // silence limit no smoke run reaches.
+    ws.send(JSON.stringify({
+      type: "attached",
+      channels,
+      heartbeat_interval_ms: 3_600_000,
+      silence_limit_ms: 10_800_000,
+    }));
 
     ws.on("close", () => {
       sockets.delete(ws);

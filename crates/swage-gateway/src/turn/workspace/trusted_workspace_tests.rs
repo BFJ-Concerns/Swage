@@ -22,6 +22,7 @@ async fn a_restored_folder_is_used_without_reopening_settings() {
         })
         .await
         .unwrap();
+    // Whatever the listing last recorded, the folder is looked at.
     storage
         .set_workspace_missing_state(attachment.id, true)
         .await
@@ -37,6 +38,53 @@ async fn a_restored_folder_is_used_without_reopening_settings() {
     assert!(!restored.has_write);
 }
 
+/// The root of a turn whose folder has gone is the session's scratch folder,
+/// and nothing is made where the folder was, though nothing has recorded it
+/// as missing.
+#[tokio::test]
+async fn a_folder_that_has_gone_is_reported_missing_and_not_made_again() {
+    let storage: Arc<dyn swage_storage::store::Storage> = Arc::new(MockStorage::new());
+    let topic = Uuid::new_v4();
+    let root = tempfile::tempdir().unwrap();
+    let gone = root.path().join("project");
+    let kept = root.path().join("reference");
+    std::fs::create_dir(&kept).unwrap();
+    let mut ids = Vec::new();
+    for (label, path) in [("Project", &gone), ("Reference", &kept)] {
+        let attachment = storage
+            .create_workspace_attachment(NewWorkspaceAttachment {
+                topic_id: topic,
+                label: label.into(),
+                path: path.to_string_lossy().into_owned(),
+                permissions: vec!["read".into(), "write".into()],
+                is_trusted: true,
+            })
+            .await
+            .unwrap();
+        assert!(!attachment.is_missing);
+        ids.push(attachment.id);
+    }
+
+    let policy = load_trusted_workspace_policy(&storage, topic, Some(ids[0])).await;
+    assert_eq!(
+        policy.missing,
+        [MissingWorkspace {
+            label: "Project".into(),
+            path: gone.clone(),
+            is_working_folder: true,
+        }]
+    );
+    let data = root.path().join("data");
+    let (working, allowed) =
+        agent_workspace_from_policy(&data, &policy, &ScopeLocation::General, Uuid::new_v4());
+    assert!(
+        working.starts_with(&data) && working.is_dir(),
+        "{working:?}"
+    );
+    assert_eq!(allowed, [working, kept]);
+    assert!(!gone.exists(), "a turn made the missing folder again");
+}
+
 #[tokio::test]
 async fn workspace_summary_is_empty_when_no_attachments_exist() {
     let storage: Arc<dyn swage_storage::store::Storage> = Arc::new(MockStorage::new());
@@ -50,13 +98,14 @@ async fn workspace_summary_is_empty_when_no_attachments_exist() {
 
 #[tokio::test]
 async fn workspace_summary_ignores_untrusted_attachments() {
+    let folder = tempfile::tempdir().unwrap();
     let storage: Arc<dyn swage_storage::store::Storage> = Arc::new(MockStorage::new());
     let topic_id = Uuid::new_v4();
     storage
         .create_workspace_attachment(NewWorkspaceAttachment {
             topic_id,
             label: "untrusted".into(),
-            path: "/tmp/untrusted".into(),
+            path: folder.path().to_string_lossy().into_owned(),
             permissions: vec!["read".into(), "write".into()],
             is_trusted: false,
         })
@@ -77,13 +126,15 @@ async fn workspace_summary_ignores_untrusted_attachments() {
 
 #[tokio::test]
 async fn workspace_summary_combines_grants_across_trusted_attachments() {
+    let second = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
     let storage: Arc<dyn swage_storage::store::Storage> = Arc::new(MockStorage::new());
     let topic_id = Uuid::new_v4();
     storage
         .create_workspace_attachment(NewWorkspaceAttachment {
             topic_id,
             label: "read-only".into(),
-            path: "/tmp/read".into(),
+            path: folder.path().to_string_lossy().into_owned(),
             permissions: vec!["read".into()],
             is_trusted: true,
         })
@@ -93,7 +144,7 @@ async fn workspace_summary_combines_grants_across_trusted_attachments() {
         .create_workspace_attachment(NewWorkspaceAttachment {
             topic_id,
             label: "write-only".into(),
-            path: "/tmp/write".into(),
+            path: second.path().to_string_lossy().into_owned(),
             permissions: vec!["write".into()],
             is_trusted: true,
         })
@@ -108,6 +159,7 @@ async fn workspace_summary_combines_grants_across_trusted_attachments() {
 
 #[tokio::test]
 async fn workspace_summary_only_aggregates_target_topic() {
+    let folder = tempfile::tempdir().unwrap();
     let storage: Arc<dyn swage_storage::store::Storage> = Arc::new(MockStorage::new());
     let target_topic = Uuid::new_v4();
     let other_topic = Uuid::new_v4();
@@ -115,7 +167,7 @@ async fn workspace_summary_only_aggregates_target_topic() {
         .create_workspace_attachment(NewWorkspaceAttachment {
             topic_id: other_topic,
             label: "other".into(),
-            path: "/tmp/other".into(),
+            path: folder.path().to_string_lossy().into_owned(),
             permissions: vec!["read".into(), "write".into()],
             is_trusted: true,
         })

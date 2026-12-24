@@ -204,6 +204,12 @@ pub(crate) fn delegate_worktree_owner(sender_turn_id: Uuid, delegate_call_id: &s
     Uuid::from_bytes(digest[..16].try_into().expect("SHA-256 prefix"))
 }
 
+fn work_unread(error: swage_core::GatewayError) -> AgentError {
+    AgentError::InvalidConfig(format!(
+        "nothing was delegated: whose work it is could not be read ({error})"
+    ))
+}
+
 struct GatewayDelegatedContextAssembler {
     state: AppState,
     topic: swage_storage::Topic,
@@ -221,6 +227,10 @@ struct GatewayDelegatedContextAssembler {
     /// The output limit the child's requests carry, recorded in its turn's
     /// snapshot as an ordinary turn's is.
     output_limit: Option<swage_core::ResolvedOutputLimit>,
+    /// The work that delegated to the child, kept with its turn: a child
+    /// goes on after the turn that set it going where it is detached, and a
+    /// named one was opened by an earlier turn than this one's.
+    work: crate::work_behind::Behind,
 }
 
 pub(crate) fn delegated_context_assembler(
@@ -235,6 +245,7 @@ pub(crate) fn delegated_context_assembler(
     offered_tools: swage_tool::registry::OfferedTools,
     delegated_tools: Option<super::dispatcher::DelegatedTools>,
     output_limit: Option<swage_core::ResolvedOutputLimit>,
+    work: crate::work_behind::Behind,
 ) -> Arc<dyn DelegationContextAssembler> {
     let swage_root = resolve_swage_root(&state).to_path_buf();
     Arc::new(GatewayDelegatedContextAssembler {
@@ -250,6 +261,7 @@ pub(crate) fn delegated_context_assembler(
         offered_tools,
         delegated_tools,
         output_limit,
+        work,
     })
 }
 
@@ -328,6 +340,19 @@ impl GatewayDelegatedContextAssembler {
                     .map_err(|_| AgentError::InvalidConfig("invalid gateway turn admission".into()))
             })
             .transpose()?;
+        crate::work_behind::keep(
+            &self.state,
+            Some(session.id),
+            crate::work_behind::TURN,
+            turn_id,
+            &self.work,
+        )
+        .await
+        .map_err(|error| {
+            AgentError::InvalidConfig(format!(
+                "the delegated turn was not run: whose work it is could not be recorded ({error})"
+            ))
+        })?;
         let active_graph = self.state.turn_graph.served(Some(session.topic_id)).await;
         let turn = self.state.storage.get_turn(turn_id).await?.ok_or_else(|| {
             AgentError::InvalidConfig(format!("delegated turn {turn_id} is missing"))
@@ -1476,14 +1501,45 @@ impl DelegationHandler for GatewayDelegationHandler {
                 .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
             (target_resolved, browser)
         };
-        // Nobody can choose another model while every model is switched
-        // off, so that is said before any remedy that asks for one.
-        super::ensure_any_model_offered(
-            &target_resolved.models,
-            &format!("delegated agent '{target_agent_id}'"),
-            "Switch one on and try again.",
-        )
-        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        let agent_choice =
+            super::agent_model_choice(&self.state, &topic.location(), target_agent_id, topic_id)
+                .await
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        let task_record = match task_definition.as_deref() {
+            Some(id) => Some(
+                crate::service::resolve_task_definition(self.state.storage.as_ref(), id)
+                    .await
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
+            ),
+            None => None,
+        };
+        let task_names_model = task_record
+            .as_ref()
+            .and_then(|definition| definition.model_id.as_deref())
+            .is_some_and(|model| !model.trim().is_empty());
+        // Work on the conversation's model runs in the catalogue that model
+        // came from, so what the child's own offers says nothing of it.
+        let on_the_conversations_model = match existing_named_child.as_ref() {
+            Some(child) => child
+                .session
+                .delegated_selection
+                .as_ref()
+                .is_some_and(|selection| {
+                    selection.model_source
+                        == Some(swage_storage::DelegatedModelSource::Conversation)
+                }),
+            None => !task_names_model && !agent_choice.names_model,
+        };
+        if !on_the_conversations_model {
+            // Nobody can choose another model while every model is switched
+            // off, so that is said before any remedy that asks for one.
+            super::ensure_any_model_offered(
+                &target_resolved.models,
+                &format!("delegated agent '{target_agent_id}'"),
+                "Switch one on and try again.",
+            )
+            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        }
         let fixed_selection = existing_named_child
             .as_ref()
             .map(|child| {
@@ -1498,17 +1554,8 @@ impl DelegationHandler for GatewayDelegationHandler {
             })
             .transpose()?;
         let mut prompt_decision = None;
-        let mut task_names_model = false;
-        let mut target_resolved = match task_definition.as_deref() {
-            Some(id) => {
-                let mut definition =
-                    crate::service::resolve_task_definition(self.state.storage.as_ref(), id)
-                        .await
-                        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-                task_names_model = definition
-                    .model_id
-                    .as_deref()
-                    .is_some_and(|model| !model.trim().is_empty());
+        let mut target_resolved = match task_record {
+            Some(mut definition) => {
                 if fixed_selection.is_some() {
                     // The permissions still resolve on every call; the child's
                     // model and prompt choice belong to its creation record.
@@ -1570,14 +1617,6 @@ impl DelegationHandler for GatewayDelegationHandler {
                 selection
             }
             None => {
-                let agent_choice = super::agent_model_choice(
-                    &self.state,
-                    &topic.location(),
-                    target_agent_id,
-                    topic_id,
-                )
-                .await
-                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                 let sender_session = self
                     .state
                     .storage
@@ -1707,8 +1746,19 @@ impl DelegationHandler for GatewayDelegationHandler {
             &self.state.tool_names(),
         );
 
-        if let Some(existing) = existing_named_child.as_ref() {
-            session_metadata = existing.metadata.clone();
+        let work = crate::work_behind::of_session(&self.state, sender_session_id)
+            .await
+            .map_err(work_unread)?;
+        match existing_named_child.as_ref() {
+            Some(existing) => session_metadata = existing.metadata.clone(),
+            None => crate::session_lineage::keep_what_opens(
+                &self.state,
+                sender_session_id,
+                &work,
+                &mut session_metadata,
+            )
+            .await
+            .map_err(work_unread)?,
         }
         let output_owner = existing_named_child
             .as_ref()
@@ -1945,6 +1995,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 target_dispatcher.offered(),
                 target_dispatcher_build.delegated_tools,
                 output_limit,
+                work,
             ),
             snapshot_recorder: Some(delegation_snapshot_recorder_for_state(self.state.clone())),
             interruption: Some(Arc::clone(&self.state.turn_interruption)),

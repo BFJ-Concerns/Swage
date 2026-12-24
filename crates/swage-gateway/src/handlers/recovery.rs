@@ -9,28 +9,21 @@ use axum::{extract::State, http::StatusCode};
 use uuid::Uuid;
 
 use crate::{
+    config_change::RouteCaller,
     error::{ApiError, Json, Path},
     onboarding::{ImportGatewayRecoveryRequest, RecoveryExportListResponse, RecoveryExportSummary},
     state::AppState,
 };
 
-/// `GET /api/recovery/export` — export durable operator-managed recovery state.
-pub async fn export_gateway_recovery(
-    State(state): State<AppState>,
-) -> Result<Json<crate::onboarding::GatewayRecoveryBundle>, ApiError> {
-    Ok(Json(
-        crate::onboarding::export_gateway_recovery_bundle(&state).await?,
-    ))
-}
-
 /// `POST /api/recovery/exports` — capture a recovery export and answer
 /// with its summary, which names the id it is downloaded by.
 pub async fn capture_gateway_recovery_export(
     State(state): State<AppState>,
+    caller: RouteCaller,
 ) -> Result<(StatusCode, Json<RecoveryExportSummary>), ApiError> {
     Ok((
         StatusCode::CREATED,
-        Json(crate::onboarding::capture_gateway_recovery_export(&state).await?),
+        Json(crate::onboarding::capture_gateway_recovery_export(&state, &caller).await?),
     ))
 }
 

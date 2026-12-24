@@ -542,7 +542,10 @@ async fn start_generation(
         admission: host_admission,
         live_budget,
     });
-    let models = record.models.roles.clone();
+    let models = swage_workflow::RoleModels {
+        keys: record.models.roles.clone(),
+        families: record.models.role_families.clone(),
+    };
     // Composition is a top-level capability only: a child run (one carrying
     // parentage) gets no `workflow()`, which bounds nesting to one level.
     let capabilities = ScriptCapabilities {
@@ -572,6 +575,7 @@ async fn start_generation(
             let recorded = match super::cancellation::record_cancellation_request(
                 state.storage.as_ref(),
                 record.id,
+                record.dispatching_session_id,
                 &cancellation,
             )
             .await
@@ -621,6 +625,7 @@ async fn start_generation(
     tokio::spawn(supervise_generation(
         state,
         record.id,
+        record.dispatching_session_id,
         run_budget,
         generation,
         park,
@@ -641,6 +646,7 @@ async fn start_generation(
 async fn supervise_generation(
     state: AppState,
     run_id: Uuid,
+    dispatched_from: Option<Uuid>,
     terminal_budget: swage_protocol::client::workflow::WorkflowBudget,
     generation: ActiveWorkflowRun,
     park: CancellationToken,
@@ -793,6 +799,7 @@ async fn supervise_generation(
         if !requester.recorded {
             events.push(super::cancellation::cancellation_request_event(
                 run_id,
+                dispatched_from,
                 &requester.cancellation,
             ));
         }

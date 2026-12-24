@@ -308,15 +308,17 @@ conversation](interfaces-and-tooling.md#installing-from-a-conversation).
 `secret` lists the secrets the gateway keeps, never with their values, and
 stores, rotates, revokes, restores and checks them. The secrets an agent
 stores are managed ones whose value it gives or has generated, owned by
-`agent`. No reading shows a value, to the agent or to you, so a generated
-value is used only through the secret: by a plugin granted it, or by a tool
-given its `secret://` reference. Registering a secret read from the gateway's
-environment or a file on its host, or changing where one is read from, stays
-yours. It can rotate a managed secret you stored by giving its new value, so
-it can put a new key you give it in place. A secret an agent stored becomes
-yours once you give it a new value. A wildcard grant excludes this tool,
-because a rotated or restored secret changes whose account a service is used
-on.
+`agent`, an owner Swage gives to no secret anyone else stores. No answer
+gives the agent a value, one it had generated included, and no page shows you
+one, so a generated value is used only through the secret: by a plugin
+granted it, or by a tool given its `secret://` reference. Registering a
+secret read from the gateway's environment or a file on its host, or changing
+where one is read from, stays yours. It can rotate a managed secret you
+stored by giving its new value, so it can put a new key you give it in place.
+A secret an agent stored becomes yours once you give it a new value, and any
+plugin an agent had granted it to loses the grant. A wildcard grant excludes
+this tool, because a rotated or restored secret changes whose account a
+service is used on.
 
 `remembered_answer` lists the answers the installation remembers, as Settings
 → Security shows them, and forgets one, so that what it allowed is asked about
@@ -344,14 +346,18 @@ that made them. Changes to the turn graph, secrets, plugins, surfaces and
 remembered answers, and what an agent does in your place, have records of
 their own kinds in the same audit trail.
 
-Branching a conversation, setting a branch aside, stopping a turn, resuming a
-workflow run, creating a surface and choosing the surfaces new sessions in a
-topic open with are in the audit trail too, but the record does not say whether
-you or an agent asked for them. Some changes have no record of their own,
-whether an agent or you make them: creating or deleting a topic, starting or
-deleting a conversation, attaching or archiving reference material, capturing a
-recovery export and restarting the gateway. For all of these, an agent's call
-is still in the record of its own turn.
+Creating or deleting a topic, deleting a conversation, attaching or archiving
+reference material and capturing a recovery export are recorded there too, and
+the record stays when the conversation is deleted. So are branching a
+conversation, setting a branch aside, stopping a turn and creating a surface,
+in the record of the conversation they were done to. Each names the agent and
+its conversation where an agent did it.
+
+Resuming a workflow run and choosing the surfaces new sessions in a topic open
+with are in the audit trail, but the record does not say whether you or an
+agent asked for them. Starting a conversation and restarting the gateway have
+no record of their own, whether an agent or you do it. For all of these, an
+agent's call is still in the record of its own turn.
 
 ## Effort
 
@@ -952,7 +958,10 @@ script or plugin process is refused both, whatever `sandbox.network` says:
   connection to the gateway's port. The refusal is of the port number, on
   this machine and any other. Under `proxy`, the recording proxy
   refuses every address of this machine at that port, listed in
-  `egress_hosts` or not. Under `none` there is nothing to reach.
+  `egress_hosts` or not. Under `none` there is nothing to reach. The browser
+  an agent drives is refused it too: no page opens or calls any address of
+  this machine at that port, by any name, though you list the host for the
+  browser. A listed host's other ports, such as a development server's, open.
 - **Local (Unix) sockets.** The session and system buses, Docker, Podman and
   containerd, a database's socket, a terminal multiplexer, the display: all
   are refused. A command reaches the servers it starts itself, sockets in the

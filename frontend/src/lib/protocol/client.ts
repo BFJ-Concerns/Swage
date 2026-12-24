@@ -646,7 +646,7 @@ export async function createSecret(body: CreateSecretRequest): Promise<SecretRes
   return request<SecretResponse>("POST", `/api/secrets`, body);
 }
 
-/** Generate a managed secret and reveal its value once. */
+/** Generate a managed secret. */
 export async function generateSecret(body: GenerateSecretRequest): Promise<SecretResponse> {
   return request<SecretResponse>("POST", `/api/secrets/generate`, body);
 }
@@ -808,7 +808,7 @@ export async function discoverProviderModels(id: string, q?: string | null): Pro
   const query = new URLSearchParams();
   if (q != null) query.set("q", q);
   const suffix = query.size === 0 ? "" : `?${query}`;
-  return request<ModelDiscoveryResponse>("GET", `/api/settings/providers/${encodeURIComponent(id)}/models${suffix}`);
+  return request<ModelDiscoveryResponse>("POST", `/api/settings/providers/${encodeURIComponent(id)}/models/refresh${suffix}`);
 }
 
 /** Discover models for draft provider settings. */

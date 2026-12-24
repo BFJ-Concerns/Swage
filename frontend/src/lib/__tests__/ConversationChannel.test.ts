@@ -257,10 +257,10 @@ describe("ConversationChannel thread controls", () => {
     const streaming = createStreamingStore({ conversationStore: store, connectionStore: { sendMessage } });
     streaming.startTurn("first send");
     streaming.startTurn("left waiting on the branch");
-    streaming.handleServerEvent({
-      type: "error", code: "not_connected", message: "The send could not be confirmed.",
-      deliveryClientId: sendMessage.mock.lastCall![5],
-    }, store.activeConversation!.id);
+    // The record read after reconnecting holds no trace of the send.
+    streaming.reconcileWaitingSends(
+      store.activeConversation!.id, "branch-1", [], [], new Set([sendMessage.mock.lastCall![5]]),
+    );
     component = mountChannel(store, streaming);
     const row = document.querySelector('[aria-label="Waiting message"]');
     const actions = Array.from(row?.querySelectorAll("button") ?? []);

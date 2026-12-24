@@ -17,11 +17,23 @@ pub(crate) struct TrustedWorkspacePolicy {
     pub(crate) permissions: WorkspacePermissionSummary,
     pub(crate) active_workspace: Option<TrustedWorkspacePath>,
     pub(crate) attachments: Vec<TrustedWorkspacePath>,
+    /// The trusted attachments whose folder is not at its path. They grant
+    /// nothing while they are missing.
+    pub(crate) missing: Vec<MissingWorkspace>,
     /// Every attachment declared read-only, trusted or not. A sandbox mount
     /// that writes over one holds it read-only, as the file tools refuse a
     /// write there; a read answer holds nothing read-only.
     pub(crate) read_only_limits: Vec<PathBuf>,
     pub(crate) remembered_locations: Vec<(PathBuf, LocationAccess)>,
+}
+
+/// A trusted attachment whose folder is not at its path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MissingWorkspace {
+    pub(crate) label: String,
+    pub(crate) path: PathBuf,
+    /// Whether the session's tools would work in it were it there.
+    pub(crate) is_working_folder: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +61,10 @@ pub(crate) async fn summarise_trusted_workspace_permissions(
 pub(crate) struct WorkspaceAttachmentAccess {
     pub(crate) attachment: swage_storage::WorkspaceAttachment,
     pub(crate) grant: TrustedWorkspacePath,
+    /// Whether the folder is at its path, looked at as the access is read. A
+    /// folder can go and come back with nobody opening the page that lists
+    /// it, so the stored `is_missing` settles nothing here.
+    pub(crate) is_present: bool,
 }
 
 /// Read attachment access once for both runtime grants and target restrictions.
@@ -62,24 +78,9 @@ pub(crate) async fn load_workspace_attachment_access(
         .list_workspace_attachments_by_topic(topic_id)
         .await?
         .into_iter()
-        .filter(|attachment| {
-            if !attachment.is_missing {
-                return true;
-            }
-            // A folder restored at its granted location is usable on the next turn.
-            let approved = Path::new(&attachment.canonical_path);
-            approved.is_dir()
-                && approved
-                    .canonicalize()
-                    .is_ok_and(|actual| actual == approved)
-        })
         .map(|attachment| {
             let grant = TrustedWorkspacePath {
-                path: PathBuf::from(if attachment.canonical_path.is_empty() {
-                    &attachment.path
-                } else {
-                    &attachment.canonical_path
-                }),
+                path: crate::service::workspace_path(&attachment).to_path_buf(),
                 is_trusted: attachment.is_trusted,
                 can_read: attachment
                     .permissions
@@ -90,7 +91,11 @@ pub(crate) async fn load_workspace_attachment_access(
                     .iter()
                     .any(|permission| permission == "write"),
             };
-            WorkspaceAttachmentAccess { attachment, grant }
+            WorkspaceAttachmentAccess {
+                is_present: grant.path.is_dir(),
+                attachment,
+                grant,
+            }
         })
         .collect())
 }
@@ -152,7 +157,10 @@ pub(crate) async fn refresh_attachment_roots(
     };
     let granted =
         |grant: &TrustedWorkspacePath| grant.is_trusted && (grant.can_read || grant.can_write);
-    for access in attachments.iter().filter(|access| granted(&access.grant)) {
+    for access in attachments
+        .iter()
+        .filter(|access| access.is_present && granted(&access.grant))
+    {
         if !allowed_paths.contains(&access.grant.path) {
             allowed_paths.push(access.grant.path.clone());
         }
@@ -172,7 +180,23 @@ impl TrustedWorkspacePolicy {
                 .map(|access| access.attachment.id)
         });
 
-        for WorkspaceAttachmentAccess { attachment, grant } in attachments {
+        for WorkspaceAttachmentAccess {
+            attachment,
+            grant,
+            is_present,
+        } in attachments
+        {
+            let is_working_folder = Some(attachment.id) == default_workspace_attachment_id;
+            if !is_present {
+                if grant.is_trusted && (grant.can_read || grant.can_write) {
+                    policy.missing.push(MissingWorkspace {
+                        label: attachment.label,
+                        path: grant.path,
+                        is_working_folder,
+                    });
+                }
+                continue;
+            }
             policy.permissions.has_read |= grant.is_trusted && grant.can_read;
             policy.permissions.has_write |= grant.is_trusted && grant.can_write;
             if !grant.can_write {
@@ -183,7 +207,7 @@ impl TrustedWorkspacePolicy {
             if !grant.is_trusted || !(grant.can_read || grant.can_write) {
                 continue;
             }
-            if Some(attachment.id) == default_workspace_attachment_id {
+            if is_working_folder {
                 policy.active_workspace = Some(grant);
             } else {
                 policy.attachments.push(grant);

@@ -116,7 +116,7 @@ async fn an_agent_creates_renames_gives_a_folder_to_and_deletes_a_topic() {
     let events = state.storage.list_audit_events().await.unwrap();
     let rename = events
         .iter()
-        .find(|event| event.entity_kind == "topic" && event.event_kind == "configuration_change")
+        .find(|event| event.metadata["action"] == "update_topic")
         .expect("the rename is recorded");
     assert_eq!(rename.session_id, Some(session_id), "{rename:?}");
 
@@ -142,6 +142,10 @@ async fn an_agent_creates_renames_gives_a_folder_to_and_deletes_a_topic() {
         .await
         .expect("the topic's folders");
     assert_eq!(listed["workspaces"][0]["id"], attached["id"]);
+    assert_eq!(
+        attached["is_default"], true,
+        "a topic's first folder is its default, whoever attaches it: {attached}"
+    );
     let workspace_id = attached["id"].as_str().expect("an id").to_owned();
     let moved = tempfile::TempDir::new().unwrap();
     call(json!({

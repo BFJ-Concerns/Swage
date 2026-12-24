@@ -28,9 +28,13 @@ fn turn_graph_tool() -> Arc<dyn Tool> {
     resource_tool("turn_graph")
 }
 
+/// The turn [`context`]'s calls are made in.
+pub(super) const CALLING_TURN: Uuid = Uuid::from_u128(1);
+
 /// The context of a call an agent makes from `session_id`.
 pub(super) fn context(state: &AppState, session_id: Uuid) -> GatewayToolContext {
-    let base = MockToolContext::new("gateway", session_id.to_string());
+    let mut base = MockToolContext::new("gateway", session_id.to_string());
+    base.turn_id = Some(CALLING_TURN);
     let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
     GatewayToolContext::new(&base, ws_tx, Arc::clone(&state.storage) as Arc<dyn Storage>)
         .with_app_state(Some(state.clone()))
@@ -123,8 +127,8 @@ fn a_reading_and_an_explanation_observe_and_a_change_acts() {
 #[test]
 fn an_operation_acts_or_observes_by_its_declared_effect_and_not_its_method() {
     let tool = resource_tool("settings");
-    // A GET that saves the provider's listing acts, so a session that may
-    // only observe cannot make it; a POST that only answers observes.
+    // Reading a provider's listing saves it and so acts, and a session that
+    // may only observe cannot make it; a POST that only answers observes.
     assert_eq!(
         tool.effect(&json!({"operation": "discover_provider_models", "path": {"id": "local"}})),
         CallEffect::Act
@@ -508,8 +512,10 @@ async fn an_agent_changes_how_the_persons_browsers_draw_swage() {
 async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
     let _key = crate::secret::tests::with_secret_env().await;
     let (state, session_id, _home) = configured_state().await;
+    let context = context(&state, session_id);
     let stored = state
         .secret_manager
+        .made_for(crate::config_change::ConfigChangeCaller::from_tool("secret", &context).unwrap())
         .create_secret(crate::secret::CreateSecretRequest {
             name: "agents-provider-key".into(),
             material_kind: "provider_key".into(),
@@ -535,19 +541,39 @@ async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
     .await
     .expect("the person makes it the provider's key");
 
+    let refused = resource_tool("settings")
+        .execute(
+            json!({"operation": "change_settings", "body": {"change": {
+                "providers": {"local": {"api_key": "  ", "display_name": "Renamed"}},
+            }}}),
+            &context,
+        )
+        .await
+        .expect_err("a blank key would replace the working one");
+    assert!(
+        refused.to_string().contains("must not be empty"),
+        "{refused}"
+    );
+    assert_ne!(
+        state.active_config().providers.entries["local"]
+            .display_name
+            .as_deref(),
+        Some("Renamed"),
+        "nothing of a refused change is saved"
+    );
+
     resource_tool("settings")
         .execute(
             json!({"operation": "change_settings", "body": {"change": {
                 "providers": {"local": {"api_key": "the agent's next key"}},
             }}}),
-            &context(&state, session_id),
+            &context,
         )
         .await
         .expect("the agent replaces the provider's key");
 
     let replaced = state.storage.get_secret(stored.id).await.unwrap().unwrap();
     assert_eq!(replaced.owner_kind, crate::secret::AGENT_OWNER);
-    assert!(crate::secret::an_agent_may_hand_on(&replaced));
     let rotations: Vec<_> = state
         .storage
         .list_audit_events()

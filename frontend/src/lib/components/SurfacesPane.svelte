@@ -607,7 +607,7 @@
             <ul class="annotations" aria-label="Notes on this module">
               {#each openNotes as annotation (annotation.id)}
                 <li data-annotation-id={annotation.id}>
-                  <span class="annotation-author">{annotation.author}</span>
+                  <span class="annotation-author">{annotation.author}{annotation.edited_by && annotation.edited_by !== annotation.author ? `, edited by ${annotation.edited_by}` : ""}</span>
                   {#if editingAnnotationId === annotation.id}
                     <form
                       class="annotation-form"

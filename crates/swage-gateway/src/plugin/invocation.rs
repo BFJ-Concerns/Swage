@@ -1,7 +1,7 @@
 //! Ownership of a plugin invocation from admission through its last account write.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use async_trait::async_trait;
 use swage_plugin::HostCallFailure;
@@ -17,9 +17,34 @@ pub(crate) struct PluginInvocations {
     active: TaskTracker,
     /// Each turn an invocation is waiting on, with the plugin waiting.
     awaited_turns: Arc<Mutex<HashMap<Uuid, String>>>,
+    /// Each conversation with an invocation running, or being deleted.
+    sessions: Arc<Mutex<HashMap<Uuid, Weak<SessionStop>>>>,
 }
 
+/// What ends every invocation of one conversation.
+struct SessionStop(CancellationToken);
+
 impl PluginInvocations {
+    /// End every invocation of a conversation being deleted, one told of a
+    /// turn's end included, and refuse it more until the returned guard and
+    /// the invocations it ended are gone.
+    pub fn close_session(&self, session_id: Uuid) -> ClosedSession {
+        let stop = self.session_stop(session_id);
+        stop.0.cancel();
+        ClosedSession { _stop: stop }
+    }
+
+    fn session_stop(&self, session_id: Uuid) -> Arc<SessionStop> {
+        let mut sessions = self.sessions.lock().expect("sessions with invocations");
+        if let Some(stop) = sessions.get(&session_id).and_then(Weak::upgrade) {
+            return stop;
+        }
+        sessions.retain(|_, stop| stop.strong_count() != 0);
+        let stop = Arc::new(SessionStop(self.shutdown.child_token()));
+        sessions.insert(session_id, Arc::downgrade(&stop));
+        stop
+    }
+
     /// Mark `turn_id` as awaited by an invocation of `plugin` until the
     /// returned guard drops. A plugin runs one invocation at a time, so
     /// nothing of its own may serve that turn meanwhile.
@@ -71,13 +96,24 @@ impl PluginInvocations {
         if self.shutdown.is_cancelled() {
             return Err(interrupted("the gateway is shutting down"));
         }
+        let session_stop = session_id.map(|session_id| self.session_stop(session_id));
+        if session_stop
+            .as_ref()
+            .is_some_and(|stop| stop.0.is_cancelled())
+        {
+            return Err(interrupted(CONVERSATION_DELETED));
+        }
         Ok(InvocationLifetime {
             id: Uuid::new_v4(),
             owner_stop,
             plugin: plugin.to_owned(),
             revision,
             session_id,
-            stop: self.shutdown.child_token(),
+            stop: session_stop
+                .as_ref()
+                .map_or(&self.shutdown, |session| &session.0)
+                .child_token(),
+            session_stop,
             shutdown: self.shutdown.clone(),
             reason: OnceLock::new(),
             effects: TaskTracker::new(),
@@ -93,6 +129,14 @@ impl PluginInvocations {
     pub async fn drained(&self) {
         self.active.wait().await;
     }
+}
+
+const CONVERSATION_DELETED: &str = "the conversation is being deleted";
+
+/// A conversation whose invocations are ended and refused while this is held.
+#[must_use = "hold it until the conversation's work has ended"]
+pub(crate) struct ClosedSession {
+    _stop: Arc<SessionStop>,
 }
 
 /// A turn an invocation is waiting on, for as long as it waits.
@@ -136,6 +180,7 @@ pub(crate) struct InvocationLifetime {
     pub session_id: Option<Uuid>,
     stop: CancellationToken,
     owner_stop: Option<TurnStop>,
+    session_stop: Option<Arc<SessionStop>>,
     shutdown: CancellationToken,
     reason: OnceLock<String>,
     effects: TaskTracker,
@@ -160,9 +205,17 @@ impl InvocationLifetime {
 
     pub fn interruption(&self) -> Option<&str> {
         self.reason.get().map(String::as_str).or_else(|| {
-            self.shutdown
-                .is_cancelled()
-                .then_some("the gateway is shutting down")
+            if self.shutdown.is_cancelled() {
+                Some("the gateway is shutting down")
+            } else if self
+                .session_stop
+                .as_ref()
+                .is_some_and(|stop| stop.0.is_cancelled())
+            {
+                Some(CONVERSATION_DELETED)
+            } else {
+                None
+            }
         })
     }
 

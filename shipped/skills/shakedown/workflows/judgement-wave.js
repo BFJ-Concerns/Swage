@@ -1,27 +1,28 @@
 export const meta = {
   name: "shakedown-judgement-wave",
+  // Each role runs on the model the caller names for it, and on the model of
+  // the conversation that started the run where none is named, or the
+  // topic's default model where no conversation started it.
   modelRoles: {
-    "workflow.judge.gpt.sweep": {"defaultModel": "openai:gpt-6.1-sol", "overrideFrom": "/sweep/model", "when": {"type": "object", "required": ["driverFamily"], "properties": {"driverFamily": {"const": "claude"}}}},
-    "workflow.judge.gpt.deep": {"defaultModel": "openai:gpt-6.1-sol", "overrideFrom": "/deep/model", "when": {"type": "object", "required": ["driverFamily", "sessions"], "properties": {"driverFamily": {"const": "claude"}, "sessions": {"type": "array", "contains": {"type": "object", "required": ["riskTier"], "properties": {"riskTier": {"const": "high"}}}}}}},
-    "workflow.judge.claude.sweep": {"defaultModel": "anthropic:claude-opus-5-5", "overrideFrom": "/sweep/model", "when": {"type": "object", "required": ["driverFamily"], "properties": {"driverFamily": {"const": "gpt"}}}},
-    "workflow.judge.claude.deep": {"defaultModel": "anthropic:claude-opus-5-5", "overrideFrom": "/deep/model", "when": {"type": "object", "required": ["driverFamily", "sessions"], "properties": {"driverFamily": {"const": "gpt"}, "sessions": {"type": "array", "contains": {"type": "object", "required": ["riskTier"], "properties": {"riskTier": {"const": "high"}}}}}}}
+    "sweep": {"overrideFrom": "/sweep/model"},
+    "deep": {"overrideFrom": "/deep/model", "when": {"type": "object", "required": ["sessions"], "properties": {"sessions": {"type": "array", "contains": {"type": "object", "required": ["riskTier"], "properties": {"riskTier": {"const": "high"}}}}}}}
   },
   description:
-    "Fan judgement over imported session evidence: per session, a cross-family baseline sweep (readability screen, tiered transcription, charter check) and a taste-tier deep pass over flagged captures plus a pre-declared unflagged sample — concurrent where separately dispatched, collapsed into one combined judge for low-risk charters. Returns structured findings and coverage verdicts for the seat to file; rejections and escalations stay the seat's.",
+    "Fan judgement over imported session evidence: per session, an independent baseline sweep (readability screen, tiered transcription, charter check) and a taste-tier deep pass over flagged captures plus a pre-declared unflagged sample — concurrent where separately dispatched, collapsed into one combined judge for low-risk charters. Returns structured findings and coverage verdicts for the seat to file; rejections and escalations stay the seat's.",
 };
 
 export const defaults = {
-  // Judges run cross-family from the driver: the wave input names the
-  // driver family, and every judge leg resolves to the other family's
-  // strong mid tier unless the staffing overrides name a model. The deep
-  // pass is priced by the taste column and its tier is the staffing
-  // table's to name per wave — these are the sweep-tier floors.
+  // The sweep's floor; the staffing table names the models and may raise
+  // the effort of either pass.
   effort: "medium",
 };
 
 // INPUT (workflow args):
 // {
-//   "driverFamily": "gpt"|"claude",     // judges resolve to the OTHER family
+//   "driverFamily"?: "gpt"|"claude"|…,  // the family that drove, so the
+//                                       // result can say whether each judge
+//                                       // was of another; name judge models
+//                                       // of another family in sweep and deep
 //   "findingsRef": "…",                 // this skill's references/findings.md
 //                                       // text, inline — judges read
 //                                       // severity vocabulary and
@@ -57,16 +58,15 @@ export const defaults = {
 // script. Every evidenceDir must sit inside a directory the topic has
 // attached — placement never widens the run's filesystem authority.
 //
-// OUTPUT: { sessions: [{ id, sweep, deep, combined }] } — each leg the
+// OUTPUT: { staffing, sessions: [{ id, sweep, deep, combined }] } — each leg the
 // judge's validated JSON or null for an operational failure (the slot is
 // named, never dropped; a null leg is a judgement to re-run, never a clean
 // pass).
 
 const cfg = args || {};
 const driverFamily = cfg.driverFamily;
-if (driverFamily !== "gpt" && driverFamily !== "claude")
-  throw new Error('judgement-wave needs driverFamily "gpt" or "claude"');
-const judgeRole = driverFamily === "gpt" ? "workflow.judge.claude" : "workflow.judge.gpt";
+if (driverFamily !== undefined && driverFamily !== null && typeof driverFamily !== "string")
+  throw new Error("judgement-wave: driverFamily names the model family that drove, as a string");
 if (typeof cfg.findingsRef !== "string" || !cfg.findingsRef.trim())
   throw new Error("judgement-wave needs findingsRef — the severity and null-return vocabulary the judges grade against, inline");
 const sessions = Array.isArray(cfg.sessions) ? cfg.sessions : [];
@@ -88,7 +88,7 @@ for (const s of sessions) {
 }
 
 const judgeOpts = (s, staffing, leg) => ({
-  model: workerModel(`${judgeRole}.${leg === "deep" ? "deep" : "sweep"}`),
+  model: workerModel(leg === "deep" ? "deep" : "sweep"),
   ...(staffing && staffing.effort ? { effort: staffing.effort } : {}),
   cwd: s.evidenceDir,
   timeoutMs: Number.isInteger(s.timeoutMs) ? s.timeoutMs : 3600000,
@@ -134,19 +134,19 @@ ${cfg.findingsRef}
 
 The session's imported evidence is this directory (${s.evidenceDir}) — the step record, captures, flags, and oracle-card comparisons; judge the evidence, never the driver's narrative alone, and never modify anything here. Every finding cites its capture or step-record line as evidence. A finding names the observed gap, never a guessed cause. The session's coverage claim is rejected only over a miss you grade High or Critical from the driver's own captures — findings below that bar are filed on their own evidence with the claim upheld. Use out_of_scope_concerns for anything real that fits none of your assigned questions ("" when none).`;
 
-const sweepBrief = (s) => `You are the baseline-sweep judge for a shakedown session, from the family opposite the driver's. ${commonBrief(s)}
+const sweepBrief = (s) => `You are the baseline-sweep judge for a shakedown session, independent of its driver. ${commonBrief(s)}
 
 The sweep: (1) READABILITY — screen every capture, no exemptions: a capture you cannot read IS a finding, because unreadable output is either a product defect or an evidence defect, and both matter. (2) TRANSCRIPTION — what a user would read from each user-visible capture, at the charter's risk tier (this session: ${s.riskTier}): every capture for a high-risk charter or a surface's first exercise; for low-risk, every flagged capture plus the sample. (3) CHARTER CHECK — depth delivered against the charter, oracle cards used as pre-registered, captures covering the journey; a null return is judged for sufficient depth per the null-return rules.
 
 Reply with the JSON last: examined (what you read and screened, and what you could not), findings (each with severity from the vocabulary and its evidence citation), coverage_claim (upheld/rejected) with coverage_claim_why, out_of_scope_concerns.`;
 
-const deepBrief = (s) => `You are the deep-pass judge for a shakedown session — a demanding early user's eyes, from the family opposite the driver's. ${commonBrief(s)}
+const deepBrief = (s) => `You are the deep-pass judge for a shakedown session — a demanding early user's eyes, independent of its driver. ${commonBrief(s)}
 
 The pass runs over the flagged captures plus a sample of ${s.sampleSize} unflagged ones, declared before any capture is opened: list the unflagged captures, pick the sample by position (first/last/evenly spaced), then open them — widen to the whole set only when it is small enough that sampling saves nothing, and say so. Judge: (1) is each surface good, not merely present — layout, hierarchy, noticeability, flow — and where a surface would be materially better arranged another way, say so concretely as an improvement finding; (2) is the product's output actually good against the session's oracle cards — a poor output names the observed gap, never a guessed cause; (3) does the unflagged sample hold anything the driver should have flagged — every miss files as its own finding on its own evidence, and the coverage claim is rejected only per the High/Critical bar.
 
 Reply with the JSON last: examined (the declared sample and what you opened), findings, coverage_claim with coverage_claim_why, out_of_scope_concerns.`;
 
-const combinedBrief = (s) => `You are the single judgement pass for a low-risk shakedown session, from the family opposite the driver's — one worker carrying both stages' duties. ${commonBrief(s)}
+const combinedBrief = (s) => `You are the single judgement pass for a low-risk shakedown session, independent of its driver — one worker carrying both stages' duties. ${commonBrief(s)}
 
 First the baseline sweep: (1) READABILITY — screen every capture, no exemptions: a capture you cannot read IS a finding; (2) TRANSCRIPTION — what a user would read, for every flagged capture plus your sample; (3) CHARTER CHECK — depth against the charter, oracle cards as pre-registered, captures covering the journey; a null return is judged for sufficient depth per the null-return rules. Then the deep pass over the flagged captures plus a sample of ${s.sampleSize} unflagged ones, declared before any capture is opened (pick by position, widen only when the set is small and say so): is each surface good, not merely present — concrete improvement findings where a surface would be materially better another way; is the output good against the oracle cards; does the sample hold anything the driver should have flagged.
 
@@ -168,7 +168,7 @@ phase("judge");
 // the driver's session, and the sweep and deep legs of one session are
 // deliberately two readers, neither consuming the other's output.
 const judge = (s, kind, brief, staffing) => () => {
-  dispatching(`${kind}:${s.id}`, "re-briefed", "judges are independent of the driver and of each other by design: a fresh reader of the opposite family over the imported evidence, sharing nothing with the session it grades");
+  dispatching(`${kind}:${s.id}`, "re-briefed", "judges are independent of the driver and of each other by design: a fresh reader over the imported evidence, sharing nothing with the session it grades");
   return agent(brief, { ...judgeOpts(s, staffing, kind), schema: findingsSchema });
 };
 const legs = [];
@@ -182,7 +182,22 @@ for (const s of sessions) {
 }
 const outputs = await parallel(legs.map((l) => l.thunk));
 
+// What each judge ran on. cross_family is null where the driver's family or
+// the judge's is not known.
+const judgeStaffing = (role) => {
+  const family = workerFamily(role);
+  return {
+    model: workerModel(role),
+    family,
+    cross_family: driverFamily && family ? family !== driverFamily : null,
+  };
+};
+
 return {
+  staffing: {
+    sweep: judgeStaffing("sweep"),
+    deep: sessions.some((s) => s.riskTier === "high") ? judgeStaffing("deep") : null,
+  },
   sessions: sessions.map((s) => {
     const of = (kind) => {
       const i = legs.findIndex((l) => l.session === s.id && l.kind === kind);

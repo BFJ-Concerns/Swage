@@ -159,6 +159,18 @@ async fn an_agents_answer_remembered_everywhere_leaves_its_own_work_out() {
         stood_in.metadata["detail"]["asking_session_id"],
         json!(other)
     );
+    let found = state
+        .storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            involving_session: Some(other),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        found.iter().any(|event| event.id == stood_in.id),
+        "the answer is found from the conversation that asked"
+    );
     assert_eq!(stood_in.metadata["detail"]["scope"], "everywhere");
     assert_eq!(
         stood_in.metadata["detail"]["leaves_out"],
