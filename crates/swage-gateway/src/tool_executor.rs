@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use swage_config::ResolvedConfig;
 use swage_core::{SandboxError, ToolError};
-use swage_protocol::client::question::QuestionSubject;
+use swage_protocol::client::question::{LocationAccess, QuestionSubject};
 use swage_sandbox::Sandbox;
 use swage_storage::{SecretRecord, store::Storage};
 use swage_tool::context::{SerializableToolContext, ToolContext, serialise_tool_context};
@@ -423,6 +423,9 @@ impl ToolExecutionStrategy for SandboxedExecutor {
 /// `SandboxedExecutor`) or direct execution.
 pub struct GatewayExecutionStrategy {
     skill_files: crate::skill::TurnSkillFiles,
+    /// What the turn may use: asked before a call that names something it
+    /// needs, and after a command that was stopped at something.
+    access: Option<Arc<crate::turn::TurnAccess>>,
     /// Optional inner strategy — e.g. `SandboxedExecutor` when sandbox is enabled.
     inner: Option<Arc<dyn ToolExecutionStrategy>>,
     python_execution: Option<PythonExecution>,
@@ -458,6 +461,11 @@ impl GatewayExecutionStrategy {
         self
     }
 
+    pub(crate) fn with_access(mut self, access: Arc<crate::turn::TurnAccess>) -> Self {
+        self.access = Some(access);
+        self
+    }
+
     pub fn new(
         inner: Option<Arc<dyn ToolExecutionStrategy>>,
         ws_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -468,6 +476,7 @@ impl GatewayExecutionStrategy {
     ) -> Self {
         Self {
             skill_files: Default::default(),
+            access: None,
             inner,
             python_execution: None,
             ws_tx,
@@ -607,9 +616,10 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         tool.approval_note(params, &gateway_ctx).await
     }
 
-    /// Run the call, then save among its tool output a copy of each image
-    /// its result returns, read with the call's own file access, so the
-    /// result names each image by its copy (`swage_tool::result_images`).
+    /// Have what the call names that it needs, run it, then save among its
+    /// tool output a copy of each image its result returns, read with the
+    /// call's own file access, so the result names each image by its copy
+    /// (`swage_tool::result_images`).
     async fn execute(
         &self,
         tool: &dyn Tool,
@@ -617,10 +627,37 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError> {
+        let mut params = params.clone();
+        let arguments = params.clone();
+        let needs = swage_tool::run_access::take_needs(tool, &mut params)
+            .map_err(ToolError::before_execution)?;
+        if let Some(access) = &self.access {
+            let call = crate::turn::NamingCall {
+                tool,
+                arguments: &arguments,
+                ctx: &self.gateway_context(ctx),
+                here: self.remote_device().is_none(),
+            };
+            access.obtain(&needs, call).await?;
+        } else if !needs.is_empty() {
+            return Err(ToolError::ExecutionFailed {
+                name: tool_name.to_owned(),
+                message: "nothing can be named to a call made outside a turn".into(),
+            }
+            .before_execution());
+        }
+        // What the call was given is among the places its context reaches.
         let mut gateway_ctx = self.file_access_context(ctx).await;
         let mut result = self
-            .run_call(tool, tool_name, params, ctx, &mut gateway_ctx)
+            .run_call(tool, tool_name, &params, ctx, &mut gateway_ctx)
             .await?;
+        if let Some(access) = &self.access
+            && self.call_policy.is_some_and(|policy| policy.sandboxed)
+            && self.remote_device().is_none()
+            && tool.effect(&params) == swage_tool::session_policy::CallEffect::Run
+        {
+            access.explain(tool, &mut result).await;
+        }
         crate::tool::result_images::save_result_images(
             &mut result,
             &gateway_ctx,
@@ -658,7 +695,8 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
 
 impl GatewayExecutionStrategy {
     /// The context a call runs with in the gateway, the folders attached to
-    /// its session so far among the places it may read.
+    /// its session so far and those the turn has taken among the places it
+    /// may read.
     async fn file_access_context(&self, ctx: &dyn ToolContext) -> GatewayToolContext {
         let mut gateway_ctx = self.gateway_context(ctx);
         crate::turn::refresh_attachment_roots(
@@ -667,6 +705,17 @@ impl GatewayExecutionStrategy {
             &mut gateway_ctx.base.allowed_paths,
         )
         .await;
+        // A context's places are open for writing, so a folder taken for
+        // reading alone is not one of them.
+        let taken = self
+            .access
+            .iter()
+            .flat_map(|access| access.taken_folders())
+            .filter(|(_, access)| *access == LocationAccess::Write);
+        gateway_ctx
+            .base
+            .allowed_paths
+            .extend(taken.map(|(path, _)| path));
         gateway_ctx
     }
 

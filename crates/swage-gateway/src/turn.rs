@@ -50,6 +50,7 @@ use crate::{state::AppState, subscription::SubscriptionState, websocket::ServerE
 
 pub(crate) use delegation::{ChildTurnEnds, admit_delegation};
 
+mod access;
 mod configuration;
 mod context;
 mod context_selection;
@@ -75,6 +76,7 @@ pub(crate) mod turn_release;
 mod workspace;
 pub(crate) use workspace::expand_require_approval_entries;
 
+pub(crate) use access::{NamingCall, TurnAccess};
 pub(crate) use configuration::*;
 pub(crate) use context::*;
 use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};

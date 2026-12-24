@@ -2876,9 +2876,12 @@ defined once as `swage_protocol::plugin::ReturnedImage` and published in
 
 ### Shell commands
 
-`shell` takes `command` and an optional `timeout_secs` (1–3,600 whole
-seconds). The latter overrides `[tools].shell_timeout_secs` (default 300)
-for one call. Python exposes `swage.shell(command, timeout_secs=None)`.
+`shell` takes `command`, an optional `timeout_secs` (1–3,600 whole
+seconds), which overrides `[tools].shell_timeout_secs` (default 300) for one
+call, and an optional `needs`, the names of folders outside the turn's own
+that the command writes to ([what a run may
+use](agents-and-permissions.md#what-a-run-may-use)). A command stopped at
+such a folder it did not name carries `refused` in its result. Python exposes `swage.shell(command, timeout_secs=None)`.
 Each call runs a fresh non-interactive `sh -c` in the working directory.
 
 `output` holds stdout followed by labelled stderr. On failure, check

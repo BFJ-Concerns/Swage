@@ -942,10 +942,36 @@ again at its first tool call after a change to the grants it is derived
 from; where it comes out different, the turn's next call runs in a sandbox
 started under the new policy, a Python worker takes the new policy at its
 next start, and a `sandbox_policy_changed` audit event on the turn carries
-the policy. Attaching or detaching a topic's folder, relinking it and
-changing its trust are such changes. A turn keeps the isolation it started
-at: a policy the sandbox cannot be started under again, or that cannot be
-recorded, fails the call.
+the policy. Attaching or detaching a topic's folder, relinking it, changing
+its trust and a turn's taking a folder are such changes. A turn keeps the
+isolation it started at: a policy the sandbox cannot be started under again,
+or that cannot be recorded, fails the call.
+
+#### What a run may use
+
+Everything an agent could use is a `Resource`
+(`swage-protocol/src/client/resource.rs`): one named thing on one machine,
+such as `folder:/srv/notes`. How a run stands towards one (`Standing`: has
+it, can take it, must ask, cannot have it) is worked out in
+`RunAccess::standing` (`swage-tool/src/run_access.rs`) from the run's preset,
+what the person refused, what waits for a yes, what the run was given and what
+the run that handed it its work could use. Code that opens something to a run
+asks that rule and compares no preset or list of its own.
+
+`TurnAccess` (`swage-gateway/src/turn/access.rs`) is the live account of one
+turn. A call names what it lacks in `needs`, which the execution strategy
+takes out before the tool sees the call; `TurnAccess::obtain` takes each thing,
+asks for it, or refuses the call with none of it run, and writes a
+`resource_decided` audit event for each decision. What a turn takes ends with
+the turn. A refusal is a `ResourceRefusal` in the field `refused`, whether it
+is a call's error or part of the result of a command that was stopped
+(`TurnAccess::explain`).
+
+Folders named beside a `shell` call are held this way, and the sandbox policy
+is derived from them. The file tools, the dispatcher's grants and review, the
+browser's sites, local sockets, a plugin's process and the programs that run a
+turn still decide by the rules under
+[permission presets](#permission-presets).
 
 #### Refusing what acts as the person
 

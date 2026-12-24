@@ -378,6 +378,20 @@ fn private_place_note(path: &Path, private: &[PrivatePlace]) -> Option<String> {
     (!sentences.is_empty()).then(|| sentences.join(" "))
 }
 
+/// The question whether a turn may use a location, as the person reads it:
+/// what it holds that they should know is said beneath.
+pub(crate) fn location_question(
+    ctx: &dyn ToolContext,
+    path: &Path,
+    access: LocationAccess,
+) -> String {
+    let question = format!("Approval required to {access} location: {}", path.display());
+    match private_place_note(path, &private_places(ctx)) {
+        Some(holds) => format!("{question}\n\n{holds}"),
+        None => question,
+    }
+}
+
 pub fn location_approval_error(
     tool_name: &str,
     ctx: &dyn ToolContext,
