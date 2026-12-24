@@ -571,15 +571,16 @@ fn require_attachment_write_access(
                     resolve_existing_prefix(&access.grant.path, &access.attachment.path)
                         .unwrap_or_else(|_| access.grant.path.clone())
                 }
-                // A write there lands where the link leads, which another
-                // grant covers or nothing does.
+                // Its limit holds where the link leads. Its grant does not: a
+                // write there is another grant's to allow.
+                WorkspacePlace::LeadsTo(place) if !access.grant.can_write => place.clone(),
                 WorkspacePlace::LeadsTo(_) => return None,
             };
             path.starts_with(&root).then_some((root, access))
         })
         .max_by_key(|(root, access)| (root.components().count(), !access.grant.can_write));
     if let Some((_, access)) = &effective
-        && !access.is_present()
+        && access.place == WorkspacePlace::Gone
     {
         return Err(failure(format!(
             "Nothing was written: workspace '{}' is no longer at {}, and a write there would start an empty folder in its place",
@@ -590,8 +591,16 @@ fn require_attachment_write_access(
     if let Some((_, access)) = effective
         && !access.grant.can_write
     {
+        let led = match &access.place {
+            WorkspacePlace::LeadsTo(place) => format!(
+                " (its path {} now leads to {})",
+                access.grant.path.display(),
+                place.display()
+            ),
+            WorkspacePlace::Here | WorkspacePlace::Gone => String::new(),
+        };
         return Err(failure(format!(
-            "Permission denied: workspace '{}' has read-only access: {}",
+            "Permission denied: workspace '{}' has read-only access{led}: {}",
             access.attachment.label,
             path.display()
         )));
@@ -2685,6 +2694,67 @@ mod regression_tests {
         write(moved.join("notes.md"))
             .await
             .expect("the folder that is there");
+    }
+
+    /// A folder agents may only read holds them to that where its path leads by
+    /// now, trusted or not, though it grants nothing there: in a project moved
+    /// with the folder in it, and in a writable folder it was moved into.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_only_folder_is_not_written_in_where_a_link_now_leads() {
+        use std::os::unix::fs::symlink;
+
+        let storage: std::sync::Arc<dyn swage_storage::store::Storage> =
+            std::sync::Arc::new(crate::test_support::MockStorage::new());
+        let topic_id = uuid::Uuid::new_v4();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (project, moved) = (root.join("project"), root.join("moved"));
+        let (nested, beside) = (project.join("nested"), root.join("beside"));
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(&beside).unwrap();
+        let mut ids = Vec::new();
+        for (label, path, permissions, is_trusted) in [
+            ("Project", &project, vec!["read", "write"], true),
+            ("Nested", &nested, vec!["read"], true),
+            ("Beside", &beside, vec!["read"], false),
+        ] {
+            let attachment = storage
+                .create_workspace_attachment(swage_storage::model::NewWorkspaceAttachment {
+                    topic_id,
+                    label: label.into(),
+                    path: path.to_string_lossy().into_owned(),
+                    permissions: permissions.into_iter().map(str::to_owned).collect(),
+                    is_trusted,
+                })
+                .await
+                .unwrap();
+            ids.push(attachment.id);
+        }
+        std::fs::rename(&project, &moved).unwrap();
+        symlink(&moved, &project).unwrap();
+        std::fs::rename(&beside, moved.join("beside")).unwrap();
+        symlink(moved.join("beside"), &beside).unwrap();
+        storage
+            .relink_workspace_attachment(ids[0], moved.to_string_lossy().into_owned())
+            .await
+            .unwrap();
+
+        let attachments = crate::turn::load_workspace_attachment_access(&storage, topic_id)
+            .await
+            .unwrap();
+        for (label, folder) in [("Nested", "nested"), ("Beside", "beside")] {
+            let path = moved.join(folder).join("notes.md");
+            let error = require_attachment_write_access(&attachments, &path, "file_write")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("workspace '{label}' has read-only access")),
+                "{error}"
+            );
+        }
+        require_attachment_write_access(&attachments, &moved.join("notes.md"), "file_write")
+            .expect("the project's own files");
     }
 
     #[cfg(unix)]
