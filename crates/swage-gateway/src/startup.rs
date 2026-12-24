@@ -1393,8 +1393,8 @@ pub(crate) fn check_restart_files(
 }
 
 /// Check what a fresh start of `program` on `root` reads, while this gateway
-/// holds the root: the program, the store's schema, the configuration and
-/// the wrappers around provider calls.
+/// holds the root: the program, the store's schema, the saved bind defaults,
+/// the configuration and the wrappers around provider calls.
 pub(crate) fn check_fresh_start(
     program: &std::path::Path,
     root: &std::path::Path,
@@ -1403,6 +1403,8 @@ pub(crate) fn check_fresh_start(
         return Err(format!("{} is no longer there", program.display()));
     }
     check_data_root_store(root)?;
+    crate::cli::install::with_saved_defaults(root, None, None)
+        .map_err(|error| error.to_string())?;
     swage_config::load_running_config_with_listing_problem(root)
         .map_err(|error| error.to_string())?;
     swage_config::ProviderCallPlacement::load(root)

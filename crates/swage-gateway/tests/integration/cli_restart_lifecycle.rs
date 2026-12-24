@@ -392,13 +392,17 @@ async fn a_started_gateway_restarts_itself_and_refuses_where_it_could_not_start_
 
             let placement = swage_config::ProviderCallPlacement::path(probe.root.path());
             let placed = fs::read_to_string(&placement).unwrap();
-            fs::write(&placement, "[").unwrap();
-            let refused = ask(&first.address).await;
-            assert!(refused.status().is_client_error());
-            let reason = refused.text().await.unwrap();
-            assert!(reason.contains("could not start again"), "{reason}");
-            assert_eq!(serving_run(probe).await.unwrap().1, first_run);
-            fs::write(&placement, placed).unwrap();
+            let defaults = probe.root.path().join("service.json");
+            for broken in [&placement, &defaults] {
+                fs::write(broken, "[").unwrap();
+                let refused = ask(&first.address).await;
+                assert!(refused.status().is_client_error());
+                let reason = refused.text().await.unwrap();
+                assert!(reason.contains("could not start again"), "{reason}");
+                assert_eq!(serving_run(probe).await.unwrap().1, first_run);
+                fs::write(&placement, &placed).unwrap();
+            }
+            fs::remove_file(&defaults).unwrap();
 
             let environment = process_environment(first.pid);
             let status: Value = ask(&first.address)
