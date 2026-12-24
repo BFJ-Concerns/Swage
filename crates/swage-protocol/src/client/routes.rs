@@ -1960,7 +1960,7 @@ pub fn routes() -> Vec<Route> {
             path: "/api/secrets/generate",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Generate a managed secret and reveal its value once.",
+            summary: "Generate a managed secret.",
             request_optional: false,
             request: schema::<GenerateSecretRequest>(),
             response: Response {
