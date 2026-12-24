@@ -3,7 +3,8 @@
 //!
 //! The description is the resource's own account of itself, then
 //! [`CALLING`], which is the same for every resource, then one line for
-//! each operation, made from its route in the manifest.
+//! each operation, made from its route in the manifest, with the names its
+//! `path` and `query` values take.
 
 use serde_json::{Value, json};
 use swage_protocol::client::routes::{ParameterType, Route};
@@ -20,7 +21,7 @@ const CALLING: &str = "Each call runs one operation, named in `operation`. The o
      would, and it is recorded in the audit trail against this session.\n\n\
      An operation can take three things. `path` holds the values that say which item it \
      acts on, under the names its line below gives. `query` holds values that narrow a \
-     reading. `body` holds what a change sets. To learn what an operation takes, call it \
+     reading, also under the names its line gives. `body` holds what a change sets. To learn what an operation takes, call it \
      with `explain` set to true: that runs nothing, and returns the names and types of its \
      `path` and `query` values and the JSON Schema of its `body`. Do that before the first \
      call of an operation that takes a body, since nothing else gives the body's shape, and \
@@ -38,21 +39,33 @@ pub(super) fn description(about: &str, operations: &[Route]) -> String {
         text.push_str(route.operation_id);
         text.push_str(if reads(route) { "` (reading): " } else { "`: " });
         text.push_str(route.summary);
-        let path: Vec<String> = route
-            .path_parameters
-            .iter()
-            .map(|parameter| format!("`{}`", parameter.name))
-            .collect();
-        if !path.is_empty() {
-            text.push_str(" Path: ");
-            text.push_str(&path.join(", "));
-            text.push('.');
-        }
+        push_names(
+            &mut text,
+            "Path",
+            route.path_parameters.iter().map(|given| given.name),
+        );
+        push_names(
+            &mut text,
+            "Query",
+            route
+                .query_parameters
+                .iter()
+                .map(|given| given.name.as_str()),
+        );
         if route.request.is_some() {
             text.push_str(" Takes a body.");
         }
     }
     text
+}
+
+/// Add to `text` the `names` of the values an operation takes in `part`,
+/// where it takes any.
+fn push_names<'a>(text: &mut String, part: &str, names: impl Iterator<Item = &'a str>) {
+    let names: Vec<String> = names.map(|name| format!("`{name}`")).collect();
+    if !names.is_empty() {
+        text.push_str(&format!(" {part}: {}.", names.join(", ")));
+    }
 }
 
 /// The parameters every resource's tool takes, with this resource's
@@ -79,7 +92,7 @@ pub(super) fn parameters(operations: &[Route]) -> Value {
             "query": {
                 "type": "object",
                 "additionalProperties": { "type": ["string", "integer", "boolean"] },
-                "description": "Values that narrow what a reading returns, under the names `explain` gives for the operation. Leave it out to read without narrowing, unless `explain` marks a value as required."
+                "description": "Values that narrow what a reading returns, each under the name the operation's line in the description gives it. Leave it out to read without narrowing, unless `explain` marks a value as required."
             },
             "body": {
                 "type": "object",
