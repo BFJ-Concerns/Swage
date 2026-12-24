@@ -376,6 +376,10 @@
           },
           "type": "array"
         },
+        "own_devices": {
+          "description": "Whether the sandbox has a `/dev` of its own, so that a terminal a\ncommand opens there is the sandbox's and none is the host's. Set by\nwhatever builds the mounts; without it a command opens no terminal.",
+          "type": "boolean"
+        },
         "reachable_sockets": {
           "description": "Local sockets sandboxed commands may connect to, each a socket or a\ndirectory of them. Any other socket made outside the sandbox is\nrefused, but for the system's lookups of host names, users and\ngroups: what listens on one runs outside the sandbox and can act as\nthe person.",
           "items": {
@@ -454,6 +458,7 @@
         "host_network",
         "refused_ports",
         "reachable_sockets",
+        "own_devices",
         "environment",
         "shutdown_grace_period",
         "tool_call_timeout"
@@ -508,7 +513,7 @@
     },
     "ToolConfig": {
       "additionalProperties": false,
-      "description": "How tools run and which of them an agent may call. The permission\nrules (`allow`, `deny`, `bundles`, `require_approval`) sit at the top\nof this table and form `permissions` in Rust; `require_approval` is\nsaved through the Security settings. The tables `python_execute`,\n`search` and `browser` overlay field by field. Settings edits\n`search`, `allow`, `deny` and `bundles` with editors of their own, as\ntables and rule lists the shared renderer has no control for; the\nother fields have no Settings control, and a general save carries them\nunchanged.",
+      "description": "How tools run and which of them an agent may call. The permission\nrules (`allow`, `deny`, `bundles`, `require_approval`) sit at the top\nof this table and form `permissions` in Rust; `require_approval` is\nsaved through the Security settings. The tables `python_execute`,\n`search` and `browser` overlay field by field. Settings edits\n`search`, `allow`, `deny` and `bundles` with editors of their own, as\ntables and rule lists the shared renderer has no control for; the\nfields without a label have no Settings control, and a general save\ncarries them unchanged.",
       "properties": {
         "allow": {
           "description": "Tool names, bundle names, or `*` for every tool.",
@@ -584,10 +589,18 @@
           "description": "The web search backend. Unset, web search is off."
         },
         "shell_timeout_secs": {
-          "description": "Default time limit in seconds for shell commands. A call can override it with timeout_secs.",
+          "default": 300,
+          "description": "Seconds a shell command may run before it is stopped, unless the agent's call asks for a limit of its own.",
           "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+          "minimum": 1,
+          "title": "Shell command time limit",
+          "type": "integer",
+          "x-input-label": "Shell command time limit in seconds",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ]
         }
       },
       "required": [

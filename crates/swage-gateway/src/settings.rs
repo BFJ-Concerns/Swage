@@ -5799,7 +5799,7 @@ mod tests {
         assert!(
             error
                 .message()
-                .contains("tools.shell_timeout_secs: shell_timeout_secs must be at least 1")
+                .contains("tools.shell_timeout_secs: must be at least 1")
         );
 
         tools.shell_timeout_secs = 30;

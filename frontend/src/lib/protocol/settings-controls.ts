@@ -1074,10 +1074,18 @@ export const settingsControls = [
         ]
       },
       "shell_timeout_secs": {
-        "description": "Default time limit in seconds for shell commands. A call can override it with timeout_secs.",
+        "default": 300,
+        "description": "Seconds a shell command may run before it is stopped, unless the agent's call asks for a limit of its own.",
         "format": "uint64",
-        "minimum": 0,
-        "type": "integer"
+        "minimum": 1,
+        "title": "Shell command time limit",
+        "type": "integer",
+        "x-input-label": "Shell command time limit in seconds",
+        "x-settings-levels": [
+          "Global",
+          "Topic",
+          "Agent"
+        ]
       }
     },
     "panel": "automation",

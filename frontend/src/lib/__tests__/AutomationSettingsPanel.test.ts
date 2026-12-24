@@ -42,3 +42,11 @@ it("locates an empty bundle JSON input at line 1 column 1", () => {
   expect(editor).toHaveAttribute("aria-invalid", "true");
   expect(document.querySelector('[role="alert"]')).toHaveTextContent("invalid JSON at line 1, column 1");
 });
+
+it("sets the shell command time limit among the tools", () => {
+  component = mount(AutomationSettingsPanel, { target: document.body, props: { settings: emptySettings() } });
+  flushSync();
+  const limit = document.querySelector<HTMLInputElement>('[aria-label="Shell command time limit in seconds"]')!;
+  expect(limit.value).toBe("30");
+  expect(limit.min).toBe("1");
+});
