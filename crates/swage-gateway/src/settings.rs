@@ -883,7 +883,7 @@ pub async fn apply_settings_change(
             }
         }
         let mut changed = base.clone();
-        merge_patch(&mut changed, Value::Object(change.clone()));
+        swage_protocol::client::settings_change::lay_over(&mut changed, change.clone());
         if made_by == ChangeMadeBy::Agent {
             refuse_what_an_agent_may_not_reach(&base, &changed, &change)?;
         }
@@ -1264,25 +1264,6 @@ async fn refuse_private_endpoints_an_agent_names(
         }
     }
     Ok(())
-}
-
-/// Lay `patch` over `target` as a JSON merge patch (RFC 7396) does.
-fn merge_patch(target: &mut Value, patch: Value) {
-    let Value::Object(patch) = patch else {
-        *target = patch;
-        return;
-    };
-    if !target.is_object() {
-        *target = Value::Object(serde_json::Map::new());
-    }
-    let fields = target.as_object_mut().expect("made an object above");
-    for (key, value) in patch {
-        if value.is_null() {
-            fields.remove(&key);
-        } else {
-            merge_patch(fields.entry(key).or_insert(Value::Null), value);
-        }
-    }
 }
 
 fn apply_catalogue_edits<Row: Clone + Serialize + DeserializeOwned>(

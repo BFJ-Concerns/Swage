@@ -1167,6 +1167,57 @@ async fn a_change_does_what_the_same_change_on_the_page_does() {
     assert_eq!(cleared["default_provider"], "second");
 }
 
+/// A compaction threshold is in tokens or in messages, and naming the one
+/// leaves nothing of the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_threshold_moves_between_tokens_and_messages() {
+    use swage_protocol::client::settings::CompactionThresholdConfig;
+
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    for (threshold, held) in [
+        (
+            json!({"tokens": 90_000}),
+            CompactionThresholdConfig::Tokens(90_000),
+        ),
+        (
+            json!({"messages": 40}),
+            CompactionThresholdConfig::Messages(40),
+        ),
+        (
+            json!({"tokens": 50_000}),
+            CompactionThresholdConfig::Tokens(50_000),
+        ),
+    ] {
+        let answer = tool
+            .execute(
+                json!({"operation": "change_settings", "body": {"change": {
+                    "context": {"compaction_threshold": threshold},
+                }}}),
+                &context,
+            )
+            .await
+            .expect("a threshold in the other unit");
+        assert_eq!(answer["context"]["compaction_threshold"], threshold);
+        assert_eq!(
+            state.active_config().runtime.context.compaction_threshold,
+            Some(held)
+        );
+    }
+
+    let error = tool
+        .execute(
+            json!({"operation": "change_settings", "body": {"change": {
+                "context": {"compaction_threshold": {"tokens": 1, "messages": 1}},
+            }}}),
+            &context,
+        )
+        .await
+        .expect_err("a threshold in both units");
+    assert!(error.to_string().contains("does not fit"), "{error}");
+}
+
 /// Clearing what the person chose of the gateway's own host is theirs, as
 /// setting it is, and naming it as it stands changes nothing.
 #[tokio::test(flavor = "multi_thread")]

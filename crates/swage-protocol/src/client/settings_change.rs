@@ -1,7 +1,8 @@
 //! What a merge patch over the Settings document can name. Laying a patch
 //! over a document takes any name, and reading the result back drops a name
 //! some of its types do not know, so a misspelt setting would be lost
-//! without a word. The document's own schema says which names it has.
+//! without a word. The document's own schema says which names it has, and
+//! which of them belong to different choices of one setting.
 
 use std::sync::LazyLock;
 
@@ -14,9 +15,97 @@ use super::settings::SaveSettingsRequest;
 /// it has a place for every one. A value of the wrong type is no part of
 /// this: reading the changed document says what is wrong with it.
 pub fn name_without_a_setting(change: &Map<String, Value>) -> Option<Vec<String>> {
-    static DOCUMENT: LazyLock<Value> =
-        LazyLock::new(|| schemars::schema_for!(SaveSettingsRequest).to_value());
     unknown_in_object(&DOCUMENT, &DOCUMENT, change)
+}
+
+/// Lay `change` over `document`, a Settings document, as a JSON merge patch
+/// (RFC 7396) does, but for a setting that is one of several choices, such
+/// as a compaction threshold in tokens or in messages. A plain merge patch
+/// would keep the fields of the choice the document held beside those of
+/// the one `change` names, and no setting is both, so the fields only the
+/// earlier choice has go.
+pub fn lay_over(document: &mut Value, change: Map<String, Value>) {
+    merge(&DOCUMENT, &[&DOCUMENT], document, Value::Object(change));
+}
+
+static DOCUMENT: LazyLock<Value> =
+    LazyLock::new(|| schemars::schema_for!(SaveSettingsRequest).to_value());
+
+/// Merge `patch` into `target`, whose value any of `schemas` describes.
+fn merge(root: &Value, schemas: &[&Value], target: &mut Value, patch: Value) {
+    let Value::Object(patch) = patch else {
+        *target = patch;
+        return;
+    };
+    let mut offered = Vec::new();
+    for schema in schemas {
+        alternatives(root, schema, &mut offered);
+    }
+    if !target.is_object() {
+        *target = Value::Object(Map::new());
+    }
+    let fields = target.as_object_mut().expect("made an object above");
+    for choices in offered
+        .iter()
+        .filter_map(|schema| schema["oneOf"].as_array())
+    {
+        drop_the_other_choices(choices, fields, &patch);
+    }
+    for (key, value) in patch {
+        if value.is_null() {
+            fields.remove(&key);
+        } else {
+            let places: Vec<&Value> = offered
+                .iter()
+                .filter_map(|schema| place_for(schema, &key))
+                .collect();
+            merge(
+                root,
+                &places,
+                fields.entry(key).or_insert(Value::Null),
+                value,
+            );
+        }
+    }
+}
+
+/// Take from `fields` what belongs to none of the `choices` that `patch`
+/// can be naming. A patch that fits no choice takes nothing away, and
+/// reading the result back says what is wrong with it.
+fn drop_the_other_choices(
+    choices: &[Value],
+    fields: &mut Map<String, Value>,
+    patch: &Map<String, Value>,
+) {
+    let named: Vec<&Value> = choices
+        .iter()
+        .filter(|choice| {
+            patch
+                .iter()
+                .filter(|(_, value)| !value.is_null())
+                .all(|(key, value)| match place_for(choice, key) {
+                    Some(place) => place.get("const").is_none_or(|only| only == value),
+                    None => false,
+                })
+        })
+        .collect();
+    if !named.is_empty() {
+        fields.retain(|key, _| {
+            named.iter().any(|choice| place_for(choice, key).is_some())
+                || !choices
+                    .iter()
+                    .any(|choice| place_for(choice, key).is_some())
+        });
+    }
+}
+
+/// What `schema` itself says of its field `name`.
+fn place_for<'a>(schema: &'a Value, name: &str) -> Option<&'a Value> {
+    schema["properties"].get(name).or_else(|| {
+        schema
+            .get("additionalProperties")
+            .filter(|entry| **entry != Value::Bool(false))
+    })
 }
 
 /// The keywords by which a schema says what a value may be. One carrying
@@ -60,9 +149,15 @@ fn takes_any_object(schema: &Value) -> bool {
                 .iter()
                 .any(|keyword| keywords.contains_key(*keyword))
                 || (keywords.get("type").is_some_and(|kind| kind == "object")
-                    && !["properties", "additionalProperties", "oneOf", "anyOf", "allOf"]
-                        .iter()
-                        .any(|keyword| keywords.contains_key(*keyword)))
+                    && ![
+                        "properties",
+                        "additionalProperties",
+                        "oneOf",
+                        "anyOf",
+                        "allOf",
+                    ]
+                    .iter()
+                    .any(|keyword| keywords.contains_key(*keyword)))
         }
         _ => false,
     }
@@ -109,13 +204,7 @@ fn unknown_in_object(
     fields.iter().find_map(|(name, value)| {
         let places: Vec<&Value> = objects
             .iter()
-            .filter_map(|schema| {
-                schema["properties"].get(name).or_else(|| {
-                    schema
-                        .get("additionalProperties")
-                        .filter(|entry| **entry != Value::Bool(false))
-                })
-            })
+            .filter_map(|schema| place_for(schema, name))
             .collect();
         if places.is_empty() {
             return Some(vec![name.clone()]);
@@ -200,6 +289,80 @@ mod tests {
         ] {
             assert_eq!(unknown(change).as_deref(), Some(path));
         }
+    }
+
+    fn laid_over(mut document: Value, change: Value) -> Value {
+        let Value::Object(change) = change else {
+            unreachable!("a change is an object")
+        };
+        lay_over(&mut document, change);
+        document
+    }
+
+    #[test]
+    fn a_change_merges_as_a_merge_patch_does() {
+        assert_eq!(
+            laid_over(
+                json!({"sessions": {"archive_after_days": 7, "other": 1}, "light_model": "a",
+                       "providers": {"kept": {"protocol": "openai"}}}),
+                json!({"sessions": {"archive_after_days": 30}, "light_model": null,
+                       "providers": {"added": {"protocol": "anthropic"}}}),
+            ),
+            json!({"sessions": {"archive_after_days": 30, "other": 1},
+                   "providers": {"kept": {"protocol": "openai"},
+                                 "added": {"protocol": "anthropic"}}}),
+        );
+    }
+
+    #[test]
+    fn a_setting_changed_to_another_of_its_choices_keeps_nothing_of_the_first() {
+        for (held, named, left) in [
+            (
+                json!({"messages": 40}),
+                json!({"tokens": 9000}),
+                json!({"tokens": 9000}),
+            ),
+            (
+                json!({"tokens": 9000}),
+                json!({"messages": 40}),
+                json!({"messages": 40}),
+            ),
+            (
+                json!({"tokens": 9000}),
+                json!({"tokens": null, "messages": 40}),
+                json!({"messages": 40}),
+            ),
+            (
+                Value::Null,
+                json!({"tokens": 9000}),
+                json!({"tokens": 9000}),
+            ),
+        ] {
+            assert_eq!(
+                laid_over(
+                    json!({"context": {"compaction_threshold": held, "kept": 1}}),
+                    json!({"context": {"compaction_threshold": named}}),
+                ),
+                json!({"context": {"compaction_threshold": left, "kept": 1}}),
+            );
+        }
+
+        let effort = |held: Value, named: Value| {
+            let model = |effort| json!({"models": {"m": {"capabilities": {"effort": effort}}}});
+            laid_over(model(held), model(named))["models"]["m"]["capabilities"]["effort"].take()
+        };
+        let levels = json!({"control": "levels", "levels": ["low"], "can_disable": true});
+        assert_eq!(
+            effort(
+                levels.clone(),
+                json!({"control": "budget", "min_tokens": 1, "max_tokens": 9}),
+            ),
+            json!({"control": "budget", "min_tokens": 1, "max_tokens": 9, "can_disable": true}),
+        );
+        assert_eq!(
+            effort(levels, json!({"levels": ["high"]})),
+            json!({"control": "levels", "levels": ["high"], "can_disable": true}),
+        );
     }
 
     #[test]
