@@ -207,17 +207,26 @@ The **Record** view of the Activity page reads `GET /api/operator/history`
 (`GET /api/operator/audit-events`). Its **Model calls** view
 (`ModelCalls.svelte`, addressed as `/activity?calls=<session id>` or
 `?calls=none`) reads `GET /api/operator/model-calls`
-(`crates/swage-gateway/src/model_calls.rs`), which lists `completion`
-events as `ModelCallListResponse`: with `session_id`, those of the session
+(`crates/swage-gateway/src/model_calls.rs`), which lists the calls
+recorded as `completion` events, as `ModelCallListResponse`: with
+`session_id`, those of the session
 and of every session its work set going (delegations, memory passes and the
 workers of its workflow runs, found by `list_sessions_set_going_by`), and
 without it those whose event has no session. A caller names what a call is
 for with `swage_provider::attribution::made_for`; `RecordingProvider`
 writes it as the event's `purpose`, and a call made outside a session is
 recorded under the session `MadeFor::caused_by` names while that session
-is stored. A turn run in an installed program (`codex/`,
-`installed_program/`) writes no `completion` event, so its calls are not
-listed. The audit API returns complete JSON
+is stored. The list reads none of an event: what it shows of a call is
+written beside the event, in the same transaction, as a row of
+`model_calls` (`AuditStore::record_model_call`), so a page and its totals
+cost the same whatever the calls were sent. A turn run in an installed
+program (`codex/`, `installed_program/`) writes no `completion` event, so
+its calls are not listed; `turn/runtime_launch.rs` records each such turn
+as an `installed_program_turn` event, and the response's `program_turns`
+gives, by program, how many turns the list covers and what the program
+reported of their calls (`AuditStore::list_program_turn_calls`, from the
+turns' rows in `prompt_cache_observations` and their token counts). The
+audit API returns complete JSON
 metadata, including inline data URLs. Every Rust audit writer goes through
 `insert_audit_event_at` (`crates/swage-storage/src/sqlite/audit.rs`),
 directly with the time of the change it records or through

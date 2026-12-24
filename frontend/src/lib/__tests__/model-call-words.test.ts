@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import { cachedInputWords, cacheVerdictWords, costWords, purposeWords, tokenCount } from "../model-call-words";
+import {
+  cachedInputWords, cacheVerdictWords, costWords, programTurnsWords, purposeWords, tokenCount,
+} from "../model-call-words";
 
 describe("model call words", () => {
   it("says what a call was for, and says so where its record names no purpose", () => {
@@ -19,6 +21,31 @@ describe("model call words", () => {
     expect(cachedInputWords(1800, 150)).toBe("1,800 read from cache, 150 written to cache");
     expect(cachedInputWords(0, null)).toBe("0 read from cache");
     expect(cachedInputWords(null, undefined)).toBeNull();
+  });
+
+  it("says why an installed program's calls are missing and what it reported of them", () => {
+    const reported = programTurnsWords({
+      program: "Antigravity", provider_id: "google-plan", turns: 1, reported_calls: 1, input_tokens: 1200,
+      output_tokens: null, cache_read_tokens: null, cache_write_tokens: null,
+    });
+    expect(reported.missing).toBe(
+      "1 turn here ran in Antigravity, a program installed on this computer that sends its own requests to its model. "
+        + "Swage never sees those requests, so the model calls made in that turn are not in this list or its totals.",
+    );
+    expect(reported.reported).toBe(
+      "Antigravity reported 1 call of its own: 1,200 tokens in. It may have made others it did not report.",
+    );
+
+    // A turn recorded before its program was names the provider alone.
+    const unnamed = programTurnsWords({
+      program: null, provider_id: "codex", turns: 3, reported_calls: 0, input_tokens: null, output_tokens: null,
+      cache_read_tokens: null, cache_write_tokens: null,
+    });
+    expect(unnamed.missing).toContain(
+      "3 turns here ran in an installed program (the provider codex) that sends its own requests to its model.",
+    );
+    expect(unnamed.missing).toContain("the model calls made in those turns are not in this list");
+    expect(unnamed.reported).toBe("The program reported none of the calls it made.");
   });
 
   it("groups token counts and tells a cost in dollars", () => {

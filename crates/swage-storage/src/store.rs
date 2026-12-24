@@ -33,7 +33,8 @@ use crate::model::{
     WorkflowScriptVersion, WorkspaceAttachment,
 };
 use crate::model::{
-    ModelCallFilter, ModelCallPage, NewQueuedTurnInput, PromptCacheObservation, QueuedTurnInput,
+    ModelCallFilter, ModelCallPage, NewModelCall, NewQueuedTurnInput, ProgramTurnCalls,
+    PromptCacheObservation, QueuedTurnInput,
 };
 
 // ---------------------------------------------------------------------------
@@ -385,14 +386,32 @@ pub trait AuditStore: Send + Sync {
         &self,
         filter: AuditEventFilter,
     ) -> Result<Vec<AuditEvent>, StorageError>;
+    /// Record a model call the gateway made: its `completion` event,
+    /// `call` beside it for the lists that show the call without what it
+    /// was sent and returned, and the events of the same account in
+    /// `beside`. Every one of them is kept, or none is.
+    async fn record_model_call(
+        &self,
+        completion: NewAuditEvent,
+        call: NewModelCall,
+        beside: Vec<NewAuditEvent>,
+    ) -> Result<(), StorageError>;
     /// One page of the model calls the record holds under a filter, newest
-    /// first, read from their `completion` events without what each call
-    /// was sent and returned, with the totals of every call the filter
-    /// covers.
+    /// first, with the totals of every call the filter covers. It reads
+    /// what was recorded beside each call's `completion` event and nothing
+    /// of the event, however much the call was sent.
     async fn list_model_calls(
         &self,
         filter: ModelCallFilter,
     ) -> Result<ModelCallPage, StorageError>;
+    /// The turns of `sessions` that ran in an installed program
+    /// ([`INSTALLED_PROGRAM_TURN_EVENT`](crate::INSTALLED_PROGRAM_TURN_EVENT)),
+    /// by program, with what each program reported of the model calls it
+    /// made in them: calls no list of model calls holds.
+    async fn list_program_turn_calls(
+        &self,
+        sessions: Vec<Uuid>,
+    ) -> Result<Vec<ProgramTurnCalls>, StorageError>;
     /// Keep a provider call's use of its prompt cache.
     async fn record_prompt_cache_observation(
         &self,
@@ -2946,10 +2965,24 @@ mod tests {
         ) -> Result<Vec<AuditEvent>, StorageError> {
             unimplemented!()
         }
+        async fn record_model_call(
+            &self,
+            _: NewAuditEvent,
+            _: NewModelCall,
+            _: Vec<NewAuditEvent>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
         async fn list_model_calls(
             &self,
             _: ModelCallFilter,
         ) -> Result<ModelCallPage, StorageError> {
+            unimplemented!()
+        }
+        async fn list_program_turn_calls(
+            &self,
+            _: Vec<Uuid>,
+        ) -> Result<Vec<ProgramTurnCalls>, StorageError> {
             unimplemented!()
         }
         async fn record_prompt_cache_observation(

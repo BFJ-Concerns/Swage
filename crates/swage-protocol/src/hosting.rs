@@ -632,7 +632,8 @@ pub struct ModelCallQuery {
     pub limit: Option<u32>,
 }
 
-/// One model call, as its `completion` event in the audit record tells it.
+/// One model call the gateway made, as it was recorded beside the call's
+/// `completion` event in the audit record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ModelCallView {
@@ -707,6 +708,41 @@ pub struct ModelCallTotals {
     pub cache_write_tokens: u64,
 }
 
+/// Turns among the sessions a list of model calls covers that ran in a
+/// program installed on the gateway's machine (Codex, Antigravity, Claude
+/// Code). Such a program sends its own requests to its model, so the gateway
+/// never sees them: the turns' model calls are in no list, and what is
+/// known of them is what the program reported.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ProgramTurnCalls {
+    /// What a person knows the program by; absent for turns recorded
+    /// before their program was.
+    pub program: Option<String>,
+    /// The provider the program is configured as.
+    pub provider_id: Option<String>,
+    /// How many turns ran in the program.
+    #[ts(type = "number")]
+    pub turns: u64,
+    /// How many model calls the program reported making in them. A program
+    /// may make calls it does not report.
+    #[ts(type = "number")]
+    pub reported_calls: u64,
+    /// What the turns read in all, as the program reported it; absent
+    /// where it reported no usage.
+    #[ts(optional, type = "number | null")]
+    pub input_tokens: Option<u64>,
+    #[ts(optional, type = "number | null")]
+    pub output_tokens: Option<u64>,
+    /// Of the input, what the program reported its prompt cache served;
+    /// absent where it said nothing of its cache.
+    #[ts(optional, type = "number | null")]
+    pub cache_read_tokens: Option<u64>,
+    /// Of the input, what the program reported writing to its prompt cache.
+    #[ts(optional, type = "number | null")]
+    pub cache_write_tokens: Option<u64>,
+}
+
 /// Where a page of model calls ended, handed back for the next request as
 /// `before` and `before_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
@@ -727,6 +763,11 @@ pub struct ModelCallListResponse {
     pub sessions: Vec<ModelCallSession>,
     /// Every call the request covers, on this page or not.
     pub totals: ModelCallTotals,
+    /// The turns of those sessions that ran in an installed program, by
+    /// program, whose model calls are not among `calls` or in `totals`
+    /// because the gateway never saw them. Empty where no such turn is
+    /// among them, and for the calls of no session.
+    pub program_turns: Vec<ProgramTurnCalls>,
     /// Names the page after this one; absent when this page ends the list.
     pub next_cursor: Option<ModelCallCursor>,
 }

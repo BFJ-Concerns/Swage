@@ -7,5 +7,10 @@
   and an empty session field lists the calls that belong to no session.
   Each `completion` audit event now names its `purpose`, and a schedule's
   or workflow run's check is recorded under the session that caused it.
-  `GET /api/operator/model-calls` reads the same list. The calls of a
-  provider that runs its turns in an installed program are not in it.
+  `GET /api/operator/model-calls` reads the same list. A turn that ran in
+  an installed program (Codex, Antigravity, Claude Code) made calls Swage
+  never saw, because the program sends its own requests: the list says how
+  many such turns are among what it covers and what the program reported
+  of their calls, and a session's events record each such turn. The list
+  opens without reading what any call was sent, so a long session's opens
+  as quickly as a short one's.

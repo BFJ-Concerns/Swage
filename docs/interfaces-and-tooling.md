@@ -347,9 +347,20 @@ its model, its tokens, what the provider's prompt cache served and wrote,
 its cost and how it ended; **Everything sent** opens the call's whole
 record. With the session field left empty the list is of the calls that
 belong to no session. A call recorded before purposes were says **Not
-recorded**. A provider that runs its turns in an installed program (Codex,
-Antigravity and Claude subscription) sends its own requests, so its calls
-are not in the list; its turns are in the record under **Events**. A call's cost is the provider's own figure where it gave one,
+recorded**.
+
+A turn that runs in a program installed on Swage's computer (Codex,
+Antigravity, or Claude Code on a Claude subscription) is the one kind whose
+model calls the list cannot hold: the program sends its own requests to its
+model, and Swage never sees them. Where such a turn is among what a list
+covers, the page says so above the calls: how many turns ran in which
+program, and what the program reported of the calls it made in them (how
+many, the tokens read and written, and what its prompt cache served). Those
+figures are the program's own account and are not in the list's totals. Each
+such turn is also in the record under **Events**, as the event
+`installed_program_turn`.
+
+A call's cost is the provider's own figure where it gave one,
 and otherwise its tokens at the prices set for its model under
 `[pricing.models.<model id>]` in `config.toml`: `input_price_per_mtok` and
 `output_price_per_mtok`, and for input the cache served or stored,

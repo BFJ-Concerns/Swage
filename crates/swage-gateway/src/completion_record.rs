@@ -22,8 +22,10 @@
 //! where whoever made it names one, and otherwise without a session. Each
 //! record says what its call was for, as whoever asked for it named it
 //! (`swage_provider::attribution::made_for`), and says nothing of it where
-//! nobody did; a session's calls and those of the work it set going are
-//! read back together from these records ([`crate::model_calls`]). The
+//! nobody did. Beside each event, in the same write, goes what a list of
+//! model calls shows of its call (`swage_storage::NewModelCall`), so that
+//! a session's calls and those of the work it set going are read back
+//! together without what each was sent ([`crate::model_calls`]). The
 //! record is reconstructive: a failed write is logged and never fails the
 //! completion.
 //!
@@ -60,9 +62,9 @@ use swage_provider::attribution::{
     CompletionAttribution, MadeFor, current_attribution, current_purpose,
 };
 use swage_provider::{CallObservation, CallReport, LlmProvider};
-use swage_storage::PromptCacheObservation;
 use swage_storage::model::NewAuditEvent;
 use swage_storage::store::Storage;
+use swage_storage::{NewModelCall, PromptCacheObservation};
 
 use crate::prompt_cache::{CacheScope, CallToJudge, Judgement, RequestOpening};
 use crate::secret::SecretManager;
@@ -461,16 +463,39 @@ impl CompletionAccount {
             .collect();
     }
 
-    /// The completion's event, recorded as `id`.
+    /// The completion's event, recorded as `id`, and what a list of model
+    /// calls shows of the call, kept beside it.
     fn event(
         self,
         id: Uuid,
         secret_values: Option<&[String]>,
         duration_ms: u64,
         prompt_cache: Option<&PromptCacheAccount>,
-    ) -> NewAuditEvent {
+    ) -> (NewAuditEvent, NewModelCall) {
         let outcome = self.outcome();
         let (input_tokens, output_tokens) = self.reported_tokens();
+        let call = NewModelCall {
+            turn_id: self.attribution.and_then(|attribution| attribution.turn_id),
+            purpose: self
+                .made_for
+                .map(|made_for| made_for.purpose.as_str().to_owned()),
+            model: self.model.clone(),
+            outcome: outcome.to_owned(),
+            input_tokens: input_tokens.map(u64::from),
+            output_tokens: output_tokens.map(u64::from),
+            cache_read_tokens: prompt_cache
+                .and_then(|account| account.usage.cache_read_input_tokens)
+                .map(u64::from),
+            cache_write_tokens: prompt_cache
+                .and_then(|account| account.usage.cache_write_input_tokens)
+                .map(u64::from),
+            cache_write_long_tokens: prompt_cache
+                .and_then(|account| account.usage.cache_write_long_input_tokens)
+                .map(u64::from),
+            cache_verdict: prompt_cache.map(|account| account.judgement.verdict),
+            cost_usd: self.cost,
+            duration_ms: Some(duration_ms),
+        };
         let mut returned = json!({
             "request": self.sent_request,
             "provider_stop_reason": self.provider_stop_reason,
@@ -526,7 +551,7 @@ impl CompletionAccount {
             ),
             None => format!("completion {} {outcome}", self.model),
         };
-        NewAuditEvent {
+        let event = NewAuditEvent {
             id: id.to_string(),
             session_id: self.session_id(),
             entity_kind: "completion".into(),
@@ -534,7 +559,8 @@ impl CompletionAccount {
             event_kind: "completion".into(),
             summary,
             metadata,
-        }
+        };
+        (event, call)
     }
 }
 
@@ -597,15 +623,17 @@ impl CompletionRecorder {
         let observation = prompt_cache
             .as_ref()
             .map(|prompt_cache| prompt_cache.observation(id, &account));
-        let events = std::iter::once(account.event(
+        let (completion, call) = account.event(
             id,
             secret_values.as_deref(),
             duration_ms,
             prompt_cache.as_ref(),
-        ))
-        .chain(left_out)
-        .collect();
-        if let Err(error) = self.storage.create_audit_events(events).await {
+        );
+        if let Err(error) = self
+            .storage
+            .record_model_call(completion, call, left_out.into_iter().collect())
+            .await
+        {
             tracing::warn!(%error, "failed to record a completion in the audit record");
             return;
         }
@@ -1212,6 +1240,33 @@ mod tests {
         assert_eq!(events[0].session_id, Some(session));
         assert_eq!(events[0].metadata["turn_id"], Value::Null);
         assert_eq!(events[0].metadata["purpose"], "workflow_wake_check");
+
+        // What a list of the session's calls shows is kept beside the
+        // event, and says what the event says.
+        let listed = storage
+            .list_model_calls(swage_storage::ModelCallFilter {
+                sessions: Some(vec![session]),
+                before: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed.calls.len(), 1);
+        let call = &listed.calls[0];
+        assert_eq!(call.id, events[0].id);
+        assert_eq!(call.session_id, Some(session));
+        assert_eq!(call.call.turn_id, None);
+        assert_eq!(call.call.purpose.as_deref(), Some("workflow_wake_check"));
+        assert_eq!(events[0].metadata["model"], call.call.model.as_str());
+        assert_eq!(events[0].metadata["outcome"], call.call.outcome.as_str());
+        assert_eq!(
+            events[0].metadata["output_tokens"].as_u64(),
+            call.call.output_tokens
+        );
+        assert_eq!(
+            events[0].metadata["duration_ms"].as_u64(),
+            call.call.duration_ms
+        );
     }
 
     /// Detached records land on a spawned task; wait until `count` exist.
@@ -1834,7 +1889,7 @@ mod tests {
             for chunk in chunks {
                 account.take_chunk(chunk);
             }
-            let event = account.event(Uuid::new_v4(), Some(&[]), 0, None);
+            let (event, _) = account.event(Uuid::new_v4(), Some(&[]), 0, None);
             assert_eq!(event.metadata["input_tokens"], 12);
             assert_eq!(event.metadata["output_tokens"], 4);
         }
@@ -1851,7 +1906,7 @@ mod tests {
                     ..Default::default()
                 },
             ));
-            let event = account.event(Uuid::new_v4(), secrets, 0, None);
+            let (event, _) = account.event(Uuid::new_v4(), secrets, 0, None);
             assert!(!event.metadata.to_string().contains(&secret));
             if secrets.is_some() {
                 assert_eq!(
@@ -1874,7 +1929,7 @@ mod tests {
                 ..Default::default()
             },
         ));
-        let event = account.event(Uuid::new_v4(), Some(&[]), 0, None);
+        let (event, _) = account.event(Uuid::new_v4(), Some(&[]), 0, None);
         assert_eq!(event.metadata["input_tokens"], 40);
         assert_eq!(event.metadata["output_tokens"], 5);
     }

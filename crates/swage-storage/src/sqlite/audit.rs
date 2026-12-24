@@ -7,8 +7,9 @@ use swage_core::StorageError;
 use swage_protocol::hosting::PromptCacheVerdict;
 
 use crate::model::{
-    AuditEvent, AuditEventFilter, ModelCallFilter, ModelCallPage, ModelCallRecord, ModelCallTotals,
-    NewAuditEvent, PromptCacheObservation,
+    AuditEvent, AuditEventFilter, INSTALLED_PROGRAM_TURN_EVENT, ModelCallFilter, ModelCallPage,
+    ModelCallRecord, ModelCallTotals, NewAuditEvent, NewModelCall, ProgramTurnCalls,
+    PromptCacheObservation,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::AuditStore;
@@ -98,27 +99,17 @@ pub(super) fn insert_audit_event_at(
     )
 }
 
-/// The fields of a `completion` event a list of model calls reads, taken
-/// out of its metadata where it is stored, so a page of calls is read
-/// without what each was sent and returned.
-const MODEL_CALL_COLUMNS: &str = "id, session_id, created_at,
-    json_extract(metadata_json, '$.turn_id'),
-    json_extract(metadata_json, '$.purpose'),
-    json_extract(metadata_json, '$.model'),
-    json_extract(metadata_json, '$.outcome'),
-    json_extract(metadata_json, '$.input_tokens'),
-    json_extract(metadata_json, '$.output_tokens'),
-    json_extract(metadata_json, '$.prompt_cache.read_tokens'),
-    json_extract(metadata_json, '$.prompt_cache.written_tokens'),
-    json_extract(metadata_json, '$.prompt_cache.written_for_longer_tokens'),
-    json_extract(metadata_json, '$.prompt_cache.verdict'),
-    json_extract(metadata_json, '$.cost_usd'),
-    json_extract(metadata_json, '$.duration_ms')";
+/// The columns of `model_calls` a list reads, in the order
+/// [`row_to_model_call`] takes them.
+const MODEL_CALL_COLUMNS: &str = "event_id, session_id, ended_at, turn_id, purpose, model, outcome,
+    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_long_tokens,
+    cache_verdict, cost_usd, duration_ms";
 
 fn row_to_model_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelCallRecord> {
     let session_id: Option<String> = row.get(1)?;
     let ended_at: String = row.get(2)?;
     let turn_id: Option<String> = row.get(3)?;
+    let cache_verdict: Option<String> = row.get(12)?;
     let count = |column: usize| -> rusqlite::Result<Option<u64>> {
         Ok(row
             .get::<_, Option<i64>>(column)?
@@ -128,20 +119,99 @@ fn row_to_model_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelCallRecor
         id: row.get(0)?,
         ended_at: parse_dt(&ended_at)?,
         session_id: session_id.as_deref().map(parse_uuid).transpose()?,
-        // A turn id that is not one is left out and the call still listed.
-        turn_id: turn_id.and_then(|id| id.parse().ok()),
-        purpose: row.get(4)?,
-        model: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-        outcome: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
-        input_tokens: count(7)?,
-        output_tokens: count(8)?,
-        cache_read_tokens: count(9)?,
-        cache_write_tokens: count(10)?,
-        cache_write_long_tokens: count(11)?,
-        cache_verdict: row.get(12)?,
-        cost_usd: row.get(13)?,
-        duration_ms: count(14)?,
+        call: NewModelCall {
+            // A turn id that is not one is left out and the call still
+            // listed, as is a verdict this build does not know: both can
+            // come from a record an earlier release wrote.
+            turn_id: turn_id.and_then(|id| id.parse().ok()),
+            purpose: row.get(4)?,
+            model: row.get(5)?,
+            outcome: row.get(6)?,
+            input_tokens: count(7)?,
+            output_tokens: count(8)?,
+            cache_read_tokens: count(9)?,
+            cache_write_tokens: count(10)?,
+            cache_write_long_tokens: count(11)?,
+            cache_verdict: cache_verdict.and_then(|verdict| parse_verdict(&verdict).ok()),
+            cost_usd: row.get(13)?,
+            duration_ms: count(14)?,
+        },
     })
+}
+
+/// The read of the turns that ran in an installed program among those of
+/// `sessions` sessions, by program, with what each program reported.
+///
+/// A turn started again leaves a second event of its own, and is still one
+/// turn. What the program reported of a turn is its rows in the record of
+/// prompt-cache use, which is where a program's calls are kept, and the
+/// turn's own token counts. The events are reached by session and kind
+/// (`idx_audit_events_session_kind`), so a session's other events, which
+/// can be thousands, are not read.
+fn program_turn_calls_sql(sessions: usize) -> String {
+    format!(
+        "WITH ran(turn_id, program, provider_id) AS (
+             SELECT entity_id,
+                    MAX(json_extract(metadata_json, '$.program')),
+                    MAX(json_extract(metadata_json, '$.provider_id'))
+               FROM audit_events
+              WHERE session_id IN ({})
+                AND event_kind = '{INSTALLED_PROGRAM_TURN_EVENT}'
+              GROUP BY entity_id
+         )
+         SELECT program, provider_id, COUNT(*),
+                COALESCE(SUM((SELECT COUNT(*) FROM prompt_cache_observations AS reported
+                               WHERE reported.turn_id = ran.turn_id)), 0),
+                SUM((SELECT input_tokens FROM turns WHERE turns.id = ran.turn_id)),
+                SUM((SELECT output_tokens FROM turns WHERE turns.id = ran.turn_id)),
+                SUM((SELECT SUM(cache_read_tokens) FROM prompt_cache_observations AS reported
+                      WHERE reported.turn_id = ran.turn_id)),
+                SUM((SELECT SUM(cache_write_tokens) FROM prompt_cache_observations AS reported
+                      WHERE reported.turn_id = ran.turn_id))
+           FROM ran
+          GROUP BY program, provider_id
+          ORDER BY program, provider_id",
+        vec!["?"; sessions].join(", ")
+    )
+}
+
+/// A count as its column keeps it: SQLite's integers are signed, and a
+/// count too large for one is not kept.
+fn stored_count(count: Option<u64>) -> Option<i64> {
+    count.and_then(|count| i64::try_from(count).ok())
+}
+
+/// Keep, beside the `completion` event `event`, what a list of model calls
+/// shows of its call. Call it in the transaction that records the event.
+fn insert_model_call(
+    conn: &rusqlite::Connection,
+    event: &AuditEvent,
+    call: &NewModelCall,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO model_calls ({MODEL_CALL_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+        ),
+        params![
+            event.id,
+            event.session_id.map(|id| id.to_string()),
+            fixed_width_time(event.created_at),
+            call.turn_id.map(|id| id.to_string()),
+            call.purpose,
+            call.model,
+            call.outcome,
+            stored_count(call.input_tokens),
+            stored_count(call.output_tokens),
+            stored_count(call.cache_read_tokens),
+            stored_count(call.cache_write_tokens),
+            stored_count(call.cache_write_long_tokens),
+            call.cache_verdict.map(verdict_text),
+            call.cost_usd,
+            stored_count(call.duration_ms),
+        ],
+    )
+    .map(drop)
 }
 
 fn verdict_text(verdict: PromptCacheVerdict) -> &'static str {
@@ -175,9 +245,9 @@ fn parse_verdict(text: &str) -> rusqlite::Result<PromptCacheVerdict> {
     })
 }
 
-/// A time as the observations table keeps it: fixed width in UTC, so that
-/// its text orders as the times do.
-fn observation_time(at: DateTime<Utc>) -> String {
+/// A time as the observations and the model calls are kept under: fixed
+/// width in UTC, so that its text orders as the times do.
+fn fixed_width_time(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
@@ -226,7 +296,7 @@ impl AuditStore for SqliteStorage {
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     observation.call_id.to_string(),
-                    observation_time(observation.observed_at),
+                    fixed_width_time(observation.observed_at),
                     observation.provider_id,
                     observation.model,
                     observation.session_id.map(|id| id.to_string()),
@@ -266,7 +336,7 @@ impl AuditStore for SqliteStorage {
                  ORDER BY observed_at, rowid",
             )?;
             let rows =
-                stmt.query_map([observation_time(since)], row_to_prompt_cache_observation)?;
+                stmt.query_map([fixed_width_time(since)], row_to_prompt_cache_observation)?;
             rows.collect()
         })
         .await
@@ -328,6 +398,24 @@ impl AuditStore for SqliteStorage {
         .await
     }
 
+    async fn record_model_call(
+        &self,
+        completion: NewAuditEvent,
+        call: NewModelCall,
+        beside: Vec<NewAuditEvent>,
+    ) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let event = insert_audit_event(&tx, completion)?;
+            insert_model_call(&tx, &event, &call)?;
+            for event in beside {
+                insert_audit_event(&tx, event)?;
+            }
+            tx.commit()
+        })
+        .await
+    }
+
     async fn list_model_calls(
         &self,
         filter: ModelCallFilter,
@@ -348,14 +436,12 @@ impl AuditStore for SqliteStorage {
             let totals = conn.query_row(
                 &format!(
                     "SELECT COUNT(*),
-                            COALESCE(SUM(json_extract(metadata_json, '$.input_tokens')), 0),
-                            COALESCE(SUM(json_extract(metadata_json, '$.output_tokens')), 0),
-                            COALESCE(SUM(json_extract(
-                                metadata_json, '$.prompt_cache.read_tokens')), 0),
-                            COALESCE(SUM(json_extract(
-                                metadata_json, '$.prompt_cache.written_tokens')), 0)
-                     FROM audit_events
-                     WHERE event_kind = 'completion' AND {whose}"
+                            COALESCE(SUM(input_tokens), 0),
+                            COALESCE(SUM(output_tokens), 0),
+                            COALESCE(SUM(cache_read_tokens), 0),
+                            COALESCE(SUM(cache_write_tokens), 0)
+                     FROM model_calls
+                     WHERE {whose}"
                 ),
                 rusqlite::params_from_iter(scope.iter().map(|value| value.as_ref())),
                 |row| {
@@ -374,12 +460,11 @@ impl AuditStore for SqliteStorage {
             let mut values = scope;
             let mut cursor = "";
             if let Some(before) = filter.before {
-                // The same order and the same tie-break as the audit
-                // record's own pages (`list_audit_events_filtered`).
-                cursor = "AND (julianday(created_at) < julianday(?) \
-                          OR (julianday(created_at) = julianday(?) AND rowid < \
-                              (SELECT rowid FROM audit_events WHERE id = ?)))";
-                let stamp = before.created_at.to_rfc3339();
+                // Calls that ended in the same microsecond keep the order
+                // they were recorded in.
+                cursor = "AND (ended_at < ? OR (ended_at = ? AND rowid < \
+                              (SELECT rowid FROM model_calls WHERE event_id = ?)))";
+                let stamp = fixed_width_time(before.created_at);
                 values.push(Box::new(stamp.clone()));
                 values.push(Box::new(stamp));
                 values.push(Box::new(before.id));
@@ -387,9 +472,9 @@ impl AuditStore for SqliteStorage {
             values.push(Box::new(i64::try_from(filter.limit).unwrap_or(i64::MAX)));
             let mut stmt = conn.prepare(&format!(
                 "SELECT {MODEL_CALL_COLUMNS}
-                 FROM audit_events
-                 WHERE event_kind = 'completion' AND {whose} {cursor}
-                 ORDER BY julianday(created_at) DESC, rowid DESC
+                 FROM model_calls
+                 WHERE {whose} {cursor}
+                 ORDER BY ended_at DESC, rowid DESC
                  LIMIT ?"
             ))?;
             let calls = stmt
@@ -399,6 +484,40 @@ impl AuditStore for SqliteStorage {
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(ModelCallPage { calls, totals })
+        })
+        .await
+    }
+
+    async fn list_program_turn_calls(
+        &self,
+        sessions: Vec<Uuid>,
+    ) -> Result<Vec<ProgramTurnCalls>, StorageError> {
+        if sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(&program_turn_calls_sql(sessions.len()))?;
+            let count = |row: &rusqlite::Row<'_>, column: usize| -> rusqlite::Result<Option<u64>> {
+                Ok(row
+                    .get::<_, Option<i64>>(column)?
+                    .and_then(|count| u64::try_from(count).ok()))
+            };
+            stmt.query_map(
+                rusqlite::params_from_iter(sessions.iter().map(Uuid::to_string)),
+                |row| {
+                    Ok(ProgramTurnCalls {
+                        program: row.get(0)?,
+                        provider_id: row.get(1)?,
+                        turns: count(row, 2)?.unwrap_or(0),
+                        reported_calls: count(row, 3)?.unwrap_or(0),
+                        input_tokens: count(row, 4)?,
+                        output_tokens: count(row, 5)?,
+                        cache_read_tokens: count(row, 6)?,
+                        cache_write_tokens: count(row, 7)?,
+                    })
+                },
+            )?
+            .collect()
         })
         .await
     }
@@ -471,13 +590,19 @@ impl AuditStore for SqliteStorage {
 mod tests {
     use chrono::Utc;
 
+    use crate::fixtures::new_model_call as call;
     use crate::sqlite::SqliteStorage;
     use crate::store::{
         ApprovalStore, AuditStore, SessionStore, ThreadStore, TopicStore, TurnStore,
     };
     use crate::{ApprovalState, AuditCursor, AuditEventFilter, NewAuditEvent};
+    use crate::{
+        INSTALLED_PROGRAM_TURN_EVENT, ModelCallFilter, ModelCallPage, ModelCallTotals,
+        NewModelCall, ProgramTurnCalls, PromptCacheObservation,
+    };
     use crate::{NewApprovalRequest, NewSession, NewThread, NewTurn, TurnState};
     use swage_core::ApprovalTimeoutPolicy;
+    use swage_protocol::hosting::PromptCacheVerdict;
 
     /// A registered value that also appears in the store's own typed columns
     /// — the year in every timestamp, a word in an event kind — masks the
@@ -935,11 +1060,7 @@ mod tests {
         assert_eq!(since_an_hour[0].call_id, recent.call_id);
     }
 
-    fn completion(
-        id: &str,
-        session: Option<uuid::Uuid>,
-        metadata: serde_json::Value,
-    ) -> NewAuditEvent {
+    fn completion(id: &str, session: Option<uuid::Uuid>) -> NewAuditEvent {
         NewAuditEvent {
             id: id.into(),
             session_id: session,
@@ -947,108 +1068,90 @@ mod tests {
             entity_id: id.into(),
             event_kind: "completion".into(),
             summary: format!("completion {id}"),
-            metadata,
+            // What a call was sent and returned, which no list reads.
+            metadata: serde_json::json!({ "request": { "body": "everything the call was sent" } }),
         }
     }
 
-    /// A list of model calls is read from the `completion` events of the
-    /// sessions asked for, or of none, newest first and in pages, with what
-    /// every call the read covers came to.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn model_calls_are_read_from_completion_events_by_session_in_pages() {
-        use crate::ModelCallFilter;
-
-        let storage = SqliteStorage::in_memory().unwrap();
+    async fn session(storage: &SqliteStorage) -> uuid::Uuid {
         let topic = storage.general_scope().await.unwrap();
-        let conversation = storage
+        storage
             .create_session(crate::fixtures::new_session(topic.id))
             .await
             .unwrap()
-            .id;
-        let delegated = storage
-            .create_session(crate::fixtures::new_session(topic.id))
-            .await
-            .unwrap()
-            .id;
-        let other = storage
-            .create_session(crate::fixtures::new_session(topic.id))
-            .await
-            .unwrap()
-            .id;
+            .id
+    }
+
+    /// A list of model calls holds what was recorded beside the
+    /// `completion` events of the sessions asked for, or of none, newest
+    /// first and in pages, with what every call the read covers came to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn model_calls_are_listed_by_session_in_pages_with_their_totals() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let conversation = session(&storage).await;
+        let delegated = session(&storage).await;
+        let other = session(&storage).await;
         let turn = uuid::Uuid::new_v4();
-        for event in [
-            completion(
+        for (id, session, call) in [
+            (
                 "reply",
                 Some(conversation),
-                serde_json::json!({
-                    "model": "fixture-model",
-                    "purpose": "reply",
-                    "turn_id": turn,
-                    "outcome": "asked for tools",
-                    "input_tokens": 1000,
-                    "output_tokens": 50,
-                    "cost_usd": 0.25,
-                    "duration_ms": 1200,
-                    "content": "what the call returned is not part of the list",
-                    "prompt_cache": {
-                        "verdict": "served",
-                        "read_tokens": 900,
-                        "written_tokens": 100,
-                        "written_for_longer_tokens": 40,
-                    },
-                }),
+                NewModelCall {
+                    turn_id: Some(turn),
+                    purpose: Some("reply".into()),
+                    input_tokens: Some(1000),
+                    output_tokens: Some(50),
+                    cache_read_tokens: Some(900),
+                    cache_write_tokens: Some(100),
+                    cache_write_long_tokens: Some(40),
+                    cache_verdict: Some(PromptCacheVerdict::Served),
+                    cost_usd: Some(0.25),
+                    duration_ms: Some(1200),
+                    ..call("fixture-model", "asked for tools")
+                },
             ),
-            // A call recorded before purposes were, whose provider reported
+            // A call nobody named a purpose for, whose provider reported
             // no usage.
-            completion(
+            (
                 "unnamed",
                 Some(delegated),
-                serde_json::json!({
-                    "model": "other-model",
-                    "turn_id": null,
-                    "outcome": "failed",
-                    "input_tokens": null,
-                    "output_tokens": null,
-                    "cost_usd": null,
-                    "duration_ms": 7,
-                    "prompt_cache": null,
-                }),
+                NewModelCall {
+                    duration_ms: Some(7),
+                    ..call("other-model", "failed")
+                },
             ),
-            completion(
+            (
                 "summary",
                 Some(conversation),
-                serde_json::json!({
-                    "model": "fixture-model",
-                    "purpose": "conversation_summary",
-                    "outcome": "finished",
-                    "input_tokens": 300,
-                    "output_tokens": 20,
-                }),
+                NewModelCall {
+                    purpose: Some("conversation_summary".into()),
+                    input_tokens: Some(300),
+                    output_tokens: Some(20),
+                    ..call("fixture-model", "finished")
+                },
             ),
-            completion(
-                "elsewhere",
-                Some(other),
-                serde_json::json!({ "model": "fixture-model", "outcome": "finished" }),
-            ),
-            completion(
+            ("elsewhere", Some(other), call("fixture-model", "finished")),
+            (
                 "no-session",
                 None,
-                serde_json::json!({
-                    "model": "fixture-model",
-                    "purpose": "schedule_check",
-                    "outcome": "finished",
-                    "input_tokens": 10,
-                    "output_tokens": 1,
-                }),
+                NewModelCall {
+                    purpose: Some("schedule_check".into()),
+                    input_tokens: Some(10),
+                    output_tokens: Some(1),
+                    ..call("fixture-model", "finished")
+                },
             ),
         ] {
-            storage.create_audit_event(event).await.unwrap();
+            storage
+                .record_model_call(completion(id, session), call, Vec::new())
+                .await
+                .unwrap();
         }
-        // An event of another kind under the same session is no call.
+        // An event that is no model call is in no list of them.
         storage
             .create_audit_event(NewAuditEvent {
                 event_kind: "supplied_reasoning_left_out".into(),
-                ..completion("left-out", Some(conversation), serde_json::json!({}))
+                ..completion("left-out", Some(conversation))
             })
             .await
             .unwrap();
@@ -1059,23 +1162,29 @@ mod tests {
             limit: 2,
         };
         let first = storage.list_model_calls(caused.clone()).await.unwrap();
-        let ids = |page: &crate::ModelCallPage| -> Vec<String> {
+        let ids = |page: &ModelCallPage| -> Vec<String> {
             page.calls.iter().map(|call| call.id.clone()).collect()
         };
         assert_eq!(ids(&first), ["summary", "unnamed"]);
-        assert_eq!(first.totals.calls, 3);
-        assert_eq!(first.totals.input_tokens, 1300);
-        assert_eq!(first.totals.output_tokens, 70);
-        assert_eq!(first.totals.cache_read_tokens, 900);
-        assert_eq!(first.totals.cache_write_tokens, 100);
-
+        assert_eq!(
+            first.totals,
+            ModelCallTotals {
+                calls: 3,
+                input_tokens: 1300,
+                output_tokens: 70,
+                cache_read_tokens: 900,
+                cache_write_tokens: 100,
+            }
+        );
         let unnamed = &first.calls[1];
         assert_eq!(unnamed.session_id, Some(delegated));
-        assert_eq!(unnamed.purpose, None);
-        assert_eq!(unnamed.outcome, "failed");
-        assert_eq!(unnamed.input_tokens, None);
-        assert_eq!(unnamed.cache_verdict, None);
-        assert_eq!(unnamed.duration_ms, Some(7));
+        assert_eq!(
+            unnamed.call,
+            NewModelCall {
+                duration_ms: Some(7),
+                ..call("other-model", "failed")
+            }
+        );
 
         let last = first.calls.last().unwrap();
         let second = storage
@@ -1092,18 +1201,23 @@ mod tests {
         assert_eq!(second.totals, first.totals, "the totals cover every page");
         let reply = &second.calls[0];
         assert_eq!(reply.session_id, Some(conversation));
-        assert_eq!(reply.turn_id, Some(turn));
-        assert_eq!(reply.purpose.as_deref(), Some("reply"));
-        assert_eq!(reply.model, "fixture-model");
-        assert_eq!(reply.outcome, "asked for tools");
-        assert_eq!(reply.input_tokens, Some(1000));
-        assert_eq!(reply.output_tokens, Some(50));
-        assert_eq!(reply.cache_read_tokens, Some(900));
-        assert_eq!(reply.cache_write_tokens, Some(100));
-        assert_eq!(reply.cache_write_long_tokens, Some(40));
-        assert_eq!(reply.cache_verdict.as_deref(), Some("served"));
-        assert_eq!(reply.cost_usd, Some(0.25));
-        assert_eq!(reply.duration_ms, Some(1200));
+        assert_eq!(reply.call.turn_id, Some(turn));
+        assert_eq!(reply.call.purpose.as_deref(), Some("reply"));
+        assert_eq!(reply.call.cache_write_long_tokens, Some(40));
+        assert_eq!(reply.call.cache_verdict, Some(PromptCacheVerdict::Served));
+        assert_eq!(reply.call.cost_usd, Some(0.25));
+        // The call ended when its event was recorded.
+        let event = storage
+            .list_audit_events_by_session(conversation)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|event| event.id == "reply")
+            .unwrap();
+        assert_eq!(
+            reply.ended_at.timestamp_micros(),
+            event.created_at.timestamp_micros()
+        );
 
         let of_no_session = storage
             .list_model_calls(ModelCallFilter {
@@ -1124,6 +1238,274 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(of_no_sessions, crate::ModelCallPage::default());
+        assert_eq!(of_no_sessions, ModelCallPage::default());
+    }
+
+    /// A call and the events of its account are kept together or not at
+    /// all, and what a list shows of a call goes when its session does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_model_call_is_recorded_with_its_events_and_leaves_with_its_session() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let conversation = session(&storage).await;
+        let of_conversation = || ModelCallFilter {
+            sessions: Some(vec![conversation]),
+            before: None,
+            limit: 10,
+        };
+
+        let refused = storage
+            .record_model_call(
+                completion("kept-whole", Some(conversation)),
+                call("fixture-model", "finished"),
+                // An event under a session that is not stored is refused.
+                vec![NewAuditEvent {
+                    event_kind: "supplied_reasoning_left_out".into(),
+                    ..completion("beside", Some(uuid::Uuid::new_v4()))
+                }],
+            )
+            .await;
+        assert!(refused.is_err());
+        assert!(
+            storage
+                .list_audit_events_by_session(conversation)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the completion is not kept without the event beside it"
+        );
+        assert_eq!(
+            storage
+                .list_model_calls(of_conversation())
+                .await
+                .unwrap()
+                .totals
+                .calls,
+            0
+        );
+
+        storage
+            .record_model_call(
+                completion("kept-whole", Some(conversation)),
+                call("fixture-model", "finished"),
+                vec![NewAuditEvent {
+                    event_kind: "supplied_reasoning_left_out".into(),
+                    ..completion("beside", Some(conversation))
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .list_audit_events_by_session(conversation)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            storage
+                .list_model_calls(of_conversation())
+                .await
+                .unwrap()
+                .totals
+                .calls,
+            1
+        );
+
+        assert!(storage.delete_session(conversation).await.unwrap());
+        let left: i64 = storage
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM model_calls", [], |row| row.get(0))
+            })
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// The turns that ran in an installed program are counted by program,
+    /// each turn once, with what the program reported of its calls; a turn
+    /// of another session, and a call the gateway made, are not among them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_installed_programs_turns_are_listed_with_what_it_reported() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let conversation = session(&storage).await;
+        let other = session(&storage).await;
+        let ran = |session: uuid::Uuid, turn: uuid::Uuid, program: &str| NewAuditEvent {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_id: Some(session),
+            entity_kind: "turn".into(),
+            entity_id: turn.to_string(),
+            event_kind: INSTALLED_PROGRAM_TURN_EVENT.into(),
+            summary: format!("The turn ran in {program}"),
+            metadata: serde_json::json!({ "program": program, "provider_id": "plan" }),
+        };
+        let reported =
+            |session: uuid::Uuid, turn: uuid::Uuid, read: Option<u32>| PromptCacheObservation {
+                call_id: uuid::Uuid::new_v4(),
+                observed_at: Utc::now(),
+                provider_id: "plan".into(),
+                model: "program-model".into(),
+                session_id: Some(session),
+                turn_id: Some(turn),
+                input_tokens: Some(1000),
+                cache_read_tokens: read,
+                cache_write_tokens: None,
+                cache_write_long_tokens: None,
+                verdict: PromptCacheVerdict::Unreported,
+                changed_at: None,
+                wait_ms: None,
+                expected_tokens: None,
+                stated_lifetime_seconds: None,
+            };
+        let thread = ThreadStore::create(
+            &storage,
+            NewThread {
+                session_id: conversation,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut turns = Vec::new();
+        for _ in 0..3 {
+            let turn = storage
+                .create_turn(NewTurn {
+                    thread_id: thread.id,
+                    agent_id: "gateway".into(),
+                    state: TurnState::Completed,
+                    user_input: Some("go".into()),
+                    parent_turn_id: None,
+                })
+                .await
+                .unwrap();
+            turns.push(turn.id);
+        }
+        let [first, second, silent] = turns[..] else {
+            unreachable!()
+        };
+        storage.update_tokens(first, 2000, 30).await.unwrap();
+        storage.update_tokens(second, 1000, 12).await.unwrap();
+        for event in [
+            ran(conversation, first, "Codex"),
+            // Started again: still one turn.
+            ran(conversation, first, "Codex"),
+            ran(conversation, second, "Codex"),
+            // A turn whose program reported nothing of it.
+            ran(conversation, silent, "Claude Code"),
+            ran(other, uuid::Uuid::new_v4(), "Antigravity"),
+        ] {
+            storage.create_audit_event(event).await.unwrap();
+        }
+        for observation in [
+            reported(conversation, first, Some(800)),
+            reported(conversation, first, Some(900)),
+            reported(conversation, second, None),
+        ] {
+            storage
+                .record_prompt_cache_observation(observation)
+                .await
+                .unwrap();
+        }
+        storage
+            .record_model_call(
+                completion("the-gateways-own", Some(conversation)),
+                call("fixture-model", "finished"),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        let listed = storage
+            .list_program_turn_calls(vec![conversation])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            listed,
+            [
+                ProgramTurnCalls {
+                    program: Some("Claude Code".into()),
+                    provider_id: Some("plan".into()),
+                    turns: 1,
+                    ..Default::default()
+                },
+                ProgramTurnCalls {
+                    program: Some("Codex".into()),
+                    provider_id: Some("plan".into()),
+                    turns: 2,
+                    reported_calls: 3,
+                    input_tokens: Some(3000),
+                    output_tokens: Some(42),
+                    cache_read_tokens: Some(1700),
+                    cache_write_tokens: None,
+                },
+            ]
+        );
+        assert!(
+            storage
+                .list_program_turn_calls(Vec::new())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Neither read behind a list of model calls walks a session's events:
+    /// the calls are read from what is kept beside their events, and the
+    /// turns an installed program ran are reached by session and kind.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_of_model_calls_reads_no_event_it_does_not_show() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let plan = |sql: String, sessions: usize| {
+            let storage = &storage;
+            async move {
+                storage
+                    .with_conn(move |conn| {
+                        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                        let session = uuid::Uuid::new_v4().to_string();
+                        stmt.query_map(
+                            rusqlite::params_from_iter(std::iter::repeat_n(session, sessions)),
+                            |row| row.get::<_, String>(3),
+                        )?
+                        .collect::<rusqlite::Result<Vec<String>>>()
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let programs = plan(super::program_turn_calls_sql(3), 3).await;
+        let events: Vec<&String> = programs
+            .iter()
+            .filter(|step| step.contains("audit_events"))
+            .collect();
+        assert!(!events.is_empty(), "{programs:?}");
+        for step in events {
+            assert!(
+                step.contains("idx_audit_events_session_kind (session_id=? AND event_kind=?)"),
+                "{programs:?}"
+            );
+        }
+        // The one scan is of the turns found, never of a table.
+        for step in &programs {
+            assert!(
+                step == "SCAN ran" || !step.starts_with("SCAN"),
+                "{programs:?}"
+            );
+        }
+
+        let calls = plan(
+            format!(
+                "SELECT {} FROM model_calls WHERE session_id IN (?, ?) \
+                 ORDER BY ended_at DESC, rowid DESC LIMIT 100",
+                super::MODEL_CALL_COLUMNS
+            ),
+            2,
+        )
+        .await;
+        for step in &calls {
+            assert!(!step.contains("audit_events"), "{calls:?}");
+            assert!(!step.starts_with("SCAN"), "{calls:?}");
+        }
     }
 }

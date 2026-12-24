@@ -348,23 +348,27 @@ async fn the_model_calls_route_lists_a_sessions_calls_and_those_of_no_session() 
         entity_id: id.into(),
         event_kind: "completion".into(),
         summary: format!("completion {id}"),
-        metadata: serde_json::json!({
-            "model": "fixture-model",
-            "purpose": purpose,
-            "outcome": "finished",
-            "input_tokens": 100,
-            "output_tokens": 10,
-            "content": "what the call returned",
-            "prompt_cache": { "verdict": "served", "read_tokens": 80, "written_tokens": 20 },
-        }),
+        metadata: serde_json::json!({ "purpose": purpose, "content": "what the call returned" }),
     };
-    for new in [
-        completion("c1", Some(conversation.id), "reply"),
-        completion("c2", Some(delegated.id), "reply"),
-        completion("c3", Some(conversation.id), "conversation_summary"),
-        completion("c4", None, "schedule_check"),
+    let call = |purpose: &str| swage_storage::NewModelCall {
+        purpose: Some(purpose.into()),
+        input_tokens: Some(100),
+        output_tokens: Some(10),
+        cache_read_tokens: Some(80),
+        cache_write_tokens: Some(20),
+        cache_verdict: Some(swage_protocol::hosting::PromptCacheVerdict::Served),
+        ..swage_storage::fixtures::new_model_call("fixture-model", "finished")
+    };
+    for (id, session, purpose) in [
+        ("c1", Some(conversation.id), "reply"),
+        ("c2", Some(delegated.id), "reply"),
+        ("c3", Some(conversation.id), "conversation_summary"),
+        ("c4", None, "schedule_check"),
     ] {
-        storage.create_audit_event(new).await.unwrap();
+        storage
+            .record_model_call(completion(id, session, purpose), call(purpose), Vec::new())
+            .await
+            .unwrap();
     }
     let get = |uri: String| {
         let router = router.clone();
@@ -412,6 +416,7 @@ async fn the_model_calls_route_lists_a_sessions_calls_and_those_of_no_session() 
     assert_eq!(caused["sessions"][0]["id"], conversation.id.to_string());
     assert_eq!(caused["sessions"][1]["id"], delegated.id.to_string());
     assert_eq!(caused["sessions"][1]["origin"]["kind"], "delegation");
+    assert_eq!(caused["program_turns"], serde_json::json!([]));
 
     let resp = get("/api/operator/model-calls".into()).await;
     assert_eq!(resp.status(), StatusCode::OK);

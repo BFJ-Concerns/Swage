@@ -641,6 +641,8 @@ pub(crate) struct InMemoryDb {
     history_compacted: HashSet<Uuid>,
     pub(crate) approvals: HashMap<Uuid, ApprovalRequest>,
     pub(crate) audit_events: Vec<swage_storage::AuditEvent>,
+    /// What a list of model calls shows of each call recorded.
+    pub(crate) model_calls: Vec<swage_storage::ModelCallRecord>,
     pub(crate) skill_switches:
         std::collections::BTreeMap<String, swage_storage::model::SkillSwitchRecord>,
     pub(crate) prompt_cache_observations: Vec<swage_storage::PromptCacheObservation>,
@@ -4924,59 +4926,47 @@ impl swage_storage::store::AuditStore for MockStorage {
         Ok(events)
     }
 
+    async fn record_model_call(
+        &self,
+        completion: swage_storage::NewAuditEvent,
+        call: swage_storage::NewModelCall,
+        beside: Vec<swage_storage::NewAuditEvent>,
+    ) -> Result<(), StorageError> {
+        let events = std::iter::once(completion).chain(beside).collect();
+        let recorded = self.create_audit_events(events).await?;
+        let completion = &recorded[0];
+        self.db
+            .lock()
+            .await
+            .model_calls
+            .push(swage_storage::ModelCallRecord {
+                id: completion.id.clone(),
+                ended_at: completion.created_at,
+                session_id: completion.session_id,
+                call,
+            });
+        Ok(())
+    }
+
     async fn list_model_calls(
         &self,
         filter: swage_storage::ModelCallFilter,
     ) -> Result<swage_storage::ModelCallPage, StorageError> {
-        let count = |metadata: &serde_json::Value, pointer: &str| {
-            metadata
-                .pointer(pointer)
-                .and_then(serde_json::Value::as_u64)
-        };
-        let text = |metadata: &serde_json::Value, pointer: &str| {
-            metadata
-                .pointer(pointer)
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        };
         let mut calls: Vec<swage_storage::ModelCallRecord> = self
             .db
             .lock()
             .await
-            .audit_events
+            .model_calls
             .iter()
-            .filter(|event| event.event_kind == "completion")
-            .filter(|event| match (&filter.sessions, event.session_id) {
+            .filter(|call| match (&filter.sessions, call.session_id) {
                 (Some(sessions), Some(session)) => sessions.contains(&session),
                 (None, None) => true,
                 _ => false,
             })
-            .map(|event| swage_storage::ModelCallRecord {
-                id: event.id.clone(),
-                ended_at: event.created_at,
-                session_id: event.session_id,
-                turn_id: text(&event.metadata, "/turn_id").and_then(|id| id.parse().ok()),
-                purpose: text(&event.metadata, "/purpose"),
-                model: text(&event.metadata, "/model").unwrap_or_default(),
-                outcome: text(&event.metadata, "/outcome").unwrap_or_default(),
-                input_tokens: count(&event.metadata, "/input_tokens"),
-                output_tokens: count(&event.metadata, "/output_tokens"),
-                cache_read_tokens: count(&event.metadata, "/prompt_cache/read_tokens"),
-                cache_write_tokens: count(&event.metadata, "/prompt_cache/written_tokens"),
-                cache_write_long_tokens: count(
-                    &event.metadata,
-                    "/prompt_cache/written_for_longer_tokens",
-                ),
-                cache_verdict: text(&event.metadata, "/prompt_cache/verdict"),
-                cost_usd: event
-                    .metadata
-                    .get("cost_usd")
-                    .and_then(serde_json::Value::as_f64),
-                duration_ms: count(&event.metadata, "/duration_ms"),
-            })
+            .cloned()
             .collect();
-        let sum = |of: fn(&swage_storage::ModelCallRecord) -> Option<u64>| -> u64 {
-            calls.iter().filter_map(of).sum()
+        let sum = |of: fn(&swage_storage::NewModelCall) -> Option<u64>| -> u64 {
+            calls.iter().filter_map(|recorded| of(&recorded.call)).sum()
         };
         let totals = swage_storage::ModelCallTotals {
             calls: calls.len() as u64,
@@ -4994,6 +4984,78 @@ impl swage_storage::store::AuditStore for MockStorage {
         }
         calls.truncate(filter.limit);
         Ok(swage_storage::ModelCallPage { calls, totals })
+    }
+
+    async fn list_program_turn_calls(
+        &self,
+        sessions: Vec<Uuid>,
+    ) -> Result<Vec<swage_storage::ProgramTurnCalls>, StorageError> {
+        let db = self.db.lock().await;
+        let text = |event: &swage_storage::AuditEvent, key: &str| {
+            event.metadata[key].as_str().map(str::to_owned)
+        };
+        // Each turn once, under the program and provider its event names.
+        let mut ran = std::collections::BTreeMap::new();
+        for event in db.audit_events.iter().filter(|event| {
+            event.event_kind == swage_storage::INSTALLED_PROGRAM_TURN_EVENT
+                && event
+                    .session_id
+                    .is_some_and(|session| sessions.contains(&session))
+        }) {
+            ran.entry(event.entity_id.clone())
+                .or_insert((text(event, "program"), text(event, "provider_id")));
+        }
+        let mut listed: Vec<swage_storage::ProgramTurnCalls> = Vec::new();
+        let add = |total: &mut Option<u64>, more: Option<u64>| {
+            if let Some(more) = more {
+                *total = Some(total.unwrap_or(0) + more);
+            }
+        };
+        for (turn_id, (program, provider_id)) in ran {
+            let position = listed
+                .iter()
+                .position(|turns| turns.program == program && turns.provider_id == provider_id)
+                .unwrap_or_else(|| {
+                    listed.push(swage_storage::ProgramTurnCalls {
+                        program,
+                        provider_id,
+                        ..Default::default()
+                    });
+                    listed.len() - 1
+                });
+            let turns = &mut listed[position];
+            turns.turns += 1;
+            let turn_id = turn_id.parse::<Uuid>().ok();
+            if let Some(turn) = turn_id.and_then(|id| db.turns.get(&id)) {
+                add(
+                    &mut turns.input_tokens,
+                    turn.input_tokens
+                        .and_then(|count| u64::try_from(count).ok()),
+                );
+                add(
+                    &mut turns.output_tokens,
+                    turn.output_tokens
+                        .and_then(|count| u64::try_from(count).ok()),
+                );
+            }
+            for reported in db
+                .prompt_cache_observations
+                .iter()
+                .filter(|reported| turn_id.is_some() && reported.turn_id == turn_id)
+            {
+                turns.reported_calls += 1;
+                add(
+                    &mut turns.cache_read_tokens,
+                    reported.cache_read_tokens.map(u64::from),
+                );
+                add(
+                    &mut turns.cache_write_tokens,
+                    reported.cache_write_tokens.map(u64::from),
+                );
+            }
+        }
+        listed.sort_by(|a, b| (&a.program, &a.provider_id).cmp(&(&b.program, &b.provider_id)));
+        Ok(listed)
     }
 
     async fn record_prompt_cache_observation(

@@ -18,17 +18,31 @@
 //! run's wake check under the session that dispatched the run, a
 //! schedule's check under the conversation the schedule returns to.
 //!
-//! The list holds none of what a call was sent or returned. Each entry
-//! names its `completion` event, where that is kept.
+//! The list holds none of what a call was sent or returned, and is read
+//! without it: what it shows of a call is recorded beside the call's
+//! `completion` event as the call ends, and each entry names that event,
+//! where the rest is kept. So a list opens as quickly on calls that were
+//! sent a great deal as on calls that were sent little, and nothing else
+//! waits on the store while it does.
+//!
+//! A turn that runs in a program installed on the gateway's machine (Codex,
+//! Antigravity, Claude Code) makes model calls the gateway never sees: the
+//! program sends its own requests. Each such turn is recorded as it starts
+//! ([`record_installed_program_turn`]), and a list covering one says so,
+//! with what the program reported of its calls, rather than pass for the
+//! whole of what the session caused.
 
 use swage_core::GatewayError;
 use swage_protocol::client::runtime_settings::CachedInput;
 use swage_protocol::hosting::{
     ModelCallCursor, ModelCallListResponse, ModelCallPurpose, ModelCallQuery, ModelCallSession,
-    ModelCallTotals, ModelCallView, PromptCacheVerdict,
+    ModelCallTotals, ModelCallView, ProgramTurnCalls,
 };
 use swage_provider::attribution::MadeFor;
-use swage_storage::{AuditCursor, ModelCallFilter, ModelCallRecord};
+use swage_storage::{
+    AuditCursor, INSTALLED_PROGRAM_TURN_EVENT, ModelCallFilter, ModelCallRecord, NewAuditEvent,
+    NewModelCall,
+};
 use uuid::Uuid;
 
 use crate::state::AppState;
@@ -64,6 +78,41 @@ pub(crate) async fn outside_a_session(
         None => None,
     };
     MadeFor::outside_a_session(purpose, stored)
+}
+
+/// Record that a turn is about to run in `program`, an installed program
+/// configured as the provider `provider_id`, whose model calls the gateway
+/// will not see. The record is reconstructive: a failed write is logged and
+/// the turn runs.
+pub(crate) async fn record_installed_program_turn(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    program: &str,
+    provider_id: Option<&str>,
+) {
+    let recorded = state
+        .storage
+        .create_audit_event(NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: Some(session_id),
+            entity_kind: "turn".into(),
+            entity_id: turn_id.to_string(),
+            event_kind: INSTALLED_PROGRAM_TURN_EVENT.into(),
+            summary: format!(
+                "The turn runs in {program}, which sends its own requests to its model: the gateway records no model call of it"
+            ),
+            metadata: serde_json::json!({ "program": program, "provider_id": provider_id }),
+        })
+        .await;
+    if let Err(error) = recorded {
+        tracing::warn!(
+            %session_id,
+            %turn_id,
+            %error,
+            "a turn in an installed program is not recorded as one: a list of the session's model calls will not say its calls are missing"
+        );
+    }
 }
 
 /// One page of the model calls `query` asks for: those a session caused, or
@@ -105,12 +154,17 @@ pub async fn list(
         }
         None => None,
     };
+    let session_ids: Option<Vec<Uuid>> = sessions
+        .as_ref()
+        .map(|sessions| sessions.iter().map(|session| session.id).collect());
+    let program_turns = state
+        .storage
+        .list_program_turn_calls(session_ids.clone().unwrap_or_default())
+        .await?;
     let page = state
         .storage
         .list_model_calls(ModelCallFilter {
-            sessions: sessions
-                .as_ref()
-                .map(|sessions| sessions.iter().map(|session| session.id).collect()),
+            sessions: session_ids,
             before,
             limit,
         })
@@ -146,16 +200,30 @@ pub async fn list(
             cache_read_tokens: page.totals.cache_read_tokens,
             cache_write_tokens: page.totals.cache_write_tokens,
         },
+        program_turns: program_turns
+            .into_iter()
+            .map(|turns| ProgramTurnCalls {
+                program: turns.program,
+                provider_id: turns.provider_id,
+                turns: turns.turns,
+                reported_calls: turns.reported_calls,
+                input_tokens: turns.input_tokens,
+                output_tokens: turns.output_tokens,
+                cache_read_tokens: turns.cache_read_tokens,
+                cache_write_tokens: turns.cache_write_tokens,
+            })
+            .collect(),
         next_cursor,
     })
 }
 
-fn view(call: ModelCallRecord, pricing: &swage_config::PricingConfig) -> ModelCallView {
-    let cost_microcents = cost_microcents(&call, pricing);
+fn view(recorded: ModelCallRecord, pricing: &swage_config::PricingConfig) -> ModelCallView {
+    let cost_microcents = cost_microcents(&recorded.call, pricing);
+    let call = recorded.call;
     ModelCallView {
-        id: call.id,
-        ended_at: call.ended_at,
-        session_id: call.session_id,
+        id: recorded.id,
+        ended_at: recorded.ended_at,
+        session_id: recorded.session_id,
         turn_id: call.turn_id,
         purpose: call.purpose.as_deref().and_then(ModelCallPurpose::named),
         model: call.model,
@@ -164,9 +232,7 @@ fn view(call: ModelCallRecord, pricing: &swage_config::PricingConfig) -> ModelCa
         output_tokens: call.output_tokens,
         cache_read_tokens: call.cache_read_tokens,
         cache_write_tokens: call.cache_write_tokens,
-        cache_verdict: call.cache_verdict.and_then(|verdict| {
-            serde_json::from_value::<PromptCacheVerdict>(serde_json::Value::String(verdict)).ok()
-        }),
+        cache_verdict: call.cache_verdict,
         cost_microcents,
         duration_ms: call.duration_ms,
     }
@@ -176,7 +242,7 @@ fn view(call: ModelCallRecord, pricing: &swage_config::PricingConfig) -> ModelCa
 /// its tokens at the model's configured prices, cached input at its cached
 /// rates. `None` where the provider reported no usage or the model has no
 /// price.
-fn cost_microcents(call: &ModelCallRecord, pricing: &swage_config::PricingConfig) -> Option<i64> {
+fn cost_microcents(call: &NewModelCall, pricing: &swage_config::PricingConfig) -> Option<i64> {
     if let Some(reported) = call
         .cost_usd
         .filter(|cost| cost.is_finite() && *cost >= 0.0)
@@ -203,8 +269,9 @@ fn cost_microcents(call: &ModelCallRecord, pricing: &swage_config::PricingConfig
 mod tests {
     use std::sync::Arc;
 
+    use swage_protocol::hosting::PromptCacheVerdict;
     use swage_storage::{
-        AuditStore, NewAuditEvent, NewSession, SessionOrigin, SessionStore, SqliteStorage,
+        AuditStore, NewSession, PromptCacheObservation, SessionOrigin, SessionStore, SqliteStorage,
         TopicStore,
     };
 
@@ -245,24 +312,40 @@ mod tests {
             .id
     }
 
-    async fn record(
-        storage: &SqliteStorage,
-        id: &str,
-        session: Option<Uuid>,
-        metadata: serde_json::Value,
-    ) {
+    /// A call as the recorder keeps it beside its `completion` event.
+    fn call(model: &str, purpose: Option<&str>, outcome: &str) -> NewModelCall {
+        NewModelCall {
+            purpose: purpose.map(str::to_owned),
+            ..swage_storage::fixtures::new_model_call(model, outcome)
+        }
+    }
+
+    /// The same call, with the tokens its provider reported.
+    fn sized(input: u64, output: u64, call: NewModelCall) -> NewModelCall {
+        NewModelCall {
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            ..call
+        }
+    }
+
+    async fn record(storage: &SqliteStorage, id: &str, session: Option<Uuid>, call: NewModelCall) {
         storage
-            .create_audit_event(NewAuditEvent {
-                id: id.into(),
-                session_id: session,
-                entity_kind: "completion".into(),
-                entity_id: id.into(),
-                event_kind: "completion".into(),
-                summary: format!("completion {id}"),
-                metadata,
-            })
+            .record_model_call(
+                NewAuditEvent {
+                    id: id.into(),
+                    session_id: session,
+                    entity_kind: "completion".into(),
+                    entity_id: id.into(),
+                    event_kind: "completion".into(),
+                    summary: format!("completion {id}"),
+                    metadata: serde_json::json!({}),
+                },
+                call,
+                Vec::new(),
+            )
             .await
-            .expect("completion event");
+            .expect("model call");
     }
 
     fn of_session(session_id: Uuid) -> ModelCallQuery {
@@ -300,44 +383,39 @@ mod tests {
             &storage,
             "reply",
             Some(conversation),
-            serde_json::json!({
-                "model": "priced-model", "purpose": "reply", "outcome": "finished",
-                "input_tokens": 100, "output_tokens": 10,
-            }),
+            sized(100, 10, call("priced-model", Some("reply"), "finished")),
         )
         .await;
         record(
             &storage,
             "judge",
             Some(conversation),
-            serde_json::json!({
-                "model": "priced-model", "purpose": "judge", "outcome": "finished",
-                "input_tokens": 20, "output_tokens": 2,
-            }),
+            sized(20, 2, call("priced-model", Some("judge"), "finished")),
         )
         .await;
         record(
             &storage,
             "delegated-reply",
             Some(delegated),
-            serde_json::json!({
-                "model": "priced-model", "purpose": "reply", "outcome": "asked for tools",
-                "input_tokens": 50, "output_tokens": 5,
-            }),
+            sized(
+                50,
+                5,
+                call("priced-model", Some("reply"), "asked for tools"),
+            ),
         )
         .await;
         record(
             &storage,
             "memory-reply",
             Some(memory_pass),
-            serde_json::json!({ "model": "priced-model", "purpose": "reply", "outcome": "failed" }),
+            call("priced-model", Some("reply"), "failed"),
         )
         .await;
         record(
             &storage,
             "strangers",
             Some(stranger),
-            serde_json::json!({ "model": "priced-model", "purpose": "reply", "outcome": "finished" }),
+            call("priced-model", Some("reply"), "finished"),
         )
         .await;
 
@@ -387,14 +465,14 @@ mod tests {
             &storage,
             "reply",
             Some(conversation),
-            serde_json::json!({ "model": "m", "purpose": "reply", "outcome": "finished" }),
+            call("m", Some("reply"), "finished"),
         )
         .await;
         record(
             &storage,
             "schedule-check",
             None,
-            serde_json::json!({ "model": "m", "purpose": "schedule_check", "outcome": "finished" }),
+            call("m", Some("schedule_check"), "finished"),
         )
         .await;
 
@@ -421,38 +499,36 @@ mod tests {
             &storage,
             "reported",
             Some(conversation),
-            serde_json::json!({
-                "model": "priced-model", "outcome": "finished",
-                "input_tokens": 1_000_000, "output_tokens": 0, "cost_usd": 0.5,
-            }),
+            NewModelCall {
+                cost_usd: Some(0.5),
+                ..sized(1_000_000, 0, call("priced-model", None, "finished"))
+            },
         )
         .await;
         record(
             &storage,
             "cached",
             Some(conversation),
-            serde_json::json!({
-                "model": "priced-model", "outcome": "finished",
-                "input_tokens": 1_000_000, "output_tokens": 500_000,
-                "prompt_cache": { "verdict": "served", "read_tokens": 900_000, "written_tokens": 0 },
-            }),
+            NewModelCall {
+                cache_read_tokens: Some(900_000),
+                cache_write_tokens: Some(0),
+                cache_verdict: Some(PromptCacheVerdict::Served),
+                ..sized(1_000_000, 500_000, call("priced-model", None, "finished"))
+            },
         )
         .await;
         record(
             &storage,
             "unpriced",
             Some(conversation),
-            serde_json::json!({
-                "model": "no-price", "outcome": "finished",
-                "input_tokens": 10, "output_tokens": 1,
-            }),
+            sized(10, 1, call("no-price", None, "finished")),
         )
         .await;
         record(
             &storage,
             "unreported",
             Some(conversation),
-            serde_json::json!({ "model": "priced-model", "outcome": "failed" }),
+            call("priced-model", None, "failed"),
         )
         .await;
 
@@ -490,7 +566,7 @@ mod tests {
                 &storage,
                 id,
                 Some(conversation),
-                serde_json::json!({ "model": "m", "outcome": "finished" }),
+                call("m", None, "finished"),
             )
             .await;
         }
@@ -543,6 +619,80 @@ mod tests {
                 Err(GatewayError::ValidationError(_))
             ));
         }
+    }
+
+    /// A turn that ran in an installed program made calls the gateway never
+    /// saw. The list of a session that set such a turn going says so, with
+    /// what the program reported, and lists none of them as calls.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_in_an_installed_program_is_named_with_what_the_program_reported() {
+        let (state, storage, topic) = state().await;
+        let conversation = open(&storage, topic, SessionOrigin::Direct).await;
+        let delegated = open(
+            &storage,
+            topic,
+            SessionOrigin::Delegation {
+                parent_session_id: conversation,
+            },
+        )
+        .await;
+        let turn = Uuid::new_v4();
+        record_installed_program_turn(&state, delegated, turn, "Codex", Some("codex-plan")).await;
+        for cache_read in [Some(700), None] {
+            storage
+                .record_prompt_cache_observation(PromptCacheObservation {
+                    call_id: Uuid::new_v4(),
+                    observed_at: chrono::Utc::now(),
+                    provider_id: "codex-plan".into(),
+                    model: "program-model".into(),
+                    session_id: Some(delegated),
+                    turn_id: Some(turn),
+                    input_tokens: Some(1000),
+                    cache_read_tokens: cache_read,
+                    cache_write_tokens: None,
+                    cache_write_long_tokens: None,
+                    verdict: PromptCacheVerdict::Unreported,
+                    changed_at: None,
+                    wait_ms: None,
+                    expected_tokens: None,
+                    stated_lifetime_seconds: None,
+                })
+                .await
+                .expect("observation");
+        }
+
+        let listed = list(&state, of_session(conversation)).await.expect("list");
+
+        assert!(listed.calls.is_empty());
+        assert_eq!(listed.totals.calls, 0);
+        assert_eq!(
+            listed.program_turns,
+            [ProgramTurnCalls {
+                program: Some("Codex".into()),
+                provider_id: Some("codex-plan".into()),
+                turns: 1,
+                reported_calls: 2,
+                input_tokens: None,
+                output_tokens: None,
+                cache_read_tokens: Some(700),
+                cache_write_tokens: None,
+            }]
+        );
+        let events = storage
+            .list_audit_events_by_session(delegated)
+            .await
+            .expect("events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].entity_kind, "turn");
+        assert_eq!(events[0].entity_id, turn.to_string());
+        assert!(events[0].summary.contains("Codex"));
+
+        // A session whose turns the gateway called for names no program.
+        let other = open(&storage, topic, SessionOrigin::Direct).await;
+        let of_other = list(&state, of_session(other)).await.expect("list");
+        assert!(of_other.program_turns.is_empty());
+        let of_none = list(&state, ModelCallQuery::default()).await.expect("list");
+        assert!(of_none.program_turns.is_empty());
     }
 
     /// A call made outside any session names the session that caused it

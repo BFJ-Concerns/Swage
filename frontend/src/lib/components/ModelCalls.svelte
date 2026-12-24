@@ -2,20 +2,23 @@
   The model calls a session caused, read from the local audit trail: the
   session's own and those of the agents, workflow runs and memory passes it
   set going, each with what it was for. With no session named, the calls
-  that belong to none. Nothing here can be changed.
+  that belong to none. Where a turn among them ran in an installed program,
+  which sends its own requests, the page says its calls are missing and what
+  the program reported of them. Nothing here can be changed.
 -->
 <script lang="ts">
   import { untrack } from "svelte";
   import { conversationPath, modelCallsPath } from "../router";
   import { momentWords } from "../schedule-words";
   import { originLabel } from "../session-origin-label";
-  import { cachedInputWords, cacheVerdictWords, costWords, purposeWords, tokenCount } from "../model-call-words";
+  import { cachedInputWords, cacheVerdictWords, costWords, programTurnsWords, purposeWords, tokenCount } from "../model-call-words";
   import { fetchAuditEvents, fetchModelCalls } from "../api/operator";
   import { ApiError } from "../api/error";
   import type { ModelCallCursor } from "../protocol/ModelCallCursor";
   import type { ModelCallSession } from "../protocol/ModelCallSession";
   import type { ModelCallTotals } from "../protocol/ModelCallTotals";
   import type { ModelCallView } from "../protocol/ModelCallView";
+  import type { ProgramTurnCalls } from "../protocol/ProgramTurnCalls";
 
   let { sessionId = null, onNavigate }: {
     // The session whose calls the address asks for; null asks for the calls
@@ -33,6 +36,9 @@
   let calls = $state<ModelCallView[]>([]);
   let sessions = $state<ModelCallSession[]>([]);
   let totals = $state<ModelCallTotals | null>(null);
+  // Turns among those sessions whose calls no list holds: they ran in an
+  // installed program, which sends its own requests.
+  let programTurns = $state<ProgramTurnCalls[]>([]);
   let nextCursor = $state<ModelCallCursor | null>(null);
   let errorMessage = $state<string | null>(null);
   let loaded = $state(false);
@@ -62,12 +68,14 @@
       calls = page.calls;
       sessions = page.sessions;
       totals = page.totals;
+      programTurns = page.program_turns;
       nextCursor = page.next_cursor ?? null;
     } catch (error) {
       if (request !== asked) return;
       calls = [];
       sessions = [];
       totals = null;
+      programTurns = [];
       nextCursor = null;
       errorMessage = failureWords(error);
     } finally {
@@ -84,6 +92,7 @@
       if (request !== asked) return;
       calls = [...calls, ...page.calls];
       totals = page.totals;
+      programTurns = page.program_turns;
       nextCursor = page.next_cursor ?? null;
     } catch (error) {
       if (request !== asked) return;
@@ -165,8 +174,24 @@
         <span>Calls that belong to no session</span>
       {/if}
     </p>
+    {#if programTurns.length > 0}
+      <div class="not-listed" role="note" aria-label="Model calls this list cannot show">
+        {#each programTurns as turns (`${turns.program ?? ""}/${turns.provider_id ?? ""}`)}
+          {@const words = programTurnsWords(turns)}
+          <p>{words.missing} {words.reported}</p>
+        {/each}
+      </div>
+    {/if}
     {#if calls.length === 0}
-      <p class="quiet">{scope ? "This session has caused no model call." : "No model call belongs to no session."}</p>
+      <p class="quiet">
+        {#if !scope}
+          No model call belongs to no session.
+        {:else if programTurns.length > 0}
+          Swage made no model call of its own for this session.
+        {:else}
+          This session has caused no model call.
+        {/if}
+      </p>
     {:else}
       <p class="totals" aria-label="What the calls came to">
         <span>{tokenCount(totals.calls)} {totals.calls === 1 ? "call" : "calls"}</span>
@@ -311,6 +336,19 @@
     padding-top: var(--space-1);
     color: var(--ink-mute);
     font-variant-numeric: tabular-nums;
+  }
+
+  .not-listed {
+    max-width: var(--measure);
+    margin-top: var(--space-3);
+    padding: var(--space-2) var(--space-3);
+    border-left: 2px solid var(--ink-faint);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+  }
+
+  .not-listed p + p {
+    margin-top: var(--space-2);
   }
 
   .calls-table {

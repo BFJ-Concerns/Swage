@@ -52,6 +52,7 @@ describe("ActivityRecord", () => {
     vi.mocked(fetchModelCalls).mockResolvedValue({
       calls: [], sessions: [{ id: "session-1", agent_id: "assistant", origin: { kind: "direct" } }],
       totals: { calls: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+      program_turns: [],
       next_cursor: null,
     });
     component = mount(ActivityRecord, { target: document.body, props: { modelCalls: { sessionId: "session-1" } } });

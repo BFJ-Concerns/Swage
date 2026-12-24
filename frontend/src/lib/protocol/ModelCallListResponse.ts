@@ -3,6 +3,7 @@ import type { ModelCallCursor } from "./ModelCallCursor";
 import type { ModelCallSession } from "./ModelCallSession";
 import type { ModelCallTotals } from "./ModelCallTotals";
 import type { ModelCallView } from "./ModelCallView";
+import type { ProgramTurnCalls } from "./ProgramTurnCalls";
 
 /**
  * A page of the model calls a session caused, or of those that belong to
@@ -19,6 +20,13 @@ sessions: Array<ModelCallSession>,
  * Every call the request covers, on this page or not.
  */
 totals: ModelCallTotals,
+/**
+ * The turns of those sessions that ran in an installed program, by
+ * program, whose model calls are not among `calls` or in `totals`
+ * because the gateway never saw them. Empty where no such turn is
+ * among them, and for the calls of no session.
+ */
+program_turns: Array<ProgramTurnCalls>,
 /**
  * Names the page after this one; absent when this page ends the list.
  */

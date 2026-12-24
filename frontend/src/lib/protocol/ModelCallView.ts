@@ -3,7 +3,8 @@ import type { ModelCallPurpose } from "./ModelCallPurpose";
 import type { PromptCacheVerdict } from "./PromptCacheVerdict";
 
 /**
- * One model call, as its `completion` event in the audit record tells it.
+ * One model call the gateway made, as it was recorded beside the call's
+ * `completion` event in the audit record.
  */
 export type ModelCallView = {
 /**

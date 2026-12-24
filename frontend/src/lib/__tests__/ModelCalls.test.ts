@@ -39,6 +39,7 @@ function page(overrides: Partial<ModelCallListResponse> = {}): ModelCallListResp
     calls: [call()],
     sessions: [{ id: SESSION, agent_id: "assistant", origin: { kind: "direct" } }],
     totals: { calls: 1, input_tokens: 2000, output_tokens: 40, cache_read_tokens: 1800, cache_write_tokens: 150 },
+    program_turns: [],
     next_cursor: null,
     ...overrides,
   };
@@ -106,6 +107,43 @@ describe("ModelCalls", () => {
     expect(fetchModelCalls).toHaveBeenCalledExactlyOnceWith({ sessionId: undefined, limit: 100 });
     expect(cells(rows()[0]).slice(1, 3)).toEqual(["No session", "Schedule's check before a run"]);
     expect(document.body.textContent).toContain("Calls that belong to no session");
+  });
+
+  it("says which turns' calls it cannot list, and what their program reported of them", async () => {
+    vi.mocked(fetchModelCalls).mockResolvedValue(page({
+      program_turns: [{
+        program: "Codex", provider_id: "codex", turns: 2, reported_calls: 7, input_tokens: 52000, output_tokens: 900,
+        cache_read_tokens: 48000, cache_write_tokens: null,
+      }],
+    }));
+    component = mount(ModelCalls, { target: document.body, props: { sessionId: SESSION } });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    const note = document.querySelector('[role="note"][aria-label="Model calls this list cannot show"]');
+    const said = note?.textContent?.replace(/\s+/g, " ").trim();
+    expect(said).toContain("2 turns here ran in Codex");
+    expect(said).toContain("not in this list or its totals");
+    expect(said).toContain("Codex reported 7 calls of its own: 52,000 tokens in, 900 out, 48,000 read from cache.");
+  });
+
+  it("does not say a session caused no model call where its turns ran in an installed program", async () => {
+    vi.mocked(fetchModelCalls).mockResolvedValue(page({
+      calls: [],
+      totals: { calls: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+      program_turns: [{
+        program: "Claude Code", provider_id: "claude-plan", turns: 1, reported_calls: 0, input_tokens: null,
+        output_tokens: null, cache_read_tokens: null, cache_write_tokens: null,
+      }],
+    }));
+    component = mount(ModelCalls, { target: document.body, props: { sessionId: SESSION } });
+    await vi.waitFor(() => expect(document.querySelector('[role="note"]')).not.toBeNull());
+
+    const said = document.body.textContent?.replace(/\s+/g, " ") ?? "";
+    expect(said).toContain("1 turn here ran in Claude Code");
+    expect(said).toContain("Claude Code reported none of the calls it made.");
+    expect(said).toContain("Swage made no model call of its own for this session.");
+    expect(said).not.toContain("This session has caused no model call.");
+    expect(document.querySelector("table")).toBeNull();
   });
 
   it("reads older calls from where the page ended", async () => {
