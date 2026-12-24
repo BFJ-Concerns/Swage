@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::{get_script, list_scripts, update_script};
 
+use crate::config_change::RouteCaller;
 use crate::error::{Json, Path};
 use crate::state::AppState;
 use crate::workflow::start::{source_hash, start_saved_run};
@@ -21,7 +22,7 @@ async fn shipped_research_sweep_can_be_read_and_started_but_not_updated() {
     let (state, storage) = workflow_test_state();
     let topic = storage.general_scope().await.expect("topic");
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
-    let Json(list) = list_scripts(State(state.clone()), Path(topic.id))
+    let Json(list) = list_scripts(State(state.clone()), RouteCaller::default(), Path(topic.id))
         .await
         .expect("workflow list");
     let listed = list
@@ -30,15 +31,20 @@ async fn shipped_research_sweep_can_be_read_and_started_but_not_updated() {
         .find(|script| script.name == "research-sweep")
         .expect("research sweep");
 
-    let Json(read) = get_script(State(state.clone()), Path(listed.id))
-        .await
-        .expect("read shipped workflow");
+    let Json(read) = get_script(
+        State(state.clone()),
+        RouteCaller::default(),
+        Path(listed.id),
+    )
+    .await
+    .expect("read shipped workflow");
     assert_eq!(read.script.id, listed.id);
     assert_eq!(read.script.carrying_skill.as_deref(), Some("research"));
     assert_eq!(read.source, research_sweep_source());
 
     let update_error = update_script(
         State(state.clone()),
+        RouteCaller::default(),
         Path(listed.id),
         Json(UpdateWorkflowScriptRequest {
             description: Some("changed".into()),
@@ -86,6 +92,7 @@ async fn updating_an_absent_workflow_script_returns_not_found() {
 
     let error = update_script(
         State(state),
+        RouteCaller::default(),
         Path(missing),
         Json(UpdateWorkflowScriptRequest {
             description: Some("still absent".into()),
@@ -135,7 +142,7 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
     let topic = storage.general_scope().await.expect("topic");
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
     state.skill_switches.switch_on_unrecorded(&["assembly"]);
-    let Json(list) = list_scripts(State(state.clone()), Path(topic.id))
+    let Json(list) = list_scripts(State(state.clone()), RouteCaller::default(), Path(topic.id))
         .await
         .expect("workflow list");
     let listed = list
@@ -144,6 +151,7 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
         .find(|script| script.name == "build-verify")
         .expect("shipped carried workflow");
     assert_eq!(listed.carrying_skill.as_deref(), Some("assembly"));
+        RouteCaller::default(),
 
     let update_error = update_script(
         State(state.clone()),
