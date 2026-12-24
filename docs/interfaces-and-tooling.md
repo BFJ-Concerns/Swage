@@ -1409,7 +1409,7 @@ use a Google or Claude model with an API key, add it to a `google` or
 The secret manager resolves `secret://` references and audits successful
 access. Provider request captures and provider-attempt errors use active
 secret values for redaction; this does not promise general log redaction.
-Three backends determine where a secret's value lives:
+Four backends determine where a secret's value lives:
 
 - **Managed** — encrypted at rest in the gateway's own SQLite store. Used by
   the generate-secret path; the create-secret path takes `backend_kind` from
@@ -1421,6 +1421,10 @@ Three backends determine where a secret's value lives:
   value (see above for when that happens). A JSON pointer
   (RFC 6901) can optionally select a single field from a JSON file rather
   than using the whole file's content.
+- **Command** — the secret names a command line, which the gateway runs on
+  its host each time the secret is used and which prints the value. The
+  command finds the secret's id in `SWAGE_LOGIN_ID` and its name in
+  `SWAGE_LOGIN_NAME`.
 
 For managed secrets, startup normally keeps the encryption key in
 `secrets/managed-secret.key` under your data root; `SWAGE_MANAGED_SECRET_KEY`
@@ -1485,8 +1489,102 @@ stored and is refused here.
 
 `POST /api/secrets/{id}/rotate` replaces the `value`, which must be one the
 secret could have been created with. For a secret read from an environment
-variable or a file, give a new `external_reference` or `metadata` instead:
-a `value` is refused.
+variable, a file or a command, give a new `external_reference` or `metadata`
+instead: a `value` is refused. `PUT /api/secrets/{id}/details` changes its
+name and what is kept with it, and `DELETE /api/secrets/{id}` removes it with
+its value.
+
+### Logins
+
+A login is a stored secret you sign in to something else with: a password, a
+token or API key, an SSH key, or the setup key of an app's one-time codes.
+**Settings → Logins** lists every one, with what it is for, which agents may
+use it, how long it is kept and when it was last used. Below them it lists
+what Swage signs in with itself, such as a provider's key. No value is shown
+once it is stored.
+
+Add a login there, or from **Session actions → Add a login** in a
+conversation. For each you can say:
+
+- **What it is for**, and the user name it goes with.
+- **One website**, where it is to be typed on that site and nowhere else.
+  With none, any site or program an agent signs in to can have it.
+- **Who may use it**: any agent as far as its own permissions let it, or only
+  the agents you choose. You can also have an agent ask you before it uses
+  the login, whatever its permissions.
+- **How long it is kept**: until you remove it, to the end of a day, until
+  the conversation is archived or deleted, or until a schedule has made its
+  last run. A login that has reached its end cannot be used from that moment,
+  and is removed within a minute.
+
+Two logins cannot have the same name. Removing a login deletes its value.
+Revoking one keeps the value and stops everything from using it until you
+restore it.
+
+#### When an agent asks for a login
+
+An agent that needs a login it lacks can ask you to store one. A box opens
+over the foot of the conversation, saying what the login is for. What you
+type there goes to your logins and is not part of the conversation: no model
+sees it, and it is not sent to a linked chat app. The agent is then told that
+the login is there, by its name, and goes on. **Don't store it** tells the
+agent no. **Later** puts the box away, and the request waits under Settings →
+Logins too.
+
+If you talk to the agent by voice or from a linked chat app such as Telegram,
+open Swage to enter the login. A password you say or send as a message reaches
+the model and is kept in the conversation.
+
+A login you add in a conversation is given to that conversation's agent alone.
+Open **Who may use it, and for how long** to choose otherwise.
+
+#### Logins in programs
+
+A program an agent runs can ask Swage for a login by name while it runs, so
+that a mail program, a backup script or a command-line tool needs no copy of
+its own:
+
+```sh
+swage-login "work mail"             # the password, token or key, or the code that holds now
+swage-login --username "work mail"  # the user name kept with it
+```
+
+Most programs take a command to fetch a password with. In an `msmtp`
+configuration, for instance, that is `passwordeval swage-login "work mail"`.
+
+`swage-login` works only for a program that belongs to an agent's run on the
+machine Swage runs on, in the sandbox or out of it, whether you are in the
+conversation or a schedule started the run. It gives a login only where the
+agent may use it. Where a login waits for your yes, the agent names it with
+the command, and you are asked before the command starts. A login kept for one
+website is typed there and given to no program. Each fetch is in the audit
+trail and counts as the login's last use. What a program prints has the login
+blanked before the model reads it, except for a one-time code, which is spent
+or out of date within a minute.
+
+A command that a Codex, Claude Code or Antigravity model runs in that
+provider's own sandbox cannot fetch a login, nor can a command on another
+device.
+
+#### Your own password store
+
+Swage encrypts the logins it keeps. To keep them in a password manager
+instead, give the three commands that work it at the foot of Settings →
+Logins, or in `config.toml`. With `pass`:
+
+```toml
+[logins]
+save_command = 'pass insert --multiline --force "swage/$SWAGE_LOGIN_ID"'
+read_command = 'pass show "swage/$SWAGE_LOGIN_ID"'
+remove_command = 'pass rm --force "swage/$SWAGE_LOGIN_ID"'
+```
+
+The gateway runs them with a shell on its host, outside the sandbox. The first
+is given the login on its standard input, and each finds the login's id in
+`SWAGE_LOGIN_ID` and its name in `SWAGE_LOGIN_NAME`. All three are needed, and
+an agent cannot change them. Each has a minute to finish, so a store that asks
+to be unlocked has time to be answered. Logins stored before you set them stay
+in Swage.
 
 ### Where a tool may use a secret
 
@@ -1504,9 +1602,8 @@ field, and otherwise refuses the call, says why and asks nobody:
 
 A site is a scheme, a host and a port: `https://example.org` covers neither
 `http://example.org` nor `https://accounts.example.org`. Keep a password an
-agent signs in with at the `site` scope: store it under **Settings →
-Security → Website passwords**, which takes the website's address and shows
-the reference to give the agent, or through the API:
+agent signs in with at the `site` scope: add it under **Settings → Logins**
+with the website's address under **One website**, or through the API:
 
 ```json
 {
@@ -1524,6 +1621,8 @@ Where typing needs your review, the question names the secret and the
 address of the page, and allowing it covers that secret on that site alone.
 If the page moves to another site before you answer, the secret is not
 entered. Each use and each refusal is in the audit trail with the site.
+For one-time codes (`material_kind` `totp_secret`) the code that holds at that
+moment is typed, and not the setup key.
 
 ### Codex auth store
 
@@ -2291,6 +2390,9 @@ place in another conversation or a workflow run that is waiting. `secret`,
 `remembered_answer` and `recovery_export` manage the stored secrets, the
 remembered answers and the recovery exports; see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
+
+**Logins** — `login` lists the logins the agent may use, without their
+values, and asks you to store one it lacks; see [Logins](#logins).
 
 **Plugins** — `plugin_package` lists the installed plugins with where each
 is enabled and where it places itself in the turn, installs a package from

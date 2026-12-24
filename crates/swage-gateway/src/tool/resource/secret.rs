@@ -1,5 +1,6 @@
 //! The governed secrets the gateway resolves by reference, as the secrets
-//! API lists, stores, rotates, revokes, restores and checks them.
+//! API lists, stores, changes, rotates, revokes, restores, removes and checks
+//! them.
 
 use swage_tool::configuration;
 
@@ -7,7 +8,8 @@ use super::ResourceRoutes;
 
 pub(super) const SECRET: ResourceRoutes = ResourceRoutes {
     resource: configuration::SECRET,
-    about: "Read, store, generate, rotate, revoke, restore or check this installation's secrets: \
+    about: "Read, store, generate, change, rotate, revoke, restore, remove or check this \
+        installation's secrets: \
         the credentials the gateway keeps and hands, by reference, to a provider, a plugin or a \
         tool. No answer from this tool gives you a secret's value: `revealed_value` is always \
         null for you, including where you have just stored, generated or rotated the secret. A \
@@ -15,8 +17,9 @@ pub(super) const SECRET: ResourceRoutes = ResourceRoutes {
         `plugin_package`'s `grant_secret` take, or by its `reference` (`secret://...`), written \
         where the value would go in a parameter of a tool that resolves references. Each reading \
         returns a secret's `id`, its `reference`, its `status`, where its value is kept \
-        (`backend_kind`: `managed`, held by the gateway, or `env` or `file`, read from the \
-        gateway's environment or from a file on its host, which `external_reference` names), \
+        (`backend_kind`: `managed`, held by the gateway, or `env`, `file` or `command`, read \
+        from the gateway's environment, from a file on its host or from what a command prints \
+        there, which `external_reference` names), \
         whose it is (`owner_kind`) and what may use it (`scope_kind` and `scope_id`).\n\n\
         A secret you store is a managed one owned by \"agent\", so give `owner_kind` \"agent\", \
         which only an agent's own call can write. `create_secret` stores the `value` you give, \
@@ -43,7 +46,7 @@ pub(super) const SECRET: ResourceRoutes = ResourceRoutes {
         `rotate_secret` replaces a managed secret's value with the `value` you give, and \
         whatever uses the secret reads the new value from then on. The `value` must suit the \
         secret's kind: with none, an empty one or a malformed one the call is refused and the \
-        stored value stays. Where an `env` or `file` secret is read from is the person's to \
+        stored value stays. Where an `env`, `file` or `command` secret is read from is the person's to \
         change. A secret an agent stored stays an agent's when an agent rotates it. Once the \
         person gives it a value themselves it is theirs: its `owner_kind` becomes `operator`, \
         every grant an agent made of it to a plugin is taken back at the same moment, you can no \

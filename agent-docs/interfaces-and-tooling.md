@@ -1229,6 +1229,7 @@ underneath is current at the next access.
 | Managed | `managed` | Encrypted at rest in the gateway's SQLite store |
 | Environment | `env` | `external_reference` names an environment variable |
 | File | `file` | `external_reference` names a file path; `metadata.json_pointer` (RFC 6901) optionally selects one field of a JSON document |
+| Command | `command` | `external_reference` is a shell command line, run on the gateway's host (`secret/other_store.rs`), whose output less its line ending is the value; `SWAGE_LOGIN_ID` and `SWAGE_LOGIN_NAME` name the secret |
 
 Startup normally creates or reuses `<data-root>/secrets/managed-secret.key`
 for managed-secret encryption; `SWAGE_MANAGED_SECRET_KEY` can supply the key
@@ -1270,12 +1271,13 @@ The request fields (`CreateSecretRequest` in `secret.rs`):
 | `name` | Yes | Human-readable label |
 | `material_kind` | Yes | What the secret is — `"provider_key"` for provider credentials |
 | `owner_kind` | Yes | Who owns it — `"operator"`, `"harness"`, etc. `"agent"` is the gateway's mark on a secret an agent stored, and is refused from anyone else with `validation_error` |
-| `backend_kind` | Yes | `"file"`, `"env"`, or `"managed"` |
+| `backend_kind` | Yes | `"file"`, `"env"`, `"command"` or `"managed"` |
 | `scope_kind` | Yes | Scope category — `"provider"`, `"plugin"`, `"site"`, `"global"`, etc. |
 | `scope_id` | For `site` | Scope within the category. For `site`, the site's address alone (`https://example.org`), stored as its origin; anything else is refused with `validation_error` |
-| `external_reference` | No | File path (for `file`) or env var name (for `env`) |
+| `external_reference` | No | File path (for `file`), env var name (for `env`) or command line (for `command`) |
 | `metadata` | No | Backend-specific; `{"json_pointer": "..."}` for `file` |
 | `value` | No | The secret material (for `managed` backend) |
+| `details` | No | What is kept with a login (`LoginDetails`): `purpose`, `username`, `agents`, `waits_for_yes`, `kept_until` |
 
 The response includes a `reference` field (`secret://file/{id}`). Point the
 provider entry's `api_key_secret_ref` at this reference:
@@ -1313,12 +1315,18 @@ without it.
 `external_reference?`, `metadata?`) holds the secret to what creation
 checks (`validate_backing` in `secret.rs`) and changes nothing where it
 refuses. A `managed` secret needs a `value` that suits its `material_kind`;
-an `env` or `file` secret refuses a `value`, and keeps the
-`external_reference` and `metadata` the request leaves out.
+an `env`, `file` or `command` secret refuses a `value`, and keeps the
+`external_reference` and `metadata` the request leaves out. The exception is a
+login the `[logins]` store keeps, whose new `value` is saved there.
+
+`PUT /api/secrets/{id}/details` (`ChangeSecretRequest`: `name`, `details`)
+replaces the name and every detail, recorded as `changed` with both states.
+`DELETE /api/secrets/{id}` removes the row and its value, recorded as
+`removed`, and answers a `SecretRemovalResponse`.
 
 `POST /api/secrets/generate` (`GenerateSecretRequest`: `name`,
 `material_kind`, `owner_kind`, `scope_kind`, `scope_id?`, `length?`,
-`metadata?`) generates a managed secret and answers `201` with a
+`metadata?`, `details?`) generates a managed secret and answers `201` with a
 `SecretResponse`. `length` is the total length, default 32; above 1024
 (`MAX_GENERATED_SECRET_LENGTH`) it is refused with `validation_error`
 ("generated secret length must be at most 1024 characters"), and below the
@@ -1345,9 +1353,9 @@ call before anyone is asked where the secret's scope does not cover it:
 | Any other `scope_kind` | None |
 | `material_kind` in `KINDS_SWAGE_PRESENTS` (`provider_key`, `channel_token`, `device_credential`, `shared_token`, `plugin_secret`, `oauth_access_token`, `oauth_refresh_token`), at any scope | None |
 
-Settings → Security → Website passwords (`WebsitePasswords.svelte`) lists
-the secrets at the `site` scope and stores a `password` at it, giving the
-origin of whatever address is typed as `scope_id`.
+A `totp_secret` is resolved for a site as the code that holds then
+(`secret/one_time_code.rs`, RFC 6238), and the key itself is handed to
+nothing.
 
 An origin is scheme, host and port. A call names one secret at most. A tool
 that names no destination has no reference resolved. A reviewed call is
@@ -1356,6 +1364,77 @@ question) and is refused if the page has left that origin; the browser
 checks the field's own `location.origin` again as it types. A use is
 audited as `accessed` and a refusal as `access_failed` with `reason`
 `outside_scope`, each with `site`, in the event's `metadata.detail`.
+
+### Logins
+
+A login is a row of `secrets` whose `material_kind` is not in
+`KINDS_SWAGE_PRESENTS` (`secret::is_login`). There is no second store. Settings
+→ Logins (`LoginsPanel.svelte`) shows them all, and what is shown beside a
+value is `LoginDetails`:
+
+| Detail | Meaning |
+|---|---|
+| `agents` | Ids of the agents that may use it. Absent, any agent may, as far as its preset goes; an empty list lets none. Rows from 0.1.0 have none |
+| `waits_for_yes` | The person is asked before an agent uses it |
+| `kept_until` | `{kind: "date", at}`, `{kind: "conversation", session_id}` or `{kind: "schedule", schedule_id}`. The login is refused from its end on (`SecretManager::active_secret`), and `login::spawn_removal_loop_until_cancelled` removes it within a minute |
+
+`last_used_at` is written where a value is read to be used. A login's name is
+unique among logins without regard to case. An agent changes neither `agents`,
+`waits_for_yes` nor `kept_until` of a stored login, and removes only a secret
+owned by `agent`.
+
+Whether a run may use a login is `RunAccess::standing` on `login:<name>`
+([what a run may use](agents-and-permissions.md#what-a-run-may-use)):
+`login::add_to` puts each login's details into the account the rule reads.
+
+#### Fetching one from a program
+
+`swage-login [--username] NAME` is the `swage` binary under another name
+(`login/program.rs`). It sends one `LoginFetchRequest` as a JSON line over the
+Unix socket in `SWAGE_LOGIN_SOCKET` and prints the answer. A turn starts one
+`LoginServer` (`login/server.rs`) with its first command, and the socket goes
+when the turn does. Bubblewrap mounts the socket and the directory that holds
+the command, which is put on `PATH`. A command run with no sandbox, and the
+Python worker, get the same two through `ToolContext::program_environment`.
+Commands on another device, and those a Codex, Claude Code or Antigravity
+model runs under its own confinement, get neither.
+
+`TurnAccess::fetch_login` answers (`turn/access/logins.rs`). Nobody is asked
+there: a login that waits for a yes is refused unless the call that runs the
+program named it in `needs`. A login at the `site` scope, or any scope but
+`global`, is refused. Each fetch is an `accessed` event whose
+`metadata.detail` has `by` `swage-login`, `part`, `agent_id` and `turn_id`; a
+refusal is a `resource_decided` event and is told in the `refused` field of
+the result of the command whose output names the login. The value is
+registered for masking when it is stored, so a printed one is blanked. A
+one-time code is not registered.
+
+#### Asking the person for one
+
+`login` with `action` `ask` writes a `login_requests` row (`login/request.rs`),
+which holds the name, purpose, kind, user name and site and never a value, and
+returns at once. `GET /api/login-requests?session_id=` lists those waiting.
+`POST /api/login-requests/{id}/store` creates the login, adding the asking
+agent to `agents` where that is a list, and
+`POST /api/login-requests/{id}/decline` declines. Neither is offered to an
+agent (`THE_PERSONS_ALONE`). Storing a login of the same name in any other way
+settles the request too. The conversation is then queued a message of platform
+origin with the login's name, or word that it was declined. A settled request
+answers `validation_error`. Audit events: `login_request_asked`,
+`login_request_stored`, `login_request_declined`.
+
+`SessionLogins.svelte` is the box in a conversation, over the composer where an
+approval stands, and rereads the list on `session_updated`. The same
+`LoginForm.svelte` is on the Logins page.
+
+#### Another password store
+
+`[logins]` (`LoginsConfig`) names `save_command`, `read_command` and
+`remove_command`, all or none, which only the person sets. Where they are set,
+a managed login that is created is saved with the first and listed with
+`backend_kind` `command` and `read_command` as its `external_reference`. Its
+value is read at each use and at no other time, and the last value read stays
+in memory for masking. Logins stored earlier stay where they are.
 
 ### Codex auth store registration
 
@@ -2764,6 +2843,12 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 `security_settings`, `plugin_settings`, `settings`, `skill`, `channel`,
 `turn_graph`, `secret`, `remembered_answer` and `recovery_export`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
+
+### Stored logins
+
+| Tool | Use |
+|---|---|
+| `login` | `list` the logins the turn may use or ask to, each with its standing, its `secret://` reference and no value; `ask` the person to store one, with `name`, `purpose` and optional `kind`, `username` and `site`. See [Logins](#logins). |
 
 ### Plugins
 
