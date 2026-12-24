@@ -11,12 +11,16 @@
  *   - each heartbeat answered at once; a socket silent for the limit is
  *     taken for dead and replaced
  *   - send() serialises ClientEvent to JSON
+ *   - a frame sent before the gateway admits a socket waits, goes once on
+ *     the socket that is admitted, and is reported unsent with its reason
+ *     where no socket is
  *   - incoming messages dispatched to handlers
  *   - event payloads forwarded without a hard-coded allow-list
  *   - disconnect() closes cleanly, no reconnect
  *   - unexpected close after open → "reconnecting" + backoff retry
  *   - opening transport failure retries; a view refused for another's hold
- *     keeps dialling until it is admitted
+ *     keeps dialling until it is admitted, and says another tab holds the
+ *     conversation only once it has been refused twice running
  *   - exponential backoff between reconnect attempts, from the base again
  *     after a connection that held steady
  */
@@ -39,6 +43,23 @@ vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
 const HEARD_THROUGHOUT = { silence_limit_ms: 3_600_000 };
 
 const REFUSED_FOR_ANOTHER_TAB = "This conversation is open in another tab. It opens here once that tab closes.";
+
+/** The gateway refuses the socket dialled last: another view answered for the conversation. */
+function refuseLatest(message = "Already owned"): void {
+  latestWs().simulateOpen();
+  latestWs().simulateMessage({ type: "error", code: "already_connected", message });
+}
+
+/** Refused, asked again after the short wait, and refused again: another view is shown to hold it. */
+function refuseTwiceRunning(message?: string): void {
+  refuseLatest(message);
+  vi.advanceTimersByTime(1_000);
+  refuseLatest(message);
+}
+
+function sentFrames(socket: MockWebSocket = latestWs()): unknown[] {
+  return socket.sentMessages.map((frame) => JSON.parse(frame));
+}
 
 // ---------------------------------------------------------------------------
 // Setup / teardown
@@ -143,20 +164,18 @@ describe("send", () => {
     expect(latestWs().sentMessages).toHaveLength(0);
   });
 
-  it("queues frames during the handshake and flushes them once open", () => {
+  it("keeps a frame sent during the handshake until the gateway admits the socket", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
     client.connect("conv-abc");
     client.send({ type: "send_message", content: "queued during handshake" });
     expect(latestWs().sentMessages).toHaveLength(0);
 
+    // An open socket may yet be refused, and a refused one reads nothing.
     latestWs().simulateOpen();
+    expect(latestWs().sentMessages).toHaveLength(0);
 
-    const sent = latestWs().sentMessages;
-    expect(sent).toHaveLength(1);
-    expect(JSON.parse(sent[0])).toEqual({
-      type: "send_message",
-      content: "queued during handshake",
-    });
+    latestWs().simulateAttached();
+    expect(sentFrames()).toEqual([{ type: "send_message", content: "queued during handshake" }]);
   });
 
   it("does not carry queued frames into a different conversation's socket", () => {
@@ -171,34 +190,195 @@ describe("send", () => {
     expect(latestWs().sentMessages).toHaveLength(0);
   });
 
-  it("identifies each frame lost to a handshake rejection", () => {
-    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
-    const received: ServerEvent[] = [];
-    client.onEvent((e) => received.push(e));
-
-    client.connect("conv-abc");
-    client.send({ type: "send_message", content: "Same text", client_id: "first-id" });
-    client.send({ type: "send_message", content: "Same text", client_id: "second-id" });
-    latestWs().simulateUnexpectedClose(1006);
-
-    expect(received).toEqual(["first-id", "second-id"].map((deliveryClientId) => ({
-      type: "error",
-      code: "not_connected",
-      message: "Not connected to the conversation — the message was not sent.",
-      deliveryClientId,
-    })));
-  });
-
-  it("emits a delivery error instead of silently dropping a frame sent with no socket", () => {
+  it("reports a message sent where no conversation is being opened, naming the message", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
     const received: ServerEvent[] = [];
     client.onEvent((e) => received.push(e));
 
     client.send({ type: "send_message", content: "nowhere to go", client_id: "send-id" });
 
-    expect(received).toContainEqual(
-      expect.objectContaining({ type: "error", code: "not_connected", deliveryClientId: "send-id" }),
+    expect(received).toEqual([{
+      type: "message_refused",
+      client_id: "send-id",
+      code: "not_connected",
+      message: expect.stringContaining("Your message was not sent"),
+    }]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A message sent before the conversation is connected
+// ---------------------------------------------------------------------------
+
+describe("a message sent before the conversation is connected", () => {
+  function clientWithEvents() {
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+    const received: ServerEvent[] = [];
+    const statuses: string[] = [];
+    client.onEvent((event) => received.push(event));
+    client.onStatusChange((status) => statuses.push(status));
+    return { client, statuses, unsent: () => received.filter((event) => event.type === "message_refused") };
+  }
+  const everySentFrame = () => MockWebSocket.instances.flatMap((socket) => sentFrames(socket));
+
+  it("waits through a socket that fails to open and goes once on the next", async () => {
+    const { client, unsent } = clientWithEvents();
+    client.connect("conv-abc");
+    client.send({ type: "send_message", content: "Same text", client_id: "first-id" });
+    client.send({ type: "send_message", content: "Same text", client_id: "second-id" });
+    latestWs().simulateUnexpectedClose(1006);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    expect(unsent()).toEqual([]);
+
+    latestWs().simulateAttached();
+
+    expect(everySentFrame()).toEqual([
+      { type: "send_message", content: "Same text", client_id: "first-id" },
+      { type: "send_message", content: "Same text", client_id: "second-id" },
+    ]);
+  });
+
+  it("sent while the page waits to redial a dropped connection, dials at once and goes when admitted", () => {
+    const { client, unsent } = clientWithEvents();
+    client.connect("conv-abc");
+    latestWs().simulateAttached();
+    latestWs().simulateUnexpectedClose();
+    expect(MockWebSocket.instances).toHaveLength(1);
+
+    client.send({ type: "send_message", content: "typed while reconnecting", client_id: "send-id" });
+    expect(MockWebSocket.instances).toHaveLength(2);
+    expect(unsent()).toEqual([]);
+    // The redial that was waiting its turn is not made as well.
+    vi.advanceTimersByTime(1_000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+
+    latestWs().simulateAttached();
+    expect(everySentFrame()).toEqual([
+      { type: "send_message", content: "typed while reconnecting", client_id: "send-id" },
+    ]);
+  });
+
+  it("is written to no socket the gateway refuses, and goes once the conversation is let go", () => {
+    const { client, statuses, unsent } = clientWithEvents();
+    client.connect("conv-abc");
+    client.send({ type: "send_message", content: "typed on reopening", client_id: "send-id" });
+
+    // One refusal: a holder that has just gone can still have answered.
+    refuseLatest();
+    expect(statuses).toEqual(["reconnecting"]);
+    expect(unsent()).toEqual([]);
+    vi.advanceTimersByTime(1_000);
+    latestWs().simulateAttached();
+
+    expect(MockWebSocket.instances.map((socket) => sentFrames(socket))).toEqual([
+      [],
+      [{ type: "send_message", content: "typed on reopening", client_id: "send-id" }],
+    ]);
+    expect(statuses).toEqual(["reconnecting", "connected"]);
+    expect(unsent()).toEqual([]);
+  });
+
+  it("comes back with the reason once another tab is shown to hold the conversation", () => {
+    const { client, statuses, unsent } = clientWithEvents();
+    client.connect("conv-abc");
+    client.send({ type: "send_message", content: "typed in the second tab", client_id: "send-id" });
+
+    refuseTwiceRunning();
+
+    expect(statuses).toEqual(["reconnecting", "error"]);
+    expect(unsent()).toEqual([{
+      type: "message_refused",
+      client_id: "send-id",
+      code: "not_connected",
+      message: expect.stringMatching(/^Your message was not sent, because this conversation is open in another tab\./),
+    }]);
+    expect(everySentFrame()).toEqual([]);
+    // Given back, it is not sent when the other tab lets go later.
+    vi.advanceTimersByTime(5_000);
+    latestWs().simulateAttached();
+    expect(everySentFrame()).toEqual([]);
+  });
+
+  it("comes back before the page is told that another tab holds the conversation", () => {
+    // Told the other way round, the page takes the waiting message for a
+    // turn the other tab is running, and reads the record for its ending.
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+    const told: string[] = [];
+    client.onEvent((event) => told.push(event.type));
+    client.onStatusChange((status) => told.push(status));
+    client.connect("conv-abc");
+    client.send({ type: "send_message", content: "typed in the second tab", client_id: "send-id" });
+
+    refuseTwiceRunning();
+
+    expect(told).toEqual(["reconnecting", "message_refused", "error"]);
+  });
+
+  it("sent to a conversation another tab holds, asks for it again at once", () => {
+    const { client, unsent } = clientWithEvents();
+    client.connect("conv-abc");
+    refuseTwiceRunning();
+    expect(MockWebSocket.instances).toHaveLength(2);
+
+    client.send({ type: "send_message", content: "the other tab is closed now", client_id: "send-id" });
+    expect(MockWebSocket.instances).toHaveLength(3);
+    latestWs().simulateAttached();
+
+    expect(sentFrames()).toEqual([
+      { type: "send_message", content: "the other tab is closed now", client_id: "send-id" },
+    ]);
+    expect(unsent()).toEqual([]);
+  });
+
+  it("comes back with the reason when no connection is made in time, and is not sent later", async () => {
+    const { client, unsent } = clientWithEvents();
+    client.connect("conv-abc");
+    client.send({ type: "send_message", content: "typed while the gateway was down", client_id: "send-id" });
+    latestWs().simulateUnexpectedClose(1006);
+
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(unsent()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(unsent()).toEqual([{
+      type: "message_refused",
+      client_id: "send-id",
+      code: "not_connected",
+      message: expect.stringMatching(/^Your message was not sent, because this page could not connect to the gateway\./),
+    }]);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    latestWs().simulateAttached();
+    expect(everySentFrame()).toEqual([]);
+  });
+
+  it("comes back at once where the conversation cannot be opened", async () => {
+    vi.spyOn(conversationsApi, "getConversation").mockRejectedValue(
+      new ApiError(404, "not_found", "Conversation no longer exists"),
     );
+    const { client, unsent } = clientWithEvents();
+    client.connect("conv-deleted");
+    client.send({ type: "send_message", content: "first", client_id: "first-id" });
+    latestWs().simulateUnexpectedClose();
+    await vi.advanceTimersByTimeAsync(0);
+    client.send({ type: "send_message", content: "second", client_id: "second-id" });
+
+    expect(unsent()).toEqual(["first-id", "second-id"].map((client_id) => ({
+      type: "message_refused",
+      client_id,
+      code: "not_connected",
+      message: "Your message was not sent. Could not open the conversation: Conversation no longer exists",
+    })));
+  });
+
+  it("is dropped, unreported, when the view leaves the conversation", () => {
+    const { client, unsent } = clientWithEvents();
+    client.connect("conv-abc");
+    client.send({ type: "send_message", content: "left behind", client_id: "send-id" });
+    client.disconnect();
+
+    vi.advanceTimersByTime(60_000);
+    expect(unsent()).toEqual([]);
   });
 });
 
@@ -552,14 +732,11 @@ describe("observability channels", () => {
 // ---------------------------------------------------------------------------
 
 describe("connection failure classification", () => {
-  it("opens a replacement after an off-screen opening send releases its failed client", async () => {
+  it("goes on dialling for an off-screen conversation whose opening send still waits, and sends it once admitted", async () => {
     const onReconnect = vi.fn();
     const store = createConnectionStore({
       onReconnect,
       wsClientFactory: () => createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" }),
-    });
-    store.onServerEvent((event, id) => {
-      if (event.type === "error" && event.code === "not_connected") store.setStreamActive?.(id, false);
     });
 
     store.connectTo("opening");
@@ -570,15 +747,17 @@ describe("connection failure classification", () => {
     latestWs().simulateAttached();
     opening.simulateUnexpectedClose();
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(MockWebSocket.instances).toHaveLength(2);
+    expect(MockWebSocket.instances).toHaveLength(3);
+    expect(latestWs().url).toContain("/opening/ws");
     expect(store.status).toBe("connected");
+
+    latestWs().simulateAttached();
+    expect(sentFrames()).toEqual([{ type: "send_message", content: "First message", client_id: "opening-send" }]);
+    expect(onReconnect).toHaveBeenCalledWith("opening", true);
 
     store.connectTo("opening");
     expect(MockWebSocket.instances).toHaveLength(3);
-    expect(latestWs().url).toContain("/opening/ws");
-    latestWs().simulateAttached();
     expect(store.status).toBe("connected");
-    expect(onReconnect).toHaveBeenCalledWith("opening", false);
     store.disconnect();
   });
 
@@ -598,24 +777,38 @@ describe("connection failure classification", () => {
     });
   });
 
-  it("fails an opening message when ownership is refused after upgrade", async () => {
-    const { createStreamingStore } = await import("../stores/streaming");
-    const streaming = createStreamingStore();
+  it("gives an opening message back, with the reason, once another tab is shown to hold the conversation", () => {
+    const conversation = {
+      activeConversation: { id: "conv-opening", messages: [] },
+      appendOptimisticUserMessage: vi.fn(),
+      appendAssistantMessage: vi.fn(),
+      discardOptimisticRequest: vi.fn(),
+    };
     const store = createConnectionStore({
       wsClientFactory: () => createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" }),
     });
-    store.onServerEvent(event => streaming.handleServerEvent(event));
+    const streaming = createStreamingStore({ conversationStore: conversation, connectionStore: store });
+    store.onServerEvent((event, id) => streaming.handleServerEvent(event, id));
     store.connectTo("conv-opening");
-    streaming.startTurn("Queued while opening");
-    store.sendMessage("conv-opening", "Queued while opening");
+    streaming.startTurn("Sent while opening");
     expect(streaming.isStreaming).toBe(true);
-    latestWs().simulateOpen();
-    latestWs().simulateMessage({ type: "error", code: "already_connected", message: "Already owned" });
 
-    expect(streaming.turnError?.code).toBe("not_connected");
-    expect(streaming.turnError?.message).toContain("message was not sent");
+    refuseLatest();
+    expect(streaming.isStreaming).toBe(true);
+    expect(store.errorMessage).toBeNull();
+    vi.advanceTimersByTime(1_000);
+    refuseLatest();
+
     expect(streaming.isStreaming).toBe(false);
+    expect(streaming.turnError).toBeNull();
+    expect(streaming.streamFor("conv-opening").refusedSends).toEqual([expect.objectContaining({
+      content: "Sent while opening",
+      reason: expect.stringContaining("Your message was not sent, because this conversation is open in another tab."),
+    })]);
+    expect(conversation.discardOptimisticRequest).toHaveBeenCalled();
     expect(store.errorMessage).toContain("another tab");
+    expect(MockWebSocket.instances.flatMap((socket) => socket.sentMessages)).toEqual([]);
+    store.disconnect();
   });
 
   it.each([404, 422])("stops retrying an unavailable conversation (HTTP %s) and allows explicit Retry", async (status) => {
@@ -660,8 +853,7 @@ describe("connection failure classification", () => {
     const conversationId = "90257eb5-4078-47b3-a997-8f2fc8d72953";
     const rawMessage = `Conversation ${conversationId} already has an active connection`;
     store.connectTo(conversationId);
-    latestWs().simulateOpen();
-    latestWs().simulateMessage({ type: "error", code: "already_connected", message: rawMessage });
+    refuseTwiceRunning(rawMessage);
     latestWs().simulateUnexpectedClose(1000);
     expect(store.status).toBe("error");
     expect(store.errorMessage).toBe(REFUSED_FOR_ANOTHER_TAB);
@@ -680,18 +872,18 @@ describe("connection failure classification", () => {
       onReconnect,
       wsClientFactory: () => createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" }),
     });
-    const refuse = () => {
-      latestWs().simulateOpen();
-      latestWs().simulateMessage({ type: "error", code: "already_connected", message: "Already owned" });
-    };
+    const refuse = refuseLatest;
     store.connectTo("conv-held");
     refuse();
-    expect(store.status).toBe("error");
+    // One refusal does not yet say that another tab is there.
+    expect(store.status).toBe("reconnecting");
+    expect(store.errorMessage).toBeNull();
 
     // Soon, for a holder that was already closing; then at a steady interval.
     vi.advanceTimersByTime(1_000);
     expect(MockWebSocket.instances).toHaveLength(2);
     refuse();
+    expect(store.status).toBe("error");
     vi.advanceTimersByTime(4_999);
     expect(MockWebSocket.instances).toHaveLength(2);
     vi.advanceTimersByTime(1);
@@ -788,7 +980,7 @@ describe("connection failure classification", () => {
     vi.advanceTimersByTime(1_000);
     latestWs().simulateOpen();
     expect(stream.isStreaming).toBe(true);
-    latestWs().simulateMessage({ type: "error", code: "already_connected", message: "Conversation already has an active connection" });
+    refuseTwiceRunning("Conversation already has an active connection");
 
     expect(store.status).toBe("error");
     expect(store.errorMessage).toBe(REFUSED_FOR_ANOTHER_TAB);
@@ -809,8 +1001,7 @@ describe("connection failure classification", () => {
     });
     store.onServerEvent((event, id) => streaming.handleServerEvent(event, id));
     store.connectTo("conv-ownership");
-    latestWs().simulateOpen();
-    latestWs().simulateMessage({ type: "error", code: "already_connected", message: "Conversation already has an active connection" });
+    refuseTwiceRunning("Conversation already has an active connection");
     expect(store.errorMessage).toContain("another tab");
     expect(streaming.streamFor!("conv-ownership").turnError).toBeNull();
     store.connectTo("conv-ownership");

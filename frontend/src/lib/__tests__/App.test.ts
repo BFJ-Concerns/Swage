@@ -690,6 +690,30 @@ describe("ambient channel control path", () => {
     expect(button("Send", sessionRegion)).not.toBeUndefined();
   });
 
+  it("gives back a message another tab's hold kept from being sent, and calls no part of the session unread", async () => {
+    await mountAppOnConversation();
+    const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+    const receive = wsClient.onEvent.mock.lastCall![0];
+    setStatus("reconnecting");
+    await sendDraft();
+    const sent = wsClient.send.mock.lastCall![0];
+    const reason = "Your message was not sent, because this conversation is open in another tab.";
+
+    const reads = vi.mocked(getConversation).mock.calls.length;
+
+    receive({ type: "message_refused", client_id: sent.client_id, code: "not_connected", message: reason });
+    setStatus("error", "This conversation is open in another tab.");
+    await vi.waitFor(() => expect(document.body.textContent).toContain(reason));
+    // A read for the ending of a turn would say so only once it came back.
+    await new Promise((resolve) => setTimeout(resolve));
+
+    // No turn began, so there is no record of one to read.
+    expect(getConversation).toHaveBeenCalledTimes(reads);
+    expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("First message");
+    expect(document.body.textContent).not.toContain("Some of this session could not be read");
+    expect(document.body.textContent).not.toContain("Provider settings");
+  });
+
   it.each(["socket announcement", "queue read", "transcript read", "delivery failure"])(
     "updates a waiting message from a %s while a reply is live",
     async (source) => {
@@ -717,11 +741,15 @@ describe("ambient channel control path", () => {
       expect(waiting()?.querySelector("header .margin-note")?.textContent).toBe("sending");
 
       if (source === "delivery failure") {
-        const message = "Not connected to the conversation — the message was not sent.";
-        receive({ type: "error", code: "not_connected", message, deliveryClientId: followUp.client_id });
+        // The page could not send it: it comes back to the composer with
+        // the reason, and the reply being written is left alone.
+        const message = "Your message was not sent, because this page could not connect to the gateway.";
+        receive({ type: "message_refused", client_id: followUp.client_id, code: "not_connected", message });
         receive({ type: "token", content: " Still answering." });
         await tick();
-        expect(waiting()?.textContent).toContain(message);
+        expect(waiting()).toBeNull();
+        expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("A follow-up");
+        expect(document.body.textContent).toContain(message);
         expect(document.querySelector('[aria-label="Assistant message"]')?.textContent).toContain("Still answering.");
         expect(document.body.textContent).not.toContain("Provider settings");
         return;
