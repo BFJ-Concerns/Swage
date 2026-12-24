@@ -163,7 +163,12 @@ document through `change_settings` (`POST /api/settings/changes`), a JSON
 merge patch over the document a save takes, laid over it under the
 configuration write lock; a runtime section the patch names is first filled
 with its running general-save fields (`general_save_fields`), so naming one
-setting keeps the rest of its section. From an agent, the handler refuses a setting marked
+setting keeps the rest of its section. The handler refuses a name the
+document has no place for, a value the reading only reports, and `null` for
+an entry that is not there
+(`swage_protocol::client::settings_change::name_without_a_setting`,
+`refuse_what_a_change_cannot_carry`), and a changed `default_model` moves
+`default_provider` to the provider that serves it. From an agent, the handler refuses a change, clearing included, to a setting marked
 `x-settings-host-reach` (`runtime_settings::host_reach_fields`: the
 Python `runtime_path` and the browser `binary_path`, programs the gateway
 runs outside any sandbox, and the browser's `allow_hosts`, which pass its
@@ -182,7 +187,10 @@ agent's change names (a provider's `base_url`, a setting marked
 `x-settings-address`) must pass `url_fetch::ensure_url_target_is_safe` as
 it resolves when the change is made, unless its origin is one the
 person's settings already give a provider or the search backend
-(`settings::refuse_private_endpoints_an_agent_names`). That check only
+(`settings::refuse_private_endpoints_an_agent_names`). Where an agent
+moves the person's own service to another path on the same origin, the
+record keeps that origin (`AgentSetEndpoints::owners_origins`) for as long
+as an agent's address is at it, so the service stays reachable. That check only
 answers the agent at once; what holds every later call is the record of
 agent-set addresses (`swage_config::agent_set_endpoints`,
 `agent-set-endpoints.json` beside `config.toml`). Every save goes through
@@ -203,7 +211,8 @@ as the person's service there would, but not the secret check:
 model listings, `build_client_for_endpoint` for `web_search`
 (`WebSearchTool::for_config`). `SettingsResponse::agent_set_addresses`
 names them for the Settings page, whose "Trust this address" sends the
-address back as the person's change. `channel` refuses a
+saved address back as the person's change. `channel` gives an agent
+the codes not yet used as `[REDACTED]`, and refuses a
 link code an agent asks for with a `home_target` (`handlers::channels`): it
 would send the linked chat's replies to a second destination the person
 redeeming the code never sees, and `list_channel_links` gives an agent a
