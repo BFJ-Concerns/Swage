@@ -1904,7 +1904,15 @@ One tab shows a conversation live at a time. A second tab on the same
 conversation says that it is open in another tab and follows the record,
 so a reply appears there once it has settled. It shows the conversation
 live once the first tab closes; a tab in the background waits until you
-look at it.
+look at it. The page says this only once the other tab has answered the
+gateway, so a page you have just left or reloaded is not taken for one.
+
+A message you send while the page is still connecting, or reconnecting,
+waits for the connection and is then sent once, whether or not you have
+opened another session or pressed **Reconnect** meanwhile. If the page
+cannot connect within twenty seconds, or the conversation is open in
+another tab, the message is not sent: its text goes back into the message
+box, with the reason shown beneath it.
 
 ## Turn completion states
 

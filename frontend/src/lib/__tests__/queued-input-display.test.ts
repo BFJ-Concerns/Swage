@@ -148,10 +148,8 @@ describe("queued input display", () => {
     flushSync(() => {
       streaming.startTurn("First request");
       streaming.startTurn("Unconfirmed follow-up");
-      streaming.handleServerEvent({
-        type: "error", code: "not_connected", message: "Connection lost.",
-        deliveryClientId: connection.sendMessage.mock.lastCall![5],
-      });
+      // The record read after reconnecting holds no trace of the send.
+      streaming.reconcileWaitingSends("conv-1", null, [], [], new Set([connection.sendMessage.mock.lastCall![5]]));
     });
     const retry = [...document.querySelectorAll("button")].find((button) => button.textContent === "Send again")!;
     expect(retry.disabled).toBe(true);

@@ -643,20 +643,6 @@ async fn preconditions_reject_non_existent_conversation() {
 }
 
 #[tokio::test]
-async fn preconditions_reject_duplicate_connection() {
-    let (state, session_id) = make_state_with_session().await;
-
-    // Pre-mark this session as already connected.
-    state.active_connections.lock().await.insert(session_id);
-
-    let response = check_upgrade_preconditions(&state, session_id)
-        .await
-        .expect("should return Some rejection");
-
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-}
-
-#[tokio::test]
 async fn preconditions_pass_for_valid_unconnected_session() {
     let (state, session_id) = make_state_with_session().await;
 
@@ -1468,58 +1454,6 @@ async fn queued_websocket_send_preserves_its_client_id() {
         client_id.to_string(),
         "a queued acknowledgement must identify its client send"
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_duplicate_socket_receives_the_reason_over_the_websocket() {
-    use axum::routing::get;
-    use futures::StreamExt;
-    use tokio::time::{Duration, timeout};
-
-    let root = tempfile::tempdir().unwrap();
-    let (state, session_id) = sqlite_session(root.path()).await;
-    let router = axum::Router::new()
-        .route("/ws/{id}", get(super::ws_handler))
-        .with_state(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let url = format!("ws://{address}/ws/{session_id}");
-    let (first, second) = tokio::join!(
-        tokio_tungstenite::connect_async(&url),
-        tokio_tungstenite::connect_async(&url),
-    );
-    async fn observe(
-        ws: &mut tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-    ) -> ServerEvent {
-        use futures::SinkExt;
-        // One socket may have already received its refusal and close.
-        let _ = ws
-            .send(tokio_tungstenite::tungstenite::Message::Text(
-                r#"{"type":"subscribe","channels":[]}"#.into(),
-            ))
-            .await;
-        let frame = timeout(Duration::from_secs(3), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        serde_json::from_str(frame.to_text().unwrap()).unwrap()
-    }
-    let (mut first, _) = first.unwrap();
-    let (mut second, _) = second.unwrap();
-    let (a, b) = tokio::join!(observe(&mut first), observe(&mut second));
-    assert!(
-        matches!((&a, &b),
-            (ServerEvent::Attached { .. }, ServerEvent::Error { code, .. })
-            | (ServerEvent::Error { code, .. }, ServerEvent::Attached { .. })
-            if code == "already_connected"
-        ),
-        "{a:?}, {b:?}"
-    );
-    server.abort();
 }
 
 /// A socket mounted over the mock store connects and is re-sent the

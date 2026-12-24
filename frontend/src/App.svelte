@@ -209,8 +209,12 @@
     const recovery = recoveringTurn(conversationId);
     const recordedEnding = recovery && !recovery.ending && streamingStore.recordedTurnEnding(conversationId);
     streamingStore.handleServerEvent(event, conversationId, Boolean(recordedEnding));
-    if ((event.type === "message_refused" || event.type === "turn_failed") &&
-        conversationStore.activeConversation?.id === conversationId) {
+    // The gateway may have refused a message, or failed a turn, over a model
+    // that has changed. A message the page could not send says nothing of
+    // the models, and the read would fail with the connection.
+    const fromGateway = event.type === "turn_failed" ||
+      (event.type === "message_refused" && event.code !== "not_connected");
+    if (fromGateway && conversationStore.activeConversation?.id === conversationId) {
       void refreshScopeModels();
     }
     if (recordedEnding && (
