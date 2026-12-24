@@ -5071,6 +5071,11 @@ impl swage_storage::store::AuditStore for MockStorage {
                 .prompt_cache_observations
                 .iter()
                 .filter(|reported| turn_id.is_some() && reported.turn_id == turn_id)
+                // A call the gateway made in the turn is a listed call.
+                .filter(|reported| {
+                    let call_id = reported.call_id.to_string();
+                    !db.model_calls.iter().any(|listed| listed.id == call_id)
+                })
             {
                 let Some(read) = reported.input_tokens else {
                     continue;

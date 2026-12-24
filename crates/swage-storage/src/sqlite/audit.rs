@@ -150,7 +150,10 @@ fn row_to_model_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelCallRecor
 /// can be thousands, are not read.
 fn program_turn_calls_sql(sessions: usize) -> String {
     // `told` is each turn with what the program reported of its calls, a
-    // call it reported no usage for left out. A turn's own count of what
+    // call it reported no usage for left out. A call the gateway made in
+    // such a turn, as a plugin's or a judge's is, has its row among the
+    // turn's too, and is a listed call and none of the program's. A turn's
+    // own count of what
     // its model wrote is taken only where its count of what the model read
     // is that of those calls: a count kept of one call of several would be
     // read as the turn's otherwise.
@@ -171,6 +174,8 @@ fn program_turn_calls_sql(sessions: usize) -> String {
                FROM ran
                LEFT JOIN prompt_cache_observations AS reported
                       ON reported.turn_id = ran.turn_id
+                     AND NOT EXISTS (SELECT 1 FROM model_calls AS listed
+                                      WHERE listed.event_id = reported.call_id)
               GROUP BY ran.turn_id
          )
          SELECT told.program, told.provider_id, COUNT(*), SUM(told.calls), SUM(told.input),
@@ -1440,12 +1445,24 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // A call the gateway made in the program's turn, with its own
+        // record of prompt-cache use under that turn: a listed call, and
+        // none of the program's.
+        let the_gateways_own = uuid::Uuid::new_v4();
         storage
             .record_model_call(
-                completion("the-gateways-own", Some(conversation)),
+                completion(&the_gateways_own.to_string(), Some(conversation)),
                 call("fixture-model", "finished"),
                 Vec::new(),
             )
+            .await
+            .unwrap();
+        storage
+            .record_prompt_cache_observation(PromptCacheObservation {
+                call_id: the_gateways_own,
+                cache_write_tokens: Some(7000),
+                ..reported(first, Some(5000), Some(4000))
+            })
             .await
             .unwrap();
 
