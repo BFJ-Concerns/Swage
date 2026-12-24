@@ -559,10 +559,11 @@ Open the call to read the instructions it returned.
 **Settings → Skills** lists every skill with what it is for, and switches
 each one on or off for every topic. A skill switched off is offered to no
 agent, has no slash command, and its workflows do not start. Swage ships
-`assembly`, `commission`, `maestro` and `shakedown`, which run the phases of
-one way of commissioning and building software, switched off; switch one on
-there, or ask an agent granted `skill` to. An install that had them before
-keeps them on.
+five switched off: `assembly`, `commission`, `maestro` and `shakedown`, which
+run the phases of one way of commissioning and building software, and
+`project-docs`, which writes and checks a repository's documentation. Switch
+one on there, or ask an agent granted `skill` to. An install that had them
+before keeps them on.
 
 ## Image attachments
 

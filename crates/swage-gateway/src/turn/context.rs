@@ -503,7 +503,7 @@ mod shipped_skill_tests {
         };
         assert_eq!(
             names(&SkillSwitches::default()),
-            ["project-docs", "research", "workflow-authoring"]
+            ["research", "workflow-authoring"]
         );
         assert_eq!(
             names(
@@ -511,7 +511,7 @@ mod shipped_skill_tests {
                     .with("assembly", true)
                     .with("research", false)
             ),
-            ["assembly", "project-docs", "workflow-authoring"]
+            ["assembly", "workflow-authoring"]
         );
     }
 
