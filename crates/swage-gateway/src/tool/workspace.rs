@@ -1274,13 +1274,29 @@ pub(crate) fn led_elsewhere(path: &Path) -> Option<PathBuf> {
 /// folder Swage made downwards, and any other path under the data root is the
 /// gateway's own.
 pub(crate) fn led_elsewhere_under(data_root: &Path, path: &Path) -> Option<PathBuf> {
+    led_elsewhere(&place_given(data_root, path)?)
+}
+
+/// The place `path` still names, with the operator's own links resolved, or
+/// `None` where a link put into it since leads elsewhere. What is compared is
+/// what is returned: a caller that resolved the path again could follow a
+/// link put there between the two.
+pub(crate) fn place_still_named(data_root: &Path, path: &Path) -> Option<PathBuf> {
+    match place_given(data_root, path) {
+        Some(place) => led_elsewhere(&place).is_none().then_some(place),
+        None => path.canonicalize().ok(),
+    }
+}
+
+/// The place `path` named when it was recorded, by the links that are the
+/// operator's, or `None` for a path of the gateway's own under the data root.
+fn place_given(data_root: &Path, path: &Path) -> Option<PathBuf> {
     if !path.starts_with(data_root) {
-        return led_elsewhere(path);
+        return Some(path.to_path_buf());
     }
     let holder = holder_of_a_made_folder(data_root, path)?;
     let below = path.strip_prefix(&holder).ok()?;
-    let expected = holder.canonicalize().ok()?.join(below);
-    led_elsewhere(&expected)
+    Some(holder.canonicalize().ok()?.join(below))
 }
 
 /// The folder under `data_root` in which Swage made the one that `path` is or

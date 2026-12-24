@@ -296,9 +296,11 @@ pub(crate) async fn resolve_authorised_worker_directory(
             .locations(),
         None => Vec::new(),
     };
+    // A grant is of the place its path named, so one that leads elsewhere by
+    // now covers nothing there.
     let within = |root: &Path| {
-        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        path_within_device_workspace(&candidate, &[canonical_root])
+        crate::tool::workspace::place_still_named(&state.config_root, root)
+            .is_some_and(|place| candidate.starts_with(place))
     };
 
     // A placed worker's exact directory is its complete filesystem authority.
@@ -361,6 +363,75 @@ pub(crate) async fn resolve_authorised_worker_directory(
     ))
 }
 
+/// The placement a session's metadata records, or `None` for a session that
+/// was not placed. The write bit is left off: only
+/// [`reauthorise_recorded_placement`] says what the worker may do now.
+pub(crate) fn recorded_placement(
+    metadata: Option<&serde_json::Value>,
+) -> Result<Option<ResolvedWorkerDirectory>, String> {
+    let Some(metadata) =
+        metadata.filter(|metadata| super::worker_placement_metadata_present(Some(metadata)))
+    else {
+        return Ok(None);
+    };
+    let recorded = |key: &str| metadata.get(key).and_then(serde_json::Value::as_str);
+    Ok(Some(ResolvedWorkerDirectory {
+        path: recorded(super::WORKER_PLACEMENT_CWD_METADATA_KEY)
+            .ok_or("worker placement is missing its immutable cwd")?
+            .into(),
+        can_write: false,
+        authority_path: recorded(super::WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY)
+            .ok_or("worker placement is missing its authority path")?
+            .into(),
+        authority_context_id: recorded(super::WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY)
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or("worker placement is missing its authority context")?,
+    }))
+}
+
+/// Authorise a recorded placement again, for the worker itself or for work it
+/// hands on. Every use of a recorded placement comes through here, so that
+/// none follows a link put in place of the directory, or of the one it was
+/// authorised by: the grant they were given under can still stand while they
+/// lead out of it. The directory may be a worktree not yet restored, so it is
+/// not required to exist. The grant is looked up as `context_id`,
+/// `session_id` and `inherited_placement` hold it.
+pub(crate) async fn reauthorise_recorded_placement(
+    state: &crate::state::AppState,
+    topic_id: Uuid,
+    context_id: Uuid,
+    session_id: Option<Uuid>,
+    active_workspace_attachment_id: Option<Uuid>,
+    inherited_placement: Option<&ResolvedWorkerDirectory>,
+    recorded: ResolvedWorkerDirectory,
+) -> Result<ResolvedWorkerDirectory, String> {
+    for path in [&recorded.path, &recorded.authority_path] {
+        if let Some(place) = crate::tool::workspace::led_elsewhere_under(&state.config_root, path) {
+            return Err(format!(
+                "worker placement {} now leads to {}, which the worker was not given",
+                path.display(),
+                place.display()
+            ));
+        }
+    }
+    let authority = resolve_authorised_worker_directory(
+        state,
+        topic_id,
+        context_id,
+        session_id,
+        active_workspace_attachment_id,
+        inherited_placement,
+        &recorded.authority_path.to_string_lossy(),
+    )
+    .await
+    .map_err(|error| format!("worker placement is no longer authorised: {error}"))?;
+    Ok(ResolvedWorkerDirectory {
+        can_write: authority.can_write,
+        authority_path: authority.path,
+        ..recorded
+    })
+}
+
 /// Re-authorise the durable placement carried by a session. Callers that
 /// dispatch more work use the returned exact directory as their complete
 /// filesystem authority; a partial or revoked placement fails closed.
@@ -368,80 +439,31 @@ pub(crate) async fn reauthorise_session_worker_placement(
     state: &crate::state::AppState,
     session: &swage_storage::Session,
 ) -> Result<Option<ResolvedWorkerDirectory>, swage_core::GatewayError> {
-    if !super::worker_placement_metadata_present(session.metadata.as_ref()) {
+    let refused = swage_core::GatewayError::ConfigError;
+    let Some(recorded) = recorded_placement(session.metadata.as_ref()).map_err(refused)? else {
         return Ok(None);
-    }
-    let metadata = session.metadata.as_ref().ok_or_else(|| {
-        swage_core::GatewayError::ConfigError("worker placement metadata is incomplete".to_string())
-    })?;
-    let placement_path = metadata
-        .get(super::WORKER_PLACEMENT_CWD_METADATA_KEY)
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            swage_core::GatewayError::ConfigError(
-                "worker placement is missing its immutable cwd".to_string(),
-            )
-        })?;
-    let recorded_path = PathBuf::from(placement_path);
-    let placement_path = tokio::fs::canonicalize(placement_path)
-        .await
-        .map_err(|error| {
-            swage_core::GatewayError::ConfigError(format!(
-                "cannot resolve worker placement cwd: {error}"
-            ))
-        })?;
-    // A link put into it since leads to a place nobody gave the worker.
-    if crate::tool::workspace::led_elsewhere_under(&state.config_root, &recorded_path).is_some() {
-        return Err(swage_core::GatewayError::ConfigError(format!(
-            "worker placement cwd {} now leads to {}, which the worker was not given",
-            recorded_path.display(),
-            placement_path.display()
-        )));
-    }
-    if !placement_path.is_dir() {
-        return Err(swage_core::GatewayError::ConfigError(format!(
-            "worker placement cwd is not a directory: {}",
-            placement_path.display()
-        )));
-    }
-    let authority_path = metadata
-        .get(super::WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY)
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            swage_core::GatewayError::ConfigError(
-                "worker placement is missing its authority path".to_string(),
-            )
-        })?;
-    let authority_context_id = metadata
-        .get(super::WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY)
-        .and_then(serde_json::Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .ok_or_else(|| {
-            swage_core::GatewayError::ConfigError(
-                "worker placement is missing its authority context".to_string(),
-            )
-        })?;
-    let authorised = resolve_authorised_worker_directory(
+    };
+    let context_id = recorded.authority_context_id;
+    let placement = reauthorise_recorded_placement(
         state,
         session.topic_id,
-        authority_context_id,
+        context_id,
         Some(session.id),
         session.active_workspace_attachment_id,
         None,
-        authority_path,
+        recorded,
     )
     .await
-    .map_err(|error| {
-        swage_core::GatewayError::ConfigError(format!(
-            "worker placement is no longer authorised: {error}"
-        ))
-    })?;
-    Ok(Some(ResolvedWorkerDirectory {
-        path: placement_path,
-        can_write: authorised.can_write,
-        authority_path: authorised.path,
-        authority_context_id,
-    }))
+    .map_err(refused)?;
+    // The path stays as it was recorded, so whatever uses it next can tell a
+    // link put into it from the directory the worker was given.
+    if !placement.path.is_dir() {
+        return Err(refused(format!(
+            "worker placement cwd is not a directory: {}",
+            placement.path.display()
+        )));
+    }
+    Ok(Some(placement))
 }
 
 /// Re-authorise a durable worker placement for this execution. The placement

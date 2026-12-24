@@ -1827,7 +1827,8 @@ resolves to anything else has had a link put into it since, and grants nothing
 (`led_elsewhere` in `tool/workspace.rs`). An attachment so found counts as
 missing, with the place in `leads_to` (`workspace_place`), until it is relinked
 to it. The same is asked of a location the person allowed
-(`SessionAnswers::locations`), of a placed worker's directory, and at each call
+(`SessionAnswers::locations`), of a placed worker's directory each time the
+worker runs or hands work on (`reauthorise_recorded_placement`), and at each call
 of a running turn, of the file tools' roots and of what its sandbox opens
 (`turn/sandbox_policy.rs`). The folders Swage makes for a session's scratch or
 a worker's worktree hang off the data root as configured, unresolved: a link

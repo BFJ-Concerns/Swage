@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 use crate::turn::{
-    ResolvedWorkerDirectory, reauthorise_session_worker_placement,
+    ResolvedWorkerDirectory, reauthorise_recorded_placement, reauthorise_session_worker_placement,
     resolve_authorised_worker_directory,
 };
 
@@ -357,22 +357,24 @@ pub(super) fn classify_agent_placement_error(error: String) -> String {
 async fn reauthorise_recorded_worker_placement(
     state: &AppState,
     topic_id: Uuid,
-    mut placement: ResolvedWorkerPlacement,
+    placement: ResolvedWorkerPlacement,
 ) -> Result<ResolvedWorkerPlacement, String> {
-    let authority = resolve_authorised_worker_directory(
+    let authorised = reauthorise_recorded_placement(
         state,
         topic_id,
         placement.authority_context_id,
         None,
         None,
         None,
-        &placement.authority_path,
+        worker_placement_directory(&placement),
     )
     .await
     .map_err(|error| format!("WorkerPlacementError: {error}"))?;
-    placement.authority_path = authority.path.to_string_lossy().into_owned();
-    placement.can_write = authority.can_write;
-    Ok(placement)
+    Ok(ResolvedWorkerPlacement {
+        worktree_seq: placement.worktree_seq,
+        worktree_base_commit: placement.worktree_base_commit,
+        ..runtime_placement_from_directory(authorised)
+    })
 }
 
 async fn complete_worker_placement(
