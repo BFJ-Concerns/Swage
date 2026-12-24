@@ -111,6 +111,12 @@ impl TurnGraphService {
         self.composition().await.placements.clone()
     }
 
+    /// What [`Self::placements`] would answer, for someone only reading it:
+    /// nothing is kept or recorded.
+    pub async fn placements_as_read(&self) -> Vec<DeclaredPlacement> {
+        self.composition_as_read().await.placements.clone()
+    }
+
     /// The composition as it stands, remade first when the active revision
     /// or the installed set moved since it was made.
     pub(super) async fn composition(&self) -> Arc<Composition> {

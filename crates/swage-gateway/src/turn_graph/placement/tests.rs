@@ -848,7 +848,12 @@ async fn reading_the_graph_records_no_placement_change() {
         .await;
     let read = fixture.state.turn_graph.list().await.unwrap();
     assert_eq!(read.placements.len(), 1);
-    assert!(read.composed.steps.iter().any(|step| step.id == "read_step"));
+    assert!(
+        read.composed
+            .steps
+            .iter()
+            .any(|step| step.id == "read_step")
+    );
     assert!(fixture.placement_events().await.is_empty());
 
     fixture.state.turn_graph.served(None).await;
