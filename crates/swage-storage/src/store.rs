@@ -1673,10 +1673,25 @@ pub trait TurnGraphStore: Send + Sync {
 /// (Approved / Rejected / Expired).
 #[async_trait]
 pub trait ApprovalStore: Send + Sync {
-    /// Persist a new approval request. Assigns `id`, sets `state = Pending`,
-    /// and leaves `decided_at` as `None`. Returns the stored record.
+    /// Persist a new approval request under an id of its own; see
+    /// [`Self::create_approval_as`].
+    ///
+    /// For a question nothing in the process waits on. One that something
+    /// does wait on takes `create_approval_as`, so that the wait is
+    /// registered before anyone can read the question.
     async fn create_approval(
         &self,
+        approval: NewApprovalRequest,
+    ) -> Result<ApprovalRequest, StorageError> {
+        self.create_approval_as(Uuid::new_v4(), approval).await
+    }
+
+    /// Persist a new approval request under `id`, with `state = Pending` and
+    /// no `decided_at`. Returns the stored record. It can be read, and so
+    /// answered, from the moment it is stored: before this returns.
+    async fn create_approval_as(
+        &self,
+        id: Uuid,
         approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError>;
 
@@ -4077,8 +4092,9 @@ mod tests {
             Ok(crate::model::SessionQuestionResult::Closed)
         }
 
-        async fn create_approval(
+        async fn create_approval_as(
             &self,
+            _: Uuid,
             _: NewApprovalRequest,
         ) -> Result<ApprovalRequest, StorageError> {
             unimplemented!()

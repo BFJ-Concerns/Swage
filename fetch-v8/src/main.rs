@@ -6,7 +6,8 @@
 //! and its SHA-384 digest, which checks the archive before it is linked. The
 //! version must match the `v8` package Cargo.lock resolves;
 //! a dependency upgrade that moves V8 fails here until the pin is updated on
-//! purpose. The verified archive lands at `vendor/v8/librusty_v8.a.gz`, where
+//! purpose. The verified archive lands at
+//! `vendor/v8/run-just-fetch-v8-to-get-librusty_v8.a.gz`, where
 //! `.cargo/config.toml` points the v8 crate's build script, and is also left
 //! in the cargo home cache the v8 crate reads (`$CARGO_HOME/.rusty_v8/`), so
 //! a second worktree on the same machine copies rather than downloads.
@@ -19,7 +20,9 @@ use sha2::{Digest, Sha384};
 
 const PIN_FILE: &str = "v8-archive.toml";
 const VENDOR_DIR: &str = "vendor/v8";
-const ARCHIVE_NAME: &str = "librusty_v8.a.gz";
+/// Named for the command that fetches it, since a build without it prints
+/// this path and little else.
+const ARCHIVE_NAME: &str = "run-just-fetch-v8-to-get-librusty_v8.a.gz";
 const RELEASES: &str = "https://github.com/denoland/rusty_v8/releases/download";
 
 type Result<T> = std::result::Result<T, String>;

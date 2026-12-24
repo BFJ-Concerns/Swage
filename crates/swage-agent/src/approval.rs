@@ -19,8 +19,10 @@ pub use swage_protocol::client::question::{
 ///
 /// The agent calls this with an `approval_id` and the sender half of a
 /// oneshot channel. The gateway stores the sender in its shared map and
-/// fires it when a client sends a decision. The agent keeps the returned
-/// registration until its outcome is recorded, including timeout and cancellation.
+/// fires it when a client sends a decision. The agent registers before it
+/// stores the question, since a stored question can be answered at once, and
+/// keeps the returned registration until its outcome is recorded, including
+/// timeout and cancellation.
 pub type ApprovalChannelRegistrar = Arc<
     dyn Fn(Uuid, tokio::sync::oneshot::Sender<ApprovalDecision>) -> ApprovalChannelRegistration
         + Send
@@ -30,13 +32,29 @@ pub type ApprovalChannelRegistrar = Arc<
 /// Removes a gate's registration when its wait and storage settlement end.
 #[derive(Default)]
 pub struct ApprovalChannelRegistration {
+    asked: Option<Box<dyn Fn() + Send + Sync>>,
     unregister: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl ApprovalChannelRegistration {
     pub fn new(unregister: impl FnOnce() + Send + Sync + 'static) -> Self {
         Self {
+            asked: None,
             unregister: Some(Box::new(unregister)),
+        }
+    }
+
+    /// Have `asked` called once the question is stored.
+    #[must_use]
+    pub fn when_asked(mut self, asked: impl Fn() + Send + Sync + 'static) -> Self {
+        self.asked = Some(Box::new(asked));
+        self
+    }
+
+    /// Say that the question is stored and can be read.
+    pub fn asked(&self) {
+        if let Some(asked) = &self.asked {
+            asked();
         }
     }
 }

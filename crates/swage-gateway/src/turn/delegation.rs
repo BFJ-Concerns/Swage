@@ -1222,13 +1222,14 @@ impl Drop for RegisteredChild {
 fn signalling_approval_registrar(state: AppState) -> swage_agent::ApprovalChannelRegistrar {
     let register = build_approval_registrar(state.approval_channels.clone());
     Arc::new(move |approval_id, sender| {
-        announce_approval_session(&state, approval_id);
         let registration = register(approval_id, sender);
-        let state = state.clone();
+        let ended = state.clone();
+        let asked = state.clone();
         swage_agent::approval::ApprovalChannelRegistration::new(move || {
             drop(registration);
-            announce_approval_session(&state, approval_id);
+            announce_approval_session(&ended, approval_id);
         })
+        .when_asked(move || announce_approval_session(&asked, approval_id))
     })
 }
 
@@ -2748,6 +2749,7 @@ mod settlement_tests {
         let waiting = next_signal(&mut signals);
         let (sender, _receiver) = oneshot::channel();
         let registration = registrar(approval.id, sender);
+        registration.asked();
         assert_eq!(waiting.await, session_id);
         let ended = next_signal(&mut signals);
         drop(registration);
