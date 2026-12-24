@@ -530,6 +530,13 @@ pub enum ProviderProtocol {
     Google,
     OpenRouter,
     Codex,
+    /// Google's Antigravity CLI installed beside the gateway, on the sign-in
+    /// it holds itself.
+    Antigravity,
+    /// Anthropic's Claude Code installed beside the gateway, on the Claude
+    /// subscription it is signed in to itself.
+    #[serde(rename = "claude-subscription")]
+    ClaudeSubscription,
     /// An endpoint an installed plugin's provider adapter speaks for.
     Plugin,
 }
@@ -859,7 +866,8 @@ pub struct SandboxConfig {
     /// `proxy`.
     pub egress_hosts: Vec<String>,
     /// Names of the gateway's environment variables a command started for
-    /// an agent is also given, sandboxed or not. Every other variable of the
+    /// an agent is also given, sandboxed or not. Antigravity, Claude Code
+    /// and the commands Antigravity runs itself are not given them. Every other variable of the
     /// gateway's own stays out of a command's environment, which carries
     /// only the development settings (path, home, locale, terminal, tool
     /// caches, git configuration), the proxy on the host's network, and

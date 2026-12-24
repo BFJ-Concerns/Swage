@@ -87,6 +87,11 @@ pub enum CommandPlacement {
     /// runs for an agent's request: the operator's proxy, SSH agent and
     /// session too, so it reaches what their own programs reach.
     Host,
+    /// On the host, in a program of the operator's that works on the account
+    /// they signed in to it with. It takes what [`Self::Host`] does without
+    /// the pass-through names: any of those may be a key the program would
+    /// use, and bill, in place of that account.
+    OperatorAccount,
 }
 
 /// The install's pass-through names, `[sandbox] environment_passthrough`.
@@ -102,25 +107,28 @@ pub fn configure_environment_passthrough(names: Vec<String>) {
 }
 
 /// The gateway's variables a command started for an agent takes: the
-/// development settings, what its placement adds, and the configured
-/// pass-through names, each where the gateway has it set.
+/// development settings, what its placement adds, and the pass-through names
+/// where the placement takes them, each where the gateway has it set.
 pub fn constructed_environment(placement: CommandPlacement) -> Vec<(OsString, OsString)> {
     let proxy: &[&str] = match placement {
         CommandPlacement::Sandboxed => &[],
-        CommandPlacement::Host => PROXY_VARIABLES,
+        CommandPlacement::Host | CommandPlacement::OperatorAccount => PROXY_VARIABLES,
     };
     let ssh_agent: &[&str] = match placement {
         CommandPlacement::Sandboxed => &[],
-        CommandPlacement::Host => &[SSH_AGENT_VARIABLE],
+        CommandPlacement::Host | CommandPlacement::OperatorAccount => &[SSH_AGENT_VARIABLE],
     };
     let session: &[&str] = match placement {
-        CommandPlacement::Host => OPERATOR_SESSION_VARIABLES,
+        CommandPlacement::Host | CommandPlacement::OperatorAccount => OPERATOR_SESSION_VARIABLES,
         CommandPlacement::Sandboxed => &[],
     };
-    let passthrough = PASSTHROUGH
-        .read()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
+    let passthrough = match placement {
+        CommandPlacement::OperatorAccount => Vec::new(),
+        CommandPlacement::Sandboxed | CommandPlacement::Host => PASSTHROUGH
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone(),
+    };
     let mut environment: Vec<(OsString, OsString)> = Vec::new();
     let names = DEVELOPMENT_VARIABLES
         .iter()
@@ -152,7 +160,8 @@ mod tests {
     use super::*;
 
     /// A variable the gateway has that nothing names stays behind; a
-    /// development setting and a listed name are taken.
+    /// development setting and a listed name are taken, the listed name by
+    /// every command but one that works on the operator's own account.
     #[test]
     fn only_named_variables_are_taken() {
         let _lock = crate::SANDBOX_TEST_ENV_LOCK.blocking_lock();
@@ -163,6 +172,8 @@ mod tests {
         }
         configure_environment_passthrough(vec!["SWAGE_TEST_LISTED".to_owned()]);
         let environment = constructed_environment(CommandPlacement::Sandboxed);
+        let on_host = constructed_environment(CommandPlacement::Host);
+        let on_account = constructed_environment(CommandPlacement::OperatorAccount);
         configure_environment_passthrough(Vec::new());
         unsafe {
             std::env::remove_var("SWAGE_TEST_UNNAMED_CREDENTIAL");
@@ -170,6 +181,11 @@ mod tests {
         }
         let names: Vec<_> = environment.iter().map(|(name, _)| name.clone()).collect();
         assert!(names.contains(&"SWAGE_TEST_LISTED".into()));
+        let without_listed: Vec<_> = on_host
+            .into_iter()
+            .filter(|(name, _)| name != "SWAGE_TEST_LISTED")
+            .collect();
+        assert_eq!(on_account, without_listed);
         assert!(!names.contains(&"SWAGE_TEST_UNNAMED_CREDENTIAL".into()));
         if std::env::var_os("PATH").is_some() {
             assert!(names.contains(&"PATH".into()));

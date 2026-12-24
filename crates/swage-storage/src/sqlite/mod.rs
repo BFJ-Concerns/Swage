@@ -53,6 +53,7 @@ use tokio::sync::Mutex;
 pub use prepared::{CommittedStore, PreparedStore};
 pub use release_steps::{DataRoot, SkillBundleDigests};
 use schema::ensure_schema;
+pub use schema::schema_fingerprint;
 use standing::Standing;
 
 /// SQLite-backed storage with WAL mode and async-safe connection access.

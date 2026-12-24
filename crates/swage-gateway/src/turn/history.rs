@@ -480,7 +480,10 @@ fn reasoning_format(
         Protocol::OpenAiResponses => Some(NativeReasoningFormat::OpenaiResponses),
         Protocol::OpenAi | Protocol::OpenRouter => Some(NativeReasoningFormat::ChatCompletions),
         Protocol::Google => Some(NativeReasoningFormat::GoogleGenerateContent),
-        Protocol::Codex | Protocol::Plugin => None,
+        Protocol::Codex
+        | Protocol::Antigravity
+        | Protocol::ClaudeSubscription
+        | Protocol::Plugin => None,
     }
 }
 

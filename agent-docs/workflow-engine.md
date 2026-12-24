@@ -111,28 +111,32 @@ conversation's turn take their models by two rules:
   run waits. A step run whose turn model is not the conversation's model
   takes the turn's model from the conversation's own catalogue.
 
-A run no conversation started keeps its topic's catalogue and the Default.
-A new call, or held worker opening, settles its model in
-`choose_worker_model` (`workflow/agent_call.rs`), which records who chose it
-(`WorkerModelChoice`) where the choice is made; the choice names the
-catalogue the model is read in and the source the worker's turn records
-(`request`, `light_work`, `conversation`, `configured_default`). The
-journal records the choice beside the request (`model_choice`, outside the
-request's hash), so a replayed call or held worker opening reads its names
-again in the catalogues it read them in (`held_worker_catalogues`) whatever
-its agent's settings say by then. Every worker's session records the model it
-opened on as its selection (`selected_model_id`), whoever chose it, so a held
-worker's later `send()` and a call continuing its `session` run on that model
-whatever its task, its agent's definition or the configured default would
-choose by then. A worker created on a catalogue other than its own records
-that scope in its session metadata (`model_catalogue_scope`), so its continued
-turns, delegations and workflows read its model, and that model's endpoint,
-from there. A worker also records the provider and model id its key named
-(`worker_model`; a held worker's opening journals it as `opened_on`, for the
-first turn); a continued turn, or work the worker delegates, is refused by the model's name, before
-any other refusal, once that key is switched off, gone, or names another
-model. A worker on its fallback records the fallback's scope and model
-while that turn runs.
+A run no conversation started keeps its topic's catalogue and the Default. A
+new call, or held worker opening, settles its model in `choose_worker_model`
+(`workflow/agent_call.rs`), which records who chose it (`WorkerModelChoice`)
+where the choice is made; the choice names the catalogue the model is read in
+and the source the worker's turn records (`request`, `light_work`,
+`conversation`, `configured_default`). The journal records the choice beside
+the request (`model_choice`, outside the request's hash), so a replayed call
+or held worker opening reads its names again in the catalogues it read them in
+(`held_worker_catalogues`) whatever its agent's settings say by then. Every
+worker's session records the model it opened on as its selection
+(`selected_model_id`), whoever chose it, so a held worker's later `send()` and
+a call continuing its `session` run on that model whatever its task, its
+agent's definition or the configured default would choose by then. A worker
+created on a catalogue other than its own records that scope in its session
+metadata (`model_catalogue_scope`), so its continued turns, delegations and
+workflows read its model, and that model's endpoint, from there. A worker also
+records the provider and model id its key named (`worker_model`; a held
+worker's opening journals it as `opened_on`, for the first turn). Once that
+key is switched off, gone, or names another model, a continued turn is refused
+by the model's name, and so is work the worker delegates that would run on
+that model. Delegated work whose task or agent names a model, or that is
+marked light where a Light work model is chosen, runs on that model and is not
+refused. A delegation is refused with "No model is offered for …" first where
+every model of the target agent's catalogue is switched off
+(`ensure_any_model_offered`, `turn/delegation.rs`). A worker on its fallback
+records the fallback's scope and model while that turn runs.
 
 `workerModel(role)` returns a captured key and is defined before the
 defaults header is evaluated, so the header may call it. A name that is not
@@ -151,7 +155,7 @@ override, but `undefined` at the call site falls back to the default.
 
 | Function | Returns | Notes |
 |---|---|---|
-| `agent(prompt, options?)` | `Promise<Value>` | Await the agent's output. Every option is optional: a worker needs no `agent` or `task` definition (model, effort and prompt suffice; `agent` given but empty is refused with `AgentRequiredError`). Accepted options: `agent`, `task`, `tools`, `skills`, `model`, `fallbackModel`, `effort`, `minEffort`, `timeoutMs`, `cwd`, `isolation`, `schema`, `maxAttempts`, `label`, `phase`, `identity`, `session`, `worker`, `elements`, `variables`, `assembly`; any other key throws `UnknownAgentOptionError` before a worker spawns. Shapes and defaults are in *`agent()` options* below. |
+| `agent(prompt, options?)` | `Promise<Value>` | Await the agent's output. Every option is optional: a worker needs no `agent` or `task` definition (model, effort and prompt suffice; `agent` given but empty is refused with `AgentRequiredError`). Accepted options: `agent`, `task`, `tools`, `skills`, `model`, `fallbackModel`, `effort`, `minEffort`, `timeoutMs`, `cwd`, `isolation`, `schema`, `maxAttempts`, `label`, `phase`, `identity`, `session`, `worker`, `elements`, `variables`, `assembly`; any other key whose value is not `undefined` throws `UnknownAgentOptionError` before a worker spawns. Shapes and defaults are in *`agent()` options* below. |
 | `agentStart(prompt, options?)` | Handle | Returns immediately with `.label`, `.done`, `.session`, `.workingDirectory` and a `.result` promise. On success it sets `.done` and updates the continuation token and host-resolved working directory from the response. Accepts the same options as `agent()`. |
 | `session(options?)` | `Promise<HeldWorker>` | Opens a held worker. Creation options: `agent`, `task`, `tools`, `skills`, `model`, `fallbackModel`, `effort`, `cwd`, `isolation`, `label`. |
 | `send(worker, prompt, options?)` | `Promise<Value>` | Runs the held worker's next sequential turn. Turn options: `schema`, `maxAttempts`, `timeoutMs`, `label`. |
@@ -162,7 +166,7 @@ override, but `undefined` at the call site falls back to the default.
 | `deliver(payload, options?)` | `Promise<EffectReceipt>` | Delivery effect. Only present where the script has a `delivery_grant` (`CreateWorkflowScriptRequest`, `UpdateWorkflowScriptRequest`: an array of targets, each with `kind` `webhook` (`url`, optional `secret_ref`) or `surface` (`surface_id`, a surface in the run's topic), and a `name`). `payload` is `{content: string, metadata?: Value}`; `options` is `{target?: string}`, the `name` of a granted target, defaulting to the first granted `webhook` target. A target not granted rejects with `DeliveryNotGrantedError` (`workflow_delivery::capability_from_grant`). Resolves to `{delivered: bool, target: string, effect_seq: number}`. |
 | `postEvent(kind, payload?)` | `Promise<Value>` | Appends to the run's durable pending-event queue and resolves to the stored event `{ seq, kind, payload, source }`. `kind` is any namespaced name — two or more non-empty segments joined by `.`, `:` or `/`, each made of ASCII letters, digits, `_` and `-` (`worker.report`, `decision.needed`); a bare word such as `escalation` is refused with `RunEventError`, and so is `worker-report`, which is one segment. |
 | `awaitEvent({ kinds })` | `Promise<Value>` | Parks the run until an undelivered event whose `kind` is in `kinds` (each namespaced) arrives, and resolves to the earliest such event in the same `{ seq, kind, payload, source }` shape, marking it delivered. Replay returns the recorded event. |
-| `hold({ content, verdicts })` | `Promise<{ verdict }>` | Parks the run on a decision: `content` is the question, `verdicts` the accepted answers (at least two distinct strings, or the raise is refused). Resolves with the chosen verdict once an agent holding the `workflow_hold` tool answers; see *Decision holds*. |
+| `hold({ content, verdicts })` | `Promise<{ verdict }>` | Parks the run on a decision: `content` is the question, `verdicts` the accepted answers (at least two distinct strings, or the raise is refused). Resolves with the chosen verdict once the hold is answered; see [Decision holds](#decision-holds). |
 | `gate(options?)` | `Promise<Value>` | Wake-gate evaluation. Options: `criteria` (string), `model` (optional override). `gate()` with no argument, or without `criteria`, is accepted and sends an empty string as the criteria, so the model judges the events against nothing stated; give `criteria` for a meaningful verdict. |
 | `deliverEvents(upToSeq)` | `Promise<Value>` | Stamps pending events as delivered up to a sequence number. |
 | `parallel(thunks)` | `Promise<Array>` | `Promise.all` with per-thunk worker-failure swallowing (a failed worker collapses its slot to `null`). A pre-spawn author error propagates and fails the run. |
@@ -191,7 +195,7 @@ with `String()`, so `tools: [42]` requests the name `"42"`. A non-array
 | `task` | string | none | Task definition; refused on a continued `session` (select it when the worker is created). |
 | `tools` | array of tool names | the worker's grants | Call-scoped allow-list, intersected with the dispatching context's and agent's grants: it narrows, never widens. |
 | `skills` | array of skill names | none | Skills resolved before the child starts; they add context, not tool authority. |
-| `model` | catalogue id or alias | the resolved default | Model to run on. |
+| `model` | catalogue id or alias | the task's or agent's own model, else the Light work model where the agent is marked light and one is chosen, else the starting conversation's model, else (no conversation) the Default | Model to run on. |
 | `fallbackModel` | catalogue id or alias | none | Used only when `model` cannot begin the call. |
 | `effort` | `off` `minimal` `low` `medium` `high` `xhigh` `max` | the continued session's recorded effort, else the model's default | Requested effort, mapped to what the model serves. |
 | `minEffort` | an effort level | none | The call is refused before spawning if the model would serve it below this. |
@@ -249,13 +253,18 @@ reasoning off; requested of a model that cannot, it clamps to the model's
 lowest level.
 
 A script's author reads the catalogue with the `model_list` tool
-(`crates/swage-gateway/src/tool/model_list.rs`). It returns each model's
-`id`, `aliases`, provider `model` name and vendor `family`, with
+(`crates/swage-gateway/src/tool/model_list.rs`). It returns each model's `id`,
+provider `model` name, `aliases` where it has any and vendor `family`
+(`claude`, `gpt` or `gemini`) where the name matches one, with
 `effort_levels`, the levels the model serves as asked, lowest first and
-including `off` where the model can switch reasoning off. Its `default` is
-the id a call runs on when neither the call nor the script's `defaults`
-header gives a `model`, an `agent` or a `task`. The ids it lists are the ones
-`model` and `fallbackModel` accept.
+including `off` where the model can switch reasoning off. Its `default`, left
+out where the catalogue does not offer it, is the scope's configured Default:
+the id a call that opens a new worker and gives no `model`, `agent` or `task`,
+in itself or in the `defaults` header, runs on in a run no conversation
+started. In a run a conversation started, such a call runs on that
+conversation's model. A call that continues a worker with `session` keeps that
+worker's model. The ids it lists are the ones `model` and `fallbackModel`
+accept.
 
 ### Structured output extraction
 
@@ -301,7 +310,8 @@ The worker's first turn opens its session with that task definition
 applied. Every later `send()` forwards the creation options again,
 `task` included, together with the continuation token, and runs under the
 task's instructions, permissions and output schema as they then stand, on the
-model the worker opened on. `agent()` and `agentStart()` continuing a
+model the worker's session records: the one it opened on, or the
+`fallbackModel` that served it. `agent()` and `agentStart()` continuing a
 `session` cannot name a task (`AgentCallError: task … cannot be selected on a
 continued session`); the worker keeps the one it was created with.
 
@@ -473,7 +483,7 @@ recovery strategy depends on `EffectKind`:
 | `per_route` | `BTreeMap<String, WorkflowRouteBudget>` | Per-provider-entry token ledgers. A model resolves to the provider entry named by its catalogue configuration; calls on one entry never consume another entry's allowance. |
 | `max_total_tokens` | `Option<u64>` | Token ceiling of the top-level ledger: the one ledger shared by every provider route without a `per_route` entry. |
 | `reserved_closing_tokens` | `Option<u64>` | Tokens held back from ordinary work for calls after wind-down. Part of, not in addition to, `max_total_tokens`. |
-| `max_concurrent_agent_calls` | `Option<u32>` | Concurrency semaphore size (default 4). |
+| `max_concurrent_agent_calls` | `Option<u32>` | Concurrency semaphore size (default 4; 0 counts as 1). |
 
 ### Per-route budgets
 
@@ -721,58 +731,36 @@ work that the closing partition cannot fund.
 
 ### Threshold
 
-`PARK_TIMER_THRESHOLD_MS = 60_000` (one minute). Timers shorter than
-this run as in-process sleeps.
+One minute. A shorter timer runs as an in-process sleep.
 
 ### Parking conditions
 
 A timer parks the run when all four hold:
 
-1. Remaining sleep ≥ `PARK_TIMER_THRESHOLD_MS`.
-2. No other timer is armed (`armed_timers` is empty).
-3. No host work is outstanding (`in_flight == 0`).
-4. No host command is queued or deferred (`ParkRefusal::QueuedCommand`).
+1. At least one minute of the sleep remains.
+2. No other timer is armed.
+3. No agent call, workflow call or wake-gate evaluation is under way.
+4. No host command is queued or deferred.
 
-Conditions 2–4 are the park guard (`RunParking::try_park`), which `hold()`
-and `awaitEvent()` also pass through; a hold additionally refuses to park
-while an answered concurrent sibling hold has not yet reached the script.
-When the guard refuses, the engine stays up and watches the wait in
+Conditions 2–4 also apply to `hold()` and `awaitEvent()`; a hold additionally
+does not park while an answered concurrent sibling hold has not yet reached
+the script. Where the conditions do not hold, the engine stays up and waits in
 process.
 
 ### How parking works
 
-1. `storage.set_workflow_run_parked(run_id, due)` sets state to `parked`
-   with `wake_at`.
-2. The `park` cancellation token fires, which triggers the `halt` token
-   (combined with `cancellation`), stopping the engine.
-3. The timer's reply sender is stashed (never resolved — the engine is
-   being torn down).
-4. Later timers arriving while parking join: their reply senders are
-   stashed, and `wake_at` is lowered to `min(current_due, new_due)`.
-
-Post-park, the run is removed from `active_workflow_runs`. No terminal
-state update — the run is dormant, not finished.
+A parked run has state `parked` and a `wake_at`. Its engine is stopped, and it
+has no terminal account: it is dormant, not finished. A timer that arrives
+while the run is parking lowers `wake_at` to the earlier of the two.
 
 ### Resumption
 
-The wake loop (`spawn_workflow_wake_loop`) runs on a 5-second tick
-(`WORKFLOW_WAKE_TICK`). Each pass (`resume_owed_workflow_runs`) first ends
-every `parked` run owed an ending, due or not, then takes the runs
-`resumable_workflow_runs` lists:
-
-- All `interrupted` runs.
-- All `parked` runs whose `wake_at ≤ now`.
-
-Each run owed an ending is ended with it; every other goes through
-`resume_workflow_run_record`:
-
-1. Compare-and-swap state transition to `running`
-   (`try_transition_workflow_run_state`).
-2. `relaunch_existing_run` replays the journal and continues execution. A
-   relaunch that fails before its engine starts returns the run to
-   `interrupted` for the next pass and writes no account; where that write
-  fails it is tried again apart from the pass until it succeeds or the
-  gateway stops (`return_unlaunched_run`).
+The gateway looks for runs to resume every 5 seconds. Each pass first ends the
+`parked` runs not yet due that are owed an ending. It then takes every
+`interrupted` run, and after them every `parked` run whose `wake_at` has come:
+each is ended if it is owed an ending, or set to `running` and continued by
+replaying its journal. A run whose engine cannot be prepared returns to
+`interrupted` for the next pass and gets no account.
 
 Only a run that cannot be resumed at all (its source is gone or no longer
 matches) gets an `interrupted_without_resume` account; a pass that fails
@@ -786,12 +774,9 @@ A replayed timer entry in status `started` re-arms with remaining time:
 
 ### Boot recovery
 
-At gateway startup, `record_gateway_interruption` appends an interruption
-record (`detected_at`, `run_state`) to the `interruptions_json` of every
-`running` and `parked` run, then transitions the `running` runs to
-`interrupted`; parked runs stay parked. The wake loop's first pass
-(immediate at spawn) picks these up alongside due parked runs and
-relaunches them by replay.
+When the gateway starts, every `running` and `parked` run gets an interruption
+record (`detected_at`, `run_state`). The `running` runs become `interrupted`,
+the parked ones stay parked, and the first resumption pass runs at once.
 
 ## Run events and the wake gate
 
@@ -883,23 +868,11 @@ as delivered. Journalled, idempotent.
 `AgentSessionRef { session_id: Uuid, thread_id: Uuid }` is the
 continuation token.
 
-Flow:
-
-1. Host returns `session_id` and `thread_id` in `AgentCallResult`.
-2. Engine wraps them in the `agentStart` handle's `.session` field.
-3. Script passes `handle.session` back as `options.session` in the next
-   `agent()` / `agentStart()` call.
-4. `AgentCallRequest.session` carries it to the host, which routes the
-   turn to the existing session/thread.
-
-Session validation: `run_ephemeral_agent_call` verifies the session was
-created by this run (checking completed `agent_call` journal entries for
-a matching `session_id`). Unrecognised sessions are rejected.
-
-Replay determinism: tokens come from journalled results, so a replayed
-run rebuilds identical tokens. `AgentCallRequest.session` uses
-`skip_serializing_if = "Option::is_none"` — without it, the args hash
-would change and replay would fail.
+Pass a finished `agentStart()` handle's `.session` as the `session` option of
+the next `agent()` or `agentStart()` call; that call continues the worker's
+session and thread. The session must have been created by this run; any other
+is refused with `AgentCallError`, as is a continued call that names a `model`.
+It holds through parking and replay.
 
 ## Cancellation
 
@@ -1026,15 +999,8 @@ can still be looked up even though the gateway could not read it back.
 | Mechanism | Scope | Default |
 |---|---|---|
 | Active-run cap | `start_run` callers | 4 (soft — bypassed by child runs and resumptions) |
-| Agent-call semaphore | Per-run | `max_concurrent_agent_calls` (default 4) |
-| `in_flight` counter | Per-run | Guards parking — no park while > 0 |
-| `agent_calls` counter | Per-run lifetime | Checked against `max_agent_calls` budget |
-
-The `in_flight` counter tracks agent calls, workflow calls, and gate
-evaluations. It is incremented in the host-command loop (deterministic
-boundary) and decremented in the spawned task on completion. The park
-guard reads this counter — the journal can lag a dispatch, so it must not
-be the guard.
+| Agent-call semaphore | Per-run | `max_concurrent_agent_calls` (default 4; 0 counts as 1) |
+| Agent-call cap | Per-run lifetime | `max_agent_calls` (none unless set) |
 
 ## Run detail
 
@@ -1332,16 +1298,3 @@ observations, an organising pass signposts what landed using
 orientation cards), and a synthesis pass delivers cited findings. The
 sweep's roles — scout, gatherers, organiser, synthesist — are bare
 dispatches inside the script, not standalone agent definitions.
-
-## Storage
-
-SQLite. Key tables:
-
-- `workflow_runs` — run records with `state`, `handover_json`,
-  `wake_at`, `dispatch_bound_agent_ids_json`.
-- `workflow_journal` — journal entries with `seq`, `completed_order`,
-  `kind`, `status`, `args_hash`, `request_json`, `result_json`,
-  `effect_kind`, `idempotency_key`.
-- `workflow_run_events` — run events with `seq`, `kind`,
-  `payload_json`, `delivered_wake_seq`, `delivered_at`. Partial index on
-  `(run_id, seq) WHERE delivered_at IS NULL` for pending-event queries.

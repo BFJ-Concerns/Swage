@@ -5,10 +5,41 @@
 //! contract, not the delegate.
 //!
 //! The output-validation infrastructure handles the actual validation and
-//! retry loop — this module only resolves which schema to use.
+//! retry loop — this module resolves which schema to use, and says to the
+//! model what it asks.
 
 use serde_json::Value;
 use swage_config::OutputConfig;
+
+use crate::event::SchemaValidationError;
+
+/// What a model is told of the schema its reply must match.
+pub fn output_requirements(schema: &Value) -> String {
+    format!(
+        "## Output Requirements\n\nReturn ONLY a JSON value that conforms to this JSON Schema. The schema is authoritative, including required properties and whether additional properties are allowed.\n\n{schema:#}"
+    )
+}
+
+/// What a model is told when its reply did not match: how, and what
+/// `requirements` ([`output_requirements`]) asked for.
+pub fn output_correction(errors: &[SchemaValidationError], requirements: &str) -> String {
+    let errors = errors
+        .iter()
+        .map(|error| {
+            if error.path.is_empty() {
+                format!("- {}", error.message)
+            } else {
+                format!("- {}: {}", error.path, error.message)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "Your response did not match the required JSON schema. \
+         Please try again, producing ONLY valid JSON that conforms \
+         to the schema.\n\nValidation errors:\n{errors}\n\n{requirements}"
+    )
+}
 
 /// Resolve the output schema for a delegation.
 ///

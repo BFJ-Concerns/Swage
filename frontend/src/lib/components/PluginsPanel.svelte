@@ -10,6 +10,7 @@
   import "./settings/catalogue.css";
   import { offeredModelKeys } from "./settings/offered-models";
   import { ApiError } from "../api/error";
+  import { installedProgram } from "../installed-programs";
   import { installPlugin, listPlugins, setPluginEnablement, setPluginSecretBinding } from "../api/plugins";
   import type { PluginInstallEnablement } from "../protocol/PluginInstallEnablement";
   import type { PluginPlacement } from "../protocol/PluginPlacement";
@@ -44,7 +45,7 @@
   const modelKeys = $derived(offeredModelKeys(models));
   const completionModels = $derived(modelKeys.filter((key) => {
     const provider = providers[models[key].provider_id];
-    return provider && provider.protocol !== "codex";
+    return provider && !installedProgram(provider.protocol);
   }));
   const selected = $derived(plugins.find((plugin) => plugin.name === selectedName) ?? null);
 

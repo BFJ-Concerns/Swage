@@ -23,7 +23,8 @@ use crate::skill::switches::SkillSwitches;
 /// Constructs typed elements from the resolved turn inputs:
 /// - `OrientationElement` — baseline identity, place, and capability, its tool
 ///   preferences following `offered_tools`, the tools the turn offers the
-///   model; always produces content, so an empty configuration still orients
+///   model, and `tools_without_effect`, the tools the agent's definition
+///   names that it is not given; always produces content, so an empty configuration still orients
 ///   the session
 /// - `PromptsElement` — from the merged instruction string, followed by the
 ///   operator-guidance rules (the standard agent-guidance files, resolved by
@@ -54,18 +55,22 @@ pub(crate) fn build_assembly_elements(
     environment: SessionEnvironment,
     available_skills: Vec<AvailableSkill>,
     offered_tools: swage_tool::registry::OfferedTools,
+    tools_without_effect: Vec<swage_protocol::client::context::ToolWithoutEffect>,
     model_id: &str,
     working_norms_scaffold: WorkingNormsScaffold,
     hierarchy: &[(HierarchyLevel, PathBuf)],
     requested_elements: Option<&[String]>,
 ) -> Vec<Box<dyn ContextElement>> {
     let mut elements: Vec<Box<dyn ContextElement>> = vec![
-        Box::new(OrientationElement::new(
-            environment,
-            available_skills,
-            offered_tools.names,
-            offered_tools.secret_reference_parameters,
-        )),
+        Box::new(
+            OrientationElement::new(
+                environment,
+                available_skills,
+                offered_tools.names,
+                offered_tools.secret_reference_parameters,
+            )
+            .with_tools_without_effect(tools_without_effect),
+        ),
         // Models arrive over the proxy bare: the norms their own harness
         // would have supplied come from the assembly, keyed by the coming
         // turn's model family.

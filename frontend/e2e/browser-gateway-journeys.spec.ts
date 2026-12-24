@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { expect, test, type Locator, type Page, type WebSocketRoute } from "@playwright/test";
 import { startIsolatedStack } from "./isolated-stack";
 import type { ConversationThreadDetail } from "../src/lib/protocol/ConversationThreadDetail";
+import type { SkillItem } from "../src/lib/protocol/SkillItem";
 import type { TurnGraphResponse } from "../src/lib/protocol/TurnGraphResponse";
 
 const frontendDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -115,7 +116,8 @@ test("discovers slash commands and shows loaded skills live and after reload", a
   const menu = page.getByRole("listbox", { name: "Commands and skills" });
   const { skills } = await (await request.get("/api/skills?agent_id=gateway")).json();
   await composer.press("/");
-  await expect(menu.getByRole("option")).toHaveCount(skills.length);
+  const switchedOn = skills.filter((skill: SkillItem) => skill.switched_on);
+  await expect(menu.getByRole("option")).toHaveCount(switchedOn.length);
   await composer.pressSequentially("rese");
   await expect(menu.getByRole("option")).toHaveCount(1);
   await composer.press("Enter");

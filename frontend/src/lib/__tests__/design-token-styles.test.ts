@@ -26,6 +26,7 @@ import turnContextInspector from "../components/TurnContextInspector.svelte?raw"
 import accessibilitySettings from "../components/settings/AccessibilitySettingsPanel.svelte?raw";
 import appearanceSettings from "../components/settings/AppearanceSettingsPanel.svelte?raw";
 import codexProviderAuthentication from "../components/settings/CodexProviderAuthentication.svelte?raw";
+import programAuthentication from "../components/settings/ProgramAuthentication.svelte?raw";
 import providerConfiguration from "../components/settings/ProviderConfiguration.svelte?raw";
 import providerCreation from "../components/settings/ProviderCreation.svelte?raw";
 import providerDefaultModel from "../components/settings/ProviderDefaultModel.svelte?raw";
@@ -59,6 +60,7 @@ const STYLED_SURFACES: Record<string, string> = {
   AccessibilitySettingsPanel: accessibilitySettings,
   AppearanceSettingsPanel: appearanceSettings,
   CodexProviderAuthentication: codexProviderAuthentication,
+  ProgramAuthentication: programAuthentication,
   ProviderConfiguration: providerConfiguration,
   ProviderCreation: providerCreation,
   ProviderDefaultModel: providerDefaultModel,
