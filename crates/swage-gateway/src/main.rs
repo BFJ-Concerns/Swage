@@ -135,8 +135,8 @@ fn main() {
     // Runtime shutdown joins blocking work and drops remaining async tasks
     // before the next process is allowed to open this root.
     drop(runtime);
-    if let (Some(started_as), Some(hold)) = (restart, root_hold.take()) {
-        eprintln!("{}", started_as.replace_process(hold));
+    if let (Some((started_as, port)), Some(hold)) = (restart, root_hold.take()) {
+        eprintln!("{}", started_as.replace_process(port, hold));
         std::process::exit(1);
     }
     drop(root_hold);
@@ -146,10 +146,11 @@ fn main() {
 }
 
 /// Run what the command line asks for and give the exit code, or, in
-/// `restart`, how to run a gateway that ended to be started again.
+/// `restart`, how to run a gateway that ended to be started again and the port
+/// it served on.
 async fn run(
     root_hold: &mut Option<swage_gateway::data_root_hold::DataRootHold>,
-    restart: &mut Option<StartedAs>,
+    restart: &mut Option<(StartedAs, u16)>,
 ) -> Option<i32> {
     let args: Vec<_> = std::env::args_os().collect();
     if args
@@ -233,8 +234,8 @@ async fn run(
             swage_gateway::startup::run_gateway(port, host, log, &started_as, root_hold).await;
         return Some(match ended {
             Ok(RunEnd::Stopped) => 0,
-            Ok(RunEnd::ToRestart) => {
-                *restart = Some(started_as);
+            Ok(RunEnd::ToRestart { port }) => {
+                *restart = Some((started_as, port));
                 0
             }
             Err(error) => {

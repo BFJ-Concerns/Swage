@@ -3748,6 +3748,8 @@ call placement can be read; a failure is refused and the gateway runs on. The
 gateway then stops as at any stop, and `self_restart.rs` (`StartedAs`)
 replaces its process with the program at the same path, under the arguments
 and environment it was started with, keeping its PID and passing on its hold.
+A gateway set to port `0` listens again on the port it had, unless something
+else has taken it.
 A stop asked for meanwhile is a stop.
 
 ## Wire error contract

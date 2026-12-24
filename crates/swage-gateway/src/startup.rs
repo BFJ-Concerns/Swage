@@ -110,7 +110,8 @@ pub async fn run_gateway(
         let opened_placement = open_provider_call_placement(held)?;
         let address = gateway_bind_address(&config.server.host, config.server.port)
             .map_err(|error| error.to_string())?;
-        let listener = tokio::net::TcpListener::bind(address)
+        let listener = started_as
+            .listen(address)
             .await
             .map_err(|error| format!("Failed to bind to {address}: {error}"))?;
         init_logging(&config);
@@ -194,7 +195,7 @@ pub async fn run_gateway(
     }
     .await;
     let result = match result {
-        Ok(RunEnd::ToRestart) if crate::shutdown::stop_signalled_by_now(&stop).await => {
+        Ok(RunEnd::ToRestart { .. }) if crate::shutdown::stop_signalled_by_now(&stop).await => {
             Ok(RunEnd::Stopped)
         }
         result => result,
@@ -822,7 +823,7 @@ async fn run_admitted(
     }
     served.map_err(|error| format!("Gateway server failed: {error}"))?;
     Ok(if state.restart_asked() {
-        RunEnd::ToRestart
+        RunEnd::ToRestart { port: gateway_port }
     } else {
         RunEnd::Stopped
     })

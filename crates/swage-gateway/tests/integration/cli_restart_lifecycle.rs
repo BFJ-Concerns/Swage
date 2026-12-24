@@ -374,8 +374,8 @@ async fn serving_run(probe: &GatewayProbe) -> Option<(RuntimeMetadata, String)> 
 }
 
 /// A gateway `swage gateway start` left running starts itself again when it
-/// is asked to over its API, as the same process with the environment it was
-/// started with, and goes on where a fresh start would fail.
+/// is asked to over its API, as the same process at the same address with the
+/// environment it was started with, and goes on where a fresh start would fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_started_gateway_restarts_itself_and_refuses_where_it_could_not_start_again() {
     GatewayProbe::new()
@@ -416,14 +416,17 @@ async fn a_started_gateway_restarts_itself_and_refuses_where_it_could_not_start_
                 }
             };
             assert_eq!(second.pid, first.pid);
+            assert_eq!(second.address, first.address);
             // The hold is passed under a variable that names descriptors,
-            // which the detached start passed too.
+            // which the detached start passed too. The port the first run
+            // served on is the restart's own to pass.
             let named = |environment: Vec<u8>| {
                 let mut names: Vec<_> = environment
                     .split(|byte| *byte == 0)
                     .filter_map(|entry| entry.split(|byte| *byte == b'=').next())
                     .map(<[u8]>::to_vec)
                     .collect();
+                names.retain(|name| name != b"SWAGE_RESTART_PORT");
                 names.sort();
                 names
             };
