@@ -62,10 +62,12 @@ sequences by hand:
   them; a build run's shakedown runs them once over everything it landed.
   `just test-e2e -g "<journey title>"` runs one journey through the launcher
   that gives it its gateway and environment.
-- `just test-repeat <filter> <count>` for a test that fails by chance. It runs
-  the tests the filter selects `<count>` times under the load a full gate
-  makes, with the temporary directory on each of several kinds of filesystem,
-  and reports failures over runs for each.
+- `just test-repeat <filter> <count>` for a Rust test that fails by chance. It
+  runs the whole Rust workspace `<count>` times, for the load a full gate
+  makes, with the temporary directory on a disk and then again with it in
+  memory. The filter, a regular expression over test names, chooses only which
+  tests it reports, as failures over runs on each of the two filesystems, so a
+  narrow filter is no quicker. It runs no doctest, frontend or desktop test.
 - `just verify` before landing (`just ci` is an alias). It runs these
   stages in order; the last two both run once the first passes:
   1. **Static gate**, which is `just check-gate`.
