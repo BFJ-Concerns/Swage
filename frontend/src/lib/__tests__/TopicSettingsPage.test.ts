@@ -455,11 +455,11 @@ describe("TopicSettingsPage", () => {
     await tick();
     buttonNamed("Attach the folder").click();
     await flushUi();
-    expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", { path: "/work/new", label: undefined, permissions: ["read", "write"], set_as_default: false });
+    expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", { path: "/work/new", label: undefined, permissions: ["read", "write"] });
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(2);
   });
 
-  it("uses the first attached workspace as the working folder and honours access choices", async () => {
+  it("attaches the first folder with the access chosen for it", async () => {
     vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValue([]);
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
@@ -475,7 +475,7 @@ describe("TopicSettingsPage", () => {
     buttonNamed("Attach the folder").click();
     await flushUi();
     expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", {
-      path: "/work/first", label: undefined, permissions: ["read"], set_as_default: true,
+      path: "/work/first", label: undefined, permissions: ["read"],
     });
   });
 
@@ -572,6 +572,21 @@ describe("TopicSettingsPage", () => {
     expect(document.querySelector('[aria-label^="Replacement path for Source"]')).toBeNull();
     expect(relink.isConnected).toBe(false);
     expect(topicsApi.detachTopicWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("says where a folder's path leads now and offers that place to accept", async () => {
+    const replaced = {
+      id: "workspace-1", topic_id: "topic-1", label: "Source", path: "/work/source",
+      canonical_path: "/work/source", is_missing: true, leads_to: "/srv/elsewhere", permissions: ["read", "write"],
+      is_trusted: true, is_default: true, created_at: "2026-05-26T10:00:00Z",
+    };
+    vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValue([replaced]);
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
+    await flushUi();
+    expect(listItemNamed("Source").textContent).toContain("now leads to /srv/elsewhere, which is not the folder you attached");
+    buttonNamed("Use this path", listItemNamed("Source")).click();
+    await flushUi();
+    expect(topicsApi.relinkTopicWorkspace).toHaveBeenCalledWith("topic-1", "workspace-1", "/srv/elsewhere");
   });
 
   it("retries only a failed surface-library load from the shared alert", async () => {

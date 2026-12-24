@@ -845,6 +845,7 @@ async fn an_action_finishes_and_is_recorded_after_its_request_is_dropped() {
     use swage_storage::ApprovalStore;
 
     let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
+    crate::test_support::refuse_unanswerable_questions(&fixture.storage, &fixture.state).await;
     let state = fixture.state.clone();
     let call = ReplyControlCall {
         session_id: fixture.session_id,
@@ -2206,6 +2207,8 @@ async fn a_run_an_agents_control_starts_is_that_agents() {
         tool: "conversation_turn",
         session_id: agents_session,
         agent_id: "gateway".into(),
+        policy: None,
+        turn_id: None,
     }
     .into();
     let person = RouteCaller::default();
@@ -2273,9 +2276,74 @@ async fn a_run_an_agents_control_starts_is_that_agents() {
         2,
         "the agent's two and none of the person's"
     );
+    let mut operations: Vec<_> = stood_in
+        .iter()
+        .map(|act| act.metadata["action"].as_str().unwrap())
+        .collect();
+    operations.sort_unstable();
+    assert_eq!(
+        operations,
+        ["invoke_offered_reply_control", "invoke_reply_control"],
+        "each act is recorded as the operation that did it"
+    );
     for act in stood_in {
         assert_eq!(act.entity_id, fixture.reply_id.to_string());
         assert_eq!(act.metadata["agent_session_id"], json!(agents_session));
         assert_eq!(act.metadata["detail"]["control"], "run-starter/start_run");
     }
+}
+
+/// An agent stopped while its control waits stops the control with it, and
+/// the record says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_stops_with_the_agent_that_ran_it() {
+    use swage_storage::store::{SessionStore, TopicStore};
+
+    let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
+    let topic = fixture.storage.general_scope().await.unwrap();
+    let agents_session = fixture
+        .storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap()
+        .id;
+    let agent: RouteCaller = crate::config_change::AgentCaller {
+        tool: "conversation_turn",
+        session_id: agents_session,
+        agent_id: "gateway".into(),
+        policy: None,
+        turn_id: None,
+    }
+    .into();
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+    let state = fixture.state.clone();
+    let call = call_for(&fixture, fixture.reply_id, "write_then_read", 1, None);
+    let request = tokio::spawn(async move { invoke(&state, &agent, call).await });
+    super::tests::next_question(&mut listened).await;
+
+    request.abort();
+
+    let invoked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let events = fixture.storage.list_audit_events().await.unwrap();
+            if let Some(event) = events
+                .into_iter()
+                .find(|event| event.event_kind == INVOKED_EVENT_KIND)
+            {
+                return event;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the control ends with its agent");
+    assert_eq!(invoked.metadata["outcome"], "interrupted");
+    assert_eq!(
+        invoked.metadata["error"],
+        "the agent that ran it was stopped"
+    );
 }

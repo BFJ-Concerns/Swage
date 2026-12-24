@@ -78,6 +78,8 @@ mod conversation;
 mod conversation_turn;
 mod definition;
 mod pending_question;
+#[cfg(test)]
+mod recorded_acts_tests;
 mod recovery_export;
 mod remembered_answer;
 mod route_call;
@@ -191,6 +193,21 @@ impl ResourceTool {
             .iter()
             .find(|route| route.operation_id == id)
     }
+}
+
+/// Why a call that would give a topic's agents a folder is refused before the
+/// person is asked about it: the path it names leads to another
+/// ([`crate::service::refusal_of_a_link`]).
+pub(crate) fn refusal_of_a_linked_folder(tool: &str, params: &Value) -> Option<String> {
+    let gives_a_folder = tool == topic::TOPIC.resource.kind()
+        && params["explain"] != true
+        && params[OPERATION]
+            .as_str()
+            .is_some_and(|operation| topic::GIVE_A_FOLDER.contains(&operation));
+    gives_a_folder
+        .then(|| params["body"]["path"].as_str())
+        .flatten()
+        .and_then(crate::service::refusal_of_a_link)
 }
 
 /// Whether an operation only reads: it returns what is stored and changes

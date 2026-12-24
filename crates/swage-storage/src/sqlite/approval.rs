@@ -10,7 +10,8 @@ use swage_protocol::client::question::{
 };
 
 use crate::model::{
-    ApprovalRequest, ApprovalState, NewApprovalRequest, NewAuditEvent, StoredRememberedAnswer,
+    ActingAgent, ApprovalRequest, ApprovalState, NewApprovalRequest, NewAuditEvent,
+    StoredRememberedAnswer,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::ApprovalStore;
@@ -226,8 +227,9 @@ fn store_remembered_answer(
 
 #[async_trait]
 impl ApprovalStore for SqliteStorage {
-    async fn create_approval(
+    async fn create_approval_as(
         &self,
+        id: Uuid,
         mut approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError> {
         self.mask(&mut approval.prompt);
@@ -251,7 +253,6 @@ impl ApprovalStore for SqliteStorage {
         }
 
         self.with_conn(move |conn| {
-            let id = Uuid::new_v4();
             let now = Utc::now();
             let now_str = now.to_rfc3339();
             let subject_text = to_json_text(&approval.subject)?;
@@ -546,7 +547,7 @@ impl ApprovalStore for SqliteStorage {
         &self,
         id: Uuid,
         source: &str,
-        made_in: Option<Uuid>,
+        forgotten_by: Option<ActingAgent>,
     ) -> Result<Option<RememberedAnswer>, StorageError> {
         let source = source.to_owned();
         self.with_conn(move |conn| {
@@ -568,6 +569,16 @@ impl ApprovalStore for SqliteStorage {
                 "DELETE FROM remembered_answers WHERE id = ?1",
                 params![id.to_string()],
             )?;
+            let mut metadata = serde_json::json!({
+                "kind": kept.answer.subject.kind(),
+                "subject": kept.answer.subject,
+                "remembered_for": kept.answer.remembered_for,
+                "leaves_out": kept.answer.leaves_out,
+                "source": source,
+            });
+            if let Some(agent) = forgotten_by {
+                agent.name_in(&mut metadata);
+            }
             crate::sqlite::audit::insert_audit_event(
                 &transaction,
                 NewAuditEvent {
@@ -580,14 +591,7 @@ impl ApprovalStore for SqliteStorage {
                     entity_id: id.to_string(),
                     event_kind: "answer_forgotten".to_string(),
                     summary: "remembered answer forgotten".to_string(),
-                    metadata: serde_json::json!({
-                        "kind": kept.answer.subject.kind(),
-                        "subject": kept.answer.subject,
-                        "remembered_for": kept.answer.remembered_for,
-                        "leaves_out": kept.answer.leaves_out,
-                        "source": source,
-                        "made_in_session": made_in,
-                    }),
+                    metadata,
                 },
             )?;
             transaction.commit()?;

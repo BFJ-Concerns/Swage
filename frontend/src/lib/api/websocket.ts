@@ -13,6 +13,12 @@
 // silence limit `attached` declared as dead, dialling again. A view refused
 // because another holds the conversation goes on dialling until it is
 // admitted.
+//
+// A frame sent before the gateway has said so waits here and is written
+// once, to the socket that is admitted: never to one that may yet be
+// refused or lost, so nothing is sent twice. A frame that cannot be sent is
+// reported with the reason, and a message's report names the message, so
+// that what the person wrote can be given back to them.
 
 import {
   isKnownServerEventType,
@@ -36,11 +42,28 @@ export type StatusChangeHandler = (
 ) => void;
 
 export interface WebSocketClient {
+  /**
+   * Open `conversationId`, or ask for it afresh. What waits to be sent to
+   * the same conversation goes on waiting.
+   */
   connect(conversationId: string): void;
   send(event: ClientEvent): void;
+  /**
+   * Give back every message still waiting for the connection, with `reason`,
+   * so that none of them is sent.
+   */
+  takeBackMessages(reason: string): void;
+  /** Close the connection, giving back first whatever waited to be sent. */
   disconnect(): void;
   onEvent(handler: ServerEventHandler): void;
   onStatusChange(handler: StatusChangeHandler): void;
+  /** Whether something sent here still waits for the connection. */
+  hasWaitingFrames(): boolean;
+  /**
+   * Hear when the last of what waited has been sent or given back, so
+   * that a connection kept only for it can be let go.
+   */
+  onWaitingOver(handler: () => void): void;
 }
 
 export interface WebSocketClientOptions {
@@ -87,14 +110,30 @@ const BACKOFF_FACTOR = 2;
 // connection: the next drop is retried from the base delay.
 const STEADY_CONNECTION_MS = BACKOFF_MAX_MS;
 
-// A view refused because another holds the conversation dials again soon,
-// for a holder that was already closing (the page this one replaced on a
-// refresh), and then at this interval until the holder goes. It dials only
-// while its page is in sight: the holder's own redial after a dropped
-// connection is then not raced by a page nobody is looking at, which would
-// take the conversation from the one in use.
+// The gateway refuses a view only once the holder has answered it, and a
+// holder that has just gone can have an answer still on its way. So one
+// refusal does not yet say that another view is there: the view asks again
+// soon, and takes a second refusal running as the fact. From then it dials
+// at the longer interval until the holder goes. It dials only while its
+// page is in sight: the holder's own redial after a dropped connection is
+// then not raced by a page nobody is looking at, which would take the
+// conversation from the one in use.
 const REFUSED_FIRST_REDIAL_MS = 1_000;
 const REFUSED_REDIAL_MS = 5_000;
+const REFUSALS_THAT_SHOW_A_HOLDER = 2;
+
+// How long a frame waits for the connection before it is reported unsent.
+// Long enough for the gateway to let go of a holder whose connection died
+// without closing (ten seconds by default) and for a gateway that is
+// restarting to come back, at the fourth redial.
+const SEND_WAIT_MS = 20_000;
+
+const HELD_ELSEWHERE = "This conversation is open in another tab. It opens here once that tab closes.";
+const NOT_SENT_HELD_ELSEWHERE =
+  "Your message was not sent, because this conversation is open in another tab. Send it from that tab, or close that tab and send it again here.";
+const NOT_SENT_NO_CONNECTION =
+  "Your message was not sent, because this page could not connect to the gateway. Send it again once the page has reconnected.";
+const NOT_SENT_NOT_OPEN = "Your message was not sent, because this conversation is not open here.";
 
 // The channels the conversation surface draws inline: tools for call cards,
 // retry for provider retry chips.
@@ -112,10 +151,16 @@ export function createWebSocketClient(
 
   const eventHandlers: ServerEventHandler[] = [];
   const statusHandlers: StatusChangeHandler[] = [];
+  const waitingOverHandlers: (() => void)[] = [];
 
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectDelay = BACKOFF_BASE_MS;
-  let refusedRedialDelay = REFUSED_FIRST_REDIAL_MS;
+  // Refusals in a row since the view last held, or first asked for, the
+  // conversation.
+  let refusals = 0;
+  // Why the conversation cannot be opened at all, once the gateway has
+  // said so: nothing dials again until connect().
+  let cannotOpen: string | null = null;
   // Ends the wait of a refused view for its page to come into sight.
   let stopSightWatch: (() => void) | null = null;
 
@@ -124,18 +169,15 @@ export function createWebSocketClient(
   let lastHeardAt = 0;
   let silenceTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // Frames queued during opening are sent on upgrade, then retained until a
-  // server event confirms admission. A refused socket upgrades too, but never
-  // reads client frames. Retention lets refusal report their delivery failure.
-  // connect()/disconnect() clear them so they cannot cross conversations.
-  let pendingFrames: ClientEvent[] = [];
+  // Frames waiting for the gateway to admit a socket, each with the timer
+  // that ends its wait. None has been written to any socket.
+  // connect()/disconnect() drop them so they cannot cross conversations.
+  let waitingFrames: { frame: ClientEvent; giveUp: ReturnType<typeof setTimeout> }[] = [];
   let ownershipConfirmed = false;
   // Each attempt reads the socket's address (with the page token) before it
   // dials. An attempt a later connect() or disconnect() has replaced drops
-  // the address it read, and a send() while the address is read queues as
-  // for a connecting socket.
+  // the address it read.
   let attempt = 0;
-  let readingAddress = false;
 
   // ---- Helpers ----------------------------------------------------------------
 
@@ -143,22 +185,64 @@ export function createWebSocketClient(
     for (const handler of statusHandlers) handler(status, message, sentPendingMessages);
   }
 
-  function emitDeliveryFailure(frame: ClientEvent): void {
-    const deliveryError: ServerEvent = {
-      type: "error",
-      code: frame.type === "send_message" ? "not_connected" : "frame_not_sent",
-      message: frame.type === "send_message"
-        ? "Not connected to the conversation — the message was not sent."
-        : "Not connected to the conversation — the action was not sent.",
-      ...(frame.type === "send_message" && frame.client_id ? { deliveryClientId: frame.client_id } : {}),
-    };
-    for (const handler of eventHandlers) handler(deliveryError);
+  // Reports a frame that was never sent. A message's report is the one the
+  // gateway makes of a message it would not take, so the page treats both
+  // alike: the person gets back what they wrote, with the reason.
+  function reportUnsent(frame: ClientEvent, messageReason: string): void {
+    const report: ServerEvent = frame.type === "send_message"
+      ? { type: "message_refused", client_id: frame.client_id ?? null, code: "not_connected", message: messageReason }
+      : { type: "error", code: "frame_not_sent", message: "Not connected to the conversation — the action was not sent." };
+    for (const handler of eventHandlers) handler(report);
   }
 
-  function takePendingFrames(): ClientEvent[] {
-    const frames = pendingFrames;
-    pendingFrames = [];
-    return frames;
+  // Every frame that waits ends in one of two ways: it is written once to
+  // an admitted socket, or it is reported unsent. Whoever takes the frames
+  // owes each of them one or the other.
+  function takeWaitingFrames(): ClientEvent[] {
+    const waiting = waitingFrames;
+    waitingFrames = [];
+    return waiting.map(({ frame, giveUp }) => {
+      clearTimeout(giveUp);
+      return frame;
+    });
+  }
+
+  function giveBackWaitingFrames(messageReason: string): void {
+    for (const frame of takeWaitingFrames()) reportUnsent(frame, messageReason);
+  }
+
+  function waitingOver(): void {
+    if (waitingFrames.length > 0) return;
+    for (const handler of waitingOverHandlers) handler();
+  }
+
+  function waitForConnection(frame: ClientEvent): void {
+    const waiting = {
+      frame,
+      giveUp: setTimeout(() => {
+        waitingFrames = waitingFrames.filter((entry) => entry !== waiting);
+        reportUnsent(frame, NOT_SENT_NO_CONNECTION);
+        waitingOver();
+      }, SEND_WAIT_MS),
+    };
+    waitingFrames.push(waiting);
+  }
+
+  // Says the conversation cannot be had on this connection, giving back
+  // first what waited for it. The page so hears of an unsent message while
+  // it still knows it as a message, and not, the status having come first,
+  // as a turn whose ending it must look for in the record. Says nothing
+  // once a handler has connected or disconnected.
+  function giveUpWaiting(statusMessage: string, messageReason: string): void {
+    const standing = attempt;
+    const waited = waitingFrames.length > 0;
+    giveBackWaitingFrames(messageReason);
+    if (attempt === standing) emitStatus("error", statusMessage);
+    if (waited && attempt === standing) waitingOver();
+  }
+
+  function shownHeldElsewhere(): boolean {
+    return refusals >= REFUSALS_THAT_SHOW_A_HOLDER;
   }
 
   function stopWaitingToDial(): void {
@@ -236,21 +320,16 @@ export function createWebSocketClient(
     ownershipConfirmed = false;
     const thisAttempt = ++attempt;
     const openingConversationId = conversationId;
-    readingAddress = true;
     gatewaySocketUrl(`/api/conversations/${openingConversationId}/ws`, options?.wsBaseUrl, VIEW_CHANNELS).then(
       (url) => {
         if (thisAttempt !== attempt) return;
-        readingAddress = false;
         openSocket(url, openingConversationId);
       },
       () => {
         // No address to dial — the gateway is down or this page is not
         // paired: the same as a socket that failed to open.
         if (thisAttempt !== attempt) return;
-        readingAddress = false;
-        const frames = takePendingFrames();
         emitStatus("reconnecting");
-        frames.forEach(emitDeliveryFailure);
         if (thisAttempt === attempt) scheduleReconnect();
       },
     );
@@ -270,9 +349,6 @@ export function createWebSocketClient(
       // to the base rate at every recovery. It resets when this connection
       // closes after holding steady, or on an explicit connect().
       openedAt = Date.now();
-      // Deliver anything queued while the handshake was in flight. The
-      // gateway reads it only if it admits this socket.
-      for (const frame of pendingFrames) socket.send(JSON.stringify(frame));
     };
 
     socket.onmessage = (event: MessageEvent) => {
@@ -281,18 +357,20 @@ export function createWebSocketClient(
       try {
         const parsed = parseServerEventFrame(JSON.parse(event.data as string));
         if (parsed.type === "error" && parsed.code === "already_connected") {
-          const frames = takePendingFrames();
+          refusals += 1;
           const refused = attempt;
           ws = null;
           socket.close(1000, "connection refused");
-          emitStatus("error", "This conversation is open in another tab. It opens here once that tab closes.");
-          frames.forEach(emitDeliveryFailure);
+          if (shownHeldElsewhere()) {
+            giveUpWaiting(HELD_ELSEWHERE, NOT_SENT_HELD_ELSEWHERE);
+          } else {
+            emitStatus("reconnecting");
+          }
           // Ownership refusal describes this connection, not the running
           // turn. The holder may go at any time: keep asking, unless what
           // was just told of the refusal has connected or disconnected.
           if (attempt !== refused) return;
-          dialAfter(refusedRedialDelay, dialOnceInSight);
-          refusedRedialDelay = REFUSED_REDIAL_MS;
+          dialAfter(shownHeldElsewhere() ? REFUSED_REDIAL_MS : REFUSED_FIRST_REDIAL_MS, dialOnceInSight);
           return;
         }
         if (parsed.type === "heartbeat") {
@@ -305,9 +383,14 @@ export function createWebSocketClient(
           // Any other frame comes from an admitted one, whose first is
           // `attached`.
           ownershipConfirmed = true;
-          refusedRedialDelay = REFUSED_FIRST_REDIAL_MS;
-          const sentMessages = takePendingFrames().some((frame) => frame.type === "send_message");
-          emitStatus("connected", undefined, sentMessages);
+          refusals = 0;
+          // What waited for the connection goes now, once, on the socket
+          // the gateway has admitted.
+          const frames = takeWaitingFrames();
+          for (const frame of frames) socket.send(JSON.stringify(frame));
+          emitStatus("connected", undefined, frames.some((frame) => frame.type === "send_message"));
+          if (ws !== socket) return;
+          if (frames.length > 0) waitingOver();
           if (ws !== socket) return;
         }
         for (const handler of eventHandlers)
@@ -332,13 +415,10 @@ export function createWebSocketClient(
       // longer owns this client's status or reconnect timer.
       if (ws !== socket) return;
       stopSilenceWatch();
-      // After the upgrade the gateway may already have read these frames.
-      // Reconnect to recover their state without reporting failure or resending.
-      const frames = takePendingFrames();
+      // What was waiting for this socket to be admitted was never written
+      // to it, and goes on waiting for the next.
       emitStatus("reconnecting");
       if (!opened) {
-        frames.forEach(emitDeliveryFailure);
-        if (ws !== socket) return;
         // Browsers hide the HTTP upgrade response. Ask the detail endpoint
         // whether this conversation can still be opened; network/server
         // failures remain retryable, while a missing or invalid id does not.
@@ -348,7 +428,8 @@ export function createWebSocketClient(
           if (ws !== socket) return;
           if (error instanceof ApiError && (error.status === 404 || error.status === 422)) {
             ws = null;
-            emitStatus("error", `Could not open the conversation: ${error.message}`);
+            cannotOpen = `Could not open the conversation: ${error.message}`;
+            giveUpWaiting(cannotOpen, `Your message was not sent. ${cannotOpen}`);
             return;
           }
         }
@@ -375,34 +456,57 @@ export function createWebSocketClient(
         previous.close(1000, "switching conversation");
       }
 
+      // Asking again for the same conversation, as Reconnect does, leaves
+      // what waits for it waiting. Nothing waits across conversations.
+      if (id !== conversationId) giveBackWaitingFrames(NOT_SENT_NOT_OPEN);
       conversationId = id;
       reconnectDelay = BACKOFF_BASE_MS;
-      refusedRedialDelay = REFUSED_FIRST_REDIAL_MS;
-      pendingFrames = [];
+      refusals = 0;
+      cannotOpen = null;
       stopSilenceWatch();
       attemptConnect();
     },
 
     send(event: ClientEvent): void {
-      // Callers should not need to track readyState themselves: an open
-      // socket sends now, a connecting one queues for the open flush, and
-      // anything else reports which send failed.
-      if (ws !== null && ws.readyState === WebSocket.OPEN) {
-        if (!ownershipConfirmed) pendingFrames.push(event);
+      // Callers should not need to track the connection themselves: an
+      // admitted socket sends now, and while a connection is being made
+      // the frame waits for it. Only where none is being made is the frame
+      // reported unsent at once.
+      if (ws !== null && ws.readyState === WebSocket.OPEN && ownershipConfirmed) {
         ws.send(JSON.stringify(event));
         return;
       }
-      if (readingAddress || (ws !== null && ws.readyState === WebSocket.CONNECTING)) {
-        pendingFrames.push(event);
+      if (conversationId === null) {
+        reportUnsent(event, NOT_SENT_NOT_OPEN);
         return;
       }
-      emitDeliveryFailure(event);
+      if (cannotOpen !== null) {
+        reportUnsent(event, `Your message was not sent. ${cannotOpen}`);
+        return;
+      }
+      waitForConnection(event);
+      // The person is acting now: a dial that was waiting its turn goes at
+      // once, and its outcome settles what waits.
+      if (reconnectTimer !== null || stopSightWatch !== null) {
+        stopWaitingToDial();
+        attemptConnect();
+      }
+    },
+
+    takeBackMessages(reason: string): void {
+      const messages = waitingFrames.filter(({ frame }) => frame.type === "send_message");
+      if (messages.length === 0) return;
+      waitingFrames = waitingFrames.filter((entry) => !messages.includes(entry));
+      for (const { frame, giveUp } of messages) {
+        clearTimeout(giveUp);
+        reportUnsent(frame, reason);
+      }
+      waitingOver();
     },
 
     disconnect(): void {
-      pendingFrames = [];
+      giveBackWaitingFrames(NOT_SENT_NOT_OPEN);
       attempt += 1;
-      readingAddress = false;
       stopSilenceWatch();
       stopWaitingToDial();
 
@@ -422,6 +526,14 @@ export function createWebSocketClient(
 
     onStatusChange(handler: StatusChangeHandler): void {
       statusHandlers.push(handler);
+    },
+
+    hasWaitingFrames(): boolean {
+      return waitingFrames.length > 0;
+    },
+
+    onWaitingOver(handler: () => void): void {
+      waitingOverHandlers.push(handler);
     },
   };
 }

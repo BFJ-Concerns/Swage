@@ -7,7 +7,8 @@ use uuid::Uuid;
 use swage_core::StorageError;
 
 use crate::model::{
-    InboundAudit, NewThread, ProgramConversation, Thread, ThreadBranch, ThreadState, TurnState,
+    ActingAgent, InboundAudit, NewThread, ProgramConversation, Thread, ThreadBranch, ThreadState,
+    TurnState,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::ThreadStore;
@@ -566,6 +567,7 @@ impl ThreadStore for SqliteStorage {
         branched_from_message_id: Uuid,
         before: bool,
         unsettled_turn: Option<Uuid>,
+        made_by: Option<ActingAgent>,
     ) -> Result<ThreadBranch, StorageError> {
         let unsettled_turn = unsettled_turn.map(|id| id.to_string());
         let parent = self
@@ -928,6 +930,15 @@ impl ThreadStore for SqliteStorage {
                     &now_str,
                 ],
             )?;
+            let mut metadata = serde_json::json!({
+                "child_thread_id": child_thread_id,
+                "parent_thread_id": parent_thread_id,
+                "branched_from_message_id": branched_from_message_id,
+                "before": before,
+            });
+            if let Some(agent) = made_by {
+                agent.name_in(&mut metadata);
+            }
             // The lineage is audit-trail material, kept with the branch:
             // a reader reconstructs where a branch came from without
             // opening the thread, and no branch stands without it.
@@ -942,12 +953,7 @@ impl ThreadStore for SqliteStorage {
                     summary: format!(
                         "Branched thread {child_thread_id} from thread {parent_thread_id} at message {branched_from_message_id}"
                     ),
-                    metadata: serde_json::json!({
-                        "child_thread_id": child_thread_id,
-                        "parent_thread_id": parent_thread_id,
-                        "branched_from_message_id": branched_from_message_id,
-                        "before": before,
-                    }),
+                    metadata,
                 },
                 now,
             )?;

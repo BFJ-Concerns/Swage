@@ -57,6 +57,13 @@ export function runStateWords(run: ScheduleRun): string {
   return RUN_STATE_WORDS[run.state];
 }
 
+/** What came of asking for a run now: a run goes on after the answer, so only one that never began has an outcome to tell. */
+export function runNowWords(run: ScheduleRun): string {
+  if (run.state === "skipped") return `The run was skipped. ${runOutcomeWords(run)}`;
+  if (run.state === "failed") return `The run failed. ${runOutcomeWords(run)}`;
+  return "Run started.";
+}
+
 export function runRegister(run: ScheduleRun): Register {
   if (run.state === "completed" || run.state === "completed_empty") return "calm";
   if (run.state === "failed") return "trouble";

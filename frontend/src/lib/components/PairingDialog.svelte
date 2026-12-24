@@ -36,9 +36,9 @@
       <h2 id="pairing-title">Pair this device</h2>
       <p>
         This gateway can be reached over the network, so it only lets in devices
-        it has been paired with. On the machine the gateway runs on, run
-        <code>swage gateway pair</code> and type the code it prints here within ten
-        minutes. This device is then remembered and is not asked again.
+        it has been paired with. On the machine the gateway runs on, or inside
+        its container if it runs in one, run <code>swage gateway pair</code> and
+        type the code it prints here within ten minutes. This device is then remembered and is not asked again.
       </p>
       <label>
         Pairing code

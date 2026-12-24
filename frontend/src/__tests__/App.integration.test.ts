@@ -52,6 +52,8 @@ const websocketHarness = vi.hoisted(() => {
     disconnect: ReturnType<typeof vi.fn>;
     onEvent: ReturnType<typeof vi.fn>;
     onStatusChange: ReturnType<typeof vi.fn>;
+    hasWaitingFrames(): boolean;
+    onWaitingOver: ReturnType<typeof vi.fn>;
     fireEvent(event: ServerEvent): void;
     fireStatus(status: ConnectionStatus): void;
   };
@@ -73,6 +75,8 @@ const websocketHarness = vi.hoisted(() => {
       onStatusChange: vi.fn((handler: (status: ConnectionStatus) => void) => {
         statusHandler = handler;
       }),
+      hasWaitingFrames: () => false,
+      onWaitingOver: vi.fn(),
       fireEvent(event: ServerEvent) {
         eventHandler?.(event);
       },

@@ -130,12 +130,21 @@ pub async fn create_channel_link_code(
 }
 
 /// `GET /api/onboarding/channels/link-codes` — read valid unredeemed codes.
+///
+/// A code links whichever chat sends it first, so an agent reads which
+/// codes are waiting and when each expires, and never a code itself: one
+/// it issues, it is given once, in the answer to issuing it.
 pub async fn list_channel_link_codes(
     State(state): State<AppState>,
+    caller: crate::config_change::RouteCaller,
 ) -> Result<Json<channel_wire::ChannelLinkCodeListResponse>, ApiError> {
-    Ok(Json(
-        crate::onboarding::list_channel_link_codes(&state).await?,
-    ))
+    let mut listed = crate::onboarding::list_channel_link_codes(&state).await?;
+    if caller.agent().is_some() {
+        for code in &mut listed.0 {
+            code.link_code = "[REDACTED]".to_owned();
+        }
+    }
+    Ok(Json(listed))
 }
 
 #[cfg(test)]

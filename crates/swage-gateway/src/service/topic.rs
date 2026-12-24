@@ -3,13 +3,16 @@ use std::{path::PathBuf, sync::Arc};
 use swage_protocol::client::security_settings::SettingsScope;
 use uuid::Uuid;
 
-use crate::config_change::{ConfigChange, ConfigChangeCaller, record_config_change};
+use crate::config_change::{
+    Changed, ConfigChange, ConfigChangeCaller, RouteCaller, record_callers_change,
+    record_config_change,
+};
 use crate::state::AppState;
 
 use swage_core::GatewayError;
 use swage_storage::{
     model::{NewTopic, TopicSlug},
-    store::TopicStore,
+    store::{TopicDeletion, TopicStore},
 };
 
 pub use swage_protocol::client::topic::{
@@ -219,21 +222,38 @@ impl TopicService {
         self.topic_to_response(topic)
     }
 
-    /// Delete a topic.
+    /// Refuse a topic that cannot be deleted: the general scope, or one
+    /// holding what is never deleted. Changes nothing.
+    pub async fn check_deletable(&self, id: Uuid) -> Result<(), GatewayError> {
+        self.topic_store
+            .check_deletable(id)
+            .await
+            .map_err(refused_deletion)
+    }
+
+    /// Delete a topic, naming the sessions that went with it, or `None`
+    /// where a workflow run in it is still open and nothing was deleted.
     ///
-    /// Returns 404 if not found. Returns a conflict error if called on the
-    /// general scope. The topic directory on disk is preserved.
-    pub async fn delete_topic(&self, id: Uuid) -> Result<(), GatewayError> {
-        let found = self.topic_store.delete(id).await.map_err(|e| match e {
-            swage_core::StorageError::ConstraintViolation(msg) => GatewayError::TopicConflict(msg),
-            other => GatewayError::Storage(other),
-        })?;
-
-        if !found {
-            return Err(GatewayError::TopicNotFound { id });
+    /// Returns 404 if not found, and refuses as [`Self::check_deletable`]
+    /// does. The topic directory on disk is preserved.
+    pub async fn delete_topic(&self, id: Uuid) -> Result<Option<Vec<Uuid>>, GatewayError> {
+        match self
+            .topic_store
+            .delete(id)
+            .await
+            .map_err(refused_deletion)?
+        {
+            TopicDeletion::Deleted { sessions } => Ok(Some(sessions)),
+            TopicDeletion::WorkflowRunsOpen => Ok(None),
+            TopicDeletion::NotFound => Err(GatewayError::TopicNotFound { id }),
         }
+    }
+}
 
-        Ok(())
+fn refused_deletion(error: swage_core::StorageError) -> GatewayError {
+    match error {
+        swage_core::StorageError::ConstraintViolation(why) => GatewayError::TopicConflict(why),
+        other => GatewayError::Storage(other),
     }
 }
 
@@ -296,17 +316,60 @@ pub(crate) fn announce_topics_changed(state: &AppState) {
         .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
 }
 
-/// Create a topic and tell every open view of the topics.
+/// Create a topic, recorded as `caller`'s, and tell every open view of the
+/// topics.
 pub(crate) async fn create_topic(
     state: &AppState,
     request: CreateTopicRequest,
+    caller: &RouteCaller,
 ) -> Result<TopicResponse, GatewayError> {
     let _update = state.config_updates.lock().await;
     let topic = TopicService::for_gateway(state)
         .create_topic(request)
         .await?;
     announce_topics_changed(state);
+    record_callers_change(
+        state,
+        caller,
+        Changed {
+            entity_kind: swage_tool::configuration::TOPIC.kind(),
+            entity_id: topic.id,
+            conversation: None,
+        },
+        "create_topic",
+        &format!("Created topic {}", topic.name),
+        None,
+        Some(topic_fields(&topic)),
+    )
+    .await?;
     Ok(topic)
+}
+
+/// Delete a topic and every conversation in it, recorded as `caller`'s, and
+/// tell every open view of the topics. What is running in it is stopped
+/// first ([`crate::removal`]).
+pub(crate) async fn delete_topic(
+    state: &AppState,
+    id: Uuid,
+    caller: &RouteCaller,
+) -> Result<(), GatewayError> {
+    let topic = TopicService::for_gateway(state).get_topic(id).await?;
+    crate::removal::remove_topic(state, id, caller).await?;
+    announce_topics_changed(state);
+    record_callers_change(
+        state,
+        caller,
+        Changed {
+            entity_kind: swage_tool::configuration::TOPIC.kind(),
+            entity_id: id,
+            conversation: None,
+        },
+        "delete_topic",
+        &format!("Deleted topic {}", topic.name),
+        Some(topic_fields(&topic)),
+        None,
+    )
+    .await
 }
 
 /// Update the topic's authored fields and attribute the change to its caller.

@@ -284,12 +284,36 @@ enum SessionResolutionPolicy {
     LinkedOnly,
 }
 
+/// The conversation a message from `origin` belongs to.
+///
+/// A linked chat's is the one its link names, whatever it reached before:
+/// linking a chat again is how a person moves it to another topic or
+/// agent. Where that conversation is gone, the chat goes on in the latest
+/// it had in the link's own topic with the link's own agent, or in a new
+/// one, and the link names it from then on. A chat with no link keeps the
+/// conversation it reached last.
 async fn ensure_session_for_origin(
     state: &AppState,
     origin: &ChannelOrigin,
     policy: SessionResolutionPolicy,
 ) -> Result<Uuid, GatewayError> {
-    if let Some(existing) = state.channel_routes.lock().await.get(origin).copied()
+    let integration = origin.integration.as_metadata_value();
+    let link = state
+        .storage
+        .get_channel_link(integration, &origin.account, &origin.conversation)
+        .await?;
+    if let Some(link) = link {
+        let session_id = linked_session(state, origin, link).await?;
+        state
+            .channel_routes
+            .lock()
+            .await
+            .insert(origin.clone(), session_id);
+        return Ok(session_id);
+    }
+
+    let routed = state.channel_routes.lock().await.get(origin).copied();
+    if let Some(existing) = routed
         && state.storage.get_session(existing).await?.is_some()
     {
         return Ok(existing);
@@ -297,11 +321,7 @@ async fn ensure_session_for_origin(
 
     if let Some(existing) = state
         .storage
-        .find_session_by_channel_origin(
-            origin.integration.as_metadata_value(),
-            &origin.account,
-            &origin.conversation,
-        )
+        .find_session_by_channel_origin(integration, &origin.account, &origin.conversation)
         .await?
     {
         state
@@ -310,48 +330,6 @@ async fn ensure_session_for_origin(
             .await
             .insert(origin.clone(), existing.id);
         return Ok(existing.id);
-    }
-
-    if let Some(link) = state
-        .storage
-        .get_channel_link(
-            origin.integration.as_metadata_value(),
-            &origin.account,
-            &origin.conversation,
-        )
-        .await?
-    {
-        if let Some(session_id) = link.session_id
-            && state.storage.get_session(session_id).await?.is_some()
-        {
-            state
-                .channel_routes
-                .lock()
-                .await
-                .insert(origin.clone(), session_id);
-            return Ok(session_id);
-        }
-
-        let session_id =
-            create_channel_session(state, origin, link.topic_id, &link.agent_id).await?;
-        state
-            .storage
-            .upsert_channel_link(swage_storage::NewChannelLink {
-                integration: origin.integration.as_metadata_value().to_string(),
-                account: origin.account.clone(),
-                conversation: origin.conversation.clone(),
-                topic_id: link.topic_id,
-                agent_id: link.agent_id,
-                session_id: Some(session_id),
-                home_target: link.home_target,
-            })
-            .await?;
-        state
-            .channel_routes
-            .lock()
-            .await
-            .insert(origin.clone(), session_id);
-        return Ok(session_id);
     }
 
     if matches!(policy, SessionResolutionPolicy::LinkedOnly) {
@@ -373,6 +351,43 @@ async fn ensure_session_for_origin(
         .await
         .insert(origin.clone(), session_id);
 
+    Ok(session_id)
+}
+
+/// The conversation `link` joins `origin` to, found or opened, and named by
+/// the link.
+async fn linked_session(
+    state: &AppState,
+    origin: &ChannelOrigin,
+    link: swage_storage::model::ChannelLink,
+) -> Result<Uuid, GatewayError> {
+    if let Some(named) = link.session_id
+        && state.storage.get_session(named).await?.is_some()
+    {
+        return Ok(named);
+    }
+    let integration = origin.integration.as_metadata_value();
+    let earlier = state
+        .storage
+        .find_session_by_channel_origin(integration, &origin.account, &origin.conversation)
+        .await?
+        .filter(|session| session.topic_id == link.topic_id && session.agent_id == link.agent_id);
+    let session_id = match earlier {
+        Some(session) => session.id,
+        None => create_channel_session(state, origin, link.topic_id, &link.agent_id).await?,
+    };
+    state
+        .storage
+        .upsert_channel_link(swage_storage::NewChannelLink {
+            integration: integration.to_string(),
+            account: origin.account.clone(),
+            conversation: origin.conversation.clone(),
+            topic_id: link.topic_id,
+            agent_id: link.agent_id,
+            session_id: Some(session_id),
+            home_target: link.home_target,
+        })
+        .await?;
     Ok(session_id)
 }
 
@@ -1650,6 +1665,7 @@ mod tests {
                 title: "Channel board".into(),
                 library_entry_id: None,
             },
+            "user",
         )
         .await
         .unwrap();
@@ -1940,6 +1956,7 @@ mod tests {
                 title: "Deliveries".into(),
                 library_entry_id: None,
             },
+            "user",
         )
         .await
         .unwrap();

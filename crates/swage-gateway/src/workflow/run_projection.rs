@@ -61,9 +61,12 @@ pub(super) fn run_wire(record: WorkflowRunRecord) -> Result<WorkflowRun, ApiErro
         args: record.args,
         models: WorkflowRunModelBindings {
             roles: record.models.roles,
+            role_families: record.models.role_families,
             inherited: record.models.inherited,
             catalogue_topic_id: record.models.catalogue_scope.as_ref().map(|scope| scope.topic_id),
             catalogue_agent_id: record.models.catalogue_scope.and_then(|scope| scope.agent_id),
+            inherited_topic_id: record.models.inherited_scope.as_ref().map(|scope| scope.topic_id),
+            inherited_agent_id: record.models.inherited_scope.and_then(|scope| scope.agent_id),
         },
         budget: budget_wire(&record.budget),
         final_output: record.final_output,

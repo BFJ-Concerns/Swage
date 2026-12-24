@@ -70,6 +70,9 @@ function makeMockWsClient() {
     onStatusChange(handler: StatusChangeHandler) {
       statusHandler = handler;
     },
+    hasWaitingFrames: () => false,
+    onWaitingOver: vi.fn(),
+    takeBackMessages: vi.fn(),
   };
 
   return {

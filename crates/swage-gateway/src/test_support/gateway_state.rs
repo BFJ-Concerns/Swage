@@ -426,3 +426,37 @@ pub(crate) async fn register_test_agent(
         .await
         .expect("register the test agent's definition");
 }
+
+/// Have the store refuse a question that could not be answered as it is
+/// stored: one with nobody registered for its answer, or whose turn is not
+/// yet waiting. A person or a program can read it from that moment.
+pub(crate) async fn refuse_unanswerable_questions(
+    storage: &swage_storage::SqliteStorage,
+    state: &AppState,
+) {
+    let waiters = Arc::clone(&state.approval_channels);
+    storage
+        .with_conn(move |conn| {
+            conn.create_scalar_function(
+                "answer_is_waited_for",
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |arguments| {
+                    let id = arguments.get::<String>(0)?;
+                    let id = Uuid::parse_str(&id).expect("a question's id");
+                    Ok(waiters.lock().unwrap().contains_key(&id))
+                },
+            )?;
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_unanswerable_question
+                 BEFORE INSERT ON approval_requests
+                 WHEN NOT answer_is_waited_for(NEW.id)
+                      OR EXISTS (SELECT 1 FROM turns
+                                 WHERE id = json_extract(NEW.owner, '$.turn_id')
+                                   AND state <> 'awaiting_approval')
+                 BEGIN SELECT RAISE(FAIL, 'nothing waits for this answer yet'); END;",
+            )
+        })
+        .await
+        .expect("install the refusal");
+}

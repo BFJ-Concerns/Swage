@@ -5,14 +5,18 @@
 // writes the ledger header or the obligation records.
 
 export const meta = {
+  // Each role runs on the model the caller names for it under args.models,
+  // and on the model of the conversation that started the run where none is
+  // named, or the topic's default model where no conversation started it.
+  // A role marked light takes the Light work model before either.
   modelRoles: {
-    "workflow.triage-wave.proposer.gpt": {"defaultModel": "openai:gpt-6-luna"},
-    "workflow.triage-wave.reducer.gpt": {"defaultModel": "openai:gpt-6.1-sol"}
+    "proposer": {"lightWork": true, "overrideFrom": "/models/proposer"},
+    "reducer": {"overrideFrom": "/models/reducer"}
   },
 };
 
 export const defaults = {
-  model: workerModel("workflow.triage-wave.proposer.gpt"),
+  model: workerModel("proposer"),
   effort: "low",
 };
 
@@ -27,6 +31,9 @@ export const defaults = {
 //   tasksPath:       absolute path to the annexe's TASKS.md (the decided-journey queue)
 //   outPath:         absolute path the merged proposal document is written to
 //   waves:           optional worker count (default 4)
+//   models:          optional {proposer?, reducer?} — the model each role
+//                    runs on, by catalogue key or alias; proposing takes the
+//                    Light work model where none is named
 
 const { repo, commissionPath, spinePath, retiredPath, ledgerPath, obligationsDir, tasksPath, outPath } = args;
 if (!tasksPath) throw new Error("tasksPath is required: the annexe's TASKS.md must feed the wave");
@@ -96,7 +103,7 @@ log(`proposals: ${proposals.length}/${waves} workers, ${proposals.reduce((n, p) 
 
 phase("reduce");
 
-dispatching("reduce", "re-briefed", "the reducer merges every proposer's output on a different tier from any of them; continuing one proposer would let its own axis curate the others");
+dispatching("reduce", "re-briefed", "the reducer merges every proposer's output afresh; continuing one proposer would let its own axis curate the others");
 const reduced = await agent(
   `Merge these decomposition proposals into ONE proposal document for a human-judged landing. Proposals (each has criteria, criteria_why, obligations):
 ${JSON.stringify(proposals)}
@@ -109,7 +116,7 @@ Write the merged document to ${outPath} as markdown:
 
 Do not write to ${ledgerPath} — the proposal is judged and landed by the orchestrator, never by this workflow. Reply with a three-line summary of the document you wrote.`,
   {
-    model: workerModel("workflow.triage-wave.reducer.gpt"),
+    model: workerModel("reducer"),
     effort: "medium",
     cwd: repo,
     label: "reduce",

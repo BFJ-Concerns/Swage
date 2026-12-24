@@ -49,5 +49,5 @@ async fn an_agent_forgets_a_remembered_answer_and_the_change_is_recorded() {
     assert_eq!(recorded.len(), 1, "{recorded:?}");
     assert_eq!(recorded[0].event_kind, "answer_forgotten");
     assert_eq!(recorded[0].entity_id, remembered.id.to_string());
-    assert_eq!(recorded[0].metadata["made_in_session"], json!(session_id));
+    assert_eq!(recorded[0].metadata["agent_session_id"], json!(session_id));
 }

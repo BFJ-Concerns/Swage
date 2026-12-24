@@ -41,7 +41,7 @@ describe("CommandsPanel", () => {
     const listSelector = '[role="list"][aria-label="Available commands"]';
     await vi.waitFor(() => expect(document.querySelector(listSelector)).not.toBeNull());
 
-    expect(fetchSpy).toHaveBeenCalledWith("/api/skills?topic_id=topic%20id%2F1", { method: "GET" });
+    expect(fetchSpy).toHaveBeenCalledWith("/api/skills?topic_id=topic%20id%2F1&every_agent=true", { method: "GET" });
     const research = document.querySelector<HTMLButtonElement>(`${listSelector} button[aria-pressed="true"]`);
     const notes = document.querySelector<HTMLButtonElement>(`${listSelector} button[aria-pressed="false"]`);
     expect(research).toHaveAccessibleName(/^\/research This topic\s*· Shipped with Swage Gather primary sources\.$/);

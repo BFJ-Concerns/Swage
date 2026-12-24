@@ -319,11 +319,20 @@ async fn changed(
 impl Tool for AgentDefinitionTool {
     fn effect(&self, params: &Value) -> swage_tool::session_policy::CallEffect {
         use swage_tool::session_policy::CallEffect;
-        if params.get("action").and_then(Value::as_str) == Some("list") {
-            CallEffect::Observe
-        } else {
-            CallEffect::Act
+        match params.get("action").and_then(Value::as_str) {
+            Some("list") => CallEffect::Observe,
+            // The next sessions run under the chosen agent's instructions and
+            // grants, as with `topic`'s `set_default_agent`, which makes the
+            // same choice and is reviewed the same.
+            Some("set_default" | "clear_default") => CallEffect::Admit,
+            _ => CallEffect::Act,
         }
+    }
+
+    /// Choosing the starting agent and editing a definition are different
+    /// things to allow, so each action is asked about apart.
+    fn approval_action_argument(&self) -> Option<&str> {
+        Some("action")
     }
 
     fn name(&self) -> &str {
@@ -364,7 +373,9 @@ impl Tool for AgentDefinitionTool {
          the installation's, and clearing the installation's leaves the built-in assistant. \
          Where the chosen agent has since been deleted, with no global definition of the \
          same id left in its place, or can no longer be selected, new conversations start \
-         with the built-in assistant until another is chosen.\n\n\
+         with the built-in assistant until another is chosen. A session started afterwards \
+         with no agent named runs under the chosen agent's instructions and tool grants, so \
+         the person may be asked to approve either call.\n\n\
          A definition is stored for every topic unless `scope` is `topic`, which stores it for \
          this session's topic alone, where it hides a global definition with the same id. \
          Every change this tool makes is written to the audit trail with the state before and \
@@ -384,7 +395,8 @@ impl Tool for AgentDefinitionTool {
          A `model_id` must \
          be one the gateway's model catalogue configures; a refusal names the configured ids. \
          `light_work` marks the work other agents delegate to this one as light, so that it \
-         runs on the installation's Light work model where the person has chosen one; a \
+         runs on the Light work model in this agent's own configuration, where one is chosen: \
+         the installation's, unless the topic or the agent sets another; a \
          definition that names a `model_id` runs on that model whatever the mark says. \
          A definition carries no reasoning effort of its own: a model's default effort is \
          changed with `model_provider`, for every session on that model."
@@ -439,7 +451,7 @@ impl Tool for AgentDefinitionTool {
                 },
                 "light_work": {
                     "type": "boolean",
-                    "description": "Whether the work other agents delegate to this agent is light work: simple enough that a smaller model would do it as well. True runs each session another agent starts under this definition with `delegate` on the installation's Light work model, which the person chooses for work of this kind and `model_provider` shows, in place of the model of the conversation that delegated. A `model_id` on the definition wins over the mark: with one set, the mark changes nothing. With no Light work model chosen, those sessions run as an unmarked agent's would, and none is refused for it. The mark does not change what a conversation the person opens under the agent starts on. Left out on create, false; on update, left out keeps the stored mark and false removes it."
+                    "description": "Whether the work other agents delegate to this agent is light work: simple enough that a smaller model would do it as well. True runs each session another agent starts under this definition with `delegate` on the Light work model in this agent's own configuration, in place of the model of the conversation that delegated. A `model_id` on the definition wins over the mark: with one set, the mark changes nothing. The Light work model is the installation's, which the person chooses for work of this kind and `model_provider` shows, unless the topic's configuration or the agent's own sets another. With no Light work model chosen, those sessions run as an unmarked agent's would, and none is refused for it. The mark does not change what a conversation the person opens under the agent starts on. Left out on create, false; on update, left out keeps the stored mark and false removes it."
                 },
                 "tool_permissions": {
                     "type": ["object", "null"],
@@ -810,6 +822,40 @@ mod tests {
     /// Whoever saves or lists a definition is told which of its tools the
     /// installation's rules leave without effect, with a note on why, until
     /// those rules name them.
+    /// The starting agent is chosen here and with `topic`, and either is
+    /// reviewed alike: widening what later sessions reach, under a subject
+    /// of its own that no answer to another action covers.
+    #[test]
+    fn choosing_the_starting_agent_is_reviewed_as_the_topic_tool_s_choice_is() {
+        use swage_protocol::client::question::QuestionSubject;
+        use swage_tool::approval_subject::approval_subject;
+        use swage_tool::session_policy::CallEffect;
+
+        let topic = crate::tool::resource::resource_tools()
+            .into_iter()
+            .find(|tool| tool.name() == "topic")
+            .expect("the topic tool");
+        let theirs = topic.effect(&json!({"operation": "set_default_agent"}));
+        assert_eq!(theirs, CallEffect::Admit);
+        for action in ["set_default", "clear_default"] {
+            assert_eq!(
+                AgentDefinitionTool.effect(&json!({"action": action})),
+                theirs
+            );
+            assert_eq!(
+                approval_subject(&AgentDefinitionTool, &json!({"action": action})),
+                QuestionSubject::ToolCall {
+                    tool: NAME.into(),
+                    action: Some(action.into()),
+                }
+            );
+        }
+        assert_eq!(
+            AgentDefinitionTool.effect(&json!({"action": "update"})),
+            CallEffect::Act
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_definition_is_reported_with_the_tools_it_names_without_effect() {
         let (ctx, state, _storage, _) = session_ctx().await;

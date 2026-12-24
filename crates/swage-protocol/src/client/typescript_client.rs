@@ -248,7 +248,7 @@ mod tests {
             "export async function discoverDraftProviderModels(id: string, body: SaveProviderSettings, q?: string | null): Promise<ModelDiscoveryResponse>"
         ));
         assert!(rendered.contains(
-            "if (q != null) query.set(\"q\", q);\n  const suffix = query.size === 0 ? \"\" : `?${query}`;\n  return request<ModelDiscoveryResponse>(\"GET\", `/api/settings/providers/${encodeURIComponent(id)}/models${suffix}`);"
+            "if (q != null) query.set(\"q\", q);\n  const suffix = query.size === 0 ? \"\" : `?${query}`;\n  return request<ModelDiscoveryResponse>(\"POST\", `/api/settings/providers/${encodeURIComponent(id)}/models/refresh${suffix}`);"
         ));
     }
 

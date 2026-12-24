@@ -287,6 +287,20 @@ async fn execute_external_delegate_message(
     )
     .await;
     let mut session_metadata = serde_json::json!({});
+    let work = match &sender_session {
+        Some(sender) => {
+            let work = crate::work_behind::of_session(&state, sender.id).await?;
+            crate::session_lineage::keep_what_opens(
+                &state,
+                sender.id,
+                &work,
+                &mut session_metadata,
+            )
+            .await?;
+            work
+        }
+        None => crate::work_behind::Behind::NOTHING,
+    };
     session_metadata[crate::turn::TOOL_OUTPUT_DIRECTORY_METADATA_KEY] =
         serde_json::Value::String(crate::turn::delegated_tool_output_name(delegate_msg.id));
     target_agent_config.tool_output_directory = Some(crate::turn::session_tool_output_directory(
@@ -398,6 +412,7 @@ async fn execute_external_delegate_message(
             dispatcher_build.dispatcher.offered(),
             dispatcher_build.delegated_tools,
             output_limit,
+            work,
         ),
         snapshot_recorder: Some(crate::turn::delegation_snapshot_recorder_for_state(
             state.clone(),

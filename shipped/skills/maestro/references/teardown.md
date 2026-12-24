@@ -54,7 +54,13 @@ names them; the run's result and journal carry the outcome back).
 The args name the repository, the audit window's base
 commit, the paths to the obligation records (`build/obligations/`),
 `build/retired.md`, and the
-`build/teardowns/` directory, and the output path for the report. Two
+`build/teardowns/` directory, and the output path for the report. They also
+name the audit's models, as `models.sweep` (cheap volume) and
+`models.adjudicator`, each by its id or alias in `model_list`. Choose both
+from a family other than the one `model_list` gives for your own
+`conversation_model`. Left out, the adjudicator runs on your own model, and so
+does the sweep where no Light work model is chosen; the workflow runs all the
+same, so the choice is yours to make before the start. Three
 rules make the audit mean something:
 
 - **The base commit is the ledger header's phase base** on a first audit;
@@ -71,6 +77,12 @@ rules make the audit mean something:
   adjudicator reads the per-teardown sweep records alongside the diff, so
   a capability torn out, recorded, and already restored still gets its
   accounting checked — net-invisible is not audit-exempt.
+- **The audit's independence is measured against you.** The workflow does not
+  know which family ran the phase, so it reports only the model and family of
+  each role, in the result's `staffing`: compare them with your own. Where the
+  catalogue offers no second family, the audit is still blind to your records
+  but shares your blind spots. Journal it beneath the report as a same-family
+  audit and tell the user.
 
 The workflow: cheap opposite-family workers diff the window and write
 their own removed-capability list blind to your records; an adjudicator

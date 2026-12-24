@@ -81,6 +81,30 @@ the topic's trusted default is used. Otherwise the session uses
 `scratch/topics/<slug>/sessions/<session_id>` under the data root.
 Renaming a topic preserves its slug and data directory.
 
+Whether an attached folder is at its path is looked at as each turn begins
+(`turn/workspace.rs`, `load_workspace_attachment_access`); the attachment's
+stored `is_missing` is what the workspaces route last recorded and decides
+nothing for a turn. A missing folder grants nothing and is never created: a
+session whose working folder it is works in its scratch directory, and
+`file_write` into the missing path is refused. The orientation names the
+folder on every turn, and a `platform` message tells the conversation once
+for each disappearance, and again where the path comes to lead somewhere else
+(`turn/missing_workspaces.rs`). A folder back at its
+path is used from the next turn.
+
+A path access was granted at is recorded with every link resolved, so one that
+resolves to anything else has had a link put into it since, and grants nothing
+(`led_elsewhere` in `tool/workspace.rs`). An attachment so found counts as
+missing, with the place in `leads_to` (`workspace_place`), until it is relinked
+to it. The same is asked of a location the person allowed
+(`SessionAnswers::locations`), of a placed worker's directory each time the
+worker runs or hands work on (`reauthorise_recorded_placement`), and at each call
+of a running turn, of the file tools' roots and of what its sandbox opens
+(`turn/sandbox_policy.rs`). The folders Swage makes for a session's scratch or
+a worker's worktree hang off the data root as configured, unresolved: a link
+at the data root or at a folder of Swage's own under it is the operator's, and
+only one at or below the folder Swage made counts (`led_elsewhere_under`).
+
 ## Attach, trust or detach a workspace
 
 Use the topic UUID and the attachment UUID returned in `id`. Requests
@@ -98,11 +122,9 @@ The path must exist on the gateway host and is canonicalised. Use an
 absolute path. The attach request also accepts `label`, `set_as_default`
 (default false), `active_session_id` (a session in the same topic),
 and `permissions` (default `["read","write"]`; use `["read"]` to disallow
-writes; `[]` also means read only). Set `set_as_default: true` to make the
-attachment the topic's default. Omitted, the attachment is not made the
-default, even as the topic's first; the web UI sends `set_as_default: true`
-for a topic's first attachment and `false` for later ones
-(`TopicSettingsPage.svelte`).
+writes; `[]` also means read only). A topic's first attachment
+becomes its default; set `set_as_default: true` to make a later one the
+default in its place.
 
 Attaching a folder trusts it: the file tools can work in it from the
 agent's next call, a running turn included, and its workspace guidance

@@ -6,7 +6,7 @@ use swage_core::{PermissionDeniedReason, ToolError};
 use swage_protocol::client::permission::PermissionPreset;
 use swage_tool::{
     permission::{PermissionCheckResult, PermissionConfig},
-    session_policy::{CallEffect, SessionPolicy, TurnAttendance},
+    session_policy::{CallEffect, SessionPolicy, TurnAttendance, TurnCallPolicy},
 };
 
 use super::super::tests::{
@@ -118,7 +118,7 @@ async fn an_agent_creates_renames_gives_a_folder_to_and_deletes_a_topic() {
     let events = state.storage.list_audit_events().await.unwrap();
     let rename = events
         .iter()
-        .find(|event| event.entity_kind == "topic" && event.event_kind == "configuration_change")
+        .find(|event| event.metadata["action"] == "update_topic")
         .expect("the rename is recorded");
     assert_eq!(rename.session_id, Some(session_id), "{rename:?}");
 
@@ -144,6 +144,10 @@ async fn an_agent_creates_renames_gives_a_folder_to_and_deletes_a_topic() {
         .await
         .expect("the topic's folders");
     assert_eq!(listed["workspaces"][0]["id"], attached["id"]);
+    assert_eq!(
+        attached["is_default"], true,
+        "a topic's first folder is its default, whoever attaches it: {attached}"
+    );
     let workspace_id = attached["id"].as_str().expect("an id").to_owned();
     let moved = tempfile::TempDir::new().unwrap();
     call(json!({
@@ -420,4 +424,151 @@ async fn each_change_an_agent_makes_to_the_topics_is_told_to_the_views_open_on_t
         told_to_read_settings_again(&mut events),
         "a view listing the topics is told one has gone"
     );
+}
+
+/// The person is asked about the path a call gives, so an agent gives a
+/// folder's own: one that leads somewhere else is refused before anyone is
+/// asked, naming where, and by the change itself if a link comes meanwhile.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_names_the_folder_itself_and_not_a_link_to_it() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let context = context(&state, session_id);
+    let root = tempfile::TempDir::new().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let (folder, link) = (root.join("private"), root.join("seedlings"));
+    std::fs::create_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    let topic_id = state.topic_store.general_scope().await.unwrap().id;
+    let attach = |path: &std::path::Path| {
+        json!({
+            "operation": "attach_topic_workspace",
+            "path": {"id": topic_id},
+            "body": {"path": path},
+        })
+    };
+    let names_the_place = |message: &str| {
+        assert!(
+            message.contains(&format!("leads to '{}'", folder.display())),
+            "{message}"
+        );
+    };
+
+    let refused = super::super::refusal_of_a_linked_folder("topic", &attach(&link));
+    names_the_place(&refused.expect("refused with nobody asked"));
+    assert_eq!(
+        super::super::refusal_of_a_linked_folder("topic", &attach(&folder)),
+        None
+    );
+    let tool = resource_tool("topic");
+    let error = tool
+        .execute(attach(&link), &context)
+        .await
+        .expect_err("the change refuses it too");
+    names_the_place(&error.to_string());
+    let attached = tool
+        .execute(attach(&folder), &context)
+        .await
+        .expect("the folder itself is attached");
+
+    // What the agent reads of the topic says where the folder leads now.
+    let elsewhere = root.join("elsewhere");
+    std::fs::rename(&folder, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
+    let listed = tool
+        .execute(
+            json!({"operation": "list_topic_workspaces", "path": {"id": topic_id}}),
+            &context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed["workspaces"][0]["id"], attached["id"]);
+    assert_eq!(listed["workspaces"][0]["is_missing"], true);
+    assert_eq!(listed["workspaces"][0]["leads_to"], json!(elsewhere));
+
+    // A person may still name a folder by a link of their own.
+    let theirs = crate::service::WorkspaceAttachmentService::from_state(state.clone())
+        .attach_workspace(
+            topic_id,
+            crate::service::CreateWorkspaceAttachmentRequest {
+                path: link.to_string_lossy().into_owned(),
+                label: None,
+                set_as_default: false,
+                active_session_id: None,
+                permissions: vec![],
+            },
+        )
+        .await
+        .expect("the person's own link is followed");
+    assert_eq!(theirs.path, elsewhere.to_string_lossy());
+}
+
+/// Approving the call is how the person accepts, from an agent, the place a
+/// folder's path now leads to. A turn nobody attends passes that review by
+/// itself, so it is refused the place, by a relink or as a folder of its own.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_a_folder_leads_to_waits_for_somebody_to_accept_it() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let root = tempfile::TempDir::new().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let (folder, private) = (root.join("seedlings"), root.join("private"));
+    let other = root.join("other");
+    for path in [&folder, &private, &other] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let topic_id = state.topic_store.general_scope().await.unwrap().id;
+    let tool = resource_tool("topic");
+    let call = |attendance, call: Value| {
+        let context = context(&state, session_id).with_call_policy(Some(TurnCallPolicy {
+            session: SessionPolicy {
+                preset: PermissionPreset::Workspace,
+                sandbox_enabled: true,
+                skip_questions: false,
+                allow_unanswered_unattended: false,
+            },
+            attendance,
+            sandboxed: true,
+        }));
+        let tool = tool.clone();
+        async move { tool.execute(call, &context).await }
+    };
+    let attach = |path: &std::path::Path| {
+        json!({
+            "operation": "attach_topic_workspace",
+            "path": {"id": topic_id},
+            "body": {"path": path},
+        })
+    };
+    let attached = call(TurnAttendance::Unattended, attach(&folder))
+        .await
+        .expect("a folder no path has been made to lead to");
+    std::fs::remove_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&private, &folder).unwrap();
+    let relink = |path: &std::path::Path| {
+        json!({
+            "operation": "relink_topic_workspace",
+            "path": {"topic_id": topic_id, "workspace_id": attached["id"]},
+            "body": {"path": path},
+        })
+    };
+
+    for refused in [relink(&private), relink(&other), attach(&private)] {
+        let error = call(TurnAttendance::Unattended, refused.clone())
+            .await
+            .expect_err("nobody is there to accept it")
+            .to_string();
+        assert!(
+            error.contains(&format!("now leads to '{}'", private.display())),
+            "{refused}: {error}"
+        );
+    }
+    call(TurnAttendance::Unattended, attach(&other))
+        .await
+        .expect("another folder is attached as before");
+    let relinked = call(TurnAttendance::Attended, relink(&private))
+        .await
+        .expect("a call the person was asked about");
+    assert_eq!(relinked["path"], json!(private));
+    assert_eq!(relinked["is_missing"], false);
 }

@@ -1,6 +1,7 @@
 mod changelog;
 mod estate_leakage;
 mod release_check;
+#[cfg(unix)]
 mod test_repeat;
 mod tracker_tags;
 
@@ -105,6 +106,7 @@ fn run() -> Result<()> {
         Some("clippy") => clippy(),
         Some("test") => test(),
         Some("test-e2e") => browser_journeys(args),
+        #[cfg(unix)]
         Some("test-repeat") => test_repeat::run(args),
         Some("test-lib") => test_lib(args),
         Some("test-integration") => test_integration(args),

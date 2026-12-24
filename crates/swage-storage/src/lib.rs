@@ -23,17 +23,17 @@ pub use crate::sqlite::secret::{
     managed_secret_encryption_diagnostics,
 };
 pub use model::{
-    AGENT_SUPPLIED_EXTRACTOR, ActiveSkillRecord, AgentDefinition, AgentMessage, ApprovalRequest,
-    ApprovalState, Attachment, AttachmentKind, AttachmentScopeKind, AttachmentStatus, AuditCursor,
-    AuditEvent, AuditEventFilter, BackgroundJob, BackgroundJobKind, BackgroundJobState,
-    ChannelInboundMessage, ChannelInboundMessageState, ChannelLink, ContextSnapshotRecord,
-    CurationAssertion, CurationAssertionKind, DeliveryRecord, DrainedTurnQueue,
-    ExtractionDerivation, GateConfig, GateDecision, GateObservation, GateVerdict, InboundAudit,
-    KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryModule, LibrarySeeding,
-    Material, MaterialSourceKind, MaterialStatus, Message, MessageHistory, MessageOrigin,
-    ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage, NewApprovalRequest,
-    NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage, NewChannelLink,
-    NewCurationAssertion, NewDeliveryRecord, NewKnowledgeCitation, NewLibraryEntry,
+    AGENT_SUPPLIED_EXTRACTOR, ActingAgent, ActiveSkillRecord, AgentDefinition, AgentMessage,
+    ApprovalRequest, ApprovalState, Attachment, AttachmentKind, AttachmentScopeKind,
+    AttachmentStatus, AuditCursor, AuditEvent, AuditEventFilter, BackgroundJob, BackgroundJobKind,
+    BackgroundJobState, ChannelInboundMessage, ChannelInboundMessageState, ChannelLink,
+    ContextSnapshotRecord, CurationAssertion, CurationAssertionKind, DeliveryRecord,
+    DrainedTurnQueue, ExtractionDerivation, GateConfig, GateDecision, GateObservation, GateVerdict,
+    InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryModule,
+    LibrarySeeding, Material, MaterialSourceKind, MaterialStatus, Message, MessageHistory,
+    MessageOrigin, ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage,
+    NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage,
+    NewChannelLink, NewCurationAssertion, NewDeliveryRecord, NewKnowledgeCitation, NewLibraryEntry,
     NewLibraryEntryModule, NewMaterial, NewMessage, NewOrientationCard, NewPluginRevision,
     NewSchedule, NewScheduleRun, NewSecretRecord, NewSession, NewSourceObservation, NewSurface,
     NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic,
@@ -61,11 +61,12 @@ pub use store::{
     CurationAssertionStore, DeliveryStore, MaterialStore, MessageStore, ObservationStore,
     OrientationCardStore, PluginStore, ProviderRoundStore, ScheduleStore, SecretStore,
     SessionStore, SessionVariableStore, SkillActivationStore, Storage, SurfaceAnnotationStore,
-    SurfaceStore, TaskDefinitionStore, ThreadStore, ToolCallStore, TopicStore, TurnGraphStore,
-    TurnStore, WorkflowStore, WorkspaceAttachmentStore,
+    SurfaceStore, TaskDefinitionStore, ThreadStore, ToolCallStore, TopicDeletion, TopicStore,
+    TurnGraphStore, TurnStore, WorkflowStore, WorkspaceAttachmentStore,
 };
 
 // The turn queue: messages held behind a running turn.
+pub use model::name_acted_on;
 pub use model::{
     NewQueuedTurnInput, PromptCacheObservation, QueuedApiRequest, QueuedTurnInput,
     QueuedTurnOptions,

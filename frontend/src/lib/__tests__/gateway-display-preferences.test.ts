@@ -52,6 +52,57 @@ describe("display preferences the gateway holds", () => {
     expect(client.changeSettings).toHaveBeenCalledWith({ change: { display: { motion: "off" } } });
   });
 
+  it("goes back to this browser's own choice once the gateway holds none", async () => {
+    storeDisplayPreferences({ preferences: { ...DEFAULT_DISPLAY_PREFERENCES, theme: "light" }, revision: null });
+    vi.mocked(client.getSettings)
+      .mockResolvedValueOnce(settingsHolding({ theme: "dark" }))
+      .mockResolvedValueOnce(settingsHolding({ theme: null }, 1));
+    let signal: (() => Promise<void>) | undefined;
+    const stop = followGatewayDisplayPreferences((_, refresh) => {
+      signal = refresh;
+      return () => {};
+    });
+    await vi.waitFor(() => expect(readDisplayPreferences().theme).toBe("dark"));
+
+    await signal!();
+    expect(readDisplayPreferences().theme).toBe("light");
+    stop();
+  });
+
+  it("sends choices made in quick succession in order and draws the last throughout", async () => {
+    const answers: ((settings: SettingsResponse) => void)[] = [];
+    vi.mocked(client.changeSettings).mockImplementation(() => new Promise((resolve) => { answers.push(resolve); }));
+    const first = saveDisplayPreferences({ theme: "light" });
+    const second = saveDisplayPreferences({ theme: "dark" });
+    expect(readDisplayPreferences().theme).toBe("dark");
+    // The second waits for the first to be answered.
+    expect(client.changeSettings).toHaveBeenCalledTimes(1);
+
+    answers[0](settingsHolding({ theme: "light" }, 1));
+    await first;
+    expect(readDisplayPreferences().theme).toBe("dark");
+    await vi.waitFor(() => expect(answers).toHaveLength(2));
+    expect(client.changeSettings).toHaveBeenLastCalledWith({ change: { display: { theme: "dark" } } });
+    answers[1](settingsHolding({ theme: "dark" }, 2));
+    await second;
+    expect(readDisplayPreferences().theme).toBe("dark");
+  });
+
+  it("sends the next choice though the gateway refused the one before", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(client.getSettings).mockRejectedValue(new Error("offline"));
+    vi.mocked(client.changeSettings)
+      .mockRejectedValueOnce(new Error("refused"))
+      .mockResolvedValueOnce(settingsHolding({ contrast: "more" }, 1));
+    const refused = saveDisplayPreferences({ theme: "dark" });
+    const kept = saveDisplayPreferences({ contrast: "more" });
+
+    await expect(refused).rejects.toThrow("refused");
+    await kept;
+    expect(client.changeSettings).toHaveBeenLastCalledWith({ change: { display: { contrast: "more" } } });
+    expect(readDisplayPreferences()).toMatchObject({ theme: "dark", contrast: "more" });
+  });
+
   it("draws the latest read when the read begun at start answers after a signal's", async () => {
     type Settings = Awaited<ReturnType<typeof client.getSettings>>;
     let answerFirst!: (settings: Settings) => void;

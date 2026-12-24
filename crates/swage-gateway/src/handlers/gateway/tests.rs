@@ -1,7 +1,4 @@
-use std::{
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-};
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::Router;
 use axum::extract::ConnectInfo;
@@ -12,7 +9,6 @@ use tower::ServiceExt;
 
 use swage_storage::store::{Storage, TopicStore};
 
-use super::shutdown_peer_is_local;
 use crate::{
     handlers::test_support::body_json,
     server::build_router,
@@ -98,26 +94,6 @@ async fn shutdown_from_non_localhost_returns_403() {
             Err(broadcast::error::TryRecvError::Empty)
         ),
         "refused shutdown must not broadcast"
-    );
-}
-
-#[test]
-fn shutdown_peer_check_accepts_mapped_interface_address() {
-    let local = "10.20.30.40".parse::<IpAddr>().unwrap();
-    let peer = "::ffff:10.20.30.40".parse::<IpAddr>().unwrap();
-    assert!(shutdown_peer_is_local(peer, || Ok(vec![local])));
-}
-
-#[test]
-fn shutdown_peer_check_denies_failed_interface_read() {
-    let read_failure = || Err(std::io::Error::other("interface enumeration failed"));
-    assert!(
-        !shutdown_peer_is_local("10.20.30.40".parse().unwrap(), read_failure),
-        "interface enumeration failure must deny non-loopback peers"
-    );
-    assert!(
-        shutdown_peer_is_local("::1".parse().unwrap(), read_failure),
-        "loopback does not depend on interface enumeration"
     );
 }
 

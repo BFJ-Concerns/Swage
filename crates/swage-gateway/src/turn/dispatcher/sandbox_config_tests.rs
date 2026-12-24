@@ -74,6 +74,7 @@ fn sandbox_config_skips_missing_trusted_workspace_paths() {
     let agent_config = AgentConfig::new("agent")
         .with_workspace(&working_directory, vec![working_directory.clone()]);
     let policy = TrustedWorkspacePolicy {
+        missing: Vec::new(),
         read_only_limits: Vec::new(),
         remembered_locations: Vec::new(),
         permissions: WorkspacePermissionSummary {
@@ -338,6 +339,7 @@ fn a_grant_equal_to_a_masked_path_is_carried_beside_its_mask() {
     // The grant's own route: a trusted workspace at `~/.ssh` held read-only
     // reopens it read-only beside its mask, and writes nothing.
     let read_only_policy = TrustedWorkspacePolicy {
+        missing: Vec::new(),
         read_only_limits: Vec::new(),
         remembered_locations: Vec::new(),
         permissions: WorkspacePermissionSummary {
@@ -979,6 +981,7 @@ fn worker_placement_replaces_other_filesystem_authority() {
     let agent_config =
         AgentConfig::new("worker").with_workspace(&placement, vec![placement.clone()]);
     let mut policy = TrustedWorkspacePolicy {
+        missing: Vec::new(),
         read_only_limits: Vec::new(),
         remembered_locations: Vec::new(),
         permissions: WorkspacePermissionSummary {

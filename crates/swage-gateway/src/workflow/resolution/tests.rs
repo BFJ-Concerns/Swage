@@ -9,10 +9,11 @@ use uuid::Uuid;
 
 use super::list_effective_workflows;
 
+use crate::config_change::RouteCaller;
 use crate::error::{Json, Path};
 use crate::workflow::launcher::{GatewayWorkflowLauncher, WorkflowLauncher};
 use crate::workflow::run_projection::get_run;
-use crate::workflow::scripts::list_scripts;
+use crate::workflow::scripts::{get_script, list_scripts};
 use crate::workflow::start::{source_hash, start_saved_run};
 use crate::workflow::test_support::{wait_for_terminal, workflow_test_state};
 
@@ -42,7 +43,7 @@ async fn empty_topic_lists_every_shipped_carried_workflow_and_nothing_else() {
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
 
     // A skill switched off carries no workflow.
-    let Json(fresh) = list_scripts(State(state.clone()), Path(topic.id))
+    let Json(fresh) = list_scripts(State(state.clone()), RouteCaller::default(), Path(topic.id))
         .await
         .expect("workflow list");
     assert!(
@@ -62,7 +63,7 @@ async fn empty_topic_lists_every_shipped_carried_workflow_and_nothing_else() {
     state
         .skill_switches
         .switch_on_unrecorded(&["assembly", "maestro"]);
-    let Json(list) = list_scripts(State(state), Path(topic.id))
+    let Json(list) = list_scripts(State(state), RouteCaller::default(), Path(topic.id))
         .await
         .expect("workflow list");
 
@@ -250,7 +251,7 @@ async fn operator_carried_workflow_shadows_the_same_named_shipped_workflow_when_
     let topic = storage.general_scope().await.expect("topic");
     let _skill_root = crate::skill::TestSkillRootGuard::at(topic.id, root.path());
 
-    let Json(list) = list_scripts(State(state.clone()), Path(topic.id))
+    let Json(list) = list_scripts(State(state.clone()), RouteCaller::default(), Path(topic.id))
         .await
         .expect("workflow list");
     let listed = list
@@ -309,7 +310,7 @@ async fn invalid_carried_workflow_metadata_does_not_hide_valid_workflows() {
     let topic = storage.general_scope().await.expect("topic");
     let _skill_root = crate::skill::TestSkillRootGuard::at(topic.id, root.path());
 
-    let Json(list) = list_scripts(State(state), Path(topic.id))
+    let Json(list) = list_scripts(State(state), RouteCaller::default(), Path(topic.id))
         .await
         .expect("valid carried workflows remain listable");
     assert!(
@@ -427,4 +428,64 @@ async fn operator_skill_workflow_runs_by_name_and_authored_source_shadows_it() {
     );
     assert_eq!(shadowed_run.carrying_skill, None);
     assert!(shadowed_run.source.is_none());
+}
+
+/// An agent asking for workflows is answered with the ones it would start:
+/// where its own skill replaces a topic's workflow, that one is listed and
+/// read. A person is answered with the topic's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_lists_and_reads_the_script_its_own_skill_carries() {
+    const AGENT_ID: &str = "workflow-agent";
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    store_test_agent(&storage, topic.id, AGENT_ID).await;
+    let session = storage
+        .create_session(NewSession {
+            agent_id: AGENT_ID.into(),
+            ..swage_storage::fixtures::new_session(topic.id)
+        })
+        .await
+        .expect("session");
+    let own = "return 'the agent\\'s own';\n";
+    let skill = swage_core::ScopeLocation::General
+        .agent_dir(&state.config_root, AGENT_ID)
+        .join("skills/own-research");
+    std::fs::create_dir_all(skill.join("workflows")).expect("workflow directory");
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\ndescription: The agent's own research.\n---\n\nInstructions.\n",
+    )
+    .expect("skill definition");
+    std::fs::write(skill.join("workflows/research-sweep.js"), own).expect("carried workflow");
+    let agent = RouteCaller::from(crate::config_change::AgentCaller {
+        tool: "workflow",
+        session_id: session.id,
+        agent_id: AGENT_ID.into(),
+        policy: None,
+        turn_id: None,
+    });
+
+    let mut read = Vec::new();
+    for caller in [agent, RouteCaller::default()] {
+        let Json(list) = list_scripts(State(state.clone()), caller.clone(), Path(topic.id))
+            .await
+            .expect("workflow list");
+        let listed = list
+            .scripts
+            .into_iter()
+            .find(|script| script.name == "research-sweep")
+            .expect("research sweep");
+        let Json(detail) = get_script(State(state.clone()), caller, Path(listed.id))
+            .await
+            .expect("the listed script reads");
+        read.push((listed.carrying_skill, detail.source));
+    }
+
+    assert_eq!(read[0], (Some("own-research".into()), own.to_owned()));
+    assert_eq!(read[1].0.as_deref(), Some("research"));
+    let started = GatewayWorkflowLauncher::new(state.clone())
+        .start_by_name(session.id, "research-sweep", Value::Null, None, true)
+        .await
+        .expect("the agent's start");
+    assert_eq!(started["final_output"], "the agent's own");
 }

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::plugin::SetPluginSecretBinding;
 use swage_protocol::client::question::{
     LocationAccess, QuestionSubject, RememberedAnswer, RememberedFor,
 };
@@ -21,6 +22,7 @@ use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
 use uuid::Uuid;
 
 use super::{NAME, PluginPackageTool};
+use crate::config_change::ConfigChangeCaller;
 use crate::state::AppState;
 use crate::tool::{Tool, ToolDispatcher};
 use crate::tool_executor::GatewayToolContext;
@@ -269,9 +271,10 @@ async fn a_change_waits_for_approval_and_nothing_happens_without_it() {
 
 /// Preparing a question reads the installed set without composing the
 /// turn graph, so asking records nothing, even while the composition is
-/// stale; reading the list through the installation service composes it.
+/// stale. Neither does listing the plugins; what next serves the graph
+/// composes it and records the change.
 #[tokio::test(flavor = "multi_thread")]
-async fn preparing_a_question_records_no_placement_change() {
+async fn asking_and_listing_record_no_placement_change() {
     let fixture = fixture().await;
     let source = fixture.package();
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -320,10 +323,13 @@ async fn preparing_a_question_records_no_placement_change() {
     crate::plugin::installation::list(&fixture.state)
         .await
         .unwrap();
+    assert_eq!(placement_events().await, before, "listing records nothing");
+
+    fixture.state.turn_graph.served(None).await;
     assert_eq!(
         placement_events().await,
         before + 1,
-        "the list composes the stale graph and records the change"
+        "what next serves the graph records the change"
     );
 }
 
@@ -731,6 +737,30 @@ async fn stored_secret(state: &AppState, name: &str, owner_kind: &str) -> Uuid {
         .id
 }
 
+/// A managed secret an agent in the fixture's topic stored.
+async fn agents_secret(fixture: &Fixture, name: &str) -> Uuid {
+    fixture
+        .state
+        .secret_manager
+        .made_for(
+            ConfigChangeCaller::from_tool("secret", &fixture.context(fixture.in_topic)).unwrap(),
+        )
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: name.into(),
+            material_kind: "api_key".into(),
+            owner_kind: crate::secret::AGENT_OWNER.into(),
+            backend_kind: crate::secret::MANAGED_BACKEND.into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: Some(format!("{name}-value")),
+            external_reference: None,
+        })
+        .await
+        .unwrap()
+        .id
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_grants_a_plugin_only_a_secret_an_agent_stored() {
     let _key = crate::secret::tests::with_secret_env().await;
@@ -766,7 +796,7 @@ async fn an_agent_grants_a_plugin_only_a_secret_an_agent_stored() {
         "{refused}"
     );
 
-    let agents = stored_secret(&fixture.state, "agents-token", crate::secret::AGENT_OWNER).await;
+    let agents = agents_secret(&fixture, "agents-token").await;
     let granted = fixture
         .call(fixture.in_topic, grant(agents))
         .await
@@ -793,7 +823,12 @@ async fn an_agent_grants_a_plugin_only_a_secret_an_agent_stored() {
     );
 
     // Once the person gives the agent's secret a value of their own, the
-    // agent cannot grant it again.
+    // plugin the agent chose is no longer granted it, and the agent cannot
+    // grant it again.
+    fixture
+        .call(fixture.general, grant(agents))
+        .await
+        .expect("granted again");
     fixture
         .state
         .secret_manager
@@ -807,6 +842,31 @@ async fn an_agent_grants_a_plugin_only_a_secret_an_agent_stored() {
         )
         .await
         .unwrap();
+    assert!(
+        fixture
+            .state
+            .storage
+            .list_plugin_secret_grants()
+            .await
+            .unwrap()
+            .is_empty(),
+        "the plugin does not read the person's value"
+    );
+    let taken_back = fixture
+        .state
+        .storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_kind == "secret_revoked" && event.session_id.is_none())
+        .expect("taking the grant back is on record");
+    assert_eq!(taken_back.entity_id, "greeter");
+    assert_eq!(taken_back.metadata["source"], "operator_http");
+    assert_eq!(
+        taken_back.metadata["previous_secret_id"],
+        json!(agents.to_string())
+    );
     let refused = fixture
         .call(fixture.in_topic, grant(agents))
         .await
@@ -820,6 +880,110 @@ async fn an_agent_grants_a_plugin_only_a_secret_an_agent_stored() {
     for kind in ["secret_granted", "secret_revoked"] {
         assert_eq!(events[kind]["source"], NAME, "{kind}: {events:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_the_person_makes_of_an_agents_secret_outlasts_its_new_value() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let fixture = fixture().await;
+    let dir = fixture.package();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        format!("{MANIFEST}\n[[secrets]]\nname = \"token\"\ndescription = \"A token.\"\n"),
+    )
+    .unwrap();
+    fixture
+        .call(
+            fixture.in_topic,
+            json!({"action": "install", "source_path": dir.display().to_string(), "scope": "none"}),
+        )
+        .await
+        .unwrap();
+    let agents = agents_secret(&fixture, "agents-token").await;
+    fixture
+        .call(
+            fixture.in_topic,
+            json!({
+                "action": "grant_secret", "plugin": "greeter", "revision": 1,
+                "secret_name": "token", "secret_id": agents,
+            }),
+        )
+        .await
+        .unwrap();
+    // The person grants what the agent had granted, which makes it theirs.
+    fixture
+        .state
+        .plugins
+        .set_secret_binding(
+            "greeter",
+            SetPluginSecretBinding::Grant {
+                revision: 1,
+                name: "token".into(),
+                secret_id: agents,
+            },
+            ConfigChangeCaller::OPERATOR_HTTP,
+        )
+        .await
+        .unwrap();
+    fixture
+        .state
+        .secret_manager
+        .rotate_secret(
+            agents,
+            crate::secret::RotateSecretRequest {
+                value: Some("the-persons-value".into()),
+                external_reference: None,
+                metadata: None,
+            },
+        )
+        .await
+        .unwrap();
+    let grants = fixture
+        .state
+        .storage
+        .list_plugin_secret_grants()
+        .await
+        .unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].secret_id, agents);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_stopped_while_it_waits_for_an_install_removes_nothing() {
+    let fixture = fixture().await;
+    let source = fixture.package().display().to_string();
+    fixture
+        .call(
+            fixture.in_topic,
+            json!({"action": "install", "source_path": source}),
+        )
+        .await
+        .unwrap();
+    let installing = fixture.state.plugins.hold_installs().await;
+    let stopped = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        fixture.call(
+            fixture.in_topic,
+            json!({"action": "remove", "plugin": "greeter"}),
+        ),
+    )
+    .await;
+    assert!(stopped.is_err(), "the removal waits for the install");
+    drop(installing);
+    // A removal still waiting would take its turn before this one.
+    drop(fixture.state.plugins.hold_installs().await);
+    assert!(
+        fixture
+            .state
+            .plugins
+            .list()
+            .await
+            .unwrap()
+            .plugins
+            .iter()
+            .any(|plugin| plugin.name == "greeter"),
+        "the plugin the stopped call named is still installed"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

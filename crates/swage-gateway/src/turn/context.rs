@@ -235,6 +235,22 @@ pub(crate) fn build_session_environment(
             }
             workspaces
         },
+        missing_workspaces: if tool_root.source == ToolRootSource::WorkerPlacement {
+            Vec::new()
+        } else {
+            workspace_policy
+                .missing
+                .iter()
+                .map(|workspace| swage_context::orientation::MissingWorkspace {
+                    path: workspace.path.display().to_string(),
+                    leads_to: workspace
+                        .leads_to
+                        .as_ref()
+                        .map(|place| place.display().to_string()),
+                    is_working_directory: workspace.is_working_folder,
+                })
+                .collect()
+        },
         // The session row's creation time, not the turn's clock: the block
         // renders identically on every turn of the session, keeping the
         // assembled prefix stable.

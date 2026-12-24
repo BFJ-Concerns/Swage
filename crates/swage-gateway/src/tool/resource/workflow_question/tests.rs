@@ -8,7 +8,8 @@ use swage_storage::{
 use uuid::Uuid;
 
 use super::super::tests::{
-    context, persons_conversation, resource_tool, sqlite_state_with_session, started_conversation,
+    CALLING_TURN, context, persons_conversation, resource_tool, sqlite_state_with_session,
+    started_conversation,
 };
 use crate::state::AppState;
 
@@ -110,6 +111,7 @@ async fn an_agent_answers_a_run_in_another_topic_and_it_is_recorded_as_the_agent
     assert_eq!(events[0].source_surface, "agent");
     assert_eq!(events[0].source_agent_id.as_deref(), Some("gateway"));
     assert_eq!(events[0].source_session_id, Some(session_id));
+    assert_eq!(events[0].source_turn_id, Some(CALLING_TURN));
 
     tool.execute(answer(&run, hold, "maybe"), &context)
         .await
@@ -141,7 +143,22 @@ async fn an_agent_answers_a_run_in_another_topic_and_it_is_recorded_as_the_agent
         );
         assert_eq!(act.metadata["agent_id"], "gateway");
         assert_eq!(act.metadata["agent_session_id"], json!(session_id));
+        assert_eq!(act.metadata["agent_turn_id"], json!(CALLING_TURN));
         assert_eq!(act.metadata["source"], "workflow_question");
+        for session in [other, session_id] {
+            let found = state
+                .storage
+                .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                    involving_session: Some(session),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(
+                found.iter().any(|event| event.id == act.id),
+                "{action} is found from both conversations"
+            );
+        }
     }
 }
 
@@ -251,6 +268,8 @@ async fn deleting_the_conversation_between_leaves_the_work_the_agents() {
         tool: "pending_question",
         session_id,
         agent_id: "gateway".into(),
+        policy: None,
+        turn_id: None,
     }
     .into();
     assert!(

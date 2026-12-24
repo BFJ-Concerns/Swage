@@ -16,13 +16,14 @@ describe("settings api", () => {
     vi.stubGlobal("fetch", vi.fn());
   });
 
-  it("uses GET model discovery for saved providers", async () => {
+  it("asks a saved provider for its models with a request that may save them", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(mockResponse({ provider_id: "openai", models: [] }));
 
     await discoverModels("openai", "gpt");
 
-    expect(fetch).toHaveBeenCalledWith("/api/settings/providers/openai/models?q=gpt", {
-      method: "GET",
+    expect(fetch).toHaveBeenCalledWith("/api/settings/providers/openai/models/refresh?q=gpt", {
+      method: "POST",
+      headers: { "x-swage-page-request": "1" },
     });
   });
 
@@ -100,7 +101,7 @@ describe("settings api", () => {
     const apiError = failure as ApiError;
     expect(apiError.code).toBeNull();
     expect(apiError.message).toBe(
-      "HTTP 502 from GET /api/settings/providers/llama/models: <html>bad gateway</html>",
+      "HTTP 502 from POST /api/settings/providers/llama/models/refresh: <html>bad gateway</html>",
     );
   });
 });

@@ -164,7 +164,10 @@ export interface StreamingStore {
     effort?: Effort | null,
   ): Promise<string | null>;
   /**
-   * Stop the running turn in the current conversation. Resolves once the
+   * Stop the running turn in the current conversation. A message still
+   * waiting for its connection is never sent: it comes back as a refused
+   * send, and where it was all there was to stop, the gateway is asked
+   * nothing. Resolves once the
    * gateway has accepted the stop; rejects with the gateway's reason when it
    * refused or could not be reached. The turn's ending arrives on its stream.
    */
@@ -187,6 +190,8 @@ export interface StreamingStore {
 }
 
 const UNCONFIRMED_SEND = "The gateway has no record of this message after reconnecting.";
+
+const NOT_SENT_STOPPED = "Your message was not sent, because you pressed Stop.";
 
 // Cancellation records the stop decision without asserting completed effects.
 const CANCELLED_TOOL_RESULT = "tool call was cancelled when its turn was stopped";
@@ -276,6 +281,7 @@ export interface StreamingStoreOptions {
       threadId?: string | null,
       clientId?: string,
     ): void;
+    takeBackMessages?(conversationId: string, reason: string): void;
     setStreamActive?(conversationId: string, active: boolean): void;
   };
 }
@@ -809,21 +815,9 @@ export function createStreamingStore(
         case "shutdown": {
           if (event.type === "shutdown" && !get(stream.isStreamingStore)) break;
           if (event.type === "error" && event.code === "frame_not_sent") break;
-          if (event.type === "error" && event.code === "not_connected" && event.deliveryClientId) {
-            const { deliveryClientId, message } = event;
-            if (get(stream.waitingSendsStore).some((send) => send.client_id === deliveryClientId)) {
-              stream.waitingSendsStore.update((waiting) => waiting.map((send) =>
-                send.client_id === deliveryClientId ? { ...send, unconfirmed: message } : send));
-              break;
-            }
-            if (stream.pendingRequest?.message.client_id !== deliveryClientId ||
-                stream.pendingRequest.queued || stream.runningTurnId) break;
-          }
           if (
             event.type === "error" &&
-            (event.code === "request_failed" ||
-              event.code === "invalid_frame" ||
-              (event.code === "not_connected" && !get(stream.isStreamingStore)))
+            (event.code === "request_failed" || event.code === "invalid_frame")
           ) {
             // A request this client sent failed, or a frame could not be
             // read; any running turn carries on, so only the reason is shown.
@@ -855,7 +849,7 @@ export function createStreamingStore(
             settleResponse(
               ownerId, stream, interrupted ? "interrupted" : refused ? "refused" : "failed",
               stream.runningTurnId ?? undefined, settleCalls ? parts : textAlone(parts),
-              failedSend || code === "agent_error" || code === "not_connected" ? message : undefined,
+              failedSend || code === "agent_error" ? message : undefined,
             );
           }
           stream.turnErrorStore.set({ code, message });
@@ -1287,6 +1281,11 @@ export function createStreamingStore(
       if (!conversationId) return;
       const stream = streams.get(conversationId);
       if (!stream?.isStreamingState.current && !hasProcessingRequest(conversationId)) return;
+      // The gateway knows nothing of a message still waiting for its
+      // connection, and there may be no turn beside it for the gateway to
+      // stop.
+      options?.connectionStore?.takeBackMessages?.(conversationId, NOT_SENT_STOPPED);
+      if (!stream?.isStreamingState.current && !hasProcessingRequest(conversationId)) return;
       const generation = stream?.activeTurnGeneration;
       await (options?.stopTurn ?? stopConversationTurn)(conversationId);
       // The ending and the next queued turn can both arrive before the HTTP response.
@@ -1407,7 +1406,15 @@ export function withConversationAutoCreate(
     clearConnectionError: (conversationId) => base.clearConnectionError(conversationId),
     reconcileAfterReconnect: (turnGeneration, conversationId, recoveredMessages, queued, reportMissingRequest) =>
       base.reconcileAfterReconnect(turnGeneration, conversationId, recoveredMessages, queued, reportMissingRequest),
-    cancelTurn: () => base.cancelTurn(),
+    async cancelTurn() {
+      // A message whose conversation is still being created is sent the
+      // moment there is one, ahead of this, and is taken back from there.
+      if (creating) {
+        const creation = await creating;
+        if (creation.status !== "created" || options.activeConversationId() !== creation.id) return;
+      }
+      await base.cancelTurn();
+    },
     reconcileWaitingSends: (conversationId, threadId, messages, queued, checkMissing) =>
       base.reconcileWaitingSends?.(conversationId, threadId, messages, queued, checkMissing),
     takeRefusedSend: (conversationId, clientId) => base.takeRefusedSend?.(conversationId, clientId),

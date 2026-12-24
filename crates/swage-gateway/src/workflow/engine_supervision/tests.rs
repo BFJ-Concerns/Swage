@@ -579,6 +579,7 @@ async fn a_stop_accepted_while_the_run_parks_ends_it() {
     crate::workflow::cancellation::record_cancellation_request(
         storage.as_ref(),
         run.id,
+        None,
         &cancellation,
     )
     .await
@@ -1097,4 +1098,86 @@ async fn a_relaunch_whose_return_to_interrupted_fails_is_returned_once_writes_re
     assert_eq!(resume_owed_workflow_runs(&state).await, 1);
     let completed = wait_for_run_state(&storage, run.id, "completed").await;
     assert_eq!(completed.final_output, Some(serde_json::json!("settled")));
+}
+
+/// Deleting a topic waits for a run in it to wind down, and what begins in
+/// the topic meanwhile is stopped with the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_topics_deletion_waits_for_its_runs_and_reaches_what_begins_meanwhile() {
+    use crate::workflow::staged_pauses::{PAUSE_BEFORE_HOST_DRAIN, workflow_pause_test_hook};
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = TopicStore::create(
+        storage.as_ref(),
+        swage_storage::NewTopic {
+            name: "Garden".into(),
+            slug: swage_storage::TopicSlug::new("garden").unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let (state, _) = scripted_state(&storage, vec![]);
+    let run = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .unwrap();
+    let pause = workflow_pause_test_hook::install(PAUSE_BEFORE_HOST_DRAIN, run.id);
+    launch_existing_run(state.clone(), run.clone(), "return 'done';".into(), None)
+        .await
+        .expect("launch");
+    tokio::time::timeout(std::time::Duration::from_secs(10), pause.entered.acquire())
+        .await
+        .expect("the run is winding down")
+        .unwrap()
+        .forget();
+
+    let deletion = tokio::spawn({
+        let state = state.clone();
+        async move {
+            crate::removal::remove_topic(
+                &state,
+                topic.id,
+                &crate::config_change::RouteCaller::PERSON,
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !audit_event_kinds(&storage, run.id)
+            .await
+            .contains(&"drain_stop_requested".to_owned())
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the deletion stops the run");
+    let begun_meanwhile = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .expect("the topic stands while a run in it winds down");
+    storage
+        .update_workflow_run_state(begun_meanwhile.id, "parked", None, None, None)
+        .await
+        .unwrap();
+    pause.release.add_permits(1);
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), deletion)
+        .await
+        .expect("the deletion ends")
+        .unwrap()
+        .expect("the topic is deleted");
+    assert!(
+        audit_event_kinds(&storage, begun_meanwhile.id)
+            .await
+            .contains(&"cancellation_requested".to_owned()),
+        "the run begun meanwhile was stopped, and by whom is recorded"
+    );
+    assert!(state.active_workflow_runs.lock().await.is_empty());
+    assert!(
+        TopicStore::get(storage.as_ref(), topic.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

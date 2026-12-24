@@ -254,6 +254,34 @@ pub(crate) async fn find_skill_by_name(
         }))
 }
 
+/// Every skill an agent's own directory beneath `scope` holds and `listed`,
+/// what the scope resolves without one, does not, in name order, each with
+/// the ids of the agents holding it. Where several hold one of the same
+/// name, the first agent's by id is described.
+pub(crate) fn skills_only_agents_hold(
+    root: &Path,
+    scope: &ScopeLocation,
+    listed: &[SkillDefinition],
+) -> Vec<(SkillDefinition, Vec<String>)> {
+    let mut agents: Vec<String> = agents_with_an_overlay(root, scope).collect();
+    agents.sort();
+    let mut held = std::collections::BTreeMap::<String, (SkillDefinition, Vec<String>)>::new();
+    for agent in agents {
+        for skill in discover_every_skill_for_scope(root, scope, Some(&agent)) {
+            if skill.level != HierarchyLevel::Agent
+                || listed.iter().any(|listed| listed.name == skill.name)
+            {
+                continue;
+            }
+            held.entry(skill.name.clone())
+                .or_insert_with(|| (skill, Vec::new()))
+                .1
+                .push(agent.clone());
+        }
+    }
+    held.into_values().collect()
+}
+
 /// The id of each agent with an overlay directory beneath `scope`, where its
 /// own skills live.
 fn agents_with_an_overlay(root: &Path, scope: &ScopeLocation) -> impl Iterator<Item = String> {

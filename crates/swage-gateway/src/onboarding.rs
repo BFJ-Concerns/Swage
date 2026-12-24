@@ -17,6 +17,7 @@ use swage_storage::{
 
 use crate::{
     channel_gateway::{DeliveryTarget, ExternalChannelIntegration},
+    config_change::RouteCaller,
     device::{DeviceResponse, RegisterDeviceRequest, register_remote_device},
     state::{AppState, PairingCodeRecord},
 };
@@ -287,6 +288,10 @@ pub async fn list_channel_links(state: &AppState) -> Result<ChannelLinkListRespo
 
 /// Issue a one-time code that links a messaging account, recorded against
 /// `caller`: the person at a client, or an agent they granted `channel`.
+///
+/// Only Telegram redeems one, by the `/link` message the person sends to
+/// the bot; a code for any other integration would link nothing, so it is
+/// refused.
 pub async fn create_channel_link_code(
     state: &AppState,
     request: CreateChannelLinkCodeRequest,
@@ -294,6 +299,12 @@ pub async fn create_channel_link_code(
 ) -> Result<ChannelLinkCodeResponse, GatewayError> {
     let (source, session_id) = caller.audit_fields();
     let integration = request.integration.as_metadata_value();
+    if request.integration != ExternalChannelIntegration::Telegram {
+        return Err(GatewayError::ValidationError(format!(
+            "link codes are for 'telegram': nothing redeems one for '{integration}', whose chats \
+             its own inbound route opens"
+        )));
+    }
     let expires_at = Utc::now() + Duration::hours(24);
     let link_code = Uuid::new_v4().to_string();
     state
@@ -396,24 +407,15 @@ pub async fn redeem_device_pairing_code(
     Ok(crate::device::device_response(device))
 }
 
-/// Capture a recovery export, as [`export_gateway_recovery_bundle`] does,
-/// and answer with its summary alone: what it holds, counted, and the id
-/// it is downloaded by. The bundle carries every managed secret's value, so
+/// Capture a recovery export and answer with its summary alone: what it
+/// holds, counted, and the id it is downloaded by. The bundle carries every managed secret's value, so
 /// whoever is answered this way never reads it.
 pub async fn capture_gateway_recovery_export(
     state: &AppState,
+    caller: &RouteCaller,
 ) -> Result<RecoveryExportSummary, GatewayError> {
     let bundle = gateway_recovery_bundle(state).await?;
-    record_recovery_export(state, bundle).await
-}
-
-/// Capture a recovery export and answer with the bundle itself.
-pub async fn export_gateway_recovery_bundle(
-    state: &AppState,
-) -> Result<GatewayRecoveryBundle, GatewayError> {
-    let bundle = gateway_recovery_bundle(state).await?;
-    record_recovery_export(state, bundle.clone()).await?;
-    Ok(bundle)
+    record_recovery_export(state, caller, bundle).await
 }
 
 /// What an export of the installation holds as it stands.
@@ -577,8 +579,11 @@ pub async fn get_gateway_recovery_export(
 }
 
 /// Keep `bundle` among this process's exports and answer with its summary.
+/// Keep an export for download and record its capture as `caller`'s, by what
+/// it counts and never by what it holds.
 async fn record_recovery_export(
     state: &AppState,
+    caller: &RouteCaller,
     bundle: GatewayRecoveryBundle,
 ) -> Result<RecoveryExportSummary, GatewayError> {
     let size_bytes = serde_json::to_vec(&bundle)
@@ -596,6 +601,23 @@ async fn record_recovery_export(
         devices: bundle.devices.len(),
         schedules: bundle.schedules.len(),
     };
+
+    crate::config_change::record_callers_change(
+        state,
+        caller,
+        crate::config_change::Changed {
+            entity_kind: swage_tool::configuration::RECOVERY_EXPORT.kind(),
+            entity_id: summary.id,
+            conversation: None,
+        },
+        "capture_gateway_recovery_export",
+        "Captured a recovery export",
+        None,
+        Some(serde_json::to_value(&summary).map_err(|error| {
+            GatewayError::ConfigError(format!("recovery export failed: {error}"))
+        })?),
+    )
+    .await?;
 
     let mut exports = state.recovery_exports.lock().await;
     exports.push(RecoveryExportSnapshot {
@@ -674,7 +696,13 @@ pub async fn import_gateway_recovery_bundle(
                 id: secret.id,
                 name: secret.name,
                 material_kind: secret.material_kind,
-                owner_kind: secret.owner_kind,
+                // A bundle is a file the person brings, so its word that a
+                // secret is an agent's is not the gateway's own.
+                owner_kind: if secret.owner_kind == crate::secret::AGENT_OWNER {
+                    crate::secret::PERSON_OWNER.into()
+                } else {
+                    secret.owner_kind
+                },
                 backend_kind: secret.backend_kind,
                 scope_kind: secret.scope_kind,
                 scope_id: secret.scope_id,
@@ -910,7 +938,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn channel_code_issue_and_list_preserve_each_integration() {
+    async fn a_channel_code_is_issued_and_listed_only_for_an_integration_that_redeems_it() {
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let state = AppState::for_test(
             storage.clone(),
@@ -920,39 +948,39 @@ mod tests {
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
         );
-        for integration in [
-            ExternalChannelIntegration::Telegram,
+        let request = |integration| CreateChannelLinkCodeRequest {
+            integration,
+            topic_id: None,
+            agent_id: None,
+            home_target: None,
+        };
+        let issued = create_channel_link_code(
+            &state,
+            request(ExternalChannelIntegration::Telegram),
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        )
+        .await
+        .unwrap();
+        assert_eq!(issued.integration, "telegram");
+        for unredeemed in [
             ExternalChannelIntegration::DevDm,
             ExternalChannelIntegration::DevThread,
         ] {
-            let issued = create_channel_link_code(
+            let refused = create_channel_link_code(
                 &state,
-                CreateChannelLinkCodeRequest {
-                    integration: integration.clone(),
-                    topic_id: None,
-                    agent_id: None,
-                    home_target: None,
-                },
+                request(unredeemed.clone()),
                 crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
             )
             .await
-            .unwrap();
-            assert_eq!(
-                serde_json::to_value(&issued).unwrap()["integration"],
-                integration.as_metadata_value(),
-                "issued code must identify its integration"
-            );
-            let listed = list_channel_link_codes(&state).await.unwrap();
-            let code = listed
-                .0
-                .iter()
-                .find(|code| code.link_code == issued.link_code)
-                .unwrap();
-            assert_eq!(
-                serde_json::to_value(code).unwrap()["integration"],
-                integration.as_metadata_value(),
-                "listed code must retain its stored integration"
+            .expect_err("nothing redeems such a code");
+            assert!(
+                refused.to_string().contains(unredeemed.as_metadata_value()),
+                "{refused}"
             );
         }
+        let listed = list_channel_link_codes(&state).await.unwrap();
+        assert_eq!(listed.0.len(), 1);
+        assert_eq!(listed.0[0].link_code, issued.link_code);
+        assert_eq!(listed.0[0].integration, "telegram");
     }
 }

@@ -68,7 +68,7 @@ pub(super) async fn discover_models(
             page.last_id
                 .filter(|id| !id.is_empty() && visited.insert(id.clone()))
                 .ok_or_else(|| {
-                    ApiError::validation("Invalid Anthropic model page cursor".into())
+                    super::listing_call::listing_failure("Invalid Anthropic model page cursor")
                 })?,
         );
     }

@@ -579,6 +579,18 @@ describe("surface workspace corrections", () => {
     expect(document.querySelector('[role="alert"]')?.textContent ?? "").toContain("Newer wording");
     expect(store.writeModule).toHaveBeenCalledTimes(1);
   });
+  it("names who edited a note beside who left it", async () => {
+    const plan = module("m", "# Plan", 0);
+    const at = "2026-10-01T10:00:00Z";
+    plan.annotations = [
+      { id: "changed", module_id: "m", body: "Reworded", tags: [], author: "user", edited_by: "gateway", created_at: at, updated_at: at },
+      { id: "own", module_id: "m", body: "As left", tags: [], author: "user", edited_by: "user", created_at: at, updated_at: at },
+    ];
+    show(fakeStore(surface([plan])));
+    await settled();
+    const authors = [...document.querySelectorAll(".annotation-author")].map((author) => author.textContent);
+    expect(authors).toEqual(["user, edited by gateway", "user"]);
+  });
   it.each(["rename", "resolution"] as const)("preserves module and note drafts after a failed %s", async (operation) => {
     const plan = module("m", "# Plan", 0);
     plan.annotations = [

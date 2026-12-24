@@ -817,7 +817,8 @@ mod tests {
         let drain_state = state.clone();
         let task = tokio::spawn(async move { drain_queue(&drain_state, session_id).await });
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while !task.is_finished() && state.approval_channels.lock().unwrap().is_empty() {
+            while !task.is_finished() && state.storage.list_all_pending().await.unwrap().is_empty()
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
@@ -2563,7 +2564,7 @@ mod tests {
         let stopped = state
             .turn_ownership
             .session(session_id)
-            .stop(async |_| {})
+            .stop(crate::turn::STOPPED_BY_PERSON.into(), async |_| {})
             .await;
         assert_eq!(stopped, Some(running.id), "the Stop is acknowledged");
 

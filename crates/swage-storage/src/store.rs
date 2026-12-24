@@ -5,7 +5,7 @@ use swage_core::StorageError;
 use swage_protocol::client::question::{QuestionPlace, RememberedAnswer};
 
 use crate::model::{
-    ActiveSkillRecord, AgentDefinition, AgentMessage, AppendMessage, ApprovalRequest,
+    ActingAgent, ActiveSkillRecord, AgentDefinition, AgentMessage, AppendMessage, ApprovalRequest,
     ApprovalState, Attachment, AttachmentStatus, AuditEvent, AuditEventFilter, BackgroundJob,
     ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
     DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
@@ -23,14 +23,14 @@ use crate::model::{
     PluginRevisionRecord, PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange,
     PluginSettingsRecord, ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText,
     QueuedInputAdmission, QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun,
-    ScheduleRunUpdate, SecretRecord, Session, SessionActivity, SessionDispatchBounds,
-    SessionListing, SessionRuntime, SessionVariable, SkillSwitchRecord, SourceCapture,
-    SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
-    TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,
-    TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule,
-    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
-    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
-    WorkflowScriptVersion, WorkspaceAttachment,
+    ScheduleRunUpdate, SecretChangeMaker, SecretRecord, SecretRotation, Session, SessionActivity,
+    SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable, SkillSwitchRecord,
+    SourceCapture, SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation,
+    SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
+    TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState,
+    UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord,
+    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
+    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };
 use crate::model::{NewQueuedTurnInput, PromptCacheObservation, QueuedTurnInput};
 
@@ -65,11 +65,26 @@ pub trait TopicStore: Send + Sync {
         slug: Option<TopicSlug>,
         tags: Option<Vec<String>>,
     ) -> Result<Topic, StorageError>;
-    /// Delete a topic and cascade its sessions.
-    ///
-    /// Returns `true` if the topic existed and was removed, `false` if not found.
-    /// Returns `StorageError::ConstraintViolation` if called on the default topic.
-    async fn delete(&self, id: Uuid) -> Result<bool, StorageError>;
+    /// Whether [`TopicStore::delete`] would refuse the topic for what it is
+    /// or holds, found by deleting it and putting everything back. A refusal
+    /// is a `StorageError::ConstraintViolation` saying why, in words for the
+    /// person who asked. Workflow runs still open are no refusal: they are
+    /// ended first.
+    async fn check_deletable(&self, id: Uuid) -> Result<(), StorageError>;
+    /// Delete a topic and cascade its sessions, unless a workflow run in it
+    /// is still open. Refuses as [`TopicStore::check_deletable`] does.
+    async fn delete(&self, id: Uuid) -> Result<TopicDeletion, StorageError>;
+}
+
+/// What became of a topic's deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopicDeletion {
+    /// The topic is gone, and with it the sessions named here.
+    Deleted { sessions: Vec<Uuid> },
+    /// There is no such topic.
+    NotFound,
+    /// Nothing was deleted: a workflow run in the topic has not ended.
+    WorkflowRunsOpen,
 }
 
 /// An operator mutation of a topic's workspace attachment.
@@ -283,6 +298,16 @@ pub trait SessionStore: Send + Sync {
         &self,
         id: Uuid,
         selected_model_id: Option<String>,
+    ) -> Result<Session, StorageError>;
+    /// Make `model` the session's own, set or remove each key of its
+    /// metadata that `metadata` names, and write `records`, all together or
+    /// not at all.
+    async fn change_session_model(
+        &self,
+        id: Uuid,
+        model: String,
+        metadata: Vec<(&'static str, Option<serde_json::Value>)>,
+        records: Vec<NewAuditEvent>,
     ) -> Result<Session, StorageError>;
     /// Find a session whose metadata records the given external channel origin.
     async fn find_session_by_channel_origin(
@@ -691,15 +716,20 @@ pub trait SecretStore: AuditStore + Send + Sync {
     async fn create_secret(&self, secret: NewSecretRecord) -> Result<SecretRecord, StorageError>;
     async fn list_secrets(&self) -> Result<Vec<SecretRecord>, StorageError>;
     async fn get_secret(&self, id: Uuid) -> Result<Option<SecretRecord>, StorageError>;
-    /// Replace a secret's value, where it is read from and its metadata, and
-    /// record `owner_kind` as its owner, in one write.
-    async fn update_secret_value(
+    /// Replace a secret's value, where it is read from and its metadata.
+    ///
+    /// A value anyone but an agent gives an [`AGENT_OWNER`] secret makes it
+    /// [`PERSON_OWNER`]'s, and the same transaction takes back every grant an
+    /// agent made of it and records each, so no plugin an agent chose reads
+    /// the new value.
+    ///
+    /// [`AGENT_OWNER`]: crate::model::AGENT_OWNER
+    /// [`PERSON_OWNER`]: crate::model::PERSON_OWNER
+    async fn rotate_secret(
         &self,
         id: Uuid,
-        value: Option<String>,
-        external_reference: Option<String>,
-        metadata: serde_json::Value,
-        owner_kind: &str,
+        rotation: SecretRotation,
+        maker: SecretChangeMaker<'_>,
     ) -> Result<SecretRecord, StorageError>;
     async fn revoke_secret(&self, id: Uuid) -> Result<SecretRecord, StorageError>;
     async fn restore_secret(&self, id: Uuid) -> Result<SecretRecord, StorageError>;
@@ -1441,8 +1471,14 @@ pub trait ThreadStore: Send + Sync {
         branched_from_message_id: Uuid,
         before: bool,
     ) -> Result<ThreadBranch, StorageError> {
-        self.create_branch_beside(parent_thread_id, branched_from_message_id, before, None)
-            .await
+        self.create_branch_beside(
+            parent_thread_id,
+            branched_from_message_id,
+            before,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Create a branch from `parent_thread_id` at `branched_from_message_id`.
@@ -1450,13 +1486,15 @@ pub trait ThreadStore: Send + Sync {
     /// `unsettled_turn` names a turn that still holds its conversation: its
     /// ending, recorded or not, may yet be missing the account of why it
     /// ended, so the branch copies it as work up to the cut and not as an
-    /// ended turn.
+    /// ended turn. `made_by` is the agent the branch's record names, where
+    /// one made it.
     async fn create_branch_beside(
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
         before: bool,
         unsettled_turn: Option<Uuid>,
+        made_by: Option<ActingAgent>,
     ) -> Result<ThreadBranch, StorageError>;
 
     /// List branch lineage rows for a session ordered by creation time.
@@ -1571,13 +1609,14 @@ pub trait PluginStore: Send + Sync {
     async fn list_plugin_secret_grants(&self) -> Result<Vec<PluginSecretGrant>, StorageError>;
 
     /// Change the grant and record its old and new IDs in one transaction,
-    /// with the surface (`source`) and the session that changed it.
+    /// with who changed it. An agent's grant is refused unless the secret is
+    /// a managed one of an agent's as the grant is written. A person's grant
+    /// of what an agent had granted makes the grant the person's.
     async fn set_plugin_secret_grant(
         &self,
         declaration: &PluginSecretDeclaration,
         secret_id: Option<Uuid>,
-        source: &str,
-        session_id: Option<Uuid>,
+        maker: SecretChangeMaker<'_>,
     ) -> Result<PluginSecretGrantChange, StorageError>;
 
     /// Find the reference only while this revision and grant can serve it.
@@ -1649,10 +1688,25 @@ pub trait TurnGraphStore: Send + Sync {
 /// (Approved / Rejected / Expired).
 #[async_trait]
 pub trait ApprovalStore: Send + Sync {
-    /// Persist a new approval request. Assigns `id`, sets `state = Pending`,
-    /// and leaves `decided_at` as `None`. Returns the stored record.
+    /// Persist a new approval request under an id of its own; see
+    /// [`Self::create_approval_as`].
+    ///
+    /// For a question nothing in the process waits on. One that something
+    /// does wait on takes `create_approval_as`, so that the wait is
+    /// registered before anyone can read the question.
     async fn create_approval(
         &self,
+        approval: NewApprovalRequest,
+    ) -> Result<ApprovalRequest, StorageError> {
+        self.create_approval_as(Uuid::new_v4(), approval).await
+    }
+
+    /// Persist a new approval request under `id`, with `state = Pending` and
+    /// no `decided_at`. Returns the stored record. It can be read, and so
+    /// answered, from the moment it is stored: before this returns.
+    async fn create_approval_as(
+        &self,
+        id: Uuid,
         approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError>;
 
@@ -1765,7 +1819,7 @@ pub trait ApprovalStore: Send + Sync {
         &self,
         id: Uuid,
         source: &str,
-        made_in: Option<Uuid>,
+        forgotten_by: Option<ActingAgent>,
     ) -> Result<Option<RememberedAnswer>, StorageError>;
 }
 
@@ -2481,6 +2535,7 @@ pub trait SurfaceAnnotationStore: Send + Sync {
         id: Uuid,
         body: &str,
         tags: &[String],
+        edited_by: &str,
     ) -> Result<(), StorageError>;
     /// Delete an annotation, advance its surface timestamp, and append its
     /// provenance event in one transaction. `false` means another writer
@@ -2624,7 +2679,10 @@ mod tests {
         ) -> Result<Topic, StorageError> {
             unimplemented!()
         }
-        async fn delete(&self, _: Uuid) -> Result<bool, StorageError> {
+        async fn check_deletable(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn delete(&self, _: Uuid) -> Result<TopicDeletion, StorageError> {
             unimplemented!()
         }
     }
@@ -2729,6 +2787,15 @@ mod tests {
             &self,
             _: Uuid,
             _: Option<String>,
+        ) -> Result<Session, StorageError> {
+            unimplemented!()
+        }
+        async fn change_session_model(
+            &self,
+            _: Uuid,
+            _: String,
+            _: Vec<(&'static str, Option<serde_json::Value>)>,
+            _: Vec<NewAuditEvent>,
         ) -> Result<Session, StorageError> {
             unimplemented!()
         }
@@ -3222,13 +3289,11 @@ mod tests {
         async fn get_secret(&self, _: Uuid) -> Result<Option<SecretRecord>, StorageError> {
             unimplemented!()
         }
-        async fn update_secret_value(
+        async fn rotate_secret(
             &self,
             _: Uuid,
-            _: Option<String>,
-            _: Option<String>,
-            _: serde_json::Value,
-            _: &str,
+            _: SecretRotation,
+            _: SecretChangeMaker<'_>,
         ) -> Result<SecretRecord, StorageError> {
             unimplemented!()
         }
@@ -3590,6 +3655,7 @@ mod tests {
             _: Uuid,
             _: &str,
             _: &[String],
+            _: &str,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
@@ -3816,6 +3882,7 @@ mod tests {
             _: Uuid,
             _: bool,
             _: Option<Uuid>,
+            _: Option<ActingAgent>,
         ) -> Result<ThreadBranch, StorageError> {
             unimplemented!()
         }
@@ -3960,8 +4027,7 @@ mod tests {
             &self,
             _: &PluginSecretDeclaration,
             _: Option<Uuid>,
-            _: &str,
-            _: Option<Uuid>,
+            _: SecretChangeMaker<'_>,
         ) -> Result<PluginSecretGrantChange, StorageError> {
             Err(StorageError::QueryFailed(
                 "plugin secret grants require SQLite".into(),
@@ -4044,8 +4110,9 @@ mod tests {
             Ok(crate::model::SessionQuestionResult::Closed)
         }
 
-        async fn create_approval(
+        async fn create_approval_as(
             &self,
+            _: Uuid,
             _: NewApprovalRequest,
         ) -> Result<ApprovalRequest, StorageError> {
             unimplemented!()
@@ -4111,7 +4178,7 @@ mod tests {
             &self,
             _: Uuid,
             _: &str,
-            _: Option<Uuid>,
+            _: Option<ActingAgent>,
         ) -> Result<Option<RememberedAnswer>, StorageError> {
             unimplemented!()
         }
@@ -4794,12 +4861,18 @@ mod tests {
             }));
             std::mem::drop(t.list_secrets());
             std::mem::drop(t.get_secret(id));
-            std::mem::drop(t.update_secret_value(
+            std::mem::drop(t.rotate_secret(
                 id,
-                Some("rotated".into()),
-                None,
-                serde_json::json!({}),
-                "operator",
+                SecretRotation {
+                    value: Some("rotated".into()),
+                    external_reference: None,
+                    metadata: serde_json::json!({}),
+                },
+                SecretChangeMaker {
+                    source: "operator_http",
+                    session_id: None,
+                    by_agent: false,
+                },
             ));
             std::mem::drop(t.revoke_secret(id));
             std::mem::drop(t.restore_secret(id));

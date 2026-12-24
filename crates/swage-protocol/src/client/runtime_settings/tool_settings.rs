@@ -156,7 +156,8 @@ crate::settings_section! {
         /// Which actions keep a screenshot.
         screenshots: BrowserScreenshotPolicy = BrowserScreenshotPolicy::Actions,
         /// Hosts the browser may reach beyond the defaults, private and
-        /// loopback addresses included.
+        /// loopback addresses included. Swage's own address is refused
+        /// whatever is listed here.
         #[schemars(extend("x-settings-host-reach" = true))]
         allow_hosts: Vec<String> = Vec::new(),
     }

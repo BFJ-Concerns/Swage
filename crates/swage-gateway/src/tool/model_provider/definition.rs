@@ -47,8 +47,8 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      gateway's note of it has gone: the endpoint states it again when a request next asks it \
      for more. \
      Reasoning cannot be \
-     sent back through, and images cannot be carried by, a provider whose `protocol` is `codex` \
-     or `plugin`: every model on one is listed as `off` and as reading no images, from \
+     sent back through, and images cannot be carried by, a provider whose `protocol` is \
+     `codex`, `antigravity`, `claude-subscription` or `plugin`: every model on one is listed as `off` and as reading no images, from \
      `protocol_default`, and no call changes that. A model the provider's listing no longer \
      names carries `missing_from_listing: true` and keeps what the listing last declared. \
      `list` also names the two models the installation has chosen. `default_model` is the \
@@ -61,9 +61,10 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      on, in place of the model it would otherwise run on. Work is light where an agent \
      definition marks the agent's delegated work so and where a `delegate` call marks its \
      task so, and a workflow's check on whether events sent to it should wake it is light \
-     where it names no model. Work for which a model is named, by an agent definition or a \
-     task definition, runs on that model whether or not it is marked. With no Light work \
-     model chosen, light work runs as unmarked work \
+     where it names no model. A workflow's model role marked `lightWork` is light where the \
+     run names no model for it and the role gives no `defaultModel`. Work for which a model \
+     is named, by an agent definition or a task definition, runs on that model whether or not \
+     it is marked. With no Light work model chosen, light work runs as unmarked work \
      does, on its conversation's model, or on the default model where it belongs to no \
      conversation, and is never refused for want of one. A topic whose own configuration \
      names a default model or a Light work model overrides the installation's for its \
@@ -80,7 +81,7 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      An `update` is refused whole, changing \
      nothing it named, in four cases, and in each a call that leaves the refused argument out \
      still changes the model's other settings. One that carries `reasoning_replay` for a model \
-     on a `codex` or `plugin` provider is refused whatever value it gives, null included. One \
+     on a provider of one of those four protocols is refused whatever value it gives, null included. One \
      that sets `reads_images` to true for a model on such a provider is refused. One that \
      carries `make_default`, or sets `make_light_work` to true, for a switched-off model is \
      refused, since only the person switches a model back on, in Settings; an `update` changes \
@@ -167,7 +168,7 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["list", "update"],
-                "description": "Use list alone to read every provider with its models, switched-off ones included, and the installation's default model and Light work model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `effort_change_costs_cache`, `reads_images`, `supports_tools`, `make_default` and `make_light_work`. It is refused whole where it carries `reasoning_replay` for a model on a provider whose `protocol` is `codex` or `plugin`, sets `reads_images` to true for such a model, carries `make_default` or sets `make_light_work` to true for a switched-off model, or sets or changes a `default_effort` level on a model that is served no effort control."
+                "description": "Use list alone to read every provider with its models, switched-off ones included, and the installation's default model and Light work model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `effort_change_costs_cache`, `reads_images`, `supports_tools`, `make_default` and `make_light_work`. It is refused whole where it carries `reasoning_replay` for a model on a provider whose `protocol` is `codex`, `antigravity`, `claude-subscription` or `plugin`, sets `reads_images` to true for such a model, carries `make_default` or sets `make_light_work` to true for a switched-off model, or sets or changes a `default_effort` level on a model that is served no effort control."
             },
             "provider": {
                 "type": "string",
@@ -185,11 +186,11 @@ pub(super) fn parameters() -> Value {
             "reasoning_replay": {
                 "type": ["string", "null"],
                 "enum": ["off", "tool_rounds", "every_request", null],
-                "description": "For update: how far the model's earlier reasoning is sent back to it on later requests of the same conversation, which many current models that reason before they answer rely on. Give it only for a model on a provider whose `protocol`, as list returns it, is neither `codex` nor `plugin`: reasoning cannot be sent back through those two, every model on one is `off`, and an update that carries this argument for such a model is refused whatever the value, null included, with nothing else in the call applied. `every_request` sends it back on the requests that follow a tool result and on every later turn. `tool_rounds` sends it back only within the turn that produced it, on the requests that follow that turn's tool results, and suits a provider that wants earlier turns' reasoning left out. `off` never sends it back, and suits a provider that rejects it. Null clears the model's own setting, so that what its provider's listing declares applies, else its provider's default, `every_request`; the result names the value then in force and its source. Reasoning goes back only to the model and provider that produced it, in the form that provider returned it, so this sets how far back it reaches and not its form, and what is sent back takes up room in each request that carries it. A provider whose protocol is `openai-responses` returns reasoning for sending back only when a request asks for it: under the default the gateway asks only for a model it recognises as one that reasons or one with an effort set, while `tool_rounds` or `every_request` set here asks for any model, and `off` for none."
+                "description": "For update: how far the model's earlier reasoning is sent back to it on later requests of the same conversation, which many current models that reason before they answer rely on. Give it only for a model on a provider whose `protocol`, as list returns it, is none of `codex`, `antigravity`, `claude-subscription` and `plugin`: reasoning cannot be sent back through those four, every model on one is `off`, and an update that carries this argument for such a model is refused whatever the value, null included, with nothing else in the call applied. `every_request` sends it back on the requests that follow a tool result and on every later turn. `tool_rounds` sends it back only within the turn that produced it, on the requests that follow that turn's tool results, and suits a provider that wants earlier turns' reasoning left out. `off` never sends it back, and suits a provider that rejects it. Null clears the model's own setting, so that what its provider's listing declares applies, else its provider's default, `every_request`; the result names the value then in force and its source. Reasoning goes back only to the model and provider that produced it, in the form that provider returned it, so this sets how far back it reaches and not its form, and what is sent back takes up room in each request that carries it. A provider whose protocol is `openai-responses` returns reasoning for sending back only when a request asks for it: under the default the gateway asks only for a model it recognises as one that reasons or one with an effort set, while `tool_rounds` or `every_request` set here asks for any model, and `off` for none."
             },
             "accepts_supplied_reasoning": {
                 "type": ["boolean", "null"],
-                "description": "For update: whether the model takes reasoning it did not produce. An installed plugin can put reasoning on an assistant message before a request is sent, reasoning the plugin wrote or another model produced. True sends that reasoning to this model in its provider's own form. False leaves it out of the request and records, beside the request, that it was left out and why. The model's own earlier reasoning is not affected: `reasoning_replay` governs that. Null clears the model's own answer, so that false applies where its provider's listing says the model does not reason, else the default for its provider's `protocol`; the result names the answer then in force and its source. No protocol refuses this argument, though a model on a `codex` provider is sent no supplied reasoning whatever the answer. Most providers take reasoning back only in the form their own model returned it, which is why most protocols default to false: give true where the person says this model's endpoint takes reasoning written elsewhere, since an endpoint sent reasoning it does not take can refuse the request, and false where an endpoint refuses requests that carry it."
+                "description": "For update: whether the model takes reasoning it did not produce. An installed plugin can put reasoning on an assistant message before a request is sent, reasoning the plugin wrote or another model produced. True sends that reasoning to this model in its provider's own form. False leaves it out of the request and records, beside the request, that it was left out and why. The model's own earlier reasoning is not affected: `reasoning_replay` governs that. Null clears the model's own answer, so that false applies where its provider's listing says the model does not reason, else the default for its provider's `protocol`; the result names the answer then in force and its source. No protocol refuses this argument, though a model on a `codex`, `antigravity` or `claude-subscription` provider is sent no supplied reasoning whatever the answer. Most providers take reasoning back only in the form their own model returned it, which is why most protocols default to false: give true where the person says this model's endpoint takes reasoning written elsewhere, since an endpoint sent reasoning it does not take can refuse the request, and false where an endpoint refuses requests that carry it."
             },
             "drops_earlier_reasoning": {
                 "type": ["boolean", "null"],
@@ -201,7 +202,7 @@ pub(super) fn parameters() -> Value {
             },
             "reads_images": {
                 "type": ["boolean", "null"],
-                "description": "For update: whether the model reads images. True sends it the images a person attaches and the images a tool returns with its result. False refuses an image a person attaches before the turn starts, and gives the model a tool result's images only as the text naming where each is saved. Null clears the model's own answer, so that what its provider's listing declares applies, else the default for its provider's `protocol`: true wherever the provider can carry images. Give false where the person says the model is text only or its endpoint refuses requests that carry images. True is refused for a model on a provider whose `protocol` is `codex` or `plugin`, which cannot carry images, with nothing else in the call applied."
+                "description": "For update: whether the model reads images. True sends it the images a person attaches and the images a tool returns with its result. False refuses an image a person attaches before the turn starts, and gives the model a tool result's images only as the text naming where each is saved. Null clears the model's own answer, so that what its provider's listing declares applies, else the default for its provider's `protocol`: true wherever the provider can carry images. Give false where the person says the model is text only or its endpoint refuses requests that carry images. True is refused for a model on a provider whose `protocol` is `codex`, `antigravity`, `claude-subscription` or `plugin`, which cannot carry images, with nothing else in the call applied."
             },
             "supports_tools": {
                 "type": ["boolean", "null"],

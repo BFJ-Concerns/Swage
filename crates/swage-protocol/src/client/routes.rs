@@ -118,8 +118,7 @@ impl Method {
     }
 
     /// The effect HTTP gives the method: `GET` reads and every other method
-    /// changes. A route's own effect is [`Route::effect`], which this only
-    /// supplies where nothing is declared.
+    /// changes. A route's own effect is [`Route::effect`].
     const fn stated_effect(self) -> Effect {
         match self {
             Method::Get => Effect::Reads,
@@ -138,24 +137,19 @@ pub enum Effect {
     Changes,
 }
 
-/// The routes whose method misstates their effect, each by its
-/// `operation_id` with the effect its handler has, under a comment saying
-/// what the handler does that the method does not.
+/// The routes that only answer under a method other than `GET`, as a query
+/// too large for a URL does under `POST`, each by its `operation_id` under a
+/// comment saying why it takes that method.
 ///
-/// A handler that can store or start anything under `GET` is declared
-/// [`Effect::Changes`]; one that only answers under another method, as a
-/// query too large for a URL does under `POST`, is declared
-/// [`Effect::Reads`]. A route whose method already states its effect has no
-/// entry, and the tests refuse one.
-const DECLARED_EFFECTS: &[(&str, Effect)] = &[
-    // Saves the listing it reads as the provider's models where that
-    // differs from the saved one, which can change the automatic default
-    // model.
-    ("discover_provider_models", Effect::Changes),
+/// There is no list the other way. A handler that can store or start
+/// anything takes another method than `GET`, because a page on another site
+/// can have the person's browser send a `GET` that nothing marks as that
+/// page's, and the gateway serves every `GET` for that reason.
+const READS_UNDER_ANOTHER_METHOD: &[&str] = &[
     // Answers what a turn would do with the model rows its body carries,
     // saved or draft, and stores and sends nothing; POST only to carry
     // the rows.
-    ("describe_provider_capabilities", Effect::Reads),
+    "describe_provider_capabilities",
 ];
 
 /// One route on the client surface.
@@ -275,13 +269,14 @@ impl Route {
             })
     }
 
-    /// What calling this route does: the effect declared for it in
-    /// [`DECLARED_EFFECTS`], and otherwise the one its method states.
+    /// What calling this route does: the effect its method states, unless
+    /// it is among [`READS_UNDER_ANOTHER_METHOD`].
     pub fn effect(&self) -> Effect {
-        DECLARED_EFFECTS
-            .iter()
-            .find(|(operation, _)| *operation == self.operation_id)
-            .map_or(self.method.stated_effect(), |(_, effect)| *effect)
+        if READS_UNDER_ANOTHER_METHOD.contains(&self.operation_id) {
+            Effect::Reads
+        } else {
+            self.method.stated_effect()
+        }
     }
 }
 
@@ -1932,7 +1927,7 @@ pub fn routes() -> Vec<Route> {
             path: "/api/secrets",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "List governed secrets without revealing values.",
+            summary: "List the stored secrets, each with what it is, whose, what may use it and its status, and never its value.",
             request_optional: false,
             request: None,
             response: Response {
@@ -1946,7 +1941,7 @@ pub fn routes() -> Vec<Route> {
             path: "/api/secrets",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Create a governed secret.",
+            summary: "Store a secret, whose value the gateway keeps or reads from its environment or a file on its host.",
             request_optional: false,
             request: schema::<CreateSecretRequest>(),
             response: Response {
@@ -1960,7 +1955,7 @@ pub fn routes() -> Vec<Route> {
             path: "/api/secrets/generate",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Generate a managed secret and reveal its value once.",
+            summary: "Generate a managed secret.",
             request_optional: false,
             request: schema::<GenerateSecretRequest>(),
             response: Response {
@@ -1977,7 +1972,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Read a governed secret without revealing its value.",
+            summary: "Read one stored secret as the listing shows it, never its value.",
             request_optional: false,
             request: None,
             response: Response {
@@ -1994,7 +1989,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Rotate a governed secret.",
+            summary: "Replace a stored secret's value, or where an environment or file secret is read from; whatever uses the secret reads the new value from then on.",
             request_optional: false,
             request: schema::<RotateSecretRequest>(),
             response: Response {
@@ -2011,7 +2006,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Revoke a governed secret.",
+            summary: "Stop everything that uses a secret from reading it, until it is restored.",
             request_optional: false,
             request: None,
             response: Response {
@@ -2028,7 +2023,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Restore a revoked secret.",
+            summary: "Let whatever uses a revoked secret read it again.",
             request_optional: false,
             request: None,
             response: Response {
@@ -2045,7 +2040,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Resolve and validate a governed secret.",
+            summary: "Report whether a secret can be read and its value suits its kind.",
             request_optional: false,
             request: None,
             response: Response {
@@ -2430,8 +2425,8 @@ pub fn routes() -> Vec<Route> {
         },
         Route {
             operation_id: "discover_provider_models",
-            method: Method::Get,
-            path: "/api/settings/providers/{id}/models",
+            method: Method::Post,
+            path: "/api/settings/providers/{id}/models/refresh",
             path_parameters: vec![Parameter {
                 name: "id",
                 kind: ParameterType::String,
@@ -2628,23 +2623,17 @@ mod tests {
     }
 
     #[test]
-    fn every_declared_effect_is_one_routes_and_not_what_its_method_states() {
+    fn every_route_declared_a_reading_is_one_its_method_does_not_state() {
         let routes = routes();
-        for (index, (operation, effect)) in DECLARED_EFFECTS.iter().enumerate() {
+        for operation in READS_UNDER_ANOTHER_METHOD {
             let route = routes
                 .iter()
                 .find(|route| route.operation_id == *operation)
-                .unwrap_or_else(|| panic!("{operation} has a declared effect and is no route"));
+                .unwrap_or_else(|| panic!("{operation} is declared a reading and is no route"));
             assert_ne!(
-                *effect,
                 route.method.stated_effect(),
-                "{operation}: its method already states this effect, so the declaration goes"
-            );
-            assert!(
-                DECLARED_EFFECTS[..index]
-                    .iter()
-                    .all(|(earlier, _)| earlier != operation),
-                "{operation} has more than one declared effect"
+                Effect::Reads,
+                "{operation}: its method already states this, so the declaration goes"
             );
         }
     }
@@ -2658,9 +2647,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("{operation} is no route"))
                 .effect()
         };
-        // Declared: a `GET` that saves what it lists.
-        assert_eq!(effect_of("discover_provider_models"), Effect::Changes);
+        // Declared: a `POST` that only answers.
+        assert_eq!(effect_of("describe_provider_capabilities"), Effect::Reads);
         // Undeclared: each takes what its method states.
+        assert_eq!(effect_of("discover_provider_models"), Effect::Changes);
         assert_eq!(effect_of("get_topic"), Effect::Reads);
         assert_eq!(effect_of("create_topic"), Effect::Changes);
         assert_eq!(effect_of("save_settings"), Effect::Changes);
@@ -2705,7 +2695,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             discover.probe_path(),
-            "/api/settings/providers/probe/models"
+            "/api/settings/providers/probe/models/refresh"
         );
     }
 }

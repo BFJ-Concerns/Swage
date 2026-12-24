@@ -11,10 +11,14 @@ use super::{
     build_session_environment, configuration_hierarchy, dispatch_bounds_for_turn,
     effective_tool_permissions_record, load_active_skills_for_agent, load_agent_config,
     load_session_config, load_trusted_workspace_policy, mpsc, operator_guidance_rules,
-    resolve_authorised_worker_directory, resolve_requested_skills_for_agent, resolve_swage_root,
-    select_context_assembly, shutdown_sandbox_guard, worker_placement_path,
+    reauthorise_session_worker_placement, resolve_authorised_worker_directory,
+    resolve_requested_skills_for_agent, resolve_swage_root, select_context_assembly,
+    shutdown_sandbox_guard,
 };
-use crate::turn::{context_selection::TurnAssembler, workspace::ResolvedWorkerDirectory};
+use crate::turn::{
+    context_selection::TurnAssembler,
+    workspace::{ResolvedWorkerDirectory, reauthorise_recorded_placement, recorded_placement},
+};
 use sha2::{Digest, Sha256};
 use swage_agent::{
     AgentEvent, DelegatedAssembly, DelegatedChildContinuation, DelegationContextAssembler,
@@ -152,45 +156,22 @@ pub(super) async fn reauthorise_named_child_placement(
     sender_placement: Option<&ResolvedWorkerDirectory>,
     metadata: &serde_json::Value,
 ) -> Result<Option<ResolvedWorkerDirectory>, AgentError> {
-    let Some(path) = metadata
-        .get(WORKER_PLACEMENT_CWD_METADATA_KEY)
-        .and_then(serde_json::Value::as_str)
-        .map(std::path::PathBuf::from)
+    let Some(recorded) = recorded_placement(Some(metadata)).map_err(AgentError::InvalidConfig)?
     else {
         return Ok(None);
     };
-    let authority_path = metadata
-        .get(WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY)
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            AgentError::InvalidConfig("named child placement is missing its authority path".into())
-        })?;
-    let authority_context_id = metadata
-        .get(WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY)
-        .and_then(serde_json::Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .ok_or_else(|| {
-            AgentError::InvalidConfig(
-                "named child placement is missing its authority context".into(),
-            )
-        })?;
-    let authority = resolve_authorised_worker_directory(
+    reauthorise_recorded_placement(
         state,
         topic_id,
         sender_turn_id,
         Some(sender_session_id),
         active_workspace_attachment_id,
         sender_placement,
-        authority_path,
+        recorded,
     )
     .await
-    .map_err(AgentError::InvalidConfig)?;
-    Ok(Some(ResolvedWorkerDirectory {
-        path,
-        can_write: authority.can_write,
-        authority_path: authority.path,
-        authority_context_id,
-    }))
+    .map(Some)
+    .map_err(AgentError::InvalidConfig)
 }
 
 /// The owner of the worktree a delegated call works in, the same for each
@@ -202,6 +183,12 @@ pub(crate) fn delegate_worktree_owner(sender_turn_id: Uuid, delegate_call_id: &s
     digest.update(delegate_call_id.as_bytes());
     let digest = digest.finalize();
     Uuid::from_bytes(digest[..16].try_into().expect("SHA-256 prefix"))
+}
+
+fn work_unread(error: swage_core::GatewayError) -> AgentError {
+    AgentError::InvalidConfig(format!(
+        "nothing was delegated: whose work it is could not be read ({error})"
+    ))
 }
 
 struct GatewayDelegatedContextAssembler {
@@ -221,6 +208,10 @@ struct GatewayDelegatedContextAssembler {
     /// The output limit the child's requests carry, recorded in its turn's
     /// snapshot as an ordinary turn's is.
     output_limit: Option<swage_core::ResolvedOutputLimit>,
+    /// The work that delegated to the child, kept with its turn: a child
+    /// goes on after the turn that set it going where it is detached, and a
+    /// named one was opened by an earlier turn than this one's.
+    work: crate::work_behind::Behind,
 }
 
 pub(crate) fn delegated_context_assembler(
@@ -235,6 +226,7 @@ pub(crate) fn delegated_context_assembler(
     offered_tools: swage_tool::registry::OfferedTools,
     delegated_tools: Option<super::dispatcher::DelegatedTools>,
     output_limit: Option<swage_core::ResolvedOutputLimit>,
+    work: crate::work_behind::Behind,
 ) -> Arc<dyn DelegationContextAssembler> {
     let swage_root = resolve_swage_root(&state).to_path_buf();
     Arc::new(GatewayDelegatedContextAssembler {
@@ -250,6 +242,7 @@ pub(crate) fn delegated_context_assembler(
         offered_tools,
         delegated_tools,
         output_limit,
+        work,
     })
 }
 
@@ -328,6 +321,19 @@ impl GatewayDelegatedContextAssembler {
                     .map_err(|_| AgentError::InvalidConfig("invalid gateway turn admission".into()))
             })
             .transpose()?;
+        crate::work_behind::keep(
+            &self.state,
+            Some(session.id),
+            crate::work_behind::TURN,
+            turn_id,
+            &self.work,
+        )
+        .await
+        .map_err(|error| {
+            AgentError::InvalidConfig(format!(
+                "the delegated turn was not run: whose work it is could not be recorded ({error})"
+            ))
+        })?;
         let active_graph = self.state.turn_graph.served(Some(session.topic_id)).await;
         let turn = self.state.storage.get_turn(turn_id).await?.ok_or_else(|| {
             AgentError::InvalidConfig(format!("delegated turn {turn_id} is missing"))
@@ -1197,13 +1203,14 @@ impl Drop for RegisteredChild {
 fn signalling_approval_registrar(state: AppState) -> swage_agent::ApprovalChannelRegistrar {
     let register = build_approval_registrar(state.approval_channels.clone());
     Arc::new(move |approval_id, sender| {
-        announce_approval_session(&state, approval_id);
         let registration = register(approval_id, sender);
-        let state = state.clone();
+        let ended = state.clone();
+        let asked = state.clone();
         swage_agent::approval::ApprovalChannelRegistration::new(move || {
             drop(registration);
-            announce_approval_session(&state, approval_id);
+            announce_approval_session(&ended, approval_id);
         })
+        .when_asked(move || announce_approval_session(&asked, approval_id))
     })
 }
 
@@ -1476,14 +1483,45 @@ impl DelegationHandler for GatewayDelegationHandler {
                 .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
             (target_resolved, browser)
         };
-        // Nobody can choose another model while every model is switched
-        // off, so that is said before any remedy that asks for one.
-        super::ensure_any_model_offered(
-            &target_resolved.models,
-            &format!("delegated agent '{target_agent_id}'"),
-            "Switch one on and try again.",
-        )
-        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        let agent_choice =
+            super::agent_model_choice(&self.state, &topic.location(), target_agent_id, topic_id)
+                .await
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        let task_record = match task_definition.as_deref() {
+            Some(id) => Some(
+                crate::service::resolve_task_definition(self.state.storage.as_ref(), id)
+                    .await
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
+            ),
+            None => None,
+        };
+        let task_names_model = task_record
+            .as_ref()
+            .and_then(|definition| definition.model_id.as_deref())
+            .is_some_and(|model| !model.trim().is_empty());
+        // Work on the conversation's model runs in the catalogue that model
+        // came from, so what the child's own offers says nothing of it.
+        let on_the_conversations_model = match existing_named_child.as_ref() {
+            Some(child) => child
+                .session
+                .delegated_selection
+                .as_ref()
+                .is_some_and(|selection| {
+                    selection.model_source
+                        == Some(swage_storage::DelegatedModelSource::Conversation)
+                }),
+            None => !task_names_model && !agent_choice.names_model,
+        };
+        if !on_the_conversations_model {
+            // Nobody can choose another model while every model is switched
+            // off, so that is said before any remedy that asks for one.
+            super::ensure_any_model_offered(
+                &target_resolved.models,
+                &format!("delegated agent '{target_agent_id}'"),
+                "Switch one on and try again.",
+            )
+            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        }
         let fixed_selection = existing_named_child
             .as_ref()
             .map(|child| {
@@ -1498,17 +1536,8 @@ impl DelegationHandler for GatewayDelegationHandler {
             })
             .transpose()?;
         let mut prompt_decision = None;
-        let mut task_names_model = false;
-        let mut target_resolved = match task_definition.as_deref() {
-            Some(id) => {
-                let mut definition =
-                    crate::service::resolve_task_definition(self.state.storage.as_ref(), id)
-                        .await
-                        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-                task_names_model = definition
-                    .model_id
-                    .as_deref()
-                    .is_some_and(|model| !model.trim().is_empty());
+        let mut target_resolved = match task_record {
+            Some(mut definition) => {
                 if fixed_selection.is_some() {
                     // The permissions still resolve on every call; the child's
                     // model and prompt choice belong to its creation record.
@@ -1570,14 +1599,6 @@ impl DelegationHandler for GatewayDelegationHandler {
                 selection
             }
             None => {
-                let agent_choice = super::agent_model_choice(
-                    &self.state,
-                    &topic.location(),
-                    target_agent_id,
-                    topic_id,
-                )
-                .await
-                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                 let sender_session = self
                     .state
                     .storage
@@ -1707,8 +1728,19 @@ impl DelegationHandler for GatewayDelegationHandler {
             &self.state.tool_names(),
         );
 
-        if let Some(existing) = existing_named_child.as_ref() {
-            session_metadata = existing.metadata.clone();
+        let work = crate::work_behind::of_session(&self.state, sender_session_id)
+            .await
+            .map_err(work_unread)?;
+        match existing_named_child.as_ref() {
+            Some(existing) => session_metadata = existing.metadata.clone(),
+            None => crate::session_lineage::keep_what_opens(
+                &self.state,
+                sender_session_id,
+                &work,
+                &mut session_metadata,
+            )
+            .await
+            .map_err(work_unread)?,
         }
         let output_owner = existing_named_child
             .as_ref()
@@ -1945,6 +1977,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 target_dispatcher.offered(),
                 target_dispatcher_build.delegated_tools,
                 output_limit,
+                work,
             ),
             snapshot_recorder: Some(delegation_snapshot_recorder_for_state(self.state.clone())),
             interruption: Some(Arc::clone(&self.state.turn_interruption)),
@@ -2267,61 +2300,9 @@ impl GatewayDelegationHandler {
             .get_session(thread.session_id)
             .await?
             .ok_or(AgentError::SessionNotFound(thread.session_id))?;
-        let placement = match worker_placement_path(session.metadata.as_ref()) {
-            Some(path) => {
-                let path = tokio::fs::canonicalize(&path).await.map_err(|error| {
-                    AgentError::InvalidConfig(format!(
-                        "cannot resolve dispatching worker placement {}: {error}",
-                        path.display()
-                    ))
-                })?;
-                let authority_path = session
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get(WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY))
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| {
-                        AgentError::InvalidConfig(
-                            "dispatching worker placement is missing its authority path".into(),
-                        )
-                    })?;
-                let authority_context_id = session
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| {
-                        metadata.get(WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY)
-                    })
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|value| Uuid::parse_str(value).ok())
-                    .ok_or_else(|| {
-                        AgentError::InvalidConfig(
-                            "dispatching worker placement is missing its authority context".into(),
-                        )
-                    })?;
-                let authority = resolve_authorised_worker_directory(
-                    &self.state,
-                    session.topic_id,
-                    authority_context_id,
-                    Some(session.id),
-                    session.active_workspace_attachment_id,
-                    None,
-                    authority_path,
-                )
-                .await
-                .map_err(|error| {
-                    AgentError::InvalidConfig(format!(
-                        "dispatching worker placement is no longer authorised: {error}"
-                    ))
-                })?;
-                Some(ResolvedWorkerDirectory {
-                    path,
-                    can_write: authority.can_write,
-                    authority_path: authority.path,
-                    authority_context_id,
-                })
-            }
-            None => None,
-        };
+        let placement = reauthorise_session_worker_placement(&self.state, &session)
+            .await
+            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
         Ok(DispatchFilesystemAuthority {
             thread_id: thread.id,
             session_id: session.id,
@@ -2697,6 +2678,7 @@ mod settlement_tests {
         let waiting = next_signal(&mut signals);
         let (sender, _receiver) = oneshot::channel();
         let registration = registrar(approval.id, sender);
+        registration.asked();
         assert_eq!(waiting.await, session_id);
         let ended = next_signal(&mut signals);
         drop(registration);

@@ -16,11 +16,12 @@ use chrono::{DateTime, Duration, Utc};
 use cron::Schedule as CronSchedule;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use swage_core::{ChatMessage, CompletionRequest, GatewayError, Role, StorageError};
 use swage_protocol::client::schedule as wire;
 
@@ -33,7 +34,7 @@ use swage_storage::{
 use crate::channel_gateway::{
     DeliveryRoutingRequest, deliver_to_targets, resolve_delivery_targets,
 };
-use crate::config_change::{ConfigChange, record_config_change};
+use crate::config_change::{ConfigChange, RouteCaller, config_change_event, write_change};
 use crate::service::ConversationService;
 use crate::state::AppState;
 use crate::work_behind::Behind;
@@ -278,6 +279,7 @@ pub(crate) async fn create_schedule_change(
     }
 
     let schedule_id = intended.id;
+    let continued = continued_session(&intended.session_policy);
     let summary = format!("created schedule '{}'", intended.message);
     crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
     state.storage.create_schedule(intended).await?;
@@ -286,8 +288,9 @@ pub(crate) async fn create_schedule_change(
         .await
         .map_err(ScheduleChangeError::Applied)?;
 
-    record_config_change(
+    record_schedule_change(
         state,
+        continued,
         ConfigChange {
             entity_kind: "schedule",
             entity_id: &schedule_id.to_string(),
@@ -388,6 +391,7 @@ pub(crate) async fn update_schedule_change(
     validate_resolved_schedule(state, &intended).await?;
 
     let prior = schedule_snapshot(state, schedule_id).await?;
+    let continued = continued_session(&intended.session_policy);
     let summary = format!("updated schedule '{}'", intended.message);
     crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
     state.storage.update_schedule(schedule_id, update).await?;
@@ -396,8 +400,9 @@ pub(crate) async fn update_schedule_change(
         .await
         .map_err(ScheduleChangeError::Applied)?;
 
-    record_config_change(
+    record_schedule_change(
         state,
+        continued,
         ConfigChange {
             entity_kind: "schedule",
             entity_id: &schedule_id.to_string(),
@@ -503,6 +508,7 @@ pub(crate) async fn pause_schedule_change(
     validate_schedule_shape(&intended)?;
 
     let prior = schedule_snapshot(state, schedule_id).await?;
+    let continued = continued_session(&intended.session_policy);
     let summary = format!("paused schedule '{}'", intended.message);
     apply_schedule_pause(state, &intended).await?;
     notify_schedules_changed(state);
@@ -510,8 +516,9 @@ pub(crate) async fn pause_schedule_change(
         .await
         .map_err(ScheduleChangeError::Applied)?;
 
-    record_config_change(
+    record_schedule_change(
         state,
+        continued,
         ConfigChange {
             entity_kind: "schedule",
             entity_id: &schedule_id.to_string(),
@@ -566,6 +573,7 @@ pub(crate) async fn resume_schedule_change(
     validate_resolved_schedule(state, &intended).await?;
 
     let prior = schedule_snapshot(state, schedule_id).await?;
+    let continued = continued_session(&intended.session_policy);
     let summary = format!("resumed schedule '{}'", intended.message);
     crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
     apply_schedule_resume(state, &intended).await?;
@@ -574,8 +582,9 @@ pub(crate) async fn resume_schedule_change(
         .await
         .map_err(ScheduleChangeError::Applied)?;
 
-    record_config_change(
+    record_schedule_change(
         state,
+        continued,
         ConfigChange {
             entity_kind: "schedule",
             entity_id: &schedule_id.to_string(),
@@ -670,6 +679,28 @@ fn validate_schedule_shape(schedule: &NewSchedule) -> Result<(), GatewayError> {
     Ok(())
 }
 
+/// The conversation a schedule goes on with, where it goes on with one.
+fn continued_session(policy: &SessionPolicy) -> Option<Uuid> {
+    match policy {
+        SessionPolicy::Continuation { session_id } => Some(*session_id),
+        SessionPolicy::Fresh { .. } => None,
+    }
+}
+
+/// Record a change to a schedule, to be found from the conversation the
+/// schedule goes on with as well as from the one the change was made in.
+async fn record_schedule_change(
+    state: &AppState,
+    continued: Option<Uuid>,
+    change: ConfigChange<'_>,
+) -> Result<(), GatewayError> {
+    let mut event = config_change_event(change);
+    if let Some(session_id) = continued {
+        swage_storage::name_acted_on(session_id, &mut event.metadata);
+    }
+    write_change(state.storage.as_ref(), event).await
+}
+
 /// The schedule's current stored state, `None` when absent — the snapshots
 /// a recorded configuration change carries.
 pub(crate) async fn schedule_snapshot(
@@ -733,6 +764,7 @@ pub(crate) async fn delete_schedule_change(
     let Some(schedule) = state.storage.get_schedule(schedule_id).await? else {
         return Ok(false);
     };
+    let continued = continued_session(&schedule.session_policy);
     let prior = Some(serde_json::to_value(schedule).unwrap_or(serde_json::Value::Null));
 
     if !state.storage.delete_schedule(schedule_id).await? {
@@ -741,8 +773,9 @@ pub(crate) async fn delete_schedule_change(
     notify_schedules_changed(state);
     let summary = format!("deleted schedule {schedule_id}");
 
-    record_config_change(
+    record_schedule_change(
         state,
+        continued,
         ConfigChange {
             entity_kind: "schedule",
             entity_id: &schedule_id.to_string(),
@@ -769,28 +802,41 @@ pub async fn list_schedule_runs(
     })
 }
 
-/// Fire a schedule immediately, regardless of its next occurrence.
+/// Fire a schedule immediately, regardless of its next occurrence, and wait
+/// for the run to end.
 ///
 /// Returns the recorded run in whatever state it ended — completed, failed,
-/// gated out, or skipped for overlap. The run record is the outcome; a
-/// failed run is not an HTTP error.
+/// gated out, or skipped for overlap — or as it stands where it waits behind
+/// a busy session. The run record is the outcome; a failed run is not an
+/// error here. The run goes on to its end where the caller stops waiting.
 pub async fn trigger_schedule(
     state: &AppState,
     schedule_id: Uuid,
 ) -> Result<wire::TriggerScheduleResponse, GatewayError> {
-    trigger_schedule_in(state, schedule_id, Behind::NOTHING).await
+    let run = fire_now(state, schedule_id, RouteCaller::default())
+        .await?
+        .ended()
+        .await?;
+    Ok(wire::TriggerScheduleResponse { run: map_run(run) })
 }
 
-/// [`trigger_schedule`], fired in `work`: an agent's, or nothing where the
-/// person fires it.
-pub(crate) async fn trigger_schedule_in(
+/// Fire a schedule immediately for `caller`, as the Schedules page's Run now
+/// and an agent's `run_now` do, and answer once the run is recorded.
+pub(crate) async fn fire_now(
     state: &AppState,
     schedule_id: Uuid,
-    work: Behind,
-) -> Result<wire::TriggerScheduleResponse, GatewayError> {
+    caller: RouteCaller,
+) -> Result<Firing, GatewayError> {
     let schedule = get_schedule(state, schedule_id).await?;
-    let run = execute_schedule(state, &schedule, ScheduleRunTrigger::Manual, None, work).await?;
-    Ok(wire::TriggerScheduleResponse { run: map_run(run) })
+    let fired_in = crate::work_behind::of_caller(state, &caller).await?;
+    fire(
+        state,
+        schedule,
+        ScheduleRunTrigger::Manual,
+        None,
+        FiredBy { caller, fired_in },
+    )
+    .await
 }
 
 async fn get_schedule(state: &AppState, schedule_id: Uuid) -> Result<Schedule, GatewayError> {
@@ -991,10 +1037,10 @@ async fn validate_schedule_delivery_targets(
 /// detached the advance can no longer ride inside it.
 ///
 /// The returned handles are the spawned runs. Each run records its own
-/// outcome on its run row and logs an execution error itself, so the handles
-/// are not needed to see failures — the scheduler loop keeps them only to
-/// observe a *panic* (which no run row would capture), and tests await them to
-/// make spawned execution deterministic.
+/// outcome on its run row, a panic in its work included, and logs an
+/// execution error itself, so the handles are not needed to see failures —
+/// the scheduler loop keeps them only to observe a panic outside a run's
+/// work, and tests await them to make spawned execution deterministic.
 pub async fn tick_once(
     state: &AppState,
     now: DateTime<Utc>,
@@ -1026,16 +1072,21 @@ pub async fn tick_once(
         // occurrence is caught by the pending-run insert's atomic guard.
         let task_state = state.clone();
         handles.push(tokio::spawn(async move {
-            if let Err(error) = execute_schedule(
+            let schedule_id = schedule.id;
+            let fired = fire(
                 &task_state,
-                &schedule,
+                schedule,
                 ScheduleRunTrigger::Tick,
                 Some(now),
-                Behind::NOTHING,
+                FiredBy::CLOCK,
             )
-            .await
-            {
-                tracing::warn!(schedule_id = %schedule.id, %error, "schedule run failed");
+            .await;
+            match fired {
+                // An ending that could not be recorded is logged by the firing.
+                Ok(firing) => {
+                    let _ = firing.ended().await;
+                }
+                Err(error) => tracing::warn!(%schedule_id, %error, "schedule run failed"),
             }
         }));
     }
@@ -1180,70 +1231,261 @@ impl From<swage_core::StorageError> for RunFailure {
     }
 }
 
-/// Drive a schedule run to execution, refusal, or durable queueing.
+/// What fired a schedule outside its stored definition.
+struct FiredBy {
+    /// Whose Run now it was; the person's, or nobody's, where no agent's.
+    caller: RouteCaller,
+    /// The work an agent fired it in.
+    fired_in: Behind,
+}
+
+impl FiredBy {
+    /// The schedule's own timing.
+    const CLOCK: Self = Self {
+        caller: RouteCaller::PERSON,
+        fired_in: Behind::NOTHING,
+    };
+}
+
+/// A firing under way on a task of its own, which runs to its recorded end
+/// whatever becomes of whoever fired it.
+pub(crate) struct Firing {
+    recorded: ScheduleRun,
+    begun: oneshot::Receiver<ScheduleRun>,
+    ended: JoinHandle<Result<ScheduleRun, GatewayError>>,
+}
+
+impl Firing {
+    /// The run as it was first recorded: pending, or skipped where an
+    /// earlier run still held the schedule.
+    pub(crate) fn recorded(self) -> wire::ScheduleRun {
+        map_run(self.recorded)
+    }
+
+    /// The run once its turn is at work, or as it stands where it came to
+    /// no turn of its own: skipped, failed, or waiting behind a busy
+    /// session.
+    pub(crate) async fn begun(self) -> Result<wire::ScheduleRun, GatewayError> {
+        match self.begun.await {
+            Ok(run) => Ok(map_run(run)),
+            Err(_) => ended(self.ended).await.map(map_run),
+        }
+    }
+
+    /// The run once the firing is done with it: ended, or queued.
+    async fn ended(self) -> Result<ScheduleRun, GatewayError> {
+        ended(self.ended).await
+    }
+}
+
+async fn ended(
+    firing: JoinHandle<Result<ScheduleRun, GatewayError>>,
+) -> Result<ScheduleRun, GatewayError> {
+    firing
+        .await
+        .map_err(|error| GatewayError::RuntimeError(error.to_string()))?
+}
+
+/// Fire a schedule: record its run, and drive that run to execution,
+/// refusal, or durable queueing on a task of its own. Answers once the run
+/// is recorded.
 ///
 /// The pending-run insert is the overlap check (a partial unique index
 /// admits one non-terminal run per schedule); losing that race records a
-/// terminal overlap skip. Past that point a run row exists, and a single
-/// catch settles every executed or refused run — completed, skipped, or
-/// failed with any output it managed to produce. A queued run stays pending
-/// until the drain claims and settles it. The returned run is the outcome: a failure lives on the row, not in an `Err`, so a
-/// manual trigger returns the failed run and the tick loop simply moves on.
-async fn execute_schedule(
+/// terminal overlap skip. The insert is made on the firing's own task, so a
+/// caller that goes away between it and the run leaves no pending run with
+/// nothing carrying it.
+async fn fire(
     state: &AppState,
-    schedule: &Schedule,
+    schedule: Schedule,
     trigger: ScheduleRunTrigger,
     scheduled_for: Option<DateTime<Utc>>,
-    fired_in: Behind,
-) -> Result<ScheduleRun, GatewayError> {
-    let run = match state
-        .storage
-        .create_schedule_run(NewScheduleRun::pending(schedule.id, trigger, scheduled_for))
-        .await
-    {
-        Ok(run) => run,
-        // The one-in-flight index rejected the insert: a predecessor is
-        // still running (a manual trigger racing the tick, or another manual
-        // trigger). Record the skip terminally with a clean message — never
-        // the raw constraint error — rather than executing over the top.
-        Err(swage_core::StorageError::ConstraintViolation(_)) => {
-            return record_overlap_skip(state, schedule, trigger, scheduled_for).await;
-        }
-        Err(error) => return Err(error.into()),
-    };
+    by: FiredBy,
+) -> Result<Firing, GatewayError> {
+    let (recorded_sender, recorded) = oneshot::channel();
+    let (begun_sender, begun) = oneshot::channel();
+    let state = state.clone();
+    let firing = tokio::spawn(async move {
+        let run = match state
+            .storage
+            .create_schedule_run(NewScheduleRun::pending(schedule.id, trigger, scheduled_for))
+            .await
+        {
+            Ok(run) => run,
+            // The one-in-flight index rejected the insert: a predecessor is
+            // still running (a manual trigger racing the tick, or another
+            // manual trigger). Record the skip terminally with a clean
+            // message — never the raw constraint error — rather than
+            // executing over the top.
+            Err(swage_core::StorageError::ConstraintViolation(_)) => {
+                let skipped =
+                    record_overlap_skip(&state, &schedule, trigger, scheduled_for).await?;
+                record_firing(&state, &by.caller, &schedule, &skipped).await;
+                let _ = recorded_sender.send(skipped.clone());
+                return Ok(skipped);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        notify_schedules_changed(&state);
+        record_firing(&state, &by.caller, &schedule, &run).await;
+        let _ = recorded_sender.send(run.clone());
+        let (schedule_id, run_id) = (schedule.id, run.id);
+        // Whoever fired it may be gone by now, so it is said here.
+        carry_run(&state, schedule, run, by.fired_in, begun_sender)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(%schedule_id, %run_id, %error, "a schedule run's ending was not recorded");
+            })
+    });
+    match recorded.await {
+        Ok(recorded) => Ok(Firing {
+            recorded,
+            begun,
+            ended: firing,
+        }),
+        // Dropped unsent: the run could not be recorded, and the task says why.
+        Err(_) => Err(ended(firing).await.err().unwrap_or_else(|| {
+            GatewayError::RuntimeError("the schedule's run was not recorded".into())
+        })),
+    }
+}
 
-    notify_schedules_changed(state);
-    let outcome = match run_body(state, schedule, &run, fired_in).await {
+/// Record a Run now an agent asked for as that agent's. The run goes ahead
+/// without the record where it cannot be written: the work kept with its
+/// turn still names the agent's session.
+async fn record_firing(
+    state: &AppState,
+    caller: &RouteCaller,
+    schedule: &Schedule,
+    run: &ScheduleRun,
+) {
+    let recorded = crate::stand_in::record(
+        state,
+        caller,
+        crate::stand_in::Act {
+            session_id: continued_session(&schedule.session_policy),
+            outlasts_session: true,
+            entity_kind: "schedule_run",
+            entity_id: run.id.to_string(),
+            action: "trigger_schedule",
+            summary: format!("{} ran a schedule outside its timing", caller.author()),
+            detail: serde_json::json!({ "schedule_id": schedule.id }),
+        },
+    )
+    .await;
+    if let Err(error) = recorded {
+        tracing::warn!(run_id = %run.id, error = error.message(), "a run's firing was not recorded");
+    }
+}
+
+/// Carry a recorded run to its outcome. A single catch settles every
+/// executed or refused run — completed, skipped, or failed with any output
+/// it managed to produce — and one whose work stopped on an internal error,
+/// which would otherwise hold its schedule, and its session, for good. A
+/// queued run stays pending until the drain claims and settles it. The
+/// returned run is the outcome: a failure lives on the row, not in an `Err`,
+/// so a manual trigger returns the failed run and the tick loop simply moves
+/// on.
+async fn carry_run(
+    state: &AppState,
+    schedule: Schedule,
+    run: ScheduleRun,
+    fired_in: Behind,
+    begun: oneshot::Sender<ScheduleRun>,
+) -> Result<ScheduleRun, GatewayError> {
+    let run_id = run.id;
+    let opened = Arc::new(OnceLock::new());
+    let work = tokio::spawn({
+        let state = state.clone();
+        let schedule = schedule.clone();
+        let opened = Arc::clone(&opened);
+        async move { run_body(&state, &schedule, &run, fired_in, begun, &opened).await }
+    });
+    let outcome = match work.await {
         Ok(result) => result,
+        Err(error) => {
+            tracing::error!(%run_id, %error, "a schedule run stopped on an internal error");
+            Err(RunFailure {
+                message: format!("The run stopped on an internal error: {error}"),
+                output: None,
+                delivery_attempted: false,
+            })
+        }
+    };
+    if let (Err(failure), Some(turn)) = (&outcome, opened.get()) {
+        end_abandoned_turn(state, *turn, &failure.message).await;
+    }
+    match outcome {
         Err(RunFailure {
             message,
             output,
             delivery_attempted,
         }) => {
-            return fail_run(state, schedule, run.id, message, output, delivery_attempted).await;
+            fail_run(
+                state,
+                &schedule,
+                run_id,
+                message,
+                output,
+                delivery_attempted,
+            )
+            .await
         }
-    };
-    match outcome {
-        RunOutcome::Queued => fetch_run(state, run.id).await,
-        RunOutcome::Completed { output } => complete_run(state, run.id, output).await,
-        RunOutcome::Skipped {
+        Ok(RunOutcome::Queued) => fetch_run(state, run_id).await,
+        Ok(RunOutcome::Completed { output }) => complete_run(state, run_id, output).await,
+        Ok(RunOutcome::Skipped {
             reason,
             gate,
             message,
-        } => skip_run(state, schedule, run.id, reason, gate, message).await,
+        }) => skip_run(state, &schedule, run_id, reason, gate, message).await,
+    }
+}
+
+/// The turn a run opened in its session.
+#[derive(Clone, Copy)]
+struct OpenedTurn {
+    session_id: Uuid,
+    turn_id: Uuid,
+}
+
+/// End the turn of a run that failed without ending it, as any failed turn
+/// ends, so that its session takes another. A turn that started ends itself.
+/// The turn is known by what the run opened and not by the run's record,
+/// which goes with a schedule deleted meanwhile.
+async fn end_abandoned_turn(state: &AppState, opened: OpenedTurn, reason: &str) {
+    let OpenedTurn {
+        session_id,
+        turn_id,
+    } = opened;
+    if let Ok(Some(turn)) = state.storage.get_turn(turn_id).await
+        && turn.state.is_terminal()
+    {
+        return;
+    }
+    let Some(claim) = state.turn_ownership.session(session_id).claim().await else {
+        tracing::warn!(%session_id, %turn_id, "a failed schedule run's turn is still held, and ends with its holder");
+        return;
+    };
+    let owner = claim.start(turn_id, CancellationToken::new());
+    let error = GatewayError::RuntimeError(reason.to_owned());
+    if let Some(permission) = crate::turn::turn_release::hand_off(state, owner, Some(&error)).await
+    {
+        crate::turn_queue::spawn_drain_after(state.clone(), permission);
     }
 }
 
 /// Everything between a fresh pending run and its terminal outcome: gate
 /// check, session resolution, turn creation, turn execution, delivery. Every
 /// fallible step propagates its error as a [`RunFailure`] to the single
-/// catch in [`execute_schedule`]; the one non-failure exit is a busy
+/// catch in [`carry_run`]; the one non-failure exit is a busy
 /// session, which hands its brief to the shared turn queue.
 async fn run_body(
     state: &AppState,
     schedule: &Schedule,
     run: &ScheduleRun,
     fired_in: Behind,
+    begun: oneshot::Sender<ScheduleRun>,
+    opened: &OnceLock<OpenedTurn>,
 ) -> Result<RunOutcome, RunFailure> {
     // Read as it fires and kept with what the firing starts, since the
     // schedule may be gone before that has finished.
@@ -1380,6 +1622,10 @@ async fn run_body(
         }
         Err(error) => return Err(error.into()),
     };
+    let _ = opened.set(OpenedTurn {
+        session_id,
+        turn_id,
+    });
     state
         .storage
         .update_schedule_run(
@@ -1399,6 +1645,7 @@ async fn run_body(
         &behind,
     )
     .await?;
+    let _ = begun.send(fetch_run(state, run.id).await?);
 
     // The brief is the platform's, not the person's: the recorded row says so,
     // and an open view of a continued conversation sees it arrive.
@@ -1696,7 +1943,11 @@ async fn fetch_run(state: &AppState, run_id: Uuid) -> Result<ScheduleRun, Gatewa
         .storage
         .get_schedule_run(run_id)
         .await?
-        .ok_or_else(|| GatewayError::ValidationError("schedule run disappeared".into()))
+        .ok_or_else(|| {
+            GatewayError::ValidationError(
+                "the schedule was deleted while its run was under way".into(),
+            )
+        })
 }
 
 /// The most recent finished run's outcome, for the gate and for fresh
@@ -3449,5 +3700,84 @@ mod tests {
         let open = &exact.open_workflow_runs[0];
         assert_eq!(open.pending_events.len(), GATE_DIGEST_WORKFLOW_EVENTS);
         assert!(!open.more_pending_events);
+    }
+
+    /// A message sent while a run's turn was open but not started waits in
+    /// the queue behind it, and runs once the turn is ended for the run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_behind_an_abandoned_turn_runs_once_it_is_ended() {
+        let (mut state, _) = crate::test_support::make_state_with_session(vec![
+            swage_core::StreamChunk::Delta {
+                content: "Here is the answer".into(),
+            },
+            swage_core::StreamChunk::Done {
+                finish_reason: Some(swage_core::FinishReason::Stop),
+            },
+        ])
+        .await;
+        // Only the real store keeps the queue waiting behind an open turn.
+        let storage = Arc::new(swage_storage::sqlite::SqliteStorage::in_memory().unwrap());
+        let topic = swage_storage::store::TopicStore::general_scope(storage.as_ref())
+            .await
+            .unwrap();
+        let session_id = swage_storage::store::SessionStore::create_session(
+            storage.as_ref(),
+            swage_storage::fixtures::new_session(topic.id),
+        )
+        .await
+        .unwrap()
+        .id;
+        let thread = swage_storage::store::ThreadStore::create(
+            storage.as_ref(),
+            swage_storage::model::NewThread {
+                session_id,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+        state.storage = storage.clone();
+        state.topic_store = storage;
+        let turn_id =
+            crate::automated_turn::create_placeholder_turn(&state, session_id, "gateway", "Water")
+                .await
+                .unwrap();
+        crate::turn_queue::queue_input(
+            &state,
+            session_id,
+            thread,
+            crate::turn::TurnInput::text("Is it dry?"),
+            None,
+        )
+        .await
+        .unwrap();
+
+        end_abandoned_turn(
+            &state,
+            OpenedTurn {
+                session_id,
+                turn_id,
+            },
+            "the store could not be written",
+        )
+        .await;
+
+        let ended = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+        assert_eq!(ended.state, swage_storage::TurnState::Failed);
+        tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+            loop {
+                let turns = state.storage.list_turns_by_thread(thread).await.unwrap();
+                if turns
+                    .iter()
+                    .any(|turn| turn.assistant_response.as_deref() == Some("Here is the answer"))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the waiting message is answered");
     }
 }

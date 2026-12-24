@@ -141,7 +141,7 @@ async fn stop_during_preparation(preparation: Preparation, answered: usize) {
         state
             .turn_ownership
             .session(session_id)
-            .stop(async |_| {
+            .stop(crate::turn::STOPPED_BY_PERSON.into(), async |_| {
                 timeout(Duration::from_secs(5), held[0].closed())
                     .await
                     .unwrap();

@@ -6,7 +6,7 @@
   import type { ChannelLinkCodeResponse } from "../protocol/ChannelLinkCodeResponse";
   import type { ExternalChannelIntegration } from "../protocol/ExternalChannelIntegration";
   import type { Topic } from "../types";
-  import { CHANNEL_NAMES, channelName } from "../channel-names";
+  import { LINKED_BY_CODE, channelName } from "../channel-names";
 
   interface Props {
     generalName?: string;
@@ -113,8 +113,8 @@
       <form class="issue" onsubmit={(event) => { event.preventDefault(); void issueCode(); }}>
         <label for="link-integration">Integration</label>
         <select id="link-integration" class="input" bind:value={integration} disabled={issuing}>
-          {#each Object.entries(CHANNEL_NAMES) as [value, label] (value)}
-            <option {value}>{label}</option>
+          {#each LINKED_BY_CODE as value (value)}
+            <option {value}>{channelName(value)}</option>
           {/each}
         </select>
         <button type="submit" class="btn primary reactive" disabled={issuing}>{issuing ? "Issuing…" : "Issue link code"}</button>

@@ -63,6 +63,7 @@ pub mod device;
 pub mod egress;
 pub mod error;
 pub mod experimentation;
+pub mod fetched_ahead;
 #[cfg(feature = "test-fixtures")]
 pub mod fixtures;
 pub mod handlers;
@@ -88,6 +89,7 @@ pub(crate) mod provider_keys;
 mod question;
 pub mod recent_sessions;
 pub mod record_durability;
+mod removal;
 pub mod request_judge;
 pub mod same_origin;
 pub mod schedule;

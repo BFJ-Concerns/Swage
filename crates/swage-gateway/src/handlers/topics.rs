@@ -17,6 +17,7 @@ use crate::{
         UpdateWorkspaceTrustRequest, WorkspaceAttachmentListResponse, WorkspaceAttachmentResponse,
         WorkspaceAttachmentService,
     },
+    stand_in,
     state::AppState,
 };
 
@@ -25,9 +26,13 @@ use crate::{
 /// Returns 201 Created with the topic's metadata, or 409/422 on error.
 pub async fn create_topic(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Json(req): Json<CreateTopicRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let resp = crate::service::topic::create_topic(&state, req).await?;
+    let resp = stand_in::to_its_end(async move {
+        Ok(crate::service::topic::create_topic(&state, req, &caller).await?)
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
@@ -78,8 +83,11 @@ pub async fn update_topic(
 /// `DELETE /api/topics/:id` — delete a topic.
 ///
 /// Returns 204 No Content on success, 404 if not found, or 409 if refusing
-/// to delete the general scope, or the topic an agent asking for the
-/// deletion is running in, which would delete its own session.
+/// to delete the general scope, a topic holding knowledge that is never
+/// deleted, or the topic an agent asking for the deletion is running in,
+/// which would delete its own session. Also 409 where a workflow run in the
+/// topic has not ended in time, by when what was running has been told to
+/// stop.
 pub async fn delete_topic(
     State(state): State<AppState>,
     caller: RouteCaller,
@@ -99,8 +107,11 @@ pub async fn delete_topic(
             ));
         }
     }
-    crate::plugin::installation::delete_topic(&state, id).await?;
-    Ok(StatusCode::NO_CONTENT)
+    stand_in::to_its_end(async move {
+        crate::service::topic::delete_topic(&state, id, &caller).await?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// `GET /api/topics/:id/workspaces` — list workspaces attached to a topic.
@@ -119,7 +130,7 @@ pub async fn attach_topic_workspace(
     Path(topic_id): Path<Uuid>,
     Json(req): Json<CreateWorkspaceAttachmentRequest>,
 ) -> Result<(StatusCode, Json<WorkspaceAttachmentResponse>), ApiError> {
-    let svc = WorkspaceAttachmentService::for_caller(state, caller.config_change());
+    let svc = WorkspaceAttachmentService::for_caller(state, caller);
     Ok((
         StatusCode::CREATED,
         Json(svc.attach_workspace(topic_id, req).await?),
@@ -133,7 +144,7 @@ pub async fn update_topic_workspace_trust(
     Path((topic_id, workspace_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateWorkspaceTrustRequest>,
 ) -> Result<Json<WorkspaceAttachmentResponse>, ApiError> {
-    let svc = WorkspaceAttachmentService::for_caller(state, caller.config_change());
+    let svc = WorkspaceAttachmentService::for_caller(state, caller);
     Ok(Json(svc.set_trust(topic_id, workspace_id, req).await?))
 }
 
@@ -144,7 +155,7 @@ pub async fn relink_topic_workspace(
     Path((topic_id, workspace_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<RelinkWorkspaceAttachmentRequest>,
 ) -> Result<Json<WorkspaceAttachmentResponse>, ApiError> {
-    let svc = WorkspaceAttachmentService::for_caller(state, caller.config_change());
+    let svc = WorkspaceAttachmentService::for_caller(state, caller);
     Ok(Json(
         svc.relink_workspace(topic_id, workspace_id, req).await?,
     ))
@@ -156,7 +167,7 @@ pub async fn detach_topic_workspace(
     caller: RouteCaller,
     Path((topic_id, workspace_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    let svc = WorkspaceAttachmentService::for_caller(state, caller.config_change());
+    let svc = WorkspaceAttachmentService::for_caller(state, caller);
     svc.detach_workspace(topic_id, workspace_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

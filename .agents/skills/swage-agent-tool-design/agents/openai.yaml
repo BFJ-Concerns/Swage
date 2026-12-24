@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent Tool Design"
+  short_description: "Choose which tools an agent needs and shape their interfaces"
+  default_prompt: "Use $swage-agent-tool-design to review the tools our agents can call and recommend which to keep, reshape or remove."

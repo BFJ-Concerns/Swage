@@ -6,6 +6,7 @@
 
 mod devtools_pipe;
 pub(crate) mod lifecycle;
+mod own_address;
 mod render;
 mod session_pages;
 
@@ -55,6 +56,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 pub use lifecycle::{BrowserConfig, BrowserTurn};
+pub(crate) use own_address::OwnPort;
 pub use render::{RefEntry, RefTable, RenderedSnapshot, render_snapshot};
 use render::{element_reference, parse_reference_snapshot, prepare_snapshot, tail_truncate};
 use session_pages::SessionPages;
@@ -683,6 +685,8 @@ pub struct BrowserHost {
     /// Each session's site authority, read by its page's navigation watch.
     sites: Arc<SiteAuthorities>,
     registered_secrets: RegisteredSecretValues,
+    /// The gateway's port, which every page is refused on this machine.
+    own_port: OwnPort,
 }
 
 /// Process selection and page reservation change together under this lock.
@@ -755,12 +759,17 @@ struct PageSession {
 
 impl BrowserHost {
     pub fn new(config: BrowserConfig) -> Arc<Self> {
-        Self::with_secrets(config, RegisteredSecretValues::default())
+        Self::for_gateway(
+            config,
+            RegisteredSecretValues::default(),
+            OwnPort::default(),
+        )
     }
 
-    fn with_secrets(
+    fn for_gateway(
         config: BrowserConfig,
         registered_secrets: RegisteredSecretValues,
+        own_port: OwnPort,
     ) -> Arc<Self> {
         let process_idle = config.process_idle;
         Arc::new(Self {
@@ -771,6 +780,7 @@ impl BrowserHost {
             }),
             sites: Arc::new(std::sync::Mutex::new(HashMap::new())),
             registered_secrets,
+            own_port,
         })
     }
 
@@ -821,15 +831,16 @@ impl BrowserState {
     async fn ensure_process(
         &mut self,
         config: &BrowserConfig,
+        own_port: &OwnPort,
     ) -> Result<Arc<BrowserProcess>, ToolError> {
         let process = self
             .processes
             .get_or_start(INSTALL_SCOPE, || async {
-                match spawn_browser(config, false).await {
+                match spawn_browser(config, own_port, false).await {
                     Ok(process) => Ok(process),
                     Err(sandboxed_error) => {
                         warn!(error = %sandboxed_error, "sandboxed Chromium launch failed; retrying with --no-sandbox");
-                        spawn_browser(config, true).await.map_err(|error| match error {
+                        spawn_browser(config, own_port, true).await.map_err(|error| match error {
                             ToolError::ExecutionFailed { name, message } => ToolError::ExecutionFailed {
                                 name,
                                 message: format!("{message}; retry after the previous browser exits, or restart the gateway"),
@@ -1047,7 +1058,9 @@ impl BrowserTurn {
 
         let (process, reservation) = {
             let mut state = self.host.lifecycle.lock().await;
-            let process = state.ensure_process(&self.host.config).await?;
+            let process = state
+                .ensure_process(&self.host.config, &self.host.own_port)
+                .await?;
             let reservation = state.sessions.reserve(&self.session_id, &process.closed);
             (process, reservation)
         };
@@ -1909,6 +1922,7 @@ impl BrowserTurn {
             session_id: self.session_id.clone(),
             authorities: Arc::clone(&self.host.sites),
             registered_secrets: self.host.registered_secrets.clone(),
+            own_port: self.host.own_port.clone(),
         }
     }
 
@@ -1917,6 +1931,12 @@ impl BrowserTurn {
     }
 
     async fn ensure_navigation_is_allowed(&self, url: &Url) -> Result<(), ToolError> {
+        if let Some(message) = self.host.own_port.refusal(url).await {
+            return Err(ToolError::ExecutionFailed {
+                name: "browser_navigate".into(),
+                message,
+            });
+        }
         if let Some(host) = url.host_str()
             && self
                 .allow_hosts
@@ -1976,13 +1996,15 @@ impl WatchedPage {
 
     /// Decide a held request of the page or of a frame in it, and keep its
     /// refusal where it has one. The page's own is always decided; a
-    /// frame's only while an action runs, and goes on undecided otherwise.
-    async fn refuses(&self, event: &EventRequestPaused, running: RunningCall) -> bool {
+    /// frame's only while an action runs, and otherwise goes on undecided
+    /// unless it is to the gateway itself.
+    async fn refuses(&self, event: &EventRequestPaused, running: RunningCall) -> Option<Refusal> {
         let call = running.call;
         let top_level = self
             .main_frame
             .as_ref()
             .is_none_or(|frame| *frame == event.frame_id);
+        let mut refusal = Refusal::KeepingDocument;
         let stopped = if top_level {
             self.hop
                 .decide(&event.request.url)
@@ -2002,15 +2024,24 @@ impl WatchedPage {
                 ..stopped
             })
         } else {
-            None
+            // With no action running the frame is part of a page being
+            // opened or left alone, so its refusal is told and fails nothing.
+            refusal = Refusal::EndingLoad;
+            self.hop
+                .refuse_own_address(&event.request.url)
+                .await
+                .map(|stopped| StoppedNavigation {
+                    frame: true,
+                    opened_by_call: true,
+                    call,
+                    ..stopped
+                })
         };
-        let Some(stopped) = stopped else {
-            return false;
-        };
+        let stopped = stopped?;
         let mut gate = self.hop.gate.lock().unwrap_or_else(|e| e.into_inner());
         gate.record_refusal(stopped);
         gate.refused.notify_waiters();
-        true
+        Some(refusal)
     }
 
     /// Whether `frame` is part of a document that has taken the place of
@@ -2038,21 +2069,39 @@ impl WatchedPage {
 }
 
 /// Every document request, held before it is sent.
-fn document_requests() -> FetchEnableParams {
+fn document_requests() -> RequestPattern {
+    RequestPattern {
+        url_pattern: Some("*".into()),
+        resource_type: Some(ResourceType::Document),
+        request_stage: Some(RequestStage::Request),
+    }
+}
+
+fn hold_requests(patterns: Vec<RequestPattern>) -> FetchEnableParams {
     FetchEnableParams {
-        patterns: Some(vec![RequestPattern {
-            url_pattern: Some("*".into()),
-            resource_type: Some(ResourceType::Document),
-            request_stage: Some(RequestStage::Request),
-        }]),
+        patterns: Some(patterns),
         handle_auth_requests: None,
     }
 }
 
-/// Fails a refused request as aborted, which leaves the page on the document
-/// it had, where a blocked one would put Chromium's error page in its place.
-fn refuse_request(event: &EventRequestPaused) -> FailRequestParams {
-    FailRequestParams::new(event.request_id.clone(), ErrorReason::Aborted)
+/// How a refused request fails.
+#[derive(Debug, Clone, Copy)]
+enum Refusal {
+    /// As aborted, which leaves the page on the document it had.
+    KeepingDocument,
+    /// As blocked, which puts Chromium's error page where the document would
+    /// have been. A new frame has no document to keep, and one whose first
+    /// request is aborted never finishes loading, so opening the page around
+    /// it would wait out its deadline.
+    EndingLoad,
+}
+
+fn refuse_request(event: &EventRequestPaused, refusal: Refusal) -> FailRequestParams {
+    let reason = match refusal {
+        Refusal::KeepingDocument => ErrorReason::Aborted,
+        Refusal::EndingLoad => ErrorReason::BlockedByClient,
+    };
+    FailRequestParams::new(event.request_id.clone(), reason)
 }
 
 /// Hold each top-level document request the page makes until its host is
@@ -2061,7 +2110,7 @@ fn refuse_request(event: &EventRequestPaused) -> FailRequestParams {
 /// checks. A refused request fails unsent and is kept as the gate's stopped
 /// navigation. Requests of frames inside the page are held the same way
 /// while an action runs, those of frames in another process by
-/// `watch_moved_frames`.
+/// `watch_browser`.
 async fn watch_sites(page: &Page, hop: Hop, pages: &WatchedPages) -> Result<SiteWatch, ToolError> {
     let failed = || browser_error("browser", "failed to watch the page's navigations");
     let mut paused = page
@@ -2072,7 +2121,9 @@ async fn watch_sites(page: &Page, hop: Hop, pages: &WatchedPages) -> Result<Site
         .event_listener::<EventFrameDetached>()
         .await
         .map_err(failed())?;
-    page.execute(document_requests()).await.map_err(failed())?;
+    page.execute(hold_requests(vec![document_requests()]))
+        .await
+        .map_err(failed())?;
     let main_frame = page.mainframe().await.map_err(browser_error(
         "browser",
         "failed to find the page's main frame",
@@ -2111,8 +2162,9 @@ async fn watch_sites(page: &Page, hop: Hop, pages: &WatchedPages) -> Result<Site
             // Each request is decided on its own, so one waiting on a person
             // holds back no other.
             tokio::spawn(async move {
-                let answered = if watched.refuses(&event, running).await {
-                    watched.page.execute(refuse_request(&event)).await.map(drop)
+                let answered = if let Some(refusal) = watched.refuses(&event, running).await {
+                    let refuse = refuse_request(&event, refusal);
+                    watched.page.execute(refuse).await.map(drop)
                 } else {
                     let go_on = ContinueRequestParams::new(event.request_id.clone());
                     watched.page.execute(go_on).await.map(drop)
@@ -2128,11 +2180,17 @@ async fn watch_sites(page: &Page, hop: Hop, pages: &WatchedPages) -> Result<Site
 /// Hold the requests of frames Chromium has moved to a process of their own,
 /// which only the browser itself hears, as `watch_sites` holds those of the
 /// other frames in their page. A frame nested inside a moved one is known to
-/// neither watch, and its requests go on undecided. The browser hears every other document
-/// request too, and those go straight on.
-async fn watch_moved_frames(
+/// neither watch, and its site goes undecided. The browser hears every other
+/// document request too, after the page's own watch has let it go on.
+///
+/// Whatever asks for it, and whatever kind of request it is, one to the
+/// gateway's own address fails here. A page's own watch refuses its documents
+/// first, so that the refusal is told; this one catches a script's or an
+/// image's request, a nested frame's and a page another opened.
+async fn watch_browser(
     browser: Arc<RwLock<Browser>>,
     pages: WatchedPages,
+    own_port: OwnPort,
 ) -> Result<SiteWatch, ToolError> {
     let failed = || browser_error("browser", "failed to watch the browser's frames");
     let mut paused = {
@@ -2142,7 +2200,11 @@ async fn watch_moved_frames(
             .await
             .map_err(failed())?;
         browser
-            .execute(document_requests())
+            .execute(hold_requests(
+                std::iter::once(document_requests())
+                    .chain(own_port.request_patterns())
+                    .collect(),
+            ))
             .await
             .map_err(failed())?;
         paused
@@ -2154,17 +2216,24 @@ async fn watch_moved_frames(
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .filter_map(Weak::upgrade)
-                .find(|page| page.moved_frames().contains_key(&event.frame_id))
+                .find(|page| {
+                    event.resource_type == ResourceType::Document
+                        && page.moved_frames().contains_key(&event.frame_id)
+                })
                 .map(|page| (page.running(), page));
             let browser = Arc::clone(&browser);
+            let own_port = own_port.clone();
             tokio::spawn(async move {
                 let refused = match held {
                     Some((running, page)) => page.refuses(&event, running).await,
-                    None => false,
+                    None => refuses_own_address(&own_port, &event.request.url)
+                        .await
+                        .then_some(Refusal::EndingLoad),
                 };
                 let browser = browser.read().await;
-                let answered = if refused {
-                    browser.execute(refuse_request(&event)).await.map(drop)
+                let answered = if let Some(refusal) = refused {
+                    let refuse = refuse_request(&event, refusal);
+                    browser.execute(refuse).await.map(drop)
                 } else {
                     let go_on = ContinueRequestParams::new(event.request_id.clone());
                     browser.execute(go_on).await.map(drop)
@@ -2175,6 +2244,17 @@ async fn watch_moved_frames(
             });
         }
     })))
+}
+
+async fn refuses_own_address(own_port: &OwnPort, url: &str) -> bool {
+    let Ok(url) = Url::parse(url) else {
+        return false;
+    };
+    let refusal = own_port.refusal(&url).await;
+    if let Some(reason) = &refusal {
+        warn!(%reason, "refused a request from a page in the agent's browser");
+    }
+    refusal.is_some()
 }
 
 fn holds_frame(tree: &FrameTree, frame: &FrameId) -> bool {
@@ -2416,6 +2496,7 @@ struct Hop {
     session_id: String,
     authorities: Arc<SiteAuthorities>,
     registered_secrets: RegisteredSecretValues,
+    own_port: OwnPort,
 }
 
 enum HopAuthority {
@@ -2428,12 +2509,30 @@ enum HopAuthority {
 }
 
 impl Hop {
+    /// The stopped navigation where `url` is the gateway's own address,
+    /// which no setting and no answer opens.
+    async fn refuse_own_address(&self, url: &str) -> Option<StoppedNavigation> {
+        let parsed = Url::parse(url).ok()?;
+        let reason = self.own_port.refusal(&parsed).await?;
+        Some(StoppedNavigation {
+            url: url.to_string(),
+            host: parsed.host_str()?.to_ascii_lowercase(),
+            refusal: SiteRefusal::Rejected(reason),
+            frame: false,
+            opened_by_call: false,
+            call: None,
+        })
+    }
+
     /// Whether access to `url` may go on: `None` where it may,
     /// the stopped navigation where it may not.
     async fn decide(&self, url: &str) -> Option<StoppedNavigation> {
         let parsed = Url::parse(url).ok()?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return None;
+        }
+        if let Some(stopped) = self.refuse_own_address(url).await {
+            return Some(stopped);
         }
         let host = parsed.host_str()?.to_ascii_lowercase();
         if self
@@ -2552,6 +2651,7 @@ impl PageSession {
                 session_id: session_id.to_string(),
                 authorities: Arc::clone(&host.sites),
                 registered_secrets: host.registered_secrets.clone(),
+                own_port: host.own_port.clone(),
             },
             &process.watched_pages,
         )
@@ -2804,6 +2904,7 @@ impl PageSession {
 
 async fn spawn_browser(
     config: &BrowserConfig,
+    own_port: &OwnPort,
     no_sandbox: bool,
 ) -> Result<Arc<BrowserProcess>, ToolError> {
     let binary = resolve_browser_binary(config.binary_path.as_deref())?;
@@ -2818,6 +2919,7 @@ async fn spawn_browser(
             ),
         })?;
     tighten_profile_permissions(&profile).await?;
+    fetch_nothing_ahead(&profile).await?;
 
     let mut command = chromium_command(&binary, &profile, no_sandbox);
     command.stderr(Stdio::piped());
@@ -2875,20 +2977,25 @@ async fn spawn_browser(
     });
     let browser = Arc::new(RwLock::new(browser));
     let watched_pages = WatchedPages::default();
-    let frame_watch =
-        match watch_moved_frames(Arc::clone(&browser), Arc::clone(&watched_pages)).await {
-            Ok(watch) => watch,
-            Err(error) => {
-                handler.abort();
-                cleanup_failed_startup_process(
-                    child,
-                    Duration::from_secs(2),
-                    "failed to clean up Chromium after its frames could not be watched",
-                )
-                .await;
-                return Err(error);
-            }
-        };
+    let frame_watch = match watch_browser(
+        Arc::clone(&browser),
+        Arc::clone(&watched_pages),
+        own_port.clone(),
+    )
+    .await
+    {
+        Ok(watch) => watch,
+        Err(error) => {
+            handler.abort();
+            cleanup_failed_startup_process(
+                child,
+                Duration::from_secs(2),
+                "failed to clean up Chromium after its frames could not be watched",
+            )
+            .await;
+            return Err(error);
+        }
+    };
     Ok(Arc::new(BrowserProcess {
         closed,
         pid: child.pid(),
@@ -3078,6 +3185,54 @@ async fn tighten_profile_permissions(profile: &std::path::Path) -> Result<(), To
 #[cfg(not(unix))]
 async fn tighten_profile_permissions(_profile: &std::path::Path) -> Result<(), ToolError> {
     Ok(())
+}
+
+/// Set the profile's own preference that pages are not preloaded. A page may
+/// otherwise have Chromium fetch or run a link's destination before the link
+/// is followed, in a request no hold here hears, and a click then opens the
+/// answer without asking for the site. Chromium's switches that name
+/// this (`--disable-blink-features=SpeculationRules`,
+/// `--disable-features=SpeculationRules,Prerender2`) left pages doing it.
+/// A page's `<link>` elements still fetch ahead, which the gateway refuses
+/// for itself (`crate::fetched_ahead`); a click to any other site after one
+/// is held as it would be without.
+async fn fetch_nothing_ahead(profile: &std::path::Path) -> Result<(), ToolError> {
+    /// Chromium's `NetworkPredictionOptions::kDisabled`.
+    const NEVER: u64 = 2;
+    let directory = profile.join("Default");
+    let path = directory.join("Preferences");
+    let written = async {
+        // A file Chromium could not read either is one it starts afresh.
+        let mut preferences = match tokio::fs::read(&path).await {
+            Ok(text) => serde_json::from_slice(&text).unwrap_or_default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                serde_json::Map::default()
+            }
+            Err(error) => return Err(error),
+        };
+        let network = preferences
+            .entry("net")
+            .or_insert_with(|| serde_json::json!({}));
+        if network["network_prediction_options"] == NEVER {
+            return Ok(());
+        }
+        if !network.is_object() {
+            *network = serde_json::json!({});
+        }
+        network["network_prediction_options"] = NEVER.into();
+        tokio::fs::create_dir_all(&directory).await?;
+        let beside = directory.join("Preferences.swage");
+        tokio::fs::write(&beside, serde_json::to_vec(&preferences)?).await?;
+        tokio::fs::rename(&beside, &path).await
+    }
+    .await;
+    written.map_err(|error: std::io::Error| ToolError::ExecutionFailed {
+        name: "browser".to_string(),
+        message: format!(
+            "failed to set the browser profile's preferences at '{}': {error}",
+            path.display()
+        ),
+    })
 }
 
 async fn resolve_object(
@@ -3489,6 +3644,7 @@ pub(crate) mod tests {
                 session_id: session.into(),
                 authorities: Arc::clone(&browser.sites),
                 registered_secrets: browser.registered_secrets.clone(),
+                own_port: browser.own_port.clone(),
             };
             let answering = tokio::spawn(async move {
                 let mut asked = 0;
@@ -3521,6 +3677,7 @@ pub(crate) mod tests {
                 session_id: "session".into(),
                 authorities: Arc::clone(&browser.sites),
                 registered_secrets: browser.registered_secrets.clone(),
+                own_port: browser.own_port.clone(),
             };
             let hop = decider.decide(PAGE);
             tokio::pin!(hop);
@@ -3616,6 +3773,7 @@ pub(crate) mod tests {
                 session_id: first_name.clone(),
                 authorities: Arc::clone(&browser.sites),
                 registered_secrets: browser.registered_secrets.clone(),
+                own_port: browser.own_port.clone(),
             };
             assert!(
                 idle.decide(PAGE).await.is_some(),
@@ -3668,6 +3826,7 @@ pub(crate) mod tests {
                 session_id: "page".into(),
                 authorities: Arc::clone(&browser.sites),
                 registered_secrets: browser.registered_secrets.clone(),
+                own_port: browser.own_port.clone(),
             };
             let (result, ()) = tokio::join!(decider.decide(PAGE), async {
                 let allowed = requests.recv().await.unwrap();
@@ -3712,6 +3871,7 @@ pub(crate) mod tests {
                 session_id: "page".into(),
                 authorities: Arc::clone(&browser.sites),
                 registered_secrets: browser.registered_secrets.clone(),
+                own_port: browser.own_port.clone(),
             };
             assert!(
                 idle.decide(PAGE).await.is_some(),
@@ -3729,6 +3889,7 @@ pub(crate) mod tests {
                 session_id: "page".into(),
                 authorities: Arc::clone(&browser.sites),
                 registered_secrets: browser.registered_secrets.clone(),
+                own_port: browser.own_port.clone(),
             };
             assert_eq!(hop(&browser, "page", unrestricted, Ok(())).await, (true, 1));
 
@@ -4070,6 +4231,26 @@ pub(crate) mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[tokio::test]
+    async fn a_profile_that_exists_keeps_its_other_preferences() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join("Default/Preferences");
+        let kept = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+        };
+        super::fetch_nothing_ahead(profile.path()).await.unwrap();
+        assert_eq!(
+            kept(),
+            serde_json::json!({"net": {"network_prediction_options": 2}})
+        );
+        std::fs::write(&path, r#"{"net": {"a": 1}, "b": [2]}"#).unwrap();
+        super::fetch_nothing_ahead(profile.path()).await.unwrap();
+        assert_eq!(
+            kept(),
+            serde_json::json!({"net": {"a": 1, "network_prediction_options": 2}, "b": [2]})
+        );
     }
 
     #[tokio::test]

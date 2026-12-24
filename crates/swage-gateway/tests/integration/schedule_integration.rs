@@ -462,7 +462,7 @@ async fn schedule_lifecycle_create_edit_pause_resume_trigger_delete() {
     assert_eq!(resumed["status"], "active");
     assert!(resumed["next_run_at"].is_string());
 
-    // Manual trigger executes immediately and returns the recorded run.
+    // Manual trigger fires immediately and returns the run as recorded.
     let (status, triggered) = request_json(
         &router,
         "POST",
@@ -471,11 +471,13 @@ async fn schedule_lifecycle_create_edit_pause_resume_trigger_delete() {
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(triggered["run"]["state"], "completed");
+    assert_eq!(triggered["run"]["state"], "pending");
     assert_eq!(triggered["run"]["trigger"], "manual");
-    assert_eq!(triggered["run"]["output_text"], "manual result");
+    let ended = settled_run(&router, &schedule_id, &triggered).await;
+    assert_eq!(ended["state"], "completed");
+    assert_eq!(ended["output_text"], "manual result");
     assert_eq!(
-        triggered["run"]["session_id"].as_str().unwrap(),
+        ended["session_id"].as_str().unwrap(),
         session_id.to_string()
     );
 
@@ -881,31 +883,14 @@ async fn a_panicking_spawned_run_is_caught_and_the_tick_survives() {
     .await
     .unwrap();
 
-    // tick_once returns without panicking, even though one of the runs it
-    // spawned will panic — a panic in a run does not take the tick down.
+    // tick_once returns without panicking, even though the work of one of
+    // the runs it spawned will panic, and both runs are carried to an end.
     let handles = schedule::tick_once(&state, Utc::now()).await.unwrap();
     assert_eq!(handles.len(), 2);
-
-    // Exactly one join handle carries a panic (the mechanism the loop reaps to
-    // surface it); the other completes cleanly.
-    let mut panicked = 0;
-    let mut completed = 0;
     for handle in handles {
-        match handle.await {
-            Err(join_error) if join_error.is_panic() => panicked += 1,
-            Ok(()) => completed += 1,
-            Err(other) => panic!("unexpected join error: {other}"),
-        }
+        handle.await.expect("a run's task ends cleanly");
     }
-    assert_eq!(
-        panicked, 1,
-        "the panicking run's handle must report a panic"
-    );
-    assert_eq!(completed, 1, "the sibling run must finish cleanly");
 
-    // The surviving schedule ran to completion; the panicking one's run row
-    // was left non-terminal (the task died mid-run) — recovered at next
-    // startup, exactly like a crash.
     let survivor_run = await_terminal_run(&state, survivor.id).await;
     assert_eq!(survivor_run.state, ScheduleRunState::Completed);
     assert_eq!(survivor_run.output_text.as_deref(), Some("survivor done"));
@@ -915,10 +900,9 @@ async fn a_panicking_spawned_run_is_caught_and_the_tick_survives() {
         .await
         .unwrap();
     assert_eq!(panic_runs.len(), 1);
-    assert!(matches!(
-        panic_runs[0].state,
-        ScheduleRunState::Pending | ScheduleRunState::Running
-    ));
+    assert_eq!(panic_runs[0].state, ScheduleRunState::Failed);
+    let error = panic_runs[0].error_message.as_deref().unwrap_or_default();
+    assert!(error.contains("internal error"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2033,6 +2017,7 @@ async fn completed_runs_deliver_to_a_surface_through_the_surface_substrate() {
             title: "Schedule output".into(),
             library_entry_id: None,
         },
+        "user",
     )
     .await
     .unwrap();
@@ -2108,6 +2093,7 @@ async fn surface_delivery_rejects_a_surface_of_another_session_and_any_fresh_pol
             title: "Owner's surface".into(),
             library_entry_id: None,
         },
+        "user",
     )
     .await
     .unwrap();
@@ -2802,13 +2788,243 @@ async fn trigger_returns_the_recorded_failed_run_over_http() {
     assert_eq!(
         status,
         StatusCode::ACCEPTED,
-        "a valid request returns the run even when the run failed"
+        "a valid request returns the run whatever becomes of it"
     );
-    assert_eq!(body["run"]["state"], "failed");
-    assert!(body["run"]["error_message"].is_string());
-    assert!(body["run"]["completed_at"].is_string());
+    let ended = settled_run(&router, schedule_id, &body).await;
+    assert_eq!(ended["state"], "failed");
+    assert!(ended["error_message"].is_string());
+    assert!(ended["completed_at"].is_string());
     // The output the turn produced survives on the failed run.
-    assert_eq!(body["run"]["output_text"], "produced output");
+    assert_eq!(ended["output_text"], "produced output");
+}
+
+/// The run a trigger's answer named, as the schedule's runs show it once it
+/// has ended.
+async fn settled_run(
+    router: &axum::Router,
+    schedule_id: &str,
+    triggered: &serde_json::Value,
+) -> serde_json::Value {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let (_, listed) = request_json(
+                router,
+                "GET",
+                &format!("/api/schedules/{schedule_id}/runs"),
+                None,
+            )
+            .await;
+            let run = listed["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|run| run["id"] == triggered["run"]["id"])
+                .expect("the run is recorded")
+                .clone();
+            if run["completed_at"].is_string() {
+                return run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the run ends")
+}
+
+/// Answers a gate only when told to, so that a test can act while a run is
+/// still at its gate, and then lets the run through.
+struct HeldGateProvider {
+    asked: Mutex<Option<oneshot::Sender<()>>>,
+    answer: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+#[async_trait]
+impl LlmProvider for HeldGateProvider {
+    fn model_id(&self) -> &str {
+        "held-gate-mock"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        if let Some(asked) = self.asked.lock().unwrap().take() {
+            let _ = asked.send(());
+        }
+        let answer = self.answer.lock().unwrap().take();
+        if let Some(answer) = answer {
+            let _ = answer.await;
+        }
+        Ok(CompletionResponse {
+            content: r#"{"verdict": "run", "reasoning": "there is work"}"#.into(),
+            input_tokens: 1,
+            output_tokens: 1,
+            usage_reported: true,
+            finish_reason: FinishReason::Stop,
+            provider_stop_reason: None,
+            cost: None,
+            model: None,
+        })
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!("schedule tests do not use tool completion")
+    }
+
+    fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        Box::pin(futures::stream::iter(text_round("the next run's answer")))
+    }
+}
+
+/// A schedule deleted while its run is at the gate leaves the run nothing to
+/// be recorded on. The turn it opened in the conversation is ended all the
+/// same, and says why, so the conversation goes on taking messages.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_fails_before_its_turn_starts_ends_that_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (asked_tx, asked_rx) = oneshot::channel();
+    let (answer_tx, answer_rx) = oneshot::channel();
+    let state = test_state_with_config(
+        &dir.path().join("deleted-at-the-gate.db"),
+        HeldGateProvider {
+            asked: Mutex::new(Some(asked_tx)),
+            answer: Mutex::new(Some(answer_rx)),
+        },
+        config_with_gate_model(),
+    );
+    let router = build_router(state.clone());
+    let session_id = create_conversation(&router).await;
+    let hourly = || ScheduleSpec::Interval {
+        every: "every 1 hour".into(),
+    };
+    let gated = schedule::create_schedule(
+        &state,
+        CreateScheduleRequest {
+            gate: Some(GateConfig {
+                model: GATE_MODEL.into(),
+                criteria: None,
+                observations: Vec::new(),
+            }),
+            ..create_request("water the beds", hourly(), continuation(session_id))
+        },
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+
+    let firing = tokio::spawn({
+        let state = state.clone();
+        async move { schedule::trigger_schedule(&state, gated.id).await }
+    });
+    asked_rx.await.expect("the run reaches its gate");
+    assert!(schedule::delete_schedule(&state, gated.id).await.unwrap());
+    answer_tx.send(()).expect("the gate is still waiting");
+    tokio::time::timeout(std::time::Duration::from_secs(20), firing)
+        .await
+        .expect("the firing ends")
+        .unwrap()
+        .expect_err("the run has no record left to answer with");
+
+    let mut opened = Vec::new();
+    for thread in state.storage.list_by_session(session_id).await.unwrap() {
+        opened.extend(state.storage.list_turns_by_thread(thread.id).await.unwrap());
+    }
+    assert_eq!(opened.len(), 1, "the run opened its turn");
+    assert_eq!(opened[0].state, TurnState::Failed);
+    assert!(
+        opened[0]
+            .failure_message
+            .as_deref()
+            .is_some_and(|reason| reason.contains("schedule was deleted")),
+        "{:?}",
+        opened[0].failure_message
+    );
+
+    let next = schedule::create_schedule(
+        &state,
+        create_request("look again", hourly(), continuation(session_id)),
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    let run = schedule::trigger_schedule(&state, next.id)
+        .await
+        .unwrap()
+        .run;
+    assert_eq!(
+        run.state,
+        ScheduleRunState::Completed,
+        "the conversation takes the next turn"
+    );
+}
+
+/// A page that fires a schedule and goes away: the request is given up the
+/// moment the run's turn is at work, and the run still reaches its recorded
+/// end and lets the next one through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_outlives_the_request_that_fired_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let state = test_state(
+        &dir.path().join("reload.db"),
+        StallProvider::new("finished anyway", started_tx, release_rx),
+    );
+    let router = build_router(state.clone());
+    let session_id = create_conversation(&router).await;
+    let created = schedule::create_schedule(
+        &state,
+        create_request(
+            "long work",
+            ScheduleSpec::Interval {
+                every: "every 1 hour".into(),
+            },
+            continuation(session_id),
+        ),
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+
+    let page = tokio::spawn({
+        let router = router.clone();
+        let path = format!("/api/schedules/{}/trigger", created.id);
+        async move { request_json(&router, "POST", &path, None).await }
+    });
+    started_rx.await.expect("the run's turn starts");
+    page.abort();
+    let _ = page.await;
+    release_tx
+        .send(())
+        .expect("the turn is still waiting on its provider");
+
+    let run = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let runs = state.storage.list_schedule_runs(created.id).await.unwrap();
+            if let [run] = runs.as_slice()
+                && run.completed_at.is_some()
+            {
+                return run.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the run ends");
+    assert_eq!(run.state, ScheduleRunState::Completed);
+    assert_eq!(run.output_text.as_deref(), Some("finished anyway"));
+
+    let next = schedule::trigger_schedule(&state, created.id)
+        .await
+        .unwrap()
+        .run;
+    assert_ne!(next.skip_reason, Some(SkipReason::Overlap));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -160,6 +160,11 @@ pub fn build_router(state: AppState) -> Router {
             std::sync::Arc::clone(&state.page_token),
             crate::same_origin::same_origin_middleware,
         ))
+        // Refuse what a browser asks for ahead of a click, by whichever
+        // route (crate::fetched_ahead).
+        .layer(middleware::from_fn(
+            crate::fetched_ahead::refuse_fetched_ahead,
+        ))
         // Emit a tracing span for every inbound request.
         .layer(TraceLayer::new_for_http())
         // Assign a UUID request_id to each request; the ID is inherited by all
@@ -443,10 +448,6 @@ fn api_routes() -> Router<AppState> {
             post(handlers::devices::redeem_device_pairing_code),
         )
         .route(
-            "/api/recovery/export",
-            get(handlers::recovery::export_gateway_recovery),
-        )
-        .route(
             "/api/recovery/exports",
             get(handlers::recovery::list_gateway_recovery_exports)
                 .post(handlers::recovery::capture_gateway_recovery_export),
@@ -709,7 +710,7 @@ fn api_routes() -> Router<AppState> {
         .route("/api/access", get(handlers::access::access_status))
         .route("/api/host/sandbox", get(crate::host_sandbox::host_sandbox))
         .route(
-            "/api/pair/codes",
+            crate::access_gate::PAIRING_CODES_PATH,
             post(handlers::access::issue_pairing_code),
         )
         .route("/api/pair", post(handlers::access::pair_client))
@@ -747,8 +748,11 @@ fn api_routes() -> Router<AppState> {
         )
         .route(
             "/api/settings/providers/{id}/models",
-            get(handlers::providers::discover_provider_models)
-                .post(handlers::providers::discover_draft_provider_models),
+            post(handlers::providers::discover_draft_provider_models),
+        )
+        .route(
+            "/api/settings/providers/{id}/models/refresh",
+            post(handlers::providers::discover_provider_models),
         )
         .route(
             "/api/settings/provider-capabilities",
@@ -1015,6 +1019,171 @@ mod tests {
         state.runtime_config.write().unwrap().server.access = swage_config::AccessGateMode::Warn;
         let warned = send(router.clone(), "GET", "/api/topics", vec![], None).await;
         assert_eq!(warned.status(), 200);
+    }
+
+    /// A gateway bound to one address of its machine issues a code to that
+    /// machine over a real connection, from whichever address the system or a
+    /// rule on it gives the connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gateway_bound_to_one_network_address_pairs_from_its_own_machine() {
+        use std::net::SocketAddr;
+
+        let addresses: Vec<_> = swage_provider::own_addresses::interface_addresses()
+            .unwrap()
+            .into_iter()
+            .filter(|address| address.is_ipv4() && !address.is_loopback())
+            .collect();
+        for bound in addresses {
+            let storage = Arc::new(crate::test_support::MockStorage::new());
+            let mut state = AppState::for_test(
+                Arc::clone(&storage) as Arc<dyn Storage>,
+                Arc::clone(&storage) as Arc<dyn TopicStore>,
+                Arc::new(MockProvider::new(vec![])),
+                swage_config::ResolvedConfig::default(),
+                crate::tool::ToolDispatcher::allow_all(vec![]),
+                None,
+            );
+            state.access_gate = Arc::new(crate::access_gate::AccessGate::with_token(
+                &bound.to_string(),
+                "the-token",
+            ));
+            let listener = tokio::net::TcpListener::bind((bound, 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            });
+            let client =
+                swage_client::http::GatewayClient::from_local_address(&format!("http://{address}"))
+                    .unwrap();
+            client
+                .issue_pairing_code()
+                .await
+                .unwrap_or_else(|error| panic!("bound to {bound}: {error}"));
+            server.abort();
+        }
+    }
+
+    /// A refused request for a code says where one comes from, and which
+    /// address the gateway took it to be from.
+    #[tokio::test]
+    async fn a_refused_request_for_a_pairing_code_says_where_codes_come_from() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let mut state = AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        state.access_gate = Arc::new(crate::access_gate::AccessGate::with_token(
+            "0.0.0.0",
+            "the-token",
+        ));
+        for (token, status) in [("none", 401), ("the-token", 403)] {
+            let mut request = Request::post("/api/pair/codes")
+                .header("x-swage-token", token)
+                .body(Body::empty())
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo("192.0.2.9:4000".parse::<SocketAddr>().unwrap()));
+            let refused = build_router(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(refused.status(), status);
+            let body = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains("`swage gateway pair`"), "{message}");
+            assert!(message.contains("192.0.2.9"), "{message}");
+        }
+    }
+
+    /// A page on another site cannot have the gateway read a provider's
+    /// listing and save it, whichever method it sends and whatever its
+    /// browser says of it; the gateway's own page can.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_on_another_site_cannot_have_a_listing_saved() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let endpoint = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"data": [{"id": "newly-listed"}]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let home = crate::test_support::SwageHomeGuard::new();
+        let (state, _) = crate::test_support::make_state_with_storage_and_root(
+            vec![],
+            Arc::new(crate::test_support::MockStorage::new()),
+            Some(home.path().to_path_buf()),
+        )
+        .await;
+        let document = serde_json::from_value(serde_json::json!({
+            "default_provider": "local",
+            "providers": {"local": {"protocol": "openai", "base_url": base_url}},
+            "default_model": "local:fast",
+            "models": {"local:fast": {"provider_id": "local", "model_id": "fast-wire", "aliases": []}},
+            "generation_presets": {},
+        }))
+        .unwrap();
+        crate::settings::save_settings(&state, document)
+            .await
+            .unwrap();
+        let router = build_router(state.clone());
+        let saved = || format!("{:?}", state.active_config().models.listings);
+        let before = saved();
+        assert!(!before.contains("newly-listed"), "{before}");
+
+        let origin = ("origin", "https://elsewhere.example");
+        let site = ("sec-fetch-site", "cross-site");
+        for path in ["models", "models/refresh"] {
+            for method in ["GET", "POST"] {
+                // A `GET` for an image carries no `Origin`, and over plain
+                // HTTP to a network address nothing says a page sent it.
+                let sent: &[&[(&str, &str)]] = match method {
+                    "GET" => &[&[origin, site], &[site], &[]],
+                    _ => &[&[origin, site], &[origin]],
+                };
+                for headers in sent {
+                    let mut request = Request::builder()
+                        .method(method)
+                        .uri(format!("/api/settings/providers/local/{path}"))
+                        .header("host", "127.0.0.1:3000");
+                    for (name, value) in *headers {
+                        request = request.header(*name, *value);
+                    }
+                    let answer = router
+                        .clone()
+                        .oneshot(request.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    let refused = if method == "GET" { 405 } else { 403 };
+                    assert_eq!(answer.status(), refused, "{method} {path} {headers:?}");
+                    assert_eq!(saved(), before, "{method} {path} {headers:?}");
+                }
+            }
+        }
+
+        let own = Request::post("/api/settings/providers/local/models/refresh")
+            .header("host", "127.0.0.1:3000")
+            .header("origin", "http://127.0.0.1:3000")
+            .header(swage_protocol::client::page_token::PAGE_REQUEST_HEADER, "1")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(router.oneshot(own).await.unwrap().status(), 200);
+        server.abort();
+        assert!(saved().contains("newly-listed"), "{}", saved());
     }
 
     /// Every route the protocol manifest names is registered on the router

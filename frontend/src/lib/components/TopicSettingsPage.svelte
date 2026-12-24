@@ -281,7 +281,9 @@
       workspaces = workspaceList;
       workspacesLoaded = true;
       relinkDrafts = Object.fromEntries(
-        workspaceList.map((workspace) => [workspace.id, relinkDrafts[workspace.id] ?? ""]),
+        // The place a folder leads to now is filled in, so accepting it is one
+        // choice; a place already typed is left as it is.
+        workspaceList.map((workspace) => [workspace.id, relinkDrafts[workspace.id] || workspace.leads_to || ""]),
       );
       error = null;
     } catch (err) {
@@ -360,7 +362,6 @@
         path: workspacePath.trim(),
         label: workspaceLabel.trim() || undefined,
         permissions: workspaceCanWrite ? ["read", "write"] : ["read"],
-        set_as_default: workspaces.length === 0,
       });
       workspacePath = "";
       workspaceLabel = "";
@@ -506,7 +507,11 @@
                 </span>
                 {#if workspace.is_missing}
                   <div class="missing-workspace">
-                    <p class="notice warning"><span>This folder is no longer at that path. If it has moved, say where to.</span></p>
+                    {#if workspace.leads_to}
+                      <p class="notice warning"><span>This path now leads to <span class="path">{workspace.leads_to}</span>, which is not the folder you attached. Agents have no access until you use that path or give another.</span></p>
+                    {:else}
+                      <p class="notice warning"><span>This folder is no longer at that path. If it has moved, say where to.</span></p>
+                    {/if}
                     <div class="relink-row">
                       <DirectoryPicker
                         id={`relink-${workspace.id}`}

@@ -102,6 +102,20 @@ folder for conversations without an explicit workspace selection. Until a
 trusted working folder is available, tools work in the session's own
 scratch directory.
 
+If you move or rename an attached folder, Swage never makes a new one in
+its place. The next message you send brings a notice in the conversation
+that the folder is no longer at its path, and the agent is told too. Where it
+was the working folder, tools use the session's scratch directory until it is
+found. Put the folder back and your next message uses it again, or
+[say where it is now](interfaces-and-tooling.md#workspace-relinking).
+
+Agents have the folder you attached and not wherever its path is later made
+to lead. If the folder, or one above it, is replaced by a link to somewhere
+else, the notice says where the path leads now, and agents have no access
+there until you accept that place in the topic's **Folders** tab, or approve
+an agent that asks to use it. An agent working where nobody can be asked, as
+on a schedule, cannot take the new place itself.
+
 Attaching a folder trusts it. The attachment appears in the list, showing
 the directory path, a trust indicator and its configured read/write access.
 The agent's file tools can work in the folder from its next call, a turn

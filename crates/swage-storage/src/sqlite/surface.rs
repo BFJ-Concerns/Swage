@@ -1390,7 +1390,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(TopicStore::delete(&storage, origin_topic).await.unwrap());
+        TopicStore::delete(&storage, origin_topic).await.unwrap();
         let survivor = storage
             .get_library_entry(entry.id)
             .await

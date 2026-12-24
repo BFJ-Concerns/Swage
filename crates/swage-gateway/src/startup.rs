@@ -355,12 +355,11 @@ async fn run_admitted(
         crate::access_gate::AccessGate::for_binding(&state.config_root, &config.server.host)
             .map_err(|error| format!("Failed to read or create the gateway token: {error}"))?,
     );
-    state.gateway_port = Some(
-        listener
-            .local_addr()
-            .map_err(|error| format!("Failed to read the port the gateway is bound to: {error}"))?
-            .port(),
-    );
+    let gateway_port = listener
+        .local_addr()
+        .map_err(|error| format!("Failed to read the port the gateway is bound to: {error}"))?
+        .port();
+    state.serve_on_port(gateway_port);
     // Whether this machine can run the sandbox, found once, before any turn
     // reads it; the trail gains a record when the finding differs from the
     // last one recorded.
@@ -437,6 +436,14 @@ async fn run_admitted(
         Ok(n) => info!("Recovered {n} orphaned turn(s) from a previous shutdown"),
         Err(e) => {
             return Err(format!("Startup recovery failed: {e}"));
+        }
+    }
+
+    match crate::plugin::reply_control::end_unfinished(&state).await {
+        Ok(0) => {}
+        Ok(n) => info!("Recorded {n} reply control(s) as interrupted by a previous shutdown"),
+        Err(e) => {
+            return Err(format!("Reply control startup recovery failed: {e}"));
         }
     }
 
@@ -1045,6 +1052,16 @@ pub(crate) fn voice_route(
             .ok()
             .map(|(provider_id, provider)| (provider, provider_id)),
     )
+}
+
+/// Who chose the address speech requests are sent to, which decides where
+/// they may lead; `None` where no provider serves voice.
+pub(crate) fn voice_endpoint_chosen_by(
+    config: &swage_config::ResolvedConfig,
+) -> Option<swage_config::EndpointChosenBy> {
+    voice_provider(config)
+        .ok()
+        .map(|(provider_id, provider)| config.provider_endpoint_chosen_by(provider_id, provider))
 }
 
 /// Whether `protocol` speaks OpenAI's audio API.
@@ -3795,7 +3812,7 @@ mod tests {
     /// is plaintext in the policy's sense, or `None` on a host with no such
     /// interface.
     fn non_loopback_local_address() -> Option<std::net::IpAddr> {
-        crate::handlers::gateway::local_interface_addresses()
+        swage_provider::own_addresses::interface_addresses()
             .ok()?
             .into_iter()
             .find(|address| matches!(address, std::net::IpAddr::V4(v4) if !v4.is_loopback()))
@@ -5022,12 +5039,13 @@ mod tests {
         );
     }
 
-    /// Every tool the orientation's preferences name is a tool of this
-    /// gateway — registered by the built-in dispatcher, or a built-in name a
-    /// host registers when its runtime is present — so a renamed tool fails
-    /// here rather than silently losing its sentence.
+    /// Every tool the orientation's preferences and its missing-workspace
+    /// guidance name is a tool of this gateway — registered by the built-in
+    /// dispatcher, or a built-in name a host registers when its runtime is
+    /// present — so a renamed tool fails here rather than silently losing its
+    /// sentence.
     #[tokio::test]
-    async fn orientation_preferences_name_only_the_gateways_tools() {
+    async fn orientation_guidance_names_only_the_gateways_tools() {
         let storage =
             Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
         let dispatcher = build_tool_dispatcher(
@@ -5036,7 +5054,9 @@ mod tests {
         );
         let registry = dispatcher.registry();
 
-        for tool in swage_context::orientation::tools_named_in_preferences() {
+        for tool in swage_context::orientation::tools_named_in_preferences()
+            .chain([swage_context::orientation::WORKSPACE_RELINK_TOOL])
+        {
             assert!(
                 registry.get(tool).is_some() || registry.is_protected(tool),
                 "the orientation names `{tool}`, which is no tool of this gateway",
@@ -5086,6 +5106,7 @@ mod tests {
         let text = swage_context::orientation::OrientationElement::new(
             swage_context::orientation::SessionEnvironment {
                 workspaces: vec![],
+                missing_workspaces: vec![],
                 topic_name: String::new(),
                 topic_description: String::new(),
                 tool_root: swage_context::orientation::ToolRoot::ManagedScratch(

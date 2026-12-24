@@ -112,6 +112,9 @@ const wsClient = {
   disconnect: vi.fn(),
   onEvent: vi.fn(),
   onStatusChange: vi.fn(),
+  hasWaitingFrames: vi.fn(() => false),
+  onWaitingOver: vi.fn(),
+  takeBackMessages: vi.fn(),
 } satisfies WebSocketClient;
 
 // The shell's host-sandbox notice reads its own route; these tests count
@@ -122,8 +125,11 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   getPermissionPreset: vi.fn(async () => ({ status: "current", preset: "workspace" })),
   listReplyControls: vi.fn(async () => ({ controls: [] })),
 }));
+// Most journeys drive the page through the stand-in above. One about the
+// connection itself puts the real client here, over the mock socket.
+let socketClient: () => WebSocketClient = () => wsClient;
 vi.mock("../api/websocket", () => ({
-  createWebSocketClient: () => wsClient,
+  createWebSocketClient: () => socketClient(),
 }));
 
 vi.mock("../api/topics", () => ({
@@ -690,6 +696,140 @@ describe("ambient channel control path", () => {
     expect(button("Send", sessionRegion)).not.toBeUndefined();
   });
 
+  describe("a message that waits for its connection, on the real socket client", () => {
+    const conversationSockets = (id: string) =>
+      MockWebSocket.instances.filter((socket) => socket.url.includes(`/api/conversations/${id}/ws`));
+    const messagesSentTo = (id: string) => conversationSockets(id)
+      .flatMap((socket) => socket.sentMessages.map((frame) => JSON.parse(frame)))
+      .filter((frame) => frame.type === "send_message")
+      .map((frame) => frame.content);
+    const refuse = (socket: MockWebSocket) => {
+      socket.simulateOpen();
+      socket.simulateMessage({ type: "error", code: "already_connected", message: "Already owned" });
+    };
+    const leaveAndReturn = async () => {
+      selectSession("Ledger migration");
+      await vi.waitFor(() => expect(document.body.textContent).toContain("History of conv-2"));
+      selectSession("Release checklist review");
+      await vi.waitFor(() => expect(sessionRow("Release checklist review")?.getAttribute("aria-current")).toBe("true"));
+    };
+
+    beforeEach(async () => {
+      const actual = await vi.importActual<typeof import("../api/websocket")>("../api/websocket");
+      socketClient = () => actual.createWebSocketClient({ wsBaseUrl: "ws://fixture" });
+    });
+    afterEach(() => { socketClient = () => wsClient; });
+
+    /** Refused twice running, the second a second after the first: the banner shows, with Reconnect. */
+    async function mountUnderAnotherTabsHold(): Promise<void> {
+      await mountAppOnConversation();
+      refuse(conversationSockets("conv-1")[0]);
+      await vi.waitFor(() => expect(conversationSockets("conv-1")).toHaveLength(2), { timeout: 3_000 });
+      refuse(conversationSockets("conv-1")[1]);
+      await vi.waitFor(() => expect(button("Reconnect")).toBeDefined());
+    }
+
+    it.each([
+      ["pressing Reconnect", async () => flushSync(() => button("Reconnect")!.click())],
+      ["opening another session and coming back", leaveAndReturn],
+    ])("sends it once after %s under the other-tab banner", async (_, act) => {
+      await mountUnderAnotherTabsHold();
+      await sendDraft();
+      // The gateway is still asking the holder, which has gone quiet.
+      expect(conversationSockets("conv-1")).toHaveLength(3);
+
+      await act();
+      conversationSockets("conv-1").at(-1)!.simulateAttached();
+      await tick();
+
+      expect(messagesSentTo("conv-1")).toEqual(["First message"]);
+      expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("");
+      expect(document.body.textContent).not.toContain("The request failed");
+      expect(document.body.textContent).not.toContain("Provider settings");
+      expect(document.body.textContent).not.toContain("no record of this message");
+    });
+
+    it("gives it back with the reason when Reconnect finds the other tab still there", async () => {
+      await mountUnderAnotherTabsHold();
+      await sendDraft();
+      flushSync(() => button("Reconnect")!.click());
+
+      refuse(conversationSockets("conv-1").at(-1)!);
+      const dialled = conversationSockets("conv-1").length;
+      await vi.waitFor(() => expect(conversationSockets("conv-1")).toHaveLength(dialled + 1), { timeout: 3_000 });
+      refuse(conversationSockets("conv-1").at(-1)!);
+
+      await vi.waitFor(() => expect(document.body.textContent)
+        .toContain("Your message was not sent, because this conversation is open in another tab."));
+      expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("First message");
+      expect(messagesSentTo("conv-1")).toEqual([]);
+      expect(document.body.textContent).not.toContain("The request failed");
+    });
+
+    it.each([
+      ["comes back before the connection is made", true],
+      ["stays away", false],
+    ])("sends a message behind a turn already running once, when the person opens another session and %s", async (_, returns) => {
+      // The reply is being written when the conversation is opened: the
+      // page knows the turn from the record alone.
+      vi.mocked(getConversation).mockImplementation(async (id: string) => id !== "conv-1" ? detail(id) : {
+        ...detail(id),
+        messages: [{
+          id: "request-1", role: "user" as const, content: "History of conv-1", thread_id: "root-1",
+          turn_id: "turn-1", timestamp: "2026-08-29T10:00:01Z", turn_state: "processing" as const,
+        }],
+      });
+      onTestFinished(() => { vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id)); });
+      await mountAppOnConversation();
+      await tick();
+      fillDraft("Follow up");
+      flushSync(() => document.querySelector<HTMLTextAreaElement>(composer)!
+        .dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      await tick();
+      expect(document.querySelector('[aria-label="Waiting message"]')?.textContent).toContain("Follow up");
+      expect(messagesSentTo("conv-1")).toEqual([]);
+
+      selectSession("Ledger migration");
+      await vi.waitFor(() => expect(document.body.textContent).toContain("History of conv-2"));
+      if (returns) {
+        selectSession("Release checklist review");
+        await vi.waitFor(() => expect(sessionRow("Release checklist review")?.getAttribute("aria-current")).toBe("true"));
+      }
+      // The one dial still stands, and is admitted now.
+      expect(conversationSockets("conv-1")).toHaveLength(1);
+      conversationSockets("conv-1")[0].simulateAttached();
+      await tick();
+
+      expect(messagesSentTo("conv-1")).toEqual(["Follow up"]);
+      expect(conversationSockets("conv-1")[0].readyState)
+        .toBe(returns ? MockWebSocket.OPEN : MockWebSocket.CLOSED);
+    });
+  });
+
+  it("gives back a message another tab's hold kept from being sent, and calls no part of the session unread", async () => {
+    await mountAppOnConversation();
+    const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+    const receive = wsClient.onEvent.mock.lastCall![0];
+    setStatus("reconnecting");
+    await sendDraft();
+    const sent = wsClient.send.mock.lastCall![0];
+    const reason = "Your message was not sent, because this conversation is open in another tab.";
+
+    const reads = vi.mocked(getConversation).mock.calls.length;
+
+    receive({ type: "message_refused", client_id: sent.client_id, code: "not_connected", message: reason });
+    setStatus("error", "This conversation is open in another tab.");
+    await vi.waitFor(() => expect(document.body.textContent).toContain(reason));
+    // A read for the ending of a turn would say so only once it came back.
+    await new Promise((resolve) => setTimeout(resolve));
+
+    // No turn began, so there is no record of one to read.
+    expect(getConversation).toHaveBeenCalledTimes(reads);
+    expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("First message");
+    expect(document.body.textContent).not.toContain("Some of this session could not be read");
+    expect(document.body.textContent).not.toContain("Provider settings");
+  });
+
   it.each(["socket announcement", "queue read", "transcript read", "delivery failure"])(
     "updates a waiting message from a %s while a reply is live",
     async (source) => {
@@ -717,11 +857,15 @@ describe("ambient channel control path", () => {
       expect(waiting()?.querySelector("header .margin-note")?.textContent).toBe("sending");
 
       if (source === "delivery failure") {
-        const message = "Not connected to the conversation — the message was not sent.";
-        receive({ type: "error", code: "not_connected", message, deliveryClientId: followUp.client_id });
+        // The page could not send it: it comes back to the composer with
+        // the reason, and the reply being written is left alone.
+        const message = "Your message was not sent, because this page could not connect to the gateway.";
+        receive({ type: "message_refused", client_id: followUp.client_id, code: "not_connected", message });
         receive({ type: "token", content: " Still answering." });
         await tick();
-        expect(waiting()?.textContent).toContain(message);
+        expect(waiting()).toBeNull();
+        expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("A follow-up");
+        expect(document.body.textContent).toContain(message);
         expect(document.querySelector('[aria-label="Assistant message"]')?.textContent).toContain("Still answering.");
         expect(document.body.textContent).not.toContain("Provider settings");
         return;

@@ -30,11 +30,13 @@ pub(super) const DESCRIPTION: &str = "List the installed plugins, install a plug
      value from then on; `revoke_secret` takes the grant away. You may grant only a \
      managed secret owned by \"agent\", which is one an agent stored with `secret`, until \
      the person gives it a value themselves: from then it is theirs. Any other is the \
-     person's to grant on the Plugins page. The secret must also be active, and scoped \
-     `global` or to this plugin. A grant belongs to one revision of the plugin: both actions \
-     name the `revision` that `list` gives and are refused for any other, and a new revision \
-     starts with nothing granted. Each returns the plugin as `list` shows it, after the \
-     change.\n\n\
+     person's to grant on the Plugins page. A grant an agent made ends when the person gives \
+     the secret a value of their own, so a `granted_secret_id` that has become null may mean \
+     that, and the secret is then the person's to grant again. The secret you grant must also \
+     be active, and scoped `global` or to this plugin. A grant belongs to one revision of the \
+     plugin: both actions name the `revision` that `list` gives and are refused for any other, \
+     and a new revision starts with nothing granted. Each returns the plugin as `list` shows \
+     it, after the change.\n\n\
      It applies when the person asks to install, add, enable, switch on, disable, switch \
      off or remove a plugin, to give a plugin a credential it needs or take one away, or \
      asks which plugins are installed or where one attaches. A plugin's own \
@@ -124,12 +126,12 @@ pub(super) fn parameters() -> Value {
             "scope": {
                 "type": "string",
                 "enum": ["topic", "install", "none"],
-                "description": "Where the change applies. topic: one topic, this conversation's unless topic_id names another. install: the whole install, every topic that has not switched the plugin off. none, for install only: install without enabling; a plugin installed for the first time is then enabled nowhere, and a new revision serves where the plugin is enabled already. Omitted: this conversation's topic, or the whole install when the conversation has no topic."
+                "description": "Where the change applies. topic: one topic, this conversation's unless topic_id names another. install: the whole install, every topic that has not switched the plugin off. none, for install only: install without enabling; a plugin installed for the first time is then enabled nowhere, and a new revision serves where the plugin is enabled already. Omitted: the topic topic_id names; without topic_id, this conversation's topic, or the whole install when the conversation has no topic."
             },
             "topic_id": {
                 "type": "string",
                 "format": "uuid",
-                "description": "With scope topic, the ID of the topic to change, from the topic list. Omitted: this conversation's topic."
+                "description": "The ID of the topic to change, from the topic list. Given without scope, it means scope topic; with scope install or none it is refused. Omitted with scope topic: this conversation's topic."
             }
         },
         "required": ["action"],

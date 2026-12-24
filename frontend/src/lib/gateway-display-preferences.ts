@@ -41,6 +41,14 @@ function revisionsApart(a: SettingsRevision | null, b: SettingsRevision | null):
   return a.number - b.number;
 }
 
+/** The choices made on each page that the gateway has not answered yet, oldest first. */
+const unansweredByPage = new WeakMap<Window, Set<Partial<DisplayPreferences>>>();
+
+/** `preferences` with the choices made on this page and still on their way to the gateway. */
+function withUnanswered(preferences: DisplayPreferences, page: Window): DisplayPreferences {
+  return Object.assign({ ...preferences }, ...(unansweredByPage.get(page) ?? []));
+}
+
 /**
  * The latest choices each page has taken or seen stored. Another tab can
  * overwrite the store at any moment, so a page knows what it took apart from
@@ -82,12 +90,13 @@ function takeAnswer(answer: SettingsResponse, asked: SettingsRevision | null, pa
   const held = settleHeld(page);
   const apart = revisionsApart(answer.revision, held.revision);
   if (apart === null && revisionsApart(held.revision, asked) !== 0) return false;
-  let drawn = held.preferences;
+  const own = held.own ?? held.preferences;
+  let drawn = withUnanswered(held.preferences, page);
   if (apart === null || apart >= 0) {
-    drawn = withGatewayChoices(held.preferences, answer.display);
+    drawn = withUnanswered(withGatewayChoices(own, answer.display), page);
     // Storing what is stored already would have every other tab draw again.
     if (apart !== 0 || JSON.stringify(drawn) !== JSON.stringify(held.preferences)) {
-      hold({ preferences: drawn, revision: answer.revision }, page);
+      hold({ preferences: drawn, own, revision: answer.revision }, page);
     }
   }
   announceDisplayPreferences(drawn, page);
@@ -117,29 +126,52 @@ async function readGatewayChoices(
   }
 }
 
+/** Each page's last save, settled once the gateway has answered it. */
+const lastSaveByPage = new WeakMap<Window, Promise<void>>();
+
 /**
  * Draw `change` in this browser at once, then have the gateway hold the
  * choices it names, so that every browser the person uses follows. Only
  * those choices are sent: a tab drawing an older choice the gateway since
- * changed leaves it as it is. Rejects with the gateway's reason where it
- * could not hold them.
+ * changed leaves it as it is. A page sends one save at a time, in the order
+ * they were made, so the gateway ends on the last. Rejects with the
+ * gateway's reason where it could not hold them.
  */
 export async function saveDisplayPreferences(
   change: Partial<DisplayPreferences>,
   page: Window = window,
 ): Promise<void> {
-  const { preferences, revision: asked } = settleHeld(page);
-  const changed = { ...preferences, ...change };
-  hold({ preferences: changed, revision: asked }, page);
-  announceDisplayPreferences(changed, page);
+  const { preferences, own = preferences, revision } = settleHeld(page);
+  const choice = { ...change };
+  const unanswered = unansweredByPage.get(page) ?? new Set();
+  unansweredByPage.set(page, unanswered.add(choice));
+  const drawn = withUnanswered(preferences, page);
+  hold({ preferences: drawn, own: { ...own, ...choice }, revision }, page);
+  announceDisplayPreferences(drawn, page);
+
+  const before = lastSaveByPage.get(page);
+  const save = before ? before.then(() => sendChoice(choice, page)) : sendChoice(choice, page);
+  const settled = save.catch(() => {});
+  lastSaveByPage.set(page, settled);
+  try {
+    await save;
+  } finally {
+    if (lastSaveByPage.get(page) === settled) lastSaveByPage.delete(page);
+  }
+}
+
+async function sendChoice(choice: Partial<DisplayPreferences>, page: Window): Promise<void> {
+  const asked = settleHeld(page).revision;
   let answer: SettingsResponse;
   try {
-    answer = await changeSettings({ change: { display: { ...change } } });
+    answer = await changeSettings({ change: { display: { ...choice } } });
   } catch (error) {
     // A save can fail after the gateway took the change, or lose its answer.
     // Settings the gateway has not changed since leave the choice drawn here.
     void readGatewayChoices(page, (read) => revisionsApart(read.revision, settleHeld(page).revision) !== 0);
     throw error;
+  } finally {
+    unansweredByPage.get(page)?.delete(choice);
   }
   // Taking the answer keeps a read sent before the change from undoing it.
   if (!takeAnswer(answer, asked, page)) await readGatewayChoices(page, () => true);
@@ -170,7 +202,7 @@ export function followGatewayDisplayPreferences(
     const before = heldByPage.get(page)?.revision ?? null;
     const heard = event.newValue ? parseStoredDisplayPreferences(event.newValue, page) : undefined;
     const held = settleHeld(page, heard);
-    announceDisplayPreferences(held.preferences, page);
+    announceDisplayPreferences(withUnanswered(held.preferences, page), page);
     // Which of two runs' choices is later only the gateway can say.
     const unplaced = [before, heard?.revision ?? null]
       .some((revision) => revision !== null && revisionsApart(revision, held.revision) === null);
