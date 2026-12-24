@@ -34,8 +34,8 @@
 //!
 //! ## Graceful Shutdown
 //!
-//! [`shutdown::graceful_shutdown`] waits for SIGTERM or SIGINT. Once either
-//! resolves, axum drains in-flight connections and
+//! SIGTERM, SIGINT, or a stop or restart asked for over the API ends serving.
+//! axum then drains in-flight connections and
 //! [`shutdown::shutdown_active_turns`] cancels any remaining agent turns.
 //! [`shutdown::recover_orphaned_turns`] runs at startup to mark turns left
 //! in `Processing` state by a previous unclean exit as `Interrupted`.
