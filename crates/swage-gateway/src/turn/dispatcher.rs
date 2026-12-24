@@ -1688,6 +1688,18 @@ pub(crate) async fn build_gateway_dispatcher(
         &registry,
         &state.tool_names(),
     );
+    // What the turn may use, for everything here that opens something to it.
+    let access = Arc::new(TurnAccess {
+        state: state.clone(),
+        config: config.clone(),
+        agent_config: agent_config.clone(),
+        session_metadata: session_metadata.cloned(),
+        topic_id,
+        active_workspace_attachment_id,
+        session_id,
+        handed_on: None,
+        taken: Default::default(),
+    });
     // Where the person has put sandboxed commands behind the recording
     // proxy, what they may reach and the record of it: the listed hosts,
     // then the judge, every attempt an audit event of this session and
@@ -1703,6 +1715,7 @@ pub(crate) async fn build_gateway_dispatcher(
             turn_id,
             &agent_config.agent_id,
             state.gateway_port,
+            Arc::clone(&access),
         )
     });
     let credentials = crate::git_credential::CredentialServer::start(
@@ -1711,18 +1724,6 @@ pub(crate) async fn build_gateway_dispatcher(
         turn_id,
         Some(agent_config.working_directory.clone()),
     )?;
-    // What the turn may use, for everything here that opens something to it.
-    let access = Arc::new(TurnAccess {
-        state: state.clone(),
-        config: config.clone(),
-        agent_config: agent_config.clone(),
-        session_metadata: session_metadata.cloned(),
-        topic_id,
-        active_workspace_attachment_id,
-        session_id,
-        handed_on: None,
-        taken: Default::default(),
-    });
     // The turn's sandbox, and the policy its commands run under: derived
     // from the record here and again whenever the record's grants change,
     // so each tool call runs under the policy a turn starting at that call
@@ -1757,13 +1758,6 @@ pub(crate) async fn build_gateway_dispatcher(
         }
         _ => crate::tool_executor::PythonBoundary::Host,
     };
-    // A process started on the session's behalf — a plugin's brokered
-    // process — runs where the turn's commands run: inside the same sandbox
-    // policy under bubblewrap, plainly where the turn itself has no
-    // boundary (declared, disabled, or the permitted fallback), and through
-    // the same recording proxy where they reach the network by it. It is placed
-    // under the policy this build derived, and a later change does not
-    // reach it.
     let policy = turn_sandbox.policy().await?;
     let ssh = if turn_sandbox.runs_tools() && calls_sandboxed(&isolation, device.as_ref()) {
         policy
@@ -1772,21 +1766,6 @@ pub(crate) async fn build_gateway_dispatcher(
     } else {
         None
     };
-    let process_placement = Arc::new(match (turn_sandbox.backend(), policy) {
-        (SandboxBackend::Bubblewrap, Some(policy)) => {
-            crate::plugin::process::ProcessPlacement::sandboxed(
-                policy.reach().clone(),
-                egress.clone(),
-            )
-        }
-        (SandboxBackend::Fallback, Some(policy)) => {
-            crate::plugin::process::ProcessPlacement::fallback(
-                policy.reach().clone(),
-                egress.clone(),
-            )
-        }
-        _ => crate::plugin::process::ProcessPlacement::plain(),
-    });
     let sandbox: Option<Arc<dyn Sandbox>> = turn_sandbox
         .runs_tools()
         .then(|| Arc::clone(&turn_sandbox) as Arc<dyn Sandbox>);
@@ -1821,7 +1800,6 @@ pub(crate) async fn build_gateway_dispatcher(
         call_hook,
         advertisement_filter: build_gateway_advertisement_filter(device.as_ref(), agent_config),
         device,
-        process_placement,
         turn_sandbox,
         inner_strategy,
         python_boundary,
@@ -1958,7 +1936,6 @@ struct DispatcherEnvironment {
     device: Option<crate::device::RegisteredDevice>,
     call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
     advertisement_filter: Option<Arc<GatewayToolAdvertisementFilter>>,
-    process_placement: Arc<crate::plugin::process::ProcessPlacement>,
     turn_sandbox: Arc<TurnSandbox>,
     inner_strategy: Option<Arc<dyn swage_tool::dispatch::ToolExecutionStrategy>>,
     python_boundary: crate::tool_executor::PythonBoundary,
@@ -2080,18 +2057,13 @@ impl DispatcherEnvironment {
         // so they meet the `tool_call` hooks the model's own calls meet. A
         // program a plugin's call runs does not: like the plugin's other
         // calls, a hook served by the plugin's own isolate would wait on it.
-        let session_dispatcher = Arc::new(
-            session_dispatcher_base.with_execution_strategy(Arc::new(
-                strategy()
-                    .with_process_placement(Arc::clone(&self.process_placement))
-                    .with_python_execution(python_execution(None)),
-            )),
-        );
+        let session_dispatcher = Arc::new(session_dispatcher_base.with_execution_strategy(
+            Arc::new(strategy().with_python_execution(python_execution(None))),
+        ));
         Ok(dispatcher.with_execution_strategy(Arc::new(
             strategy()
                 .with_python_execution(python_execution(call_hook))
-                .with_session_dispatcher(session_dispatcher)
-                .with_process_placement(Arc::clone(&self.process_placement)),
+                .with_session_dispatcher(session_dispatcher),
         )))
     }
 }
@@ -3268,20 +3240,13 @@ mod tests {
                 return;
             }
             let mut result = refused.clone();
-            crate::tool::sandbox_refusal::explain(
+            let kept = crate::tool::sandbox_refusal::explain(
                 &serde_json::json!({ "command": "docker ps" }),
                 &mut result,
                 &sandbox,
             )
             .await;
-            assert_eq!(
-                result
-                    .get(crate::tool::sandbox_refusal::REFUSALS_FIELD)
-                    .and_then(|said| said.as_str())
-                    .is_some_and(|said| said.contains(&socket.display().to_string())),
-                explained,
-                "{result}"
-            );
+            assert_eq!(kept.contains(&socket), explained, "{kept:?}");
         }
     }
 

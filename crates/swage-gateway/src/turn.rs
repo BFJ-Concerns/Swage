@@ -77,7 +77,7 @@ pub(crate) mod turn_release;
 mod workspace;
 pub(crate) use workspace::expand_require_approval_entries;
 
-pub(crate) use access::{NamingCall, TurnAccess};
+pub(crate) use access::{NamingCall, RecordedCall, TurnAccess, answered, home_folder};
 pub(crate) use configuration::*;
 pub(crate) use context::*;
 use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};

@@ -702,15 +702,11 @@ impl ReplyAction {
                         Reach::AllowAndRecord(root, subject) => {
                             let recorded = crate::question::record_unanswered_reach(
                                 state.storage.as_ref(),
-                                crate::question::UnansweredReach {
-                                    session_id: Some(self.place.session_id),
-                                    owner: QuestionOwner::ReplyAction(self.reference),
-                                    tool: &name,
-                                    parent_call_id,
-                                    subject: &subject,
-                                    reached: format!("{access} {path}"),
-                                    policy: &policy.session,
-                                },
+                                Some(self.place.session_id),
+                                QuestionOwner::ReplyAction(self.reference),
+                                (&name, parent_call_id),
+                                &subject,
+                                policy.session.preset,
                             )
                             .await;
                             if !recorded {

@@ -1054,7 +1054,8 @@ impl BrowserTurn {
         receipt: &mut BrowserActionReceipt,
     ) -> Result<BrowserObservation, ToolError> {
         let parsed = parse_browser_url(url)?;
-        self.ensure_navigation_is_allowed(&parsed).await?;
+        self.ensure_navigation_is_allowed(&parsed, matches!(sites, SiteDecisions::Ask { .. }))
+            .await?;
 
         let (process, reservation) = {
             let mut state = self.host.lifecycle.lock().await;
@@ -1930,18 +1931,24 @@ impl BrowserTurn {
         self.host.install_site_decisions(&self.session_id, sites)
     }
 
-    async fn ensure_navigation_is_allowed(&self, url: &Url) -> Result<(), ToolError> {
+    /// `decided` says that the page's sites are each decided for a run as
+    /// they are opened. One a run has is opened wherever it leads, but for
+    /// the gateway itself.
+    async fn ensure_navigation_is_allowed(
+        &self,
+        url: &Url,
+        decided: bool,
+    ) -> Result<(), ToolError> {
         if let Some(message) = self.host.own_port.refusal(url).await {
             return Err(ToolError::ExecutionFailed {
                 name: "browser_navigate".into(),
                 message,
             });
         }
-        if let Some(host) = url.host_str()
-            && self
-                .allow_hosts
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(host))
+        if decided
+            || url
+                .host_str()
+                .is_some_and(|host| self.host_configured(host))
         {
             return Ok(());
         }
@@ -2563,7 +2570,7 @@ impl Hop {
         {
             None | Some(SiteAuthority::Open) => HopAuthority::Check,
             Some(SiteAuthority::Decided { hosts, .. }) if hosts.contains(&host) => {
-                HopAuthority::Check
+                return None;
             }
             Some(SiteAuthority::Decided {
                 asker: Some(asker),
@@ -2614,6 +2621,7 @@ impl Hop {
                         {
                             hosts.insert(host.clone());
                         }
+                        return None;
                     }
                     Some(SiteAnswer::Refused(reason)) => {
                         return stopped(SiteRefusal::Rejected(reason));

@@ -366,12 +366,12 @@ impl HostedTurn {
                 .question_timer(subject.kind(), hook_timeout.or(gate_timeout), gate_policy);
         let outcome = self
             .agent
-            .handle_approval_gate(
+            .ask_about_call(
                 &self.execution,
-                subject,
-                Some(tool),
-                Some(arguments),
                 None,
+                subject,
+                &tool,
+                &arguments,
                 prompt,
                 hook_context,
                 timer,

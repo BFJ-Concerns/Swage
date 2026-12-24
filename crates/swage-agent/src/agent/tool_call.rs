@@ -167,12 +167,12 @@ impl Agent {
                             use crate::approval::ApprovalGateOutcome;
                             let timer = self.question_timer(subject.kind(), timeout, None);
                             match self
-                                .handle_approval_gate(
+                                .ask_about_call(
                                     execution,
+                                    Some(&call.call_id),
                                     subject,
-                                    Some(call.name.clone()),
-                                    Some(call.arguments.clone()),
-                                    None,
+                                    &call.name,
+                                    &call.arguments,
                                     prompt,
                                     context,
                                     timer,

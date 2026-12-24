@@ -61,7 +61,8 @@ impl Tool for FileWriteTool {
                 "content": {
                     "type": "string",
                     "description": "The text to write, exactly as the file should hold it."
-                }
+                },
+                (swage_tool::run_access::NEEDS): swage_tool::run_access::needs_schema()
             },
             "required": ["path", "content"]
         })

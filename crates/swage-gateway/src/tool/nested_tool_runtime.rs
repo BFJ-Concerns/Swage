@@ -805,8 +805,9 @@ impl NestedToolRuntime {
                                 &gateway_ctx,
                             )
                             .await;
-                        (&gateway_ctx as &dyn ToolContext)
-                            .ask(ToolQuestion {
+                        ask(
+                            &gateway_ctx,
+                            ToolQuestion {
                                 subject,
                                 tool_name: gated_name.clone(),
                                 arguments: gated_arguments.clone(),
@@ -814,9 +815,10 @@ impl NestedToolRuntime {
                                 context: None,
                                 timeout_secs,
                                 timeout_policy,
-                            })
-                            .await
-                            .map_err(swage_core::ToolError::before_execution)?;
+                            },
+                        )
+                        .await
+                        .map_err(swage_core::ToolError::before_execution)?;
                     }
                     action = (gated_name, gated_arguments);
                     reviewed = true;
@@ -939,15 +941,11 @@ impl NestedToolRuntime {
             Reach::AllowAndRecord((), subject) => {
                 let recorded = crate::question::record_unanswered_reach(
                     self.storage.as_ref(),
-                    crate::question::UnansweredReach {
-                        session_id: Uuid::parse_str(ctx.session_id()).ok(),
-                        owner: swage_protocol::client::question::QuestionOwner::Turn(self.turn_id),
-                        tool: tool_name,
-                        parent_call_id: Some(&self.parent_call_id),
-                        subject: &subject,
-                        reached: format!("{access} {path}"),
-                        policy: &policy.session,
-                    },
+                    Uuid::parse_str(ctx.session_id()).ok(),
+                    swage_protocol::client::question::QuestionOwner::Turn(self.turn_id),
+                    (tool_name, Some(&self.parent_call_id)),
+                    &subject,
+                    policy.session.preset,
                 )
                 .await;
                 Ok(recorded.then(|| std::path::PathBuf::from(path)))
@@ -959,8 +957,9 @@ impl NestedToolRuntime {
                     }
                     None => format!("Approval required to {access} location: {path}"),
                 };
-                (gateway_ctx as &dyn ToolContext)
-                    .ask(ToolQuestion {
+                ask(
+                    gateway_ctx,
+                    ToolQuestion {
                         subject,
                         tool_name: tool_name.to_string(),
                         arguments: arguments.clone(),
@@ -968,12 +967,25 @@ impl NestedToolRuntime {
                         context: None,
                         timeout_secs,
                         timeout_policy,
-                    })
-                    .await?;
+                    },
+                )
+                .await?;
                 Ok(Some(std::path::PathBuf::from(path)))
             }
             Reach::Granted(()) | Reach::Refuse(_) => Ok(None),
         }
+    }
+}
+
+/// Put a question about a nested call to the person through the running call,
+/// recorded where a turn says what it may use.
+async fn ask(
+    ctx: &crate::tool_executor::GatewayToolContext,
+    question: ToolQuestion,
+) -> Result<(), swage_core::ToolError> {
+    match &ctx.access {
+        Some(access) => access.ask_about_call(question, ctx).await,
+        None => (ctx as &dyn ToolContext).ask(question).await.map(drop),
     }
 }
 

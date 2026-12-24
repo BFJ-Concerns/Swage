@@ -109,6 +109,26 @@ pub trait ToolExecutionStrategy: Send + Sync {
         tool.approval_note(params, ctx).await
     }
 
+    /// Have `tool` for this call of it, which the grants gave `refusal` for:
+    /// `Ok` where the turn now has it. `reviewed` says that the call goes on
+    /// to a question of its own.
+    async fn have_tool(
+        &self,
+        _tool: &dyn Tool,
+        _params: &Value,
+        _ctx: &dyn ToolContext,
+        _reviewed: bool,
+        refusal: ToolError,
+    ) -> Result<(), ToolError> {
+        Err(refusal)
+    }
+
+    /// The tools the turn has beside its grants, for the model to be offered
+    /// from now on.
+    fn tools_taken(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Execute the tool with the given parameters and context.
     async fn execute(
         &self,
@@ -544,7 +564,14 @@ impl ToolDispatcher {
     }
 
     fn offered_tool(&self, tool_name: &str) -> Option<Arc<dyn crate::tool::Tool>> {
-        check_permission(&self.permissions, tool_name).ok()?;
+        if check_permission(&self.permissions, tool_name).is_err()
+            && !self
+                .execution_strategy
+                .as_ref()
+                .is_some_and(|strategy| strategy.tools_taken().iter().any(|t| t == tool_name))
+        {
+            return None;
+        }
         let tool = self.registry.get(tool_name)?;
         self.advertisement_filter
             .as_ref()
@@ -624,12 +651,27 @@ impl ToolDispatcher {
         // The agent loop owns the approval lifecycle — suspending the turn,
         // creating the approval request record, and re-dispatching once the
         // human approves. PermissionDenied short-circuits via the ? operator.
-        match review_call(
-            &self.permissions,
-            self.call_policy.as_ref(),
-            tool.as_ref(),
-            &params,
-        )? {
+        let policy = self.call_policy.as_ref();
+        let review = match review_call(&self.permissions, policy, tool.as_ref(), &params) {
+            // Calling a tool names it, so a run that can take one it was not
+            // given has it now, and the call is reviewed as one of a tool it
+            // was given.
+            Err(refusal @ ToolError::PermissionDenied { .. }) => {
+                let Some(strategy) = &self.execution_strategy else {
+                    return Err(refusal);
+                };
+                let mut grants = self.permissions.clone();
+                grants.allow.push(tool_name.to_owned());
+                let review = review_call(&grants, policy, tool.as_ref(), &params);
+                let reviewed = matches!(review, Ok(PermissionCheckResult::RequiresApproval { .. }));
+                strategy
+                    .have_tool(tool.as_ref(), &params, ctx, reviewed, refusal)
+                    .await?;
+                review
+            }
+            review => review,
+        };
+        match review? {
             PermissionCheckResult::Allowed => {}
             PermissionCheckResult::RequiresApproval {
                 timeout_secs,

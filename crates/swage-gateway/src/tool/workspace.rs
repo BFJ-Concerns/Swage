@@ -448,8 +448,25 @@ pub fn resolve_context_path(
     ctx: &dyn ToolContext,
     requested: &str,
 ) -> Result<ResolvedToolPath, String> {
+    resolve_existing_path(ctx, requested, LocationAccess::Read)
+}
+
+/// As [`resolve_context_path`], for a file about to be changed: a folder the
+/// run took for reading alone does not reach it.
+pub(crate) fn resolve_context_path_to_change(
+    ctx: &dyn ToolContext,
+    requested: &str,
+) -> Result<ResolvedToolPath, String> {
+    resolve_existing_path(ctx, requested, LocationAccess::Write)
+}
+
+fn resolve_existing_path(
+    ctx: &dyn ToolContext,
+    requested: &str,
+    access: LocationAccess,
+) -> Result<ResolvedToolPath, String> {
     let working_directory = granted_root(ctx, ctx.working_directory())?;
-    let allowed_roots = context_roots(ctx)?;
+    let allowed_roots = context_roots(ctx, access)?;
 
     let candidate = if Path::new(requested).is_absolute() {
         PathBuf::from(requested)
@@ -460,7 +477,10 @@ pub fn resolve_context_path(
     let mut last_error = None;
     for root in allowed_roots {
         match validate_path(&root, &candidate) {
-            Ok(path) if !hidden_from(&root, &path, &private) => {
+            Ok(path)
+                if !hidden_from(&root, &path, &private)
+                    && !beyond_programs_files(ctx, &root, &path, access) =>
+            {
                 return Ok(ResolvedToolPath { root, path });
             }
             Ok(path) => {
@@ -478,8 +498,9 @@ pub fn resolve_new_context_path(
     ctx: &dyn ToolContext,
     requested: &str,
 ) -> Result<ResolvedToolPath, String> {
+    let access = LocationAccess::Write;
     let working_directory = granted_root(ctx, ctx.working_directory())?;
-    let allowed_roots = context_roots(ctx)?;
+    let allowed_roots = context_roots(ctx, access)?;
 
     let candidate = if Path::new(requested).is_absolute() {
         PathBuf::from(requested)
@@ -490,7 +511,10 @@ pub fn resolve_new_context_path(
     let mut last_error = None;
     for root in allowed_roots {
         match validate_new_path(&root, &candidate) {
-            Ok(path) if !hidden_from(&root, &path, &private) => {
+            Ok(path)
+                if !hidden_from(&root, &path, &private)
+                    && !beyond_programs_files(ctx, &root, &path, access) =>
+            {
                 return Ok(ResolvedToolPath { root, path });
             }
             Ok(path) => {
@@ -939,9 +963,45 @@ fn normalise_path(path: &Path) -> PathBuf {
     stack.iter().collect()
 }
 
-fn context_roots(ctx: &dyn ToolContext) -> Result<Vec<PathBuf>, String> {
+/// What the turn took or was allowed since it began, where the context is a
+/// gateway's.
+fn taken_places(ctx: &dyn ToolContext) -> &[(PathBuf, LocationAccess)] {
+    ctx.as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+        .map_or(&[], |gateway| gateway.taken_places.as_slice())
+}
+
+/// Whether `path` is one of the person's own files, and `root` the home
+/// folder the run was given: that opens what programs keep there
+/// (`run_access::programs_keep`), a file directly in it among them.
+fn beyond_programs_files(
+    ctx: &dyn ToolContext,
+    root: &Path,
+    path: &Path,
+    access: LocationAccess,
+) -> bool {
+    access == LocationAccess::Write
+        && !ctx.allowed_paths().iter().any(|allowed| allowed == root)
+        && ctx.working_directory() != root
+        && crate::turn::home_folder().is_some_and(|home| {
+            root == home
+                && path.parent() != Some(root)
+                && !swage_tool::run_access::programs_keep(&home, path)
+        })
+}
+
+/// The path `path` comes to where the end of it does not exist yet.
+pub(crate) fn resolve_missing(path: &Path) -> Option<PathBuf> {
+    resolve_existing_prefix(&normalise_path(path), &path.to_string_lossy()).ok()
+}
+
+fn context_roots(ctx: &dyn ToolContext, access: LocationAccess) -> Result<Vec<PathBuf>, String> {
     let mut roots = vec![granted_root(ctx, ctx.working_directory())?];
-    for path in ctx.allowed_paths() {
+    let taken = taken_places(ctx)
+        .iter()
+        .filter(|(_, taken)| taken.includes(access))
+        .map(|(path, _)| path);
+    for path in ctx.allowed_paths().iter().chain(taken) {
         if leads_away(ctx, path).is_some() {
             continue;
         }

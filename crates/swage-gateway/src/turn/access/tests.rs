@@ -83,6 +83,17 @@ async fn turn(
     preset: PermissionPreset,
     answer: Option<fn() -> Result<AnswerScope, QuestionError>>,
 ) -> Option<Turn> {
+    turn_with(preset, answer, None, |_| {}).await
+}
+
+/// As [`turn`], of a gateway serving `port`, with the configuration `adjust`
+/// leaves.
+async fn turn_with(
+    preset: PermissionPreset,
+    answer: Option<fn() -> Result<AnswerScope, QuestionError>>,
+    port: Option<u16>,
+    adjust: impl FnOnce(&mut swage_config::ResolvedConfig),
+) -> Option<Turn> {
     if let Err(problem) = swage_sandbox::probe_host() {
         eprintln!("not run: this machine has no sandbox: {problem}");
         return None;
@@ -102,6 +113,7 @@ async fn turn(
 
     let mut config = sandboxed_turn_config();
     config.permission_preset = preset;
+    adjust(&mut config);
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
     let session = storage
@@ -109,16 +121,26 @@ async fn turn(
         .await
         .unwrap();
     let shell = ShellTool::new(&config.runtime.tools, ShellEnvironment::Constructed);
-    let state = AppState::new_with_config_root(
+    let mut state = AppState::new_with_config_root(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         storage as Arc<dyn TopicStore>,
         Arc::new(MockProvider::new(Vec::new())),
         config.clone(),
-        ToolDispatcher::allow_all([Arc::new(shell) as Arc<dyn Tool>]),
+        ToolDispatcher::allow_all([
+            Arc::new(shell) as Arc<dyn Tool>,
+            Arc::new(crate::tool::file_write::FileWriteTool),
+            Arc::new(crate::tool::file_read::FileReadTool {
+                max_output_bytes: 10_000,
+            }),
+            Arc::new(crate::tool::url_fetch::UrlFetchTool::default()),
+        ]),
         None,
         data_root,
     )
     .with_test_sandbox();
+    if let Some(port) = port {
+        state.serve_on_port(port);
+    }
     let agent_config = AgentConfig::new("gateway").with_tool_root(
         &own,
         vec![own.clone()],
@@ -170,6 +192,23 @@ async fn turn(
 }
 
 impl Turn {
+    async fn call(&self, tool: &str, params: Value) -> Result<Value, ToolError> {
+        self.dispatcher
+            .dispatch(tool, params, &self.ctx, "gateway")
+            .await
+            .map(|output| output.result)
+    }
+
+    /// What was decided about what, in order.
+    async fn decisions(&self) -> Vec<(String, String)> {
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        self.decided()
+            .await
+            .iter()
+            .map(|event| (text(&event["resource"]), text(&event["decision"])))
+            .collect()
+    }
+
     /// Write `name` in `notes` with a shell command that names `needs`.
     async fn write(&self, name: &str, needs: Option<&[String]>) -> Result<Value, ToolError> {
         let mut params = json!({
@@ -230,7 +269,10 @@ async fn a_command_has_the_folder_it_names_with_nobody_asked() {
             "name_in": "needs",
         })
     );
-    assert!(turn.decided().await.is_empty(), "nothing was decided");
+    let decided = turn.decided().await;
+    assert_eq!(decided.len(), 1, "{decided:?}");
+    assert_eq!(decided[0]["resource"], json!(name));
+    assert_eq!(decided[0]["decision"], "refused");
 
     // Named as the refusal names it, it is open to that same command.
     let result = turn
@@ -249,10 +291,10 @@ async fn a_command_has_the_folder_it_names_with_nobody_asked() {
     assert_eq!(result["success"], true, "{result}");
     assert_eq!(turn.write("d", None).await.unwrap()["success"], true);
     let decided = turn.decided().await;
-    assert_eq!(decided.len(), 1, "{decided:?}");
-    assert_eq!(decided[0]["resource"], json!(name));
-    assert_eq!(decided[0]["decision"], "taken");
-    assert_eq!(decided[0]["call_id"], "call-1");
+    assert_eq!(decided.len(), 2, "{decided:?}");
+    assert_eq!(decided[1]["resource"], json!(name));
+    assert_eq!(decided[1]["decision"], "taken");
+    assert_eq!(decided[1]["call_id"], "call-1");
     turn.end().await;
 }
 
@@ -306,9 +348,10 @@ async fn a_strict_run_has_a_folder_it_names_only_on_the_persons_yes() {
     let person = allowed.ctx.person.clone().unwrap();
     assert_eq!(person.asked.lock().unwrap().len(), 1);
     let decided = allowed.decided().await;
-    assert_eq!(decided.len(), 1, "{decided:?}");
-    assert_eq!(decided[0]["decision"], "allowed");
-    assert_eq!(decided[0]["scope"], "once");
+    assert_eq!(decided.len(), 2, "{decided:?}");
+    assert_eq!(decided[0]["decision"], "asked");
+    assert_eq!(decided[1]["decision"], "allowed");
+    assert_eq!(decided[1]["scope"], "once");
     allowed.end().await;
 
     let alone = turn(PermissionPreset::Workspace, None).await.unwrap();
@@ -323,7 +366,8 @@ async fn a_strict_run_has_a_folder_it_names_only_on_the_persons_yes() {
         refusal["lacks"],
         json!([{ "name": name, "standing": "must_ask", "because": "nobody_to_ask" }])
     );
-    assert_eq!(alone.decided().await[0]["decision"], "refused");
+    let decided = alone.decided().await;
+    assert_eq!(decided.last().unwrap()["because"], "nobody_to_ask");
     alone.end().await;
 }
 
@@ -386,7 +430,7 @@ async fn a_folder_the_handing_run_lacked_is_not_open_for_writing() {
             handed_on,
             taken: Default::default(),
         };
-        let folder = access.folders().await.active_workspace.unwrap();
+        let folder = access.folders().await.0.active_workspace.unwrap();
         assert_eq!((folder.can_read, folder.can_write), (true, writes));
         let standing = access
             .now()
@@ -394,6 +438,291 @@ async fn a_folder_the_handing_run_lacked_is_not_open_for_writing() {
             .standing(&turn.notes_name().parse().unwrap());
         assert_eq!(standing == Standing::Has, writes, "{standing:?}");
     }
+}
+
+fn decided(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    expected
+        .iter()
+        .map(|(name, decision)| (name.to_string(), decision.to_string()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_tool_names_a_folder_to_write_in_and_reads_without_naming() {
+    let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
+        return;
+    };
+    let name = turn.notes_name();
+    let file = turn.notes.join("a");
+    let write = |needs: Value| json!({ "path": file, "content": "written", "needs": needs });
+
+    // A path alone may be a slip, so nothing is written and the refusal gives
+    // the name that opens it, as a command's does.
+    let refusal = Turn::refusal(turn.call("file_write", write(json!([]))).await.unwrap_err());
+    assert_eq!(
+        refusal["lacks"],
+        json!([{ "name": name, "standing": "can_take" }])
+    );
+    assert_eq!(refusal["name_in"], "needs");
+    assert!(!file.exists());
+
+    turn.call("file_write", write(json!([name]))).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "written");
+    // The command after it has the folder too.
+    assert_eq!(turn.write("b", None).await.unwrap()["success"], true);
+
+    // A folder not there yet is named as the file's own is.
+    let below = turn.notes.join("new/deep");
+    let name_below = format!("folder:{}", below.display());
+    let elsewhere = json!({ "path": below.join("c"), "content": "c", "needs": [name_below] });
+    turn.call("file_write", elsewhere).await.unwrap();
+    assert!(below.join("c").exists());
+
+    let beside = turn.notes.parent().unwrap().join(format!(
+        "{}-beside",
+        turn.notes.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::create_dir(&beside).unwrap();
+    std::fs::write(beside.join("d"), "to read").unwrap();
+    let read = turn
+        .call("file_read", json!({ "path": beside.join("d") }))
+        .await;
+    std::fs::remove_dir_all(&beside).unwrap();
+    assert!(read.unwrap().to_string().contains("to read"));
+    let read_name = format!("folder.read:{}", beside.display());
+    assert_eq!(
+        turn.decisions().await,
+        decided(&[(&name, "refused"), (&name, "taken"), (&read_name, "had")])
+    );
+    turn.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_strict_run_s_file_tools_ask_in_the_call() {
+    let once: fn() -> _ = || Ok(AnswerScope::Once);
+    let Some(turn) = turn(PermissionPreset::Workspace, Some(once)).await else {
+        return;
+    };
+    std::fs::write(turn.notes.join("a"), "to read").unwrap();
+    let read = json!({ "path": turn.notes.join("a") });
+    for _ in 0..2 {
+        let result = turn.call("file_read", read.clone()).await.unwrap();
+        assert!(result.to_string().contains("to read"));
+    }
+    // Reading was allowed, so writing is asked about by itself.
+    let write = json!({ "path": turn.notes.join("b"), "content": "b" });
+    turn.call("file_write", write).await.unwrap();
+    let (reading, writing) = (
+        format!("folder.read:{}", turn.notes.display()),
+        turn.notes_name(),
+    );
+    assert_eq!(
+        turn.decisions().await,
+        decided(&[
+            (&reading, "asked"),
+            (&reading, "allowed"),
+            (&writing, "asked"),
+            (&writing, "allowed"),
+        ])
+    );
+    turn.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_only_asks_about_the_list_has_the_machine_but_the_list() {
+    let Some(turn) = turn(PermissionPreset::UnrestrictedButAsks, None).await else {
+        return;
+    };
+    assert_eq!(turn.write("a", None).await.unwrap()["success"], true);
+    assert!(turn.notes.join("a").exists());
+    let write = json!({ "path": turn.notes.join("b"), "content": "b" });
+    turn.call("file_write", write).await.unwrap();
+
+    let private = turn.state.config_root.canonicalize().unwrap();
+    std::fs::write(private.join("kept"), "secret").unwrap();
+    let listed = json!({ "command": format!("ls -A '{}'; echo $$", private.display()) });
+    let result = turn.call("shell", listed).await.unwrap();
+    assert!(!result.to_string().contains("kept"), "{result}");
+    let result = turn
+        .call("file_read", json!({ "path": private.join("kept") }))
+        .await;
+    let refusal = Turn::refusal(result.unwrap_err());
+    assert_eq!(refusal["lacks"][0]["standing"], "must_ask");
+    // The person's own temporary folder is part of the machine.
+    let shared = tempfile::NamedTempFile::new().unwrap();
+    let seen = json!({ "command": format!("ls '{}'", shared.path().display()) });
+    assert_eq!(turn.call("shell", seen).await.unwrap()["success"], true);
+    turn.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_reaches_a_local_service_it_names() {
+    let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
+        return;
+    };
+    let socket = turn.notes.join("engine.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let connect = format!(
+        "python3 -c \"import socket; socket.socket(socket.AF_UNIX).connect('{}')\"",
+        socket.display()
+    );
+    let result = turn.call("shell", json!({ "command": connect })).await;
+    let result = result.unwrap();
+    if result["success"] == true {
+        // Neither the kernel nor the mounts here keep a socket from it.
+        return turn.end().await;
+    }
+    let name = format!("service:{}", socket.display());
+    let lacks = &result[REFUSED]["lacks"];
+    assert_eq!(
+        lacks,
+        &json!([{ "name": name, "standing": "can_take" }]),
+        "{result}"
+    );
+    let named = json!({ "command": connect, "needs": [name] });
+    let result = turn.call("shell", named).await.unwrap();
+    assert_eq!(result["success"], true, "{result}");
+    assert!(listener.accept().is_ok(), "the command connected");
+    assert_eq!(
+        turn.decisions().await,
+        decided(&[(&name, "refused"), (&name, "taken")])
+    );
+    turn.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_has_a_tool_by_calling_it_and_is_offered_it_from_then_on() {
+    let narrow = |config: &mut swage_config::ResolvedConfig| {
+        config.runtime.tools.permissions.allow = vec!["shell".into()];
+        config.runtime.tools.permissions.deny = vec!["url_*".into()];
+    };
+    let Some(turn) = turn_with(PermissionPreset::TakesWhatItNeeds, None, None, narrow).await else {
+        return;
+    };
+    assert!(!turn.dispatcher.offered_tools().contains("file_write"));
+    let write = json!({ "path": turn.own.join("a"), "content": "a" });
+    turn.call("file_write", write).await.unwrap();
+    assert!(turn.dispatcher.offered_tools().contains("file_write"));
+    // What the person ruled out is refused in the same form, and recorded.
+    let fetch = json!({ "url": "https://example.org/" });
+    let refusal = Turn::refusal(turn.call("url_fetch", fetch).await.unwrap_err());
+    assert_eq!(
+        refusal["lacks"],
+        json!([{ "name": "tool:url_fetch", "standing": "cannot_have" }])
+    );
+    assert_eq!(
+        turn.decisions().await,
+        decided(&[("tool:file_write", "taken"), ("tool:url_fetch", "refused")])
+    );
+    turn.end().await;
+}
+
+/// A tool the run was not given, which the person asked to be asked about:
+/// the review of the call is the one question, and until it is answered with
+/// a yes the run has nothing. With nobody to put it to, the call is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_that_waits_for_a_yes_is_not_had_by_calling_it() {
+    let narrow = |config: &mut swage_config::ResolvedConfig| {
+        let permissions = &mut config.runtime.tools.permissions;
+        permissions.allow = vec!["shell".into()];
+        permissions.require_approval = vec![serde_json::from_value(json!("file_write")).unwrap()];
+    };
+    let once: fn() -> _ = || Ok(AnswerScope::Once);
+    for preset in [
+        PermissionPreset::TakesWhatItNeeds,
+        PermissionPreset::Workspace,
+    ] {
+        let Some(attended) = turn_with(preset, Some(once), None, narrow).await else {
+            return;
+        };
+        let write = json!({ "path": attended.own.join("a"), "content": "a" });
+        let paused = attended.call("file_write", write).await.unwrap_err();
+        assert!(
+            matches!(paused, ToolError::RequiresApproval { .. }),
+            "{paused}"
+        );
+        assert!(!attended.dispatcher.offered_tools().contains("file_write"));
+        attended.end().await;
+
+        let alone = turn_with(preset, None, None, narrow).await.unwrap();
+        let write = json!({ "path": alone.own.join("a"), "content": "a" });
+        let refusal = Turn::refusal(alone.call("file_write", write).await.unwrap_err());
+        assert_eq!(refusal["lacks"][0]["because"], "nobody_to_ask", "{refusal}");
+        assert!(!alone.own.join("a").exists());
+        alone.end().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_leaves_the_sandbox_only_on_a_yes_and_only_for_itself() {
+    let once: fn() -> _ = || Ok(AnswerScope::Once);
+    let Some(allowed) = turn(PermissionPreset::TakesWhatItNeeds, Some(once)).await else {
+        return;
+    };
+    let write = |name: &str, needs: Value| {
+        let command = format!("echo x > '{}'", allowed.notes.join(name).display());
+        json!({ "command": command, "needs": needs })
+    };
+    let result = allowed.call("shell", write("a", json!(["unconfined"])));
+    assert_eq!(result.await.unwrap()["success"], true);
+    assert!(allowed.notes.join("a").exists());
+    let result = allowed.call("shell", write("b", json!([])));
+    assert_eq!(result.await.unwrap()["success"], false);
+    // A second command that names it is a second question.
+    let result = allowed.call("shell", write("c", json!(["unconfined"])));
+    assert_eq!(result.await.unwrap()["success"], true);
+    let person = allowed.ctx.person.as_ref().unwrap();
+    assert_eq!(person.asked.lock().unwrap().len(), 2);
+    allowed.end().await;
+
+    let alone = turn(PermissionPreset::TakesWhatItNeeds, None)
+        .await
+        .unwrap();
+    let refused = alone.write("a", Some(&["unconfined".to_owned()])).await;
+    let refusal = Turn::refusal(refused.unwrap_err());
+    assert_eq!(refusal["lacks"][0]["because"], "nobody_to_ask");
+    assert!(!alone.notes.join("a").exists());
+    alone.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_on_this_machine_opens_to_a_run_that_can_take_it_but_never_swage_itself() {
+    use axum::routing::get;
+    let site = axum::Router::new().route("/", get(|| async { "a site of the person's own" }));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move { axum::serve(listener, site).await.unwrap() });
+    let fetch = json!({ "url": format!("http://127.0.0.1:{port}/") });
+
+    let Some(free) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
+        return;
+    };
+    let result = free.call("url_fetch", fetch.clone()).await.unwrap();
+    assert!(result.to_string().contains("the person's own"), "{result}");
+    assert_eq!(
+        free.decisions().await,
+        decided(&[("site:127.0.0.1", "taken")])
+    );
+    let strict = turn(PermissionPreset::Workspace, None).await.unwrap();
+    let refusal = Turn::refusal(strict.call("url_fetch", fetch.clone()).await.unwrap_err());
+    assert_eq!(
+        refusal["lacks"],
+        json!([{ "name": "site:127.0.0.1", "standing": "must_ask", "because": "nobody_to_ask" }])
+    );
+    strict.end().await;
+
+    free.end().await;
+
+    let own = turn_with(PermissionPreset::TakesWhatItNeeds, None, Some(port), |_| {})
+        .await
+        .unwrap();
+    let error = own.call("url_fetch", fetch).await.unwrap_err();
+    assert!(error.to_string().contains("Swage's own address"), "{error}");
+    server.abort();
+    own.end().await;
 }
 
 #[test]

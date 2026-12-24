@@ -12,6 +12,14 @@
 //! asked for it. A command that ran into a limit it did not name is told so
 //! by [`TurnAccess::explain`]. Both refusals are a `ResourceRefusal`.
 //!
+//! A call that can only be for one thing names it by being made: the site an
+//! address is on, and the tool that is called. A folder a file tool writes
+//! to is not one of those. A path is the easiest thing to get wrong, so it is
+//! named beside the call ([`TurnAccess::reach_place`]).
+//!
+//! What is decided is one `resource_decided` event each time, whoever asked
+//! and whatever for ([`Decision`]).
+//!
 //! A folder is the worked example, from its name beside a shell command to
 //! the policy that command then runs under:
 //!
@@ -26,15 +34,19 @@
 //! Another kind of thing gets an arm in [`TurnAccess::settle`], and whatever
 //! opens it reads `now()` as the sandbox policy does.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde_json::Value;
 use swage_core::ToolError;
-use swage_protocol::client::question::{AnswerScope, LocationAccess, QuestionSubject};
+use swage_protocol::client::question::{
+    AnswerScope, LocationAccess, QuestionOwner, QuestionSubject,
+};
 use swage_protocol::client::resource::{
     LackedResource, RefusedBecause, Resource, ResourceItem, ResourceRefusal, Standing,
 };
+use swage_storage::{Decision, ResourceDecision};
 use swage_tool::context::ToolContext;
 use swage_tool::question::{QuestionError, ToolQuestion};
 use swage_tool::run_access::{NEEDS, REFUSED, RunAccess, names_needs};
@@ -61,8 +73,19 @@ pub(crate) struct TurnAccess {
     /// What the run that handed this turn its work could use, as it was kept
     /// with the work (`RunAccess::hand_on`).
     pub(super) handed_on: Option<RunAccess>,
-    /// What the turn took or was allowed since it began.
-    pub(super) taken: Mutex<Vec<Resource>>,
+    pub(super) taken: SinceItBegan,
+}
+
+/// What has come of a turn's calls since it began.
+#[derive(Default)]
+pub(super) struct SinceItBegan {
+    /// What the turn took or was allowed.
+    resources: Mutex<Vec<Resource>>,
+    /// What the record already says the turn has only by how it runs.
+    noted: Mutex<HashSet<Resource>>,
+    /// The sites a command was kept from since the last result was
+    /// explained: the proxy sees the connection and not the call.
+    sites_refused: Mutex<Vec<String>>,
 }
 
 /// The call that named something, for the question and the record.
@@ -76,16 +99,52 @@ pub(crate) struct NamingCall<'a> {
     pub(crate) here: bool,
 }
 
-/// What was decided about something a call named, as the record says it.
-enum Decision {
-    /// Had by naming it, with nobody asked.
-    Taken,
-    /// The person said yes, for as long as the scope says.
-    Allowed(AnswerScope),
-    Refused(Option<RefusedBecause>),
+impl NamingCall<'_> {
+    /// Whose record a decision about this call belongs to.
+    pub(crate) fn recorded(&self) -> RecordedCall {
+        RecordedCall {
+            tool: self.tool.name().to_owned(),
+            session_id: self.ctx.session_id().to_owned(),
+            turn_id: self.ctx.turn_id(),
+            call_id: self.ctx.call_id().map(str::to_owned),
+        }
+    }
+}
+
+/// The call a decision is recorded against. A delegated turn's tools are
+/// made before its session is, so the call says whose it is.
+#[derive(Clone)]
+pub(crate) struct RecordedCall {
+    pub(crate) tool: String,
+    pub(crate) session_id: String,
+    pub(crate) turn_id: Option<Uuid>,
+    pub(crate) call_id: Option<String>,
 }
 
 impl TurnAccess {
+    /// What a turn of `session_id` may use under the installed
+    /// configuration, run as `preset` says.
+    #[cfg(test)]
+    pub(crate) fn for_tests(
+        state: &AppState,
+        session_id: Uuid,
+        preset: swage_protocol::client::permission::PermissionPreset,
+    ) -> Self {
+        let mut config = state.active_config();
+        config.permission_preset = preset;
+        Self {
+            state: state.clone(),
+            config,
+            agent_config: AgentConfig::new("agent"),
+            session_metadata: None,
+            topic_id: None,
+            active_workspace_attachment_id: None,
+            session_id: Some(session_id),
+            handed_on: None,
+            taken: Default::default(),
+        }
+    }
+
     /// What the turn may use as the record stands now.
     pub(crate) async fn now(&self) -> RunAccess {
         let (policy, answers) = self.given().await;
@@ -94,8 +153,9 @@ impl TurnAccess {
 
     /// The folders open to the turn as the record stands now, for the
     /// sandbox policy: those it was given, those it took, and none past the
-    /// limits it was handed.
-    pub(super) async fn folders(&self) -> TrustedWorkspacePolicy {
+    /// limits it was handed. The account they were worked out from comes
+    /// with them, for the rest of the policy.
+    pub(super) async fn folders(&self) -> (TrustedWorkspacePolicy, RunAccess) {
         let (mut policy, answers) = self.given().await;
         let access = self.account(&policy, &answers);
         // What the turn was given and may not write, it may still read, as
@@ -118,7 +178,13 @@ impl TurnAccess {
             }
         }
         policy.remembered_locations.extend(self.taken_folders());
-        policy
+        let machine = Resource::folder("/", LocationAccess::Write);
+        if access.standing(&machine) == Standing::Has {
+            policy
+                .remembered_locations
+                .push(("/".into(), LocationAccess::Write));
+        }
+        (policy, access)
     }
 
     /// The folders the turn took or was allowed since it began.
@@ -156,11 +222,18 @@ impl TurnAccess {
                 None => access.standing(&resource),
             };
             match standing {
-                Standing::Has => {}
+                Standing::Has => {
+                    self.note_had(&access, &resource, &call.recorded()).await?;
+                }
                 Standing::CanTake | Standing::MustAsk => wanted.push((resource, standing)),
                 Standing::CannotHave => {
-                    self.record(&resource, standing, &Decision::Refused(because), call)
-                        .await?;
+                    self.record(
+                        &resource,
+                        standing,
+                        &Decision::Refused(because),
+                        &call.recorded(),
+                    )
+                    .await?;
                     lacks.push(lacked(&resource, standing, because));
                 }
             }
@@ -170,49 +243,243 @@ impl TurnAccess {
         }
         for (resource, standing) in wanted {
             let decision = match standing {
-                Standing::MustAsk => self.ask(&resource, call).await,
+                Standing::MustAsk => {
+                    let asked = &Decision::Asked;
+                    self.record(&resource, standing, asked, &call.recorded())
+                        .await?;
+                    self.ask(&resource, call).await
+                }
                 _ => Decision::Taken,
             };
             // Constitutive (record_durability.rs): what the turn could use is
             // part of what it did, so nothing is had that is not recorded.
-            self.record(&resource, standing, &decision, call).await?;
+            self.record(&resource, standing, &decision, &call.recorded())
+                .await?;
             if let Decision::Refused(because) = decision {
                 let lacks = vec![lacked(&resource, standing, because)];
                 return Err(refused(call, lacks, &access));
             }
-            // Two calls made at once may each have named it.
-            let mut taken = self.taken();
-            if !taken.contains(&resource) {
-                taken.push(resource);
+            // Leaving the sandbox is for the call that asked: the next one
+            // that names it is decided afresh.
+            if resource.item != ResourceItem::Unconfined {
+                self.keep(resource);
             }
-            drop(taken);
-            self.state.sandbox_grants.changed();
         }
         Ok(())
     }
 
-    /// Say in `result` what limit of Swage's stopped the command that
-    /// produced it, where its own output complains of one.
-    pub(crate) async fn explain(&self, tool: &dyn Tool, result: &mut Value) {
-        let Some(complaint) = result["output"].as_str().and_then(Complaint::in_output) else {
-            return;
-        };
+    /// Have `resource` for the rest of the turn. The decision that gave it is
+    /// recorded first.
+    pub(crate) fn keep(&self, resource: Resource) {
+        // Two calls made at once may each have named it.
+        let mut taken = self.taken();
+        if !taken.contains(&resource) {
+            taken.push(resource);
+        }
+        drop(taken);
+        self.state.sandbox_grants.changed();
+    }
+
+    /// Open to a file tool the place it found it could not reach: `None`
+    /// where the request goes on to whoever judges requests for the person.
+    ///
+    /// A folder to write in is never taken for the call here. The refusal
+    /// gives its name, and the call is made again naming it.
+    pub(crate) async fn reach_place(
+        &self,
+        request: &swage_core::LocationRequest,
+        call: NamingCall<'_>,
+    ) -> Result<Option<(PathBuf, LocationAccess)>, ToolError> {
+        let resource = Resource::folder(request.path.clone(), request.access);
         let access = self.now().await;
-        let mut lacks: Vec<LackedResource> = Vec::new();
-        for folder in complaint.folders() {
-            let resource = Resource::folder(folder, LocationAccess::Write);
+        match access.standing(&resource) {
+            Standing::Has => self.note_had(&access, &resource, &call.recorded()).await?,
+            standing @ Standing::CanTake => {
+                self.record(
+                    &resource,
+                    standing,
+                    &Decision::Refused(None),
+                    &call.recorded(),
+                )
+                .await?;
+                let lacks = vec![lacked(&resource, standing, None)];
+                return Err(refused(call, lacks, &access));
+            }
+            // What the person said waits for their own yes is no judge's.
+            Standing::MustAsk
+                if self.has_a_judge()
+                    && !access.asks.iter().any(|listed| listed.covers(&resource)) =>
+            {
+                return Ok(None);
+            }
+            Standing::MustAsk | Standing::CannotHave => {
+                self.obtain(std::slice::from_ref(&resource), call).await?;
+            }
+        }
+        Ok(Some((request.path.clone().into(), request.access)))
+    }
+
+    /// Have `tool`, which the turn's grants do not reach, for the call that
+    /// was just made of it. `reviewed` says that the call goes on to a
+    /// question of its own. Where there is somebody to put that one to, it
+    /// stands for this one, and its yes is what lets the call run: nothing is
+    /// had until then.
+    pub(crate) async fn have_tool(
+        &self,
+        reviewed: bool,
+        call: NamingCall<'_>,
+    ) -> Result<(), ToolError> {
+        let resource = tool_named(call.tool.name());
+        let standing = self.now().await.standing(&resource);
+        if reviewed && standing == Standing::MustAsk && call.ctx.questions().is_some() {
+            return Ok(());
+        }
+        self.obtain(&[resource], call).await
+    }
+
+    /// The tools the turn took since it began.
+    pub(crate) fn taken_tools(&self) -> Vec<String> {
+        self.taken()
+            .iter()
+            .filter_map(|resource| match &resource.item {
+                ResourceItem::Tool { name } => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The local services the turn took or was allowed since it began.
+    pub(super) fn taken_services(&self) -> Vec<PathBuf> {
+        self.taken()
+            .iter()
+            .filter_map(|resource| match &resource.item {
+                ResourceItem::LocalService { path } => Some(path.into()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Record, once in a turn, that the run has `resource` only because of
+    /// how it runs. What it was given or took is on the record already.
+    pub(crate) async fn note_had(
+        &self,
+        access: &RunAccess,
+        resource: &Resource,
+        call: &RecordedCall,
+    ) -> Result<(), ToolError> {
+        if access.was_given(resource) {
+            return Ok(());
+        }
+        let first = self
+            .taken
+            .noted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(resource.clone());
+        if first {
+            self.record(resource, Standing::Has, &Decision::Had, call)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Whether a command may connect to `host`, for the proxy its network
+    /// goes through. One it may not is kept for the result to say so.
+    pub(crate) async fn reaches_site(&self, host: &str) -> bool {
+        let site = Resource::here(ResourceItem::Site {
+            host: host.to_ascii_lowercase(),
+        });
+        self.now().await.standing(&site) == Standing::Has
+    }
+
+    /// Say with the next result that the proxy refused `host`.
+    pub(crate) fn site_was_refused(&self, host: &str) {
+        let host = host.to_ascii_lowercase();
+        let mut refused = self
+            .taken
+            .sites_refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !refused.contains(&host) {
+            refused.push(host);
+        }
+    }
+
+    /// Whether requests go to a model that judges them in the person's
+    /// place.
+    fn has_a_judge(&self) -> bool {
+        use swage_agent::RequestJudge;
+        crate::request_judge::GatewayRequestJudge::new(self.state.clone()).is_configured()
+    }
+
+    /// Say in `result` what limit of Swage's stopped the command that
+    /// produced it, where its own output complains of one, and record it.
+    /// `services` are the local sockets the sandbox kept from it.
+    pub(crate) async fn explain(
+        &self,
+        call: NamingCall<'_>,
+        services: Vec<PathBuf>,
+        result: &mut Value,
+    ) {
+        let complaint = result["output"].as_str().and_then(Complaint::in_output);
+        let sites = std::mem::take(
+            &mut *self
+                .taken
+                .sites_refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if complaint.is_none() && services.is_empty() && sites.is_empty() {
+            return;
+        }
+        let access = self.now().await;
+        let folders = complaint.iter().flat_map(|complaint| {
+            complaint
+                .folders()
+                .map(|folder| Resource::folder(folder, LocationAccess::Write))
+        });
+        let services = services
+            .iter()
+            .filter_map(|path| path_text(path))
+            .map(|path| Resource::here(ResourceItem::LocalService { path }));
+        let sites = sites
+            .into_iter()
+            .map(|host| Resource::here(ResourceItem::Site { host }));
+        let mut lacks: Vec<(Resource, Standing)> = Vec::new();
+        for resource in folders.chain(services).chain(sites) {
             let standing = access.standing(&resource);
-            let lacked = lacked(&resource, standing, None);
-            if standing != Standing::Has && !lacks.contains(&lacked) {
-                lacks.push(lacked);
+            if standing != Standing::Has && !lacks.iter().any(|(lacked, _)| *lacked == resource) {
+                lacks.push((resource, standing));
             }
         }
         // A complaint that names no path is put down to Swage only where
         // the words can mean nothing else here.
-        if lacks.is_empty() && !(complaint.paths.is_empty() && complaint.of_a_read_only_mount) {
+        let unnamed = complaint
+            .is_some_and(|complaint| complaint.paths.is_empty() && complaint.of_a_read_only_mount);
+        if lacks.is_empty() && !unnamed {
             return;
         }
-        let refusal = refusal(tool, lacks, &access);
+        let refused = Decision::Refused(None);
+        let recorded = call.recorded();
+        // The command has run. A record that cannot be written takes nothing
+        // back, so it is reported and the result still says what happened.
+        if lacks.is_empty()
+            && let Err(error) = self
+                .record_event(None, Standing::CannotHave, &refused, &recorded)
+                .await
+        {
+            tracing::warn!(%error, "cannot record what a command was refused");
+        }
+        for (resource, standing) in &lacks {
+            if let Err(error) = self.record(resource, *standing, &refused, &recorded).await {
+                tracing::warn!(%error, "cannot record what a command was refused");
+            }
+        }
+        let lacks = lacks
+            .iter()
+            .map(|(resource, standing)| lacked(resource, *standing, None))
+            .collect();
+        let refusal = refusal(call.tool, lacks, &access);
         if let (Some(result), Ok(refusal)) = (result.as_object_mut(), serde_json::to_value(refusal))
         {
             result.insert(REFUSED.into(), refusal);
@@ -225,13 +492,19 @@ impl TurnAccess {
         if named.machine.is_some() || !call.here {
             return Err(RefusedBecause::NotOffered);
         }
+        let runs_commands =
+            call.tool.effect(call.arguments) == swage_tool::session_policy::CallEffect::Run;
         match &named.item {
             ResourceItem::Folder { path, access } => {
-                let path = match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
-                    (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
-                    _ => self.agent_config.working_directory.join(path),
+                let path = self.absolute(path);
+                let path = match path.canonicalize() {
+                    Ok(path) => path,
+                    // A file tool makes the folders above a new file. A
+                    // command's sandbox can only show one that is there.
+                    Err(_) if !runs_commands => crate::tool::workspace::resolve_missing(&path)
+                        .ok_or(RefusedBecause::NotFound)?,
+                    Err(_) => return Err(RefusedBecause::NotFound),
                 };
-                let path = path.canonicalize().map_err(|_| RefusedBecause::NotFound)?;
                 // The whole machine is no one thing.
                 if path.parent().is_none() {
                     return Err(RefusedBecause::NotOffered);
@@ -239,13 +512,56 @@ impl TurnAccess {
                 let path = path_text(&path).ok_or(RefusedBecause::NotOffered)?;
                 Ok(Resource::folder(path, *access))
             }
-            ResourceItem::Tool { .. }
-            | ResourceItem::Login { .. }
+            ResourceItem::Tool { name } => {
+                if name == call.tool.name() || self.state.tool_names().contains(name) {
+                    Ok(named.clone())
+                } else {
+                    Err(RefusedBecause::NotFound)
+                }
+            }
+            // A host as an address gives it, and not an address or a pattern.
+            ResourceItem::Site { host } => match url::Host::parse(host) {
+                Ok(host) if !host.to_string().contains('*') => {
+                    Ok(Resource::here(ResourceItem::Site {
+                        host: host.to_string(),
+                    }))
+                }
+                _ => Err(RefusedBecause::NotFound),
+            },
+            ResourceItem::LocalService { path } => {
+                use std::os::unix::fs::FileTypeExt;
+                let path = self
+                    .absolute(path)
+                    .canonicalize()
+                    .map_err(|_| RefusedBecause::NotFound)?;
+                let kind = path
+                    .metadata()
+                    .map_err(|_| RefusedBecause::NotFound)?
+                    .file_type();
+                if path.parent().is_none() {
+                    return Err(RefusedBecause::NotOffered);
+                }
+                if !(kind.is_socket() || kind.is_dir()) {
+                    return Err(RefusedBecause::NotFound);
+                }
+                let path = path_text(&path).ok_or(RefusedBecause::NotOffered)?;
+                Ok(Resource::here(ResourceItem::LocalService { path }))
+            }
+            // Only a command or a program is held by the sandbox.
+            ResourceItem::Unconfined if runs_commands => Ok(named.clone()),
+            ResourceItem::Login { .. }
             | ResourceItem::Setting { .. }
-            | ResourceItem::Site { .. }
-            | ResourceItem::LocalService { .. }
             | ResourceItem::Administrator
             | ResourceItem::Unconfined => Err(RefusedBecause::NotOffered),
+        }
+    }
+
+    /// `path` as a call here means it.
+    fn absolute(&self, path: &str) -> PathBuf {
+        match (path.strip_prefix('~'), home_folder()) {
+            (Some(""), Some(home)) => home,
+            (Some(rest), Some(home)) if rest.starts_with('/') => home.join(&rest[1..]),
+            _ => self.agent_config.working_directory.join(path),
         }
     }
 
@@ -270,64 +586,95 @@ impl TurnAccess {
                 timeout_policy: None,
             })
             .await;
-        match answer {
-            Ok(scope) => Decision::Allowed(scope),
-            Err(QuestionError::Rejected) => Decision::Refused(Some(RefusedBecause::Declined)),
-            Err(QuestionError::Expired) => Decision::Refused(Some(RefusedBecause::Unanswered)),
-            Err(QuestionError::Unavailable | QuestionError::UnsupportedSubject) => {
-                Decision::Refused(Some(RefusedBecause::NobodyToAsk))
-            }
-        }
+        answered(&answer)
+    }
+
+    /// Put a question about the call `ctx` runs to the person, where the
+    /// call and not this account raised it, and record that it was asked and
+    /// what came of it.
+    pub(crate) async fn ask_about_call(
+        &self,
+        question: ToolQuestion,
+        ctx: &dyn ToolContext,
+    ) -> Result<(), ToolError> {
+        let tool = question.tool_name.clone();
+        let resource = question
+            .subject
+            .resource()
+            .unwrap_or_else(|| tool_named(&tool));
+        let call = RecordedCall {
+            tool: tool.clone(),
+            session_id: ctx.session_id().to_owned(),
+            turn_id: ctx.turn_id(),
+            call_id: ctx.call_id().map(str::to_owned),
+        };
+        let standing = Standing::MustAsk;
+        self.record(&resource, standing, &Decision::Asked, &call)
+            .await?;
+        let answer = match ctx.questions() {
+            Some(person) => person.ask(question).await,
+            None => Err(QuestionError::Unavailable),
+        };
+        self.record(&resource, standing, &answered(&answer), &call)
+            .await?;
+        answer
+            .map(drop)
+            .map_err(|error| ToolError::ExecutionFailed {
+                name: tool,
+                message: error.to_string(),
+            })
     }
 
     /// Record what was decided about `resource`: one `resource_decided`
-    /// event on the turn for everything a turn names and did not have.
-    async fn record(
+    /// event on the turn.
+    pub(crate) async fn record(
         &self,
         resource: &Resource,
         standing: Standing,
         decision: &Decision,
-        call: NamingCall<'_>,
+        call: &RecordedCall,
     ) -> Result<(), ToolError> {
-        let (decided, scope, because) = match decision {
-            Decision::Taken => ("taken", None, None),
-            Decision::Allowed(scope) => ("allowed", Some(scope), None),
-            Decision::Refused(because) => ("refused", None, *because),
-        };
-        // A delegated turn's tools are made before its session is, so the
-        // call says whose it is.
-        let session_id = call.ctx.session_id().parse::<Uuid>().ok();
-        let (entity_kind, entity_id) = match call.ctx.turn_id() {
-            Some(turn_id) => ("turn", turn_id.to_string()),
-            None => ("session", call.ctx.session_id().to_owned()),
-        };
+        self.record_event(Some(resource), standing, decision, call)
+            .await
+    }
+
+    /// `resource` is `None` where a command was stopped and what it says does
+    /// not tell at what.
+    async fn record_event(
+        &self,
+        resource: Option<&Resource>,
+        standing: Standing,
+        decision: &Decision,
+        call: &RecordedCall,
+    ) -> Result<(), ToolError> {
+        let session_id = call.session_id.parse::<Uuid>().ok();
         self.state
             .storage
-            .create_audit_event(swage_storage::NewAuditEvent {
-                id: format!("resource-decided-{}", Uuid::new_v4()),
-                session_id,
-                entity_kind: entity_kind.into(),
-                entity_id,
-                event_kind: "resource_decided".into(),
-                summary: format!("{resource} {decided} for {}", call.tool.name()),
-                metadata: serde_json::json!({
-                    "resource": resource.to_string(),
-                    "standing": standing,
-                    "decision": decided,
-                    "scope": scope,
-                    "because": because,
-                    "preset": self.config.permission_preset,
-                    "limits_handed_on": self.handed_on.is_some(),
-                    "tool": call.tool.name(),
-                    "call_id": call.ctx.call_id(),
-                }),
-            })
+            .create_audit_event(
+                ResourceDecision {
+                    session_id,
+                    owner: match call.turn_id {
+                        Some(turn_id) => QuestionOwner::Turn(turn_id),
+                        None => QuestionOwner::Session(session_id.unwrap_or_default()),
+                    },
+                    tool: &call.tool,
+                    call_id: call.call_id.as_deref(),
+                    resource,
+                    standing,
+                    decision,
+                    preset: self.config.permission_preset,
+                    limits_handed_on: Some(self.handed_on.is_some()),
+                }
+                .into(),
+            )
             .await
             .map_err(|error| {
+                let shown =
+                    resource.map_or_else(|| "something it did not name".into(), Resource::to_string);
                 ToolError::ExecutionFailed {
-                    name: call.tool.name().to_owned(),
+                    name: call.tool.clone(),
                     message: format!(
-                        "what was decided about {resource} could not be recorded, so nothing ran: {error}"
+                        "what was decided about {shown} could not be recorded, so nothing ran: {error}"
                     ),
                 }
                 .before_execution()
@@ -337,6 +684,7 @@ impl TurnAccess {
 
     fn taken(&self) -> std::sync::MutexGuard<'_, Vec<Resource>> {
         self.taken
+            .resources
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -397,7 +745,6 @@ impl TurnAccess {
         let folder = |path: &Path, access| {
             path_text(&sandbox_path(path)).map(|path| Resource::folder(path, access))
         };
-        let tool = |name: &str| Resource::here(ResourceItem::Tool { name: name.into() });
         let workspaces = policy
             .active_workspace
             .iter()
@@ -418,6 +765,43 @@ impl TurnAccess {
                     }),
             )
             .collect();
+        let asks = self.waits_for_a_yes();
+        let permissions = &self.config.runtime.tools.permissions;
+        let granted_tools = self
+            .state
+            .tool_names()
+            .into_iter()
+            .filter(|name| {
+                swage_tool::permission::allows_name(&permissions.allow, name, |entry| {
+                    permissions
+                        .bundles
+                        .get(entry)
+                        .is_some_and(|tools| tools.contains(name))
+                })
+            })
+            .map(|name| tool_named(&name))
+            // One the person asked to be asked about waits, granted or not.
+            .filter(|tool| !asks.contains(tool));
+        let listed_sites = self
+            .config
+            .runtime
+            .tools
+            .browser
+            .allow_hosts
+            .iter()
+            .chain(&self.config.sandbox.egress_hosts)
+            .map(|host| {
+                Resource::here(ResourceItem::Site {
+                    host: host.trim().to_ascii_lowercase(),
+                })
+            });
+        let listed_services = self
+            .config
+            .sandbox
+            .local_sockets
+            .iter()
+            .filter_map(|listed| path_text(&sandbox_path(&self.absolute(listed))))
+            .map(|path| Resource::here(ResourceItem::LocalService { path }));
         // A folder's answer stands as the policy takes it, not as given.
         let held = policy
             .remembered_locations
@@ -430,6 +814,9 @@ impl TurnAccess {
                     .filter(|subject| !matches!(subject, QuestionSubject::Location { .. }))
                     .filter_map(QuestionSubject::resource),
             )
+            .chain(granted_tools)
+            .chain(listed_sites)
+            .chain(listed_services)
             .collect();
         let own_directory = (self.agent_config.working_directory_source
             == Some(ToolRootSource::ManagedScratch))
@@ -447,12 +834,13 @@ impl TurnAccess {
             refused: deny
                 .iter()
                 .chain(install_deny)
-                .map(|name| tool(name))
+                .map(|name| tool_named(name))
                 .collect(),
-            asks: self.waits_for_a_yes(),
+            asks,
             workspaces,
             held,
             own,
+            home: home_folder(),
             handed_on: self.handed_on.clone().map(Box::new),
         }
     }
@@ -476,6 +864,12 @@ impl TurnAccess {
                     .map(|path| Resource::folder(path, LocationAccess::Write)),
             )
             .chain(
+                ROOT_SERVICES
+                    .iter()
+                    .filter_map(|path| path_text(&sandbox_path(Path::new(path))))
+                    .map(|path| Resource::here(ResourceItem::LocalService { path })),
+            )
+            .chain(
                 expand_require_approval_entries(&self.config, |name| tools.contains(name))
                     .into_iter()
                     .map(|entry| {
@@ -486,6 +880,36 @@ impl TurnAccess {
             )
             .collect()
     }
+}
+
+/// What an answer to a question decides.
+pub(crate) fn answered(answer: &Result<AnswerScope, QuestionError>) -> Decision {
+    match answer {
+        Ok(scope) => Decision::Allowed(*scope),
+        Err(QuestionError::Rejected) => Decision::Refused(Some(RefusedBecause::Declined)),
+        Err(QuestionError::Expired) => Decision::Refused(Some(RefusedBecause::Unanswered)),
+        Err(QuestionError::Unavailable | QuestionError::UnsupportedSubject) => {
+            Decision::Refused(Some(RefusedBecause::NobodyToAsk))
+        }
+    }
+}
+
+/// The services that run what they are sent as root, so that reaching one is
+/// having administrator rights.
+const ROOT_SERVICES: &[&str] = &[
+    "/run/docker.sock",
+    "/run/podman/podman.sock",
+    "/run/containerd/containerd.sock",
+    "/run/crio/crio.sock",
+];
+
+/// The person's home folder as the machine has it.
+pub(crate) fn home_folder() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| sandbox_path(Path::new(&home)))
+}
+
+fn tool_named(name: &str) -> Resource {
+    Resource::here(ResourceItem::Tool { name: name.into() })
 }
 
 fn path_text(path: &Path) -> Option<String> {
@@ -504,15 +928,37 @@ fn lacked(
     }
 }
 
-/// The refusal of what `lacks` names, with what is open to the run instead.
+/// The refusal of what `lacks` names, with what is open to the run instead:
+/// what it has of the kinds it lacked.
 fn refusal(tool: &dyn Tool, lacks: Vec<LackedResource>, access: &RunAccess) -> ResourceRefusal {
+    let kinds: Vec<_> = lacks
+        .iter()
+        .filter_map(|lacked| lacked.name.parse::<Resource>().ok())
+        .map(|lacked| std::mem::discriminant(&lacked.item))
+        .collect();
+    let folder = std::mem::discriminant(&ResourceItem::Folder {
+        path: String::new(),
+        access: LocationAccess::Write,
+    });
+    // A command stopped at nothing it names was stopped writing.
+    let folders = if kinds.is_empty() || kinds.contains(&folder) {
+        access.open_folders(LocationAccess::Write)
+    } else {
+        Vec::new()
+    };
+    let others = access.held.iter().chain(&access.own).filter(|held| {
+        let kind = std::mem::discriminant(&held.item);
+        kind != folder && kinds.contains(&kind) && access.standing(held) == Standing::Has
+    });
+    let mut open: Vec<String> = Vec::new();
+    for name in folders.iter().chain(others).map(Resource::to_string) {
+        if !open.contains(&name) {
+            open.push(name);
+        }
+    }
     ResourceRefusal {
         lacks,
-        open: access
-            .open_folders(LocationAccess::Write)
-            .iter()
-            .map(Resource::to_string)
-            .collect(),
+        open,
         name_in: names_needs(tool).then(|| NEEDS.to_owned()),
     }
 }

@@ -18,7 +18,7 @@ use crate::tool::exact_text_replacement::{ReplacementError, replace_exact_text};
 use crate::tool::workspace::{
     FileContent, WholeWrite, WriteOpening, binary_size_description, location_approval_error,
     open_beneath_for_write, read_file_content, require_workspace_write_access,
-    resolve_context_path, write_whole,
+    resolve_context_path_to_change, write_whole,
 };
 
 // ---------------------------------------------------------------------------
@@ -60,6 +60,7 @@ impl Tool for FileEditTool {
                     "type": "string",
                     "description": swage_agent::JUSTIFICATION_DESCRIPTION
                 },
+                (swage_tool::run_access::NEEDS): swage_tool::run_access::needs_schema(),
                 "changes": {
                     "type": "array",
                     "description": "The files to change, each listed once with all of its edits.",
@@ -328,7 +329,7 @@ fn parse_changes(
     for change in changes {
         validate_object_keys(change, &["path", "edits"], tool_name)?;
         let requested_path = parse_change_path(change, tool_name)?.to_owned();
-        let resolved = resolve_context_path(ctx, &requested_path).map_err(|_| {
+        let resolved = resolve_context_path_to_change(ctx, &requested_path).map_err(|_| {
             location_approval_error(
                 tool_name,
                 ctx,

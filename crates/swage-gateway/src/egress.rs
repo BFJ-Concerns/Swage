@@ -57,6 +57,8 @@ impl HostPattern {
 /// then the judge.
 pub struct SessionEgressPolicy {
     allowed: Vec<HostPattern>,
+    /// What the turn may use, where a turn owns the connection.
+    access: Option<Arc<crate::turn::TurnAccess>>,
     judge: Option<SharedRequestJudge>,
     /// Where the turn's input is read for the judge and the judgement is
     /// recorded; a judgement that cannot be recorded refuses (C68).
@@ -83,12 +85,19 @@ impl SessionEgressPolicy {
                 .iter()
                 .map(|pattern| HostPattern::parse(pattern))
                 .collect(),
+            access: None,
             judge,
             storage,
             session_id,
             turn_id,
             agent_id: agent_id.into(),
         }
+    }
+
+    /// Ask `access` about a host the install does not list.
+    pub(crate) fn for_turn(mut self, access: Arc<crate::turn::TurnAccess>) -> Self {
+        self.access = Some(access);
+        self
     }
 
     fn listed(&self, host: &str) -> bool {
@@ -104,6 +113,24 @@ impl EgressPolicy for SessionEgressPolicy {
                 basis: "the install's reachable hosts".into(),
             };
         }
+        if let Some(access) = &self.access
+            && access.reaches_site(&request.host).await
+        {
+            return EgressVerdict::Allowed {
+                basis: "the run has this site".into(),
+            };
+        }
+        let verdict = self.judged(request).await;
+        if let (Some(access), EgressVerdict::Refused { .. }) = (&self.access, &verdict) {
+            access.site_was_refused(&request.host);
+        }
+        verdict
+    }
+}
+
+impl SessionEgressPolicy {
+    /// The verdict on a host nothing opens yet.
+    async fn judged(&self, request: &EgressRequest) -> EgressVerdict {
         let (Some(judge), Some(session_id), Some(turn_id)) =
             (&self.judge, self.session_id, self.turn_id)
         else {
@@ -263,7 +290,8 @@ impl EgressRecorder for AuditEgressRecorder {
 }
 
 /// The policy and recorder for one turn's sandbox.
-pub fn turn_egress_setup(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn turn_egress_setup(
     allowed_hosts: &[String],
     judge: Option<SharedRequestJudge>,
     storage: Arc<dyn Storage>,
@@ -271,16 +299,19 @@ pub fn turn_egress_setup(
     turn_id: Option<Uuid>,
     agent_id: &str,
     gateway_port: Option<u16>,
+    access: Arc<crate::turn::TurnAccess>,
 ) -> EgressSetup {
+    let policy = SessionEgressPolicy::new(
+        allowed_hosts,
+        judge,
+        storage.clone(),
+        session_id,
+        turn_id,
+        agent_id,
+    )
+    .for_turn(access);
     EgressSetup {
-        policy: Arc::new(SessionEgressPolicy::new(
-            allowed_hosts,
-            judge,
-            storage.clone(),
-            session_id,
-            turn_id,
-            agent_id,
-        )),
+        policy: Arc::new(policy),
         recorder: Arc::new(AuditEgressRecorder::new(storage, session_id, turn_id)),
         gateway_port,
     }

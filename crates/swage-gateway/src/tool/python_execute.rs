@@ -124,7 +124,8 @@ impl Tool for PythonExecuteTool {
                 "code": {
                     "type": "string",
                     "description": "The program's source. It prints whatever should come back."
-                }
+                },
+                (swage_tool::run_access::NEEDS): swage_tool::run_access::needs_schema()
             },
             "required": ["code"]
         })

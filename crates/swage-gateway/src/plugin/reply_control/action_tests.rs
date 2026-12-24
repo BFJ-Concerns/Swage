@@ -292,7 +292,7 @@ async fn a_browser_site_question_is_owned_and_answered_by_the_reply_action() {
     assert!(
         events
             .iter()
-            .any(|event| event.event_kind == "reach_allowed_unanswered"
+            .any(|event| event.event_kind == "resource_decided"
                 && event.entity_kind == "reply_action"
                 && event.metadata["owner"]["reply_action"]["message_id"]
                     == fixture.reply_id.to_string())
@@ -1049,7 +1049,7 @@ async fn reply_location_reach_follows_the_session_preset() {
     let audit = fixture.storage.list_audit_events().await.unwrap();
     let reaches: Vec<_> = audit
         .iter()
-        .filter(|event| event.event_kind == "reach_allowed_unanswered")
+        .filter(|event| event.event_kind == "resource_decided")
         .collect();
     assert_eq!(reaches.len(), 2);
     for event in &reaches {
@@ -1060,12 +1060,16 @@ async fn reply_location_reach_follows_the_session_preset() {
             fixture.reply_id.to_string()
         );
         assert_eq!(event.metadata["tool"], "file_read");
-        assert_eq!(event.metadata["subject"], json!(subject));
+        assert_eq!(
+            event.metadata["resource"],
+            subject.resource().unwrap().to_string()
+        );
+        assert_eq!(event.metadata["decision"], "had");
     }
     assert_eq!(
         reaches
             .iter()
-            .filter(|event| event.metadata["parent_call_id"].is_null())
+            .filter(|event| event.metadata["call_id"].is_null())
             .count(),
         1
     );
@@ -1079,7 +1083,7 @@ async fn reply_location_reach_follows_the_session_preset() {
     assert!(
         reaches
             .iter()
-            .any(|event| event.metadata["parent_call_id"] == python_call.metadata["call_id"])
+            .any(|event| event.metadata["call_id"] == python_call.metadata["call_id"])
     );
 }
 

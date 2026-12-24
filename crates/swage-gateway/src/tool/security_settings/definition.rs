@@ -26,8 +26,8 @@ pub(super) const DESCRIPTION: &str = "Read or change the security settings of th
      It applies when the person asks what sessions may do without asking, or asks for a \
      check to be relaxed, tightened or restored for a topic or for the whole installation, \
      which includes letting commands use a service on this machine through its local socket. \
-     Where the sandbox kept a command from a socket, `sandbox_refused` in that command's \
-     result can give the path. Add an entry to `local_sockets` or `egress_hosts` only when \
+     Where the sandbox kept a command from a socket, `refused` in that command's \
+     result can name it as a `service:`. Add an entry to `local_sockets` or `egress_hosts` only when \
      the person has asked for that access: each lets every sandboxed command in the scope \
      through from then on, with nobody asked. \
      A topic's checks are read here, one topic at a time; `topic` lists the topics with \

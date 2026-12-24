@@ -35,6 +35,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::tool::workspace::led_elsewhere;
+use swage_protocol::client::question::LocationAccess;
+use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
 use tokio::sync::{RwLock, RwLockReadGuard, watch};
 
 use super::dispatcher::{
@@ -94,7 +96,7 @@ impl PolicySource {
         } = &*self.access;
         let roots = PolicyRoots::from_environment(&state.config_root)?;
         let placement = state.provider_call_placement_file.as_deref();
-        let folders = self.access.folders().await;
+        let (folders, access) = self.access.folders().await;
         let mut policy = build_sandbox_config_with_placement(
             agent_config,
             Some(&folders),
@@ -107,6 +109,10 @@ impl PolicySource {
                 policy.read_only_paths.push(path);
             }
         }
+        policy
+            .reachable_sockets
+            .extend(self.access.taken_services());
+        shut_what_waits(&mut policy, &access);
         // The gateway takes a request from its own machine as the person's.
         policy.refused_ports.extend(state.gateway_port);
         Ok(policy)
@@ -148,6 +154,45 @@ impl PolicySource {
             sandbox,
             _signer: signer,
         })
+    }
+}
+
+/// Shut in `policy` what it opens only because it is inside something the
+/// run was given, and waits for a yes of its own: the folders the person
+/// keeps their own things in, where the run was given what programs keep in
+/// the home folder, and a service that acts as root.
+fn shut_what_waits(
+    policy: &mut swage_sandbox::SandboxConfig,
+    access: &swage_tool::run_access::RunAccess,
+) {
+    let writes = |path: &std::path::Path| {
+        path.to_str().is_none_or(|path| {
+            access.standing(&Resource::folder(path, LocationAccess::Write)) == Standing::Has
+        })
+    };
+    if let Some(home) = access
+        .home
+        .as_ref()
+        .filter(|home| policy.write_paths.contains(home))
+        && let Ok(entries) = std::fs::read_dir(home)
+    {
+        policy.read_only_paths.extend(
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.path())
+                .filter(|path| !writes(path)),
+        );
+    }
+    for listed in &access.asks {
+        if let ResourceItem::LocalService { path } = &listed.item
+            && access.standing(listed) != Standing::Has
+            && let path = std::path::Path::new(path)
+            && path.exists()
+            && !swage_sandbox::refuses_socket(policy, path)
+        {
+            policy.masked_paths.push(path.to_path_buf());
+        }
     }
 }
 
@@ -348,6 +393,27 @@ impl TurnSandbox {
     /// answer until it ends.
     pub(crate) async fn policy(&self) -> Result<Option<Arc<TurnPolicy>>, swage_core::SandboxError> {
         Ok(self.current().await?.map(|live| Arc::clone(&live.policy)))
+    }
+
+    /// Where a process started on the turn's behalf runs now: under the
+    /// policy a command would, or plainly where the turn has no boundary. A
+    /// process already running under another is started again by its next
+    /// call.
+    pub(crate) async fn process_placement(
+        &self,
+    ) -> Result<crate::plugin::process::ProcessPlacement, swage_core::SandboxError> {
+        use crate::plugin::process::ProcessPlacement;
+        let policy = self.policy().await?;
+        let egress = self.egress.clone();
+        Ok(match (self.backend, policy) {
+            (SandboxBackend::Bubblewrap, Some(policy)) => {
+                ProcessPlacement::sandboxed(policy.reach().clone(), egress)
+            }
+            (SandboxBackend::Fallback, Some(policy)) => {
+                ProcessPlacement::fallback(policy.reach().clone(), egress)
+            }
+            _ => ProcessPlacement::plain(),
+        })
     }
 
     /// The turn's policy and sandbox as the record now gives them, held
@@ -679,6 +745,50 @@ mod tests {
             assert_eq!(output.stdout, original.as_bytes());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
         }
+    }
+
+    /// Being given the home folder is being given what programs keep there:
+    /// the person's own folders in it stay shut until each is named, and so
+    /// does a service on the person's list, unless the run was given it.
+    #[test]
+    fn what_waits_for_a_yes_stays_shut_inside_what_is_open() {
+        use swage_protocol::client::permission::PermissionPreset;
+        use swage_tool::run_access::RunAccess;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().canonicalize().unwrap();
+        for folder in [".cache", "Documents", "Pictures"] {
+            std::fs::create_dir(home.join(folder)).unwrap();
+        }
+        let folder = |path: &std::path::Path| {
+            Resource::folder(path.to_str().unwrap(), LocationAccess::Write)
+        };
+        let engine = home.join("engine.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&engine).unwrap();
+        let service = Resource::here(ResourceItem::LocalService {
+            path: engine.to_str().unwrap().to_owned(),
+        });
+        let mut access = RunAccess {
+            preset: PermissionPreset::TakesWhatItNeeds,
+            asks: vec![service.clone()],
+            own: vec![folder(&home), folder(&home.join("Pictures"))],
+            home: Some(home.clone()),
+            ..RunAccess::default()
+        };
+        let shut = |access: &RunAccess| {
+            let mut policy = swage_sandbox::SandboxConfig::builder()
+                .working_directory(&home)
+                .write_path(&home)
+                .reachable_socket(&engine)
+                .build()
+                .unwrap();
+            shut_what_waits(&mut policy, access);
+            (policy.read_only_paths, policy.masked_paths)
+        };
+        let documents = vec![home.join("Documents")];
+        assert_eq!(shut(&access), (documents.clone(), vec![engine.clone()]));
+        access.own.push(service);
+        assert_eq!(shut(&access), (documents, vec![]));
     }
 
     /// Nothing tells of a folder replaced by a link while a turn runs, so the

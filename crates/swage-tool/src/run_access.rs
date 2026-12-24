@@ -68,6 +68,11 @@ pub struct RunAccess {
     /// run is newer than they are.
     #[serde(default)]
     pub own: Vec<Resource>,
+    /// The person's home folder. Being given it for writing is being given
+    /// what programs keep there ([`programs_keep`]): the folders the person
+    /// keeps their own things in are each asked for by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<PathBuf>,
     /// What the run that handed on this work could use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handed_on: Option<Box<RunAccess>>,
@@ -90,6 +95,12 @@ impl RunAccess {
             Some(other) if !available(other.standing(asked)) => given.max(other.standing(asked)),
             _ => given,
         }
+    }
+
+    /// Whether `asked` was given to the run or taken by it, rather than had
+    /// only because of how freely it runs.
+    pub fn was_given(&self, asked: &Resource) -> bool {
+        self.opened_by(&self.own, &[], asked) || self.opened_by(&self.held, &self.workspaces, asked)
     }
 
     /// What to keep with work this run hands on, as one account however many
@@ -140,10 +151,26 @@ impl RunAccess {
         if self.opened_by(&self.held, &self.workspaces, asked) {
             return Standing::Has;
         }
-        let waits = self.asks.iter().any(|listed| listed.covers(asked));
+        let waits = self
+            .asks
+            .iter()
+            .any(|listed| listed.covers(asked) || service_among(listed, asked).is_some());
+        // Only a deliberate grant reaches these, however the run runs.
+        if matches!(&asked.item, ResourceItem::Tool { name }
+            if crate::permission::EXPLICIT_GRANT_TOOLS.contains(&name.as_str()))
+        {
+            return Standing::CannotHave;
+        }
+        // A command reads the whole machine but the private places, so a run
+        // that takes what it needs has nothing to name to read a folder.
+        let to_read = matches!(
+            &asked.item,
+            ResourceItem::Folder { access: LocationAccess::Read, .. } if asked.machine.is_none()
+        );
         match (self.preset, waits) {
             (PermissionPreset::Unrestricted, _)
             | (PermissionPreset::UnrestrictedButAsks, false) => Standing::Has,
+            (PermissionPreset::TakesWhatItNeeds, false) if to_read => Standing::Has,
             (PermissionPreset::TakesWhatItNeeds, false) => Standing::CanTake,
             (PermissionPreset::TakesWhatItNeeds | PermissionPreset::UnrestrictedButAsks, true)
             | (PermissionPreset::Workspace, _) => Standing::MustAsk,
@@ -181,11 +208,30 @@ impl RunAccess {
         asked: &Resource,
     ) -> bool {
         let (ResourceItem::Folder { path, access }, None) = (&asked.item, &asked.machine) else {
-            return grants.iter().any(|grant| grant.covers(asked));
+            // As with a folder, one around a service that waits for a yes
+            // does not open it.
+            let waiting: Vec<&str> = self
+                .asks
+                .iter()
+                .filter_map(|listed| service_among(listed, asked))
+                .collect();
+            return grants.iter().any(|grant| {
+                grant.covers(asked)
+                    && waiting.iter().all(|listed| match &grant.item {
+                        ResourceItem::LocalService { path } => Path::new(path).starts_with(listed),
+                        _ => true,
+                    })
+            });
         };
         let private = folders(&self.asks);
         let private: Vec<PathBuf> = private.into_iter().map(|(path, _)| path).collect();
-        let grants = folders(grants);
+        let mut grants = folders(grants);
+        if *access == LocationAccess::Write
+            && let Some(home) = &self.home
+            && !programs_keep(home, Path::new(path))
+        {
+            grants.retain(|(granted, _)| granted != home);
+        }
         matches!(
             self.folder_authority(&grants, workspaces, &private)
                 .resolve(Path::new(path), *access),
@@ -257,9 +303,39 @@ impl RunAccess {
             workspaces,
             held,
             own: Vec::new(),
+            home: self.home.or_else(|| other.home.clone()),
             handed_on: None,
         }
     }
+}
+
+/// Whether `folder` is one that being given the home folder opens for
+/// writing: the home itself, whose files a program may keep its settings in,
+/// and the folders in it whose names start with a dot.
+pub fn programs_keep(home: &Path, folder: &Path) -> bool {
+    folder.strip_prefix(home).is_ok_and(|below| {
+        below
+            .components()
+            .next()
+            .is_none_or(|first| first.as_os_str().as_encoded_bytes().starts_with(b"."))
+    })
+}
+
+/// The path of what `listed` says waits for a yes, where `asked` is a local
+/// service that is it, is inside it or holds it. A service in a private
+/// folder waits as the folder does.
+fn service_among<'a>(listed: &'a Resource, asked: &Resource) -> Option<&'a str> {
+    let ResourceItem::LocalService { path: asked_path } = &asked.item else {
+        return None;
+    };
+    let (ResourceItem::LocalService { path } | ResourceItem::Folder { path, .. }) = &listed.item
+    else {
+        return None;
+    };
+    let (asked_path, listed_path) = (Path::new(asked_path), Path::new(path));
+    (listed.machine == asked.machine
+        && (asked_path.starts_with(listed_path) || listed_path.starts_with(asked_path)))
+    .then_some(path)
 }
 
 /// Whether a run has a thing or needs only to name it.
@@ -387,6 +463,7 @@ mod tests {
             workspaces: vec![attached("/work", true), attached("/work/reference", false)],
             held: all(&["folder.read:/srv/data"]),
             own: all(&["folder:/scratch"]),
+            home: Some("/home/me".into()),
             handed_on: None,
         }
     }
@@ -400,7 +477,12 @@ mod tests {
             (PermissionPreset::Unrestricted, Has, Has),
         ] {
             let run = run(preset);
-            for name in ["folder:/srv/notes", "folder:/srv/data", "login:Mail"] {
+            for name in [
+                "folder:/srv/notes",
+                "folder:/srv/data",
+                "login:Mail",
+                "tool:probe",
+            ] {
                 assert_eq!(run.standing(&named(name)), free, "{preset:?}: {name}");
             }
             for name in ["administrator", "folder.read:/home/me/.ssh/keys"] {
@@ -436,11 +518,63 @@ mod tests {
     #[test]
     fn a_folder_around_a_private_place_does_not_open_it() {
         let mut run = run(PermissionPreset::TakesWhatItNeeds);
-        run.own.extend(all(&["folder:/home/me"]));
+        run.own.extend(all(&["folder:/home"]));
         assert_eq!(run.standing(&named("folder:/home/me/notes")), Has);
         assert_eq!(run.standing(&named("folder:/home/me/.ssh")), MustAsk);
         run.own.extend(all(&["folder:/home/me/.ssh"]));
         assert_eq!(run.standing(&named("folder:/home/me/.ssh")), Has);
+    }
+
+    #[test]
+    fn being_given_the_home_folder_opens_what_programs_keep_there() {
+        let mut run = run(PermissionPreset::TakesWhatItNeeds);
+        run.own = all(&["folder:/home/me"]);
+        for (name, standing) in [
+            ("folder:/home/me", Has),
+            ("folder:/home/me/.config/tool", Has),
+            ("folder:/home/me/Documents", CanTake),
+            ("folder.read:/home/me/Documents", Has),
+            ("folder:/home/me/.ssh", MustAsk),
+        ] {
+            assert_eq!(run.standing(&named(name)), standing, "{name}");
+        }
+        run.workspaces = vec![attached("/home/me", true)];
+        assert_eq!(run.standing(&named("folder:/home/me/Documents")), Has);
+    }
+
+    #[test]
+    fn a_service_that_waits_is_not_opened_by_the_folder_around_it() {
+        let mut run = run(PermissionPreset::TakesWhatItNeeds);
+        run.asks = all(&["service:/run/engine.sock", "folder:/run/user/1"]);
+        for name in [
+            "service:/run",
+            "service:/run/engine.sock",
+            "service:/run/user/1/bus",
+        ] {
+            assert_eq!(run.standing(&named(name)), MustAsk, "{name}");
+        }
+        assert_eq!(run.standing(&named("service:/run/app.sock")), CanTake);
+        run.held = all(&["service:/run", "service:/run/user/1"]);
+        for (name, standing) in [
+            ("service:/run/app.sock", Has),
+            ("service:/run/engine.sock", MustAsk),
+            ("service:/run/user/1/bus", Has),
+        ] {
+            assert_eq!(run.standing(&named(name)), standing, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_tool_that_takes_a_deliberate_grant_is_not_had_by_naming_it() {
+        for preset in [
+            PermissionPreset::TakesWhatItNeeds,
+            PermissionPreset::Unrestricted,
+        ] {
+            let mut run = run(preset);
+            assert_eq!(run.standing(&named("tool:settings")), CannotHave);
+            run.held.extend(all(&["tool:settings"]));
+            assert_eq!(run.standing(&named("tool:settings")), Has);
+        }
     }
 
     #[test]

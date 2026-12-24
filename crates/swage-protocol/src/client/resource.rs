@@ -63,7 +63,8 @@ pub enum ResourceItem {
     Login { name: String },
     /// Something a person can change in Swage.
     Setting { name: String },
-    /// A site the browser opens, by its host name in lower case.
+    /// A site, by its host name in lower case. `*.example.org` is that
+    /// site and every one beneath it.
     Site { host: String },
     /// A service listening on this machine, by the path of its socket or of
     /// a folder of sockets.
@@ -175,6 +176,14 @@ impl ResourceItem {
             ) => access.includes(*asked_access) && Path::new(asked).starts_with(path),
             (Self::LocalService { path }, Self::LocalService { path: asked }) => {
                 Path::new(asked).starts_with(path)
+            }
+            (Self::Site { host }, Self::Site { host: asked }) => {
+                host == asked
+                    || host.strip_prefix("*.").is_some_and(|above| {
+                        asked
+                            .strip_suffix(above)
+                            .is_some_and(|below| below.is_empty() || below.ends_with('.'))
+                    })
             }
             (
                 Self::Folder { .. }
@@ -315,5 +324,13 @@ mod tests {
         assert!(!notes.covers(&named("service:/srv/notes")));
         assert!(named("service:/run/app").covers(&named("service:/run/app/a.sock")));
         assert!(!named("administrator").covers(&named("unconfined")));
+        let sites = named("site:*.example.org");
+        for (site, covered) in [
+            ("site:example.org", true),
+            ("site:mail.example.org", true),
+            ("site:badexample.org", false),
+        ] {
+            assert_eq!(sites.covers(&named(site)), covered, "{site}");
+        }
     }
 }
