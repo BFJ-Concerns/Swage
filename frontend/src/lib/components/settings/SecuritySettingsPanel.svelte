@@ -42,6 +42,8 @@
     read_only: "Read-only — reads and browses, never acts",
     unrestricted: "Unrestricted — asks nothing, no sandbox",
   };
+  // The list of hosts does nothing under any other network.
+  const proxied = $derived(security?.effective.sandbox_network === "proxy");
   const scopeLabel = $derived(topicId ? "this topic" : "the install");
   // The place, in the page's order of security requests, of the reading
   // shown now: an answer is shown only when it was asked for later, so an
@@ -168,7 +170,7 @@
       <p>{labels.sandbox_enabled}{security.effective.sandbox_enabled && security.effective.permission_preset === "unrestricted" ? " for new sessions" : ""}: {security.effective.sandbox_enabled && security.effective.permission_preset !== "unrestricted" ? "On" : "Off"}</p>
       <p>Sandbox network: {NETWORK_LABELS[security.effective.sandbox_network]}</p>
       <p>{labels.local_sockets}: {security.effective.local_sockets.join(", ") || "none"}</p>
-      <p>{labels.egress_hosts}: {security.effective.egress_hosts.join(", ") || "none"}</p>
+      {#if proxied}<p>{labels.egress_hosts}: {security.effective.egress_hosts.join(", ") || "none"}</p>{/if}
       {#if security.effective.environment_passthrough.length}<p>{labels.environment_passthrough}: {security.effective.environment_passthrough.join(", ")}</p>{/if}
       {#if security.effective.permission_preset === "workspace" && !security.effective.questions_skipped}
         <p>Configured approval rules: {security.effective.require_approval.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"}</p>
@@ -217,7 +219,9 @@
           </div>
         </div>
         {@render reachList("local_sockets", "Services on this machine a sandboxed command may connect to, such as Docker or a database: the path of a socket, or of a folder of them, one to a line. Whatever listens on one runs outside the sandbox and can act as you.", "/run/docker.sock")}
-        {@render reachList("egress_hosts", "Used while the sandbox network goes through the recording proxy: hosts a command reaches without the request being judged first, one to a line. *.example.org covers every name under example.org.", "*.example.org")}
+        {#if proxied}
+          {@render reachList("egress_hosts", "Hosts a command reaches through the recording proxy without the request being judged first, one to a line. *.example.org covers every name under example.org.", "*.example.org")}
+        {/if}
         <div class="setting" class:stacked={approvalMode === "own"}>
           <label class="setting-text" for="security-approvals">{labels.require_approval}</label>
           <div class="setting-control stack">

@@ -84,14 +84,27 @@ it("sends explicit null only for controls changed to inherit", async () => {
   await settle();
   expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({
     sandbox_enabled: null, sandbox_network: null, require_approval: null, access_gate: null,
-    permission_preset: null, local_sockets: null, egress_hosts: null,
+    permission_preset: null, local_sockets: null,
   });
+});
+
+it.each(["open", "none"] as const)("leaves out the list of hosts while the sandbox's network is %s", async (network) => {
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue({
+    available_tools: [], scope: { kind: "install" },
+    effective: { local_sockets: [], egress_hosts: ["*.example.org"], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: network, access_gate: "token", require_approval: [] },
+    overrides: { egress_hosts: ["*.example.org"] }, relaxed: [],
+  });
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  expect(document.querySelector('[aria-label="Local sockets for the install"]')).not.toBeNull();
+  expect(document.querySelector('[aria-label="Hosts reached without asking for the install"]')).toBeNull();
+  expect(document.body.textContent).not.toContain("*.example.org");
 });
 
 it.each([false, true])("saves the sockets and hosts a sandboxed command may reach (topic=%s)", async (topic) => {
   const reading: SecuritySettingsResponse = {
     available_tools: [], scope: topic ? { kind: "topic", topic_id: "topic-1" } : { kind: "install" },
-    effective: { local_sockets: ["/run/docker.sock"], egress_hosts: [], environment_passthrough: ["EDITOR"], permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open", access_gate: "token", require_approval: [] },
+    effective: { local_sockets: ["/run/docker.sock"], egress_hosts: [], environment_passthrough: ["EDITOR"], permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "proxy", access_gate: "token", require_approval: [] },
     overrides: {}, relaxed: [],
   };
   vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(reading);
