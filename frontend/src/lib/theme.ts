@@ -2,5 +2,4 @@
 // light or dark setting; the resolved theme is a class on <body>, where every
 // colour token is defined for it.
 
-export type ThemeMode = "light" | "dark" | "system";
 export type ResolvedTheme = "theme-light" | "theme-dark";

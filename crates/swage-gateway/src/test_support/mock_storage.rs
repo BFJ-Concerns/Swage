@@ -1307,15 +1307,29 @@ impl TopicStore for MockStorage {
         }
     }
 
-    async fn delete(&self, id: Uuid) -> Result<bool, StorageError> {
-        let mut db = self.db.lock().await;
-        match db.topics.get(&id) {
-            None => Ok(false),
-            Some(p) if p.is_general => Err(StorageError::ConstraintViolation(
-                "the general scope is not a topic and cannot be deleted".into(),
+    async fn check_deletable(&self, id: Uuid) -> Result<(), StorageError> {
+        match self.db.lock().await.topics.get(&id) {
+            Some(topic) if topic.is_general => Err(StorageError::ConstraintViolation(
+                "The general scope is not a topic and cannot be deleted.".into(),
             )),
-            _ => Ok(db.topics.remove(&id).is_some()),
+            _ => Ok(()),
         }
+    }
+
+    async fn delete(&self, id: Uuid) -> Result<swage_storage::TopicDeletion, StorageError> {
+        self.check_deletable(id).await?;
+        let mut db = self.db.lock().await;
+        if db.topics.remove(&id).is_none() {
+            return Ok(swage_storage::TopicDeletion::NotFound);
+        }
+        Ok(swage_storage::TopicDeletion::Deleted {
+            sessions: db
+                .sessions
+                .values()
+                .filter(|session| session.topic_id == id)
+                .map(|session| session.id)
+                .collect(),
+        })
     }
 }
 
@@ -4486,8 +4500,9 @@ impl ApprovalStore for MockStorage {
         Ok(SessionQuestionResult::InTime(()))
     }
 
-    async fn create_approval(
+    async fn create_approval_as(
         &self,
+        id: Uuid,
         approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError> {
         use swage_protocol::client::question::QuestionOwner;
@@ -4507,7 +4522,7 @@ impl ApprovalStore for MockStorage {
                 .map(|thread| thread.session_id),
         };
         let approval_req = ApprovalRequest {
-            id: Uuid::new_v4(),
+            id,
             owner: approval.owner,
             session_id,
             agent_id: approval.agent_id,

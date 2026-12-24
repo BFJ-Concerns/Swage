@@ -12,4 +12,9 @@ topic_id?: string | null,
 /**
  * An agent whose own skills to include, from its directory's `skills/`.
  */
-agent_id?: string | null, };
+agent_id?: string | null,
+/**
+ * Include as well each skill that only an agent's own directory in the
+ * scope holds, naming those agents in its `agents`.
+ */
+every_agent?: boolean, };

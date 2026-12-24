@@ -5,8 +5,9 @@
 //!
 //! An install may enable the plugin in the same act, so a package is put to
 //! use without a second step. Every summary returned carries the turn-graph
-//! placements the package declares with what became of each, read from the
-//! composition the turn graph serves after the change.
+//! placements the package declares with what became of each: after a change,
+//! from the composition the turn graph then serves; in the list, from what
+//! that composition would be now, and listing records nothing.
 
 use std::path::Path;
 
@@ -29,7 +30,7 @@ pub async fn list(state: &AppState) -> Result<PluginListResponse, PluginServiceE
         response.provider_calls = provider_call_placement(state);
         response
     };
-    let composed = state.turn_graph.placements().await;
+    let composed = state.turn_graph.placements_as_read().await;
     for summary in &mut response.plugins {
         attach_outcomes(summary, &composed);
     }
@@ -129,20 +130,25 @@ pub async fn set_enablement(
     Ok(with_placements(state, summary).await)
 }
 
-/// Delete a topic and discard its in-memory plugin decisions.
+/// Delete a topic and discard its in-memory plugin decisions. Names the
+/// sessions that went with it, or `None` where a workflow run in it is still
+/// open and nothing was deleted.
 pub(crate) async fn delete_topic(
     state: &AppState,
     id: Uuid,
-) -> Result<(), swage_core::GatewayError> {
+) -> Result<Option<Vec<Uuid>>, swage_core::GatewayError> {
     let _installing = state.plugins.install_lock.lock().await;
-    crate::service::TopicService::for_gateway(state)
+    let Some(sessions) = crate::service::TopicService::for_gateway(state)
         .delete_topic(id)
-        .await?;
+        .await?
+    else {
+        return Ok(None);
+    };
     for plugin in state.plugins.write().values_mut() {
         plugin.enabled_topics.remove(&id);
         plugin.disabled_topics.remove(&id);
     }
-    Ok(())
+    Ok(Some(sessions))
 }
 
 /// `summary` with what became of each placement its package declares,

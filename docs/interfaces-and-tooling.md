@@ -101,6 +101,10 @@ it compares the host and port in `Origin` with `Host` or
 `X-Forwarded-Host`. A request that fails the check receives a 403. No route
 changes anything under the methods it leaves out.
 
+A request a browser makes ahead of a click, which it marks with
+`Sec-Purpose: prefetch`, receives a 403 on any binding. The page loads as usual
+when it is opened.
+
 A proxy must pass `Origin`, `Sec-Fetch-Site`, the socket's `page_token`
 query and the `x-swage-page-request` header through unchanged. If the proxy
 connects to Swage over loopback, or runs on the machine of a gateway bound to
@@ -1646,7 +1650,9 @@ screen refetches when an entry is saved or removed anywhere.
 In the topic's settings, open the **Folders** tab. On the row of a folder
 that is no longer at its path, click **Browse folders…**, which opens at the
 nearest folder above the old path that is still there, or type the new path
-on the gateway host. Then click **Use this path**. Relinking updates the
+on the gateway host. Where a link has been put in the folder's place, the row
+says where the path leads now and has that place filled in. Then click
+**Use this path**. Relinking updates the
 path and clears the missing flag; the attachment's label, configured
 permissions, trust state, and default status are preserved.
 
@@ -1920,9 +1926,9 @@ gateway, so a page you have just left or reloaded is not taken for one.
 A message you send while the page is still connecting, or reconnecting,
 waits for the connection and is then sent once, whether or not you have
 opened another session or pressed **Reconnect** meanwhile. If the page
-cannot connect within twenty seconds, or the conversation is open in
-another tab, the message is not sent: its text goes back into the message
-box, with the reason shown beneath it.
+cannot connect within twenty seconds, the conversation is open in another
+tab, or you press **Stop** first, the message is not sent: its text goes
+back into the message box, with the reason shown beneath it.
 
 ## Turn completion states
 

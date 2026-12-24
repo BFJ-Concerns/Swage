@@ -669,7 +669,7 @@ impl AppState {
             codex_config.command = command;
         }
         let codex_supervisor = AppServerSupervisor::new(codex_config);
-        let worktree_root = config_root.join("worker-worktrees");
+        let worktree_root = config_root.join(crate::worktree::WORKTREES_DIR);
         let plugins = Arc::new(crate::plugin::PluginService::new(
             storage.clone(),
             config_root.join(crate::plugin::PLUGINS_DIR),

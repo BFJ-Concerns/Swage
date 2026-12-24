@@ -36,6 +36,8 @@ export interface ConnectionStore {
     threadId?: string | null,
     clientId?: string,
   ): void;
+  /** Give back, with `reason`, each message still waiting for its connection. */
+  takeBackMessages?(conversationId: string, reason: string): void;
   onServerEvent(handler: (event: ServerEvent, conversationId: string) => void): void;
 }
 
@@ -218,6 +220,10 @@ export function createConnectionStore(
         ...(threadId ? { thread_id: threadId } : {}),
         ...(selectedModelId ? { selected_model_id: selectedModelId } : {}),
       });
+    },
+
+    takeBackMessages(conversationId: string, reason: string): void {
+      clients.get(conversationId)?.takeBackMessages(reason);
     },
 
     onServerEvent(handler: (event: ServerEvent, conversationId: string) => void): void {

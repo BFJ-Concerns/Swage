@@ -83,32 +83,37 @@ pub(super) async fn request_sandbox_degradation_approval(
     }
     let offered =
         subject.offered_scopes(&crate::question::question_place(state, session_id).await?);
-    let approval = state
-        .storage
-        .create_approval(NewApprovalRequest {
-            owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
-            agent_id: agent_id.to_owned(),
-            subject: subject.clone(),
-            offered: offered.clone(),
-            tool_name: None,
-            tool_arguments: None,
-            hook_name: Some("sandbox_degradation".to_string()),
-            prompt: prompt.clone(),
-            context: Some(context.clone()),
-            timeout_at,
-            timeout_policy: timeout_policy.clone(),
-        })
-        .await?;
-
+    // Registered, and the turn put to waiting, before the question is stored:
+    // whoever reads it may answer at once, and an answer that finds nobody
+    // waiting expires it.
+    let approval_id = Uuid::new_v4();
+    let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
+    let _registration = super::dispatcher::build_approval_registrar(
+        state.approval_channels.clone(),
+    )(approval_id, decision_tx);
     state
         .storage
         .update_turn_state(turn_id, TurnState::AwaitingApproval)
         .await?;
-
-    let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
-    let _registration = super::dispatcher::build_approval_registrar(
-        state.approval_channels.clone(),
-    )(approval.id, decision_tx);
+    let approval = state
+        .storage
+        .create_approval_as(
+            approval_id,
+            NewApprovalRequest {
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
+                agent_id: agent_id.to_owned(),
+                subject: subject.clone(),
+                offered: offered.clone(),
+                tool_name: None,
+                tool_arguments: None,
+                hook_name: Some("sandbox_degradation".to_string()),
+                prompt: prompt.clone(),
+                context: Some(context.clone()),
+                timeout_at,
+                timeout_policy: timeout_policy.clone(),
+            },
+        )
+        .await?;
 
     let _ = ws_tx.send(ServerEvent::ApprovalRequired {
         approval_id: approval.id,

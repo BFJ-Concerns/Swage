@@ -185,21 +185,11 @@ describe("Channel linking controls", () => {
     }));
   });
 
-  it("issues a code for the chosen integration through the gateway", async () => {
-    const fetchSpy = mockLists();
+  it("offers a code only for an integration that redeems one", async () => {
+    mockLists();
     openChannels();
     await vi.waitFor(() => expect(integrationSelect()).toHaveAccessibleName("Integration"));
-    const selector = integrationSelect()!;
-    const threadOption = Array.from(selector.options).find((option) => option.textContent === "Development threads");
-    expect(threadOption?.value).toBe("dev_thread");
-    selectOption(selector, threadOption!.value);
-    fetchSpy.mockImplementationOnce(async () => Response.json({ integration: "dev_thread", link_code: "new-thread-code", expires_at: expiry }));
-    clickButton("Issue link code");
-    await vi.waitFor(() => expect(fetchSpy.mock.calls.some(([url, options]) =>
-      url === "/api/onboarding/channels/link-codes" && options?.method === "POST" &&
-      JSON.parse(options.body as string).integration === "dev_thread"
-    )).toBe(true));
-    await vi.waitFor(() => expect(document.body.textContent).toContain("new-thread-code"));
+    expect(Array.from(integrationSelect()!.options, (option) => option.value)).toEqual(["telegram"]);
   });
 
   it("shows each code with instructions for its own integration", async () => {

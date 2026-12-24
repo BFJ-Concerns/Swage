@@ -34,7 +34,8 @@ pub(super) const DESCRIPTION: &str = "Read or change the reasoning effort of thi
      once they agree. Where it is false there is nothing to warn of.\n\n\
      It applies when the person asks what effort this session is running at, or asks for more \
      or less reasoning from here on. It reads and changes the calling session only: another \
-     session's effort is changed in that session, by the person or by asking its agent. A turn \
+     session's effort is changed with `conversation`'s `set_conversation_effort`, where you \
+     have that tool, or in that session, by the person or by its own agent. A turn \
      that a workflow call or a delegation starts at an effort of its own runs at that effort \
      whatever the session's is. When a message from the person moves the session to another \
      model, a chosen level the new model is not served at is cleared, and the session takes \

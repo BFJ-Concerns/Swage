@@ -9,6 +9,10 @@ use std::{
 use tokio::{process::Command, sync::Mutex};
 use uuid::Uuid;
 
+/// The folder of the data root that holds one folder of worktrees for each
+/// owner.
+pub(crate) const WORKTREES_DIR: &str = "worker-worktrees";
+
 #[derive(Debug, Clone)]
 pub struct WorktreeConfig {
     pub root: PathBuf,

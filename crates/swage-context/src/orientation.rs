@@ -88,6 +88,9 @@ pub struct ReadableWorkspace {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingWorkspace {
     pub path: String,
+    /// The folder the path leads to now, by a link put there since the
+    /// operator attached it.
+    pub leads_to: Option<String>,
     /// Whether tool paths would resolve in it were it there. The session then
     /// has a scratch directory in its stead.
     pub is_working_directory: bool,
@@ -385,8 +388,9 @@ this work. The operator can put the folder back, or give its new place under \
 Folders in the topic's settings, and it is the working directory again from \
 the next turn.";
 
-/// The tool `MISSING_WORKING_DIRECTORY_RELINK` names. The gateway holds it to
-/// a registered tool, as it does the preferences' tools.
+/// The tool `MISSING_WORKING_DIRECTORY_RELINK` and
+/// `WORKSPACE_LEADS_ELSEWHERE_RELINK` name. The gateway holds it to a
+/// registered tool, as it does the preferences' tools.
 pub const WORKSPACE_RELINK_TOOL: &str = "topic";
 
 /// How an agent with the `topic` tool finds the folder and points the topic
@@ -406,21 +410,64 @@ or name them to whoever sent you this work. Once it is relinked you can go \
 on with the work straight away, giving full paths, since relative ones \
 resolve in the scratch directory until the next turn.";
 
+/// What a path that now leads somewhere else means, said whenever a
+/// workspace line gives such a place. [`MISSING_WORKSPACES`] offers a move as
+/// the likely reason a folder is gone; a link left by a move looks the same
+/// as one put there to widen what agents reach, so this says that neither is
+/// shown and that the place is the operator's to accept.
+const WORKSPACE_LEADS_ELSEWHERE: &str = "\
+Where the line of a missing workspace says that its path now leads somewhere, \
+a link has been put into the path since the operator attached the folder. \
+The folder may have been moved there and the link left behind, or the link \
+may lead to something they never meant you to have; nothing in the link shows \
+which. They gave access to the folder and have not been asked about that \
+place, so this attachment gives you no access to it. Do not work there by \
+any other route unless they ask you to or another workspace listed above \
+covers the place. Tell the operator that the path now leads there, giving the \
+path and the place, or say it in the reply you return where they are not in \
+this conversation; once is enough while nothing changes. If the place is the \
+right one, they can accept it with \"Use this path\" under Folders in the \
+topic's settings. If the folder itself is put back at its path, it is in use \
+again from the next turn.";
+
+/// How an agent with the `topic` tool has the new place accepted. It stands
+/// in for [`MISSING_WORKING_DIRECTORY_RELINK`], under which a matching name
+/// is enough to relink. The operator's word is asked for because the call
+/// alone does not always ask them, as where they have questions skipped. A
+/// turn nobody attends, one that answers a messaging channel included, is
+/// refused the relink.
+const WORKSPACE_LEADS_ELSEWHERE_RELINK: &str = "\
+With the `topic` tool, a workspace whose path now leads somewhere else can be \
+relinked to that place: give the place to `relink_topic_workspace` as the \
+path. The trust and access the workspace had then apply there, and the \
+operator is not always asked to approve the call, so make it only when they \
+have said, to you or through whoever sent you this work, that the place is \
+the one they mean. A matching name does not settle it. Once it is relinked \
+you can work there straight away, giving full paths.";
+
 /// The paragraphs on missing workspaces, for a session that has any. They
 /// name no path, since the workspace lines above them do.
 fn missing_workspaces_guidance(
     missing: &[MissingWorkspace],
     offered_tools: &BTreeSet<String>,
 ) -> String {
+    let can_relink = offered_tools.contains(WORKSPACE_RELINK_TOOL);
+    let leads_elsewhere = missing.iter().any(|workspace| workspace.leads_to.is_some());
     let mut paragraphs = vec![MISSING_WORKSPACES];
-    if missing
+    if leads_elsewhere {
+        paragraphs.push(WORKSPACE_LEADS_ELSEWHERE);
+    }
+    if let Some(working_directory) = missing
         .iter()
-        .any(|workspace| workspace.is_working_directory)
+        .find(|workspace| workspace.is_working_directory)
     {
         paragraphs.push(MISSING_WORKING_DIRECTORY);
-        if offered_tools.contains(WORKSPACE_RELINK_TOOL) {
+        if can_relink && working_directory.leads_to.is_none() {
             paragraphs.push(MISSING_WORKING_DIRECTORY_RELINK);
         }
+    }
+    if leads_elsewhere && can_relink {
+        paragraphs.push(WORKSPACE_LEADS_ELSEWHERE_RELINK);
     }
     paragraphs.join("\n\n")
 }
@@ -562,7 +609,15 @@ impl OrientationElement {
             } else {
                 "missing"
             };
-            place.push_str(&format!("Workspace: {} — {role}\n", workspace.path));
+            let leads_to = workspace
+                .leads_to
+                .as_ref()
+                .map(|place| format!("; the path now leads to {place}"))
+                .unwrap_or_default();
+            place.push_str(&format!(
+                "Workspace: {} — {role}{leads_to}\n",
+                workspace.path
+            ));
         }
         place.push_str(&format!(
             "Session started: {}\n",
@@ -1010,25 +1065,36 @@ mod tests {
     /// session works in, the last where the agent can also relink it.
     #[test]
     fn missing_workspace_guidance_follows_the_folder_and_the_tools() {
-        for (is_working_directory, tool, expected) in [
-            (None, Some(WORKSPACE_RELINK_TOOL), [false, false, false]),
+        const TOOL: Option<&str> = Some(WORKSPACE_RELINK_TOOL);
+        const PLACE: Option<&str> = Some("/private");
+        // The missing folder, as whether it was the working one and where its
+        // path leads now; then the paragraphs stated, in the order below.
+        for (folder, tool, expected) in [
+            (None, TOOL, [false, false, false, false, false]),
             (
-                Some(false),
-                Some(WORKSPACE_RELINK_TOOL),
-                [true, false, false],
+                Some((false, None)),
+                TOOL,
+                [true, false, false, false, false],
             ),
-            (Some(true), None, [true, true, false]),
-            (Some(true), Some(WORKSPACE_RELINK_TOOL), [true, true, true]),
+            (Some((true, None)), None, [true, false, true, false, false]),
+            (Some((true, None)), TOOL, [true, false, true, true, false]),
+            (
+                Some((false, PLACE)),
+                None,
+                [true, true, false, false, false],
+            ),
+            (Some((false, PLACE)), TOOL, [true, true, false, false, true]),
+            (Some((true, PLACE)), None, [true, true, true, false, false]),
+            (Some((true, PLACE)), TOOL, [true, true, true, false, true]),
         ] {
             let mut environment = bare_environment();
-            environment
-                .missing_workspaces
-                .extend(
-                    is_working_directory.map(|is_working_directory| MissingWorkspace {
-                        path: "/projects/allotment".into(),
-                        is_working_directory,
-                    }),
-                );
+            environment.missing_workspaces.extend(folder.map(
+                |(is_working_directory, leads_to)| MissingWorkspace {
+                    path: "/projects/allotment".into(),
+                    leads_to: leads_to.map(str::to_owned),
+                    is_working_directory,
+                },
+            ));
             let text = OrientationElement::new(
                 environment,
                 vec![],
@@ -1039,15 +1105,22 @@ mod tests {
                 .text_content();
             let stated = [
                 MISSING_WORKSPACES,
+                WORKSPACE_LEADS_ELSEWHERE,
                 MISSING_WORKING_DIRECTORY,
                 MISSING_WORKING_DIRECTORY_RELINK,
+                WORKSPACE_LEADS_ELSEWHERE_RELINK,
             ]
             .map(|paragraph| text.contains(paragraph));
             assert_eq!(stated, expected, "{text}");
-            let is_missing = is_working_directory.is_some();
+            let is_missing = folder.is_some();
             assert_eq!(
                 text.contains("Workspace: /projects/allotment — missing"),
                 is_missing,
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("; the path now leads to /private\n"),
+                folder.is_some_and(|(_, leads_to)| leads_to.is_some()),
                 "{text}"
             );
             assert_eq!(

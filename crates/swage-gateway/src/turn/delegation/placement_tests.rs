@@ -980,3 +980,152 @@ async fn delegated_child_names_parent_selected_non_default_workspace() {
     assert!(text.contains(&format!("Working directory: {}", selected.display())));
     assert!(!text.contains("No workspace is attached"));
 }
+
+/// A placed worker hands on the directory it was given. Where a link has
+/// replaced that since, nothing it dispatches is placed where the link leads,
+/// though the attached folder both were given under still stands.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placement_replaced_by_a_link_is_not_handed_to_another_worker() {
+    let fixture = tempfile::tempdir().expect("placement fixture");
+    let root = fixture.path().canonicalize().unwrap();
+    let (project, private) = (root.join("project"), root.join("private"));
+    let part = project.join("part");
+    std::fs::create_dir_all(&part).unwrap();
+    std::fs::create_dir(&private).unwrap();
+    init_test_git_repository(&private);
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-d").await;
+    storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id: topic.id,
+            label: "Project".into(),
+            path: project.to_string_lossy().into_owned(),
+            permissions: vec!["read".into(), "write".into()],
+            is_trusted: true,
+        })
+        .await
+        .expect("attach the project");
+    let placement = serde_json::json!({
+        WORKER_PLACEMENT_CWD_METADATA_KEY: part,
+        WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY: true,
+        WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY: project,
+        WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY: Uuid::new_v4(),
+    });
+    let session = storage
+        .create_session(NewSession {
+            metadata: Some(placement.clone()),
+            ..new_session(topic.id)
+        })
+        .await
+        .expect("the placed worker's session");
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("thread");
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Processing,
+            user_input: Some("hand work on".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("turn");
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(MultiRoundMockProvider::new(vec![vec![
+            StreamChunk::Delta {
+                content: "done".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]])) as Arc<dyn LlmProvider>,
+        sandboxed_turn_config(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.join("swage-home"),
+    )
+    .with_worktree_root(root.join("worker-worktrees"))
+    .with_test_sandbox();
+    let delegate =
+        |call: &'static str,
+         cwd: Option<String>,
+         isolation: Option<swage_protocol::client::workflow::WorkerIsolation>| {
+            let handler = GatewayDelegationHandler::new(state.clone());
+            async move {
+                handler
+                    .handle_delegation(
+                        "agent-d",
+                        "Work where the sender works",
+                        None,
+                        None,
+                        cwd,
+                        isolation,
+                        None,
+                        None,
+                        DispatchContextComposition::default(),
+                        call,
+                        "gateway",
+                        turn.id,
+                        topic.id,
+                        CancellationToken::new(),
+                        DelegateCompletionMode::Wait,
+                        false,
+                    )
+                    .await
+            }
+        };
+    let placed = async || {
+        storage
+            .list_sessions_by_agent_id("agent-d")
+            .await
+            .expect("sessions")
+            .into_iter()
+            .map(|session| session.metadata.unwrap()[WORKER_PLACEMENT_CWD_METADATA_KEY].clone())
+            .collect::<Vec<_>>()
+    };
+    delegate("before", None, None)
+        .await
+        .expect("the directory it was given");
+    assert_eq!(placed().await, [serde_json::json!(part)]);
+
+    std::fs::rename(&part, project.join("aside")).unwrap();
+    std::os::unix::fs::symlink(&private, &part).unwrap();
+    let there = || Some(part.to_string_lossy().into_owned());
+    for (call, cwd, isolation) in [
+        ("inherited", None, None),
+        ("named", there(), None),
+        (
+            "worktree",
+            there(),
+            Some(swage_protocol::client::workflow::WorkerIsolation::Worktree),
+        ),
+    ] {
+        let error = delegate(call, cwd, isolation)
+            .await
+            .err()
+            .expect(call)
+            .to_string();
+        assert!(error.contains("now leads to"), "{call}: {error}");
+    }
+    assert_eq!(placed().await.len(), 1, "nobody was placed there");
+
+    // A named worker the sender goes on with was given the same directory.
+    let error = reauthorise_named_child_placement(
+        &state, topic.id, turn.id, session.id, None, None, &placement,
+    )
+    .await
+    .expect_err("the named worker's own directory")
+    .to_string();
+    assert!(error.contains("now leads to"), "{error}");
+}

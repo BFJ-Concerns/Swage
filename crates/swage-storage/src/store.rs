@@ -66,11 +66,26 @@ pub trait TopicStore: Send + Sync {
         slug: Option<TopicSlug>,
         tags: Option<Vec<String>>,
     ) -> Result<Topic, StorageError>;
-    /// Delete a topic and cascade its sessions.
-    ///
-    /// Returns `true` if the topic existed and was removed, `false` if not found.
-    /// Returns `StorageError::ConstraintViolation` if called on the default topic.
-    async fn delete(&self, id: Uuid) -> Result<bool, StorageError>;
+    /// Whether [`TopicStore::delete`] would refuse the topic for what it is
+    /// or holds, found by deleting it and putting everything back. A refusal
+    /// is a `StorageError::ConstraintViolation` saying why, in words for the
+    /// person who asked. Workflow runs still open are no refusal: they are
+    /// ended first.
+    async fn check_deletable(&self, id: Uuid) -> Result<(), StorageError>;
+    /// Delete a topic and cascade its sessions, unless a workflow run in it
+    /// is still open. Refuses as [`TopicStore::check_deletable`] does.
+    async fn delete(&self, id: Uuid) -> Result<TopicDeletion, StorageError>;
+}
+
+/// What became of a topic's deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopicDeletion {
+    /// The topic is gone, and with it the sessions named here.
+    Deleted { sessions: Vec<Uuid> },
+    /// There is no such topic.
+    NotFound,
+    /// Nothing was deleted: a workflow run in the topic has not ended.
+    WorkflowRunsOpen,
 }
 
 /// An operator mutation of a topic's workspace attachment.
@@ -1701,10 +1716,25 @@ pub trait TurnGraphStore: Send + Sync {
 /// (Approved / Rejected / Expired).
 #[async_trait]
 pub trait ApprovalStore: Send + Sync {
-    /// Persist a new approval request. Assigns `id`, sets `state = Pending`,
-    /// and leaves `decided_at` as `None`. Returns the stored record.
+    /// Persist a new approval request under an id of its own; see
+    /// [`Self::create_approval_as`].
+    ///
+    /// For a question nothing in the process waits on. One that something
+    /// does wait on takes `create_approval_as`, so that the wait is
+    /// registered before anyone can read the question.
     async fn create_approval(
         &self,
+        approval: NewApprovalRequest,
+    ) -> Result<ApprovalRequest, StorageError> {
+        self.create_approval_as(Uuid::new_v4(), approval).await
+    }
+
+    /// Persist a new approval request under `id`, with `state = Pending` and
+    /// no `decided_at`. Returns the stored record. It can be read, and so
+    /// answered, from the moment it is stored: before this returns.
+    async fn create_approval_as(
+        &self,
+        id: Uuid,
         approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError>;
 
@@ -2679,7 +2709,10 @@ mod tests {
         ) -> Result<Topic, StorageError> {
             unimplemented!()
         }
-        async fn delete(&self, _: Uuid) -> Result<bool, StorageError> {
+        async fn check_deletable(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn delete(&self, _: Uuid) -> Result<TopicDeletion, StorageError> {
             unimplemented!()
         }
     }
@@ -4132,8 +4165,9 @@ mod tests {
             Ok(crate::model::SessionQuestionResult::Closed)
         }
 
-        async fn create_approval(
+        async fn create_approval_as(
             &self,
+            _: Uuid,
             _: NewApprovalRequest,
         ) -> Result<ApprovalRequest, StorageError> {
             unimplemented!()
