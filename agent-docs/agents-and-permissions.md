@@ -209,8 +209,9 @@ would send the linked chat's replies to a second destination the person
 redeeming the code never sees, and `list_channel_links` gives an agent a
 link's `home_target` with its `url` cut to its origin. `skill` switches a skill for the
 install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`). Provider
-sign-in (`/api/settings/providers/{id}/sign-in`, Codex alone) is in no
-resource, so no agent reads, starts or ends one:
+sign-in (`/api/settings/providers/{id}/sign-in`; every installed program's is
+read there, and only Codex's started or ended) is in no resource, so no agent
+reads, starts or ends one:
 `catalogue::WITHOUT_A_RESOURCE` holds `start_provider_sign_in` and
 `sign_out_provider`, which `settings` is owed. `provider_sign_out` records
 `sign_out_provider` under `model_provider` with its caller.
@@ -273,7 +274,7 @@ effort chosen for it.
 | Field | Values | `null` clears it, so that what applies is | Refused |
 |---|---|---|---|
 | `default_effort` | an effort level | the listing's default, where it declares one the model's effort control does not exclude | A new or changed level on a model served no effort control, naming the model; a level it already had is kept |
-| `reasoning_replay` | `off`, `tool_rounds`, `every_request` | the listing's value, else the provider's default | For a `codex` or `plugin` provider, `null` included |
+| `reasoning_replay` | `off`, `tool_rounds`, `every_request` | the listing's value, else the provider's default | For a `codex`, `antigravity`, `claude-subscription` or `plugin` provider, `null` included |
 | `accepts_supplied_reasoning` | `true`, `false` | false where the listing says the model does not reason, else the protocol's default | Never |
 | `drops_earlier_reasoning` | `true`, `false` | the protocol's default | Never |
 | `effort_change_costs_cache` | `true`, `false` | the listing's answer, else the protocol's for that model | Never |
@@ -290,8 +291,8 @@ effort chosen for it.
   `effort_change_costs_cache`, `reads_images` and `supports_tools` in force,
   each beside a `<name>_source`: `model`, `listing`, `protocol_default`,
   `provider` for an output limit the endpoint stated, or null where no
-  source gives a value. A model on a `codex` or `plugin` provider has
-  `reasoning_replay` `off` from `protocol_default`.
+  source gives a value. A model on a `codex`, `antigravity`, `claude-subscription`
+  or `plugin` provider has `reasoning_replay` `off` from `protocol_default`.
 - Only `list` gives the model's own `capabilities`, and `missing_from_listing`
   when the provider's listing no longer names it.
 - An `update` of one setting is recorded under that setting's action
@@ -558,6 +559,7 @@ The built-in adapters declare:
 | Responses (OpenAI) | Same as Chat Completions |
 | Google | Budget (`google_effort_capability`, id trimmed and lower-cased): prefix `gemini-2.5-flash-lite` `512`–`24576` tokens, other prefix `gemini-2.5-flash` `1`–`24576` tokens; `can_disable: true`. Any other id returns `None`. |
 | Codex | Levels: `low`, `medium`, `high`, `xhigh`; `can_disable: false` for ids starting `gpt-5.`; others return `None` |
+| Antigravity, Claude subscription | `None` from the protocol; the program's listing declares levels, `can_disable: false` (`installed_program::account::models`) |
 | Plugin | `None` from the adapter's own account; a plugin adapter's `models()` declares controls as a listing |
 
 A catalogue entry's `capabilities.effort` overrides the listing's and the
@@ -569,7 +571,8 @@ own declaration and its provider's protocol: `None` on every protocol; any
 shape on `plugin`; `Levels` on `openai`, `openai-responses`, `anthropic`
 and `openrouter`; `Budget` on `google`; `Switch` on `openrouter`, and on
 `openai` when the row's own `effort_parameters.switch` is set; `Levels`
-with `can_disable: false` on `codex`. Config validation
+with `can_disable: false` on `codex`, `antigravity` and
+`claude-subscription`. Config validation
 (`swage-config/src/validation.rs`) refuses every other combination at
 `models.entries.<id>.capabilities.effort`.
 
@@ -784,6 +787,14 @@ plugin and nested Python dispatchers:
   sandbox, but a command it was given leave to run may run outside it. The
   commands and file changes it asks to make are judged as calls of those tools
   (`ToolDispatcher::review_action`), and raise the same questions.
+- Turns in Antigravity and Claude Code (`installed_program/`) follow the
+  preset by the same review. Claude Code is started without tools of its own,
+  so all it does is a call of the session's tools. Antigravity asks leave for
+  each action of its own, which is judged as `shell`, `file_read`,
+  `file_write` or `file_edit` (`installed_program/requests.rs`). Its command
+  counts as confined only where every root of the session is writable with
+  nothing narrower inside it (`reach::holds_whole`) and the command does not
+  ask to leave Antigravity's sandbox.
 
 `GET`/`PUT /api/conversations/{id}/permission-preset` reads and switches it.
 The switch is the person's alone: no tool offers the `PUT`, and an agent
@@ -1134,7 +1145,10 @@ also their session bus, runtime directory and GnuPG home
 or an agent's `config.toml` that sets that list fails to load. Nothing filters
 that list: a provider key or the secret store's key named in
 `environment_passthrough` reaches every such process, so they are absent
-only while the install leaves them off it.
+only while the install leaves them off it. The exception is an installed
+program that runs turns on the operator's own account
+(`CommandPlacement::OperatorAccount`: Antigravity, Claude Code), which takes
+what a host process does without that list.
 
 To turn sandboxing off for a topic, add this to its `config.toml`:
 

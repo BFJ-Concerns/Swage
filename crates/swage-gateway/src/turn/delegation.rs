@@ -1644,7 +1644,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
         }
         let child_provider =
-            crate::startup::selected_model_provider(&self.state, &target_resolved).await;
+            crate::startup::conversation_completion_provider(&self.state, &target_resolved).await;
         if !retain_effort {
             // A child on its conversation's model starts at the effort the
             // conversation chose for it, where it chose one.

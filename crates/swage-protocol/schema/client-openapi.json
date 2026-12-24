@@ -7000,6 +7000,16 @@
             "type": "string"
           },
           {
+            "const": "antigravity",
+            "description": "Google's Antigravity CLI installed beside the gateway, on the sign-in\nit holds itself.",
+            "type": "string"
+          },
+          {
+            "const": "claude-subscription",
+            "description": "Anthropic's Claude Code installed beside the gateway, on the Claude\nsubscription it is signed in to itself.",
+            "type": "string"
+          },
+          {
             "const": "plugin",
             "description": "An endpoint an installed plugin's provider adapter speaks for.",
             "type": "string"
@@ -7219,10 +7229,12 @@
         "type": "object"
       },
       "ProviderSignInStatus": {
+        "description": "Where a provider's sign-in stands. `not_on_plan` is a program signed in\nwith something other than the person's plan, such as an API key, which is\ngiven no turn.",
         "enum": [
           "signed_out",
           "signing_in",
           "signed_in",
+          "not_on_plan",
           "expired"
         ],
         "type": "string"
@@ -8331,7 +8343,7 @@
             "type": "boolean"
           },
           "environment_passthrough": {
-            "description": "Names of the gateway's environment variables a command started for\nan agent is also given, sandboxed or not. Every other variable of the\ngateway's own stays out of a command's environment, which carries\nonly the development settings (path, home, locale, terminal, tool\ncaches, git configuration), the proxy on the host's network, and\nthese.",
+            "description": "Names of the gateway's environment variables a command started for\nan agent is also given, sandboxed or not. Antigravity, Claude Code\nand the commands Antigravity runs itself are not given them. Every other variable of the\ngateway's own stays out of a command's environment, which carries\nonly the development settings (path, home, locale, terminal, tool\ncaches, git configuration), the proxy on the host's network, and\nthese.",
             "items": {
               "type": "string"
             },
