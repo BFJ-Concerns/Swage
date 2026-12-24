@@ -1635,6 +1635,29 @@ impl SessionStore for MockStorage {
         Ok(session.clone())
     }
 
+    async fn change_session_model(
+        &self,
+        id: Uuid,
+        model: String,
+        metadata: Vec<(&'static str, Option<serde_json::Value>)>,
+        records: Vec<swage_storage::NewAuditEvent>,
+    ) -> Result<Session, StorageError> {
+        if !records.is_empty() && self.fail_audit_writes.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed("audit write failed".into()));
+        }
+        for (key, value) in metadata {
+            match value {
+                Some(value) => self.set_session_metadata_key(id, key, value).await?,
+                None => self.clear_session_metadata_key(id, key).await?,
+            };
+        }
+        let session = self.set_session_selected_model(id, Some(model)).await?;
+        for record in records {
+            swage_storage::AuditStore::create_audit_event(self, record).await?;
+        }
+        Ok(session)
+    }
+
     async fn set_session_permission_preset(
         &self,
         id: Uuid,

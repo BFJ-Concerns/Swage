@@ -3,20 +3,61 @@
 //! that makes a model the conversation's from its next turn.
 
 use swage_core::GatewayError;
+use swage_storage::Session;
 use uuid::Uuid;
 
-use crate::{state::AppState, turn};
+use crate::{
+    config_change::{ConfigChange, ConfigChangeCaller, config_change_event},
+    conversation_effort,
+    state::AppState,
+    turn,
+};
 
-/// Make `model` the conversation's model, as the catalogue its next turn
-/// is admitted under offers it by that key. A change is recorded as a
-/// `configuration_change` against the conversation, with the model before
-/// and after, attributed to `caller`.
+/// Make `model` the conversation's model: one that the catalogue its next
+/// turn is admitted under offers, by its key or by an alias. A change is
+/// recorded as a `configuration_change` against the conversation, with the
+/// model before and after, attributed to `caller`. Choosing the model the
+/// conversation already has changes no model, and returns an effort that the
+/// model does not take to its default.
 pub(crate) async fn select(
     state: &AppState,
     session_id: Uuid,
     model: &str,
-    caller: crate::config_change::ConfigChangeCaller<'_>,
+    caller: ConfigChangeCaller<'_>,
 ) -> Result<String, GatewayError> {
+    let _settings = state.config_updates.lock().await;
+    let (_, config) = next_admission(state, session_id).await?;
+    let key = turn::resolve_requested_turn_model(&config, model)?;
+    change(state, session_id, &config, &key, caller).await?;
+    Ok(key)
+}
+
+/// Make the model a waiting message was sent for, an offered key, the
+/// conversation's own, as the message would were it to run at once.
+pub(crate) async fn take_from_message(
+    state: &AppState,
+    session_id: Uuid,
+    choice: &str,
+) -> Result<String, GatewayError> {
+    let _settings = state.config_updates.lock().await;
+    let (session, config) = next_admission(state, session_id).await?;
+    let key = turn::resolve_offered_model_key(&config, choice)?;
+    make_own(
+        state,
+        session,
+        &config,
+        &key,
+        ConfigChangeCaller::MODEL_CHOICE,
+    )
+    .await?;
+    Ok(key)
+}
+
+/// The conversation, and the configuration its next turn is admitted under.
+async fn next_admission(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<(Session, swage_config::ResolvedConfig), GatewayError> {
     let session = state
         .storage
         .get_session(session_id)
@@ -30,41 +71,56 @@ pub(crate) async fn select(
             .ok_or(GatewayError::TopicNotFound {
                 id: session.topic_id,
             })?;
-    let _settings = state.config_updates.lock().await;
     let (config, _) =
         turn::resolve_turn_admission_config(state, &topic.location(), &session, None).await?;
-    let key = turn::resolve_offered_model_key(&config, model)?;
-    make_own(state, session, &config, &key, caller).await?;
-    Ok(key)
+    Ok((session, config))
 }
 
-/// Make the offered model `key` the conversation's own from its next turn:
-/// keep it, record the change as a `configuration_change` against the
-/// conversation with the model before and after, attributed to `caller`,
-/// fit the conversation's effort to it, and tell open views. Naming the
-/// model the conversation already has changes nothing, its effort
-/// included. Returns the session as it now stands.
+/// Make the offered model `key` the conversation's own from its next turn,
+/// as [`select`] does, for a message that carries the model it was sent
+/// with. Every message carries one, so one naming the model the conversation
+/// already has changes nothing, its effort included. Returns the session as
+/// it now stands.
 pub(crate) async fn make_own(
     state: &AppState,
-    session: swage_storage::Session,
+    session: Session,
     config: &swage_config::ResolvedConfig,
     key: &str,
-    caller: crate::config_change::ConfigChangeCaller<'_>,
-) -> Result<swage_storage::Session, GatewayError> {
-    if session.selected_model_id.as_deref() == Some(key) && session.unmatched_model_choice.is_none()
-    {
+    caller: ConfigChangeCaller<'_>,
+) -> Result<Session, GatewayError> {
+    if is_own(&session, key) {
         return Ok(session);
     }
-    let session_id = session.id;
-    let prior = session.selected_model_id.clone();
+    change(state, session.id, config, key, caller).await
+}
+
+fn is_own(session: &Session, key: &str) -> bool {
+    session.selected_model_id.as_deref() == Some(key) && session.unmatched_model_choice.is_none()
+}
+
+/// Keep the model, the effort fitted to it and the record of each change in
+/// one write, so that the conversation never holds a new model with an
+/// effort it does not take or a change that nothing records. It is made in
+/// the session's turn among its effort changes, since it may be one.
+async fn change(
+    state: &AppState,
+    session_id: Uuid,
+    config: &swage_config::ResolvedConfig,
+    key: &str,
+    caller: ConfigChangeCaller<'_>,
+) -> Result<Session, GatewayError> {
+    let _turn = state.effort_changes.take_turn(session_id).await;
     let session = state
         .storage
-        .set_session_selected_model(session_id, Some(key.to_owned()))
-        .await?;
-    let (source, actor_session) = caller.audit_fields();
-    crate::config_change::record_config_change(
-        state,
-        crate::config_change::ConfigChange {
+        .get_session(session_id)
+        .await?
+        .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+    let mut metadata = Vec::new();
+    let mut records = Vec::new();
+    if !is_own(&session, key) {
+        let prior = &session.selected_model_id;
+        let (source, actor_session) = caller.audit_fields();
+        records.push(config_change_event(ConfigChange {
             entity_kind: swage_tool::configuration::CONVERSATION.kind(),
             entity_id: &session_id.to_string(),
             action: "set_conversation_model",
@@ -76,12 +132,23 @@ pub(crate) async fn make_own(
             ),
             prior_state: Some(serde_json::json!({ "model": prior })),
             new_state: Some(serde_json::json!({ "model": key })),
-        },
-    )
-    .await?;
-    let session =
-        crate::conversation_effort::fit_to_selected_model(state, session, config, key, caller)
-            .await?;
+        }));
+    }
+    let prior = conversation_effort::chosen_effort(&session);
+    let fitted = conversation_effort::fitted_to_model(prior, config, key);
+    if fitted != prior {
+        metadata.push((conversation_effort::EFFORT_METADATA_KEY, None));
+        records.push(conversation_effort::change_event(
+            session_id, prior, fitted, caller,
+        ));
+    }
+    if records.is_empty() {
+        return Ok(session);
+    }
+    let session = state
+        .storage
+        .change_session_model(session_id, key.to_owned(), metadata, records)
+        .await?;
     crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(session)
 }
@@ -153,5 +220,163 @@ mod tests {
             serde_json::Value::Null
         );
         assert_eq!(change.metadata["new_state"]["model"], "chosen");
+    }
+
+    /// A conversation offered `careful`, which answers to `best` and takes
+    /// low effort alone, and `quick`, which takes every level.
+    async fn offered_two() -> (AppState, uuid::Uuid) {
+        use swage_protocol::client::settings::{Effort, EffortCapability};
+
+        let model = |aliases: &[&str], levels: Vec<Effort>| swage_config::ModelEndpointConfig {
+            provider_id: "maker".into(),
+            model_id: "a-model".into(),
+            aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+            capabilities: swage_config::ModelCapabilitiesConfig {
+                effort: Some(EffortCapability::Levels {
+                    levels,
+                    can_disable: false,
+                }),
+                ..Default::default()
+            },
+            offered: true,
+            ..Default::default()
+        };
+        let mut config = swage_config::ResolvedConfig::default();
+        config.providers.entries.insert(
+            "maker".into(),
+            swage_config::ProviderEndpointConfig::default(),
+        );
+        config
+            .models
+            .entries
+            .insert("careful".into(), model(&["best"], vec![Effort::Low]));
+        config.models.entries.insert(
+            "quick".into(),
+            model(&[], vec![Effort::Low, Effort::Medium, Effort::High]),
+        );
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let (state, session_id) = crate::test_support::make_state_with_provider_and_root(
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            storage,
+            None,
+        )
+        .await;
+        state.replace_runtime(
+            config,
+            state.active_provider(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+        );
+        (state, session_id)
+    }
+
+    async fn stored(state: &AppState, session_id: uuid::Uuid) -> Session {
+        state
+            .storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_model_is_chosen_by_its_alias_as_by_its_key() {
+        let (state, session_id) = offered_two().await;
+        for (named, key) in [("best", "careful"), ("quick", "quick")] {
+            let chosen = select(&state, session_id, named, ConfigChangeCaller::OPERATOR_HTTP)
+                .await
+                .unwrap_or_else(|error| panic!("{named}: {error}"));
+            assert_eq!(chosen, key);
+            assert_eq!(
+                stored(&state, session_id)
+                    .await
+                    .selected_model_id
+                    .as_deref(),
+                Some(key)
+            );
+        }
+        assert!(
+            select(
+                &state,
+                session_id,
+                "worst",
+                ConfigChangeCaller::OPERATOR_HTTP
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    /// A conversation holding a model with an effort it does not take, as a
+    /// change cut off part-way on 0.0.8 left one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn choosing_the_same_model_again_returns_an_effort_it_does_not_take() {
+        let (state, session_id) = offered_two().await;
+        state
+            .storage
+            .set_session_selected_model(session_id, Some("careful".into()))
+            .await
+            .unwrap();
+        state
+            .storage
+            .set_session_metadata_key(session_id, "effort", serde_json::json!("high"))
+            .await
+            .unwrap();
+
+        select(
+            &state,
+            session_id,
+            "careful",
+            ConfigChangeCaller::OPERATOR_HTTP,
+        )
+        .await
+        .unwrap();
+
+        let session = stored(&state, session_id).await;
+        assert_eq!(conversation_effort::chosen_effort(&session), None);
+        assert_eq!(session.selected_model_id.as_deref(), Some("careful"));
+    }
+
+    /// The model, its effort and the records are one write: an audit event
+    /// the store refuses leaves the conversation as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_that_cannot_be_recorded_changes_nothing() {
+        use swage_storage::AuditStore;
+
+        let storage = SqliteStorage::in_memory().unwrap();
+        let general = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(general.id))
+            .await
+            .unwrap();
+        storage
+            .set_session_metadata_key(session.id, "effort", serde_json::json!("high"))
+            .await
+            .unwrap();
+        let record = config_change_event(ConfigChange {
+            entity_kind: "conversation",
+            entity_id: "any",
+            action: "set_conversation_model",
+            source: "conversation",
+            session_id: None,
+            summary: "",
+            prior_state: None,
+            new_state: None,
+        });
+        storage.create_audit_event(record.clone()).await.unwrap();
+
+        // The same id again is what the store refuses.
+        let refused = storage
+            .change_session_model(
+                session.id,
+                "careful".into(),
+                vec![("effort", None)],
+                vec![record],
+            )
+            .await;
+
+        assert!(refused.is_err());
+        let session = storage.get_session(session.id).await.unwrap().unwrap();
+        assert_eq!(session.selected_model_id, None);
+        assert!(conversation_effort::chosen_effort(&session).is_some());
     }
 }
