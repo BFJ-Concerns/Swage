@@ -465,7 +465,8 @@ stays beside the open session. Narrow it to one topic with the **All
 topics** filter, or choose **Show archived** to find sessions hidden after
 inactivity. Select an entry to reopen it with its surfaces. Automated
 sessions are folded under their source until you open the group, or while
-one of them is running or waiting on you.
+one of them is running or waiting on you. A session whose latest turn ended
+early says so: **Stopped**, **Interrupted** or **Last response failed**.
 
 Sessions nobody has spoken in for seven days leave the recent list. The
 delay is set under **Settings → Tools → Session archiving**. A session with

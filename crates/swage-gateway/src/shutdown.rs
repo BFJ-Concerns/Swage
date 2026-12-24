@@ -414,9 +414,10 @@ async fn resume_delegating_parent(
             TurnState::Failed => serde_json::json!({
                 "error": child.failure_message.as_deref().unwrap_or("the delegated turn failed"),
             }),
-            TurnState::Cancelled => {
-                serde_json::json!({ "error": "the delegated turn was cancelled" })
-            }
+            TurnState::Cancelled => serde_json::json!({
+                "error": "the delegated turn was cancelled",
+                "stopped": true,
+            }),
             _ => serde_json::json!({
                 "error": "cut off by a gateway restart before completing; its work so far is on its thread",
             }),
@@ -1473,6 +1474,7 @@ mod tests {
                 }
                 "stopped" => {
                     assert_eq!(result.payload["error"], "the delegated turn was cancelled");
+                    assert_eq!(result.payload["stopped"], true);
                 }
                 "builder" => {
                     assert_eq!(result.payload["error"], "the build tool crashed");

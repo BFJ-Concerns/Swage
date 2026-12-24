@@ -107,6 +107,13 @@ async fn a_delegation_result_reads_its_fate_before_its_text() {
         rendered.starts_with("Delegated agent worker failed: the tool broke:\npartial"),
         "{rendered}"
     );
+    let stopped = result(serde_json::json!({ "error": "turn cancelled", "stopped": true })).await;
+    let rendered = render_delegation_result(&stopped);
+    assert!(
+        rendered.starts_with("Delegated agent worker was stopped."),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("failed"), "{rendered}");
     let completed = result(serde_json::json!({ "response": "done" })).await;
     assert!(
         render_delegation_result(&completed).starts_with("Delegated agent worker completed:\ndone")

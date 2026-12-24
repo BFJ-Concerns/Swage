@@ -17,7 +17,7 @@
   import { onMount } from "svelte";
   import Icon from "./Icon.svelte";
   import { listRecentSessions } from "../api/sessions";
-  import { sessionOutcomeLabel } from "../session-outcome";
+  import { sessionInTrouble, sessionOutcomeLabel } from "../session-outcome";
   import { watchSessionList } from "../gateway-signal-updates";
   import type { WorkSurfaceChannel } from "../api/work-surface";
   import { messagePreview } from "../message-preview";
@@ -194,7 +194,7 @@
     if (!session) return "quiet";
     if (session.awaiting_approval) return "waiting";
     if (session.has_running_turn) return "running";
-    return sessionOutcomeLabel(session.latest_turn_state) ? "trouble" : "quiet";
+    return sessionInTrouble(session.latest_turn_state) ? "trouble" : "quiet";
   }
 
   function stateWords(session: RecentSession): string | null {

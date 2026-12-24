@@ -656,13 +656,30 @@ impl DelegationExecutor {
                 result
             }
             Err(error) => {
-                if let Err(update_error) = self.storage.fail_turn(turn_id, &error.to_string()).await
-                {
+                // A Stop ends the preparation with whatever error it met on
+                // the way; the turn was stopped and did not fail.
+                let stopped = cancel_token.is_cancelled()
+                    && self
+                        .interruption
+                        .as_ref()
+                        .is_none_or(|reason| reason.get().is_none());
+                let ended = if stopped {
+                    self.storage
+                        .update_turn_state(turn_id, TurnState::Cancelled)
+                        .await
+                } else {
+                    self.storage.fail_turn(turn_id, &error.to_string()).await
+                };
+                if let Err(update_error) = ended {
                     return Err(AgentError::InvalidConfig(format!(
-                        "delegated child failed before it ran ({error}) and turn {turn_id} could not be marked failed ({update_error})"
+                        "delegated child failed before it ran ({error}) and turn {turn_id} could not be marked ended ({update_error})"
                     )));
                 }
-                Err(error)
+                Err(if stopped {
+                    AgentError::Cancelled
+                } else {
+                    error
+                })
             }
         };
 
@@ -778,6 +795,11 @@ impl DelegationExecutor {
                 let mut failure_payload = serde_json::json!({
                     "error": e.to_string(),
                 });
+                // A Stop is somebody's choice, and is told apart from a
+                // failure wherever the ending is shown.
+                if matches!(e, AgentError::Cancelled) {
+                    failure_payload["stopped"] = true.into();
+                }
                 if let Some(working_directory) = &working_directory {
                     failure_payload["working_directory"] = working_directory.clone().into();
                 }
@@ -1617,5 +1639,103 @@ mod tests {
             .expect("task joined")
             .expect("delegation returns a Result message");
         assert_eq!(outcome.payload["error"], "turn cancelled");
+        assert_eq!(outcome.payload["stopped"], true);
+    }
+
+    /// A Stop that lands while the child's context is still being gathered
+    /// stops the child; whatever error the gathering then ends with is not
+    /// how the turn ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_stopped_while_it_is_prepared_was_stopped_and_did_not_fail() {
+        struct StoppedAssembler;
+
+        #[async_trait::async_trait]
+        impl DelegationContextAssembler for StoppedAssembler {
+            async fn assemble(
+                &self,
+                _session: &swage_storage::Session,
+                _turn_id: Uuid,
+                _delegated_history: Vec<ChatMessage>,
+                cancel_token: &CancellationToken,
+                _admission: Option<DelegationAdmission>,
+            ) -> Result<DelegatedAssembly, DelegatedAssemblyError> {
+                cancel_token.cancel();
+                Err(AgentError::InvalidConfig("the work was withdrawn".into()).into())
+            }
+        }
+
+        let storage = Arc::new(SqliteStorage::in_memory().expect("in-memory storage"));
+        let topic = storage.general_scope().await.expect("default topic");
+        let storage_trait: Arc<dyn Storage> = storage.clone();
+        let router = Arc::new(MessageRouter::new(storage_trait.clone(), None));
+        let delegate_message = router
+            .send_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
+                sender_agent_id: "agent-a".into(),
+                recipient_agent_id: "agent-b".into(),
+                kind: MessageKind::Delegate,
+                correlation_id: None,
+                payload: serde_json::json!({ "task": "Look into it" }),
+            })
+            .await
+            .expect("delegate message");
+        let executor = DelegationExecutor {
+            admission: None,
+            execution_isolation: None,
+            storage: storage_trait,
+            provider: Arc::new(NeverCalledProvider),
+            hook_registry: None,
+            leak_detector: None,
+            approval_registrar: None,
+            request_judge: None,
+            delegation_handler: None,
+            router,
+            active_delegations: ActiveDelegations::new(),
+            context_assembler: Arc::new(StoppedAssembler),
+            snapshot_recorder: None,
+            interruption: None,
+            result_written: None,
+        };
+
+        let result = executor
+            .execute_delegation(
+                &delegate_message,
+                None,
+                None,
+                topic.id,
+                Arc::new(AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![])),
+                swage_config::ContextTransferConfig::default(),
+                None,
+                serde_json::json!({}),
+                swage_storage::SessionRuntime {
+                    dispatch_bounds: swage_storage::SessionDispatchBounds::default()
+                        .for_child("agent-a"),
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("a stopped child still answers with its Result");
+        assert_eq!(result.payload["stopped"], true, "{}", result.payload);
+
+        let sessions = storage
+            .list_sessions_by_agent_id("agent-b")
+            .await
+            .expect("list child sessions");
+        let threads = storage
+            .list_by_session(sessions[0].id)
+            .await
+            .expect("list child threads");
+        let turns = storage
+            .list_turns_by_thread(threads[0].id)
+            .await
+            .expect("list child turns");
+        assert_eq!(turns[0].state, TurnState::Cancelled);
+        assert_eq!(turns[0].failure_message, None);
     }
 }

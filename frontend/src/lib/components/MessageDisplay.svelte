@@ -519,11 +519,14 @@
 
   function endedWithoutReply(message: (typeof messages)[number]): boolean {
     if (message.turn_state !== "failed" && message.turn_state !== "interrupted" && message.turn_state !== "cancelled") return false;
-    if (!isPersonsMessage(message) || !isLastTurnMessage(message)) return false;
+    // A brief nobody typed, a schedule's or a delegated task, says how its
+    // turn ended as a person's request does. The platform's own account of
+    // a turn already says it.
+    if (message.role !== "user" || message.origin === "platform" || !isLastTurnMessage(message)) return false;
     if (!message.turn_id) {
-      // A request settled live, before the gateway's record names its turn:
-      // a reply would follow it directly.
-      return messages[messages.indexOf(message) + 1]?.role !== "assistant";
+      // A person's request settled live, before the gateway's record names
+      // its turn: a reply would follow it directly.
+      return isPersonsMessage(message) && messages[messages.indexOf(message) + 1]?.role !== "assistant";
     }
     return !messages.some((other) => other.role === "assistant" && other.turn_id === message.turn_id);
   }
@@ -836,7 +839,8 @@
           {/if}
         {/if}
         {#if endedWithoutReply(message)}
-          {@const unanswered = drawingOf((message.parts ?? []).filter((part) => part.type !== "text"))}
+          <!-- A brief nobody typed has drawn its turn's calls with its text. -->
+          {@const unanswered = isPersonsMessage(message) ? drawingOf((message.parts ?? []).filter((part) => part.type !== "text")) : []}
           {#if unanswered.length > 0 && unanswered[0].type === "tool_calls"}
             <div class="route unanswered">
               <ToolCallGroup entries={unanswered[0].entries} foldKey={foldKeys(unanswered, message.turn_id)[0]} />

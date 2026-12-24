@@ -168,6 +168,18 @@ describe("TopicSettingsPage", () => {
     expect(recovered.textContent).not.toContain("Interrupted");
   });
 
+  it("says that a topic session was stopped without marking it as trouble", async () => {
+    vi.mocked(topicsApi.listTopicSessions).mockResolvedValue([
+      { id: "stopped", agent_id: "gateway", created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z", message_preview: "Stopped reply", has_interrupted_turn: false, latest_turn_state: "cancelled" },
+    ]);
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "sessions" } });
+    await flushUi();
+    const row = listItemNamed("Stopped reply");
+    const words = Array.from(row.querySelectorAll("span")).find((span) => span.textContent?.trim() === "Stopped");
+    expect(words).toBeDefined();
+    expect(words?.classList.contains("outcome")).toBe(false);
+  });
+
   it("shows a plain-text preview of a formatted session reply", async () => {
     vi.mocked(topicsApi.listTopicSessions).mockResolvedValue([
       {

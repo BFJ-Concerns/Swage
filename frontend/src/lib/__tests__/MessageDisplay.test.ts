@@ -1085,6 +1085,22 @@ describe("turns that ended without a reply, as loaded", () => {
     expect(request.textContent).toContain("Stopped before a reply.");
   });
 
+  it.each([
+    ["delegation", "cancelled", "Stopped before a reply."],
+    ["schedule", "cancelled", "Stopped before a reply."],
+    ["schedule", "failed", "The turn failed before a reply."],
+  ] as const)("says on a %s's brief that its %s turn had no reply", (origin, turnState, words) => {
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: {
+        store: makeConversationStore([makeRequest({ origin, turn_state: turnState })]),
+        streamingStore: makeStreamingStore(),
+      },
+    });
+
+    expect(document.querySelector("article.message")?.textContent).toContain(words);
+  });
+
   it("leaves a request whose turn replied without a failure account", () => {
     const store = makeConversationStore([
       makeRequest({ content: "Hi", turn_state: "failed" }),
