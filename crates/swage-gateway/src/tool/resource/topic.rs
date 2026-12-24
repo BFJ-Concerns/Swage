@@ -3,6 +3,7 @@
 //! sessions open with.
 
 use swage_tool::configuration;
+use swage_tool::tool::AboutOtherTools;
 
 use super::ResourceRoutes;
 
@@ -19,9 +20,9 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         attached to a topic, detached from it, trusted, no longer trusted or pointed at the \
         place it has moved to, for a saved surface to open in every new session of a topic \
         or to stop doing so, or for new sessions in a topic, or in the whole installation, \
-        to start with another agent. A topic's security checks and the preset its sessions \
-        start under are `security_settings`'s, and an agent is made, changed or deleted with \
-        `agent_definition`.\n\n\
+        to start with another agent. A topic's security checks, and the preset its new \
+        sessions start under, are read and changed with `security_settings`. An agent is made, \
+        changed or deleted with `agent_definition`.\n\n\
         A rename changes the name people see and nothing else: the topic's memory, files and \
         configuration stay in the directory named by its `slug`, which never changes. \
         Deleting a topic deletes every session in it, and cannot be undone, so say so to the \
@@ -79,7 +80,17 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         Sessions already started keep their agent. A session started afterwards with no \
         agent named runs under the chosen agent's instructions and tool grants, so the \
         person may be asked to approve the change.",
-    about_other_tools: &[],
+    about_other_tools: &[
+        AboutOtherTools {
+            tools: &["security_settings"],
+            text: " A topic's security checks, and the preset its new sessions start under, \
+                are read and changed with `security_settings`.",
+        },
+        AboutOtherTools {
+            tools: &["agent_definition"],
+            text: " An agent is made, changed or deleted with `agent_definition`.",
+        },
+    ],
     operations: &[
         "list_topics",
         "get_topic",
