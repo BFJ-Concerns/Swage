@@ -2919,6 +2919,7 @@ async fn spawn_browser(
             ),
         })?;
     tighten_profile_permissions(&profile).await?;
+    fetch_nothing_ahead(&profile).await?;
 
     let mut command = chromium_command(&binary, &profile, no_sandbox);
     command.stderr(Stdio::piped());
@@ -3184,6 +3185,54 @@ async fn tighten_profile_permissions(profile: &std::path::Path) -> Result<(), To
 #[cfg(not(unix))]
 async fn tighten_profile_permissions(_profile: &std::path::Path) -> Result<(), ToolError> {
     Ok(())
+}
+
+/// Set the profile's own preference that pages are not preloaded. A page may
+/// otherwise have Chromium fetch or run a link's destination before the link
+/// is followed, in a request no hold here hears, and a click then opens the
+/// answer without asking for the site. Chromium's switches that name
+/// this (`--disable-blink-features=SpeculationRules`,
+/// `--disable-features=SpeculationRules,Prerender2`) left pages doing it.
+/// A page's `<link>` elements still fetch ahead, which the gateway refuses
+/// for itself (`crate::fetched_ahead`); a click to any other site after one
+/// is held as it would be without.
+async fn fetch_nothing_ahead(profile: &std::path::Path) -> Result<(), ToolError> {
+    /// Chromium's `NetworkPredictionOptions::kDisabled`.
+    const NEVER: u64 = 2;
+    let directory = profile.join("Default");
+    let path = directory.join("Preferences");
+    let written = async {
+        // A file Chromium could not read either is one it starts afresh.
+        let mut preferences = match tokio::fs::read(&path).await {
+            Ok(text) => serde_json::from_slice(&text).unwrap_or_default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                serde_json::Map::default()
+            }
+            Err(error) => return Err(error),
+        };
+        let network = preferences
+            .entry("net")
+            .or_insert_with(|| serde_json::json!({}));
+        if network["network_prediction_options"] == NEVER {
+            return Ok(());
+        }
+        if !network.is_object() {
+            *network = serde_json::json!({});
+        }
+        network["network_prediction_options"] = NEVER.into();
+        tokio::fs::create_dir_all(&directory).await?;
+        let beside = directory.join("Preferences.swage");
+        tokio::fs::write(&beside, serde_json::to_vec(&preferences)?).await?;
+        tokio::fs::rename(&beside, &path).await
+    }
+    .await;
+    written.map_err(|error: std::io::Error| ToolError::ExecutionFailed {
+        name: "browser".to_string(),
+        message: format!(
+            "failed to set the browser profile's preferences at '{}': {error}",
+            path.display()
+        ),
+    })
 }
 
 async fn resolve_object(
@@ -4182,6 +4231,26 @@ pub(crate) mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[tokio::test]
+    async fn a_profile_that_exists_keeps_its_other_preferences() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join("Default/Preferences");
+        let kept = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+        };
+        super::fetch_nothing_ahead(profile.path()).await.unwrap();
+        assert_eq!(
+            kept(),
+            serde_json::json!({"net": {"network_prediction_options": 2}})
+        );
+        std::fs::write(&path, r#"{"net": {"a": 1}, "b": [2]}"#).unwrap();
+        super::fetch_nothing_ahead(profile.path()).await.unwrap();
+        assert_eq!(
+            kept(),
+            serde_json::json!({"net": {"a": 1, "network_prediction_options": 2}, "b": [2]})
+        );
     }
 
     #[tokio::test]

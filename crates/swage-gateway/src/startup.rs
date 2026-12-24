@@ -3812,7 +3812,7 @@ mod tests {
     /// is plaintext in the policy's sense, or `None` on a host with no such
     /// interface.
     fn non_loopback_local_address() -> Option<std::net::IpAddr> {
-        crate::handlers::gateway::local_interface_addresses()
+        swage_provider::own_addresses::interface_addresses()
             .ok()?
             .into_iter()
             .find(|address| matches!(address, std::net::IpAddr::V4(v4) if !v4.is_loopback()))

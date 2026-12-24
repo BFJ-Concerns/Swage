@@ -1517,6 +1517,8 @@ async fn attach_native_workspace(
     conversation: &str,
     path: &std::path::Path,
 ) {
+    // Attaching a folder records its own path, whatever link it was named by.
+    let path = path.canonicalize().unwrap();
     let session_id = conversation.parse().unwrap();
     let session = storage.get_session(session_id).await.unwrap().unwrap();
     let workspace = match storage

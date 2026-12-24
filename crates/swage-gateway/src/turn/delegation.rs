@@ -11,10 +11,14 @@ use super::{
     build_session_environment, configuration_hierarchy, dispatch_bounds_for_turn,
     effective_tool_permissions_record, load_active_skills_for_agent, load_agent_config,
     load_session_config, load_trusted_workspace_policy, mpsc, operator_guidance_rules,
-    resolve_authorised_worker_directory, resolve_requested_skills_for_agent, resolve_swage_root,
-    select_context_assembly, shutdown_sandbox_guard, worker_placement_path,
+    reauthorise_session_worker_placement, resolve_authorised_worker_directory,
+    resolve_requested_skills_for_agent, resolve_swage_root, select_context_assembly,
+    shutdown_sandbox_guard,
 };
-use crate::turn::{context_selection::TurnAssembler, workspace::ResolvedWorkerDirectory};
+use crate::turn::{
+    context_selection::TurnAssembler,
+    workspace::{ResolvedWorkerDirectory, reauthorise_recorded_placement, recorded_placement},
+};
 use sha2::{Digest, Sha256};
 use swage_agent::{
     AgentEvent, DelegatedAssembly, DelegatedChildContinuation, DelegationContextAssembler,
@@ -152,45 +156,22 @@ pub(super) async fn reauthorise_named_child_placement(
     sender_placement: Option<&ResolvedWorkerDirectory>,
     metadata: &serde_json::Value,
 ) -> Result<Option<ResolvedWorkerDirectory>, AgentError> {
-    let Some(path) = metadata
-        .get(WORKER_PLACEMENT_CWD_METADATA_KEY)
-        .and_then(serde_json::Value::as_str)
-        .map(std::path::PathBuf::from)
+    let Some(recorded) = recorded_placement(Some(metadata)).map_err(AgentError::InvalidConfig)?
     else {
         return Ok(None);
     };
-    let authority_path = metadata
-        .get(WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY)
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            AgentError::InvalidConfig("named child placement is missing its authority path".into())
-        })?;
-    let authority_context_id = metadata
-        .get(WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY)
-        .and_then(serde_json::Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .ok_or_else(|| {
-            AgentError::InvalidConfig(
-                "named child placement is missing its authority context".into(),
-            )
-        })?;
-    let authority = resolve_authorised_worker_directory(
+    reauthorise_recorded_placement(
         state,
         topic_id,
         sender_turn_id,
         Some(sender_session_id),
         active_workspace_attachment_id,
         sender_placement,
-        authority_path,
+        recorded,
     )
     .await
-    .map_err(AgentError::InvalidConfig)?;
-    Ok(Some(ResolvedWorkerDirectory {
-        path,
-        can_write: authority.can_write,
-        authority_path: authority.path,
-        authority_context_id,
-    }))
+    .map(Some)
+    .map_err(AgentError::InvalidConfig)
 }
 
 /// The owner of the worktree a delegated call works in, the same for each
@@ -2319,61 +2300,9 @@ impl GatewayDelegationHandler {
             .get_session(thread.session_id)
             .await?
             .ok_or(AgentError::SessionNotFound(thread.session_id))?;
-        let placement = match worker_placement_path(session.metadata.as_ref()) {
-            Some(path) => {
-                let path = tokio::fs::canonicalize(&path).await.map_err(|error| {
-                    AgentError::InvalidConfig(format!(
-                        "cannot resolve dispatching worker placement {}: {error}",
-                        path.display()
-                    ))
-                })?;
-                let authority_path = session
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get(WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY))
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| {
-                        AgentError::InvalidConfig(
-                            "dispatching worker placement is missing its authority path".into(),
-                        )
-                    })?;
-                let authority_context_id = session
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| {
-                        metadata.get(WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY)
-                    })
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|value| Uuid::parse_str(value).ok())
-                    .ok_or_else(|| {
-                        AgentError::InvalidConfig(
-                            "dispatching worker placement is missing its authority context".into(),
-                        )
-                    })?;
-                let authority = resolve_authorised_worker_directory(
-                    &self.state,
-                    session.topic_id,
-                    authority_context_id,
-                    Some(session.id),
-                    session.active_workspace_attachment_id,
-                    None,
-                    authority_path,
-                )
-                .await
-                .map_err(|error| {
-                    AgentError::InvalidConfig(format!(
-                        "dispatching worker placement is no longer authorised: {error}"
-                    ))
-                })?;
-                Some(ResolvedWorkerDirectory {
-                    path,
-                    can_write: authority.can_write,
-                    authority_path: authority.path,
-                    authority_context_id,
-                })
-            }
-            None => None,
-        };
+        let placement = reauthorise_session_worker_placement(&self.state, &session)
+            .await
+            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
         Ok(DispatchFilesystemAuthority {
             thread_id: thread.id,
             session_id: session.id,

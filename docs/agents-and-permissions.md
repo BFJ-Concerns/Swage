@@ -968,7 +968,8 @@ script or plugin process is refused both, whatever `sandbox.network` says:
   `egress_hosts` or not. Under `none` there is nothing to reach. The browser
   an agent drives is refused it too: no page opens or calls any address of
   this machine at that port, by any name, though you list the host for the
-  browser. A listed host's other ports, such as a development server's, open.
+  browser. A page cannot have the browser fetch the gateway ahead of a click
+  either. A listed host's other ports, such as a development server's, open.
 - **Local (Unix) sockets.** The session and system buses, Docker, Podman and
   containerd, a database's socket, a terminal multiplexer, the display: all
   are refused. A command reaches the servers it starts itself, sockets in the

@@ -35,8 +35,8 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         is the absolute path of the folder to look in; left out, the home directory is \
         listed. The answer gives that folder as `path`, the folders inside it as \
         `directories`, and the folder above it as `parent`, which the topmost folder lacks. \
-        A listed folder's own path is `path` joined with its name, and that is what an \
-        attachment or a relink takes; list `parent` to look further up. A `path` that cannot \
+        A listed folder's path is `path` joined with its name; list `parent` to look further \
+        up. A name in the listing may be a link to another folder. A `path` that cannot \
         be opened is refused with the reason. With `nearest` true in `query`, the nearest \
         folder above it that can be opened is listed instead and the answer's `path` says \
         which one that is, so a search for a missing folder can start from the path it had. \
@@ -46,9 +46,19 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         permissions include `write`; a trusted folder's instruction files are also read into \
         every session's context. Attaching, trusting or relinking a folder therefore widens \
         what later sessions can reach, and the person may be asked to approve it. Detaching \
-        a folder leaves the folder and its files as they are. A folder listed with \
-        `is_missing` true and a `path_error` may well exist: the gateway could not look at \
-        it, for the reason given.\n\n\
+        a folder leaves the folder and its files as they are.\n\n\
+        `attach_topic_workspace` and `relink_topic_workspace` take the folder's own path. \
+        One that leads to another folder by a link, at its end or anywhere above, is refused \
+        before the person is asked, and the refusal names the place it leads to: give that \
+        path instead if that is the folder meant.\n\n\
+        A folder listed with `is_missing` true and a `path_error` may well exist: the \
+        gateway could not look at it, for the reason given. One listed with `is_missing` \
+        true and `leads_to` has had a link put into its path since it was attached. The path \
+        now leads to the place `leads_to` gives, and the attachment gives agents no access \
+        there until it is relinked to that place. The link does not show that the folder \
+        was moved there, the person has not been asked about the place, and they are not \
+        always asked to approve the relink, so tell them where the path leads and relink to \
+        it only when they have said it is the one they mean.\n\n\
         `set_default_agent` chooses the agent that new sessions start with where none is \
         named for them. Its body gives `topic_id` and `agent_id`. With a topic's id the \
         choice is that topic's own, and takes an agent that can be selected in that topic. \
@@ -96,6 +106,10 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         "relink_topic_workspace",
     ],
 };
+
+/// The operations whose body names, as `path`, a folder the topic's agents
+/// are then given.
+pub(super) const GIVE_A_FOLDER: &[&str] = &["attach_topic_workspace", "relink_topic_workspace"];
 
 #[cfg(test)]
 mod tests;

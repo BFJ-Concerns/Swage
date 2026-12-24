@@ -696,7 +696,12 @@ plugin and nested Python dispatchers:
   `watch_browser`, which also holds every kind of request to that port, a
   script's or image's, a nested frame's and a popup's. A name that cannot be
   looked up is refused at that port. DevTools holds no WebSocket handshake, so
-  one reaches the gateway and meets the same-origin check. A
+  one reaches the gateway and meets the same-origin check. Nor does either
+  watch hear a request Chromium makes ahead of a click (speculation rules, a
+  `<link>` that prefetches or prerenders), whose answer the click then opens.
+  The profile's preference switches speculation rules off, for every site
+  (`fetch_nothing_ahead`), and the gateway answers no request whose
+  `Sec-Purpose` names a prefetch, from any browser (`fetched_ahead.rs`). A
   refused frame fails the call where it belongs to the document the call
   acted on, as when a form is posted into it. Where it belongs to a page the
   call opened (`in_newer_document`), the call succeeds and the refusal is a
@@ -1832,8 +1837,22 @@ nothing for a turn. A missing folder grants nothing and is never created: a
 session whose working folder it is works in its scratch directory, and
 `file_write` into the missing path is refused. The orientation names the
 folder on every turn, and a `platform` message tells the conversation once
-for each disappearance (`turn/missing_workspaces.rs`). A folder back at its
+for each disappearance, and again where the path comes to lead somewhere else
+(`turn/missing_workspaces.rs`). A folder back at its
 path is used from the next turn.
+
+A path access was granted at is recorded with every link resolved, so one that
+resolves to anything else has had a link put into it since, and grants nothing
+(`led_elsewhere` in `tool/workspace.rs`). An attachment so found counts as
+missing, with the place in `leads_to` (`workspace_place`), until it is relinked
+to it. The same is asked of a location the person allowed
+(`SessionAnswers::locations`), of a placed worker's directory each time the
+worker runs or hands work on (`reauthorise_recorded_placement`), and at each call
+of a running turn, of the file tools' roots and of what its sandbox opens
+(`turn/sandbox_policy.rs`). The folders Swage makes for a session's scratch or
+a worker's worktree hang off the data root as configured, unresolved: a link
+at the data root or at a folder of Swage's own under it is the operator's, and
+only one at or below the folder Swage made counts (`led_elsewhere_under`).
 
 ## Attach, trust or detach a workspace
 
@@ -1906,8 +1925,9 @@ upgrade's query. `/api/health`, `/api/access`, `/api/pair` and the device
 link `/api/devices/connect` (authenticated by the device's shared token in
 its hello frame) are ungated; assets outside `/api/` are never gated.
 `AccessGate::is_own_machine` takes a loopback peer as the machine's own, and,
-where the gateway is bound to one specific address, a peer at any address the
-machine holds: source rewriting such as Docker's masquerade rule makes a
+where the gateway is bound to one specific address, a peer at any address one
+of the machine's interfaces holds (`swage_provider::own_addresses`; none where
+they cannot be read): source rewriting such as Docker's masquerade rule makes a
 connection to a bridge's own address arrive from another of them. Under a
 wildcard binding only loopback counts.
 
@@ -3382,7 +3402,15 @@ the catalogue.
 When a workspace directory moves on disk, the attachment can be relinked to
 its new path without detaching and re-attaching:
 `PUT /api/topics/{topic_id}/workspaces/{workspace_id}/relink`
-(`RelinkWorkspaceAttachmentRequest`: `path`). Relinking updates only the
+(`RelinkWorkspaceAttachmentRequest`: `path`). An attachment whose path a link
+has since taken somewhere else is listed with `is_missing` true and that
+place in `leads_to`; relinking to it accepts it. In a turn nobody attends,
+which passes reviews by itself, an agent's relink of such an attachment, or
+attach of the place it leads to, is refused (`require_accepted`), unless the
+session allows unanswered reach. An agent's attach or relink
+names the folder's own path: one that leads to another is refused, naming it,
+before the person is asked (`refusal_of_a_link` in
+`service/workspace_attachment.rs`). Relinking updates only the
 path and clears the missing flag; the attachment's label, configured
 permissions, trust state, and default status are preserved.
 

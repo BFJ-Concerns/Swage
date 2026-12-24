@@ -695,7 +695,12 @@ plugin and nested Python dispatchers:
   `watch_browser`, which also holds every kind of request to that port, a
   script's or image's, a nested frame's and a popup's. A name that cannot be
   looked up is refused at that port. DevTools holds no WebSocket handshake, so
-  one reaches the gateway and meets the same-origin check. A
+  one reaches the gateway and meets the same-origin check. Nor does either
+  watch hear a request Chromium makes ahead of a click (speculation rules, a
+  `<link>` that prefetches or prerenders), whose answer the click then opens.
+  The profile's preference switches speculation rules off, for every site
+  (`fetch_nothing_ahead`), and the gateway answers no request whose
+  `Sec-Purpose` names a prefetch, from any browser (`fetched_ahead.rs`). A
   refused frame fails the call where it belongs to the document the call
   acted on, as when a form is posted into it. Where it belongs to a page the
   call opened (`in_newer_document`), the call succeeds and the refusal is a
