@@ -1172,8 +1172,12 @@ are recorded as `codex_item` audit events and do not appear as tool calls in the
 Codex announces no item for a command its sandbox stopped as it started, so
 threads are started with `experimentalRawEvents`, and a call its model made
 that was answered with no item announced is recorded from those
-(`codex/calls.rs`): the event's summary is the tool's name, such as
+(`codex/work.rs`): the event's summary is the tool's name, such as
 `exec_command`, and its `item` is the call with its answer under `output`.
+What has started and not finished when the turn ends, however it ends, is
+recorded then as it was last announced: a command left running or cut off by
+Stop has `status` `inProgress`, and under `output` what Codex's model had been
+told of it.
 
 GPT/Codex-family models are also reachable by API key: `openai-responses`
 where they are served over Responses, `openai` only for an endpoint serving
