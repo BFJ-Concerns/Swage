@@ -63,7 +63,7 @@ use swage_config::EndpointChosenBy;
 use crate::call_wrapper::{
     Admitted, AttemptEnd, CallStopped, CallWrapper, EndCause, OutgoingCall, PeerTrust, Reached,
 };
-use crate::own_addresses::leads_here;
+use crate::own_addresses::may_lead_here;
 
 /// Whether `ip` is an address no call made for an agent's choosing may
 /// reach: private, loopback, link-local (cloud metadata services among
@@ -108,11 +108,11 @@ fn is_private_or_metadata_ipv6(ip: Ipv6Addr) -> bool {
 
 /// Whether no call made for an agent's choosing may reach `ip`: an address
 /// of a class that is not public ([`is_private_or_metadata_address`]), or
-/// one that leads to this machine ([`leads_here`]). Another
+/// one that leads to this machine ([`may_lead_here`]). Another
 /// machine on the person's network that holds a global address is reached
 /// as any public address is; only its class tells it apart.
 pub fn is_closed_to_agents(ip: IpAddr) -> bool {
-    is_private_or_metadata_address(ip) || leads_here(ip)
+    is_private_or_metadata_address(ip) || may_lead_here(ip)
 }
 
 /// A connection made for an address an agent set reached a peer it may not.
