@@ -668,11 +668,13 @@ async fn an_address_an_agent_sets_beside_the_persons_own_is_classed_the_agents()
     );
 }
 
-/// Speech follows who chose its provider's address: a save that only
-/// changes who chose it, the person trusting an agent's address, rebuilds
-/// the voice provider as a change of address does.
+/// Speech follows who chose its provider's address. A service of the
+/// person's that an agent moves along its own server stays within reach; an
+/// address of the agent's that the person's own service has left is guarded
+/// from then on, and reached again once the person trusts it, though each
+/// save changes only who chose it.
 #[tokio::test(flavor = "multi_thread")]
-async fn speech_follows_the_person_trusting_an_agents_address() {
+async fn speech_follows_who_chose_its_providers_address() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let spoken = Arc::new(AtomicUsize::new(0));
@@ -714,32 +716,64 @@ async fn speech_follows_the_person_trusting_an_agents_address() {
             .await
     };
 
-    // An agent moves the provider within the person's host and port; no
-    // address of the person's is left there, so the agent's is guarded.
-    let moved = format!("{origin}/v2");
-    resource_tool("settings")
-        .execute(
-            json!({"operation": "change_settings", "body": {"change": {
-                "providers": {"local": {"base_url": moved}},
-            }}}),
-            &context(&state, session_id),
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let agent = |change: Value| {
+        tool.execute(
+            json!({"operation": "change_settings", "body": {"change": change}}),
+            &context,
         )
+    };
+
+    // An agent moves the person's only service at this host and port along
+    // it: the person's service is there still.
+    let moved = format!("{origin}/v2");
+    agent(json!({"providers": {"local": {"base_url": moved}}}))
         .await
         .expect("an agent moves the provider within its origin");
+    speak()
+        .await
+        .expect("speech reaches the person's service where the agent moved it");
+    assert_eq!(spoken.load(Ordering::SeqCst), 1);
+    agent(json!({"providers": {"local": {"base_url": format!("{origin}/v1")}}}))
+        .await
+        .expect("and an agent can move it again");
+
+    // The person takes the service back, an agent adds one beside it, and
+    // the person has speech use that.
+    person(json!({"providers": {"local": {"base_url": format!("{origin}/v1")}}}))
+        .await
+        .expect("the person names the address as theirs");
+    agent(json!({"providers": {"beside": {"protocol": "openai", "base_url": moved}}}))
+        .await
+        .expect("an agent adds a provider beside the person's");
+    person(json!({"voice": {"provider": "beside"}}))
+        .await
+        .expect("the person chooses it for speech");
+    speak()
+        .await
+        .expect("speech reaches the person's host and port");
+    assert_eq!(spoken.load(Ordering::SeqCst), 2);
+
+    // Once the person's own service leaves the host and port, nothing of
+    // theirs is there, and the agent's address on this machine is guarded.
+    person(json!({"providers": {"local": {"base_url": "http://127.0.0.1:65535/v1"}}}))
+        .await
+        .expect("the person moves their service away");
     let refused = speak()
         .await
         .expect_err("speech at an agent's address on this machine");
     assert!(refused.to_string().contains("set by an agent"), "{refused}");
-    assert_eq!(spoken.load(Ordering::SeqCst), 0);
+    assert_eq!(spoken.load(Ordering::SeqCst), 2);
 
     // The person trusts the address as it stands: only the record changes.
-    person(json!({"providers": {"local": {"base_url": moved}}}))
+    person(json!({"providers": {"beside": {"base_url": moved}}}))
         .await
         .expect("the person trusts the agent's address");
     speak()
         .await
         .expect("speech reaches the address the person trusted");
-    assert_eq!(spoken.load(Ordering::SeqCst), 1);
+    assert_eq!(spoken.load(Ordering::SeqCst), 3);
     server.abort();
 }
 

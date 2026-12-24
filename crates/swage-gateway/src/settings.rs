@@ -1023,7 +1023,8 @@ fn endpoints_named(document: &serde_json::Map<String, Value>) -> Vec<(String, &s
 /// browser refuse to reach one.
 /// An origin the person has already given one of those services is theirs
 /// to have chosen and stays open to the agent, so it can add a model
-/// provider beside a local one the person runs.
+/// provider beside a local one the person runs, and so does one at which an
+/// agent has moved the person's own service.
 ///
 /// This tells the agent at once. What holds every later call to the
 /// address, wherever it resolves or redirects then, is the record the save
@@ -1038,19 +1039,10 @@ async fn refuse_private_endpoints_an_agent_names(
         return Ok(());
     }
     let config = state.active_config();
-    let chosen: Vec<url::Origin> = config
-        .service_endpoints()
-        .into_iter()
-        .filter(|(setting, address)| {
-            config.endpoint_chosen_by(setting, address) == swage_config::EndpointChosenBy::Person
-        })
-        .filter_map(|(_, address)| reqwest::Url::parse(address).ok())
-        .map(|url| url.origin())
-        .collect();
     for (path, url) in named {
         let parsed = reqwest::Url::parse(url)
             .map_err(|error| ApiError::validation(format!("`{path}` is not a URL: {error}.")))?;
-        if chosen.contains(&parsed.origin()) {
+        if config.owner_calls_origin_of(url) {
             continue;
         }
         if let Err(error) =
@@ -1636,7 +1628,8 @@ pub(super) async fn change_catalogue_on_publish(
     let write_settings = toml_value(&partial)? != unchanged;
     let voice_route_unchanged = crate::startup::voice_route(&runtime_config)
         == crate::startup::voice_route(&previous_config)
-        && !record_changed;
+        && crate::startup::voice_endpoint_chosen_by(&runtime_config)
+            == crate::startup::voice_endpoint_chosen_by(&previous_config);
     let (source, session_id) = caller.audit_fields();
     let source = source.to_owned();
     let credential_caller = crate::config_change::HeldConfigChangeCaller::from(caller);
@@ -2153,11 +2146,13 @@ struct NextCatalogue {
     runtime: swage_protocol::client::runtime_settings::RuntimeSettings,
 }
 
-/// The running configuration a save of `next` over `previous` produces.
 /// The record of the service addresses agents set, once `next` replaces
 /// `previous`: each address the change sets is the agent's where
 /// `by_an_agent`, and the person's otherwise, as is the address of each
 /// setting in `adopting`; an entry `next` no longer bears out is dropped.
+/// A service of the person's that an agent moves along its own server is
+/// kept within reach
+/// ([`swage_config::AgentSetEndpoints::keep_owners_origins`]).
 fn agent_set_endpoints_after(
     previous: &swage_config::ResolvedConfig,
     next: &swage_config::ResolvedConfig,
@@ -2178,10 +2173,14 @@ fn agent_set_endpoints_after(
             record.forget(&setting);
         }
     }
+    if by_an_agent {
+        record.keep_owners_origins(previous, next);
+    }
     record.retain_current(next);
     record
 }
 
+/// The running configuration a save of `next` over `previous` produces.
 fn next_runtime_config(
     previous: &swage_config::ResolvedConfig,
     next: NextCatalogue,
