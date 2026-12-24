@@ -2141,7 +2141,8 @@ session topic: a run in another topic reads as absent rather than forbidden.
 `model_list` lists the models the catalogue serves to the session — each id,
 its aliases, the provider's name for it, its vendor family where the name
 shows one, and the effort levels it serves as asked — for a workflow call's
-`model` and `minEffort` or an agent definition's model.
+`model` and `minEffort` or an agent definition's model. It also says which
+model the conversation is on, which work naming no model runs on.
 
 **Surfaces and delivery** — `surface_read`, `surface_write`, `surface_library`, and `run_event_post`.
 

@@ -249,13 +249,15 @@ reasoning off; requested of a model that cannot, it clamps to the model's
 lowest level.
 
 A script's author reads the catalogue with the `model_list` tool
-(`crates/swage-gateway/src/tool/model_list.rs`). It returns each model's
+(`crates/swage-gateway/src/tool/model_list.rs`), which reads the calling
+agent's own catalogue. It returns each model's
 `id`, `aliases`, provider `model` name and vendor `family`, with
 `effort_levels`, the levels the model serves as asked, lowest first and
-including `off` where the model can switch reasoning off. Its `default` is
-the id a call runs on when neither the call nor the script's `defaults`
-header gives a `model`, an `agent` or a `task`. The ids it lists are the ones
-`model` and `fallbackModel` accept.
+including `off` where the model can switch reasoning off. Its
+`conversation_model` is the model the calling conversation is on, which a
+call runs on when nothing names it another; it is left out where that model
+is no longer offered. The ids it lists are the ones `model` and
+`fallbackModel` accept.
 
 ### Structured output extraction
 
