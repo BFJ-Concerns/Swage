@@ -343,6 +343,20 @@
   const stream = $derived(
     streamingStore?.streamFor?.(store?.activeConversation?.id ?? null),
   );
+  // A turn's ending runs the queue at once, except where a Stop ended it: the
+  // queue then stands until the next message. The pause keeps the moment
+  // between a turn and the queue it hands on from showing as that.
+  const queueIdle = $derived(queued.length > 0 && !threadAbandoned && streamingStore !== undefined
+    && !(stream?.isStreaming ?? streamingStore.isStreaming));
+  let queueStands = $state(false);
+  $effect(() => {
+    if (!queueIdle) return;
+    const timer = setTimeout(() => { queueStands = true; }, 1000);
+    return () => {
+      clearTimeout(timer);
+      queueStands = false;
+    };
+  });
   const waiting = $derived((stream?.waitingSends ?? []).filter(
     (send) => send.thread_id === (store?.activeThreadId ?? null),
   ));
@@ -984,6 +998,13 @@
         </div>
       </article>
     {/each}
+    {#if queueStands}
+      <p class="waiting-note" role="status">
+        {queued.length === 1
+          ? "Nothing is running, so this message is still held. Your next message sends it too."
+          : `Nothing is running, so these ${queued.length} messages are still held. Your next message sends them too.`}
+      </p>
+    {/if}
     <!-- Sent while the turn runs, and not yet held or run by the gateway. -->
     {#each waiting as send (send.client_id)}
       <article class="message queued user" aria-label="Waiting message">

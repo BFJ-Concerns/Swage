@@ -1943,6 +1943,47 @@ describe("branching from a message", () => {
     ).toBeNull();
   });
 
+  const heldInput = (id: string, content: string) => ({
+    id, content, origin: "user" as const, thread_id: "root-1", queued_at: "2026-03-20T11:05:00Z",
+  });
+
+  it.each([
+    [["and one more thing"], "Nothing is running, so this message is still held. Your next message sends it too."],
+    [["one", "two"], "Nothing is running, so these 2 messages are still held. Your next message sends them too."],
+  ])("says what sends the messages %j left held with nothing running", (contents, words) => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    const store = makeConversationStore([makeAssistantMessage("so far")]);
+    store.activeConversation!.queued = contents.map((content, index) => heldInput(`q-${index}`, content));
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore() },
+    });
+    flushSync();
+    // A turn that hands on to its queue leaves the same picture for a moment.
+    expect(document.body.textContent).not.toContain("Nothing is running");
+
+    vi.advanceTimersByTime(1000);
+    flushSync();
+    expect(document.querySelector(".waiting-note")?.textContent?.trim()).toBe(words);
+  });
+
+  it("does not say that nothing is running while a turn runs ahead of the held messages", () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    const store = makeConversationStore([makeAssistantMessage("so far")]);
+    store.activeConversation!.queued = [heldInput("q-1", "and one more thing")];
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore([], true) },
+    });
+    flushSync();
+    vi.advanceTimersByTime(5000);
+    flushSync();
+    expect(document.body.textContent).toContain("and one more thing");
+    expect(document.body.textContent).not.toContain("Nothing is running");
+  });
+
   it("offers no branch action when the store cannot branch", () => {
     const recorded = { ...makeAssistantMessage("recorded"), id: "msg-9" };
     component = mount(MessageDisplay, {
