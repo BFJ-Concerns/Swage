@@ -226,10 +226,23 @@ async fn last_record(
         .map_err(storage_error)?
         .into_iter()
         .next()
-        .map(|event| {
-            serde_json::from_value(event.metadata["new_state"].clone()).map_err(snapshot_error)
-        })
+        .map(|event| read_record(event.metadata["new_state"].clone()))
         .transpose()
+}
+
+/// A reading as a record holds it. Records are never rewritten, and those
+/// release 0.1.0 made say nothing of what commands may reach or are given:
+/// each such list reads as empty, so one the configuration already sets is
+/// recorded as the gateway first starts with it.
+fn read_record(mut recorded: serde_json::Value) -> Result<RecordedReading, ApiError> {
+    if let Some(effective) = recorded["effective"].as_object_mut() {
+        for list in ["local_sockets", "egress_hosts", "environment_passthrough"] {
+            effective
+                .entry(list)
+                .or_insert_with(|| serde_json::json!([]));
+        }
+    }
+    serde_json::from_value(recorded).map_err(snapshot_error)
 }
 
 fn recorded_settings(reading: &Reading) -> Result<serde_json::Value, ApiError> {
@@ -793,8 +806,9 @@ fn relaxations(
 /// What a save did to the checks, each named with the way it moved. The
 /// approval prompts move by the tools a turn asks about (`*_gated`, bundles
 /// expanded), so a tool outside the shipped list counts, and a bundle in
-/// place of the tools it holds is no move at all. A list of what commands may
-/// reach or are given is named with what joined and left it.
+/// place of the tools it holds is no move at all. The sandbox's network is
+/// named with what it was and is, and a list of what commands may reach or
+/// are given with what joined and left it.
 fn describe_change(prior: &Reading, current: &Reading) -> String {
     let (prior_gated, current_gated) = (&prior.gated_tools, &current.gated_tools);
     let (prior, current) = (&prior.response, &current.response);
@@ -885,6 +899,13 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
     })
     .collect();
     let (before, after) = (&prior.effective, &current.effective);
+    if before.sandbox_network != after.sandbox_network {
+        changes.push(format!(
+            "sandbox network changed from {} to {}",
+            network_name(before.sandbox_network),
+            network_name(after.sandbox_network)
+        ));
+    }
     changes.extend(
         [
             ("local sockets", &before.local_sockets, &after.local_sockets),
@@ -927,6 +948,16 @@ fn describe_list_change(name: &str, before: &[String], after: &[String]) -> Opti
     .map(|(verb, entries)| format!("{verb} {entries}"))
     .collect();
     (!moves.is_empty()).then(|| format!("{name} {}", moves.join(" and ")))
+}
+
+/// The sandbox's network as a record's summary names it: the word its
+/// setting takes.
+fn network_name(network: swage_config::SandboxNetwork) -> &'static str {
+    match network {
+        swage_config::SandboxNetwork::Open => "open",
+        swage_config::SandboxNetwork::None => "none",
+        swage_config::SandboxNetwork::Proxy => "proxy",
+    }
 }
 
 /// A check as a record's summary names it.
@@ -1616,7 +1647,7 @@ mod tests {
         for list in ["local_sockets", "egress_hosts", "environment_passthrough"] {
             effective.remove(list).expect("a list of its own");
         }
-        let earlier: RecordedReading = serde_json::from_value(recorded).expect("still reads");
+        let earlier = read_record(recorded).expect("still reads");
         assert!(earlier.response.effective.local_sockets.is_empty());
 
         state
@@ -1635,6 +1666,33 @@ mod tests {
             [
                 "security settings saved for the install: sandbox relaxed",
                 "security settings found in the configuration file for the install: variables passed to commands added GH_TOKEN",
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_changed_sandbox_network_is_recorded_by_what_it_was_and_is() {
+        let (state, storage, _root) = fixture().await;
+        for network in [
+            swage_config::SandboxNetwork::None,
+            swage_config::SandboxNetwork::Open,
+        ] {
+            save_security_settings(
+                &state,
+                SettingsScope::Install,
+                save(SecurityOverrides {
+                    sandbox_network: Some(network),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("save");
+        }
+        assert_eq!(
+            security_summaries(&storage).await,
+            [
+                "security settings saved for the install: sandbox network changed from open to none",
+                "security settings saved for the install: sandbox network changed from none to open",
             ]
         );
     }
