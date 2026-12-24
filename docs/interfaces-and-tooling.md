@@ -1669,7 +1669,7 @@ defaults it to `true`, and a schedule has no originating channel. The
 ### No-delivery records
 
 When a schedule run produces no output delivery, the gateway records a
-no-delivery entry so the run history accounts for every tick. Three
+no-delivery entry so the run history accounts for every tick. Four
 outcomes produce this record:
 
 - **Gate skip** — the gate model decided no work was needed. The run is
@@ -1679,6 +1679,9 @@ outcomes produce this record:
 - **Failure before delivery** — the run failed before delivery was
   attempted. The run is marked `failed` with an error message describing
   the failure.
+- **Conversation deleted** — the conversation the run was working in, or its
+  topic, was deleted while the schedule stayed. The run is marked `failed`,
+  and its error message says so.
 
 A run that fails after delivery has already been attempted does not
 receive a no-delivery record — the delivery records themselves account

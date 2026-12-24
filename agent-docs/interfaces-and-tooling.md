@@ -1534,7 +1534,7 @@ the field is omitted.
 
 When a schedule run produces no output delivery, the channel gateway
 records a no-delivery entry (`channel_gateway::record_no_delivery`) with target `{"kind": "no_delivery"}`, status
-`"not_delivered"`, and the reason as the error field. Three outcomes
+`"not_delivered"`, and the reason as the error field. Four outcomes
 produce this record:
 
 | Outcome | Run state | Reason recorded |
@@ -1542,6 +1542,7 @@ produce this record:
 | Gate skip | `skipped` (`skip_reason: gate`) | The gate model's message, or "schedule gate decided no work was needed" |
 | Overlap skip | `skipped` (`skip_reason: overlap`) | "a previous run of this schedule was still in flight" |
 | Failure before delivery | `failed` (`error_message` set) | The failure message from the run body |
+| Conversation or topic deleted under the run | `failed` (`error_message` set) | "The conversation this run was working in was deleted." (`swage-storage::sqlite::schedule::end_open_runs`, in the deletion's own transaction) |
 
 `SkipReason` (`swage-protocol::client::schedule`) is the enum behind the
 first two. A run that fails after delivery has already been attempted does

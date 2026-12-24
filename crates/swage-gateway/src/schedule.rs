@@ -1822,6 +1822,12 @@ async fn fail_run(
     output: Option<String>,
     delivery_attempted: bool,
 ) -> Result<ScheduleRun, GatewayError> {
+    // Deleting the run's conversation ends the run with its own account,
+    // which the ending of the turn it stopped does not replace.
+    let recorded = fetch_run(state, run_id).await?;
+    if recorded.state == ScheduleRunState::Failed {
+        return Ok(recorded);
+    }
     state
         .storage
         .update_schedule_run(
