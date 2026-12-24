@@ -82,5 +82,7 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         "get_restart_status",
         "restart_gateway",
     ],
-    admits: &[],
+    // A wrapper is a plugin's code, which runs outside the sandbox around
+    // every later provider call, whether or not the plugin is enabled.
+    admits: &["save_provider_wrappers"],
 };

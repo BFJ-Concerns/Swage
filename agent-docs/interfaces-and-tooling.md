@@ -3076,7 +3076,9 @@ load.
 `CallEffect::Admit`: they bring in code the turn's sandbox cannot confine, or
 let that code read a credential, so a session that reviews calls holds them
 for approval even in a sandboxed turn. `disable`, `remove` and `revoke_secret`
-are `CallEffect::Act`, reviewed like any other change. `list` is
+are `CallEffect::Act`, reviewed like any other change. The `settings` tool's
+`save_provider_wrappers` is `Admit` too, since a wrapper runs whether or not
+its plugin is enabled. `list` is
 `CallEffect::Observe`. Unattended turns and sessions that skip questions hold
 none of them. `source_path` resolves through `resolve_context_path`, or
 through the root a remembered read answer opens
