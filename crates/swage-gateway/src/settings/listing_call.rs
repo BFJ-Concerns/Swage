@@ -129,12 +129,8 @@ impl ListingCall {
             .await
             .map_err(|_| listing_failure(self.out_of_time()))?
             .map_err(|error| match error {
-                SendError::Stopped(stopped) => {
-                    ApiError::validation(self.stopped(&stopped.reason))
-                }
-                SendError::ReplyStopped(stopped) => {
-                    listing_failure(self.stopped(&stopped.reason))
-                }
+                SendError::Stopped(stopped) => ApiError::validation(self.stopped(&stopped.reason)),
+                SendError::ReplyStopped(stopped) => listing_failure(self.stopped(&stopped.reason)),
                 SendError::Redirect { status, .. } => listing_failure(format!(
                     "model discovery at {} returned a redirect (HTTP {status})",
                     self.endpoint

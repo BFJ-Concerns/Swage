@@ -1033,8 +1033,7 @@ async fn a_providers_own_error_is_told_as_a_call_that_ran() {
     .expect("the person's provider");
     let tool = resource_tool("settings");
     let context = context(&state, session_id);
-    let listing =
-        |id: &str| json!({"operation": "discover_provider_models", "path": {"id": id}});
+    let listing = |id: &str| json!({"operation": "discover_provider_models", "path": {"id": id}});
 
     let failed = tool
         .execute(listing("down"), &context)
@@ -1172,14 +1171,20 @@ async fn a_change_does_what_the_same_change_on_the_page_does() {
 /// setting it is, and naming it as it stands changes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_cannot_clear_what_the_person_lets_the_gateway_reach_on_its_host() {
-    let (state, session_id, _home) = configured_state().await;
+    let (state, session_id, home) = configured_state().await;
+    let program = |name: &str| {
+        let path = home.path().join(name);
+        std::fs::write(&path, "").unwrap();
+        path.display().to_string()
+    };
+    let (python, chosen_browser) = (program("python"), program("browser"));
     crate::settings::apply_settings_change(
         &state,
         crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
         crate::settings::ChangeMadeBy::Person,
         json!({"tools": {
-            "python_execute": {"runtime_path": "/opt/python"},
-            "browser": {"binary_path": "/opt/browser", "allow_hosts": ["printer.home"]},
+            "python_execute": {"runtime_path": python},
+            "browser": {"binary_path": chosen_browser, "allow_hosts": ["printer.home"]},
         }})
         .as_object()
         .unwrap()
@@ -1214,12 +1219,15 @@ async fn an_agent_cannot_clear_what_the_person_lets_the_gateway_reach_on_its_hos
         assert!(error.to_string().contains(says), "{error}");
     }
 
-    change(json!({"browser": {"binary_path": "/opt/browser", "page_idle_secs": 60}}))
+    change(json!({"browser": {"binary_path": chosen_browser, "page_idle_secs": 60}}))
         .await
         .expect("a change that leaves them as they stand");
     let browser = state.active_config().runtime.tools.browser;
     assert_eq!(browser.page_idle_secs, 60);
-    assert_eq!(browser.binary_path.as_deref(), Some("/opt/browser"));
+    assert_eq!(
+        browser.binary_path.as_deref(),
+        Some(chosen_browser.as_str())
+    );
     assert_eq!(browser.allow_hosts, ["printer.home"]);
 }
 

@@ -39,7 +39,13 @@ pub async fn list_skills(
 ) -> Result<Json<SkillListResponse>, ApiError> {
     use swage_config::HierarchyLevel;
 
-    if let Some(agent_id) = &params.agent_id {
+    // A workflow worker with no definition runs under a reserved id, which
+    // is no agent's: its conversation lists the scope's skills alone.
+    let agent_id = params
+        .agent_id
+        .as_deref()
+        .filter(|agent_id| *agent_id != swage_config::RESERVED_WORKFLOW_AGENT_ID);
+    if let Some(agent_id) = agent_id {
         crate::skill::validate_agent_scope_id(agent_id)?;
     }
 
@@ -62,11 +68,7 @@ pub async fn list_skills(
     // Skill discovery is best-effort beneath the root retained by this gateway.
     let root = state.config_root.clone();
 
-    let skills = crate::skill::discover_every_skill_for_scope(
-        &root,
-        &topic.location(),
-        params.agent_id.as_deref(),
-    );
+    let skills = crate::skill::discover_every_skill_for_scope(&root, &topic.location(), agent_id);
     let agents_own = if params.every_agent {
         crate::skill::skills_only_agents_hold(&root, &topic.location(), &skills)
     } else {
