@@ -58,6 +58,7 @@
     location: "Folder access",
     site: "Website",
     secret: "Secret",
+    resource: "Access",
     unsandboxed: "Outside the sandbox",
     unrestricted: "Permissions",
   };

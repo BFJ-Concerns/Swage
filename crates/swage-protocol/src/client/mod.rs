@@ -21,6 +21,7 @@ pub mod provider_account;
 pub mod provider_signin;
 pub mod question;
 pub mod recovery;
+pub mod resource;
 pub mod routes;
 pub mod runtime_settings;
 pub mod schedule;
@@ -159,6 +160,7 @@ pub struct ClientSurface {
     set_conversation_effort: conversation::SetConversationEffortRequest,
     conversation_effort: conversation::ConversationEffortResponse,
     permission_preset: permission::PermissionPresetResponse,
+    resource_refusal: resource::ResourceRefusal,
     access_status: access::AccessStatusResponse,
     host_sandbox: host::HostSandboxResponse,
     pairing_code: access::PairingCodeResponse,

@@ -1679,7 +1679,10 @@ impl TurnApprovalScope {
             PermissionPreset::ReadOnly => scope.refuse_reach(),
             PermissionPreset::Unrestricted => scope.bypass_permissions(),
             PermissionPreset::Workspace if skip_permissions => scope.bypass_permissions(),
-            PermissionPreset::Workspace => {}
+            // A file tool asks about each place outside the run's own.
+            PermissionPreset::Workspace
+            | PermissionPreset::TakesWhatItNeeds
+            | PermissionPreset::UnrestrictedButAsks => {}
         }
         if !attended && !scope.bypasses_permissions {
             scope.mark_unattended();
@@ -3490,6 +3493,11 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
                 }
                 _ => format!("{refused} It gave no reason."),
             }
+        }
+        // Data, whole, in the field a command's result carries the same
+        // refusal in, so the model learns one form.
+        ToolError::ResourceRefused { refusal, .. } => {
+            serde_json::json!({ swage_tool::run_access::REFUSED: refusal }).to_string()
         }
         ToolError::RequiresApproval { call } => format!(
             "Tool error: `{}` requires approval before it can run.",

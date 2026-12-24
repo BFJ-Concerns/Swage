@@ -4136,6 +4136,33 @@
       ],
       "type": "object"
     },
+    "LackedResource": {
+      "description": "One resource a call lacked.",
+      "properties": {
+        "because": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RefusedBecause"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "description": "The resource's name, as a call names it.",
+          "type": "string"
+        },
+        "standing": {
+          "$ref": "#/$defs/Standing"
+        }
+      },
+      "required": [
+        "name",
+        "standing"
+      ],
+      "type": "object"
+    },
     "LibraryEntryModuleView": {
       "properties": {
         "id": {
@@ -5703,16 +5730,26 @@
       ]
     },
     "PermissionPreset": {
-      "description": "How much a session asks before it acts, and how it is confined.",
+      "description": "How freely an agent runs.\n\n`Workspace` is the default for ever, because it is what a setting nobody\nwrote has always meant: a release that starts new installs on another way\nwrites that way into their configuration, so an install that upgrades\nkeeps what it had.",
       "oneOf": [
         {
           "const": "workspace",
-          "description": "Works inside its granted locations without asking, sandboxed; asks\nat the boundary.",
+          "description": "Only what the person gave it. It cannot take more; it can ask.",
           "type": "string"
         },
         {
           "const": "read_only",
           "description": "Reads, searches and browses; refuses to act, and asks nothing.",
+          "type": "string"
+        },
+        {
+          "const": "takes_what_it_needs",
+          "description": "What the person gave it, and whatever else it names, with nobody\nasked but for what waits for a yes.",
+          "type": "string"
+        },
+        {
+          "const": "unrestricted_but_asks",
+          "description": "Everything, with nobody asked but for what waits for a yes.",
           "type": "string"
         },
         {
@@ -7494,6 +7531,23 @@
           "type": "object"
         },
         {
+          "description": "Using a named thing of a kind with no subject of its own above\n([`QuestionSubject::for_resource`]).",
+          "properties": {
+            "kind": {
+              "const": "resource",
+              "type": "string"
+            },
+            "resource": {
+              "$ref": "#/$defs/Resource"
+            }
+          },
+          "required": [
+            "kind",
+            "resource"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Running the turn's commands without the sandbox.",
           "properties": {
             "kind": {
@@ -7936,6 +7990,36 @@
       ],
       "type": "object"
     },
+    "RefusedBecause": {
+      "description": "Why a resource that was named is not open, where the standing alone does\nnot say.",
+      "oneOf": [
+        {
+          "const": "declined",
+          "description": "The person was asked and said no.",
+          "type": "string"
+        },
+        {
+          "const": "unanswered",
+          "description": "The person was asked and the question ended with no answer.",
+          "type": "string"
+        },
+        {
+          "const": "nobody_to_ask",
+          "description": "It waits for a yes and this run has nobody to put the question to.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "There is no such thing on that machine.",
+          "type": "string"
+        },
+        {
+          "const": "not_offered",
+          "description": "Nothing opens this kind of thing to a run by its name, or not on the\nmachine named.",
+          "type": "string"
+        }
+      ]
+    },
     "RelaxedCheck": {
       "description": "One check standing below the shipped default, and where it was relaxed.",
       "properties": {
@@ -8264,6 +8348,193 @@
       "required": [
         "tokens",
         "source"
+      ],
+      "type": "object"
+    },
+    "Resource": {
+      "description": "One thing an agent could use, on the machine that has it.",
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/ResourceItem"
+        },
+        "machine": {
+          "description": "The device that has it, by its registered id. Absent for the machine\nthe run works on, which is what an agent means when it names none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "type": "object"
+    },
+    "ResourceItem": {
+      "description": "The kinds of thing an agent could use.",
+      "oneOf": [
+        {
+          "description": "A folder and everything in it, except the private places inside it,\neach of which is a folder of its own to ask for.",
+          "properties": {
+            "access": {
+              "$ref": "#/$defs/LocationAccess"
+            },
+            "kind": {
+              "const": "folder",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "access"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A tool, by the name it is registered under.",
+          "properties": {
+            "kind": {
+              "const": "tool",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A stored login, by the name the person gave it.",
+          "properties": {
+            "kind": {
+              "const": "login",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Something a person can change in Swage.",
+          "properties": {
+            "kind": {
+              "const": "setting",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A site the browser opens, by its host name in lower case.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "site",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "host"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A service listening on this machine, by the path of its socket or of\na folder of sockets.",
+          "properties": {
+            "kind": {
+              "const": "local_service",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Administrator rights.",
+          "properties": {
+            "kind": {
+              "const": "administrator",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Running something where Swage's limits do not hold it.",
+          "properties": {
+            "kind": {
+              "const": "unconfined",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ResourceRefusal": {
+      "description": "What a call was refused, in the one form a refusal takes whichever tool\nran into it: the whole of a call's error where nothing ran, and the\n`refused` field of a result where a command ran and was stopped at\nsomething.",
+      "properties": {
+        "lacks": {
+          "description": "What the call lacked. Empty where a command was stopped by a limit of\nSwage's and its own complaint does not say at what.",
+          "items": {
+            "$ref": "#/$defs/LackedResource"
+          },
+          "type": "array"
+        },
+        "name_in": {
+          "description": "The call parameter that names more, where the tool takes one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "open": {
+          "description": "The names of what is open to the run now, of the kinds it lacked.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "lacks",
+        "open"
       ],
       "type": "object"
     },
@@ -11612,6 +11883,31 @@
         "comfortable"
       ],
       "type": "string"
+    },
+    "Standing": {
+      "description": "How a run stands towards one resource, freest first.",
+      "oneOf": [
+        {
+          "const": "has",
+          "description": "The run has it.",
+          "type": "string"
+        },
+        {
+          "const": "can_take",
+          "description": "The run has it as soon as it names it, with nobody asked.",
+          "type": "string"
+        },
+        {
+          "const": "must_ask",
+          "description": "It waits for the person's yes.",
+          "type": "string"
+        },
+        {
+          "const": "cannot_have",
+          "description": "The run cannot have it, and nobody is asked.",
+          "type": "string"
+        }
+      ]
     },
     "StartInlineWorkflowRunRequest": {
       "properties": {
@@ -17726,6 +18022,9 @@
     "reply_control_outcome": {
       "$ref": "#/$defs/ReplyControlOutcome"
     },
+    "resource_refusal": {
+      "$ref": "#/$defs/ResourceRefusal"
+    },
     "restart_status": {
       "$ref": "#/$defs/RestartStatusResponse"
     },
@@ -18065,6 +18364,7 @@
     "set_conversation_effort",
     "conversation_effort",
     "permission_preset",
+    "resource_refusal",
     "access_status",
     "host_sandbox",
     "pairing_code",

@@ -2331,6 +2331,23 @@
           "type": "object"
         },
         {
+          "description": "Using a named thing of a kind with no subject of its own above\n([`QuestionSubject::for_resource`]).",
+          "properties": {
+            "kind": {
+              "const": "resource",
+              "type": "string"
+            },
+            "resource": {
+              "$ref": "#/$defs/Resource"
+            }
+          },
+          "required": [
+            "kind",
+            "resource"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Running the turn's commands without the sandbox.",
           "properties": {
             "kind": {
@@ -2415,6 +2432,162 @@
         "tool"
       ],
       "type": "object"
+    },
+    "Resource": {
+      "description": "One thing an agent could use, on the machine that has it.",
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/ResourceItem"
+        },
+        "machine": {
+          "description": "The device that has it, by its registered id. Absent for the machine\nthe run works on, which is what an agent means when it names none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "type": "object"
+    },
+    "ResourceItem": {
+      "description": "The kinds of thing an agent could use.",
+      "oneOf": [
+        {
+          "description": "A folder and everything in it, except the private places inside it,\neach of which is a folder of its own to ask for.",
+          "properties": {
+            "access": {
+              "$ref": "#/$defs/LocationAccess"
+            },
+            "kind": {
+              "const": "folder",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "access"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A tool, by the name it is registered under.",
+          "properties": {
+            "kind": {
+              "const": "tool",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A stored login, by the name the person gave it.",
+          "properties": {
+            "kind": {
+              "const": "login",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Something a person can change in Swage.",
+          "properties": {
+            "kind": {
+              "const": "setting",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A site the browser opens, by its host name in lower case.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "site",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "host"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A service listening on this machine, by the path of its socket or of\na folder of sockets.",
+          "properties": {
+            "kind": {
+              "const": "local_service",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Administrator rights.",
+          "properties": {
+            "kind": {
+              "const": "administrator",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Running something where Swage's limits do not hold it.",
+          "properties": {
+            "kind": {
+              "const": "unconfined",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "RotateSecretRequest": {
       "properties": {
