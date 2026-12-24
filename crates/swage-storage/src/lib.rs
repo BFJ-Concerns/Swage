@@ -70,4 +70,6 @@ pub use model::{
     NewQueuedTurnInput, PromptCacheObservation, QueuedApiRequest, QueuedTurnInput,
     QueuedTurnOptions,
 };
+// The model calls the audit record holds, as a list reads them.
+pub use model::{ModelCallFilter, ModelCallPage, ModelCallRecord, ModelCallTotals};
 pub use store::TurnQueueStore;

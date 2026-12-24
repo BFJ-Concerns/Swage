@@ -18,8 +18,14 @@
 //! A completion made inside a turn names the turn's session and the turn, read
 //! from the attribution set by the gateway during context preparation and
 //! by the agent during execution (`swage_provider::attribution`). A call
-//! outside a session is recorded without a session. The record is reconstructive:
-//! a failed write is logged and never fails the completion.
+//! outside a session is recorded under the session whose work set it going,
+//! where whoever made it names one, and otherwise without a session. Each
+//! record says what its call was for, as whoever asked for it named it
+//! (`swage_provider::attribution::made_for`), and says nothing of it where
+//! nobody did; a session's calls and those of the work it set going are
+//! read back together from these records ([`crate::model_calls`]). The
+//! record is reconstructive: a failed write is logged and never fails the
+//! completion.
 //!
 //! Each call's record also says how much of its input the provider's prompt
 //! cache served and wrote, and how the call fared with the cache it could
@@ -50,7 +56,9 @@ use swage_core::{
     ProviderAttemptDestination, ProviderError, StreamChunk, TokenUsage, ToolCompletionRequest,
     ToolCompletionResponse,
 };
-use swage_provider::attribution::{CompletionAttribution, current_attribution};
+use swage_provider::attribution::{
+    CompletionAttribution, MadeFor, current_attribution, current_purpose,
+};
 use swage_provider::{CallObservation, CallReport, LlmProvider};
 use swage_storage::PromptCacheObservation;
 use swage_storage::model::NewAuditEvent;
@@ -150,6 +158,8 @@ struct CompletionRecorder {
 /// runs.
 struct CompletionAccount {
     attribution: Option<CompletionAttribution>,
+    /// What the call is for, where whoever asked for it said.
+    made_for: Option<MadeFor>,
     model: String,
     streamed: bool,
     max_tokens: Option<u32>,
@@ -197,6 +207,7 @@ impl CompletionAccount {
         let model = model.unwrap_or_else(|| provider.model_id()).to_owned();
         Self {
             attribution: current_attribution(),
+            made_for: current_purpose(),
             requested_model: model.clone(),
             model,
             streamed,
@@ -279,6 +290,14 @@ impl CompletionAccount {
         })
     }
 
+    /// The session the call is recorded under: the one it was made in, or
+    /// for a call made outside any, the one whose work set it going.
+    fn session_id(&self) -> Option<Uuid> {
+        self.attribution
+            .map(|attribution| attribution.session_id)
+            .or_else(|| self.made_for.and_then(|made_for| made_for.caused_by))
+    }
+
     /// The input and output tokens reported, the provider's own totals
     /// supplementing partial usage chunks whatever order they came in.
     fn reported_tokens(&self) -> (Option<u32>, Option<u32>) {
@@ -301,7 +320,7 @@ impl CompletionAccount {
         let turn_id = self.attribution.and_then(|attribution| attribution.turn_id);
         Some(NewAuditEvent {
             id: Uuid::new_v4().to_string(),
-            session_id: self.attribution.map(|attribution| attribution.session_id),
+            session_id: self.session_id(),
             entity_kind: "completion".into(),
             entity_id: completion.to_string(),
             event_kind: "supplied_reasoning_left_out".into(),
@@ -471,8 +490,10 @@ impl CompletionAccount {
                 true
             }
         };
+        let purpose = self.made_for.map(|made_for| made_for.purpose);
         let mut metadata = json!({
             "model": self.model,
+            "purpose": purpose.map(swage_protocol::hosting::ModelCallPurpose::as_str),
             "turn_id": self.attribution.and_then(|attribution| attribution.turn_id),
             "streamed": self.streamed,
             "max_tokens": self.max_tokens,
@@ -497,13 +518,21 @@ impl CompletionAccount {
         {
             metadata.extend(returned);
         }
+        let summary = match purpose {
+            Some(purpose) => format!(
+                "completion {} {outcome}, for {}",
+                self.model,
+                purpose.in_words()
+            ),
+            None => format!("completion {} {outcome}", self.model),
+        };
         NewAuditEvent {
             id: id.to_string(),
-            session_id: self.attribution.map(|attribution| attribution.session_id),
+            session_id: self.session_id(),
             entity_kind: "completion".into(),
             entity_id: id.to_string(),
             event_kind: "completion".into(),
-            summary: format!("completion {} {outcome}", self.model),
+            summary,
             metadata,
         }
     }
@@ -1092,6 +1121,97 @@ mod tests {
             "{:?}",
             events[0].metadata
         );
+    }
+
+    async fn stored_session(storage: &SqliteStorage) -> Uuid {
+        let topic = TopicStore::create(
+            storage,
+            NewTopic {
+                name: "calls".into(),
+                slug: "calls".into(),
+            },
+        )
+        .await
+        .unwrap();
+        storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap()
+            .id
+    }
+
+    /// A call says what it was for in its record and in the record's
+    /// summary, and one nobody named says nothing of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_completion_is_recorded_with_what_it_was_made_for() {
+        use swage_protocol::hosting::ModelCallPurpose;
+        use swage_provider::attribution::made_for;
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let provider = recording(&storage);
+        provider.complete(request(Some(8))).await.unwrap();
+        let unnamed = completions(&storage, 1).await;
+        assert_eq!(unnamed[0].metadata["purpose"], Value::Null);
+
+        made_for(
+            MadeFor::purpose(ModelCallPurpose::ConversationSummary),
+            provider.complete(request(Some(8))),
+        )
+        .await
+        .unwrap();
+        let events = completions(&storage, 2).await;
+        let named = events
+            .iter()
+            .find(|event| event.id != unnamed[0].id)
+            .expect("the second completion is recorded");
+        assert_eq!(named.metadata["purpose"], "conversation_summary");
+        assert_eq!(
+            named.summary,
+            "completion fixture-model cut off at its length limit, \
+             for a summary of earlier conversation"
+        );
+    }
+
+    /// A streamed call names the purpose set around the code that asked
+    /// for the stream, though the stream is read after that code returned.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_streamed_completion_is_recorded_with_what_it_was_made_for() {
+        use swage_protocol::hosting::ModelCallPurpose;
+        use swage_provider::attribution::made_for;
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let provider = recording(&storage);
+        let _chunks: Vec<StreamChunk> =
+            made_for(MadeFor::purpose(ModelCallPurpose::Reply), async {
+                provider.stream(request(None)).collect().await
+            })
+            .await;
+
+        let events = completions(&storage, 1).await;
+        assert_eq!(events[0].metadata["purpose"], "reply");
+    }
+
+    /// A call made outside any session, for work a session set going, is
+    /// recorded under that session with no turn of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_outside_a_session_is_recorded_under_the_session_that_caused_it() {
+        use swage_protocol::hosting::ModelCallPurpose;
+        use swage_provider::attribution::made_for;
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let session = stored_session(&storage).await;
+        let provider = recording(&storage);
+        made_for(
+            MadeFor::outside_a_session(ModelCallPurpose::WorkflowWakeCheck, Some(session)),
+            provider.complete(request(Some(8))),
+        )
+        .await
+        .unwrap();
+
+        let events = completions(&storage, 1).await;
+        assert_eq!(events[0].session_id, Some(session));
+        assert_eq!(events[0].metadata["turn_id"], Value::Null);
+        assert_eq!(events[0].metadata["purpose"], "workflow_wake_check");
     }
 
     /// Detached records land on a spawned task; wait until `count` exist.

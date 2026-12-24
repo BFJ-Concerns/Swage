@@ -1,6 +1,6 @@
 //! The operator's read of the gateway (`/api/operator`): the overview,
-//! configuration history, audit events, search, usage, the record of
-//! prompt-cache use and supervised runs.
+//! configuration history, audit events, the model calls a session caused,
+//! search, usage, the record of prompt-cache use and supervised runs.
 
 use axum::extract::{Query, State, rejection::QueryRejection};
 use uuid::Uuid;
@@ -39,6 +39,18 @@ pub async fn operator_audit_events(
     Query(query): Query<crate::audit::AuditEventQuery>,
 ) -> Result<Json<swage_protocol::hosting::AuditEventListResponse>, ApiError> {
     Ok(Json(crate::audit::list_audit_events(&state, query).await?))
+}
+
+/// `GET /api/operator/model-calls` — one page of the model calls a session
+/// caused, its own and those of the work it set going, or with no
+/// `session_id` of the calls that belong to no session, newest first, with
+/// a cursor for the next page.
+pub async fn operator_model_calls(
+    State(state): State<AppState>,
+    query: Result<Query<swage_protocol::hosting::ModelCallQuery>, QueryRejection>,
+) -> Result<Json<swage_protocol::hosting::ModelCallListResponse>, ApiError> {
+    let Query(query) = query.map_err(|error| ApiError::validation(error.body_text()))?;
+    Ok(Json(crate::model_calls::list(&state, query).await?))
 }
 
 /// `GET /api/operator/search` — search durable operator-visible history.

@@ -32,7 +32,9 @@ use crate::model::{
     WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
     WorkflowScriptVersion, WorkspaceAttachment,
 };
-use crate::model::{NewQueuedTurnInput, PromptCacheObservation, QueuedTurnInput};
+use crate::model::{
+    ModelCallFilter, ModelCallPage, NewQueuedTurnInput, PromptCacheObservation, QueuedTurnInput,
+};
 
 // ---------------------------------------------------------------------------
 // Store sub-traits
@@ -210,6 +212,15 @@ pub trait SessionStore: Send + Sync {
     /// List sessions belonging to an agent, ordered by updated_at DESC.
     async fn list_sessions_by_agent_id(&self, agent_id: &str)
     -> Result<Vec<Session>, StorageError>;
+    /// A session with every session its work set going, itself first and
+    /// the rest oldest first: the sessions a turn of it delegated to, the
+    /// memory passes attending it, the workers of each workflow run it
+    /// dispatched and of each run composed from one, and whatever those
+    /// sessions set going in turn. Empty where the session is not stored.
+    async fn list_sessions_set_going_by(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<Session>, StorageError>;
     /// Delete a session. Returns true if it existed and was removed.
     async fn delete_session(&self, id: Uuid) -> Result<bool, StorageError>;
     /// Bump the session's updated_at to now.
@@ -374,6 +385,14 @@ pub trait AuditStore: Send + Sync {
         &self,
         filter: AuditEventFilter,
     ) -> Result<Vec<AuditEvent>, StorageError>;
+    /// One page of the model calls the record holds under a filter, newest
+    /// first, read from their `completion` events without what each call
+    /// was sent and returned, with the totals of every call the filter
+    /// covers.
+    async fn list_model_calls(
+        &self,
+        filter: ModelCallFilter,
+    ) -> Result<ModelCallPage, StorageError>;
     /// Keep a provider call's use of its prompt cache.
     async fn record_prompt_cache_observation(
         &self,
@@ -2635,6 +2654,9 @@ mod tests {
         async fn list_sessions_by_agent_id(&self, _: &str) -> Result<Vec<Session>, StorageError> {
             unimplemented!()
         }
+        async fn list_sessions_set_going_by(&self, _: Uuid) -> Result<Vec<Session>, StorageError> {
+            unimplemented!()
+        }
         async fn delete_session(&self, _: Uuid) -> Result<bool, StorageError> {
             unimplemented!()
         }
@@ -2903,6 +2925,12 @@ mod tests {
             &self,
             _: AuditEventFilter,
         ) -> Result<Vec<AuditEvent>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_model_calls(
+            &self,
+            _: ModelCallFilter,
+        ) -> Result<ModelCallPage, StorageError> {
             unimplemented!()
         }
         async fn record_prompt_cache_observation(

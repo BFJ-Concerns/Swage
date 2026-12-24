@@ -103,9 +103,13 @@ impl RequestJudge for GatewayRequestJudge {
             }
         };
         let prompt = build_judge_prompt(&request, instruction);
-        let response = crate::startup::catalogue_entry_provider(&self.state, &config, &judge_key)
-            .await
-            .complete(CompletionRequest {
+        let provider =
+            crate::startup::catalogue_entry_provider(&self.state, &config, &judge_key).await;
+        let response = swage_provider::attribution::made_for(
+            swage_provider::attribution::MadeFor::purpose(
+                swage_provider::attribution::ModelCallPurpose::Judge,
+            ),
+            provider.complete(CompletionRequest {
                 effort: None,
                 messages: vec![ChatMessage::new(Role::User, prompt)],
                 model: Some(endpoint.model_id.clone()),
@@ -114,8 +118,9 @@ impl RequestJudge for GatewayRequestJudge {
                 stop_sequences: None,
                 metadata: None,
                 tool_definitions: Vec::new(),
-            })
-            .await;
+            }),
+        )
+        .await;
         match response {
             Ok(response) => {
                 parse_judge_reply(&judge_key, &response.content, &response.finish_reason)

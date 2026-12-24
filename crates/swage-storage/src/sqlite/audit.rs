@@ -6,7 +6,10 @@ use uuid::Uuid;
 use swage_core::StorageError;
 use swage_protocol::hosting::PromptCacheVerdict;
 
-use crate::model::{AuditEvent, AuditEventFilter, NewAuditEvent, PromptCacheObservation};
+use crate::model::{
+    AuditEvent, AuditEventFilter, ModelCallFilter, ModelCallPage, ModelCallRecord, ModelCallTotals,
+    NewAuditEvent, PromptCacheObservation,
+};
 use crate::sqlite::SqliteStorage;
 use crate::store::AuditStore;
 
@@ -93,6 +96,52 @@ pub(super) fn insert_audit_event_at(
         [&event.id],
         |row| row_to_audit_event(conn, row),
     )
+}
+
+/// The fields of a `completion` event a list of model calls reads, taken
+/// out of its metadata where it is stored, so a page of calls is read
+/// without what each was sent and returned.
+const MODEL_CALL_COLUMNS: &str = "id, session_id, created_at,
+    json_extract(metadata_json, '$.turn_id'),
+    json_extract(metadata_json, '$.purpose'),
+    json_extract(metadata_json, '$.model'),
+    json_extract(metadata_json, '$.outcome'),
+    json_extract(metadata_json, '$.input_tokens'),
+    json_extract(metadata_json, '$.output_tokens'),
+    json_extract(metadata_json, '$.prompt_cache.read_tokens'),
+    json_extract(metadata_json, '$.prompt_cache.written_tokens'),
+    json_extract(metadata_json, '$.prompt_cache.written_for_longer_tokens'),
+    json_extract(metadata_json, '$.prompt_cache.verdict'),
+    json_extract(metadata_json, '$.cost_usd'),
+    json_extract(metadata_json, '$.duration_ms')";
+
+fn row_to_model_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelCallRecord> {
+    let session_id: Option<String> = row.get(1)?;
+    let ended_at: String = row.get(2)?;
+    let turn_id: Option<String> = row.get(3)?;
+    let count = |column: usize| -> rusqlite::Result<Option<u64>> {
+        Ok(row
+            .get::<_, Option<i64>>(column)?
+            .and_then(|count| u64::try_from(count).ok()))
+    };
+    Ok(ModelCallRecord {
+        id: row.get(0)?,
+        ended_at: parse_dt(&ended_at)?,
+        session_id: session_id.as_deref().map(parse_uuid).transpose()?,
+        // A turn id that is not one is left out and the call still listed.
+        turn_id: turn_id.and_then(|id| id.parse().ok()),
+        purpose: row.get(4)?,
+        model: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+        outcome: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+        input_tokens: count(7)?,
+        output_tokens: count(8)?,
+        cache_read_tokens: count(9)?,
+        cache_write_tokens: count(10)?,
+        cache_write_long_tokens: count(11)?,
+        cache_verdict: row.get(12)?,
+        cost_usd: row.get(13)?,
+        duration_ms: count(14)?,
+    })
 }
 
 fn verdict_text(verdict: PromptCacheVerdict) -> &'static str {
@@ -275,6 +324,81 @@ impl AuditStore for SqliteStorage {
             )?;
             let rows = stmt.query_map(params![session_id.to_string()], |row| row_to_audit_event(conn, row))?;
             rows.collect()
+        })
+        .await
+    }
+
+    async fn list_model_calls(
+        &self,
+        filter: ModelCallFilter,
+    ) -> Result<ModelCallPage, StorageError> {
+        self.with_conn(move |conn| {
+            let mut scope: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+            let whose =
+                match &filter.sessions {
+                    Some(sessions) if sessions.is_empty() => return Ok(ModelCallPage::default()),
+                    Some(sessions) => {
+                        scope.extend(sessions.iter().map(|session| {
+                            Box::new(session.to_string()) as Box<dyn rusqlite::ToSql>
+                        }));
+                        format!("session_id IN ({})", vec!["?"; sessions.len()].join(", "))
+                    }
+                    None => "session_id IS NULL".to_owned(),
+                };
+            let totals = conn.query_row(
+                &format!(
+                    "SELECT COUNT(*),
+                            COALESCE(SUM(json_extract(metadata_json, '$.input_tokens')), 0),
+                            COALESCE(SUM(json_extract(metadata_json, '$.output_tokens')), 0),
+                            COALESCE(SUM(json_extract(
+                                metadata_json, '$.prompt_cache.read_tokens')), 0),
+                            COALESCE(SUM(json_extract(
+                                metadata_json, '$.prompt_cache.written_tokens')), 0)
+                     FROM audit_events
+                     WHERE event_kind = 'completion' AND {whose}"
+                ),
+                rusqlite::params_from_iter(scope.iter().map(|value| value.as_ref())),
+                |row| {
+                    let total = |column: usize| -> rusqlite::Result<u64> {
+                        Ok(u64::try_from(row.get::<_, i64>(column)?).unwrap_or(0))
+                    };
+                    Ok(ModelCallTotals {
+                        calls: total(0)?,
+                        input_tokens: total(1)?,
+                        output_tokens: total(2)?,
+                        cache_read_tokens: total(3)?,
+                        cache_write_tokens: total(4)?,
+                    })
+                },
+            )?;
+            let mut values = scope;
+            let mut cursor = "";
+            if let Some(before) = filter.before {
+                // The same order and the same tie-break as the audit
+                // record's own pages (`list_audit_events_filtered`).
+                cursor = "AND (julianday(created_at) < julianday(?) \
+                          OR (julianday(created_at) = julianday(?) AND rowid < \
+                              (SELECT rowid FROM audit_events WHERE id = ?)))";
+                let stamp = before.created_at.to_rfc3339();
+                values.push(Box::new(stamp.clone()));
+                values.push(Box::new(stamp));
+                values.push(Box::new(before.id));
+            }
+            values.push(Box::new(i64::try_from(filter.limit).unwrap_or(i64::MAX)));
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {MODEL_CALL_COLUMNS}
+                 FROM audit_events
+                 WHERE event_kind = 'completion' AND {whose} {cursor}
+                 ORDER BY julianday(created_at) DESC, rowid DESC
+                 LIMIT ?"
+            ))?;
+            let calls = stmt
+                .query_map(
+                    rusqlite::params_from_iter(values.iter().map(|value| value.as_ref())),
+                    row_to_model_call,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(ModelCallPage { calls, totals })
         })
         .await
     }
@@ -809,5 +933,197 @@ mod tests {
             .unwrap();
         assert_eq!(since_an_hour.len(), 1);
         assert_eq!(since_an_hour[0].call_id, recent.call_id);
+    }
+
+    fn completion(
+        id: &str,
+        session: Option<uuid::Uuid>,
+        metadata: serde_json::Value,
+    ) -> NewAuditEvent {
+        NewAuditEvent {
+            id: id.into(),
+            session_id: session,
+            entity_kind: "completion".into(),
+            entity_id: id.into(),
+            event_kind: "completion".into(),
+            summary: format!("completion {id}"),
+            metadata,
+        }
+    }
+
+    /// A list of model calls is read from the `completion` events of the
+    /// sessions asked for, or of none, newest first and in pages, with what
+    /// every call the read covers came to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn model_calls_are_read_from_completion_events_by_session_in_pages() {
+        use crate::ModelCallFilter;
+
+        let storage = SqliteStorage::in_memory().unwrap();
+        let topic = storage.general_scope().await.unwrap();
+        let conversation = storage
+            .create_session(crate::fixtures::new_session(topic.id))
+            .await
+            .unwrap()
+            .id;
+        let delegated = storage
+            .create_session(crate::fixtures::new_session(topic.id))
+            .await
+            .unwrap()
+            .id;
+        let other = storage
+            .create_session(crate::fixtures::new_session(topic.id))
+            .await
+            .unwrap()
+            .id;
+        let turn = uuid::Uuid::new_v4();
+        for event in [
+            completion(
+                "reply",
+                Some(conversation),
+                serde_json::json!({
+                    "model": "fixture-model",
+                    "purpose": "reply",
+                    "turn_id": turn,
+                    "outcome": "asked for tools",
+                    "input_tokens": 1000,
+                    "output_tokens": 50,
+                    "cost_usd": 0.25,
+                    "duration_ms": 1200,
+                    "content": "what the call returned is not part of the list",
+                    "prompt_cache": {
+                        "verdict": "served",
+                        "read_tokens": 900,
+                        "written_tokens": 100,
+                        "written_for_longer_tokens": 40,
+                    },
+                }),
+            ),
+            // A call recorded before purposes were, whose provider reported
+            // no usage.
+            completion(
+                "unnamed",
+                Some(delegated),
+                serde_json::json!({
+                    "model": "other-model",
+                    "turn_id": null,
+                    "outcome": "failed",
+                    "input_tokens": null,
+                    "output_tokens": null,
+                    "cost_usd": null,
+                    "duration_ms": 7,
+                    "prompt_cache": null,
+                }),
+            ),
+            completion(
+                "summary",
+                Some(conversation),
+                serde_json::json!({
+                    "model": "fixture-model",
+                    "purpose": "conversation_summary",
+                    "outcome": "finished",
+                    "input_tokens": 300,
+                    "output_tokens": 20,
+                }),
+            ),
+            completion(
+                "elsewhere",
+                Some(other),
+                serde_json::json!({ "model": "fixture-model", "outcome": "finished" }),
+            ),
+            completion(
+                "no-session",
+                None,
+                serde_json::json!({
+                    "model": "fixture-model",
+                    "purpose": "schedule_check",
+                    "outcome": "finished",
+                    "input_tokens": 10,
+                    "output_tokens": 1,
+                }),
+            ),
+        ] {
+            storage.create_audit_event(event).await.unwrap();
+        }
+        // An event of another kind under the same session is no call.
+        storage
+            .create_audit_event(NewAuditEvent {
+                event_kind: "supplied_reasoning_left_out".into(),
+                ..completion("left-out", Some(conversation), serde_json::json!({}))
+            })
+            .await
+            .unwrap();
+
+        let caused = ModelCallFilter {
+            sessions: Some(vec![conversation, delegated]),
+            before: None,
+            limit: 2,
+        };
+        let first = storage.list_model_calls(caused.clone()).await.unwrap();
+        let ids = |page: &crate::ModelCallPage| -> Vec<String> {
+            page.calls.iter().map(|call| call.id.clone()).collect()
+        };
+        assert_eq!(ids(&first), ["summary", "unnamed"]);
+        assert_eq!(first.totals.calls, 3);
+        assert_eq!(first.totals.input_tokens, 1300);
+        assert_eq!(first.totals.output_tokens, 70);
+        assert_eq!(first.totals.cache_read_tokens, 900);
+        assert_eq!(first.totals.cache_write_tokens, 100);
+
+        let unnamed = &first.calls[1];
+        assert_eq!(unnamed.session_id, Some(delegated));
+        assert_eq!(unnamed.purpose, None);
+        assert_eq!(unnamed.outcome, "failed");
+        assert_eq!(unnamed.input_tokens, None);
+        assert_eq!(unnamed.cache_verdict, None);
+        assert_eq!(unnamed.duration_ms, Some(7));
+
+        let last = first.calls.last().unwrap();
+        let second = storage
+            .list_model_calls(ModelCallFilter {
+                before: Some(AuditCursor {
+                    created_at: last.ended_at,
+                    id: last.id.clone(),
+                }),
+                ..caused
+            })
+            .await
+            .unwrap();
+        assert_eq!(ids(&second), ["reply"]);
+        assert_eq!(second.totals, first.totals, "the totals cover every page");
+        let reply = &second.calls[0];
+        assert_eq!(reply.session_id, Some(conversation));
+        assert_eq!(reply.turn_id, Some(turn));
+        assert_eq!(reply.purpose.as_deref(), Some("reply"));
+        assert_eq!(reply.model, "fixture-model");
+        assert_eq!(reply.outcome, "asked for tools");
+        assert_eq!(reply.input_tokens, Some(1000));
+        assert_eq!(reply.output_tokens, Some(50));
+        assert_eq!(reply.cache_read_tokens, Some(900));
+        assert_eq!(reply.cache_write_tokens, Some(100));
+        assert_eq!(reply.cache_write_long_tokens, Some(40));
+        assert_eq!(reply.cache_verdict.as_deref(), Some("served"));
+        assert_eq!(reply.cost_usd, Some(0.25));
+        assert_eq!(reply.duration_ms, Some(1200));
+
+        let of_no_session = storage
+            .list_model_calls(ModelCallFilter {
+                sessions: None,
+                before: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(ids(&of_no_session), ["no-session"]);
+        assert_eq!(of_no_session.totals.calls, 1);
+
+        let of_no_sessions = storage
+            .list_model_calls(ModelCallFilter {
+                sessions: Some(Vec::new()),
+                before: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(of_no_sessions, crate::ModelCallPage::default());
     }
 }

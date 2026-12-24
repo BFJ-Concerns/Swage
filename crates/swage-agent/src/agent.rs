@@ -1895,7 +1895,9 @@ impl Agent {
         event_tx: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<OutboundMessage, AgentError> {
         // Every completion the turn makes on this task is attributed to its
-        // session and turn in the gateway's record of completions.
+        // session and turn in the gateway's record of completions, as a
+        // round of the turn: whatever else the turn asks a model for on the
+        // way names its own purpose around its call.
         let attribution = swage_provider::attribution::CompletionAttribution {
             session_id: request.execution.session_id,
             turn_id: request.existing_turn_id,
@@ -1906,9 +1908,14 @@ impl Agent {
             .unwrap_or_else(|| request.cancellation_token.clone());
         Box::pin(swage_provider::attribution::COMPLETION_ATTRIBUTION.scope(
             attribution,
-            swage_provider::withdrawal::within(
-                withdrawal,
-                self.run_turn_streaming(request, event_tx),
+            swage_provider::attribution::made_for(
+                swage_provider::attribution::MadeFor::purpose(
+                    swage_provider::attribution::ModelCallPurpose::Reply,
+                ),
+                swage_provider::withdrawal::within(
+                    withdrawal,
+                    self.run_turn_streaming(request, event_tx),
+                ),
             ),
         ))
         .await

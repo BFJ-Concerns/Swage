@@ -541,6 +541,196 @@ pub struct PromptCacheRecordResponse {
     pub models: Vec<PromptCacheModelRecord>,
 }
 
+/// What a model call was made for, as whoever asked for it named it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCallPurpose {
+    /// A round of an agent's turn: the model reading the conversation and
+    /// answering, or asking for tools.
+    Reply,
+    /// A summary of a conversation's earlier messages, written to stand in
+    /// for them once the conversation outgrows what its model can read.
+    ConversationSummary,
+    /// A reading of a conversation that keeps failing, written from outside
+    /// it: a report on one part of its history, or the account of what went
+    /// wrong drawn from those reports.
+    StallDiagnosis,
+    /// A summary of a conversation handed to an agent it delegates to.
+    DelegationBrief,
+    /// The judging model answering for a request a session's grants do not
+    /// cover.
+    Judge,
+    /// A schedule's check of whether its run is worth starting.
+    ScheduleCheck,
+    /// A workflow run's check of whether its pending events are worth
+    /// waking its lead for.
+    WorkflowWakeCheck,
+    /// A call a plugin made for itself.
+    Plugin,
+}
+
+impl ModelCallPurpose {
+    /// The purpose as a call's record names it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reply => "reply",
+            Self::ConversationSummary => "conversation_summary",
+            Self::StallDiagnosis => "stall_diagnosis",
+            Self::DelegationBrief => "delegation_brief",
+            Self::Judge => "judge",
+            Self::ScheduleCheck => "schedule_check",
+            Self::WorkflowWakeCheck => "workflow_wake_check",
+            Self::Plugin => "plugin",
+        }
+    }
+
+    /// The purpose a call's record names as `name`, where it names one this
+    /// build knows.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        [
+            Self::Reply,
+            Self::ConversationSummary,
+            Self::StallDiagnosis,
+            Self::DelegationBrief,
+            Self::Judge,
+            Self::ScheduleCheck,
+            Self::WorkflowWakeCheck,
+            Self::Plugin,
+        ]
+        .into_iter()
+        .find(|purpose| purpose.as_str() == name)
+    }
+
+    /// The purpose in a few words, as a reader of the record is told it.
+    #[must_use]
+    pub fn in_words(self) -> &'static str {
+        match self {
+            Self::Reply => "a round of the agent's turn",
+            Self::ConversationSummary => "a summary of earlier conversation",
+            Self::StallDiagnosis => "a diagnosis of a stalled conversation",
+            Self::DelegationBrief => "a summary for a delegated agent",
+            Self::Judge => "the judge answering for a request",
+            Self::ScheduleCheck => "a schedule's check before its run",
+            Self::WorkflowWakeCheck => "a workflow run's wake check",
+            Self::Plugin => "a plugin's own call",
+        }
+    }
+}
+
+/// `GET /api/operator/model-calls`: the model calls a session caused, its
+/// own and those of the work it set going, or with no `session_id` the
+/// calls that belong to no session. Newest first; `before` and `before_id`
+/// are the cursor the previous page handed back.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ModelCallQuery {
+    pub session_id: Option<Uuid>,
+    pub before: Option<DateTime<Utc>>,
+    pub before_id: Option<String>,
+    pub limit: Option<u32>,
+}
+
+/// One model call, as its `completion` event in the audit record tells it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ModelCallView {
+    /// The call's `completion` event, where everything it was sent and
+    /// everything it returned is kept.
+    pub id: String,
+    /// When the call ended.
+    pub ended_at: DateTime<Utc>,
+    /// The session whose work the call was; absent for a call that belongs
+    /// to none.
+    pub session_id: Option<Uuid>,
+    /// The turn the call was made in, where it was made in one.
+    pub turn_id: Option<Uuid>,
+    /// What the call was for; absent where whoever made it did not say, as
+    /// for a call recorded before purposes were.
+    pub purpose: Option<ModelCallPurpose>,
+    /// The model that served the call.
+    pub model: String,
+    /// How the call ended, in the record's own words: `finished`, `asked
+    /// for tools`, `cut off at its length limit`, `refused`, `filtered`,
+    /// `interrupted`, `failed` or `ended`.
+    pub outcome: String,
+    /// Everything the model read, cached or not; absent where the provider
+    /// reported no usage.
+    #[ts(optional, type = "number | null")]
+    pub input_tokens: Option<u64>,
+    #[ts(optional, type = "number | null")]
+    pub output_tokens: Option<u64>,
+    /// Of `input_tokens`, those the provider's prompt cache served; absent
+    /// where the provider said nothing of its cache.
+    #[ts(optional, type = "number | null")]
+    pub cache_read_tokens: Option<u64>,
+    /// Of `input_tokens`, those written to the provider's prompt cache.
+    #[ts(optional, type = "number | null")]
+    pub cache_write_tokens: Option<u64>,
+    /// How the call fared with the cache it could expect.
+    pub cache_verdict: Option<PromptCacheVerdict>,
+    /// What the call cost in microcents: the provider's own figure where
+    /// it gave one, otherwise the tokens at the model's configured prices,
+    /// cached input at its cached rates. Absent where neither is known.
+    #[ts(optional, type = "number | null")]
+    pub cost_microcents: Option<i64>,
+    #[ts(optional, type = "number | null")]
+    pub duration_ms: Option<u64>,
+}
+
+/// A session some of the listed calls were made in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ModelCallSession {
+    pub id: Uuid,
+    pub agent_id: String,
+    /// What opened the session: for work the asked-about session set going,
+    /// the delegation, workflow run or memory pass that led to it.
+    pub origin: crate::client::conversation::SessionOrigin,
+}
+
+/// What a set of model calls came to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ModelCallTotals {
+    #[ts(type = "number")]
+    pub calls: u64,
+    /// The input of the calls whose provider reported their usage.
+    #[ts(type = "number")]
+    pub input_tokens: u64,
+    #[ts(type = "number")]
+    pub output_tokens: u64,
+    #[ts(type = "number")]
+    pub cache_read_tokens: u64,
+    #[ts(type = "number")]
+    pub cache_write_tokens: u64,
+}
+
+/// Where a page of model calls ended, handed back for the next request as
+/// `before` and `before_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct ModelCallCursor {
+    pub ended_at: DateTime<Utc>,
+    pub id: String,
+}
+
+/// A page of the model calls a session caused, or of those that belong to
+/// no session, newest first.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ModelCallListResponse {
+    pub calls: Vec<ModelCallView>,
+    /// The sessions the calls were made in, the asked-about session first
+    /// and then each session its work set going, whether or not this page
+    /// holds a call of it. Empty for the calls of no session.
+    pub sessions: Vec<ModelCallSession>,
+    /// Every call the request covers, on this page or not.
+    pub totals: ModelCallTotals,
+    /// Names the page after this one; absent when this page ends the list.
+    pub next_cursor: Option<ModelCallCursor>,
+}
+
 /// One event of the local audit record, as recorded.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
@@ -779,6 +969,8 @@ pub struct HostingSurface {
     operator_usage: OperatorUsageResponse,
     prompt_cache_query: PromptCacheRecordQuery,
     prompt_cache_record: PromptCacheRecordResponse,
+    model_call_query: ModelCallQuery,
+    model_calls: ModelCallListResponse,
     audit_events: AuditEventListResponse,
     agent_definition_scope: AgentDefinitionScopeQuery,
     agent_definition_list: AgentDefinitionListResponse,

@@ -1317,6 +1317,62 @@ pub struct PromptCacheObservation {
     pub stated_lifetime_seconds: Option<u64>,
 }
 
+/// A read of the model calls the audit record holds, newest first: those
+/// recorded under any of `sessions`, or with `sessions` absent those
+/// recorded under no session. `before` is the cursor the previous page
+/// handed back, and `limit` bounds the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCallFilter {
+    pub sessions: Option<Vec<Uuid>>,
+    pub before: Option<AuditCursor>,
+    pub limit: usize,
+}
+
+/// One model call as its `completion` event tells it, without what the call
+/// was sent and returned, which the event keeps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelCallRecord {
+    /// The `completion` event's id.
+    pub id: String,
+    pub ended_at: DateTime<Utc>,
+    pub session_id: Option<Uuid>,
+    pub turn_id: Option<Uuid>,
+    /// What the call was for, as its record names it; absent where it
+    /// names nothing.
+    pub purpose: Option<String>,
+    pub model: String,
+    pub outcome: String,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    /// Of the writes, those kept for the longer of the provider's two
+    /// lifetimes.
+    pub cache_write_long_tokens: Option<u64>,
+    /// The verdict on the call's prompt cache, as its record names it.
+    pub cache_verdict: Option<String>,
+    /// The cost the provider reported, in US dollars.
+    pub cost_usd: Option<f64>,
+    pub duration_ms: Option<u64>,
+}
+
+/// What every call a read covers came to, whichever page each is on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelCallTotals {
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+/// A page of model calls with the totals of every call the read covers.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelCallPage {
+    pub calls: Vec<ModelCallRecord>,
+    pub totals: ModelCallTotals,
+}
+
 /// A manually appended audit event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewAuditEvent {

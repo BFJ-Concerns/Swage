@@ -1525,6 +1525,42 @@ impl SessionStore for MockStorage {
             .collect())
     }
 
+    /// Follows delegation and memory passes; this store holds no workflow
+    /// run for a worker to be reached through.
+    async fn list_sessions_set_going_by(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<Session>, StorageError> {
+        let db = self.db.lock().await;
+        let Some(asked) = db.sessions.get(&session_id) else {
+            return Ok(Vec::new());
+        };
+        let mut listed = vec![asked.clone()];
+        let mut reached = 0;
+        while reached < listed.len() {
+            let above = listed[reached].id;
+            reached += 1;
+            let mut below: Vec<Session> = db
+                .sessions
+                .values()
+                .filter(|session| match &session.origin {
+                    swage_storage::SessionOrigin::Delegation { parent_session_id } => {
+                        *parent_session_id == above
+                    }
+                    swage_storage::SessionOrigin::MemoryCuration {
+                        attended_session_id,
+                    } => *attended_session_id == Some(above),
+                    _ => false,
+                })
+                .filter(|session| listed.iter().all(|known| known.id != session.id))
+                .cloned()
+                .collect();
+            below.sort_by_key(|session| (session.created_at, session.id));
+            listed.extend(below);
+        }
+        Ok(listed)
+    }
+
     async fn delete_session(&self, id: Uuid) -> Result<bool, StorageError> {
         Ok(self.db.lock().await.sessions.remove(&id).is_some())
     }
@@ -4865,6 +4901,78 @@ impl swage_storage::store::AuditStore for MockStorage {
         events.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
         events.truncate(filter.limit);
         Ok(events)
+    }
+
+    async fn list_model_calls(
+        &self,
+        filter: swage_storage::ModelCallFilter,
+    ) -> Result<swage_storage::ModelCallPage, StorageError> {
+        let count = |metadata: &serde_json::Value, pointer: &str| {
+            metadata
+                .pointer(pointer)
+                .and_then(serde_json::Value::as_u64)
+        };
+        let text = |metadata: &serde_json::Value, pointer: &str| {
+            metadata
+                .pointer(pointer)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        let mut calls: Vec<swage_storage::ModelCallRecord> = self
+            .db
+            .lock()
+            .await
+            .audit_events
+            .iter()
+            .filter(|event| event.event_kind == "completion")
+            .filter(|event| match (&filter.sessions, event.session_id) {
+                (Some(sessions), Some(session)) => sessions.contains(&session),
+                (None, None) => true,
+                _ => false,
+            })
+            .map(|event| swage_storage::ModelCallRecord {
+                id: event.id.clone(),
+                ended_at: event.created_at,
+                session_id: event.session_id,
+                turn_id: text(&event.metadata, "/turn_id").and_then(|id| id.parse().ok()),
+                purpose: text(&event.metadata, "/purpose"),
+                model: text(&event.metadata, "/model").unwrap_or_default(),
+                outcome: text(&event.metadata, "/outcome").unwrap_or_default(),
+                input_tokens: count(&event.metadata, "/input_tokens"),
+                output_tokens: count(&event.metadata, "/output_tokens"),
+                cache_read_tokens: count(&event.metadata, "/prompt_cache/read_tokens"),
+                cache_write_tokens: count(&event.metadata, "/prompt_cache/written_tokens"),
+                cache_write_long_tokens: count(
+                    &event.metadata,
+                    "/prompt_cache/written_for_longer_tokens",
+                ),
+                cache_verdict: text(&event.metadata, "/prompt_cache/verdict"),
+                cost_usd: event
+                    .metadata
+                    .get("cost_usd")
+                    .and_then(serde_json::Value::as_f64),
+                duration_ms: count(&event.metadata, "/duration_ms"),
+            })
+            .collect();
+        let sum = |of: fn(&swage_storage::ModelCallRecord) -> Option<u64>| -> u64 {
+            calls.iter().filter_map(of).sum()
+        };
+        let totals = swage_storage::ModelCallTotals {
+            calls: calls.len() as u64,
+            input_tokens: sum(|call| call.input_tokens),
+            output_tokens: sum(|call| call.output_tokens),
+            cache_read_tokens: sum(|call| call.cache_read_tokens),
+            cache_write_tokens: sum(|call| call.cache_write_tokens),
+        };
+        calls.sort_by(|a, b| b.ended_at.cmp(&a.ended_at).then(b.id.cmp(&a.id)));
+        if let Some(before) = &filter.before {
+            calls.retain(|call| {
+                call.ended_at < before.created_at
+                    || (call.ended_at == before.created_at && call.id < before.id)
+            });
+        }
+        calls.truncate(filter.limit);
+        Ok(swage_storage::ModelCallPage { calls, totals })
     }
 
     async fn record_prompt_cache_observation(

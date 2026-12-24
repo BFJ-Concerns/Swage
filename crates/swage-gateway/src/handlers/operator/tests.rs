@@ -318,3 +318,118 @@ async fn operator_history_reconstructs_only_configuration_and_experiment_records
     assert!(assemblies[0].get("report").is_none());
     assert_eq!(storage.last_snapshot_list_limit(), 100);
 }
+
+/// The model calls a session caused are read through the API: its own and
+/// a delegated agent's together, with the calls of no session apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_calls_route_lists_a_sessions_calls_and_those_of_no_session() {
+    use swage_storage::model::{NewAuditEvent, NewSession, SessionOrigin};
+    use swage_storage::store::AuditStore;
+
+    let (router, storage) = make_router();
+    let topic = storage.general_scope().await.unwrap();
+    let conversation = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let delegated = storage
+        .create_session(NewSession {
+            origin: SessionOrigin::Delegation {
+                parent_session_id: conversation.id,
+            },
+            ..swage_storage::fixtures::new_session(topic.id)
+        })
+        .await
+        .unwrap();
+    let completion = |id: &str, session_id: Option<Uuid>, purpose: &str| NewAuditEvent {
+        id: id.into(),
+        session_id,
+        entity_kind: "completion".into(),
+        entity_id: id.into(),
+        event_kind: "completion".into(),
+        summary: format!("completion {id}"),
+        metadata: serde_json::json!({
+            "model": "fixture-model",
+            "purpose": purpose,
+            "outcome": "finished",
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "content": "what the call returned",
+            "prompt_cache": { "verdict": "served", "read_tokens": 80, "written_tokens": 20 },
+        }),
+    };
+    for new in [
+        completion("c1", Some(conversation.id), "reply"),
+        completion("c2", Some(delegated.id), "reply"),
+        completion("c3", Some(conversation.id), "conversation_summary"),
+        completion("c4", None, "schedule_check"),
+    ] {
+        storage.create_audit_event(new).await.unwrap();
+    }
+    let get = |uri: String| {
+        let router = router.clone();
+        async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let ids = |body: &serde_json::Value| {
+        body["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| call["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let resp = get(format!(
+        "/api/operator/model-calls?session_id={}",
+        conversation.id
+    ))
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let caused = body_json(resp).await;
+    assert_eq!(ids(&caused), vec!["c3", "c2", "c1"]);
+    assert_eq!(caused["calls"][0]["purpose"], "conversation_summary");
+    assert_eq!(caused["calls"][1]["session_id"], delegated.id.to_string());
+    assert_eq!(caused["calls"][1]["cache_read_tokens"], 80);
+    assert_eq!(caused["calls"][1]["cache_verdict"], "served");
+    assert!(
+        caused["calls"][0].get("content").is_none(),
+        "the list holds none of what a call returned"
+    );
+    assert_eq!(caused["totals"]["calls"], 3);
+    assert_eq!(caused["totals"]["input_tokens"], 300);
+    assert_eq!(caused["totals"]["cache_read_tokens"], 240);
+    assert_eq!(caused["sessions"][0]["id"], conversation.id.to_string());
+    assert_eq!(caused["sessions"][1]["id"], delegated.id.to_string());
+    assert_eq!(caused["sessions"][1]["origin"]["kind"], "delegation");
+
+    let resp = get("/api/operator/model-calls".into()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let of_none = body_json(resp).await;
+    assert_eq!(ids(&of_none), vec!["c4"]);
+    assert_eq!(of_none["calls"][0]["purpose"], "schedule_check");
+    assert!(of_none["calls"][0]["session_id"].is_null());
+
+    let resp = get(format!(
+        "/api/operator/model-calls?session_id={}",
+        Uuid::new_v4()
+    ))
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "a session that is not stored has no list"
+    );
+    let resp = get("/api/operator/model-calls?limit=0".into()).await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
