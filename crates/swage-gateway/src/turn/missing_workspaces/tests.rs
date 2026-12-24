@@ -71,6 +71,15 @@ async fn notices(storage: &dyn Storage, session_id: Uuid) -> Vec<String> {
         .collect()
 }
 
+/// What the model was last told of where it is, on its latest request.
+fn place_last_told(requests: &[swage_core::CompletionRequest]) -> String {
+    let messages = requests.last().unwrap().messages.iter().rev();
+    messages
+        .map(swage_core::ChatMessage::text_content)
+        .find_map(|text| Some(text.split_once("## Where you are")?.1.to_owned()))
+        .expect("the request says where the session is")
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gone_project_folder_is_told_once_each_time_it_goes_and_never_made() {
     let (provider, captured) = CapturingMultiRoundProvider::new((0..5).map(|_| reply()).collect());
@@ -87,15 +96,7 @@ async fn a_gone_project_folder_is_told_once_each_time_it_goes_and_never_made() {
     let (project, moved) = (root.join("allotment"), root.join("mill-lane"));
     std::fs::create_dir(&project).unwrap();
     attach(storage.as_ref(), topic_id, &project, true).await;
-    // What the model was last told of where it is, on its latest request.
-    let place = || {
-        let requests = captured.lock().unwrap();
-        let request = requests.last().unwrap().messages.iter().rev();
-        request
-            .map(swage_core::ChatMessage::text_content)
-            .find_map(|text| Some(text.split_once("## Where you are")?.1.to_owned()))
-            .expect("the request says where the session is")
-    };
+    let place = || place_last_told(&captured.lock().unwrap());
     let working_in = format!("Working directory: {}", project.display());
 
     say(&state, session_id).await;
@@ -207,22 +208,19 @@ async fn a_folder_that_leads_elsewhere_is_told_and_used_once_accepted() {
     std::fs::create_dir(&project).unwrap();
     std::fs::create_dir(&private).unwrap();
     attach(storage.as_ref(), topic_id, &project, true).await;
-    let system = || {
-        let requests = captured.lock().unwrap();
-        requests.last().unwrap().messages[0].text_content()
-    };
+    let place = || place_last_told(&captured.lock().unwrap());
 
     std::fs::remove_dir(&project).unwrap();
     say(&state, session_id).await;
     std::os::unix::fs::symlink(&private, &project).unwrap();
     for _ in 0..2 {
         say(&state, session_id).await;
-        let system = system();
+        let place = place();
         assert!(
-            system.contains(&format!("the path now leads to {}", private.display())),
-            "{system}"
+            place.contains(&format!("the path now leads to {}", private.display())),
+            "{place}"
         );
-        assert!(!system.contains("Working directory: "), "{system}");
+        assert!(!place.contains("Working directory: "), "{place}");
     }
     let told = notices(storage.as_ref(), session_id).await;
     assert_eq!(told.len(), 2, "gone, then leading elsewhere: {told:?}");
@@ -245,10 +243,10 @@ async fn a_folder_that_leads_elsewhere_is_told_and_used_once_accepted() {
         .await
         .unwrap();
     say(&state, session_id).await;
-    let system = system();
+    let place = place();
     assert!(
-        system.contains(&format!("Working directory: {}", private.display())),
-        "{system}"
+        place.contains(&format!("Working directory: {}", private.display())),
+        "{place}"
     );
     assert_eq!(notices(storage.as_ref(), session_id).await.len(), 2);
 }
