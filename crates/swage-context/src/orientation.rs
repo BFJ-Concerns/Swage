@@ -1,25 +1,29 @@
 //! Orientation element — the baseline every session starts from.
 //!
 //! Built-in content that survives an empty configuration: platform identity
-//! (an agent running on Swage), place (topic, working directory, session
+//! (an agent running on Swage), the tools the session's agent definition
+//! names that it was not given, place (topic, working directory, session
 //! time, channel), what SSH can do from a sandboxed command, and capability
 //! (the skills available to activate). Operator instructions layer after it
 //! by priority and extend the baseline rather than replacing it.
 //!
-//! The identity text, the tool preferences and the SSH guidance are
-//! instruction text: they steer every session on the platform, so edits to
-//! them are drafting-tier work, not routine maintenance. A preference names
-//! a tool, so it is stated only on a turn that offers that tool; the SSH
-//! guidance describes the sandbox, so it is stated only to a session whose
-//! commands run inside it.
+//! The identity text, the tool preferences, the section on tools not given
+//! and the SSH guidance are instruction text: they steer every session on
+//! the platform, so edits to them are drafting-tier work, not routine
+//! maintenance. A preference names a tool, so it is stated only on a turn
+//! that offers that tool; the section on tools not given is stated only to
+//! a session whose definition names one; the SSH guidance describes the
+//! sandbox, so it is stated only to a session whose commands run inside it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use swage_core::{ChatMessage, Role};
+use swage_protocol::client::context::ToolWithoutEffect;
 
 use crate::element::{ContextElement, built_in_first_sentence_preview};
 use crate::tokeniser::Tokeniser;
+use crate::tools_without_effect;
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -126,7 +130,9 @@ tools do. A reply, a file or a brief for another agent carries what you \
 wrote, so leave secret values out of them.
 
 Your tools are the ones offered with this request, and each description says \
-what its tool is for. A call may be held until the operator approves or \
+what its tool is for. A description may name another tool as the one a \
+neighbouring job belongs to; you have that tool only if it is itself offered \
+with this request. A call may be held until the operator approves or \
 rejects it, or refused outright because it reaches past what this session is \
 allowed. A rejection or a refusal is a decision about that action, not a \
 fault to retry: carry on with the task in a way that does not need the \
@@ -221,6 +227,41 @@ const TOOL_PREFERENCES: &[ToolPreference] = &[
 running commands belong to the file and shell tools where you have them.",
     },
 ];
+
+/// The section for a session whose agent's definition names tools the
+/// session was not given, so that the agent neither counts on such a tool
+/// nor leaves the operator to find out it is missing. Between the opening
+/// and the closing go the lines of [`tools_without_effect::lines`]: the
+/// names, why each gives the agent nothing, and where that is changed.
+///
+/// The opening settles the names against the definition's own instructions,
+/// which may rely on a tool the session lacks. The closing reads for a
+/// delegated agent as it does for one the operator is talking to: what it
+/// says in its reply reaches the operator through whoever sent the work. It
+/// asks for what every line that lists a tool says, since a tool under
+/// several rules is on a line for each and is given only when all of them
+/// change.
+const TOOLS_NOT_GIVEN_HEADING: &str = "## Tools your definition names that you were not given";
+const TOOLS_NOT_GIVEN_OPENING: &str = "\
+You are running as a saved agent, and its definition names tools for you \
+that this session was not given. They are not among the tools offered with \
+this request, so you cannot call them, even where your instructions rely on \
+them:";
+const TOOLS_NOT_GIVEN_CLOSING: &str = "\
+Whether you are given one of these tools is the operator's decision, and \
+the lines say where it is changed. When the work needs one of them, say in \
+your reply which tool you were not given and, from every line that lists \
+it, why and where that is changed, so that the operator learns of it: from \
+you where they are in this conversation, and otherwise through whoever sent \
+you this work.";
+
+/// The section on tools not given, for a definition that names any.
+fn tools_not_given_section(tools: &[ToolWithoutEffect]) -> String {
+    format!(
+        "{TOOLS_NOT_GIVEN_HEADING}\n{TOOLS_NOT_GIVEN_OPENING}\n{}\n\n{TOOLS_NOT_GIVEN_CLOSING}",
+        tools_without_effect::lines(tools)
+    )
+}
 
 /// The SSH section: what a sandboxed command can and cannot do over SSH, so
 /// that a failure is read as the sandbox's doing and reported to the
@@ -321,6 +362,10 @@ pub struct OrientationElement {
     /// By offered tool, the parameters that resolve a `secret://` reference,
     /// from the tools' own declarations; empty when none does.
     secret_reference_parameters: BTreeMap<String, Vec<String>>,
+    /// The tools the session's agent definition names that the session was
+    /// not given, each with why; empty for a session under no definition,
+    /// and for one whose definition names nothing to no effect.
+    tools_without_effect: Vec<ToolWithoutEffect>,
 }
 
 impl OrientationElement {
@@ -335,7 +380,16 @@ impl OrientationElement {
             available_skills,
             offered_tools,
             secret_reference_parameters,
+            tools_without_effect: Vec::new(),
         }
+    }
+
+    /// Tell the session which tools its agent's definition names that it was
+    /// not given: the turn's resolved `tools_without_effect`, as it stands
+    /// for this session. An empty list says nothing.
+    pub fn with_tools_without_effect(mut self, tools: Vec<ToolWithoutEffect>) -> Self {
+        self.tools_without_effect = tools;
+        self
     }
 
     fn render(&self) -> String {
@@ -349,6 +403,10 @@ impl OrientationElement {
                 .map(|preference| preference.sentence),
         );
         blocks.push(preferences.join(" "));
+
+        if !self.tools_without_effect.is_empty() {
+            blocks.push(tools_not_given_section(&self.tools_without_effect));
+        }
 
         blocks.push(format!(
             "{SECRETS_HEADING}\n{SECRETS_OPENING} {}",
@@ -441,6 +499,9 @@ impl ContextElement for OrientationElement {
 
     fn source(&self) -> String {
         let mut parts = vec!["built-in identity".to_string()];
+        if !self.tools_without_effect.is_empty() {
+            parts.push("tools not given".to_string());
+        }
         if self.environment.channel.is_some() {
             parts.push("channel orientation".to_string());
         }
@@ -461,6 +522,7 @@ impl ContextElement for OrientationElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use swage_protocol::client::context::ToolWithoutEffectReason;
 
     fn bare_environment() -> SessionEnvironment {
         SessionEnvironment {
@@ -620,6 +682,35 @@ mod tests {
         for covered in ["turn", "tool call", "result", "context", "redacted"] {
             assert!(IDENTITY.contains(covered), "{covered}");
         }
+    }
+
+    /// Only a session with tools its definition names and it was not given
+    /// hears of them, and it hears each by name between the account of what
+    /// that means and what to say of it.
+    #[test]
+    fn tools_not_given_are_stated_only_to_a_session_that_lacks_one() {
+        let element =
+            OrientationElement::new(bare_environment(), vec![], BTreeSet::new(), BTreeMap::new());
+        assert!(
+            !element.content()[0]
+                .text_content()
+                .contains(TOOLS_NOT_GIVEN_HEADING)
+        );
+
+        let tools = vec![ToolWithoutEffect {
+            name: "channel".into(),
+            reason: ToolWithoutEffectReason::NotAllowed,
+        }];
+        let lines = tools_without_effect::lines(&tools);
+        let element = element.with_tools_without_effect(tools);
+        let text = element.content()[0].text_content();
+        assert!(
+            text.contains(&format!(
+                "{TOOLS_NOT_GIVEN_HEADING}\n{TOOLS_NOT_GIVEN_OPENING}\n{lines}\n\n{TOOLS_NOT_GIVEN_CLOSING}"
+            )),
+            "{text}"
+        );
+        assert_eq!(element.source(), "built-in identity, tools not given");
     }
 
     #[test]

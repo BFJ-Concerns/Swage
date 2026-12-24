@@ -443,6 +443,7 @@ pub(super) fn build_permission_config(
     install_config: &swage_config::ResolvedConfig,
     answers: &crate::question::SessionAnswers,
     tools: &swage_tool::registry::ToolRegistry,
+    tool_names: &std::collections::BTreeSet<String>,
 ) -> PermissionConfig {
     let policy = session_policy(config, install_config);
 
@@ -467,13 +468,14 @@ pub(super) fn build_permission_config(
         require_approval: Vec::new(),
     };
     if policy.reviews_calls() {
-        permissions.require_approval = expand_require_approval_entries(config)
-            .into_iter()
-            .filter(|entry| {
-                swage_tool::permission::check_permission(&permissions, &entry.tool_name).is_ok()
-                    && !answers.cover_every_call_of(&entry.tool_name, tools)
-            })
-            .collect();
+        permissions.require_approval =
+            expand_require_approval_entries(config, |name| tool_names.contains(name))
+                .into_iter()
+                .filter(|entry| {
+                    swage_tool::permission::check_permission(&permissions, &entry.tool_name).is_ok()
+                        && !answers.cover_every_call_of(&entry.tool_name, tools)
+                })
+                .collect();
     }
     permissions
 }
@@ -524,8 +526,26 @@ pub(super) fn path_within_device_workspace(path: &Path, workspace_roots: &[PathB
         .any(|root| candidate.starts_with(root))
 }
 
+/// The tools a configured `name` reaches: a bundle's label reaches its
+/// members, and a name that is itself a tool reaches that tool as well.
+pub(super) fn expanded_name(
+    name: String,
+    bundles: &std::collections::BTreeMap<String, Vec<String>>,
+    is_tool: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let Some(members) = bundles.get(&name) else {
+        return vec![name];
+    };
+    let mut reached = members.clone();
+    if is_tool(&name) && !reached.contains(&name) {
+        reached.push(name);
+    }
+    reached
+}
+
 pub(crate) fn expand_require_approval_entries(
     config: &swage_config::ResolvedConfig,
+    is_tool: impl Fn(&str) -> bool,
 ) -> Vec<ToolRequireApprovalEntry> {
     config
         .runtime
@@ -558,23 +578,18 @@ pub(crate) fn expand_require_approval_entries(
                 },
             };
 
-            match config
-                .runtime
-                .tools
-                .permissions
-                .bundles
-                .get(&approval_entry.tool_name)
-            {
-                Some(bundle_tools) => bundle_tools
-                    .iter()
-                    .map(|tool_name| ToolRequireApprovalEntry {
-                        tool_name: tool_name.clone(),
-                        timeout_secs: approval_entry.timeout_secs,
-                        timeout_policy: approval_entry.timeout_policy.clone(),
-                    })
-                    .collect::<Vec<_>>(),
-                None => vec![approval_entry],
-            }
+            expanded_name(
+                approval_entry.tool_name,
+                &config.runtime.tools.permissions.bundles,
+                &is_tool,
+            )
+            .into_iter()
+            .map(|tool_name| ToolRequireApprovalEntry {
+                tool_name,
+                timeout_secs: approval_entry.timeout_secs,
+                timeout_policy: approval_entry.timeout_policy.clone(),
+            })
+            .collect::<Vec<_>>()
         })
         .collect()
 }

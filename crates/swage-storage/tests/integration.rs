@@ -531,6 +531,43 @@ async fn default_topic_cannot_be_deleted() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_thread_keeps_the_conversation_a_program_holds_of_it() {
+    let (storage, topic_id) = setup().await;
+    let session = storage
+        .create_session(NewSession {
+            agent_id: AGENT_A.to_string(),
+            ..swage_storage::fixtures::new_session(topic_id)
+        })
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        &storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: AGENT_A.to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let kept = swage_storage::model::ProgramConversation {
+        id: "conversation-1".to_string(),
+        setup: "{}".to_string(),
+        last_turn_id: Uuid::new_v4(),
+        said_before: "User: One?".to_string(),
+    };
+    for conversation in [None, Some(kept), None] {
+        storage
+            .set_program_conversation(thread.id, conversation.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.get_program_conversation(thread.id).await.unwrap(),
+            conversation
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn messages_ordered_within_thread() {
     let (storage, topic_id) = setup().await;
     let session = storage

@@ -40,9 +40,9 @@ a **Reasoning** entry to read it again. Where there are no calls, open
 **Reasoning** directly. Saved conversations keep these entries too.
 Some providers send only a summary or no readable reasoning at all.
 
-The answer appears as the model writes it, including any
-registered secret it repeats. When the turn ends, the saved answer takes its
-place, with registered secrets masked and any change a hook made.
+The answer appears as the model writes it, including any registered secret
+it repeats. When the turn ends, the saved answer takes its place, with
+registered secrets masked and with any change a hook made.
 
 When the provider names a tool before it finishes writing the arguments,
 open **Preparing** to see the arguments so far and follow them as they
@@ -123,38 +123,40 @@ what happens when multiple workspaces are attached.
 Trust is reversible. **Stop trusting** marks the workspace untrusted without
 removing the attachment: from the next turn the topic's agents get no file
 access to it and its `AGENTS.md` is no longer read. A turn already running
-when you stop trusting it keeps the folder for its file tools until it ends, but its
-sandboxed commands lose it at once. **Trust** on an untrusted row
+when you stop trusting it keeps the folder for its file tools until it ends,
+but its sandboxed commands lose it at once. **Trust** on an untrusted row
 restores the configured access.
 
 **Detach** removes the workspace from the topic entirely, without touching
 the directory. You can detach the workspace sessions are working in: their
 next turns work in the topic's remaining default workspace, or in their
 scratch directory if there is none, and no other attachment becomes the
-default on its own. A turn already working in a folder you detach, or whose
-trust you revoke, has its next sandboxed command refused.
+default on its own. A turn already working in a folder you detach, or stop
+trusting, has its next sandboxed command refused.
 
 ## Choose an agent
 
-Choose the installation default under **Settings → Agents**. To override it for General alone, open **Settings → Topics → General → Agents**. The agent picker in the composer lets you choose a different agent for this session. It lists **Assistant** and the authored
-definitions visible in the selected scope. In a session without a topic,
-general-scope definitions hide global definitions with the same id.
+Choose the installation default under **Settings → Agents**. To override it for
+General alone, open **Settings → Topics → General → Agents**. The agent picker
+in the composer lets you choose a different agent for this session. It lists
+**Assistant**, the agents you have set up for the whole installation, and the
+ones that belong to the chosen topic, or to General where you chose none. An
+agent of the topic's own, or General's, takes the place of an installation-wide
+one with the same id.
 
 Choose the agent before you send the first message, or before you attach
 files or a folder in the composer as material for the conversation (which
 is not the same as attaching a workspace folder in Settings). Either action
 creates the conversation with the selected agent and opens it. To use
-another agent once a conversation has started, open a new draft with
-**New session** at the top of the Sessions list and choose the agent
-there. The conversation shows which agent it runs under. Images stay in
+another agent once a conversation has started, choose **New session** at the
+top of the Sessions list, which opens a draft in the same topic, and choose the
+agent there. The conversation shows which agent it runs under. Images stay in
 the draft until you send. To start in a topic that does not exist yet,
 choose **New topic…** in the draft's topic menu.
 
 If only the shipped default is available (a fresh install with no
 operator-authored definitions), the picker has one entry and the choice is
 automatic.
-
-**New session** in the Sessions list opens a draft in the same scope.
 
 [Agents and permissions](agents-and-permissions.md#what-agents-are-available)
 covers what the registry contains and how topic-scoped definitions shadow

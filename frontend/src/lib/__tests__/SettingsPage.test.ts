@@ -52,7 +52,7 @@ vi.mock("../api/settings", () => ({
   saveInstallSecuritySettings: vi.fn(),
   discoverModels: vi.fn(),
   fetchProviderSecrets: vi.fn(async () => ({ secrets: [] })),
-  fetchProviderSignIn: vi.fn(),
+  fetchProviderSignIn: vi.fn(async () => ({ status: "signed_out", account: null })),
   startProviderSignIn: vi.fn(),
   fetchSettings: vi.fn(),
   fetchProviderWrappers: vi.fn(async () => ({ file: "", saved: [], restart_required: false, offered: [] })),
@@ -1140,7 +1140,7 @@ describe("SettingsPage", () => {
     expect(placement.querySelector('[aria-label="What attested reads from each provider"]')).not.toBeNull();
     expect(placement.querySelector('[aria-label="What sealed reads from each provider"]')).toBeNull();
     expect(placement.querySelector('[role="alert"]')?.textContent).toContain("is not installed");
-    expect(placement.textContent).toContain("Conversations that run in the Codex app server pass through none.");
+    expect(placement.textContent).toContain("Conversations that run in a maker's installed program, such as Codex, pass through none.");
     expect(pluginsApi.readPluginListing).toHaveBeenCalledTimes(1);
   });
 
@@ -1727,7 +1727,7 @@ describe("SettingsPage", () => {
     buttonContaining("Add provider").click(); await flushUi();
     const kinds = document.querySelector('[role="group"][aria-label="Kind of provider"]')!;
     const options = [...kinds.querySelectorAll("li button")];
-    expect(options).toHaveLength(7);
+    expect(options).toHaveLength(9);
     for (const option of options) expect(option.querySelector(".kind-guidance")?.textContent?.length ?? 0).toBeGreaterThan(15);
     expect(kinds.textContent).toContain("Responses API");
     expect(kinds.textContent).toContain("Chat Completions API");
@@ -2402,6 +2402,92 @@ describe("SettingsPage", () => {
     expect(added).toMatchObject({ protocol: "codex", command: "codex", base_url: null });
     expect(document.body.textContent).toContain("This provider uses a ChatGPT sign-in in place of a key.");
     expect(document.querySelector('input[aria-label^="API key"]')).toBeNull();
+  });
+
+  it.each([
+    { kind: "Google's Antigravity CLI", id: "antigravity", protocol: "antigravity", command: "agy", signIn: "agy login" },
+    { kind: "Use a Claude subscription.", id: "claude-subscription", protocol: "claude-subscription", command: "claude", signIn: "claude auth login" },
+  ])("adds $id as an installed program, saying what to run to sign in", async ({ kind, id, protocol, command, signIn }) => {
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    buttonContaining("Add provider").click();
+    await flushUi();
+    buttonContaining(kind).click();
+    await flushUi();
+    await waitForSaveCall();
+
+    const added = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers[id];
+    expect(added).toMatchObject({ protocol, command, base_url: null });
+    const section = document.querySelector(`section[aria-label="Provider ${id}"]`)!;
+    expect(section.querySelector(".sign-in-guidance code")?.textContent).toBe(signIn);
+    expect(section.textContent).not.toContain("Sign in with browser");
+    expect(section.querySelector('input[aria-label^="API key"]')).toBeNull();
+
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: { email: "someone@example.com", plan: null } });
+    buttonNamed("Check now").click();
+    await flushUi();
+    expect(section.textContent).toContain("Signed in as someone@example.com");
+    expect(settingsApi.discoverModels).toHaveBeenCalledWith(id, undefined, undefined);
+
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "not_on_plan", account: null });
+    buttonNamed("Check now").click();
+    await flushUi();
+    expect(section.textContent).not.toContain("Signed in as");
+    expect(section.querySelector(".credential-status")?.textContent).toBe("Not on a subscription");
+    expect(section.querySelector(".sign-in-guidance")?.textContent).toContain("billed another way");
+    expect(section.querySelector(".sign-in-guidance code")?.textContent).toBe(signIn);
+
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValueOnce({ status: "signed_in", account: null });
+    buttonNamed("Check now").click();
+    await flushUi();
+    vi.mocked(settingsApi.fetchProviderSignIn).mockRejectedValue(new Error("the program did not answer"));
+    buttonNamed("Check now").click();
+    await flushUi();
+    expect(section.querySelector(".credential-status")?.textContent).toBe("Sign-in not checked");
+  });
+
+  it("asks every installed program where its sign-in stands, the providers not open included", async () => {
+    const saved = structuredClone(await settingsApi.fetchSettings());
+    const subscription = { ...Object.values(saved.providers)[0]!, base_url: null };
+    saved.providers = {
+      ...saved.providers,
+      antigravity: { ...subscription, protocol: "antigravity" },
+      "claude-subscription": { ...subscription, protocol: "claude-subscription" },
+    };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(saved);
+    vi.mocked(settingsApi.fetchProviderSignIn).mockImplementation(async (id) => {
+      if (id === "claude-subscription") return { status: "signed_in", account: null };
+      throw new Error("the program did not answer");
+    });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await flushUi();
+
+    const status = (id: string) => document.querySelector(`section[data-provider-id="${id}"] .credential-status`)?.textContent;
+    // The first provider is the one open.
+    expect(status("antigravity")).toBe("Sign-in not checked");
+    expect(status("claude-subscription")).toBe("Signed in");
+  });
+
+  it("keeps the answer of the latest sign-in check when an earlier one fails after it", async () => {
+    const saved = structuredClone(await settingsApi.fetchSettings());
+    saved.providers = { antigravity: { ...Object.values(saved.providers)[0]!, base_url: null, protocol: "antigravity" } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(saved);
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await flushUi();
+
+    let fail = (_: Error) => {};
+    vi.mocked(settingsApi.fetchProviderSignIn).mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    buttonNamed("Check now").click();
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: null });
+    buttonNamed("Check now").click();
+    await flushUi();
+    fail(new Error("the program did not answer"));
+    await flushUi();
+    expect(document.querySelector('section[data-provider-id="antigravity"] .credential-status')?.textContent).toBe("Signed in");
   });
 
   it("adds OpenRouter with its canonical base URL", async () => {

@@ -92,7 +92,7 @@
   <div class="setting">
     <div class="setting-text">
       Around every provider call
-      <small>Each request to a provider passes through the plugins placed here in this order, and its reply passes back through them in reverse. Conversations that run in the Codex app server pass through none. The list is kept in <code>{placement.file}</code>.</small>
+      <small>Each request to a provider passes through the plugins placed here in this order, and its reply passes back through them in reverse. Conversations that run in a maker's installed program, such as Codex, pass through none. The list is kept in <code>{placement.file}</code>.</small>
     </div>
     <div class="setting-control">
       {#if placement.wrappers.length === 0}
@@ -103,7 +103,7 @@
             <li>
               <span class="name">{placed.wrapper} · {placed.plugin} · revision {placed.revision}</span>
               {#if placed.problem}
-                <p class="problem" role="alert">Every provider call but a Codex conversation's is stopped: {placed.problem}.</p>
+                <p class="problem" role="alert">Every provider call is stopped, but for conversations that run in an installed program: {placed.problem}.</p>
               {/if}
               {#if placed.evidence?.length}
                 <div class="evidence">

@@ -68,6 +68,7 @@ pub mod fixtures;
 pub mod handlers;
 mod heap_future;
 pub mod host_sandbox;
+mod installed_program;
 pub mod knowledge;
 pub mod knowledge_mirror;
 pub mod launch;
@@ -171,6 +172,17 @@ pub(crate) mod test_support {
                 swage_core::ContentPart::ImageUrl { .. } => None,
             })
             .collect()
+    }
+
+    /// The system text of `request`, its messages in order.
+    pub(crate) fn system_text(request: &swage_core::CompletionRequest) -> String {
+        request
+            .messages
+            .iter()
+            .filter(|message| message.role() == swage_core::Role::System)
+            .map(swage_core::ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     /// The time `message` says its turn began, where it opened a turn.

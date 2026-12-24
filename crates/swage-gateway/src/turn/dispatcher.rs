@@ -171,7 +171,13 @@ pub(super) async fn session_tool_surface(
         .as_ref()
         .is_none_or(|device| device.kind == crate::device::DeviceKind::Local)
     {
-        let permissions = build_permission_config(config, &active, remembered_answers, &registry);
+        let permissions = build_permission_config(
+            config,
+            &active,
+            remembered_answers,
+            &registry,
+            &state.tool_names(),
+        );
         state
             .plugins
             .register_scoped_tools(
@@ -1644,8 +1650,13 @@ pub(crate) async fn build_gateway_dispatcher(
     };
     // Built once the turn's tools are known: a tool asked about action by
     // action keeps its configured review whatever is remembered.
-    let permissions =
-        build_permission_config(config, &install_config, &remembered_answers, &registry);
+    let permissions = build_permission_config(
+        config,
+        &install_config,
+        &remembered_answers,
+        &registry,
+        &state.tool_names(),
+    );
     // Where the person has put sandboxed commands behind the recording
     // proxy, what they may reach and the record of it: the listed hosts,
     // then the judge, every attempt an audit event of this session and
@@ -2260,8 +2271,13 @@ pub(crate) fn turn_offered_tools(
     if super::runtime_launch::tools_withheld(config).is_some() {
         return swage_tool::registry::OfferedTools::default();
     }
-    let permissions =
-        build_permission_config(config, &state.active_config(), remembered_answers, registry);
+    let permissions = build_permission_config(
+        config,
+        &state.active_config(),
+        remembered_answers,
+        registry,
+        &state.tool_names(),
+    );
     let filter = build_gateway_advertisement_filter(device, agent_config);
     let names = registry
         .list()

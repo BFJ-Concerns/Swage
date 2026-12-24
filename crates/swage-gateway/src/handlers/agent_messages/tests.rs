@@ -911,6 +911,18 @@ async fn external_delegate_run(
     Vec<serde_json::Value>,
     Arc<swage_storage::SqliteStorage>,
 ) {
+    external_delegate_run_on(selection, swage_config::Protocol::OpenAi).await
+}
+
+/// [`external_delegate_run`] with the second provider of `protocol`.
+async fn external_delegate_run_on(
+    selection: SecondEntrySelection,
+    protocol: swage_config::Protocol,
+) -> (
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+    Arc<swage_storage::SqliteStorage>,
+) {
     use swage_agent::MessageRouter;
     use swage_core::MessageKind;
     use swage_storage::model::NewAgentMessage;
@@ -919,13 +931,16 @@ async fn external_delegate_run(
     let (first_url, first_served) = spawn_counting_chat_endpoint().await;
     let (second_url, second_served) = spawn_counting_chat_endpoint().await;
     let mut config = swage_config::ResolvedConfig::default();
-    for (provider_id, base_url) in [("first", first_url), ("second", second_url)] {
+    for (provider_id, protocol, base_url) in [
+        ("first", swage_config::Protocol::OpenAi, first_url),
+        ("second", protocol, second_url),
+    ] {
         config.providers.entries.insert(
             provider_id.into(),
             swage_config::ProviderEndpointConfig {
                 display_name: None,
                 worker_staleness_threshold_ms: None,
-                protocol: swage_config::Protocol::OpenAi,
+                protocol,
                 api_key_secret_ref: None,
                 api_key_env: None,
                 base_url: Some(base_url),
@@ -1060,6 +1075,33 @@ async fn external_delegate_run(
 
     let served = |requests: ServedRequests| requests.lock().expect("served requests").clone();
     (served(first_served), served(second_served), storage)
+}
+
+/// Another provider of the same model may bill for it, so a delegate on an
+/// installed program's model is refused and reaches neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_on_an_installed_programs_model_reaches_no_provider() {
+    use swage_storage::store::{SessionStore, ThreadStore, TurnStore};
+
+    for protocol in [
+        swage_config::Protocol::Codex,
+        swage_config::Protocol::Antigravity,
+        swage_config::Protocol::ClaudeSubscription,
+    ] {
+        let (first, second, storage) =
+            external_delegate_run_on(SecondEntrySelection::AgentConfigFile, protocol).await;
+        assert_eq!((first.len(), second.len()), (0, 0));
+        let session = storage
+            .list_sessions_by_agent_id("routed")
+            .await
+            .unwrap()
+            .pop()
+            .expect("the delegate's session");
+        let thread = storage.list_by_session(session.id).await.unwrap().remove(0);
+        let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].state, swage_storage::TurnState::Failed);
+    }
 }
 
 /// The delegate's session keeps the model it ran on, which its own

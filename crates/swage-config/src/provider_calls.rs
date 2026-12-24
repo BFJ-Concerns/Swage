@@ -345,9 +345,10 @@ fn publish_empty_placement(file: tempfile::NamedTempFile, path: &Path) -> std::i
 const EMPTY_PLACEMENT: &str = "\
 # What stands around every call Swage makes to a model provider: wrappers
 # that plugins provide, each a [[wrappers]] entry naming its plugin, its
-# wrapper and the plugin revision placed. Conversations that run in the
-# Codex app server pass none. Change the list in Swage, under Settings,
-# Providers, or edit this file. Either takes effect when Swage restarts.
+# wrapper and the plugin revision placed. Conversations that run in a
+# maker's installed program, such as Codex, pass none. Change the list in
+# Swage, under Settings, Providers, or edit this file. Either takes effect
+# when Swage restarts.
 ";
 
 /// What [`open_regular_file`] opens a file for.

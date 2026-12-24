@@ -72,6 +72,16 @@ pub(super) fn expected_fingerprint() -> Result<&'static Vec<u8>, StorageError> {
     Ok(EXPECTED.get_or_init(|| fingerprint))
 }
 
+/// The fingerprint of a store built from `definitions`, in the lowercase hex
+/// the release registry writes one in. Two texts with the same one are the
+/// same form to a store being opened, whatever their comments and order.
+pub fn schema_fingerprint(definitions: &str) -> Result<String, StorageError> {
+    Ok(fingerprint_of(definitions)?
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 /// The fingerprint of a store built from `definitions`, from a fresh
 /// in-memory build of them.
 pub(super) fn fingerprint_of(definitions: &str) -> Result<Vec<u8>, StorageError> {
