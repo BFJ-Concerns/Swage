@@ -211,8 +211,9 @@ mod tests {
                 provider_id: Some("codex".into()),
                 turns: 1,
                 reported_calls: 2,
-                input_tokens: None,
+                input_tokens: Some(9000),
                 output_tokens: None,
+                output_turns: 0,
                 cache_read_tokens: Some(3000),
                 cache_write_tokens: None,
             }]

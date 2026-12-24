@@ -1398,12 +1398,15 @@ pub struct ProgramTurnCalls {
     /// The provider the program is configured as.
     pub provider_id: Option<String>,
     pub turns: u64,
-    /// The model calls the program reported making in those turns.
+    /// The model calls in those turns that the program reported the usage
+    /// of.
     pub reported_calls: u64,
-    /// What the turns read and wrote in all, as the program reported it;
-    /// absent where it reported no usage for any of them.
+    /// What those calls read in all; absent where it reported none.
     pub input_tokens: Option<u64>,
+    /// What the model wrote in the `output_turns` of the turns that hold a
+    /// count of it for every call they reported; absent where none does.
     pub output_tokens: Option<u64>,
+    pub output_turns: u64,
     /// Of the input, what the program reported its prompt cache served
     /// and wrote; absent where it said nothing of either.
     pub cache_read_tokens: Option<u64>,

@@ -40,6 +40,7 @@ use swage_agent::{AgentError, AgentEvent, HostedTurn, OutboundMessage, ProviderR
 use swage_core::{
     ChatMessage, EffortControl, FinishReason, ProviderError, ResolvedEffort, Role, TokenUsage,
 };
+use swage_protocol::client::runtime_settings::CachedInput;
 use swage_protocol::client::turn::TurnServingModel;
 use swage_storage::model::{
     AppendMessage, NewAuditEvent, ProgramConversation, ThreadState, TurnEnding, TurnState,
@@ -462,6 +463,7 @@ async fn run_model(
         place: Place::of(request)?,
         calls: 0,
         usage: Some((0, 0)),
+        cached: CachedInput::default(),
     };
     let mut round = 0;
     let mut attempt = 0;
@@ -608,9 +610,7 @@ async fn run_model(
         turn_id,
         input_tokens: work.usage.map(|(input, _)| input),
         output_tokens: work.usage.map(|(_, output)| output),
-        // A program reports what its cache served to the record of
-        // prompt-cache use; the turn's cost prices none of it apart.
-        cached_input: Default::default(),
+        cached_input: work.cached,
         tool_calls_count: work.calls,
         structured_output: structured_output.clone(),
     });
@@ -645,6 +645,9 @@ struct Work<'a> {
     /// The tokens every model call took together; none once a round has
     /// passed that reported no use.
     usage: Option<(u32, u32)>,
+    /// Of what those calls read, what the program reported its maker's
+    /// prompt cache served and wrote.
+    cached: CachedInput,
 }
 
 /// What a round has come to while its program works.
@@ -656,6 +659,7 @@ struct Round {
     /// or of a tool.
     began: bool,
     usage: Option<(u32, u32)>,
+    cached: CachedInput,
 }
 
 impl Work<'_> {
@@ -814,6 +818,7 @@ impl Work<'_> {
                     turn.1.saturating_add(round.1),
                 )
             });
+            self.cached.add(now.cached);
         }
         // A round that failed or was stopped took its tokens all the same.
         match self.record_usage().await {
@@ -919,6 +924,11 @@ impl Round {
                     input.saturating_add(usage.input),
                     output.saturating_add(usage.output),
                 ));
+                self.cached.add(CachedInput {
+                    read: usage.cache_read.unwrap_or(0),
+                    written: usage.cache_write.unwrap_or(0),
+                    written_for_longer: 0,
+                });
                 record_cache_use(state, request, usage, self.model.as_ref()).await;
             }
             Heard::Did(item) => {

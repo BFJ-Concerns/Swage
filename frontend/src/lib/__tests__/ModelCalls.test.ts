@@ -113,7 +113,7 @@ describe("ModelCalls", () => {
     vi.mocked(fetchModelCalls).mockResolvedValue(page({
       program_turns: [{
         program: "Codex", provider_id: "codex", turns: 2, reported_calls: 7, input_tokens: 52000, output_tokens: 900,
-        cache_read_tokens: 48000, cache_write_tokens: null,
+        output_turns: 2, cache_read_tokens: 48000, cache_write_tokens: null,
       }],
     }));
     component = mount(ModelCalls, { target: document.body, props: { sessionId: SESSION } });
@@ -132,7 +132,7 @@ describe("ModelCalls", () => {
       totals: { calls: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
       program_turns: [{
         program: "Claude Code", provider_id: "claude-plan", turns: 1, reported_calls: 0, input_tokens: null,
-        output_tokens: null, cache_read_tokens: null, cache_write_tokens: null,
+        output_tokens: null, output_turns: 0, cache_read_tokens: null, cache_write_tokens: null,
       }],
     }));
     component = mount(ModelCalls, { target: document.body, props: { sessionId: SESSION } });

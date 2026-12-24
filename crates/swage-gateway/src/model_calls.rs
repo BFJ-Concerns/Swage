@@ -209,6 +209,7 @@ pub async fn list(
                 reported_calls: turns.reported_calls,
                 input_tokens: turns.input_tokens,
                 output_tokens: turns.output_tokens,
+                output_turns: turns.output_turns,
                 cache_read_tokens: turns.cache_read_tokens,
                 cache_write_tokens: turns.cache_write_tokens,
             })
@@ -672,8 +673,9 @@ mod tests {
                 provider_id: Some("codex-plan".into()),
                 turns: 1,
                 reported_calls: 2,
-                input_tokens: None,
+                input_tokens: Some(2000),
                 output_tokens: None,
+                output_turns: 0,
                 cache_read_tokens: Some(700),
                 cache_write_tokens: None,
             }]

@@ -149,6 +149,11 @@ fn row_to_model_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelCallRecor
 /// (`idx_audit_events_session_kind`), so a session's other events, which
 /// can be thousands, are not read.
 fn program_turn_calls_sql(sessions: usize) -> String {
+    // `told` is each turn with what the program reported of its calls, a
+    // call it reported no usage for left out. A turn's own count of what
+    // its model wrote is taken only where its count of what the model read
+    // is that of those calls: a count kept of one call of several would be
+    // read as the turn's otherwise.
     format!(
         "WITH ran(turn_id, program, provider_id) AS (
              SELECT entity_id,
@@ -158,19 +163,23 @@ fn program_turn_calls_sql(sessions: usize) -> String {
               WHERE session_id IN ({})
                 AND event_kind = '{INSTALLED_PROGRAM_TURN_EVENT}'
               GROUP BY entity_id
+         ),
+         told(turn_id, program, provider_id, calls, input, cache_read, cache_write) AS (
+             SELECT ran.turn_id, ran.program, ran.provider_id,
+                    COUNT(reported.input_tokens), SUM(reported.input_tokens),
+                    SUM(reported.cache_read_tokens), SUM(reported.cache_write_tokens)
+               FROM ran
+               LEFT JOIN prompt_cache_observations AS reported
+                      ON reported.turn_id = ran.turn_id
+              GROUP BY ran.turn_id
          )
-         SELECT program, provider_id, COUNT(*),
-                COALESCE(SUM((SELECT COUNT(*) FROM prompt_cache_observations AS reported
-                               WHERE reported.turn_id = ran.turn_id)), 0),
-                SUM((SELECT input_tokens FROM turns WHERE turns.id = ran.turn_id)),
-                SUM((SELECT output_tokens FROM turns WHERE turns.id = ran.turn_id)),
-                SUM((SELECT SUM(cache_read_tokens) FROM prompt_cache_observations AS reported
-                      WHERE reported.turn_id = ran.turn_id)),
-                SUM((SELECT SUM(cache_write_tokens) FROM prompt_cache_observations AS reported
-                      WHERE reported.turn_id = ran.turn_id))
-           FROM ran
-          GROUP BY program, provider_id
-          ORDER BY program, provider_id",
+         SELECT told.program, told.provider_id, COUNT(*), SUM(told.calls), SUM(told.input),
+                SUM(turns.output_tokens), COUNT(turns.output_tokens),
+                SUM(told.cache_read), SUM(told.cache_write)
+           FROM told
+           LEFT JOIN turns ON turns.id = told.turn_id AND turns.input_tokens = told.input
+          GROUP BY told.program, told.provider_id
+          ORDER BY told.program, told.provider_id",
         vec!["?"; sessions].join(", ")
     )
 }
@@ -512,8 +521,9 @@ impl AuditStore for SqliteStorage {
                         reported_calls: count(row, 3)?.unwrap_or(0),
                         input_tokens: count(row, 4)?,
                         output_tokens: count(row, 5)?,
-                        cache_read_tokens: count(row, 6)?,
-                        cache_write_tokens: count(row, 7)?,
+                        output_turns: count(row, 6)?.unwrap_or(0),
+                        cache_read_tokens: count(row, 7)?,
+                        cache_write_tokens: count(row, 8)?,
                     })
                 },
             )?
@@ -1340,14 +1350,14 @@ mod tests {
             metadata: serde_json::json!({ "program": program, "provider_id": "plan" }),
         };
         let reported =
-            |session: uuid::Uuid, turn: uuid::Uuid, read: Option<u32>| PromptCacheObservation {
+            |turn: uuid::Uuid, input: Option<u32>, read: Option<u32>| PromptCacheObservation {
                 call_id: uuid::Uuid::new_v4(),
                 observed_at: Utc::now(),
                 provider_id: "plan".into(),
                 model: "program-model".into(),
-                session_id: Some(session),
+                session_id: Some(conversation),
                 turn_id: Some(turn),
-                input_tokens: Some(1000),
+                input_tokens: input,
                 cache_read_tokens: read,
                 cache_write_tokens: None,
                 cache_write_long_tokens: None,
@@ -1383,8 +1393,11 @@ mod tests {
         let [first, second, silent] = turns[..] else {
             unreachable!()
         };
-        storage.update_tokens(first, 2000, 30).await.unwrap();
-        storage.update_tokens(second, 1000, 12).await.unwrap();
+        // The first turn's count is of its three calls together. The
+        // second's is of the last of its calls alone, as a count kept before
+        // a turn's calls were added up is.
+        storage.update_tokens(first, 60_000, 300).await.unwrap();
+        storage.update_tokens(second, 2000, 12).await.unwrap();
         for event in [
             ran(conversation, first, "Codex"),
             // Started again: still one turn.
@@ -1397,9 +1410,13 @@ mod tests {
             storage.create_audit_event(event).await.unwrap();
         }
         for observation in [
-            reported(conversation, first, Some(800)),
-            reported(conversation, first, Some(900)),
-            reported(conversation, second, None),
+            reported(first, Some(10_000), Some(9000)),
+            reported(first, Some(20_000), Some(19_000)),
+            reported(first, Some(30_000), Some(29_000)),
+            reported(second, Some(1000), None),
+            reported(second, Some(2000), Some(800)),
+            // A call the program made and reported no usage of.
+            reported(second, None, None),
         ] {
             storage
                 .record_prompt_cache_observation(observation)
@@ -1433,10 +1450,11 @@ mod tests {
                     program: Some("Codex".into()),
                     provider_id: Some("plan".into()),
                     turns: 2,
-                    reported_calls: 3,
-                    input_tokens: Some(3000),
-                    output_tokens: Some(42),
-                    cache_read_tokens: Some(1700),
+                    reported_calls: 5,
+                    input_tokens: Some(63_000),
+                    output_tokens: Some(300),
+                    output_turns: 1,
+                    cache_read_tokens: Some(57_800),
                     cache_write_tokens: None,
                 },
             ]
@@ -1486,10 +1504,10 @@ mod tests {
                 "{programs:?}"
             );
         }
-        // The one scan is of the turns found, never of a table.
+        // What is scanned is the turns found, never a table.
         for step in &programs {
             assert!(
-                step == "SCAN ran" || !step.starts_with("SCAN"),
+                ["SCAN ran", "SCAN told"].contains(&step.as_str()) || !step.starts_with("SCAN"),
                 "{programs:?}"
             );
         }

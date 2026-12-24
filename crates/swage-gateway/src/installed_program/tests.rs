@@ -220,6 +220,20 @@ impl Ran {
             .collect()
     }
 
+    /// What the completed turn says the programs' caches served and wrote
+    /// of what its calls read.
+    fn cached_input(&self) -> (u32, u32) {
+        self.events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::TurnCompleted { cached_input, .. } => {
+                    Some((cached_input.read, cached_input.written))
+                }
+                _ => None,
+            })
+            .expect("the turn completes")
+    }
+
     fn questions(&self) -> Vec<&str> {
         self.events
             .iter()
@@ -618,6 +632,9 @@ async fn claude_code_works_with_the_session_s_tools_and_nothing_of_its_own() {
     assert_eq!(ran.shown(), "One moment.\n\nNoted.");
     let sent = ran.result.as_ref().unwrap();
     assert_eq!((sent.input_tokens, sent.output_tokens), (480, 10));
+    // The turn's cost is given what the cache served and wrote of both
+    // calls.
+    assert_eq!(ran.cached_input(), (400, 60));
     assert_eq!(sent.tool_calls_count, 1);
     assert!(ran.events.iter().any(|event| matches!(
         event,
@@ -1135,6 +1152,7 @@ async fn antigravity_is_given_leave_for_a_session_tool_once_its_result_is_there(
     assert_eq!(ran.reply(), "Noted.");
     let sent = ran.result.as_ref().unwrap();
     assert_eq!((sent.input_tokens, sent.output_tokens), (100, 7));
+    assert_eq!(ran.cached_input(), (60, 0));
     let calls = session
         .storage
         .list_tool_calls_by_turn(ran.turn_id)

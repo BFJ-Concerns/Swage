@@ -2281,7 +2281,7 @@
           ]
         },
         "input_tokens": {
-          "description": "What the turns read in all, as the program reported it; absent\nwhere it reported no usage.",
+          "description": "What those calls read in all; absent where it reported none.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -2290,12 +2290,19 @@
           ]
         },
         "output_tokens": {
+          "description": "What the model wrote in the turns that hold a count of it for every\ncall they reported, which are `output_turns` of `turns`; absent\nwhere none does.",
           "format": "uint64",
           "minimum": 0,
           "type": [
             "integer",
             "null"
           ]
+        },
+        "output_turns": {
+          "description": "How many of the turns `output_tokens` is the count of.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "program": {
           "description": "What a person knows the program by; absent for turns recorded\nbefore their program was.",
@@ -2312,7 +2319,7 @@
           ]
         },
         "reported_calls": {
-          "description": "How many model calls the program reported making in them. A program\nmay make calls it does not report.",
+          "description": "How many model calls in them the program reported the usage of. A\nprogram may make calls it does not report.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -2326,7 +2333,8 @@
       },
       "required": [
         "turns",
-        "reported_calls"
+        "reported_calls",
+        "output_turns"
       ],
       "type": "object"
     },

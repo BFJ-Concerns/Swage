@@ -724,16 +724,21 @@ pub struct ProgramTurnCalls {
     /// How many turns ran in the program.
     #[ts(type = "number")]
     pub turns: u64,
-    /// How many model calls the program reported making in them. A program
-    /// may make calls it does not report.
+    /// How many model calls in them the program reported the usage of. A
+    /// program may make calls it does not report.
     #[ts(type = "number")]
     pub reported_calls: u64,
-    /// What the turns read in all, as the program reported it; absent
-    /// where it reported no usage.
+    /// What those calls read in all; absent where it reported none.
     #[ts(optional, type = "number | null")]
     pub input_tokens: Option<u64>,
+    /// What the model wrote in the turns that hold a count of it for every
+    /// call they reported, which are `output_turns` of `turns`; absent
+    /// where none does.
     #[ts(optional, type = "number | null")]
     pub output_tokens: Option<u64>,
+    /// How many of the turns `output_tokens` is the count of.
+    #[ts(type = "number")]
+    pub output_turns: u64,
     /// Of the input, what the program reported its prompt cache served;
     /// absent where it said nothing of its cache.
     #[ts(optional, type = "number | null")]

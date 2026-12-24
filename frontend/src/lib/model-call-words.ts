@@ -83,12 +83,22 @@ export function programTurnsWords(turns: ProgramTurnCalls): { missing: string; r
   if (turns.reported_calls === 0) {
     return { missing, reported: `${said} reported none of the calls it made.` };
   }
+  // Tokens out are counted by the turn. They sit among the calls' figures
+  // only where every turn has its count, and are told apart otherwise.
+  const out = turns.output_tokens == null ? null : tokenCount(turns.output_tokens);
+  const outOfEveryTurn = turns.output_turns === turns.turns;
   const parts: string[] = [];
   if (turns.input_tokens != null) parts.push(`${tokenCount(turns.input_tokens)} tokens in`);
-  if (turns.output_tokens != null) parts.push(`${tokenCount(turns.output_tokens)} out`);
+  if (out != null && outOfEveryTurn) parts.push(`${out} out`);
   const cached = cachedInputWords(turns.cache_read_tokens, turns.cache_write_tokens);
   if (cached) parts.push(cached);
   const calls = turns.reported_calls === 1 ? "1 call" : `${tokenCount(turns.reported_calls)} calls`;
   const sizes = parts.length > 0 ? `: ${parts.join(", ")}` : "";
-  return { missing, reported: `${said} reported ${calls} of its own${sizes}. It may have made others it did not report.` };
+  const outOfSome = out != null && !outOfEveryTurn
+    ? ` Tokens out are known for ${tokenCount(turns.output_turns)} of the ${tokenCount(turns.turns)} turns: ${out}.`
+    : "";
+  return {
+    missing,
+    reported: `${said} reported ${calls} of its own${sizes}. It may have made others it did not report.${outOfSome}`,
+  };
 }

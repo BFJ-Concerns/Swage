@@ -5026,24 +5026,19 @@ impl swage_storage::store::AuditStore for MockStorage {
             let turns = &mut listed[position];
             turns.turns += 1;
             let turn_id = turn_id.parse::<Uuid>().ok();
-            if let Some(turn) = turn_id.and_then(|id| db.turns.get(&id)) {
-                add(
-                    &mut turns.input_tokens,
-                    turn.input_tokens
-                        .and_then(|count| u64::try_from(count).ok()),
-                );
-                add(
-                    &mut turns.output_tokens,
-                    turn.output_tokens
-                        .and_then(|count| u64::try_from(count).ok()),
-                );
-            }
+            // What the program reported of the turn's calls, a call it
+            // reported no usage of left out.
+            let mut input = None;
             for reported in db
                 .prompt_cache_observations
                 .iter()
                 .filter(|reported| turn_id.is_some() && reported.turn_id == turn_id)
             {
+                let Some(read) = reported.input_tokens else {
+                    continue;
+                };
                 turns.reported_calls += 1;
+                add(&mut input, Some(u64::from(read)));
                 add(
                     &mut turns.cache_read_tokens,
                     reported.cache_read_tokens.map(u64::from),
@@ -5052,6 +5047,18 @@ impl swage_storage::store::AuditStore for MockStorage {
                     &mut turns.cache_write_tokens,
                     reported.cache_write_tokens.map(u64::from),
                 );
+            }
+            add(&mut turns.input_tokens, input);
+            // The turn's own count of what its model wrote, where its count
+            // of what the model read is that of those calls.
+            let count = |count: Option<i64>| count.and_then(|count| u64::try_from(count).ok());
+            if let Some(turn) = turn_id.and_then(|id| db.turns.get(&id))
+                && input.is_some()
+                && count(turn.input_tokens) == input
+                && let Some(output) = count(turn.output_tokens)
+            {
+                add(&mut turns.output_tokens, Some(output));
+                turns.output_turns += 1;
             }
         }
         listed.sort_by(|a, b| (&a.program, &a.provider_id).cmp(&(&b.program, &b.provider_id)));

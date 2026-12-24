@@ -22,15 +22,24 @@ provider_id?: string | null,
  */
 turns: number,
 /**
- * How many model calls the program reported making in them. A program
- * may make calls it does not report.
+ * How many model calls in them the program reported the usage of. A
+ * program may make calls it does not report.
  */
 reported_calls: number,
 /**
- * What the turns read in all, as the program reported it; absent
- * where it reported no usage.
+ * What those calls read in all; absent where it reported none.
  */
-input_tokens?: number | null, output_tokens?: number | null,
+input_tokens?: number | null,
+/**
+ * What the model wrote in the turns that hold a count of it for every
+ * call they reported, which are `output_turns` of `turns`; absent
+ * where none does.
+ */
+output_tokens?: number | null,
+/**
+ * How many of the turns `output_tokens` is the count of.
+ */
+output_turns: number,
 /**
  * Of the input, what the program reported its prompt cache served;
  * absent where it said nothing of its cache.

@@ -2085,8 +2085,11 @@ program (`codex/`, `installed_program/`) writes no `completion` event, so
 its calls are not listed; `turn/runtime_launch.rs` records each such turn
 as an `installed_program_turn` event, and the response's `program_turns`
 gives, by program, how many turns the list covers and what the program
-reported of their calls (`AuditStore::list_program_turn_calls`, from the
-turns' rows in `prompt_cache_observations` and their token counts). The
+reported of their calls (`AuditStore::list_program_turn_calls`: the calls,
+their input and their cache counts from the turns' rows in
+`prompt_cache_observations` that hold a usage, and the output from each
+turn's own count where its input count is that of those rows, with
+`output_turns` saying how many turns that is). The
 audit API returns complete JSON
 metadata, including inline data URLs. Every Rust audit writer goes through
 `insert_audit_event_at` (`crates/swage-storage/src/sqlite/audit.rs`),
