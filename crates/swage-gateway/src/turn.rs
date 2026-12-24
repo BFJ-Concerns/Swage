@@ -143,8 +143,8 @@ pub(crate) enum TurnAuthority {
     /// The coordinator records a new turn and claims the session for it.
     /// Stop and shutdown cancel `cancellation`, a fresh token when none.
     New(Option<CancellationToken>),
-    /// A recorded turn nobody has claimed yet; the coordinator claims the
-    /// session for it.
+    /// A recorded turn nobody has claimed yet; the session is claimed for it
+    /// before it is admitted.
     Recorded(Uuid),
     /// The caller claimed the session and started this turn.
     Owned(ownership::OwnedTurn),
@@ -204,7 +204,19 @@ pub(super) async fn process_turn_with_composition_and_focus(
             held = Some(owner);
             None
         }
-        other => Some(other),
+        // Held before admission, so that a turn refused there hands its
+        // session on to the messages waiting behind it, as any other does.
+        TurnAuthority::Recorded(turn_id) => {
+            let claim = state
+                .turn_ownership
+                .session(session_id)
+                .claim()
+                .await
+                .ok_or(GatewayError::TurnInProgress { session_id })?;
+            held = Some(claim.start(turn_id, CancellationToken::new()));
+            None
+        }
+        new @ TurnAuthority::New(_) => Some(new),
     };
     let mut unrecorded_input = (!reuse_persisted_input).then(|| input.clone());
     let announce_request_with_reply = unrecorded_input.is_some();
@@ -880,26 +892,20 @@ async fn coordinate_turn(
     // input is recorded durably even when inbound processing blocks the turn.
     // The turn holds the session from here: Stop reaches it during
     // admission, and only it can hand the session on.
-    let claim_session = || async {
-        state
-            .turn_ownership
-            .session(session_id)
-            .claim()
-            .await
-            .ok_or(GatewayError::TurnInProgress { session_id })
-    };
     let prepared_turn_id = match authority {
         None => held.as_ref().map(ownership::OwnedTurn::id).ok_or_else(|| {
             GatewayError::RuntimeError("a turn ran without a holder for its session".into())
         })?,
-        Some(TurnAuthority::Owned(_)) => unreachable!("the caller's own turn is held"),
-        Some(TurnAuthority::Recorded(turn_id)) => {
-            let claim = claim_session().await?;
-            *held = Some(claim.start(turn_id, cancel_token.clone()));
-            turn_id
+        Some(TurnAuthority::Owned(_) | TurnAuthority::Recorded(_)) => {
+            unreachable!("a turn already recorded is held")
         }
         Some(TurnAuthority::New(_)) => {
-            let claim = claim_session().await?;
+            let claim = state
+                .turn_ownership
+                .session(session_id)
+                .claim()
+                .await
+                .ok_or(GatewayError::TurnInProgress { session_id })?;
             let turn_id = state
                 .storage
                 .create_attributed_turn(

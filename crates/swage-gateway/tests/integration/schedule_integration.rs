@@ -2945,6 +2945,30 @@ async fn a_run_that_fails_before_its_turn_starts_ends_that_turn() {
         "{:?}",
         opened[0].failure_message
     );
+    let (status, conversation) = request_json(
+        &router,
+        "GET",
+        &format!("/api/conversations/{session_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conversation}");
+    let messages = conversation["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1, "{conversation}");
+    assert_eq!(messages[0]["origin"], "schedule");
+    assert_eq!(messages[0]["turn_state"], "failed");
+    assert!(
+        messages[0]["content"]
+            .as_str()
+            .is_some_and(|brief| brief.contains("water the beds")),
+        "{conversation}"
+    );
+    assert!(
+        messages[0]["failure_message"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("schedule was deleted")),
+        "{conversation}"
+    );
 
     let next = schedule::create_schedule(
         &state,
