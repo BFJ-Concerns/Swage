@@ -227,8 +227,9 @@ fn store_remembered_answer(
 
 #[async_trait]
 impl ApprovalStore for SqliteStorage {
-    async fn create_approval(
+    async fn create_approval_as(
         &self,
+        id: Uuid,
         mut approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError> {
         self.mask(&mut approval.prompt);
@@ -252,7 +253,6 @@ impl ApprovalStore for SqliteStorage {
         }
 
         self.with_conn(move |conn| {
-            let id = Uuid::new_v4();
             let now = Utc::now();
             let now_str = now.to_rfc3339();
             let subject_text = to_json_text(&approval.subject)?;

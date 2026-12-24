@@ -333,3 +333,85 @@ async fn sandbox_degradation_timeout_interrupts_and_cleans_channel() {
         .expect("approval should exist");
     assert_eq!(approval.state, ApprovalState::Expired);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_question_can_be_answered_as_soon_as_it_is_stored() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let session = swage_storage::SessionStore::create_session(
+        storage.as_ref(),
+        swage_storage::fixtures::new_session(
+            swage_storage::TopicStore::general_scope(storage.as_ref())
+                .await
+                .unwrap()
+                .id,
+        ),
+    )
+    .await
+    .unwrap();
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let thread = swage_storage::ThreadStore::create(
+        storage.as_ref(),
+        swage_storage::model::NewThread {
+            session_id: session.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = state
+        .storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::Pending,
+            user_input: Some("hello".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    crate::test_support::refuse_unanswerable_questions(&storage, &state).await;
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let cancel_token = CancellationToken::new();
+    let asked = request_sandbox_degradation_approval(
+        &state,
+        SandboxDegradationApprovalRequest {
+            config: &state.config,
+            ws_tx: &tx,
+            session_id: session.id,
+            turn_id: turn.id,
+            agent_id: "gateway",
+            prompt: "Approve unsandboxed execution?".into(),
+            context: serde_json::json!({}),
+            cancel_token: &cancel_token,
+        },
+    );
+    let answered = async {
+        let question = crate::test_support::observe_until(async || {
+            state.storage.list_all_pending().await.unwrap().pop()
+        })
+        .await
+        .expect("the question is stored");
+        crate::approval_scope::decide_approval(
+            &state,
+            &question,
+            swage_agent::ApprovalDecision {
+                decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                scope: question.offered[0],
+                reason: None,
+            },
+            &[],
+        )
+        .await
+        .expect("the answer is taken");
+    };
+    let (outcome, ()) = tokio::join!(asked, answered);
+    assert_eq!(outcome.unwrap(), SandboxDegradationApproval::Approved);
+}

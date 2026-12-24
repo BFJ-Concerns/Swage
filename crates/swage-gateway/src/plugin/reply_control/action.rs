@@ -969,29 +969,35 @@ impl InvocationEffect for QuestionWait {
             .as_ref()
             .map(|timer| timer.policy.clone())
             .unwrap_or_default();
+        // Registered before the question is stored: whoever reads it may
+        // answer at once, and an answer that finds nobody waiting expires it.
+        let approval_id = Uuid::new_v4();
+        let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
+        let _registration = crate::turn::build_approval_registrar(state.approval_channels.clone())(
+            approval_id,
+            decision_tx,
+        );
         let approval = state
             .storage
-            .create_approval(NewApprovalRequest {
-                owner: QuestionOwner::ReplyAction(self.owner),
-                agent_id: self.agent_id.clone(),
-                subject: self.subject.clone(),
-                offered: self.offered.clone(),
-                tool_name: self.tool_name.clone(),
-                tool_arguments: self.tool_arguments.clone(),
-                hook_name: None,
-                prompt: self.prompt.clone(),
-                context: Some(self.context.clone()),
-                timeout_at,
-                timeout_policy: timeout_policy.clone(),
-            })
+            .create_approval_as(
+                approval_id,
+                NewApprovalRequest {
+                    owner: QuestionOwner::ReplyAction(self.owner),
+                    agent_id: self.agent_id.clone(),
+                    subject: self.subject.clone(),
+                    offered: self.offered.clone(),
+                    tool_name: self.tool_name.clone(),
+                    tool_arguments: self.tool_arguments.clone(),
+                    hook_name: None,
+                    prompt: self.prompt.clone(),
+                    context: Some(self.context.clone()),
+                    timeout_at,
+                    timeout_policy: timeout_policy.clone(),
+                },
+            )
             .await
             .map_err(unrecorded)?;
         self.open = Some((approval.id, timeout_policy.to_string()));
-        let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
-        let _registration = crate::turn::build_approval_registrar(state.approval_channels.clone())(
-            approval.id,
-            decision_tx,
-        );
         state
             .send_to_session(
                 session_id,

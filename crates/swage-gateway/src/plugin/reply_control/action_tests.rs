@@ -845,6 +845,7 @@ async fn an_action_finishes_and_is_recorded_after_its_request_is_dropped() {
     use swage_storage::ApprovalStore;
 
     let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
+    crate::test_support::refuse_unanswerable_questions(&fixture.storage, &fixture.state).await;
     let state = fixture.state.clone();
     let call = ReplyControlCall {
         session_id: fixture.session_id,
