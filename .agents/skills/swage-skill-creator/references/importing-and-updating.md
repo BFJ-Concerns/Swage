@@ -32,10 +32,10 @@ the rule in the main file.
 
 Skills written for earlier models often carry step-by-step scaffolding, emphatic banners, and
 restated rules. Current models plan better than the scaffold and over-apply emphasis, so the
-inherited shape can *cause* the deviation it was written to prevent. Whether the steps still earn
-their place is a named uncertainty that warrants a test: compare the skill with the
-scaffolding removed — a trigger probe or eval on a representative task on each version — and
-keep what the comparison shows matters.
+inherited shape can *cause* the deviation it was written to prevent. Hold each inherited step to
+*Every instruction earns its place* in the main file, by reading, and take out what fails: a
+failure an earlier model met is no reason to keep a step a current one does not need. The summary
+lists what went, so that a step real use turns out to need can be put back.
 Do not rewrite a personal or local skill into a generic one unless the user asks for
 portability.
 
@@ -54,5 +54,4 @@ Claude Code … ; on Codex …") rather than genericising to a phrase that fits 
 Validate on each target tool, then review at the weight the change earns (`references/review.md`,
 *Choosing the weight*). At the full rung, the preservation comparison runs with the baseline
 set and the candidate as its only inputs; adjudicate every reported loss against the brief and
-record each disposition when surfacing results. A changed description or trigger set is a
-named uncertainty, so a trigger probe in a fresh session is warranted there.
+record each disposition when surfacing results.
