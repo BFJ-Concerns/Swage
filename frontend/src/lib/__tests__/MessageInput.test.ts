@@ -736,6 +736,16 @@ describe("MessageInput", () => {
       expect(says).toBe(words === "not known");
     });
 
+    it("says that no effort is sent only while the menu stands on a default nothing names", () => {
+      mountEffort(undefined, {
+        modelOptions: ["described"], selectedModelId: "described", modelCatalogueReady: true,
+        sessionId: "session", sessionEffort: "high", effortChoices: { described: { levels: ["low", "high"] } },
+      });
+      // The person chose High, and each turn asks for it.
+      expect(effortMenu()!.selectedOptions[0].textContent).toBe("High");
+      expect(effortMenu()!.title).toBe("How hard the model reasons, from the next reply on");
+    });
+
     it("names the default of the model chosen in the composer", () => {
       mountEffort(undefined, {
         modelOptions: ["own", "next"], selectedModelId: "own", modelCatalogueReady: true,

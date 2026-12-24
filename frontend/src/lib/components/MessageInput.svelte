@@ -535,6 +535,9 @@
   const offersEffort = $derived(effortOptions.length > 0 || unofferedEffort !== null);
   // A switch takes no level: any level but off is shown as On.
   const shownEffort = $derived(switchOn && nextEffort && nextEffort !== "off" ? switchOn : nextEffort);
+  // No effort is sent only while the menu stands on the model's default
+  // and nothing says what that is; a level the person chose is sent.
+  const noEffortSent = $derived(shownEffort === "" && !choices?.served_default);
 
   // A select whose chosen option is replaced falls back to its first, even
   // where the value it shows is unchanged, so the shown effort is chosen
@@ -918,7 +921,7 @@
               chooseEffort(value);
             }}
             aria-label="Effort"
-            title={`${sessionId ? "How hard the model reasons, from the next reply on" : "How hard the model reasons"}${choices?.served_default ? "" : ". Nothing says what this model's default is: Swage sends no effort, and the model reasons as its provider has it"}`}
+            title={`${sessionId ? "How hard the model reasons, from the next reply on" : "How hard the model reasons"}${noEffortSent ? ". Nothing says what this model's default is: Swage sends no effort, and the model reasons as its provider has it" : ""}`}
             disabled={!store || (!sessionId && isStreamingHere)}
           >
             <option value="">Model's default ({defaultEffortWords})</option>
