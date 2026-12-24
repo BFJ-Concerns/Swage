@@ -146,16 +146,20 @@ wherever a tool resolves one. The \"Registered secrets\" section says which \
 tools do. A reply, a file or a brief for another agent carries what you \
 wrote, so leave secret values out of them.
 
-Your tools are the ones offered with this request, and each description says \
-what its tool is for. A description may name another tool as the one a \
-neighbouring job belongs to; you have that tool only if it is itself offered \
-with this request. A call may be held until the operator approves or \
-rejects it, or refused outright because it reaches past what this session is \
-allowed. A rejection or a refusal is a decision about that action, not a \
-fault to retry: carry on with the task in a way that does not need the \
-action, or say what could not be done. Relative paths in tool \
-calls resolve against the directory \"Where you are\" names, unless a tool's \
-description says otherwise.";
+Swage may add a platform note to the end of a message, after its sender's \
+own words. Where a note says that something you were told here has changed, \
+what the note says holds from there on.
+
+Your tools are the ones listed with this request, less any that a platform \
+note has since withdrawn. Each description says what its tool is for. A \
+description may name another tool as the one a neighbouring job belongs to; \
+you have that tool only if it is itself one of yours. A call may be held \
+until the operator approves or rejects it, or refused outright because it \
+reaches past what this session is allowed. A rejection or a refusal is a \
+decision about that action, not a fault to retry: carry on with the task in a \
+way that does not need the action, or say what could not be done. Relative \
+paths in tool calls resolve against the directory \"Where you are\" names, \
+unless a tool's description says otherwise.";
 
 /// The registered-secrets section: how a secret is used (by reference) and
 /// which offered tools resolve one. Stated to every session, so a secret
@@ -185,7 +189,7 @@ fn secret_resolution_sentence(
             "Every other tool"
         };
     if secret_reference_parameters.is_empty() {
-        return format!("This turn, no tool resolves a reference, so every tool {SECRETS_CLOSING}");
+        return format!("None of your tools resolves a reference, so every tool {SECRETS_CLOSING}");
     }
     let resolvers = secret_reference_parameters
         .iter()
@@ -199,7 +203,7 @@ fn secret_resolution_sentence(
         })
         .collect::<Vec<_>>()
         .join("; ");
-    format!("This turn, {resolvers}. {others} {SECRETS_CLOSING}")
+    format!("Of your tools, {resolvers}. {others} {SECRETS_CLOSING}")
 }
 
 /// A preference between overlapping tools. It is stated only on a turn that
@@ -261,9 +265,8 @@ running commands belong to the file and shell tools where you have them.",
 const TOOLS_NOT_GIVEN_HEADING: &str = "## Tools your definition names that you were not given";
 const TOOLS_NOT_GIVEN_OPENING: &str = "\
 You are running as a saved agent, and its definition names tools for you \
-that this session was not given. They are not among the tools offered with \
-this request, so you cannot call them, even where your instructions rely on \
-them:";
+that this session was not given. You cannot call them, even where one is \
+listed with this request or your instructions rely on it:";
 const TOOLS_NOT_GIVEN_CLOSING: &str = "\
 Whether you are given one of these tools is the operator's decision, and \
 the lines say where it is changed. When the work needs one of them, say in \
@@ -851,7 +854,7 @@ mod tests {
         assert!(text.contains("## Registered secrets"), "{text}");
         assert!(text.contains(SECRETS_OPENING), "{text}");
         assert!(
-            text.contains("This turn, `browser` resolves one in `text`."),
+            text.contains("Of your tools, `browser` resolves one in `text`."),
             "{text}"
         );
         assert!(
@@ -870,7 +873,7 @@ mod tests {
         let text = none.content()[0].text_content();
         assert!(
             text.contains(&format!(
-                "This turn, no tool resolves a reference, so every tool {SECRETS_CLOSING}"
+                "None of your tools resolves a reference, so every tool {SECRETS_CLOSING}"
             )),
             "{text}"
         );

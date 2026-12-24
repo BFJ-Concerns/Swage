@@ -1115,7 +1115,7 @@ async fn a_continued_call_lands_on_the_same_worker_session_with_history() {
         .expect("the continued turn's brief")
         .text_content();
     assert!(
-        told.contains("not yours to call now: shell"),
+        told.contains("not yours to call: shell"),
         "the continued turn must observe the lead's revoked shell grant: {told}"
     );
     let second_request = &requests[2];

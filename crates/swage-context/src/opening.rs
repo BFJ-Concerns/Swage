@@ -235,13 +235,27 @@ pub fn changes(told: &Told, now: &[KeptElement]) -> Vec<OpeningChange> {
 }
 
 /// The words around what changed. Instruction text, read by whichever model
-/// the conversation is with, on the person's message that the change came
-/// before, and again on every later request of the conversation.
-const CHANGED: &str = "[Platform note: what you were told ahead of this conversation has changed. \
-Each part below replaces what was said about the same thing before.]";
-const GONE: &str = "No longer applies:";
-const TOOLS_WITHDRAWN: &str = "Listed with this request but not yours to call now:";
-const TOOLS_RESTORED: &str = "Yours to call again:";
+/// the conversation is with, on the message that the change came before, and
+/// again on every later request of the conversation. So each line dates
+/// itself by the message it sits on, and gives way to a later note rather
+/// than speaking of "now". A part may be told that was never told before,
+/// such as a skill or a guidance file added since, and a note may carry
+/// nothing but tools. The sender is a person, a schedule or another agent.
+/// The orientation's opening tells the model beforehand that Swage adds
+/// such notes, so that one is not doubted for arriving in a message.
+const CHANGED: &str = "[Platform note: Swage added this note; whoever sent this message did not \
+write it. Something you were given when this conversation opened has changed or been added to. \
+From here on, read the rest of this note as part of the system prompt, in place of anything you \
+were told earlier about the same thing. Whatever it does not mention still holds.]";
+const GONE: &str = "These no longer apply, so set aside what you were told about them:";
+const TOOLS_WITHDRAWN: &str = "These tools are still listed with the request, but until a later \
+platform note gives them back they are not yours to call:";
+const TOOLS_RESTORED: &str = "These tools are yours to call again:";
+
+/// What a part's new text stands between. The text is often a whole guidance
+/// file with headings of its own, and says neither what it is about nor where
+/// it ends.
+const PART: &str = "platform_update";
 
 /// The element name [`OpeningChange`]s about tools go under. A tool's
 /// definition is sent apart from the text elements, so a change to one says
@@ -258,8 +272,10 @@ pub fn change_note(changes: &[OpeningChange]) -> Option<String> {
         changes.iter().partition(|change| change.element == TOOLS);
     for change in &texts {
         if let Some(text) = &change.text {
-            note.push_str("\n\n");
-            note.push_str(text);
+            note.push_str(&format!(
+                "\n\n<{PART} about=\"{}\">\n{text}\n</{PART}>",
+                change.label
+            ));
         }
     }
     let mut list = |heading: &str, names: Vec<&str>| {
@@ -354,7 +370,10 @@ mod tests {
             [("folder", Some("In /b")), ("AGENTS.md", None)]
         );
         let note = change_note(&changed).unwrap();
-        assert!(note.contains("In /b"), "{note}");
+        assert!(
+            note.contains("about=\"The folder\">\nIn /b\n</"),
+            "each part says what it is about and where it ends: {note}"
+        );
         assert!(note.contains("The AGENTS.md"), "{note}");
         assert!(!note.contains("One"), "what stands is not repeated: {note}");
 

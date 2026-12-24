@@ -1516,7 +1516,7 @@ deny = ["variant_hidden"]
         assert!(lists(&sent[2].1));
         let told = sent[2].1.to_string();
         let told = told
-            .rsplit_once("not yours to call now:")
+            .rsplit_once("not yours to call:")
             .expect("the withdrawn tool is told of")
             .1;
         assert!(told.contains("variant_echo"), "{told}");
