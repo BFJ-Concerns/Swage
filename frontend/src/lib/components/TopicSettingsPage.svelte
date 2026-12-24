@@ -329,7 +329,6 @@
         path: workspacePath.trim(),
         label: workspaceLabel.trim() || undefined,
         permissions: workspaceCanWrite ? ["read", "write"] : ["read"],
-        set_as_default: workspaces.length === 0,
       });
       workspacePath = "";
       workspaceLabel = "";

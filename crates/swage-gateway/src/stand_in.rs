@@ -164,9 +164,9 @@ async fn refuse_shared(
 /// that agent's.
 ///
 /// A run nothing dispatched is one the person started, and is the work of
-/// its workers alone. An agent is refused a run whose chain, or the session
-/// that dispatched it, is no longer stored, since nothing shows whose work
-/// it was.
+/// its workers alone. An agent is refused a run whose chain is no longer
+/// stored, or that a session dispatched and nothing was kept with, since
+/// nothing shows whose work it was.
 pub(crate) async fn refuse_own_run(
     state: &AppState,
     caller: &RouteCaller,
@@ -179,16 +179,6 @@ pub(crate) async fn refuse_own_run(
         .await
         .map_err(storage)?
         .ok_or_else(not_for_own_work)?;
-    if let Some(dispatching) = origin.dispatching_session_id
-        && state
-            .storage
-            .get_session(dispatching)
-            .await
-            .map_err(storage)?
-            .is_none()
-    {
-        return Err(not_for_own_work());
-    }
     let own = work_behind::of_caller(state, caller).await?;
     let runs = work_behind::of_run(state, &origin).await?;
     if own.runs.contains(&origin.id) || own.meets(&runs) {
@@ -245,11 +235,14 @@ pub(crate) async fn to_its_end<T: Send + 'static>(
 
 /// One thing an agent did in the person's place.
 pub(crate) struct Act<'a> {
-    /// The session it was done in, where what was done goes when that
-    /// session is deleted, since the record goes then too. `None` for what
-    /// outlasts it: an answer to a workflow run, or one remembered beyond
-    /// its session. Its `detail` then names the session.
+    /// The conversation it was done to, which the record is found from: the
+    /// one that asked, or that started the run acted on.
     pub session_id: Option<Uuid>,
+    /// Whether what was done outlasts that conversation, as an answer to a
+    /// workflow run does, or one remembered beyond its session. The record
+    /// is then filed under no session, since deleting a session deletes what
+    /// is filed under it.
+    pub outlasts_session: bool,
     /// What was acted on, by the kind and id its other audit events carry
     /// (`approval` and the question's id, `turn` and the turn's,
     /// `workflow_run` and the run's), so that this event reads beside them.
@@ -269,7 +262,7 @@ pub(crate) struct Act<'a> {
 ///
 /// The event is kept against the thing acted on for as long as what was done
 /// is, in the audit trail of the session acted in where that is as long, and
-/// names the agent, the session it called from and
+/// names the agent, the session and turn it called from and
 /// the tool it called. Like a configuration change's record
 /// ([`crate::config_change`]), it is part of the act: one that cannot be
 /// recorded is answered as the error it is, naming the act as done.
@@ -282,22 +275,25 @@ pub(crate) async fn record(
         return Ok(());
     };
     let summary = act.summary.clone();
+    let mut metadata = json!({
+        "action": act.action,
+        "source": agent.tool,
+        "detail": act.detail,
+    });
+    agent.acting().name_in(&mut metadata);
+    if let Some(session_id) = act.session_id {
+        swage_storage::name_acted_on(session_id, &mut metadata);
+    }
     state
         .storage
         .create_audit_event(swage_storage::NewAuditEvent {
             id: Uuid::new_v4().to_string(),
-            session_id: act.session_id,
+            session_id: act.session_id.filter(|_| !act.outlasts_session),
             entity_kind: act.entity_kind.to_owned(),
             entity_id: act.entity_id,
             event_kind: EVENT_KIND.to_owned(),
             summary: act.summary,
-            metadata: json!({
-                "action": act.action,
-                "agent_id": agent.agent_id.as_ref(),
-                "agent_session_id": agent.session_id,
-                "source": agent.tool,
-                "detail": act.detail,
-            }),
+            metadata,
         })
         .await
         .map(|_| ())
@@ -356,6 +352,7 @@ mod tests {
             session_id,
             agent_id: "reviewer".into(),
             policy: None,
+            turn_id: None,
         }
         .into()
     }
@@ -483,6 +480,7 @@ mod tests {
         let stranger = open(&storage, topic, SessionOrigin::Direct).await;
         let act = || Act {
             session_id: Some(stranger),
+            outlasts_session: false,
             entity_kind: "approval",
             entity_id: "question-1".into(),
             action: "answer_pending_question",

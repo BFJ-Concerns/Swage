@@ -644,7 +644,7 @@ export async function createSecret(body: CreateSecretRequest): Promise<SecretRes
   return request<SecretResponse>("POST", `/api/secrets`, body);
 }
 
-/** Generate a managed secret and reveal its value once. */
+/** Generate a managed secret. */
 export async function generateSecret(body: GenerateSecretRequest): Promise<SecretResponse> {
   return request<SecretResponse>("POST", `/api/secrets/generate`, body);
 }

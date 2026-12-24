@@ -18,14 +18,29 @@
 //! frames. What it sends opens in this order:
 //!
 //! 1. `attached`: the view holds the conversation. Or `error` with the
-//!    code `already_connected`, where another view holds it; the gateway
-//!    then closes the socket and acts on nothing sent on it.
+//!    code `already_connected`, where another view holds it and has shown
+//!    that it is there; the gateway then closes the socket and acts on
+//!    nothing sent on it.
 //! 2. Where a turn is running, that turn so far: `turn_replay_started`,
 //!    the turn's frames from its opening, `turn_replay_ended`.
 //! 3. Live frames, until either end closes the socket.
 //!
-//! A refused view holds nothing and may dial again. It is admitted once the
-//! holding view has closed its socket or fallen silent (see *Liveness*).
+//! A conversation that is held when a socket asks for it may be held by a
+//! view whose connection died without closing, which the gateway cannot
+//! tell from one that is there until it has heard from it. So it asks the
+//! holder, with a `heartbeat` sent at once, and the socket that asked waits
+//! for its opening frame. A frame from the holder refuses the socket. The
+//! holder closing its socket or falling silent (see *Liveness*) admits it,
+//! the moment the gateway lets the holder go. The wait on one holder is
+//! therefore never longer than the gateway waits on a silent view. Where
+//! several sockets wait, one is admitted and the rest ask that new holder
+//! in the same way. What a socket's view sent while it waited is acted on
+//! once it is admitted.
+//!
+//! A refused view holds nothing and may dial again. Because a holder that
+//! has just gone can have an answer still on its way, a view takes one
+//! refusal as no proof of another view, and a second running as the fact.
+//! A view sends nothing it means the gateway to act on before `attached`.
 //!
 //! # A running turn
 //!
@@ -120,7 +135,8 @@
 //! declares the two periods that let each end find out:
 //!
 //! - **The gateway sends `heartbeat` every `heartbeat_interval_ms`**,
-//!   whatever else it is sending.
+//!   whatever else it is sending, and once more whenever another socket
+//!   asks for the conversation.
 //! - **The view answers each `heartbeat` with its own, at once.** It keeps
 //!   no timer for sending: a browser slows the timers of a page nobody is
 //!   looking at, and does not slow its answer to a frame.

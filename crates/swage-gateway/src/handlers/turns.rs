@@ -45,10 +45,33 @@ pub async fn cancel_conversation_turn(
             "This is the conversation you are running in. To stop, end your reply.".into(),
         ));
     }
-    crate::turn::cancel_turn(&state, id).await.map_err(|_| {
-        ApiError::conflict("Nothing is running in this conversation to stop.".into())
-    })?;
-    Ok(StatusCode::NO_CONTENT)
+    let reason = match caller.agent() {
+        Some(agent) => format!("stopped by {}, from another conversation", agent.agent_id).into(),
+        None => crate::turn::STOPPED_BY_PERSON.into(),
+    };
+    crate::stand_in::to_its_end(async move {
+        let turn_id = crate::turn::cancel_turn_for(&state, id, reason)
+            .await
+            .map_err(|_| {
+                ApiError::conflict("Nothing is running in this conversation to stop.".into())
+            })?;
+        crate::stand_in::record(
+            &state,
+            &caller,
+            crate::stand_in::Act {
+                session_id: Some(id),
+                outlasts_session: false,
+                entity_kind: "turn",
+                entity_id: turn_id.to_string(),
+                action: "cancel_conversation_turn",
+                summary: format!("{} stopped the conversation's turn", caller.author()),
+                detail: serde_json::Value::Null,
+            },
+        )
+        .await?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// `GET /api/turns/:id/context` — fetch the context assembly report for a completed turn.
@@ -166,6 +189,7 @@ pub async fn submit_turn(
             &caller,
             crate::stand_in::Act {
                 session_id: Some(conversation_id),
+                outlasts_session: false,
                 entity_kind: "turn",
                 entity_id: response.turn_id.to_string(),
                 action: "submit_turn",

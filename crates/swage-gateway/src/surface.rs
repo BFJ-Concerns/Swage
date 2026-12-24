@@ -37,7 +37,7 @@ use swage_storage::{
     SurfaceModule,
 };
 
-use crate::config_change::RouteCaller;
+use crate::config_change::{AgentCaller, RouteCaller};
 use crate::error::{ApiError, Json, Path};
 use crate::state::AppState;
 
@@ -76,6 +76,42 @@ pub fn seeding_for(entry: &LibraryEntry, session: &Session) -> LibrarySeeding {
     }
 }
 
+/// Who a surface's record says made a change: the agent at work, or `user`
+/// for the person. An agent changing another session's surface, or the
+/// library, through a granted tool names the session it called from, since
+/// the record is kept with the surface and not with that session.
+#[derive(Clone, Copy)]
+pub struct Author<'a> {
+    name: &'a str,
+    agent: Option<&'a AgentCaller>,
+}
+
+impl Author<'_> {
+    /// Name the author in `metadata`, a record's of what they did.
+    fn signed(self, mut metadata: serde_json::Value) -> serde_json::Value {
+        metadata["author"] = self.name.into();
+        if let Some(agent) = self.agent {
+            agent.acting().name_in(&mut metadata);
+        }
+        metadata
+    }
+}
+
+impl<'a> From<&'a str> for Author<'a> {
+    fn from(name: &'a str) -> Self {
+        Self { name, agent: None }
+    }
+}
+
+impl<'a> From<&'a RouteCaller> for Author<'a> {
+    fn from(caller: &'a RouteCaller) -> Self {
+        Self {
+            name: caller.author(),
+            agent: caller.agent(),
+        }
+    }
+}
+
 /// Create a surface for a session: blank, or seeded from a library entry.
 /// Everything is validated before anything lands, so a rejected seed leaves
 /// no surface behind.
@@ -83,22 +119,28 @@ pub async fn create_surface(
     state: &AppState,
     session_id: Uuid,
     request: CreateSurfaceRequest,
+    author: impl Into<Author<'_>>,
 ) -> Result<SurfaceResponse, GatewayError> {
     let surface = create_surface_recorded(
         state.storage.as_ref(),
         &state.broadcast,
         session_id,
         request,
+        Some(author.into()),
     )
     .await?;
     surface_response(state, surface.id).await
 }
 
+/// Create a surface and its record. `author` is who asked for it; `None` is
+/// a surface the session's topic opens it with, which nobody asked for by
+/// itself.
 async fn create_surface_recorded(
     storage: &dyn swage_storage::Storage,
     broadcast: &broadcast::Sender<ServerEvent>,
     session_id: Uuid,
     request: CreateSurfaceRequest,
+    author: Option<Author<'_>>,
 ) -> Result<swage_storage::Surface, GatewayError> {
     let title = request.title.trim();
     if title.is_empty() {
@@ -146,6 +188,17 @@ async fn create_surface_recorded(
         })
     });
     let modules = storage.list_surface_modules(surface.id).await?;
+    let metadata = json!({
+        "session_id": session_id,
+        "topic_id": session.topic_id,
+        "title": title,
+        "seeded_from": seeded_from,
+        "modules": modules.iter().map(|module| json!({
+            "kind": module.kind,
+            "position": module.position,
+            "source": module.source,
+        })).collect::<Vec<_>>(),
+    });
     storage
         .create_audit_event(NewAuditEvent {
             id: Uuid::new_v4().to_string(),
@@ -160,17 +213,10 @@ async fn create_surface_recorded(
                 ),
                 None => format!("surface created: {title}"),
             },
-            metadata: json!({
-                "session_id": session_id,
-                "topic_id": session.topic_id,
-                "title": title,
-                "seeded_from": seeded_from,
-                "modules": modules.iter().map(|module| json!({
-                    "kind": module.kind,
-                    "position": module.position,
-                    "source": module.source,
-                })).collect::<Vec<_>>(),
-            }),
+            metadata: match author {
+                Some(author) => author.signed(metadata),
+                None => metadata,
+            },
         })
         .await?;
     // Creation is a surface-level change: open surfaces refetch their list.
@@ -202,6 +248,7 @@ pub async fn open_default_surfaces(
                 title: entry.name,
                 library_entry_id: Some(entry.id),
             },
+            None,
         )
         .await?;
     }
@@ -215,8 +262,9 @@ pub async fn save_surface_to_library(
     state: &AppState,
     surface_id: Uuid,
     request: SaveSurfaceToLibraryRequest,
-    author: &str,
+    author: impl Into<Author<'_>>,
 ) -> Result<LibraryEntryResponse, GatewayError> {
+    let author = author.into();
     let name = request.name.trim();
     if name.is_empty() {
         return Err(GatewayError::ValidationError(
@@ -258,14 +306,13 @@ pub async fn save_surface_to_library(
             "surface saved to the library as '{name}': {}",
             surface.title
         ),
-        metadata: json!({
+        metadata: author.signed(json!({
             "surface_id": surface.id,
             "origin_topic_id": session.topic_id,
-            "author": author,
             "name": name,
             "description": description,
             "tags": tags,
-        }),
+        })),
     };
     let entry = state
         .storage
@@ -365,8 +412,9 @@ pub async fn library_entry_response(
 pub async fn delete_library_entry(
     state: &AppState,
     entry_id: Uuid,
-    author: &str,
+    author: impl Into<Author<'_>>,
 ) -> Result<(), GatewayError> {
+    let author = author.into();
     let entry = entry_or_invalid(state.storage.as_ref(), entry_id).await?;
     if !state.storage.delete_library_entry(entry.id).await? {
         return Err(GatewayError::Storage(StorageError::NotFound {
@@ -383,12 +431,11 @@ pub async fn delete_library_entry(
             entity_id: entry.id.to_string(),
             event_kind: "surface_library_entry_deleted".into(),
             summary: format!("library entry removed: {}", entry.name),
-            metadata: json!({
-                "author": author,
+            metadata: author.signed(json!({
                 "name": entry.name,
                 "description": entry.description,
                 "tags": entry.tags,
-            }),
+            })),
         })
         .await?;
     let _ = state
@@ -422,7 +469,9 @@ pub async fn add_topic_default(
     state: &AppState,
     topic_id: Uuid,
     request: TopicDefaultSurfaceRequest,
+    author: impl Into<Author<'_>>,
 ) -> Result<LibraryListResponse, GatewayError> {
+    let author = author.into();
     // The topic check first: a missing topic reports 404 before an unknown
     // entry reports a validation error.
     topic_defaults(state, topic_id).await?;
@@ -443,7 +492,10 @@ pub async fn add_topic_default(
                 "library entry '{}' designated a default surface",
                 entry.name
             ),
-            metadata: json!({ "library_entry_id": entry.id, "name": entry.name }),
+            metadata: author.signed(json!({
+                "library_entry_id": entry.id,
+                "name": entry.name,
+            })),
         })
         .await?;
     topic_defaults(state, topic_id).await
@@ -453,7 +505,9 @@ pub async fn remove_topic_default(
     state: &AppState,
     topic_id: Uuid,
     entry_id: Uuid,
+    author: impl Into<Author<'_>>,
 ) -> Result<(), GatewayError> {
+    let author = author.into();
     topic_defaults(state, topic_id).await?;
     if !state
         .storage
@@ -473,7 +527,9 @@ pub async fn remove_topic_default(
             entity_id: topic_id.to_string(),
             event_kind: "default_surface_withdrawn".into(),
             summary: "a default surface was withdrawn".into(),
-            metadata: json!({ "library_entry_id": entry_id }),
+            metadata: author.signed(json!({
+                "library_entry_id": entry_id,
+            })),
         })
         .await?;
     Ok(())
@@ -516,8 +572,9 @@ pub async fn rename_surface(
     state: &AppState,
     id: Uuid,
     request: RenameSurfaceRequest,
-    author: &str,
+    author: impl Into<Author<'_>>,
 ) -> Result<SurfaceResponse, GatewayError> {
+    let author = author.into();
     let surface = surface_or_invalid(state, id).await?;
     let title = request.title.trim();
     if title.is_empty() {
@@ -537,7 +594,7 @@ pub async fn rename_surface(
                 entity_id: id.to_string(),
                 event_kind: "surface_renamed".into(),
                 summary: format!("surface renamed: {title}"),
-                metadata: json!({"title": title, "author": author}),
+                metadata: author.signed(json!({"title": title,})),
             },
         )
         .await?
@@ -556,8 +613,9 @@ pub async fn resolve_surface_annotation(
     state: &AppState,
     surface_id: Uuid,
     annotation_id: Uuid,
-    author: &str,
+    author: impl Into<Author<'_>>,
 ) -> Result<SurfaceAnnotationView, GatewayError> {
+    let author = author.into();
     let surface = surface_or_invalid(state, surface_id).await?;
     let prior = state
         .storage
@@ -568,15 +626,19 @@ pub async fn resolve_surface_annotation(
     module_on_surface(state, &surface, prior.module_id).await?;
     if state
         .storage
-        .resolve_surface_annotation(annotation_id, NewAuditEvent {
-            id: Uuid::new_v4().to_string(),
-            session_id: Some(surface.session_id),
-            entity_kind: "surface".into(),
-            entity_id: surface_id.to_string(),
-            event_kind: "surface_annotation_resolved".into(),
-            summary: format!("note resolved on {}", surface.title),
-            metadata: json!({"annotation_id": annotation_id, "module_id": prior.module_id, "author": author}),
-        })
+        .resolve_surface_annotation(
+            annotation_id,
+            NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: Some(surface.session_id),
+                entity_kind: "surface".into(),
+                entity_id: surface_id.to_string(),
+                event_kind: "surface_annotation_resolved".into(),
+                summary: format!("note resolved on {}", surface.title),
+                metadata: author
+                    .signed(json!({"annotation_id": annotation_id, "module_id": prior.module_id,})),
+            },
+        )
         .await?
     {
         let current = state
@@ -606,9 +668,7 @@ pub async fn rename_surface_handler(
     Path(id): Path<Uuid>,
     Json(request): Json<RenameSurfaceRequest>,
 ) -> Result<Json<SurfaceResponse>, ApiError> {
-    Ok(Json(
-        rename_surface(&state, id, request, caller.author()).await?,
-    ))
+    Ok(Json(rename_surface(&state, id, request, &caller).await?))
 }
 
 pub async fn resolve_surface_annotation_handler(
@@ -617,7 +677,7 @@ pub async fn resolve_surface_annotation_handler(
     Path((surface_id, annotation_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<SurfaceAnnotationView>, ApiError> {
     Ok(Json(
-        resolve_surface_annotation(&state, surface_id, annotation_id, caller.author()).await?,
+        resolve_surface_annotation(&state, surface_id, annotation_id, &caller).await?,
     ))
 }
 
@@ -630,9 +690,10 @@ pub async fn write_surface_module(
     state: &AppState,
     surface_id: Uuid,
     request: WriteSurfaceModuleRequest,
-    author: &str,
+    author: impl Into<Author<'_>>,
     delivery: Option<ModuleDelivery>,
 ) -> Result<WriteSurfaceModuleResponse, GatewayError> {
+    let author = author.into();
     let surface = surface_or_invalid(state, surface_id).await?;
 
     let (module, prior_source) = match request.module_id {
@@ -702,14 +763,13 @@ pub async fn write_surface_module(
             entity_id: surface.id.to_string(),
             event_kind: "surface_module_written".into(),
             summary: format!("module written on surface: {}", surface.title),
-            metadata: json!({
+            metadata: author.signed(json!({
                 "module_id": module.id,
                 "kind": module.kind,
-                "author": author,
                 "delivery": module.delivery,
                 "prior_source": prior_source,
                 "new_source": request.source,
-            }),
+            })),
         })
         .await?;
 
@@ -748,8 +808,9 @@ pub async fn delete_surface_module(
     state: &AppState,
     surface_id: Uuid,
     module_id: Uuid,
-    author: &str,
+    author: impl Into<Author<'_>>,
 ) -> Result<DeleteSurfaceModuleResponse, GatewayError> {
+    let author = author.into();
     let surface = surface_or_invalid(state, surface_id).await?;
     module_on_surface(state, &surface, module_id).await?;
     let removed = state
@@ -771,11 +832,10 @@ pub async fn delete_surface_module(
             entity_id: surface.id.to_string(),
             event_kind: "surface_module_deleted".into(),
             summary: format!("module removed from surface: {}", surface.title),
-            metadata: json!({
+            metadata: author.signed(json!({
                 "module_id": removed.module.id,
                 "kind": removed.module.kind,
                 "position": removed.module.position,
-                "author": author,
                 "source": removed.module.source,
                 "annotations": removed
                     .annotations
@@ -787,7 +847,7 @@ pub async fn delete_surface_module(
                         "tags": annotation.tags,
                     }))
                     .collect::<Vec<_>>(),
-            }),
+            })),
         })
         .await?;
 
@@ -808,8 +868,9 @@ pub async fn move_surface_module(
     surface_id: Uuid,
     module_id: Uuid,
     request: MoveSurfaceModuleRequest,
-    author: &str,
+    author: impl Into<Author<'_>>,
 ) -> Result<SurfaceResponse, GatewayError> {
+    let author = author.into();
     let surface = surface_or_invalid(state, surface_id).await?;
     let existing = module_on_surface(state, &surface, module_id).await?;
     let order = state
@@ -833,12 +894,11 @@ pub async fn move_surface_module(
             entity_id: surface.id.to_string(),
             event_kind: "surface_module_moved".into(),
             summary: format!("module moved on surface: {}", surface.title),
-            metadata: json!({
+            metadata: author.signed(json!({
                 "module_id": module_id,
-                "author": author,
                 "from": existing.position,
                 "to": to,
-            }),
+            })),
         })
         .await?;
 
@@ -858,8 +918,9 @@ pub async fn create_surface_annotation(
     state: &AppState,
     surface_id: Uuid,
     request: CreateSurfaceAnnotationRequest,
-    author: &str,
+    author: impl Into<Author<'_>>,
 ) -> Result<SurfaceAnnotationView, GatewayError> {
+    let author = author.into();
     let surface =
         state.storage.get_page(surface_id).await?.ok_or_else(|| {
             GatewayError::ValidationError(format!("no surface with id {surface_id}"))
@@ -895,7 +956,7 @@ pub async fn create_surface_annotation(
             module_id,
             body: body.to_string(),
             tags,
-            author: author.to_string(),
+            author: author.name.to_string(),
         })
         .await?;
 
@@ -926,8 +987,9 @@ pub async fn update_surface_annotation(
     state: &AppState,
     annotation_id: Uuid,
     request: UpdateSurfaceAnnotationRequest,
-    author: &str,
+    author: impl Into<Author<'_>>,
 ) -> Result<SurfaceAnnotationView, GatewayError> {
+    let author = author.into();
     let existing = state
         .storage
         .get_surface_annotation(annotation_id)
@@ -950,7 +1012,7 @@ pub async fn update_surface_annotation(
 
     state
         .storage
-        .update_surface_annotation(existing.id, body, &tags)
+        .update_surface_annotation(existing.id, body, &tags, author.name)
         .await?;
     // Read the row back rather than patching a copy: the store stamped
     // updated_at, and the view must carry the stored truth.
@@ -993,8 +1055,9 @@ pub async fn update_surface_annotation(
 pub async fn delete_surface_annotation(
     state: &AppState,
     annotation_id: Uuid,
-    author: &str,
+    author: impl Into<Author<'_>>,
 ) -> Result<(), GatewayError> {
+    let author = author.into();
     let existing = state
         .storage
         .get_surface_annotation(annotation_id)
@@ -1015,7 +1078,7 @@ async fn delete_surface_annotation_after_read(
     state: &AppState,
     annotation_id: Uuid,
     existing: SurfaceAnnotation,
-    author: &str,
+    author: Author<'_>,
 ) -> Result<(), GatewayError> {
     let surface = state.storage.get_page(existing.surface_id).await?;
     let (title, session_id) = surface
@@ -1064,7 +1127,7 @@ async fn record_annotation_change(
     annotation: &SurfaceAnnotation,
     event_kind: &str,
     prior: Option<&SurfaceAnnotation>,
-    author: &str,
+    author: Author<'_>,
 ) -> Result<(), GatewayError> {
     state
         .storage
@@ -1091,7 +1154,7 @@ fn annotation_change_event(
     event_kind: &str,
     prior: Option<&SurfaceAnnotation>,
     current: Option<&SurfaceAnnotation>,
-    author: &str,
+    author: Author<'_>,
 ) -> NewAuditEvent {
     NewAuditEvent {
         id: Uuid::new_v4().to_string(),
@@ -1102,16 +1165,15 @@ fn annotation_change_event(
         entity_id: surface_id.to_string(),
         event_kind: event_kind.into(),
         summary: format!("annotation change on surface: {surface_title}"),
-        metadata: json!({
+        metadata: author.signed(json!({
             "annotation_id": annotation.id,
             "module_id": annotation.module_id,
-            "author": author,
             "annotation_author": annotation.author,
             "prior_body": prior.map(|prior| prior.body.clone()),
             "prior_tags": prior.map(|prior| prior.tags.clone()),
             "new_body": current.map(|current| current.body.clone()),
             "new_tags": current.map(|current| current.tags.clone()),
-        }),
+        })),
     }
 }
 
@@ -1176,6 +1238,7 @@ fn annotation_view(annotation: SurfaceAnnotation) -> SurfaceAnnotationView {
         body: annotation.body,
         tags: annotation.tags,
         author: annotation.author,
+        edited_by: annotation.edited_by,
         created_at: annotation.created_at,
         updated_at: annotation.updated_at,
     }
@@ -1209,10 +1272,13 @@ pub async fn list_surfaces_handler(
 
 pub async fn create_surface_handler(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(session_id): Path<Uuid>,
     Json(request): Json<CreateSurfaceRequest>,
 ) -> Result<Json<SurfaceResponse>, ApiError> {
-    Ok(Json(create_surface(&state, session_id, request).await?))
+    Ok(Json(
+        create_surface(&state, session_id, request, &caller).await?,
+    ))
 }
 
 pub async fn get_surface_handler(
@@ -1229,7 +1295,7 @@ pub async fn write_surface_module_handler(
     Json(request): Json<WriteSurfaceModuleRequest>,
 ) -> Result<Json<WriteSurfaceModuleResponse>, ApiError> {
     Ok(Json(
-        write_surface_module(&state, surface_id, request, caller.author(), None).await?,
+        write_surface_module(&state, surface_id, request, &caller, None).await?,
     ))
 }
 
@@ -1239,7 +1305,7 @@ pub async fn delete_surface_module_handler(
     Path((surface_id, module_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<DeleteSurfaceModuleResponse>, ApiError> {
     Ok(Json(
-        delete_surface_module(&state, surface_id, module_id, caller.author()).await?,
+        delete_surface_module(&state, surface_id, module_id, &caller).await?,
     ))
 }
 
@@ -1250,7 +1316,7 @@ pub async fn move_surface_module_handler(
     Json(request): Json<MoveSurfaceModuleRequest>,
 ) -> Result<Json<SurfaceResponse>, ApiError> {
     Ok(Json(
-        move_surface_module(&state, surface_id, module_id, request, caller.author()).await?,
+        move_surface_module(&state, surface_id, module_id, request, &caller).await?,
     ))
 }
 
@@ -1261,7 +1327,7 @@ pub async fn create_surface_annotation_handler(
     Json(request): Json<CreateSurfaceAnnotationRequest>,
 ) -> Result<Json<SurfaceAnnotationView>, ApiError> {
     Ok(Json(
-        create_surface_annotation(&state, surface_id, request, caller.author()).await?,
+        create_surface_annotation(&state, surface_id, request, &caller).await?,
     ))
 }
 
@@ -1272,7 +1338,7 @@ pub async fn update_surface_annotation_handler(
     Json(request): Json<UpdateSurfaceAnnotationRequest>,
 ) -> Result<Json<SurfaceAnnotationView>, ApiError> {
     Ok(Json(
-        update_surface_annotation(&state, annotation_id, request, caller.author()).await?,
+        update_surface_annotation(&state, annotation_id, request, &caller).await?,
     ))
 }
 
@@ -1281,7 +1347,7 @@ pub async fn delete_surface_annotation_handler(
     caller: RouteCaller,
     Path(annotation_id): Path<Uuid>,
 ) -> Result<Json<DeleteSurfaceAnnotationResponse>, ApiError> {
-    delete_surface_annotation(&state, annotation_id, caller.author()).await?;
+    delete_surface_annotation(&state, annotation_id, &caller).await?;
     Ok(Json(DeleteSurfaceAnnotationResponse { deleted: true }))
 }
 
@@ -1292,7 +1358,7 @@ pub async fn save_surface_to_library_handler(
     Json(request): Json<SaveSurfaceToLibraryRequest>,
 ) -> Result<Json<LibraryEntryResponse>, ApiError> {
     Ok(Json(
-        save_surface_to_library(&state, surface_id, request, caller.author()).await?,
+        save_surface_to_library(&state, surface_id, request, &caller).await?,
     ))
 }
 
@@ -1323,7 +1389,7 @@ pub async fn delete_library_entry_handler(
     caller: RouteCaller,
     Path(entry_id): Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    delete_library_entry(&state, entry_id, caller.author()).await?;
+    delete_library_entry(&state, entry_id, &caller).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -1336,17 +1402,21 @@ pub async fn list_topic_default_surfaces_handler(
 
 pub async fn add_topic_default_surface_handler(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(topic_id): Path<Uuid>,
     Json(request): Json<TopicDefaultSurfaceRequest>,
 ) -> Result<Json<LibraryListResponse>, ApiError> {
-    Ok(Json(add_topic_default(&state, topic_id, request).await?))
+    Ok(Json(
+        add_topic_default(&state, topic_id, request, &caller).await?,
+    ))
 }
 
 pub async fn remove_topic_default_surface_handler(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path((topic_id, entry_id)): Path<(Uuid, Uuid)>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    remove_topic_default(&state, topic_id, entry_id).await?;
+    remove_topic_default(&state, topic_id, entry_id, &caller).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -1393,6 +1463,7 @@ mod tests {
                 title: "Planning".into(),
                 library_entry_id: None,
             },
+            "user",
         )
         .await
         .unwrap();
@@ -1419,6 +1490,7 @@ mod tests {
                 title: "Elsewhere".into(),
                 library_entry_id: None,
             },
+            "user",
         )
         .await
         .unwrap();
@@ -2012,8 +2084,13 @@ mod tests {
             .expect("both concurrent requests read the note before either deletes it");
 
         let (first, second) = tokio::join!(
-            delete_surface_annotation_after_read(&state, created.id, existing.clone(), "user"),
-            delete_surface_annotation_after_read(&state, created.id, existing, "user"),
+            delete_surface_annotation_after_read(
+                &state,
+                created.id,
+                existing.clone(),
+                "user".into()
+            ),
+            delete_surface_annotation_after_read(&state, created.id, existing, "user".into()),
         );
 
         assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
@@ -2075,7 +2152,7 @@ mod tests {
             "surface_annotation_deleted",
             None,
             None,
-            "user",
+            "user".into(),
         );
         let audit = NewAuditEvent {
             id: duplicate_id.into(),
@@ -2211,6 +2288,7 @@ mod tests {
                     title: "Monday".into(),
                     library_entry_id: Some(entry.id),
                 },
+                "user",
             )
         };
         let in_topic = add(sibling).await.unwrap();
@@ -2300,6 +2378,7 @@ mod tests {
             TopicDefaultSurfaceRequest {
                 library_entry_id: entry.id,
             },
+            "user",
         )
         .await
         .unwrap();
@@ -2337,7 +2416,7 @@ mod tests {
             "another topic's session received nothing"
         );
 
-        remove_topic_default(&state, topic_id, entry.id)
+        remove_topic_default(&state, topic_id, entry.id, "user")
             .await
             .unwrap();
         assert!(
@@ -2373,6 +2452,7 @@ mod tests {
             TopicDefaultSurfaceRequest {
                 library_entry_id: entry.id,
             },
+            "user",
         )
         .await
         .unwrap();

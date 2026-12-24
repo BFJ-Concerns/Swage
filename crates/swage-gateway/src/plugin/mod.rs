@@ -405,7 +405,7 @@ pub struct PluginService {
     installed: RwLock<BTreeMap<String, InstalledPlugin>>,
     /// Serialises package changes and their settings writes so the
     /// persistent and live state move together.
-    install_lock: tokio::sync::Mutex<()>,
+    install_lock: Arc<tokio::sync::Mutex<()>>,
     function_selection: tokio::sync::Mutex<()>,
     retiring_processes: tokio_util::task::TaskTracker,
     reply_binding_key: [u8; 32],
@@ -425,7 +425,7 @@ impl PluginService {
             plugins_root,
             storage,
             installed: RwLock::new(BTreeMap::new()),
-            install_lock: tokio::sync::Mutex::new(()),
+            install_lock: Arc::new(tokio::sync::Mutex::new(())),
             function_selection: tokio::sync::Mutex::new(()),
             retiring_processes: tokio_util::task::TaskTracker::new(),
             reply_binding_key: rand::random(),
@@ -843,15 +843,47 @@ impl PluginService {
         Ok(summary)
     }
 
+    /// Hold up every install, removal and change of grants, as one under way
+    /// does, until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) async fn hold_installs(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.install_lock).lock_owned().await
+    }
+
     /// Archive an operator-installed package and stop all its executions,
     /// recorded as `caller`'s change. A shipped name may be part of the
     /// gateway's default turn graph.
+    ///
+    /// A caller that stops waiting while another install or removal is under
+    /// way leaves the package as it is. Once the removal begins it finishes
+    /// without its caller, since the package's execution is still to be
+    /// stopped after the removal is recorded.
     pub async fn remove(
+        self: &Arc<Self>,
+        name: &str,
+        caller: crate::config_change::ConfigChangeCaller<'_>,
+    ) -> Result<(), PluginServiceError> {
+        let installing = Arc::clone(&self.install_lock).lock_owned().await;
+        let plugins = Arc::clone(self);
+        let name = name.to_owned();
+        let caller = crate::config_change::HeldConfigChangeCaller::from(caller);
+        tokio::spawn(async move {
+            let _installing = installing;
+            plugins.remove_locked(&name, caller.caller()).await
+        })
+        .await
+        .map_err(|error| {
+            PluginServiceError::Storage(StorageError::QueryFailed(format!(
+                "the removal stopped before it finished: {error}"
+            )))
+        })?
+    }
+
+    async fn remove_locked(
         &self,
         name: &str,
         caller: crate::config_change::ConfigChangeCaller<'_>,
     ) -> Result<(), PluginServiceError> {
-        let _installing = self.install_lock.lock().await;
         let revision = {
             let installed = self.read();
             let plugin = installed

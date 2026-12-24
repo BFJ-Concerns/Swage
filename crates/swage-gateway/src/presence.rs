@@ -92,7 +92,7 @@ pub async fn snapshot_presence(state: &AppState) -> PresenceSnapshotResponse {
     drop(presence);
 
     let active_turn_count = state.turn_ownership.held().await.len();
-    let active_connection_count = state.active_connections.lock().await.len();
+    let active_connection_count = state.view_holds.sessions().len();
     PresenceSnapshotResponse {
         gateway: PresenceGatewayResponse {
             status: if state.shutdown_signal.is_cancelled() {

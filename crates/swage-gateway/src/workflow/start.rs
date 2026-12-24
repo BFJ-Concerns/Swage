@@ -374,9 +374,11 @@ pub(super) async fn start_run(
     let budget = serde_json::to_value(budget).map_err(internal)?;
     // Read before the start leaves its caller, while the turn or reply
     // control that called is still running.
-    let behind = match dispatching_session_id {
-        Some(session_id) => crate::work_behind::of_session(&state, session_id).await?,
-        None => crate::work_behind::Behind::NOTHING,
+    let dispatch = match dispatching_session_id {
+        Some(session_id) => {
+            Some(crate::work_behind::Dispatch::from_session(&state, session_id).await?)
+        }
+        None => None,
     };
     // Recording the run and launching it run apart from the caller, so a
     // caller that goes away between them cannot leave the run recorded as
@@ -412,8 +414,8 @@ pub(super) async fn start_run(
             .map_err(internal)?;
         // The run is recorded as running and is launched whatever comes of
         // this: one with nothing kept is refused to every agent.
-        if let Err(error) =
-            crate::work_behind::keep(&state, None, "workflow_run", record.id, &behind).await
+        if let Some(dispatch) = dispatch
+            && let Err(error) = dispatch.keep(&state, record.id).await
         {
             tracing::warn!(run_id = %record.id, %error, "cannot record whose work started the run; no agent can answer it for the person");
         }

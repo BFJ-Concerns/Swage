@@ -33,6 +33,7 @@
     momentWords,
     runOutcomeWords,
     runRegister,
+    runNowWords,
     runStateWords,
     runTriggerWords,
     scheduleRegister,
@@ -170,7 +171,7 @@
     return act(schedule, async () => {
       const { run } = await triggerSchedule(schedule.id);
       openRunsId = schedule.id;
-      return `Run started: ${runStateWords(run).toLowerCase()}.`;
+      return runNowWords(run);
     });
   }
 

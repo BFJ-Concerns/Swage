@@ -809,21 +809,9 @@ export function createStreamingStore(
         case "shutdown": {
           if (event.type === "shutdown" && !get(stream.isStreamingStore)) break;
           if (event.type === "error" && event.code === "frame_not_sent") break;
-          if (event.type === "error" && event.code === "not_connected" && event.deliveryClientId) {
-            const { deliveryClientId, message } = event;
-            if (get(stream.waitingSendsStore).some((send) => send.client_id === deliveryClientId)) {
-              stream.waitingSendsStore.update((waiting) => waiting.map((send) =>
-                send.client_id === deliveryClientId ? { ...send, unconfirmed: message } : send));
-              break;
-            }
-            if (stream.pendingRequest?.message.client_id !== deliveryClientId ||
-                stream.pendingRequest.queued || stream.runningTurnId) break;
-          }
           if (
             event.type === "error" &&
-            (event.code === "request_failed" ||
-              event.code === "invalid_frame" ||
-              (event.code === "not_connected" && !get(stream.isStreamingStore)))
+            (event.code === "request_failed" || event.code === "invalid_frame")
           ) {
             // A request this client sent failed, or a frame could not be
             // read; any running turn carries on, so only the reason is shown.
@@ -855,7 +843,7 @@ export function createStreamingStore(
             settleResponse(
               ownerId, stream, interrupted ? "interrupted" : refused ? "refused" : "failed",
               stream.runningTurnId ?? undefined, settleCalls ? parts : textAlone(parts),
-              failedSend || code === "agent_error" || code === "not_connected" ? message : undefined,
+              failedSend || code === "agent_error" ? message : undefined,
             );
           }
           stream.turnErrorStore.set({ code, message });

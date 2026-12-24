@@ -194,10 +194,10 @@ pub(crate) async fn forget_remembered_answer(
     caller: crate::config_change::RouteCaller,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let (source, made_in) = caller.config_change().audit_fields();
+    let (source, _) = caller.config_change().audit_fields();
     let answer = state
         .storage
-        .forget_answer(id, source, made_in)
+        .forget_answer(id, source, caller.acting())
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
         .ok_or_else(|| ApiError::not_found("remembered answer", id))?;

@@ -1059,7 +1059,8 @@ async fn an_interrupted_child_of_a_stopped_parent_still_ending_is_ended_not_resu
             actor: None,
             requested_at: chrono::Utc::now(),
         };
-        let request = crate::workflow::cancellation::cancellation_request_event(parent.id, &stop);
+        let request =
+            crate::workflow::cancellation::cancellation_request_event(parent.id, None, &stop);
         let event = match parent_record {
             "cancellation_requested" => request,
             "drain_stop_requested" => swage_storage::NewAuditEvent {

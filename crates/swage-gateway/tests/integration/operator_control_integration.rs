@@ -510,7 +510,7 @@ async fn operator_overview_lists_sessions_jobs_approvals_channels_and_devices() 
     let router = build_router(state.clone());
     let session_id = create_conversation(&router).await;
 
-    state.active_connections.lock().await.insert(session_id);
+    let _held = state.view_holds.take(session_id).ok().unwrap();
     state
         .occupy_session(session_id, CancellationToken::new())
         .await;

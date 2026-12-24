@@ -24,6 +24,7 @@ use swage_protocol::client::schedule as wire;
 use swage_storage::{ScheduleCreator, Storage, TopicStore};
 use swage_tool::context::ToolContext;
 
+use crate::config_change::AgentCaller;
 use crate::state::AppState;
 use crate::tool::Tool;
 
@@ -241,7 +242,8 @@ impl Tool for ScheduleTool {
                                     runs without deleting the schedule. resume: re-arm a paused \
                                     schedule from its stored timing. remove: delete a schedule \
                                     permanently. run_now: start one run at once, outside the \
-                                    schedule's timing, and return without waiting for it. runs: \
+                                    schedule's timing, and return that run once it is under way, \
+                                    or skipped or failed, without waiting for it to end. runs: \
                                     return the schedule's recorded runs with their outcomes."
                 },
                 "schedule_id": {
@@ -417,7 +419,10 @@ impl Tool for ScheduleTool {
             "pause" => self.pause(state, &params, session_id).await,
             "resume" => self.resume(state, &params, session_id).await,
             "remove" => self.remove(state, &params, session_id).await,
-            "run_now" => self.run_now(state, &params, session_id).await,
+            "run_now" => {
+                let caller = AgentCaller::from_tool(SCHEDULE_TOOL, ctx)?;
+                self.run_now(state, &params, caller).await
+            }
             "runs" => self.runs(state, &params).await,
             other => Err(invalid(
                 SCHEDULE_TOOL,
@@ -590,13 +595,15 @@ impl ScheduleTool {
 
 impl ScheduleTool {
     /// Start one run now, outside the schedule's timing, as the Schedules
-    /// page's Run now does. The run goes on apart from this call, which may
-    /// be over long before it is; its outcome is in the schedule's runs.
+    /// page's Run now does, and answer for that run: under way, waiting
+    /// behind a busy session, or come to nothing and why. A run under way
+    /// goes on apart from this call, which may be over long before it is;
+    /// its outcome is in the schedule's runs.
     async fn run_now(
         &self,
         state: &AppState,
         params: &Value,
-        session_id: Uuid,
+        caller: AgentCaller,
     ) -> Result<Value, ToolError> {
         let schedule_id = schedule_id(params)?;
         let found = state
@@ -610,18 +617,24 @@ impl ScheduleTool {
                 format!("no schedule with id {schedule_id}"),
             ));
         }
-        let work = crate::work_behind::of_session(state, session_id)
-            .await
-            .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
-        let state = state.clone();
-        tokio::spawn(async move {
-            if let Err(error) =
-                crate::schedule::trigger_schedule_in(&state, schedule_id, work).await
-            {
-                tracing::warn!(%schedule_id, %error, "a schedule run started by an agent failed to start");
+        let run = async {
+            crate::schedule::fire_now(state, schedule_id, caller.into())
+                .await?
+                .begun()
+                .await
+        }
+        .await
+        .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+        let status = match run.state {
+            wire::ScheduleRunState::Pending => "waiting for the session's current turn to end",
+            wire::ScheduleRunState::Running => "started",
+            wire::ScheduleRunState::Completed | wire::ScheduleRunState::CompletedEmpty => {
+                "finished"
             }
-        });
-        Ok(json!({ "status": "started", "schedule_id": schedule_id }))
+            wire::ScheduleRunState::Failed => "failed",
+            wire::ScheduleRunState::Skipped => "skipped",
+        };
+        Ok(json!({ "status": status, "schedule_id": schedule_id, "run": run }))
     }
 
     /// The schedule's recorded runs in the order they ran, as the Schedules
@@ -936,7 +949,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use swage_storage::{NewSession, SessionStore, SqliteStorage, TopicStore};
+    use swage_storage::{AuditStore, NewSession, SessionStore, SqliteStorage, TopicStore};
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_schedule_change_reports_failure_if_its_response_cannot_be_built() {
@@ -1005,6 +1018,16 @@ mod tests {
         );
     }
 
+    fn caller_in(session_id: Uuid) -> AgentCaller {
+        AgentCaller {
+            tool: SCHEDULE_TOOL,
+            session_id,
+            agent_id: "gateway".into(),
+            policy: None,
+            turn_id: None,
+        }
+    }
+
     /// Run now, as the Schedules page offers it: the call returns once the
     /// run is started, and the run is then among the schedule's runs.
     #[tokio::test(flavor = "multi_thread")]
@@ -1059,31 +1082,117 @@ mod tests {
             CallEffect::Act
         );
         let missing = ScheduleTool
-            .run_now(&state, &json!({"schedule_id": Uuid::new_v4()}), session_id)
+            .run_now(
+                &state,
+                &json!({"schedule_id": Uuid::new_v4()}),
+                caller_in(session_id),
+            )
             .await
             .unwrap_err();
         assert!(missing.to_string().contains("no schedule"), "{missing}");
 
-        let started = ScheduleTool
-            .run_now(&state, &json!({"schedule_id": schedule_id}), session_id)
+        // The provider has no reply to give, so the run fails once its turn
+        // is at work.
+        let answer = ScheduleTool
+            .run_now(
+                &state,
+                &json!({"schedule_id": schedule_id}),
+                caller_in(session_id),
+            )
             .await
             .expect("the run starts");
-        assert_eq!(started["status"], "started");
-        let runs = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let runs = ScheduleTool
-                    .runs(&state, &json!({"schedule_id": schedule_id}))
-                    .await
-                    .expect("the schedule's runs");
-                if !runs["runs"].as_array().unwrap().is_empty() {
-                    return runs;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the run is recorded");
+        assert_eq!(answer["status"], "started", "{answer}");
+        let runs = ScheduleTool
+            .runs(&state, &json!({"schedule_id": schedule_id}))
+            .await
+            .expect("the schedule's runs");
         assert_eq!(runs["runs"][0]["trigger"], "manual", "{runs}");
+        assert_eq!(runs["runs"][0]["id"], answer["run"]["id"]);
+        let records = storage.list_audit_events().await.unwrap();
+        let record = records
+            .iter()
+            .find(|event| event.event_kind == crate::stand_in::EVENT_KIND)
+            .expect("the run is recorded as the agent's doing");
+        assert_eq!(record.entity_id, answer["run"]["id"]);
+        assert_eq!(record.metadata["agent_session_id"], json!(session_id));
+    }
+
+    /// A run that never begins is answered as what became of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_now_answers_for_a_run_that_is_skipped_or_fails_to_start() {
+        use swage_storage::{
+            NewSchedule, NewScheduleRun, ScheduleKind, ScheduleRunTrigger, ScheduleStatus,
+            ScheduleStore,
+        };
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let topic = storage.general_scope().await.unwrap();
+        let session_id = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap()
+            .id;
+        let schedule = async |gate| {
+            let id = Uuid::new_v4();
+            storage
+                .create_schedule(NewSchedule {
+                    id,
+                    message: "Work".into(),
+                    status: ScheduleStatus::Paused,
+                    kind: ScheduleKind::Interval,
+                    expression: "every 1 hour".into(),
+                    session_policy: wire::SessionPolicy::Continuation { session_id },
+                    creator: ScheduleCreator::User,
+                    delivery_routing: json!({}),
+                    gate,
+                    next_run_at: None,
+                    last_run_at: None,
+                })
+                .await
+                .unwrap();
+            id
+        };
+        let run_now = async |schedule_id: Uuid| {
+            ScheduleTool
+                .run_now(
+                    &state,
+                    &json!({"schedule_id": schedule_id}),
+                    caller_in(session_id),
+                )
+                .await
+                .expect("an answer for the run")
+        };
+
+        let held = schedule(None).await;
+        storage
+            .create_schedule_run(NewScheduleRun::pending(
+                held,
+                ScheduleRunTrigger::Tick,
+                None,
+            ))
+            .await
+            .unwrap();
+        let skipped = run_now(held).await;
+        assert_eq!(skipped["status"], "skipped", "{skipped}");
+        assert_eq!(skipped["run"]["skip_reason"], "overlap", "{skipped}");
+
+        let gated = schedule(Some(wire::GateConfig {
+            model: "no-such-model".into(),
+            criteria: None,
+            observations: Vec::new(),
+        }))
+        .await;
+        let failed = run_now(gated).await;
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert!(failed["run"]["error_message"].is_string(), "{failed}");
     }
 
     #[test]

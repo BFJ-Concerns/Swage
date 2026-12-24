@@ -12082,6 +12082,14 @@
             "format": "date-time",
             "type": "string"
           },
+          "edited_by": {
+            "default": null,
+            "description": "Who last changed what the note says, where anybody has: an agent id,\nor \"user\".",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -19131,7 +19139,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Generate a managed secret and reveal its value once."
+        "summary": "Generate a managed secret."
       }
     },
     "/api/secrets/{id}": {
