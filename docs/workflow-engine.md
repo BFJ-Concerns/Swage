@@ -574,7 +574,8 @@ and the queue assigns events increasing sequence numbers.
 ### Wake-gate evaluation
 
 `gate({ criteria, model? })` evaluates accumulated pending events against the
-script's criteria to decide whether a parked or waiting lead should wake:
+script's criteria to decide whether a parked or waiting lead should wake. A
+gate without `criteria` is refused.
 
 1. Pending (undelivered) events are loaded from storage.
 2. If none exist, the gate short-circuits with `wake: false`.
