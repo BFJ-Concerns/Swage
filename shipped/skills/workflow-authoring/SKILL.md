@@ -99,12 +99,13 @@ return { reply };
 
 **`agent(prompt, options)`** runs one worker turn and resolves to its reply.
 `prompt` is a string. A worker needs nothing else: with no options it runs on
-the model of the conversation that started the run. Its tool grants come from
-the session that started the run and can only be narrowed.
+the model of the conversation that started the run, or on the topic's default
+model where no conversation did (*Choosing a model* below). Its tool grants
+come from the session that started the run and can only be narrowed.
 
 | Option | Meaning |
 |---|---|
-| `model` | The id or an alias of a model in this installation's catalogue (*Choosing a model* below). `null` names none, and replaces a `model` given in `defaults`. |
+| `model` | The id or an alias of a model in the run's catalogue (*Choosing a model* below). `null` names none, and replaces a `model` given in `defaults`. |
 | `fallbackModel` | A catalogue id used only when `model` is unavailable, or its provider refuses or fails the call before any output. It is not tried after a failure that follows output, or when schema attempts run out. The call's record names the model that served it as `served_model`. |
 | `effort` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. A level the model lacks becomes the nearest lower one it has, or its lowest when none is lower, and the record shows what was used. `off` is never what another level becomes: only a call that asks for `off` runs with reasoning switched off. On a model whose reasoning is only on or off, every other level switches it on (*Choosing a model* below). Left out, the call runs at the default effort the model is configured with, or with no effort setting where it has none. |
 | `minEffort` | The least effort the call accepts, from the same seven levels. A call that would be served below it throws `EffortFloorError` before its worker exists: when its model would turn the call's `effort` into a level below this one, when no effort applies to the call, when the model takes no effort setting, or when its reasoning is only on or off and the call asks for any level but `off` under a floor above `off`; a floor of `off` admits such a call. Give `effort` with it. A `fallbackModel` that ends up serving the call is not held to the floor. *Choosing a model* below says when a floor is worth setting. |
@@ -346,9 +347,10 @@ worker it is passed to should take it as an instruction.
 - **`gate({ criteria, model })`** asks a model whether the undelivered events
   are worth acting on yet. `criteria` is a sentence saying what would be, and
   a gate without it is refused with `RunEventError`. `model` is an optional
-  catalogue id; without it the gate runs on the Light work model, the one
-  chosen in settings for simple work, or on the conversation's model where
-  none is chosen. It resolves to:
+  catalogue id. Without it the gate runs on the run's Light work model
+  (*Choosing a model* below); where none is chosen, on the model of the
+  conversation that started the run, or on the topic's default model where no
+  conversation did. It resolves to:
 
   ```js
   {
@@ -497,11 +499,29 @@ its attempts, whichever budgets they were charged to:
 
 ## Choosing a model
 
-Leave `model` out when the script has no reason to differ. The worker then
-runs on the model of the conversation that started the run, unless its
-`agent` or `task` names another or its agent is marked for light work. In a
-run no conversation started, such as one started from a page, it runs on the
-installation's default model.
+Leave `model` out when the script has no reason to differ. What the worker
+then runs on depends on what started the run:
+
+- In a run started from a conversation, as every run you start with
+  `workflow_run` is, it runs on the model that conversation is on.
+- In a run no conversation started, such as one a person starts from a page,
+  it runs on the default model of the run's topic. That is the installation's
+  default unless the topic's own configuration names another.
+
+In either, a worker whose `agent` or `task` names a model runs on that one.
+Otherwise, a worker whose agent is marked for light work runs on the Light
+work model of that agent's own configuration, where one is chosen.
+
+The Light work model is an optional choice, for work a small model does as
+well. The installation can have one, and a topic or an agent can have its own
+in place of it.
+
+A run looks up the model names it is given in one catalogue, and takes its
+Light work model from the same configuration. For a run started from a
+conversation that is the conversation's own: the installation's, with the
+topic's and then the agent's laid over it. For any other run it is the
+topic's, so a model that only your agent's configuration has is not there when
+a person starts the same workflow from a page.
 
 To name a model, call `model_list` first. It returns two things:
 
@@ -509,9 +529,10 @@ To name a model, call `model_list` first. It returns two things:
   `aliases`, `model` (the provider's own name for it), the vendor `family` it
   belongs to, and the `effort_levels` it serves as asked.
 - `conversation_model`, the `id`, `model` and `family` of the model this
-  conversation is on: what a worker gets when nothing names a model. It is
-  missing when that model is no longer offered, and a workflow is then
-  refused until the person chooses another for the conversation.
+  conversation is on: what a worker gets, in a run started from this
+  conversation, when nothing names a model. It is missing when that model is
+  no longer offered, and a workflow started from here is then refused until
+  the person chooses another for the conversation.
 
 Name a model only by an id or alias from `models`, or one the person gave; a
 session that does not hold `model_list` has only the second. Installations
@@ -533,20 +554,20 @@ optional:
   any other the start is refused, so give one only when the workflow is for
   this installation alone.
 - `lightWork: true`: marks work a small model does as well. When neither
-  field above names a model, the role takes the Light work model where one is
-  chosen.
+  field above names a model, the role takes the run's Light work model where
+  one is chosen.
 - `when`: a JSON Schema that limits the role to runs whose `args` match it.
 
 A role that none of these gives a model needs nothing more: its workers run
-on the conversation's model. A name that is given must match an id, or an
-alias that only one entry has, or the run is refused before its first worker.
-A caller with no model to name leaves the argument out, because `null` or an
-empty string there is refused too.
+on what any worker with `model` left out does. A name that is given must match
+an id, or an alias that only one entry has, or the run is refused before its
+first worker. A caller with no model to name leaves the argument out, because
+`null` or an empty string there is refused too.
 
 In the script, `workerModel(role)` returns the id of the role's model, or
 `null` for a role given none, and either can be passed straight to `model`.
 `workerFamily(role)` returns `"claude"`, `"gpt"` or `"gemini"` for the model
-the role runs on, the conversation's included, or `null` where the model's
+the role runs on, whether or not it was given one, or `null` where the model's
 name shows no family. Both throw `InvalidAgentOptionError` for a role whose
 `when` this run's `args` did not match. `args` itself stays as the caller
 gave it.
@@ -559,14 +580,14 @@ collecting, a mechanical change. Where it has more than one model family, a
 check is worth more from a different family than the worker it checks,
 because a model tends to accept reasoning shaped like its own. That takes a
 named model: a worker and a checker that both leave `model` out run on the
-same one. Take the `family` of the model the worker runs on, which is that of
-`conversation_model` when nothing names one, and name for the check an entry
-of `models` whose `family` differs. An entry whose name matches no known
-family has no `family`, and that alone does not make it a different one. Where
-the catalogue offers no second family, run the check all the same: a fresh
-worker brings a context that has not seen the first worker's reasoning, which
-is most of the value. Tell whoever gets the result that it was a second
-reading and not a check by another family.
+same one. Take the `family` of the model the worker runs on, which in a run
+you start is that of `conversation_model` when nothing names one, and name for
+the check an entry of `models` whose `family` differs. An entry whose name
+matches no known family has no `family`, and that alone does not make it a
+different one. Where the catalogue offers no second family, run the check all
+the same: a fresh worker brings a context that has not seen the first worker's
+reasoning, which is most of the value. Tell whoever gets the result that it
+was a second reading and not a check by another family.
 
 A model serves the levels in its `effort_levels` as asked and turns any other
 level into one of them, so a call can run at less effort than it asked for
@@ -679,16 +700,16 @@ const verdict = await agent(
 return { finding, verdict, confirmed: verdict?.holds === true };
 ```
 
-These arguments leave the finder on the conversation's model and put the
-checker on another, whose id the caller took from `model_list` because its
-`family` differs:
+These arguments name no model for the finder, which runs as any worker with
+`model` left out does, and put the checker on one whose id the caller took
+from `model_list` because its `family` differs from the finder's:
 
 ```json
 {"cwd": "/work", "area": "request validation", "check": {"model": "<id from model_list>"}}
 ```
 
-With `"check": {}` the checker runs on the conversation's model as well. Omit
-`check` to run just the finder.
+With `"check": {}` the checker is given no model either, and both run on the
+same one. Omit `check` to run just the finder.
 
 Where a result can be wrong in more than one way, several checkers that each
 ask a different question (is it correct, is it safe, does it reproduce) find
