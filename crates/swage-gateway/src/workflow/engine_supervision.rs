@@ -542,7 +542,10 @@ async fn start_generation(
         admission: host_admission,
         live_budget,
     });
-    let models = record.models.roles.clone();
+    let models = swage_workflow::RoleModels {
+        keys: record.models.roles.clone(),
+        families: record.models.role_families.clone(),
+    };
     // Composition is a top-level capability only: a child run (one carrying
     // parentage) gets no `workflow()`, which bounds nesting to one level.
     let capabilities = ScriptCapabilities {

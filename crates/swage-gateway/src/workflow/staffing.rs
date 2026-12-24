@@ -1,13 +1,23 @@
-//! Resolve the workflow's applicable roles against one running catalogue.
+//! The models a run's roles are given when it starts.
+//!
+//! A role that names a model, through the caller's argument or its own
+//! `defaultModel`, is resolved in the run's catalogue and refuses the start
+//! where that catalogue has no such model. A role marked light takes the
+//! Light work model. Any other role is given none, and its work runs on the
+//! model of the conversation that started the run, or the topic's default
+//! where none did, as work naming no model does everywhere: nothing here picks a model nobody chose.
 
 use serde_json::Value;
-use swage_storage::WorkflowRunModels;
+use swage_storage::{WorkflowCatalogueScope, WorkflowRunModels};
 use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::turn::load_session_config;
 
+/// Bind the roles `source` declares that apply to `args`, and settle the
+/// catalogue the run reads its model names in: the starting conversation's,
+/// or the topic's workflow catalogue where no conversation started the run.
 pub(super) async fn capture_models(
     state: &AppState,
     topic_id: Uuid,
@@ -18,16 +28,27 @@ pub(super) async fn capture_models(
     let roles = swage_workflow::script_meta(source)
         .map_err(ApiError::validation)?
         .model_roles;
+    let scope = captured
+        .catalogue_scope
+        .get_or_insert(WorkflowCatalogueScope {
+            topic_id,
+            agent_id: None,
+        })
+        .clone();
     if roles.is_empty() && captured.inherited.is_none() {
         return Ok(captured);
     }
-    if captured.inherited.is_some() {
+    let config = scoped_catalogue_config(state, &scope).await?;
+    // The model work naming none runs on, for the family its roles are of.
+    let own_family = if captured.inherited.is_some() {
         let origin = inherited_catalogue_config(state, topic_id, &captured).await?;
         ensure_inherited_model_offered(&origin, &captured).map_err(ApiError::validation)?;
-    }
-    let config = match &captured.catalogue_scope {
-        Some(scope) => scoped_catalogue_config(state, scope).await?,
-        None => catalogue_config(state, topic_id, swage_config::RESERVED_WORKFLOW_AGENT_ID).await?,
+        captured
+            .inherited
+            .as_deref()
+            .and_then(|key| model_family(&origin, key))
+    } else {
+        model_family(&config, &config.models.default)
     };
     for (name, role) in roles {
         let invalid =
@@ -36,7 +57,7 @@ pub(super) async fn capture_models(
         if !condition.is_valid(args) {
             continue;
         }
-        let choice = match role.override_from.as_deref() {
+        let named = match role.override_from.as_deref() {
             Some(pointer) => {
                 if !valid_pointer(pointer) {
                     return Err(invalid(format!(
@@ -55,15 +76,39 @@ pub(super) async fn capture_models(
                             })
                     })
                     .transpose()?
-                    .unwrap_or(&role.default_model)
             }
-            None => &role.default_model,
+            None => None,
+        }
+        .or(role.default_model.as_deref());
+        let key = match named {
+            Some(named) => Some(
+                crate::turn::resolve_requested_turn_model(&config, named)
+                    .map_err(|error| invalid(error.to_string()))?,
+            ),
+            None if role.light_work => {
+                Some(config.models.light_work_key("").to_owned()).filter(|key| !key.is_empty())
+            }
+            None => None,
         };
-        let key = crate::turn::resolve_requested_turn_model(&config, choice)
-            .map_err(|error| invalid(error.to_string()))?;
+        let family = match key.as_deref() {
+            Some(key) => model_family(&config, key),
+            None => own_family,
+        };
+        if let Some(family) = family {
+            captured
+                .role_families
+                .insert(name.clone(), family.to_owned());
+        }
         captured.roles.insert(name, key);
     }
     Ok(captured)
+}
+
+/// The vendor family of the model `key` names in `config`, where its name
+/// says one.
+fn model_family(config: &swage_config::ResolvedConfig, key: &str) -> Option<&'static str> {
+    let entry = config.models.entries.get(key)?;
+    swage_context::working_norms::ModelFamily::from_model_id(&entry.model_id).name()
 }
 
 pub(super) async fn scoped_catalogue_config(

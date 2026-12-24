@@ -12,12 +12,16 @@ repository).
 
 `crates/swage-gateway/src/access_gate.rs` is an axum layer on every `/api/`
 route. It applies only when the bound host is not loopback, and admits a
-request that comes from the gateway's own machine (loopback, or the one
-specific address bound) or presents the token: `Authorization: Bearer`,
+request that comes from the gateway's own machine or presents the token: `Authorization: Bearer`,
 `X-Swage-Token`, the `swage_token` cookie, or `token` in a WebSocket
 upgrade's query. `/api/health`, `/api/access`, `/api/pair` and the device
 link `/api/devices/connect` (authenticated by the device's shared token in
 its hello frame) are ungated; assets outside `/api/` are never gated.
+`AccessGate::is_own_machine` takes a loopback peer as the machine's own, and,
+where the gateway is bound to one specific address, a peer at any address the
+machine holds: source rewriting such as Docker's masquerade rule makes a
+connection to a bridge's own address arrive from another of them. Under a
+wildcard binding only loopback counts.
 
 - The token is `gateway-token` in the data root, created `0600` at startup
   when absent.
@@ -71,6 +75,13 @@ accepts `Sec-Fetch-Site: same-origin` or `Sec-Fetch-Site: none`. If
 `Sec-Fetch-Site` is absent, the authority of `Origin` must match `Host` (or
 the request authority) or `X-Forwarded-Host`. A failed check returns 403.
 
+A route that can change anything therefore takes another method than `GET`.
+A browser sends a `GET` for another site's image or link with no `Origin`,
+and to a plain-HTTP network address with no `Sec-Fetch-Site` either, so the
+check could not refuse one. `Route::effect` in `swage-protocol`'s `routes.rs`
+reads every `GET` as changing nothing; `READS_UNDER_ANOTHER_METHOD` there
+names the routes that only read under `POST`.
+
 - A socket presents this run's page token as `page_token` in its query. The
   token is made at each gateway start, kept in memory (`page_token.rs`), and
   issued at `GET /api/page-token` with no CORS header, so only the gateway's
@@ -86,8 +97,8 @@ the request authority) or `X-Forwarded-Host`. A failed check returns 403.
 A proxy in front of the gateway must pass `Origin`, `Sec-Fetch-Site`, the
 `page_token` query and the header through unchanged. Pairing admission uses
 the socket peer address from `ConnectInfo<SocketAddr>`. A proxy that connects
-from loopback or the gateway's bound address is exempt from pairing on every
-forwarded request. Enforce downstream access at that proxy.
+from loopback, or from any address of the machine when the gateway is bound
+to one, is exempt from pairing on every forwarded request. Enforce downstream access at that proxy.
 
 ## Outbound TLS
 
@@ -2692,7 +2703,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 |---|---|
 | `workflow_run` | Start a workflow by name. |
 | `workflow_list` | List workflows available to the session. |
-| `model_list` | `model_list.rs` — the session's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from `turn::runtime_launch::effort_capability_for_model`). |
+| `model_list` | `model_list.rs` — the model the conversation is on (`conversation_model`) and the calling agent's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from `turn::runtime_launch::effort_capability_for_model`). |
 | `workflow_save` | Save a workflow script for future runs. |
 | `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
 | `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |

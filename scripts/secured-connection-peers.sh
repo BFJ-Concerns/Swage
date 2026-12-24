@@ -344,7 +344,7 @@ for peer in "${peers[@]}"; do
     [[ -v "not_started[$name]" ]] && failed=1
     continue
   fi
-  listing="$(curl -sf "http://127.0.0.1:$gateway_port/api/settings/providers/$name/models" 2>&1)" ||
+  listing="$(curl -sf -X POST "http://127.0.0.1:$gateway_port/api/settings/providers/$name/models/refresh" 2>&1)" ||
     listing="the gateway refused the listing: ${listing:-no answer}"
   if listed "$name" "$listing"; then
     connected="connected, listed $name-model"

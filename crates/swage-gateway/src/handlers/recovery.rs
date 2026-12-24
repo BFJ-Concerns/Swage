@@ -15,16 +15,6 @@ use crate::{
     state::AppState,
 };
 
-/// `GET /api/recovery/export` — export durable operator-managed recovery state.
-pub async fn export_gateway_recovery(
-    State(state): State<AppState>,
-    caller: RouteCaller,
-) -> Result<Json<crate::onboarding::GatewayRecoveryBundle>, ApiError> {
-    Ok(Json(
-        crate::onboarding::export_gateway_recovery_bundle(&state, &caller).await?,
-    ))
-}
-
 /// `POST /api/recovery/exports` — capture a recovery export and answer
 /// with its summary, which names the id it is downloaded by.
 pub async fn capture_gateway_recovery_export(

@@ -279,7 +279,7 @@ pub(super) async fn admit_child_workflow(
             inherited_scope: parent.models.inherited_scope,
             inherited_model: parent.models.inherited_model,
             graph_step: parent.models.graph_step,
-            roles: Default::default(),
+            ..Default::default()
         })
         .unwrap_or_default();
     match super::staffing::capture_models(

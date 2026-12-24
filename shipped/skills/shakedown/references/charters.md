@@ -99,7 +99,30 @@ fails silently — the probing is not skipped visibly, it is never
 conceived. The family's flagship is the per-charter exception — a
 surface that defeated the default tier, or the highest-risk charters —
 with the reason journalled. Text-only tiers never drive: a driver must
-see the product's surfaces. The map's risk tiers cash out here: a
+see the product's surfaces.
+
+The staffing table reaches the carried workflows only through their args,
+because the scripts name no model of their own. Give each by its id or alias
+in `model_list`, whose entries carry the `family` they belong to:
+
+- `driver-wave` takes `driver.model` for the wave, and `model` on a charter
+  that departs from it.
+- `judgement-wave` takes `sweep.model` and `deep.model`, and as
+  `driverFamily` the family that drove, spelled as `model_list` spells it. A
+  low-risk session's combined judge runs on `sweep.model`, so low-risk
+  sessions go in a wave of their own, with a taste-tier model there.
+
+A model left out is the seat's own conversation model, and the wave runs all
+the same: drivers on whatever tier the seat has, judges perhaps on the
+driver's family. So read `staffing` in the judgement result before filing
+anything from it. Each judge's `cross_family` is `true` only where both
+families are known and differ, `false` where they match, and `null` where
+`driverFamily` was not given or the judge's name shows no family. Anything but
+`true` is a second reading, not the cross-family judgement this stage owes.
+Where the catalogue offers only the driver's family, that judgement is
+unavailable (SKILL.md, *Quota Is Observed, Never Assumed*).
+
+The map's risk tiers cash out here: a
 low-risk entry takes one session, one lens set, one oracle, and the
 combined judgement pass; a high-risk entry takes the full lens set,
 duplicate staffing where verdicts are hardest, a wider unflagged

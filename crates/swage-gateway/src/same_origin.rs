@@ -5,8 +5,14 @@
 //! `POST` — to the gateway, and on loopback the gateway asks for no token.
 //! What the browser always adds to such a request is the `Origin` of the
 //! page that made it. So a WebSocket upgrade, or a request that can change
-//! something (any method but `GET`, `HEAD` and `OPTIONS`), that a page on
-//! another site made is refused.
+//! something, that a page on another site made is refused.
+//!
+//! A request that can change something is one with any method but `GET`,
+//! `HEAD` and `OPTIONS`: no route changes anything under those
+//! ([`swage_protocol::client::routes::Route::effect`]), and none may. An
+//! image or a link on another site's page sends a `GET` with no `Origin`,
+//! and over plain HTTP to another machine's name with nothing at all to say
+//! a page sent it, so a change made under `GET` could not be refused here.
 //!
 //! Which site made it, the browser says itself where it sends
 //! `Sec-Fetch-Site`, which no page can set and a proxy passes on unchanged:

@@ -119,7 +119,7 @@ async fn saved_workflow_model_bindings_are_recorded_and_reused_on_resume() {
                 "claude-opus-5-5",
                 vec!["shared".into(), "local:gpt-6.1-sol".into()],
             ),
-            (installed_id, vec!["workflow.judge.claude".to_owned()]),
+            (installed_id, vec!["installed-alias".to_owned()]),
             ("one-run", vec!["requested-alias".to_owned()]),
         ] {
             config.models.entries.insert(
@@ -149,7 +149,7 @@ async fn saved_workflow_model_bindings_are_recorded_and_reused_on_resume() {
             source: r#"
                 export const meta = {
                     modelRoles: {
-                        "installed": {"defaultModel":"workflow.judge.claude"},
+                        "installed": {"defaultModel":"installed-alias"},
                         "shipped": {"defaultModel":"local:gpt-6.1-sol"},
                         "requested": {"defaultModel":"absent", "overrideFrom":"/model"},
                         "optional": {"defaultModel":"absent", "when":{"required":["optional"]}}
@@ -192,7 +192,10 @@ async fn saved_workflow_model_bindings_are_recorded_and_reused_on_resume() {
     let Json(first) = start(first_state).await.expect("start");
     let first = completed(first.id).await.expect("complete");
     let detail = api.detail(first.id).await;
-    assert_eq!(detail.run.models.roles["installed"], "installed-first");
+    assert_eq!(
+        detail.run.models.roles["installed"].as_deref(),
+        Some("installed-first")
+    );
     assert!(
         detail.journal.is_empty()
             || detail.journal.iter().all(|entry| entry.kind
@@ -223,7 +226,10 @@ async fn saved_workflow_model_bindings_are_recorded_and_reused_on_resume() {
         first.args,
         json!({"model":"requested-alias", "workerModels":"caller value"})
     );
-    assert_eq!(first.models.roles["installed"], "installed-first");
+    assert_eq!(
+        first.models.roles["installed"].as_deref(),
+        Some("installed-first")
+    );
     assert!(!first.models.roles.contains_key("optional"));
     assert_eq!(
         first.final_output,
@@ -343,11 +349,17 @@ async fn inline_model_role_metadata_is_checked_before_persisting_a_run() {
             .replace("MODEL_ROLES", key)
             .replace("REVIEW_KEY", "key-general");
         let started = api.start_inline(topic.id, request(&source)).await;
-        assert_eq!(started.models.roles["reviewer"], "key-general");
+        assert_eq!(
+            started.models.roles["reviewer"].as_deref(),
+            Some("key-general")
+        );
         wait_for_terminal(&state, started.id).await;
         let detail = api.detail(started.id).await;
         assert_eq!(detail.run.state, WorkflowRunState::Completed);
-        assert_eq!(detail.run.models.roles["reviewer"], "key-general");
+        assert_eq!(
+            detail.run.models.roles["reviewer"].as_deref(),
+            Some("key-general")
+        );
         assert_eq!(
             detail.run.final_output,
             Some(serde_json::json!("key-general"))
@@ -534,7 +546,7 @@ provider_id = "scoped"
             scope.agent_id.as_deref(),
             Some(calling_session.agent_id.as_str())
         );
-        assert_eq!(run.models.roles["summary"], key);
+        assert_eq!(run.models.roles["summary"].as_deref(), Some(key));
         let expected_wire = match key {
             "reserve:reserve-wire" => "scoped-wire",
             "topic-only" => "topic-only-wire",
@@ -1418,6 +1430,15 @@ async fn a_step_run_for_a_handed_model_works_from_the_catalogue_it_came_from() {
         Some("root")
     );
     assert_eq!(run.models.inherited.as_deref(), Some("own-model"));
+    let wire = crate::workflow::run_projection::run_wire(run.clone())
+        .expect("wire run")
+        .models;
+    assert_eq!(
+        wire.catalogue_agent_id,
+        scope_agent(run.models.catalogue_scope.as_ref())
+    );
+    assert_eq!(wire.inherited_agent_id.as_deref(), Some("root"));
+    assert!(wire.inherited_topic_id.is_some());
     let bodies = bodies.lock().expect("bodies");
     assert_eq!(
         bodies.len(),
@@ -1529,4 +1550,65 @@ async fn a_step_run_for_a_withdrawn_conversation_model_is_refused_by_name() {
         );
         catalogues.assert_nothing_served(&case);
     }
+}
+
+/// A run no conversation started reads the models its script names in its
+/// topic's workflow catalogue, never in the catalogue of the agent a call
+/// is addressed to, and its record says which catalogue that was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_no_conversation_started_reads_its_names_in_the_topics_workflow_catalogue() {
+    use crate::workflow::test_support::{ScriptedRecordingProvider, scripted_text_output};
+    let catalogues = SharedKeyCatalogues::answering().await;
+    // The running provider serves the installation's own entries in process.
+    let running = std::sync::Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(vec![scripted_text_output("done")].into()),
+        requests: std::sync::Mutex::default(),
+    });
+    catalogues.state.replace_runtime(
+        catalogues.state.active_config(),
+        running.clone(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+    );
+    let agent = catalogues.child.agent_id.clone();
+    let url = catalogues.root_url();
+    catalogues.agent_layer(
+        &agent,
+        &format!(
+            "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+             [models.entries.install-default]\nprovider_id = \"own\"\nmodel_id = \"agents-wire\"\n"
+        ),
+    );
+    let api = crate::workflow::test_support::WorkflowTestApi::start(catalogues.state.clone()).await;
+
+    let started = api
+        .start_inline(
+            catalogues.topic_id,
+            swage_protocol::client::workflow::StartInlineWorkflowRunRequest {
+                source: format!(
+                    "return await agent('x', {{agent: {agent:?}, model: 'install-default'}});"
+                ),
+                args: serde_json::Value::Null,
+                budget: None,
+            },
+        )
+        .await;
+    crate::workflow::test_support::wait_for_terminal(&catalogues.state, started.id).await;
+
+    let asked: Vec<_> = running
+        .requests
+        .lock()
+        .expect("requests")
+        .iter()
+        .map(|request| request.model.clone())
+        .collect();
+    assert_eq!(asked, [Some("default-wire".to_owned())]);
+    assert_eq!(
+        crate::workflow::test_support::served_models(&catalogues.root_endpoint),
+        Vec::<String>::new(),
+        "the addressed agent's own entry of that name is not used"
+    );
+    let models = api.detail(started.id).await.run.models;
+    assert_eq!(models.catalogue_topic_id, Some(catalogues.topic_id));
+    assert_eq!(models.catalogue_agent_id, None);
+    assert_eq!(models.inherited_topic_id, None);
 }

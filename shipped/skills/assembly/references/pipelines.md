@@ -192,12 +192,34 @@ is no hold timeout: an unanswered decision parks that unit's run —
 blocking is accepted — and every completed stage survives in the
 journal, so answering late loses nothing.
 
-Tier pins ride the template's `defaults`: builders on the build family's
-flagship tier at low effort (the brief and exemplar have decided the path —
-the tier carries capability, effort is the cost lever), verifiers
-cross-family below their family's top tier at medium (semantic judgement is
-genuinely open). Override per dispatch only with a nameable reason,
-journalled.
+The templates set each stage's effort; the models are yours to name, under
+`models` in the args, at every start. Give each by its id or alias in
+`model_list`, whose entries carry the `family` they belong to; a name the
+catalogue lacks refuses the start.
+
+| Workflow | Roles under `models` |
+|---|---|
+| `build-verify`, `estate-unit` | `builder`, `verifier` |
+| `docs-update` | `writer`, `verifier`, `landing` |
+| `triage-wave` | `proposer` (cheap volume), `reducer` |
+
+Name builders on the build family's flagship tier: they run at low effort (the
+brief and exemplar have decided the path — the tier carries capability, effort
+is the cost lever). Name verifiers cross-family, below their family's top
+tier: they run at medium (semantic judgement is genuinely open). Where the
+catalogue has both, GPT builds and Claude verifies. Depart from that only with
+a nameable reason, journalled.
+
+A role you leave out runs on your own conversation's model (the proposer on
+the Light work model first, where one is chosen), so a pipeline started with
+no `models` has its verifier on the builder's model. The script runs all the
+same: the verdict is then a second reading by a fresh worker, not a
+cross-family one. The run says so in a `[staffing]` line in its journal as it
+starts, before the first hold. A run that reaches its landing returns
+`staffing`: the model and family of each side, with `cross_family`, which is
+`true` only where both families are known and differ. When the catalogue has
+one family, the cross-family property is unavailable and SKILL.md, *Quota Is
+Observed, Never Assumed*, says what to do.
 
 The builder and the verifier are each one **held worker** for the unit's
 life. The builder's session opens on the restatement and carries through
@@ -215,18 +237,19 @@ behaviour surprises you; a fix round's line carries the staleness reading
 it was taken on. The choice is the script's, per stage, never the engine's:
 a stage whose value is independence (the first verification, the triage
 proposers, a blind sweep) re-briefs; a stage whose envelope must differ
-from the worker's (a landing on another family) re-briefs; a later turn
+from the worker's (`docs-update`'s landing, which has a model of its own)
+re-briefs; a later turn
 that profits from what the worker already holds continues.
 
-A pin is only as good as the model actually serving the worker: the run
-record names the model each call resolved to, so confirm a suspect
-worker's serving model there before trusting its output. When a pinned
-GPT tier is genuinely unavailable, the sanctioned fallback is
-`gpt-6.1-sol` at high effort, never the floor tier — a standing
-operator decision (2026-07-10), and a deliberate exception to the effort
-doctrine's `max` exclusion: this is not escalation on the ordinary
-ladder but compensation for a forced tier drop — and the step-down is
-journalled like any other declared degradation.
+A named model is only as good as the one actually serving the worker: the
+run record names the model each call resolved to, so confirm a suspect
+worker's serving model there before trusting its output. When the GPT tier
+you would name is genuinely unavailable, the sanctioned fallback is
+`gpt-6.1-sol`, never the floor tier — a standing operator decision
+(2026-07-10) — and the step-down is journalled like any other declared
+degradation. The decision runs that fallback at high effort, as compensation
+for a forced tier drop and not as escalation; the templates take no effort
+from the args, so that half applies where you set the effort yourself.
 
 ## estate-unit.js — end-to-end estate work
 
@@ -269,12 +292,15 @@ stage is a single worker, so brief a writer-sized slice of the landed
 work; an obligation grown past that splits into several units discharged
 through the run (SKILL.md, *Documentation Rides the Run*). The same
 hold protocol as build-verify, with the writer and
-verifier families swapped: the writer runs on the Claude family, pinned
-to
-`claude-opus-5-5` — an operator-settled prose pick (standing decision
-2026-08-13); change it only on the user's word, never as a modernisation
-sweep — and verification crosses to the GPT family, below its top tier as
-verifiers always are. Landing differs from build-verify: the unit lands by
+verifier families swapped: the writer runs on the Claude family, and
+verification crosses to the GPT family, below its top tier as verifiers
+always are. The writer is `claude-opus-5-5`, an operator-settled prose pick
+(standing decision 2026-08-13): pass the `model_list` entry that serves it as
+`models.writer` on every start, and change the pick only on the user's word,
+never as a modernisation sweep. Where the catalogue does not offer it, name
+the nearest Claude tier it has and journal the substitution. The landing is a
+mechanical merge: give `models.landing` the verifier's model. It differs from
+build-verify's: the unit lands by
 direct merge under either merge policy — into main under direct-merge,
 into the integration branch under PR mode — never as a PR
 (references/landing.md, *Docs Units Land Direct*).

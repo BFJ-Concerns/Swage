@@ -355,12 +355,11 @@ async fn run_admitted(
         crate::access_gate::AccessGate::for_binding(&state.config_root, &config.server.host)
             .map_err(|error| format!("Failed to read or create the gateway token: {error}"))?,
     );
-    state.gateway_port = Some(
-        listener
-            .local_addr()
-            .map_err(|error| format!("Failed to read the port the gateway is bound to: {error}"))?
-            .port(),
-    );
+    let gateway_port = listener
+        .local_addr()
+        .map_err(|error| format!("Failed to read the port the gateway is bound to: {error}"))?
+        .port();
+    state.serve_on_port(gateway_port);
     // Whether this machine can run the sandbox, found once, before any turn
     // reads it; the trail gains a record when the finding differs from the
     // last one recorded.

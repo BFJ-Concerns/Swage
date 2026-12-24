@@ -176,7 +176,7 @@ parameters and body schema and runs nothing.
 | `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model`, `get_conversation_effort`, `set_conversation_effort` | Conversations as the sidebar and the conversation view change them. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, by its catalogue key or an alias. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). `PUT /api/conversations/{id}/effort` sets any conversation's effort through `conversation_effort::set`, recorded as `session_effort` against the calling session; `session_effort` stays the calling session's own. Sending and reply controls are `conversation_turn`'s. No tool switches a session's preset (`THE_PERSONS_ALONE`, `tool/resource/catalogue.rs`). |
 | `secret` (not in the bundle; outside `*`) | Route-made (`tool/resource/secret.rs`): `list_secrets`, `get_secret`, `create_secret`, `generate_secret`, `rotate_secret`, `revoke_secret`, `restore_secret`, `validate_secret` | The secrets API. Handlers build `SecretManager::made_for(caller.config_change())`, so each management event (`created`, `generated`, `rotated`, `revoked`, `restored`) carries the calling session and `source`. For an agent, `create_secret` takes only `backend_kind` `managed` with `owner_kind` `agent` (`secret::AGENT_OWNER`), and `rotate_secret` only a managed secret and no `external_reference`: an `env` or `file` secret reads what the gateway's process can read, which the agent could then hand on. A value written by anyone but an agent makes an agent-owned secret `operator`-owned (`secret::PERSON_OWNER`, set by `SecretManager::rotate_secret` through `SecretStore::update_secret_value`), so `an_agent_may_hand_on` no longer grants it. No reading returns a value. `create_secret`, `generate_secret` and `rotate_secret` answer a `revealed_value`, but it reaches the model masked, as every registered secret value is in a tool result (`Agent::scan_output`), so a generated value is shown to no one and is used by `id` or `secret://` reference. |
 | `remembered_answer` (not in the bundle) | Route-made (`tool/resource/remembered_answer.rs`): `list_remembered_answers`, `list_topic_remembered_answers`, `forget_remembered_answer` | Settings → Security's remembered answers. `forget_answer` records `answer_forgotten` with `source` and the forgetting agent, its session and turn (`agent_id`, `agent_session_id`, `agent_turn_id`), beside the answer's own `session_id`. |
-| `recovery_export` (not in the bundle) | Route-made (`tool/resource/recovery_export.rs`): `list_recovery_exports`, `create_recovery_export` | `POST /api/recovery/exports` captures an export and answers `RecoveryExportSummary` alone (`onboarding::capture_gateway_recovery_export`); Settings → Recovery's **Export now** calls it too. The export carries the value of every `managed` secret, and an `env` or `file` secret by its reference alone, so `GET /api/recovery/exports/{id}`, the one-shot `GET /api/recovery/export` and `POST /api/recovery/import` are in no manifest and no agent's reach. |
+| `recovery_export` (not in the bundle) | Route-made (`tool/resource/recovery_export.rs`): `list_recovery_exports`, `create_recovery_export` | `POST /api/recovery/exports` captures an export and answers `RecoveryExportSummary` alone (`onboarding::capture_gateway_recovery_export`); Settings → Recovery's **Export now** calls it too. The export carries the value of every `managed` secret, and an `env` or `file` secret by its reference alone, so `GET /api/recovery/exports/{id}` and `POST /api/recovery/import` are in no manifest and no agent's reach. |
 | `conversation_turn` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/conversation_turn.rs`): `submit_turn`, `get_turn`, `list_reply_controls`, `invoke_offered_reply_control`, `invoke_reply_control`: see [Acting in another conversation](#acting-in-another-conversation) | `POST /api/turns` and the reply-control routes, in a conversation outside the calling agent's own work, or one the agent opened |
 | `pending_question` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/pending_question.rs`): `list_pending_questions`, `answer_pending_question` | `GET /api/approvals` and `POST /api/approvals/{id}` as Activity's *Waiting on you* calls them. `decide_approval` refuses the caller's own work; listing includes it. The caller's own work includes a conversation the caller opened, whose session metadata keeps the work it was opened in (`work_behind::METADATA_KEY`). Each session an agent or a run starts keeps the lineage it was started in (`session_lineage::STARTED_IN`), so deleting a session on the way changes nothing. A lineage that leads to a deleted session and was kept by none counts as the caller's own. At any offered scope, a remembered answer keeps the caller's whole lineage in `RememberedAnswer::leaves_out` (`stand_in::work_left_out`), which `SessionAnswers::load` honours, so it never answers the agent's own later questions; Settings' remembered-answer list names the agent's session it leaves out. It records `agent_stood_in` with `approval`, the question's id and `leaves_out`, in the asking session's trail for `once` and `session`; an answer remembered for a topic or everywhere outlasts that session, so its event is filed under no session and names it as `asking_session_id`. `offered` is narrowest first, and an allowing answer without `scope` is taken as `once`, which a site's or an unsandboxed-run question does not offer. An agent's allowing answer to an `unrestricted` question is refused with 409 (`permission_preset::refuse_agents_switch`), since it would switch that session's preset; a refusing one is taken. |
 | `surface` (not in the bundle) | Route-made (`tool/resource/surface.rs`): `list_surfaces`, `get_surface`, `create_surface`, `rename_surface`, `write_surface_module`, `delete_surface_module`, `move_surface_module`, `create_surface_annotation`, `update_surface_annotation`, `delete_surface_annotation`, `resolve_surface_annotation`, `save_surface_to_library`, `list_library`, `get_library_entry`, `delete_library_entry` | Any session's surfaces and the library as the surface panel and the library change them. The handlers take the author from `RouteCaller::author`: `user` for a person, the calling agent's id for an agent, so a note an agent leaves or edits is the agent's. `surface_read`, `surface_write` and `surface_library` stay the calling session's own surface tools. |
@@ -191,9 +191,9 @@ parameters and body schema and runs nothing.
 only read, are observations (`Tool::effect` returns `Observe`): with the tool
 granted they run in a `read_only` session, where every other action is
 refused. An operation only reads where its route is a `GET`, but for `topic`'s
-`list_directories` and `settings`' `discover_provider_models`, which saves the
-listing it reads; `settings`' `describe_provider_capabilities`, a `POST`, only
-reads too.
+`list_directories`; `settings`' `describe_provider_capabilities`, a `POST`,
+only reads too. `settings`' `discover_provider_models` is a `POST`, since it
+saves the listing it reads.
 
 On `model_provider`, `session_effort`, `security_settings` and
 `plugin_settings`, the arguments the tool's `IGNORED` table names for the
@@ -675,9 +675,17 @@ plugin and nested Python dispatchers:
   next observation. A frame's document requests are held and decided the
   same way while a `browser_act` call runs, and go on undecided otherwise.
   `watch_sites` hears those of frames in the page's own process and
-  `watch_moved_frames`, on the browser's own DevTools session, those of a
+  `watch_browser`, on the browser's own DevTools session, those of a
   frame Chromium has moved to another process, as it does one that loaded
-  from another site; a frame nested inside such a frame is not held. A
+  from another site; the site of a frame nested inside such a frame is not
+  decided. The gateway's own port on any address of this machine is refused
+  before any of this and whatever `allow_hosts` says
+  (`browser/own_address.rs`): `Hop::decide` refuses a page's document,
+  `WatchedPage::refuses` a frame's whether or not a call runs, and
+  `watch_browser`, which also holds every kind of request to that port, a
+  script's or image's, a nested frame's and a popup's. A name that cannot be
+  looked up is refused at that port. DevTools holds no WebSocket handshake, so
+  one reaches the gateway and meets the same-origin check. A
   refused frame fails the call where it belongs to the document the call
   acted on, as when a form is posted into it. Where it belongs to a page the
   call opened (`in_newer_document`), the call succeeds and the refusal is a
@@ -1871,12 +1879,16 @@ repository).
 
 `crates/swage-gateway/src/access_gate.rs` is an axum layer on every `/api/`
 route. It applies only when the bound host is not loopback, and admits a
-request that comes from the gateway's own machine (loopback, or the one
-specific address bound) or presents the token: `Authorization: Bearer`,
+request that comes from the gateway's own machine or presents the token: `Authorization: Bearer`,
 `X-Swage-Token`, the `swage_token` cookie, or `token` in a WebSocket
 upgrade's query. `/api/health`, `/api/access`, `/api/pair` and the device
 link `/api/devices/connect` (authenticated by the device's shared token in
 its hello frame) are ungated; assets outside `/api/` are never gated.
+`AccessGate::is_own_machine` takes a loopback peer as the machine's own, and,
+where the gateway is bound to one specific address, a peer at any address the
+machine holds: source rewriting such as Docker's masquerade rule makes a
+connection to a bridge's own address arrive from another of them. Under a
+wildcard binding only loopback counts.
 
 - The token is `gateway-token` in the data root, created `0600` at startup
   when absent.
@@ -1930,6 +1942,13 @@ accepts `Sec-Fetch-Site: same-origin` or `Sec-Fetch-Site: none`. If
 `Sec-Fetch-Site` is absent, the authority of `Origin` must match `Host` (or
 the request authority) or `X-Forwarded-Host`. A failed check returns 403.
 
+A route that can change anything therefore takes another method than `GET`.
+A browser sends a `GET` for another site's image or link with no `Origin`,
+and to a plain-HTTP network address with no `Sec-Fetch-Site` either, so the
+check could not refuse one. `Route::effect` in `swage-protocol`'s `routes.rs`
+reads every `GET` as changing nothing; `READS_UNDER_ANOTHER_METHOD` there
+names the routes that only read under `POST`.
+
 - A socket presents this run's page token as `page_token` in its query. The
   token is made at each gateway start, kept in memory (`page_token.rs`), and
   issued at `GET /api/page-token` with no CORS header, so only the gateway's
@@ -1945,8 +1964,8 @@ the request authority) or `X-Forwarded-Host`. A failed check returns 403.
 A proxy in front of the gateway must pass `Origin`, `Sec-Fetch-Site`, the
 `page_token` query and the header through unchanged. Pairing admission uses
 the socket peer address from `ConnectInfo<SocketAddr>`. A proxy that connects
-from loopback or the gateway's bound address is exempt from pairing on every
-forwarded request. Enforce downstream access at that proxy.
+from loopback, or from any address of the machine when the gateway is bound
+to one, is exempt from pairing on every forwarded request. Enforce downstream access at that proxy.
 
 ## Outbound TLS
 
@@ -4551,7 +4570,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 |---|---|
 | `workflow_run` | Start a workflow by name. |
 | `workflow_list` | List workflows available to the session. |
-| `model_list` | `model_list.rs` — the session's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from `turn::runtime_launch::effort_capability_for_model`). |
+| `model_list` | `model_list.rs` — the model the conversation is on (`conversation_model`) and the calling agent's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from `turn::runtime_launch::effort_capability_for_model`). |
 | `workflow_save` | Save a workflow script for future runs. |
 | `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
 | `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |
@@ -5539,20 +5558,26 @@ the caged runtime.
 ### Worker model roles
 
 `meta.modelRoles` maps a role name to a `ModelRole` (`swage-workflow/src/model_role.rs`, unknown
-fields refused): `defaultModel` (required; Settings catalogue key or unique
-alias), `overrideFrom` (optional RFC 6901 JSON Pointer into the original
-arguments) and `when` (optional JSON Schema matched against the original
-arguments; omitted means every run).
+fields refused), every field optional: `defaultModel` (Settings catalogue
+key or unique alias), `lightWork` (the role takes the Light work model),
+`overrideFrom` (RFC 6901 JSON Pointer into the original arguments) and `when`
+(JSON Schema matched against the original arguments; omitted means every
+run). Shipped workflows give no `defaultModel`, since no name is in every
+catalogue; `workflow/scripts/shipped_start_tests.rs` starts each of them.
 
 Before the script runs, `capture_models` (`workflow/staffing.rs`) skips each
 role whose `when` does not match, takes the value at `overrideFrom` when
 present (it must be a non-blank string, or the start is refused) and
 `defaultModel` otherwise, and resolves it against the catalogue
 (`resolve_requested_turn_model`; catalogue keys before unique aliases). A
-role that does not resolve refuses the start with
-"model role '<name>': <reason>". Resolved keys are stored in the run's
-`models.roles`, apart from the arguments, and reused on resume; each child
-run captures its own roles.
+named model that does not resolve refuses the start with
+"model role '<name>': <reason>". Where neither names one, a `lightWork` role
+takes the run catalogue's Light work model if it offers one, and any other
+role takes none, so its work runs where a call naming no model does.
+Resolved keys are stored in the run's `models.roles` (`null` for a role with
+none), and the vendor family of the model each role runs on, where its name
+shows one, in `models.role_families`; both stand apart from the arguments and
+are reused on resume. Each child run captures its own roles.
 
 A run a conversation starts (`workflow_run`, through `conversation_run_models`
 in `workflow/launcher.rs`) and a saved graph workflow run for a
@@ -5584,7 +5609,9 @@ conversation's turn take their models by two rules:
   run waits. A step run whose turn model is not the conversation's model
   takes the turn's model from the conversation's own catalogue.
 
-A run no conversation started keeps its topic's catalogue and the Default. A
+A run no conversation started reads the models it names in its topic's
+workflow catalogue (`models.catalogue_scope` with no agent), whichever agent a
+call is addressed to, and work naming none runs on that catalogue's Default. A
 new call, or held worker opening, settles its model in `choose_worker_model`
 (`workflow/agent_call.rs`), which records who chose it (`WorkerModelChoice`)
 where the choice is made; the choice names the catalogue the model is read in
@@ -5606,17 +5633,21 @@ key is switched off, gone, or names another model, a continued turn is refused
 by the model's name, and so is work the worker delegates that would run on
 that model. Delegated work whose task or agent names a model, or that is
 marked light where a Light work model is chosen, runs on that model and is not
-refused. A delegation is refused with "No model is offered for …" first where
-every model of the target agent's catalogue is switched off
-(`ensure_any_model_offered`, `turn/delegation.rs`). A worker on its fallback
-records the fallback's scope and model while that turn runs.
+refused. A delegation that would run on a model from the target agent's own
+catalogue is refused with "No model is offered for …" first where every model
+of that catalogue is switched off (`ensure_any_model_offered`,
+`turn/delegation.rs`). A worker on its fallback records the fallback's scope and model while that turn runs.
 
-`workerModel(role)` returns a captured key and is defined before the
-defaults header is evaluated, so the header may call it. A name that is not
-a string or not captured throws `InvalidAgentOptionError`
-("no configured worker model for '<name>' at run start"). The bindings are
-read as `run.models` in the run detail response and as `metadata.models` in
-the `workflow_run` start event.
+`workerModel(role)` returns a captured key, or `null` for a role with none,
+which on a call also overrides a model the defaults header gives.
+`workerFamily(role)` returns the captured family or `null`. Both are defined
+before the defaults header is evaluated, so the header may call them. A name
+that is not a string or not captured throws `InvalidAgentOptionError`
+("no model role '<name>' applied when this run started"). The bindings are
+read as `run.models` in the run detail response, where the two scopes are
+`catalogue_topic_id`, `catalogue_agent_id`, `inherited_topic_id` and
+`inherited_agent_id`, and as `metadata.models` in the `workflow_run` start
+event.
 
 ### Defaults header
 
@@ -5640,7 +5671,7 @@ override, but `undefined` at the call site falls back to the default.
 | `postEvent(kind, payload?)` | `Promise<Value>` | Appends to the run's durable pending-event queue and resolves to the stored event `{ seq, kind, payload, source }`. `kind` is any namespaced name — two or more non-empty segments joined by `.`, `:` or `/`, each made of ASCII letters, digits, `_` and `-` (`worker.report`, `decision.needed`); a bare word such as `escalation` is refused with `RunEventError`, and so is `worker-report`, which is one segment. |
 | `awaitEvent({ kinds })` | `Promise<Value>` | Parks the run until an undelivered event whose `kind` is in `kinds` (each namespaced) arrives, and resolves to the earliest such event in the same `{ seq, kind, payload, source }` shape, marking it delivered. Replay returns the recorded event. |
 | `hold({ content, verdicts })` | `Promise<{ verdict }>` | Parks the run on a decision: `content` is the question, `verdicts` the accepted answers (at least two distinct strings, or the raise is refused). Resolves with the chosen verdict once the hold is answered; see [Decision holds](#decision-holds). |
-| `gate(options?)` | `Promise<Value>` | Wake-gate evaluation. Options: `criteria` (string), `model` (optional override). `gate()` with no argument, or without `criteria`, is accepted and sends an empty string as the criteria, so the model judges the events against nothing stated; give `criteria` for a meaningful verdict. |
+| `gate(options?)` | `Promise<Value>` | Wake-gate evaluation. Options: `criteria` (string, required), `model` (optional override). A gate with no `criteria`, or blank ones, throws `RunEventError` and journals nothing; one already in a run's journal replays. |
 | `deliverEvents(upToSeq)` | `Promise<Value>` | Stamps pending events as delivered up to a sequence number. |
 | `parallel(thunks)` | `Promise<Array>` | `Promise.all` with per-thunk worker-failure swallowing (a failed worker collapses its slot to `null`). A pre-spawn author error propagates and fails the run. |
 | `pipeline(items, ...stages)` | `Promise<Array>` | Per-item stage chain; a failed worker collapses that item to `null` at the failing stage. A pre-spawn author error propagates and fails the run. |
@@ -5668,7 +5699,7 @@ with `String()`, so `tools: [42]` requests the name `"42"`. A non-array
 | `task` | string | none | Task definition; refused on a continued `session` (select it when the worker is created). |
 | `tools` | array of tool names | the worker's grants | Call-scoped allow-list, intersected with the dispatching context's and agent's grants: it narrows, never widens. |
 | `skills` | array of skill names | none | Skills resolved before the child starts; they add context, not tool authority. |
-| `model` | catalogue id or alias | the task's or agent's own model, else the Light work model where the agent is marked light and one is chosen, else the starting conversation's model, else (no conversation) the Default | Model to run on. |
+| `model` | catalogue id or alias | the task's or agent's own model, else the Light work model where the agent is marked light and one is chosen, else the starting conversation's model, else (no conversation) the Default of the topic's workflow catalogue | Model to run on. |
 | `fallbackModel` | catalogue id or alias | none | Used only when `model` cannot begin the call. |
 | `effort` | `off` `minimal` `low` `medium` `high` `xhigh` `max` | the continued session's recorded effort, else the model's default | Requested effort, mapped to what the model serves. |
 | `minEffort` | an effort level | none | The call is refused before spawning if the model would serve it below this. |
@@ -5726,18 +5757,18 @@ reasoning off; requested of a model that cannot, it clamps to the model's
 lowest level.
 
 A script's author reads the catalogue with the `model_list` tool
-(`crates/swage-gateway/src/tool/model_list.rs`). It returns each model's `id`,
-provider `model` name, `aliases` where it has any and vendor `family`
-(`claude`, `gpt` or `gemini`) where the name matches one, with
-`effort_levels`, the levels the model serves as asked, lowest first and
-including `off` where the model can switch reasoning off. Its `default`, left
-out where the catalogue does not offer it, is the scope's configured Default:
-the id a call that opens a new worker and gives no `model`, `agent` or `task`,
-in itself or in the `defaults` header, runs on in a run no conversation
-started. In a run a conversation started, such a call runs on that
-conversation's model. A call that continues a worker with `session` keeps that
-worker's model. The ids it lists are the ones `model` and `fallbackModel`
-accept.
+(`crates/swage-gateway/src/tool/model_list.rs`), which reads the calling
+agent's own catalogue. It returns each model's `id`, provider `model` name,
+`aliases` where it has any and vendor `family` (`claude`, `gpt` or `gemini`)
+where the name matches one, with `effort_levels`, the levels the model serves
+as asked, lowest first and
+including `off` where the model can switch reasoning off. Its
+`conversation_model`, left out where that model is no longer offered, is the
+model the calling conversation is on: the id a call that opens a new worker and
+gives no `model`, `agent` or `task`, in itself or in the `defaults` header, runs
+on in a run that conversation starts. A call that continues a worker with
+`session` keeps that worker's model. The ids it lists are the ones `model` and
+`fallbackModel` accept.
 
 ### Structured output extraction
 
