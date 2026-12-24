@@ -46,6 +46,9 @@
   let recorded = $state<Record<string, { state: "reading" } | { state: "failed" } | { state: "read"; text: string }>>({});
   // Counts the reads asked for, so an answer to an earlier one is dropped.
   let asked = 0;
+  // Whether the page of older calls after `nextCursor` is being read: a
+  // second read of it would add the same calls twice.
+  let readingOlder = $state(false);
 
   const sessionsById = $derived(new Map(sessions.map((session) => [session.id, session])));
 
@@ -61,6 +64,7 @@
     sessionField = next ?? "";
     errorMessage = null;
     loaded = false;
+    readingOlder = false;
     recorded = {};
     try {
       const page = await fetchModelCalls({ sessionId: next ?? undefined, limit: PAGE });
@@ -84,9 +88,10 @@
   }
 
   async function showOlder(): Promise<void> {
-    if (!nextCursor) return;
+    if (!nextCursor || readingOlder) return;
     const request = asked;
     errorMessage = null;
+    readingOlder = true;
     try {
       const page = await fetchModelCalls({ sessionId: scope ?? undefined, before: nextCursor, limit: PAGE });
       if (request !== asked) return;
@@ -97,6 +102,8 @@
     } catch (error) {
       if (request !== asked) return;
       errorMessage = failureWords(error);
+    } finally {
+      if (request === asked) readingOlder = false;
     }
   }
 
@@ -278,7 +285,7 @@
         </table>
       </div>
       {#if nextCursor}
-        <button type="button" class="btn small older" onclick={() => void showOlder()}>Show older calls</button>
+        <button type="button" class="btn small older" disabled={readingOlder} onclick={() => void showOlder()}>Show older calls</button>
       {/if}
     {/if}
   {/if}

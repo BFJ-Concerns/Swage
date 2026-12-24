@@ -161,6 +161,29 @@ describe("ModelCalls", () => {
     expect(buttonNamed("Show older calls")).toBeUndefined();
   });
 
+  it("reads a page of older calls once, however often it is asked for meanwhile", async () => {
+    const cursor = { ended_at: "2026-12-24T10:00:00Z", id: "call-1" };
+    let answer: (older: ReturnType<typeof page>) => void = () => {};
+    vi.mocked(fetchModelCalls)
+      .mockResolvedValueOnce(page({ next_cursor: cursor }))
+      .mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    component = mount(ModelCalls, { target: document.body, props: { sessionId: SESSION } });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    const older = buttonNamed("Show older calls")!;
+    older.click();
+    flushSync();
+    expect(older.disabled).toBe(true);
+    older.click();
+    // A press that reaches the page anyway, as one made before it redrew does.
+    older.disabled = false;
+    older.click();
+    answer(page({ calls: [call({ id: "call-0" })] }));
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+
+    expect(fetchModelCalls).toHaveBeenCalledTimes(2);
+  });
+
   it("opens everything recorded for a call, and closes it again", async () => {
     vi.mocked(fetchModelCalls).mockResolvedValue(page());
     vi.mocked(fetchAuditEvents).mockResolvedValue({ events: [{
