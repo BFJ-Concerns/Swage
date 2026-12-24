@@ -21,18 +21,22 @@ async fn orientation_environment_carries_every_readable_workspace_from_resolved_
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
     let session = storage.create_session(new_session(topic.id)).await.unwrap();
-    for (path, trusted, permissions, is_default) in [
-        ("/projects/source", true, vec!["read", "write"], true),
-        ("/references/pack", true, vec!["read"], false),
-        ("/references/other", true, vec!["read"], false),
-        ("/private/untrusted", false, vec!["read"], false),
-        ("/write-only", true, vec!["write"], false),
+    let folders = tempfile::tempdir().unwrap();
+    let at = |name: &str| folders.path().join(name).to_string_lossy().into_owned();
+    for (name, trusted, permissions, is_default) in [
+        ("source", true, vec!["read", "write"], true),
+        ("pack", true, vec!["read"], false),
+        ("other", true, vec!["read"], false),
+        ("untrusted", false, vec!["read"], false),
+        ("write-only", true, vec!["write"], false),
     ] {
+        let path = at(name);
+        std::fs::create_dir(&path).unwrap();
         let attachment = storage
             .create_workspace_attachment(NewWorkspaceAttachment {
                 topic_id: topic.id,
-                label: path.into(),
-                path: path.into(),
+                label: name.into(),
+                path,
                 permissions: permissions.into_iter().map(str::to_string).collect(),
                 is_trusted: trusted,
             })
@@ -52,7 +56,7 @@ async fn orientation_environment_carries_every_readable_workspace_from_resolved_
     )
     .await;
     let tool_root = ResolvedToolRoot {
-        path: "/projects/source".into(),
+        path: at("source").into(),
         source: ToolRootSource::AttachedWorkspace,
     };
     let environment = build_session_environment(&topic, &tool_root, &session, &policy);
@@ -65,20 +69,20 @@ async fn orientation_environment_carries_every_readable_workspace_from_resolved_
     assert_eq!(
         actual,
         vec![
-            ("/projects/source", true),
-            ("/references/other", false),
-            ("/references/pack", false)
+            (at("other").as_str(), false),
+            (at("pack").as_str(), false),
+            (at("source").as_str(), true),
         ],
         "an attachment the operator has not trusted is not listed"
     );
     let mut placed_session = session.clone();
     placed_session.metadata = Some(serde_json::json!({ "worker_placement_can_write": false }));
-    let placement = ResolvedToolRoot::worker_placement("/projects/source".into());
+    let placement = ResolvedToolRoot::worker_placement(at("source").into());
     let placed = build_session_environment(&topic, &placement, &placed_session, &policy);
     assert_eq!(
         placed.workspaces,
         vec![swage_context::orientation::ReadableWorkspace {
-            path: "/projects/source".into(),
+            path: at("source"),
             can_write: false,
         }],
         "a placed worker must not advertise sibling topic workspaces"
