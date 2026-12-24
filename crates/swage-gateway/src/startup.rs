@@ -5021,12 +5021,13 @@ mod tests {
         );
     }
 
-    /// Every tool the orientation's preferences name is a tool of this
-    /// gateway — registered by the built-in dispatcher, or a built-in name a
-    /// host registers when its runtime is present — so a renamed tool fails
-    /// here rather than silently losing its sentence.
+    /// Every tool the orientation's preferences and its missing-workspace
+    /// guidance name is a tool of this gateway — registered by the built-in
+    /// dispatcher, or a built-in name a host registers when its runtime is
+    /// present — so a renamed tool fails here rather than silently losing its
+    /// sentence.
     #[tokio::test]
-    async fn orientation_preferences_name_only_the_gateways_tools() {
+    async fn orientation_guidance_names_only_the_gateways_tools() {
         let storage =
             Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
         let dispatcher = build_tool_dispatcher(
@@ -5035,7 +5036,9 @@ mod tests {
         );
         let registry = dispatcher.registry();
 
-        for tool in swage_context::orientation::tools_named_in_preferences() {
+        for tool in swage_context::orientation::tools_named_in_preferences()
+            .chain([swage_context::orientation::WORKSPACE_RELINK_TOOL])
+        {
             assert!(
                 registry.get(tool).is_some() || registry.is_protected(tool),
                 "the orientation names `{tool}`, which is no tool of this gateway",
@@ -5085,6 +5088,7 @@ mod tests {
         let text = swage_context::orientation::OrientationElement::new(
             swage_context::orientation::SessionEnvironment {
                 workspaces: vec![],
+                missing_workspaces: vec![],
                 topic_name: String::new(),
                 topic_description: String::new(),
                 tool_root: swage_context::orientation::ToolRoot::ManagedScratch(

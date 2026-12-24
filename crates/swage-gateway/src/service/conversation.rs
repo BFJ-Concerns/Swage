@@ -1286,7 +1286,7 @@ impl ConversationService {
             .list_workspace_attachments_by_topic(topic_id)
             .await?
             .into_iter()
-            .find(|workspace| workspace.is_default && !workspace.is_missing)
+            .find(|workspace| workspace.is_default)
             .map(|workspace| workspace.id))
     }
 }
