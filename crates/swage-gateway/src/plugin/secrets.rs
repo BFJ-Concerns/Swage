@@ -15,7 +15,7 @@ use super::{
     invocation::{EffectError, InvocationCall, InvocationEffect, InvocationLifetime},
 };
 use crate::config_change::ConfigChangeCaller;
-use crate::secret::SecretManager;
+use crate::secret::{AGENT_OWNER, SecretManager};
 
 impl PluginService {
     pub(super) async fn with_secret_grants(
@@ -32,9 +32,10 @@ impl PluginService {
     }
 
     /// Grant or revoke one declared secret, recorded as `caller`'s change.
-    /// An agent grants only a secret whose value it already had
-    /// ([`crate::secret::an_agent_may_hand_on`]): a plugin's code reads what
-    /// it is granted, and an agent may install the plugin it grants to.
+    /// An agent grants only a managed secret of an agent's
+    /// ([`AGENT_OWNER`]), which the store checks as it writes the grant: a
+    /// plugin's code reads what it is granted, and an agent may install the
+    /// plugin it grants to.
     pub(crate) async fn set_secret_binding(
         &self,
         plugin_name: &str,
@@ -49,25 +50,6 @@ impl PluginService {
             } => (revision, name, Some(secret_id)),
             SetPluginSecretBinding::Revoke { revision, name } => (revision, name, None),
         };
-        if let Some(secret_id) = secret_id
-            && caller.made_by_an_agent()
-        {
-            let held_from_agents = self
-                .storage
-                .get_secret(secret_id)
-                .await?
-                .is_none_or(|secret| !crate::secret::an_agent_may_hand_on(&secret));
-            if held_from_agents {
-                return Err(PluginServiceError::Refused(format!(
-                    "`secret_id` names no stored secret, or one an agent may not grant. An \
-                     agent grants a plugin only a managed secret owned by \"{}\", which is one \
-                     an agent stored, until the person gives it a value themselves: from then \
-                     it is theirs. Any other secret is the person's to grant on the Plugins \
-                     page.",
-                    crate::secret::AGENT_OWNER
-                )));
-            }
-        }
         let _installing = self.install_lock.lock().await;
         let stale = || {
             PluginServiceError::Stale(
@@ -100,7 +82,6 @@ impl PluginService {
                 ));
             }
         }
-        let (source, session_id) = caller.audit_fields();
         let declaration = PluginSecretDeclaration {
             plugin_name: plugin_name.into(),
             revision,
@@ -108,7 +89,7 @@ impl PluginService {
         };
         match self
             .storage
-            .set_plugin_secret_grant(&declaration, secret_id, source, session_id)
+            .set_plugin_secret_grant(&declaration, secret_id, caller.secret_change_maker())
             .await?
         {
             PluginSecretGrantChange::Applied => {
@@ -121,6 +102,15 @@ impl PluginService {
                 self.with_secret_grants(summary).await
             }
             PluginSecretGrantChange::StaleRevision => Err(stale()),
+            PluginSecretGrantChange::NotAnAgentsSecret => {
+                Err(PluginServiceError::Refused(format!(
+                    "`secret_id` names no stored secret, or one an agent may not grant. An \
+                     agent grants a plugin only a managed secret owned by \"{AGENT_OWNER}\", \
+                     which is one an agent stored, until the person gives it a value \
+                     themselves: from then it is theirs. Any other secret is the person's to \
+                     grant on the Plugins page."
+                )))
+            }
             PluginSecretGrantChange::UnavailableSecret => Err(PluginServiceError::Refused(
                 "Choose an active secret scoped to this plugin or to the installation.".into(),
             )),

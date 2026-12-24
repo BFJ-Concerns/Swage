@@ -508,8 +508,10 @@ async fn an_agent_changes_how_the_persons_browsers_draw_swage() {
 async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
     let _key = crate::secret::tests::with_secret_env().await;
     let (state, session_id, _home) = configured_state().await;
+    let context = context(&state, session_id);
     let stored = state
         .secret_manager
+        .made_for(crate::config_change::ConfigChangeCaller::from_tool("secret", &context).unwrap())
         .create_secret(crate::secret::CreateSecretRequest {
             name: "agents-provider-key".into(),
             material_kind: "provider_key".into(),
@@ -535,19 +537,39 @@ async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
     .await
     .expect("the person makes it the provider's key");
 
+    let refused = resource_tool("settings")
+        .execute(
+            json!({"operation": "change_settings", "body": {"change": {
+                "providers": {"local": {"api_key": "  ", "display_name": "Renamed"}},
+            }}}),
+            &context,
+        )
+        .await
+        .expect_err("a blank key would replace the working one");
+    assert!(
+        refused.to_string().contains("must not be empty"),
+        "{refused}"
+    );
+    assert_ne!(
+        state.active_config().providers.entries["local"]
+            .display_name
+            .as_deref(),
+        Some("Renamed"),
+        "nothing of a refused change is saved"
+    );
+
     resource_tool("settings")
         .execute(
             json!({"operation": "change_settings", "body": {"change": {
                 "providers": {"local": {"api_key": "the agent's next key"}},
             }}}),
-            &context(&state, session_id),
+            &context,
         )
         .await
         .expect("the agent replaces the provider's key");
 
     let replaced = state.storage.get_secret(stored.id).await.unwrap().unwrap();
     assert_eq!(replaced.owner_kind, crate::secret::AGENT_OWNER);
-    assert!(crate::secret::an_agent_may_hand_on(&replaced));
     let rotations: Vec<_> = state
         .storage
         .list_audit_events()

@@ -26,7 +26,7 @@ use uuid::Uuid;
 use swage_core::{GatewayError, StorageError};
 use swage_storage::{
     NewAuditEvent, NewSecretRecord, SecretRecord, managed_secret_encryption_diagnostics,
-    store::Storage,
+    model::SecretRotation, store::Storage,
 };
 
 use swage_protocol::hosting::MAX_GENERATED_SECRET_LENGTH;
@@ -79,15 +79,7 @@ pub struct SecretManager {
     caller: HeldConfigChangeCaller,
 }
 
-/// The owner a secret an agent stores is recorded under. Such a secret
-/// holds a value the agent gave, or one generated for it and shown to no
-/// one, so it is not the person's credential and is the only kind an agent
-/// may hand on, as by granting it to a plugin.
-pub const AGENT_OWNER: &str = "agent";
-
-/// The owner a secret an agent stored is recorded under once someone other
-/// than an agent gives it a new value.
-pub const PERSON_OWNER: &str = "operator";
+pub use swage_storage::model::{AGENT_OWNER, PERSON_OWNER};
 
 #[derive(Debug, Clone)]
 pub struct ResolvedSecret {
@@ -197,14 +189,17 @@ fn secret_event(
     }
 }
 
-/// Whether an agent may hand a secret's value on, as by granting it to a
-/// plugin: only a managed secret an agent stored, whose value the agent gave
-/// or had generated, and which no one else has since given a value
-/// (`rotate_secret` makes such a secret [`PERSON_OWNER`]'s). Anything else
-/// holds the person's credential, which the agent would be handing to a
-/// recipient of its own choosing.
-pub(crate) fn an_agent_may_hand_on(record: &SecretRecord) -> bool {
-    record.backend_kind == MANAGED_BACKEND && record.owner_kind == AGENT_OWNER
+/// Refuse a secret said to be an agent's by anyone but an agent: the owner
+/// [`AGENT_OWNER`] is the gateway's word that the value is an agent's, on
+/// which an agent may grant it to a plugin.
+fn refuse_an_agents_name(owner_kind: &str) -> Result<(), GatewayError> {
+    if owner_kind.trim() == AGENT_OWNER {
+        return Err(GatewayError::ValidationError(format!(
+            "The owner \"{AGENT_OWNER}\" marks a secret an agent stored, whose value an agent may \
+             hand to a plugin. Send another `owner_kind`, such as \"{PERSON_OWNER}\"."
+        )));
+    }
+    Ok(())
 }
 
 /// Refuse what an agent may not store: a secret read from the gateway's
@@ -258,12 +253,32 @@ impl SecretManager {
         event
     }
 
+    /// What a change that gave a secret a value answers: the value too, for
+    /// the person who made the change, and never for an agent, whatever its
+    /// answers are masked for afterwards.
+    fn answer_with(&self, record: SecretRecord, value: Option<String>) -> SecretResponse {
+        let shown = value.filter(|_| !self.caller.caller().made_by_an_agent());
+        secret_response(record, shown)
+    }
+
+    /// Have the store mask a value it is about to be given. The read of
+    /// every value that follows the change
+    /// ([`Self::refresh_registered_values`]) can fail and leave the set as
+    /// it was, or never run if the request ends first.
+    fn mask_from_now(&self, value: Option<&str>) {
+        if let Some(value) = value {
+            self.storage.registered_secret_values().include(value);
+        }
+    }
+
     pub async fn create_secret(
         &self,
         request: CreateSecretRequest,
     ) -> Result<SecretResponse, GatewayError> {
         if self.caller.caller().made_by_an_agent() {
             refuse_an_agents_creation(&request.backend_kind, &request.owner_kind)?;
+        } else {
+            refuse_an_agents_name(&request.owner_kind)?;
         }
         self.create_prepared(prepare_secret_creation(request)?)
             .await
@@ -275,6 +290,7 @@ impl SecretManager {
         prepared: NewSecretRecord,
     ) -> Result<SecretResponse, GatewayError> {
         let value = prepared.value.clone();
+        self.mask_from_now(value.as_deref());
         let record = self
             .storage
             .create_secret(prepared)
@@ -289,7 +305,7 @@ impl SecretManager {
             .await
             .map_err(GatewayError::Storage)?;
         self.refresh_registered_values().await;
-        Ok(secret_response(record, value))
+        Ok(self.answer_with(record, value))
     }
 
     pub async fn generate_secret(
@@ -306,7 +322,7 @@ impl SecretManager {
                 scope_kind: request.scope_kind,
                 scope_id: request.scope_id,
                 metadata: request.metadata,
-                value: Some(generated_value.clone()),
+                value: Some(generated_value),
                 external_reference: None,
             })
             .await?;
@@ -324,10 +340,7 @@ impl SecretManager {
             })?;
         self.audit_secret_event(&record, "generated", "secret generated")
             .await?;
-        Ok(SecretResponse {
-            revealed_value: Some(generated_value),
-            ..response
-        })
+        Ok(response)
     }
 
     pub async fn list_secrets(&self) -> Result<SecretListResponse, GatewayError> {
@@ -378,30 +391,18 @@ impl SecretManager {
         let metadata = request
             .metadata
             .unwrap_or_else(|| existing.metadata.clone());
-        // A value someone other than an agent gives is the person's
-        // credential, which no agent may hand on (`an_agent_may_hand_on`):
-        // once anyone else gives an agent's secret a new value, the secret
-        // is the person's.
-        let owner_kind = if existing.owner_kind == AGENT_OWNER
-            && request.value.is_some()
-            && !self.caller.caller().made_by_an_agent()
-        {
-            PERSON_OWNER
-        } else {
-            existing.owner_kind.as_str()
+        let rotation = SecretRotation {
+            value: request.value.clone(),
+            external_reference: request
+                .external_reference
+                .or_else(|| existing.external_reference.clone()),
+            metadata,
         };
+        validate_rotation(&existing, &rotation)?;
+        self.mask_from_now(request.value.as_deref());
         let rotated = self
             .storage
-            .update_secret_value(
-                id,
-                request.value.clone(),
-                request
-                    .external_reference
-                    .clone()
-                    .or_else(|| existing.external_reference.clone()),
-                metadata,
-                owner_kind,
-            )
+            .rotate_secret(id, rotation, self.caller.caller().secret_change_maker())
             .await
             .map_err(GatewayError::Storage)?;
         self.storage
@@ -413,7 +414,7 @@ impl SecretManager {
             .await
             .map_err(GatewayError::Storage)?;
         self.refresh_registered_values().await;
-        Ok(secret_response(rotated, request.value))
+        Ok(self.answer_with(rotated, request.value))
     }
 
     pub async fn revoke_secret(&self, id: Uuid) -> Result<SecretResponse, GatewayError> {
@@ -991,15 +992,57 @@ fn validate_secret_request(request: &CreateSecretRequest) -> Result<(), GatewayE
             "secret kind, owner, backend, and scope must not be empty".into(),
         ));
     }
-    match request.backend_kind.as_str() {
+    validate_backing(
+        request.backend_kind.as_str(),
+        request.material_kind.as_str(),
+        request.value.as_deref(),
+        request.external_reference.as_deref(),
+        request.metadata.as_ref(),
+    )
+}
+
+/// Refuse a rotation that would leave the secret as no creation could make
+/// it, or that gives a value to a secret whose value is read from elsewhere,
+/// where it would be stored and never used.
+fn validate_rotation(
+    existing: &SecretRecord,
+    rotation: &SecretRotation,
+) -> Result<(), GatewayError> {
+    if rotation.value.is_some() && existing.backend_kind != MANAGED_BACKEND {
+        return Err(GatewayError::ValidationError(format!(
+            "The secret '{}' is read from where its `external_reference` names, so a `value` \
+             would change nothing. Change it there, or give another `external_reference`.",
+            existing.name
+        )));
+    }
+    validate_backing(
+        &existing.backend_kind,
+        &existing.material_kind,
+        rotation.value.as_deref(),
+        rotation.external_reference.as_deref(),
+        Some(&rotation.metadata),
+    )
+}
+
+/// Check what a secret is backed by, as creating and rotating one both must:
+/// a managed secret's value suits its kind, and any other names where it is
+/// read from.
+fn validate_backing(
+    backend_kind: &str,
+    material_kind: &str,
+    value: Option<&str>,
+    external_reference: Option<&str>,
+    metadata: Option<&Value>,
+) -> Result<(), GatewayError> {
+    match backend_kind {
         MANAGED_BACKEND => {
-            let value = request.value.as_deref().ok_or_else(|| {
+            let value = value.ok_or_else(|| {
                 GatewayError::ValidationError("managed secrets require a value".into())
             })?;
-            validate_resolved_material(&request.material_kind, value)?;
+            validate_resolved_material(material_kind, value)?;
         }
         ENV_BACKEND => {
-            let external_reference = request.external_reference.as_deref().ok_or_else(|| {
+            let external_reference = external_reference.ok_or_else(|| {
                 GatewayError::ValidationError(
                     "environment-backed secrets require an external_reference".into(),
                 )
@@ -1011,7 +1054,7 @@ fn validate_secret_request(request: &CreateSecretRequest) -> Result<(), GatewayE
             }
         }
         FILE_BACKEND => {
-            let path = request.external_reference.as_deref().ok_or_else(|| {
+            let path = external_reference.ok_or_else(|| {
                 GatewayError::ValidationError(
                     "file-backed secrets require an external_reference naming the file".into(),
                 )
@@ -1021,7 +1064,7 @@ fn validate_secret_request(request: &CreateSecretRequest) -> Result<(), GatewayE
                     "file secret path must not be empty".into(),
                 ));
             }
-            if let Some(metadata) = request.metadata.as_ref() {
+            if let Some(metadata) = metadata {
                 file_backend_pointer(metadata)?;
             }
         }
@@ -1051,7 +1094,10 @@ pub(crate) fn parse_secret_reference(reference: &str) -> Result<Uuid, GatewayErr
     })
 }
 
-fn validate_resolved_material(material_kind: &str, value: &str) -> Result<(), GatewayError> {
+pub(crate) fn validate_resolved_material(
+    material_kind: &str,
+    value: &str,
+) -> Result<(), GatewayError> {
     if value.trim().is_empty() {
         return Err(GatewayError::ValidationError(format!(
             "{material_kind} value must not be empty"

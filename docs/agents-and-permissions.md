@@ -308,15 +308,17 @@ conversation](interfaces-and-tooling.md#installing-from-a-conversation).
 `secret` lists the secrets the gateway keeps, never with their values, and
 stores, rotates, revokes, restores and checks them. The secrets an agent
 stores are managed ones whose value it gives or has generated, owned by
-`agent`. No reading shows a value, to the agent or to you, so a generated
-value is used only through the secret: by a plugin granted it, or by a tool
-given its `secret://` reference. Registering a secret read from the gateway's
-environment or a file on its host, or changing where one is read from, stays
-yours. It can rotate a managed secret you stored by giving its new value, so
-it can put a new key you give it in place. A secret an agent stored becomes
-yours once you give it a new value. A wildcard grant excludes this tool,
-because a rotated or restored secret changes whose account a service is used
-on.
+`agent`, an owner Swage gives to no secret anyone else stores. No answer
+gives the agent a value, one it had generated included, and no page shows you
+one, so a generated value is used only through the secret: by a plugin
+granted it, or by a tool given its `secret://` reference. Registering a
+secret read from the gateway's environment or a file on its host, or changing
+where one is read from, stays yours. It can rotate a managed secret you
+stored by giving its new value, so it can put a new key you give it in place.
+A secret an agent stored becomes yours once you give it a new value, and any
+plugin an agent had granted it to loses the grant. A wildcard grant excludes
+this tool, because a rotated or restored secret changes whose account a
+service is used on.
 
 `remembered_answer` lists the answers the installation remembers, as Settings
 → Security shows them, and forgets one, so that what it allowed is asked about

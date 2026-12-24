@@ -1475,7 +1475,14 @@ the key inline in the JSON body:
 
 Replace the placeholder with the key. Use the returned `reference` verbatim
 in `api_key_secret_ref`. The create response includes the submitted value
-in `revealed_value`; keep the response out of logs and reports.
+in `revealed_value`; keep the response out of logs and reports. `owner_kind`
+is a label of your own, except `agent`, which marks a secret an agent
+stored and is refused here.
+
+`POST /api/secrets/{id}/rotate` replaces the `value`, which must be one the
+secret could have been created with. For a secret read from an environment
+variable or a file, give a new `external_reference` or `metadata` instead:
+a `value` is refused.
 
 ### Where a tool may use a secret
 
@@ -1493,7 +1500,9 @@ field, and otherwise refuses the call, says why and asks nobody:
 
 A site is a scheme, a host and a port: `https://example.org` covers neither
 `http://example.org` nor `https://accounts.example.org`. Keep a password an
-agent signs in with at the `site` scope:
+agent signs in with at the `site` scope: store it under **Settings →
+Security → Website passwords**, which takes the website's address and shows
+the reference to give the agent, or through the API:
 
 ```json
 {
@@ -2816,7 +2825,9 @@ before granting it. Ordinary plugin settings are for configuration values.
 
 A handler reads the credential as text with `await swage.readSecret("catalogue_key")`.
 The grant applies to the serving revision only, so an upgrade needs a new
-grant. Use **Revoke** to remove access for the declaration. The audit trail
+grant. Use **Revoke** to remove access for the declaration. A grant an
+agent made is also removed when you give the secret a value of your own.
+The audit trail
 names the grant and each delivery by secret ID. The credential stays in the
 invocation that received it. Logs, results and errors mask the value.
 Run any host tool, completion or context calls before reading the secret.
