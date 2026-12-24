@@ -32,24 +32,48 @@ verdict that sheds a feature deletes intent, and a register audited only by one
 family inherits that family's blind spots — in each case the strongest check is
 a different model family.
 
-Every script declares its worker policy once in an `export const defaults`
-block — model and effort —
-which every `agent()` call inherits; call sites override only where a stage's
-residue earns a different model or level, with a comment naming it. The
-policy is not
-clutter: without it a call has no model at all — every call must resolve a
-pinned model, so cost and character never drift with catalogue changes
-outside the run. The doctrine behind the
-pins is the shared pair — [model-selection.md](model-selection.md) for the tier,
-[effort-calibration.md](effort-calibration.md) for the level. Keep the policy
-blocks and overrides intact when editing a workflow.
+The scripts name no model: they set each stage's effort and take the models
+from you, under `models` in the run's args. All six take two readers, `first`
+and `second`:
+
+```json
+{"models": {"first": "<id from model_list>", "second": "<id of another family>"}}
+```
+
+A reader you leave out runs on this conversation's model, so with neither
+named both sides of the check run on one model. Choose the two from
+`model_list`, whose entries carry the `family` each belongs to, by
+[model-selection.md](model-selection.md); a name the catalogue lacks refuses
+the start. Three of the six use the names in ways of their own:
+
+- `blind-rederivation` also takes its designer, as `models.designer`: name the
+  top tier there. Its `first` and `second` are the comparison's readers, used
+  only when `existing` is supplied.
+- `commitment-audit` mines on the models you name as well as judging on them.
+  Mining goes to the Light work model only for a reader left unnamed.
+- `divergent-survey` runs its research stage on `first`.
+
+Effort stays the script's, by [effort-calibration.md](effort-calibration.md);
+keep each stage's level intact when editing a workflow.
 
 ## Hard requirement — both families, live
 
-Every workflow here is cross-family by design: every model each script pins
-must resolve in the operator's configured catalogue, both families among
-them. Check that before running a move; when a family is unreachable, what
-may run in a
+Every workflow here is cross-family by design, and the scripts do not enforce
+it: given one model, or two of one family, they start, finish, and return a
+result of the usual shape. Before running a move, check that `model_list`
+offers models of two families, and name one of each. After it, read
+`cross_family` in the result, with the model and family behind each side in
+`readers` (`blind-rederivation` gives a `family` on each comparison instead,
+and `cross_family: null` when it compared nothing). It is `true` only where
+both families are known and differ, so a model whose name shows no family
+never makes it true. A `false` means you have a second independent reading
+that may share the first one's blind spots, and the move has not run as
+designed: name two families and run it again, or treat the second family as
+unreachable. `grounding` enforces the property itself, returning `keep` for
+every candidate unless its two readers were of different families, so an
+all-keep list beside `cross_family: false` says nothing about what is built.
+
+When a family is unreachable, what may run in a
 downed move's place — and what may not — is this skill's own doctrine: the Hard
 requirement block in `SKILL.md` (stop and tell the user; a clearly-labelled
 degraded review only where that block allows one, decided together).
@@ -110,8 +134,7 @@ with disjoint slices of it, half work from the brief alone.
   brief is the real control; the empty
   cwd is the backstop that removes the breadcrumbs.
 - **The research stage widens the pool; it does not anchor it.** Two
-  GPT-family researchers
-  (with web-search tool grants) survey the outcome's published
+  researchers (with web-search tool grants) survey the outcome's published
   theory with complementary questions — established techniques, and documented failure
   modes. Their findings are dealt in disjoint slices to half the proposers; the rest
   propose from the brief alone, so the pool carries both grounded prior art and
@@ -213,11 +236,10 @@ Run this shortly before the sign-off read, scaled by the size of the change
   traceability, and overall shape. Pass `lenses` only when the draft has a
   genuinely different expert surface to attack — not invented specialists
   rereading the same draft from generic angles.
-- Read the merged `reviews`. Each raw entry in `findings` carries the lens and
-  model family that produced it — that is where to look when judging how a
-  single lens
-  performed. Apply the **reconciliation beat** (`SKILL.md`): the
-  `material_findings` are candidate fixes; the `reopen_prompts` are challenges to
+- Read the merged `reviews`. Each raw entry in `findings` carries the lens,
+  the reader (`by`) and the model family that produced it — that is where to
+  look when judging how a single lens performed. Apply the
+  **reconciliation beat** (`SKILL.md`): the `material_findings` are candidate fixes; the `reopen_prompts` are challenges to
   settled Decisions framed as *questions* — take them to the user, never apply
   them as silent reversals, and reopen an examined Decision only on the genuine
   new information the prompt names; `traceability_gaps` are settled Decisions the
@@ -279,7 +301,7 @@ verdicts, so a skipped or failed check is visible.
   Worker placement is unconstrained — workers read the
   transcript paths directly.
 - **A missing leg is a missing check, never a pass.** The output's
-  `mining_gaps` and `diff_gaps` name every (file, family) leg that returned
+  `mining_gaps` and `diff_gaps` name every (file, reader) leg that returned
   nothing, every transcript a miner could not fully read, and every leg that
   twice returned zero wants (the workflow retries a zero-want leg once before
   recording it — an empty pool from a commission conversation is presumed a
