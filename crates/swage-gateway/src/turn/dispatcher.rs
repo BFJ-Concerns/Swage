@@ -661,7 +661,7 @@ fn on_path(command: &str) -> bool {
 /// repository's metadata names nothing.
 pub(crate) fn git_metadata_outside(workspace: &Path) -> Vec<PathBuf> {
     let dot_git = workspace.join(".git");
-    let Ok(pointer) = std::fs::read_to_string(&dot_git) else {
+    let Ok(pointer) = read_regular_file(&dot_git) else {
         return Vec::new();
     };
     let Some(gitdir) = pointer.trim().strip_prefix("gitdir:") else {
@@ -685,7 +685,7 @@ pub(crate) fn git_metadata_outside(workspace: &Path) -> Vec<PathBuf> {
         }
         paths.push(gitdir.clone());
     }
-    if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
+    if let Ok(common) = read_regular_file(&gitdir.join("commondir")) {
         let common = sandbox_path(&gitdir.join(common.trim()));
         if !common.starts_with(&workspace) && !paths.contains(&common) {
             if !is_git_metadata(&common, true)
@@ -703,11 +703,17 @@ pub(crate) fn git_metadata_outside(workspace: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// The text of a file a command may have made, refusing a named pipe, which
+/// would keep the turn waiting for something to write to it.
+fn read_regular_file(path: &Path) -> std::io::Result<String> {
+    std::io::read_to_string(crate::tool::workspace::open_for_read(path)?)
+}
+
 /// Whether git metadata outside a workspace points back at it: a linked
 /// worktree's gitdir holds a `gitdir` file naming the workspace's `.git`,
 /// and a submodule's sets `core.worktree` to the workspace.
 fn names_workspace(gitdir: &Path, workspace: &Path) -> bool {
-    if let Ok(back) = std::fs::read_to_string(gitdir.join("gitdir")) {
+    if let Ok(back) = read_regular_file(&gitdir.join("gitdir")) {
         return sandbox_path(&gitdir.join(back.trim())) == workspace.join(".git");
     }
     std::process::Command::new("git")
@@ -3212,8 +3218,11 @@ mod tests {
                 .iter()
                 .map(|path: &PathBuf| path.display().to_string())
                 .collect();
-            let agent_config = AgentConfig::new("gateway")
-                .with_workspace(workspace.path(), vec![workspace.path().to_path_buf()]);
+            let agent_config = AgentConfig::new("gateway").with_tool_root(
+                workspace.path(),
+                vec![workspace.path().to_path_buf()],
+                crate::turn::ToolRootSource::ManagedScratch,
+            );
             let sandbox = TurnSandbox::start(policy_source(&state, config, agent_config), None)
                 .await
                 .unwrap();
@@ -3236,6 +3245,28 @@ mod tests {
                 "{result}"
             );
         }
+    }
+
+    /// A sandboxed command may make a named pipe where the turn looks for
+    /// git's pointer, and no turn waits on one.
+    #[test]
+    fn a_named_pipe_in_place_of_gits_pointer_names_no_metadata() {
+        let workspace = tempfile::tempdir().unwrap();
+        let pipe = std::ffi::CString::new(
+            workspace
+                .path()
+                .join(".git")
+                .into_os_string()
+                .into_encoded_bytes(),
+        )
+        .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || answered.send(git_metadata_outside(workspace.path())));
+        assert_eq!(
+            answer.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(Vec::new())
+        );
     }
 
     #[tokio::test]

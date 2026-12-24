@@ -122,6 +122,9 @@ const WRITE_ALLOWED_BASE: u64 = READ_ALLOWED
     // A server the command starts binds its socket where the command writes.
     // What a command may connect to is `ACCESS_FS_RESOLVE_UNIX`'s to say.
     | ACCESS_FS_MAKE_SOCK
+    // A named pipe joins the programs that open it and reaches nothing the
+    // command could not already write.
+    | ACCESS_FS_MAKE_FIFO
     | ACCESS_FS_REMOVE_FILE
     | ACCESS_FS_REMOVE_DIR;
 
@@ -689,10 +692,11 @@ mod tests {
     }
 
     #[test]
-    fn a_write_path_may_hold_a_socket_and_no_device() {
+    fn a_write_path_may_hold_a_socket_and_a_named_pipe_and_no_device() {
         for abi in [1, 5, RESOLVE_UNIX_ABI] {
             let flags = write_flags_for_abi(abi);
             assert_ne!(flags & ACCESS_FS_MAKE_SOCK, 0);
+            assert_ne!(flags & ACCESS_FS_MAKE_FIFO, 0);
             assert_eq!(flags & (ACCESS_FS_MAKE_CHAR | ACCESS_FS_MAKE_BLOCK), 0);
             assert_eq!(flags & ACCESS_FS_RESOLVE_UNIX, 0);
         }

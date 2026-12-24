@@ -739,7 +739,7 @@ pub enum FileContent {
 
 /// File tools operate on finite files. Opening a FIFO normally would wait
 /// for a peer before the caller could even inspect the descriptor.
-pub(super) fn open_for_read(path: &Path) -> io::Result<std::fs::File> {
+pub(crate) fn open_for_read(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

@@ -995,7 +995,8 @@ served outside the sandbox, under every `sandbox.network` value:
   or by the sandbox's own `/tmp` or `/dev` is mounted where it was, under the
   name it was listed by and the one its links resolve to,
   read-only but for the channels to the gateway. A process may make sockets
-  wherever it may write. `/tmp`, `/dev` and
+  and named pipes wherever it may write, so a file the gateway opens in a
+  workspace is opened without waiting (`workspace::open_for_read`). `/tmp`, `/dev` and
   `/dev/shm` themselves are never mounted; naming `/tmp` opens the sockets
   in folders beneath it that the turn can already see. `local_sockets.rs`
   adds the system's name lookups. Landlock refuses the rest where it can
@@ -1012,7 +1013,8 @@ gets no such field.
 
 A plugin's process is held by the same policy. Under `proxy` it has the
 recording proxy a command has, and each connection is decided and recorded
-under the turn that last called the process.
+under the turn that last called the process. A process serves one
+conversation, so no other topic's `egress_hosts` decide its connections.
 
 `swage_sandbox::confine_process` applies the filter and the ruleset to a
 sandbox child at the top of `main`, before the runtime starts a thread, since

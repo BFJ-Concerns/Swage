@@ -1061,7 +1061,7 @@ config options govern sandbox behaviour:
 | `sandbox.enabled` | `true` | Whether to set up sandbox isolation for each turn |
 | `sandbox.allow_degraded_execution` | `false` | Whether to allow unsandboxed execution after sandbox setup fails |
 | `sandbox.network` | `open` | What a sandboxed command reaches on the network (see *Network*) |
-| `sandbox.egress_hosts` | `[]` | Under `network = "proxy"`, the hosts reached without the judge: **Hosts reached without asking** under **Settings → Security** |
+| `sandbox.egress_hosts` | `[]` | Under `network = "proxy"`, the hosts reached without the judge: **Hosts reached without asking** under **Settings → Security**, shown there only with that network |
 | `sandbox.local_sockets` | `[]` | Local sockets, or folders of them, a command may also connect to (see *What a command cannot do as you*) |
 | `sandbox.environment_passthrough` | `[]` | Names of the gateway's environment variables a command is also given |
 
