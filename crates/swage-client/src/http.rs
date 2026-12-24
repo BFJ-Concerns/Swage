@@ -390,9 +390,8 @@ impl GatewayClient {
 
     /// Issues a one-time pairing code for a client on another machine.
     ///
-    /// Calls `POST /api/pair/codes`. The gateway issues codes to loopback
-    /// requests only, so this succeeds from the gateway's own machine and is
-    /// refused from anywhere else.
+    /// Calls `POST /api/pair/codes`. The gateway issues codes to its own
+    /// machine only, and refuses a request from anywhere else.
     pub async fn issue_pairing_code(&self) -> Result<PairingCodeResponse, ClientError> {
         let url = format!("{}/api/pair/codes", self.base_url);
         let response = self

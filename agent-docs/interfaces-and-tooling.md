@@ -12,12 +12,16 @@ repository).
 
 `crates/swage-gateway/src/access_gate.rs` is an axum layer on every `/api/`
 route. It applies only when the bound host is not loopback, and admits a
-request that comes from the gateway's own machine (loopback, or the one
-specific address bound) or presents the token: `Authorization: Bearer`,
+request that comes from the gateway's own machine or presents the token: `Authorization: Bearer`,
 `X-Swage-Token`, the `swage_token` cookie, or `token` in a WebSocket
 upgrade's query. `/api/health`, `/api/access`, `/api/pair` and the device
 link `/api/devices/connect` (authenticated by the device's shared token in
 its hello frame) are ungated; assets outside `/api/` are never gated.
+`AccessGate::is_own_machine` takes a loopback peer as the machine's own, and,
+where the gateway is bound to one specific address, a peer at any address the
+machine holds: source rewriting such as Docker's masquerade rule makes a
+connection to a bridge's own address arrive from another of them. Under a
+wildcard binding only loopback counts.
 
 - The token is `gateway-token` in the data root, created `0600` at startup
   when absent.
@@ -86,8 +90,8 @@ the request authority) or `X-Forwarded-Host`. A failed check returns 403.
 A proxy in front of the gateway must pass `Origin`, `Sec-Fetch-Site`, the
 `page_token` query and the header through unchanged. Pairing admission uses
 the socket peer address from `ConnectInfo<SocketAddr>`. A proxy that connects
-from loopback or the gateway's bound address is exempt from pairing on every
-forwarded request. Enforce downstream access at that proxy.
+from loopback, or from any address of the machine when the gateway is bound
+to one, is exempt from pairing on every forwarded request. Enforce downstream access at that proxy.
 
 ## Outbound TLS
 

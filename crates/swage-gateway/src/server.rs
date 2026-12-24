@@ -709,7 +709,7 @@ fn api_routes() -> Router<AppState> {
         .route("/api/access", get(handlers::access::access_status))
         .route("/api/host/sandbox", get(crate::host_sandbox::host_sandbox))
         .route(
-            "/api/pair/codes",
+            crate::access_gate::PAIRING_CODES_PATH,
             post(handlers::access::issue_pairing_code),
         )
         .route("/api/pair", post(handlers::access::pair_client))
@@ -1015,6 +1015,91 @@ mod tests {
         state.runtime_config.write().unwrap().server.access = swage_config::AccessGateMode::Warn;
         let warned = send(router.clone(), "GET", "/api/topics", vec![], None).await;
         assert_eq!(warned.status(), 200);
+    }
+
+    /// A gateway bound to one address of its machine issues a code to that
+    /// machine over a real connection, from whichever address the system or a
+    /// rule on it gives the connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gateway_bound_to_one_network_address_pairs_from_its_own_machine() {
+        use std::net::SocketAddr;
+
+        let addresses: Vec<_> = crate::handlers::gateway::local_interface_addresses()
+            .unwrap()
+            .into_iter()
+            .filter(|address| address.is_ipv4() && !address.is_loopback())
+            .collect();
+        for bound in addresses {
+            let storage = Arc::new(crate::test_support::MockStorage::new());
+            let mut state = AppState::for_test(
+                Arc::clone(&storage) as Arc<dyn Storage>,
+                Arc::clone(&storage) as Arc<dyn TopicStore>,
+                Arc::new(MockProvider::new(vec![])),
+                swage_config::ResolvedConfig::default(),
+                crate::tool::ToolDispatcher::allow_all(vec![]),
+                None,
+            );
+            state.access_gate = Arc::new(crate::access_gate::AccessGate::with_token(
+                &bound.to_string(),
+                "the-token",
+            ));
+            let listener = tokio::net::TcpListener::bind((bound, 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            });
+            let client =
+                swage_client::http::GatewayClient::from_local_address(&format!("http://{address}"))
+                    .unwrap();
+            client
+                .issue_pairing_code()
+                .await
+                .unwrap_or_else(|error| panic!("bound to {bound}: {error}"));
+            server.abort();
+        }
+    }
+
+    /// A refused request for a code says where one comes from, and which
+    /// address the gateway took it to be from.
+    #[tokio::test]
+    async fn a_refused_request_for_a_pairing_code_says_where_codes_come_from() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let mut state = AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        state.access_gate = Arc::new(crate::access_gate::AccessGate::with_token(
+            "0.0.0.0",
+            "the-token",
+        ));
+        for (token, status) in [("none", 401), ("the-token", 403)] {
+            let mut request = Request::post("/api/pair/codes")
+                .header("x-swage-token", token)
+                .body(Body::empty())
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo("192.0.2.9:4000".parse::<SocketAddr>().unwrap()));
+            let refused = build_router(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(refused.status(), status);
+            let body = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains("`swage gateway pair`"), "{message}");
+            assert!(message.contains("192.0.2.9"), "{message}");
+        }
     }
 
     /// Every route the protocol manifest names is registered on the router
