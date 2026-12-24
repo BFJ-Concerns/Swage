@@ -69,10 +69,21 @@ jobs:
             frontend/package-lock.json
             desktop/package-lock.json
 
+      # Saves the cache of a passing run only, so that a run that fails for
+      # what is in its target directory does not hand that to the next.
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          cache-on-failure: true
+
+      # The v8 crate's build script unpacks V8's library into
+      # target/debug/gn_out, which the cache leaves out: it keeps only build,
+      # deps and .fingerprint of a profile. The script's own record is among
+      # those, so after a restore cargo does not run it again, and compiling
+      # the crate again would fail to find the library.
+      - name: Put V8's library where the build script leaves it
+        run: |
+          just fetch-v8
+          mkdir -p target/debug/gn_out/obj
+          gunzip --stdout vendor/v8/*.a.gz > target/debug/gn_out/obj/librusty_v8.a
 
       # The desktop smoke and the browser-tool integration tests drive the
       # Chromium build matching the Playwright version the desktop package
