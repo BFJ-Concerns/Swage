@@ -387,8 +387,9 @@ this work. The operator can put the folder back, or give its new place under \
 Folders in the topic's settings, and it is the working directory again from \
 the next turn.";
 
-/// The tool `MISSING_WORKING_DIRECTORY_RELINK` names. The gateway holds it to
-/// a registered tool, as it does the preferences' tools.
+/// The tool `MISSING_WORKING_DIRECTORY_RELINK` and
+/// `WORKSPACE_LEADS_ELSEWHERE_RELINK` name. The gateway holds it to a
+/// registered tool, as it does the preferences' tools.
 pub const WORKSPACE_RELINK_TOOL: &str = "topic";
 
 /// How an agent with the `topic` tool finds the folder and points the topic
@@ -408,21 +409,63 @@ or name them to whoever sent you this work. Once it is relinked you can go \
 on with the work straight away, giving full paths, since relative ones \
 resolve in the scratch directory until the next turn.";
 
+/// What a path that now leads somewhere else means, said whenever a
+/// workspace line gives such a place. [`MISSING_WORKSPACES`] offers a move as
+/// the likely reason a folder is gone; a link left by a move looks the same
+/// as one put there to widen what agents reach, so this says that neither is
+/// shown and that the place is the operator's to accept.
+const WORKSPACE_LEADS_ELSEWHERE: &str = "\
+Where the line of a missing workspace says that its path now leads somewhere, \
+a link has been put into the path since the operator attached the folder. \
+The folder may have been moved there and the link left behind, or the link \
+may lead to something they never meant you to have; nothing in the link shows \
+which. They gave access to the folder and have not been asked about that \
+place, so this attachment gives you no access to it. Do not work there by \
+any other route unless they ask you to or another workspace listed above \
+covers the place. Tell the operator that the path now leads there, giving the \
+path and the place, or say it in the reply you return where they are not in \
+this conversation; once is enough while nothing changes. If the place is the \
+right one, they can accept it with \"Use this path\" under Folders in the \
+topic's settings. If the folder itself is put back at its path, it is in use \
+again from the next turn.";
+
+/// How an agent with the `topic` tool has the new place accepted. It stands
+/// in for [`MISSING_WORKING_DIRECTORY_RELINK`], under which a matching name
+/// is enough to relink. The operator's word is asked for because the call
+/// alone does not always ask them: a turn nobody attends, one that answers a
+/// messaging channel included, runs it unasked.
+const WORKSPACE_LEADS_ELSEWHERE_RELINK: &str = "\
+With the `topic` tool, a workspace whose path now leads somewhere else can be \
+relinked to that place: give the place to `relink_topic_workspace` as the \
+path. The trust and access the workspace had then apply there, and the \
+operator is not always asked to approve the call, so make it only when they \
+have said, to you or through whoever sent you this work, that the place is \
+the one they mean. A matching name does not settle it. Once it is relinked \
+you can work there straight away, giving full paths.";
+
 /// The paragraphs on missing workspaces, for a session that has any. They
 /// name no path, since the workspace lines above them do.
 fn missing_workspaces_guidance(
     missing: &[MissingWorkspace],
     offered_tools: &BTreeSet<String>,
 ) -> String {
+    let can_relink = offered_tools.contains(WORKSPACE_RELINK_TOOL);
+    let leads_elsewhere = missing.iter().any(|workspace| workspace.leads_to.is_some());
     let mut paragraphs = vec![MISSING_WORKSPACES];
-    if missing
+    if leads_elsewhere {
+        paragraphs.push(WORKSPACE_LEADS_ELSEWHERE);
+    }
+    if let Some(working_directory) = missing
         .iter()
-        .any(|workspace| workspace.is_working_directory)
+        .find(|workspace| workspace.is_working_directory)
     {
         paragraphs.push(MISSING_WORKING_DIRECTORY);
-        if offered_tools.contains(WORKSPACE_RELINK_TOOL) {
+        if can_relink && working_directory.leads_to.is_none() {
             paragraphs.push(MISSING_WORKING_DIRECTORY_RELINK);
         }
+    }
+    if leads_elsewhere && can_relink {
+        paragraphs.push(WORKSPACE_LEADS_ELSEWHERE_RELINK);
     }
     paragraphs.join("\n\n")
 }
