@@ -1,0 +1,385 @@
+//! Claude Code, run in its print mode with messages as lines of JSON.
+//!
+//! Everything the model does goes through the session's tools: the program's
+//! own tools stand down, since each has a counterpart among them that
+//! already answers to the session's grants, sandbox and record. The
+//! program's settings files are left out for the same reason, and because
+//! the session gives its instructions itself. The program signs in, calls
+//! Anthropic and runs its agent as it always does.
+
+use std::ffi::OsString;
+
+use serde_json::{Map, Value, json};
+use swage_protocol::client::settings::{DiscoveredModel, EffortCapability, ListedCapabilities};
+use tokio::io::AsyncWriteExt;
+
+use super::link::{SERVER_NAME, ToolLink};
+use super::process::{Launch, Launcher, Running};
+use super::program::{CallUsage, Failure, Heard, Task, count, start};
+
+/// What the program is told in its environment.
+fn environment() -> Vec<(&'static str, OsString)> {
+    [
+        // A tool may work, or wait on the person, for as long as it needs.
+        ("MCP_TOOL_TIMEOUT", "100000000"),
+        ("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0"),
+        // The session's tools bound their own results. What the program cut
+        // short would go to a file its model has no tool to read.
+        ("MAX_MCP_OUTPUT_TOKENS", "1000000"),
+        // The model is shown every tool at once, as on any other turn.
+        ("ENABLE_TOOL_SEARCH", "false"),
+        // The session has its own instructions and memory.
+        ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+        ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
+        ("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1"),
+    ]
+    .map(|(name, value)| (name, value.into()))
+    .into()
+}
+
+/// Leaves out the program's settings files, which can also choose what it
+/// signs in with.
+pub(super) const NO_SETTINGS: &[&str] = &["--setting-sources", ""];
+
+/// The arguments every run in lines of JSON shares, beside
+/// [`NO_SETTINGS`].
+const SPEAKS_JSON: &[&str] = &[
+    "-p",
+    "--verbose",
+    "--output-format",
+    "stream-json",
+    "--strict-mcp-config",
+];
+
+fn speaks_json() -> Vec<OsString> {
+    SPEAKS_JSON
+        .iter()
+        .chain(NO_SETTINGS)
+        .map(Into::into)
+        .collect()
+}
+
+fn mcp_config(link: &ToolLink) -> Value {
+    json!({ "mcpServers": { SERVER_NAME: {
+        "type": "http",
+        "url": link.url,
+        "headers": { "Authorization": link.authorization },
+    }}})
+}
+
+/// Keep `text` in a file of the program's own turn, which nobody else on the
+/// machine may read: an argument would show in the process list, and is cut
+/// off at the system's limit.
+async fn private_file(
+    directory: &std::path::Path,
+    name: &str,
+    text: &str,
+) -> std::io::Result<OsString> {
+    let path = directory.join(name);
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .await?;
+    file.write_all(text.as_bytes()).await?;
+    file.flush().await?;
+    Ok(path.into())
+}
+
+pub(super) async fn run(task: &Task<'_>) -> Result<(), Failure> {
+    let unwritten = |error: std::io::Error| {
+        Failure::NotStarted(format!(
+            "what it needs to start could not be written: {error}"
+        ))
+    };
+    let files = tempfile::Builder::new()
+        .prefix("swage-turn-")
+        .tempdir()
+        .map_err(unwritten)?;
+    let config = mcp_config(task.link).to_string();
+    let config = private_file(files.path(), "tools.json", &config)
+        .await
+        .map_err(unwritten)?;
+    let instructions = private_file(files.path(), "instructions.md", task.instructions)
+        .await
+        .map_err(unwritten)?;
+
+    let mut args = speaks_json();
+    let mut arg = |name: &str, value: OsString| args.extend([name.into(), value]);
+    arg("--model", task.model.into());
+    if let Some(effort) = task.effort {
+        arg("--effort", effort.as_str().into());
+    }
+    arg("--tools", "".into());
+    arg("--mcp-config", config);
+    // The turn asks the person about its own tools where they must be asked.
+    arg("--allowed-tools", format!("mcp__{SERVER_NAME}").into());
+    arg("--append-system-prompt-file", instructions);
+    if let Some(conversation) = task.conversation {
+        arg("--resume", conversation.into());
+        // The instructions are the turn's, not the ones the conversation
+        // began with.
+        arg("--system-prompt-snapshot", "off".into());
+    }
+    args.extend(["--include-partial-messages", "--disable-slash-commands"].map(Into::into));
+
+    let mut running = start(
+        task.launcher,
+        Launch {
+            command: task.command.to_owned(),
+            args,
+            environment: environment(),
+            directory: Some(task.directory.to_owned()),
+        },
+    )?;
+    let done = async {
+        running
+            .write(task.prompt)
+            .await
+            .map_err(|_| Failure::closed(&running))?;
+        running.close_input();
+        listen(task, &mut running).await
+    }
+    .await;
+    running.finish().await;
+    done
+}
+
+async fn listen(task: &Task<'_>, running: &mut Running) -> Result<(), Failure> {
+    let mut said = Said::default();
+    while let Some(message) = running
+        .next()
+        .await
+        .map_err(|error| Failure::broken(&error))?
+    {
+        match message["type"].as_str().unwrap_or_default() {
+            "system" if message["subtype"] == "init" => {
+                let conversation = message["session_id"]
+                    .as_str()
+                    .ok_or_else(|| Failure::Failed("it named no conversation".to_owned()))?;
+                task.hear(Heard::Conversation(conversation.to_owned()));
+                // Without its tools the model could only talk about the
+                // work.
+                let linked = message["mcp_servers"].as_array().is_some_and(|servers| {
+                    servers.iter().any(|server| {
+                        server["name"] == SERVER_NAME && server["status"] == "connected"
+                    })
+                });
+                if !linked {
+                    return Err(Failure::Failed(
+                        "it did not take the session's tools".to_owned(),
+                    ));
+                }
+            }
+            "stream_event" => said.piece(task, &message["event"]),
+            "assistant" if message["error"].is_string() => {
+                if message["error"] == "authentication_failed" {
+                    return Err(Failure::SignedOut);
+                }
+            }
+            "result" => return finished(&message),
+            _ => {}
+        }
+    }
+    Err(Failure::closed(running))
+}
+
+/// The message being streamed.
+#[derive(Default)]
+struct Said {
+    message: String,
+    block: u64,
+    /// The call's tokens as counted so far, by Anthropic's names for them.
+    usage: Map<String, Value>,
+}
+
+impl Said {
+    fn piece(&mut self, task: &Task<'_>, event: &Value) {
+        match event["type"].as_str().unwrap_or_default() {
+            "message_start" => {
+                self.message = text(&event["message"], "id");
+                self.usage.clear();
+                self.count(&event["message"]["usage"]);
+                task.hear(Heard::Model(text(&event["message"], "model")));
+            }
+            "content_block_start" => self.block = event["index"].as_u64().unwrap_or_default(),
+            "content_block_delta" => {
+                let delta = &event["delta"];
+                match delta["type"].as_str().unwrap_or_default() {
+                    "text_delta" => task.hear(Heard::Text {
+                        message: format!("{}/{}", self.message, self.block),
+                        text: text(delta, "text"),
+                    }),
+                    "thinking_delta" => task.hear(Heard::Reasoning(text(delta, "thinking"))),
+                    _ => {}
+                }
+            }
+            // Sent once, as the message ends.
+            "message_delta" => {
+                self.count(&event["usage"]);
+                if !self.usage.is_empty() {
+                    let usage = std::mem::take(&mut self.usage);
+                    task.hear(Heard::ModelCall(call_usage(&usage.into())));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Take in a count of the call's tokens. The prompt's come as the message
+    /// starts and the reply's as it ends, and a later count of the same thing
+    /// is of all of it so far.
+    fn count(&mut self, usage: &Value) {
+        let counted = usage.as_object().into_iter().flatten();
+        self.usage.extend(
+            counted
+                .filter(|(_, count)| !count.is_null())
+                .map(|(name, count)| (name.clone(), count.clone())),
+        );
+    }
+}
+
+fn text(from: &Value, key: &str) -> String {
+    from[key].as_str().unwrap_or_default().to_owned()
+}
+
+/// Anthropic counts what its cache read and wrote apart from the rest of the
+/// prompt.
+fn call_usage(usage: &Value) -> CallUsage {
+    let cache_read = count(usage, "cache_read_input_tokens");
+    let cache_write = count(usage, "cache_creation_input_tokens");
+    let fresh = count(usage, "input_tokens").unwrap_or_default();
+    CallUsage {
+        input: [cache_read, cache_write]
+            .into_iter()
+            .flatten()
+            .fold(fresh, u32::saturating_add),
+        output: count(usage, "output_tokens").unwrap_or_default(),
+        cache_read,
+        cache_write,
+    }
+}
+
+fn finished(result: &Value) -> Result<(), Failure> {
+    if result["is_error"] != true && result["subtype"] == "success" {
+        return Ok(());
+    }
+    let why = result["result"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            let errors = result["errors"].as_array()?;
+            let errors: Vec<_> = errors.iter().filter_map(Value::as_str).collect();
+            (!errors.is_empty()).then(|| errors.join("; "))
+        })
+        .unwrap_or_else(|| format!("it ended with '{}'", text(result, "subtype")));
+    Err(Failure::Failed(why))
+}
+
+/// The models the program offers the person signed in to it. It is asked as
+/// an editor asks before a conversation, which calls no model.
+pub(super) async fn models(
+    launcher: &dyn Launcher,
+    command: &str,
+) -> Result<Vec<DiscoveredModel>, Failure> {
+    let mut args = speaks_json();
+    args.extend(["--input-format", "stream-json", "--no-session-persistence"].map(Into::into));
+    let mut running = start(
+        launcher,
+        Launch {
+            command: command.to_owned(),
+            args,
+            environment: environment(),
+            directory: None,
+        },
+    )?;
+    let listed = async {
+        running
+            .send(&json!({
+                "type": "control_request",
+                "request_id": "models",
+                "request": { "subtype": "initialize" },
+            }))
+            .await
+            .map_err(|_| Failure::closed(&running))?;
+        while let Some(message) = running
+            .next()
+            .await
+            .map_err(|error| Failure::broken(&error))?
+        {
+            if message["type"] == "control_response" {
+                return message["response"]["response"]["models"]
+                    .as_array()
+                    .and_then(|models| listed_models(models))
+                    .ok_or_else(|| Failure::Failed("it gave no list of its models".to_owned()));
+            }
+        }
+        Err(Failure::closed(&running))
+    }
+    .await;
+    running.stop().await;
+    listed
+}
+
+/// None where the program lists models and none of them can be read, which
+/// is not a program that offers none.
+fn listed_models(models: &[Value]) -> Option<Vec<DiscoveredModel>> {
+    let listed: Vec<_> = models.iter().filter_map(listed_model).collect();
+    (models.is_empty() || !listed.is_empty()).then_some(listed)
+}
+
+fn listed_model(model: &Value) -> Option<DiscoveredModel> {
+    let id = model["value"].as_str()?.to_owned();
+    let levels: Vec<_> = model["supportedEffortLevels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|level| serde_json::from_value(level.clone()).ok())
+        .collect();
+    Some(DiscoveredModel {
+        listed: ListedCapabilities {
+            name: model["displayName"].as_str().map(str::to_owned),
+            effort: Some(if levels.is_empty() {
+                EffortCapability::None
+            } else {
+                EffortCapability::Levels {
+                    levels,
+                    can_disable: false,
+                }
+            }),
+            ..ListedCapabilities::default()
+        },
+        id,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swage_core::Effort;
+
+    #[test]
+    fn a_listed_model_gives_the_levels_the_program_names_for_it() {
+        let model = listed_model(&json!({
+            "value": "opus", "displayName": "Opus",
+            "supportedEffortLevels": ["low", "high"],
+        }))
+        .unwrap();
+        assert_eq!(model.id, "opus");
+        assert_eq!(model.listed.name.as_deref(), Some("Opus"));
+        assert_eq!(
+            model.listed.effort,
+            Some(EffortCapability::Levels {
+                levels: vec![Effort::Low, Effort::High],
+                can_disable: false,
+            })
+        );
+        let plain = listed_model(&json!({ "value": "haiku" })).unwrap();
+        assert_eq!(plain.listed.effort, Some(EffortCapability::None));
+        let unnamed = json!({ "displayName": "No id" });
+        assert!(listed_model(&unnamed).is_none());
+        assert!(listed_models(&[unnamed]).is_none());
+        assert_eq!(listed_models(&[]).unwrap().len(), 0);
+    }
+}

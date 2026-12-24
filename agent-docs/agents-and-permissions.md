@@ -53,7 +53,9 @@ The definition is overlaid on the resolved configuration field by field:
    with its own `bundles` (`expanded_allow`, `apply_tool_permission_bound`)
    and the concrete names are intersected, so `browsing` against
    `browser_navigate` keeps `browser_navigate`. A wildcard list defers to
-   the other list. `deny` lists are unioned.
+   the other list, except for a tool in `EXPLICIT_GRANT_TOOLS`, which each
+   list must grant by name or through a bundle (see [Tools a wildcard leaves
+   out](#tools-a-wildcard-leaves-out)). `deny` lists are unioned.
    A malformed overlay is logged and ignored (the config's own grants
    stand).
 3. `declared_skills` is replaced by the definition's skills; `output.schema`
@@ -132,9 +134,9 @@ creation request:
 
 `description` is required. `topic_id` scopes the definition to one topic;
 omit it for a global definition. `tool_permissions` is a JSON object with
-`allow`, `deny`, and `bundles`. Supply `"bundles": {}`. Custom bundles belong
-in the configuration cascade, which supplies the bundle definitions used
-to check tool permissions.
+`allow`, `deny`, and `bundles`. `bundles` defines what a bundle name in this
+`allow` list stands for: the configuration's bundles are not read here, so
+with `"bundles": {}` name each tool.
 
 Fields not shown
 above (`model_id`, `skills`, `output_schema`, `output_max_retries`,
@@ -151,120 +153,115 @@ Each configurable domain is one tool whose name is also its grant and the
 `agent_definition`, `model_provider`, `topic`, `security_settings`,
 `settings`, `skill`, `channel` and `turn_graph`.
 
-`settings`, `skill`, `channel` and `turn_graph` are made from the routes
-their Settings pages call (`swage-gateway/src/tool/resource/`): a call names
-an `operation` (a manifest `operation_id`) with its `path`, `query` and
-`body`, and the tool sends the request the page would send to the route's
-own handler inside the process (`server::agent_router`). `explain: true`
-returns an operation's parameters and body schema and runs nothing. The
-handler takes `RouteCaller`, so the `configuration_change` record carries the
-tool as `source` and the calling session. `settings` changes the Settings
-document through `change_settings` (`POST /api/settings/changes`), a JSON
-merge patch over the document a save takes, laid over it under the
-configuration write lock; a runtime section the patch names is first filled
-with its running general-save fields (`general_save_fields`), so naming one
-setting keeps the rest of its section. From an agent, the handler refuses a setting marked
-`x-settings-host-reach` (`runtime_settings::host_reach_fields`: the
-Python `runtime_path` and the browser `binary_path`, programs the gateway
-runs outside any sandbox, and the browser's `allow_hosts`, which pass its
-private-address checks), a provider entry naming `api_key_env`, `api_key_secret_ref`, `command` or
-`state_dir`, and a change to `base_url`, `protocol`, `adapter` or
-`plaintext_credentials` on a
-provider that holds any of those or a key; draft-provider model discovery is
-not one of its operations. A key reaches an endpoint the agent chooses only
-when the agent gave it as `api_key`. What `get_settings` and
-`change_settings` return to an agent passes through
-`settings::as_told_to_an_agent`: each provider's `base_url` and each
-setting marked `x-settings-address` (`runtime_settings::address_fields`,
-the search backend's `base_url`) cut to its origin, `api_key_env` and
-`api_key_secret_ref` left out, `has_credential` kept. An endpoint an
-agent's change names (a provider's `base_url`, a setting marked
-`x-settings-address`) must pass `url_fetch::ensure_url_target_is_safe` as
-it resolves when the change is made, unless its origin is one the
-person's settings already give a provider or the search backend
-(`settings::refuse_private_endpoints_an_agent_names`). That check only
-answers the agent at once; what holds every later call is the record of
-agent-set addresses (`swage_config::agent_set_endpoints`,
-`agent-set-endpoints.json` beside `config.toml`). Every save goes through
-`settings::change_catalogue_on_publish`, which records each address a
-change carrying a session (`ConfigChangeCaller::made_by_an_agent`) sets,
-forgets one the person sets or names (`apply_settings_change` passes the
-person's named addresses as `adopting`), installs the record with the
-configuration it describes, and writes it around `config.toml` so an
-interrupted save never leaves an agent's address unrecorded. Calls to an
-agent-set address go through `swage_provider::endpoint_reach`, which
-judges the connected peer of every connection, redirects included, and
-stops a provider call whose wrappers were handed a secret the person
-granted them (`Admitted::credentials`), so a keyless provider an agent
-adds is never sent one. An agent's address at the origin of a service the
-person set (`EndpointChosenBy::AgentAtPersonsOrigin`) skips the peer check,
-as the person's service there would, but not the secret check:
-`around_calls` for the provider wrappers built in `startup.rs` and for
-model listings, `build_client_for_endpoint` for `web_search`
-(`WebSearchTool::for_config`). `SettingsResponse::agent_set_addresses`
-names them for the Settings page, whose "Trust this address" sends the
-address back as the person's change. `channel` refuses a
-link code an agent asks for with a `home_target` (`handlers::channels`): it
-would send the linked chat's replies to a second destination the person
-redeeming the code never sees, and `list_channel_links` gives an agent a
-link's `home_target` with its `url` cut to its origin. `skill` switches a skill for the
-install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`). Provider
-sign-in (`/api/settings/providers/{id}/sign-in`, Codex alone) is in no
-resource, so no agent reads, starts or ends one:
-`catalogue::WITHOUT_A_RESOURCE` holds `start_provider_sign_in` and
-`sign_out_provider`, which `settings` is owed. `provider_sign_out` records
-`sign_out_provider` under `model_provider` with its caller.
-`EXPLICIT_GRANT_TOOLS` holds `security_settings`, `turn_graph`, `settings`,
-`channel`, the stand-ins `conversation_turn`, `pending_question` and
-`workflow_question`, and `secret`.
+`*` grants `agent_definition`, `model_provider`, `topic` and `skill` of
+these and not the other four, which are in `EXPLICIT_GRANT_TOOLS`: see
+[Tools a wildcard leaves out](#tools-a-wildcard-leaves-out).
+
+A tool marked route-made below is made from the routes its page calls
+(`swage-gateway/src/tool/resource/`). A call names an `operation` with its
+`path`, `query` and `body`, and the route's own handler serves it, with the
+checks a person's request meets. `explain: true` returns an operation's
+parameters and body schema and runs nothing.
 
 | Tool | Actions | Changes |
 |---|---|---|
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
 | `model_provider` | `list`; `update`: see [Model settings](#model-settings) | The install's providers and models |
 | `session_effort` (in `session-authoring`, not in the `configuration` bundle) | `read`; `set`: see [The session's effort](#the-sessions-effort) | The calling session's chosen effort only |
+| `settings` | Route-made (`tool/resource/settings.rs`): `get_settings`, `change_settings`, `discover_provider_models`, `describe_provider_capabilities`, `get_restart_status`, `restart_gateway` | The install's Settings document. See [Settings from an agent](#settings-from-an-agent) |
+| `skill` | Route-made (`tool/resource/skill.rs`): `list_skills`, with `topic_id` in `query` to include a topic's; `switch_skill` | Whether a skill is on for the install, from the next turn |
+| `channel` | Route-made (`tool/resource/channel.rs`): `list_channel_statuses`, `list_channel_links`, `list_channel_link_codes`, `create_channel_link_code` | Link codes for the messaging services. An agent's code with a `home_target` is refused, and `list_channel_links` gives an agent a link's `home_target` with its `url` cut to its origin |
 | `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `list_directories`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface`, `list_general_agent_definitions`, `list_topic_agent_definitions`, `set_default_agent` | Topics as the sidebar and a topic's settings page change them, through those routes' handlers. `update_topic` is recorded as a `configuration_change` against the calling session. `GET /api/topics` answers an agent without `security` or `security_error` on any topic, since a topic's checks are `security_settings`'s grant (`handlers/topics.rs::list_topics`); a person's listing always attempts the reading. Attaching, trusting and relinking a folder, and `set_default_agent` (`PUT /api/agent-definitions/default`, the installation's starting agent with no `topic_id`, a topic's with one, recorded under `agent_definition` against the calling session), are `CallEffect::Admit` (`ResourceRoutes::admits`): they widen what later turns reach outside their sandbox, so a session that reviews calls reviews each whether or not the turn is sandboxed. `list_directories` is one too, since it reads the gateway's machine outside the session's folders; a remembered answer to it covers every folder. The two agent listings (`GET /api/agent-definitions`, `GET /api/topics/{topic_id}/agent-definitions`) give the agents a starting agent is chosen from, by id and display name, with the current choice marked `is_default`, for any topic. `DELETE /api/topics/{id}` answers 409 to an agent whose own session is in that topic. |
 | `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model`, `get_conversation_effort`, `set_conversation_effort` | Conversations as the sidebar and the conversation view change them. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, the path a message's model choice takes over the WebSocket. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). `PUT /api/conversations/{id}/effort` sets any conversation's effort through `conversation_effort::set`, recorded as `session_effort` against the calling session; `session_effort` stays the calling session's own. Sending and reply controls are `conversation_turn`'s. No tool switches a session's preset (`THE_PERSONS_ALONE`, `tool/resource/catalogue.rs`). |
-| `secret` (by name only) | Route-made (`tool/resource/secret.rs`): `list_secrets`, `get_secret`, `create_secret`, `generate_secret`, `rotate_secret`, `revoke_secret`, `restore_secret`, `validate_secret` | The secrets API. Handlers build `SecretManager::made_for(caller.config_change())`, so each management event (`created`, `generated`, `rotated`, `revoked`, `restored`) carries the calling session and `source`. For an agent, `create_secret` takes only `backend_kind` `managed` with `owner_kind` `agent` (`secret::AGENT_OWNER`), and `rotate_secret` only a managed secret and no `external_reference`: an `env` or `file` secret reads what the gateway's process can read, which the agent could then hand on. A value written by anyone but an agent makes an agent-owned secret `operator`-owned (`secret::PERSON_OWNER`, set by `SecretManager::rotate_secret` through `SecretStore::update_secret_value`), so `an_agent_may_hand_on` no longer grants it. No reading returns a value. `create_secret`, `generate_secret` and `rotate_secret` answer a `revealed_value`, but it reaches the model masked, as every registered secret value is in a tool result (`Agent::scan_output`), so a generated value is shown to no one and is used by `id` or `secret://` reference. |
+| `secret` (not in the bundle; outside `*`) | Route-made (`tool/resource/secret.rs`): `list_secrets`, `get_secret`, `create_secret`, `generate_secret`, `rotate_secret`, `revoke_secret`, `restore_secret`, `validate_secret` | The secrets API. Handlers build `SecretManager::made_for(caller.config_change())`, so each management event (`created`, `generated`, `rotated`, `revoked`, `restored`) carries the calling session and `source`. For an agent, `create_secret` takes only `backend_kind` `managed` with `owner_kind` `agent` (`secret::AGENT_OWNER`), and `rotate_secret` only a managed secret and no `external_reference`: an `env` or `file` secret reads what the gateway's process can read, which the agent could then hand on. A value written by anyone but an agent makes an agent-owned secret `operator`-owned (`secret::PERSON_OWNER`, set by `SecretManager::rotate_secret` through `SecretStore::update_secret_value`), so `an_agent_may_hand_on` no longer grants it. No reading returns a value. `create_secret`, `generate_secret` and `rotate_secret` answer a `revealed_value`, but it reaches the model masked, as every registered secret value is in a tool result (`Agent::scan_output`), so a generated value is shown to no one and is used by `id` or `secret://` reference. |
 | `remembered_answer` (not in the bundle) | Route-made (`tool/resource/remembered_answer.rs`): `list_remembered_answers`, `list_topic_remembered_answers`, `forget_remembered_answer` | Settings → Security's remembered answers. `forget_answer` records `answer_forgotten` with `source` and `made_in_session`, the forgetting agent's session, beside the answer's own `session_id`. |
-| `recovery_export` (not in the bundle) | Route-made (`tool/resource/recovery_export.rs`): `list_recovery_exports`, `create_recovery_export` | `POST /api/recovery/exports` captures an export and answers `RecoveryExportSummary` alone (`onboarding::capture_gateway_recovery_export`); Settings → Recovery's **Export now** calls it too. The bundle carries every managed secret's value and device tokens, so `GET /api/recovery/exports/{id}`, the one-shot `GET /api/recovery/export` and `POST /api/recovery/import` are in no manifest and no agent's reach. |
-| `conversation_turn` (stand-in: by name only) | Route-made (`tool/resource/conversation_turn.rs`): `submit_turn`, `get_turn`, `list_reply_controls`, `invoke_offered_reply_control`, `invoke_reply_control`: see [Acting in another conversation](#acting-in-another-conversation) | `POST /api/turns` and the reply-control routes, in a conversation outside the calling agent's own work, or one the agent opened |
-| `pending_question` (stand-in: by name only) | Route-made (`tool/resource/pending_question.rs`): `list_pending_questions`, `answer_pending_question` | `GET /api/approvals` and `POST /api/approvals/{id}` as Activity's *Waiting on you* calls them. `decide_approval` refuses the caller's own work; listing includes it. The caller's own work includes a conversation the caller opened, whose session metadata keeps the work it was opened in (`work_behind::METADATA_KEY`). A lineage that leads to a deleted session counts as the caller's own. At any offered scope, a remembered answer keeps the caller's whole lineage in `RememberedAnswer::leaves_out` (`stand_in::work_left_out`), which `SessionAnswers::load` honours, so it never answers the agent's own later questions; Settings' remembered-answer list names the agent's session it leaves out. It records `agent_stood_in` with `approval`, the question's id and `leaves_out`, in the asking session's trail for `once` and `session`; an answer remembered for a topic or everywhere outlasts that session, so its event is filed under no session and names it as `asking_session_id`. `offered` is narrowest first, and an allowing answer without `scope` is taken as `once`, which a site's or an unsandboxed-run question does not offer. An agent's allowing answer to an `unrestricted` question is refused with 409 (`permission_preset::refuse_agents_switch`), since it would switch that session's preset; a refusing one is taken. |
+| `recovery_export` (not in the bundle) | Route-made (`tool/resource/recovery_export.rs`): `list_recovery_exports`, `create_recovery_export` | `POST /api/recovery/exports` captures an export and answers `RecoveryExportSummary` alone (`onboarding::capture_gateway_recovery_export`); Settings → Recovery's **Export now** calls it too. The export carries the value of every `managed` secret, and an `env` or `file` secret by its reference alone, so `GET /api/recovery/exports/{id}`, the one-shot `GET /api/recovery/export` and `POST /api/recovery/import` are in no manifest and no agent's reach. |
+| `conversation_turn` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/conversation_turn.rs`): `submit_turn`, `get_turn`, `list_reply_controls`, `invoke_offered_reply_control`, `invoke_reply_control`: see [Acting in another conversation](#acting-in-another-conversation) | `POST /api/turns` and the reply-control routes, in a conversation outside the calling agent's own work, or one the agent opened |
+| `pending_question` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/pending_question.rs`): `list_pending_questions`, `answer_pending_question` | `GET /api/approvals` and `POST /api/approvals/{id}` as Activity's *Waiting on you* calls them. `decide_approval` refuses the caller's own work; listing includes it. The caller's own work includes a conversation the caller opened, whose session metadata keeps the work it was opened in (`work_behind::METADATA_KEY`). A lineage that leads to a deleted session counts as the caller's own. At any offered scope, a remembered answer keeps the caller's whole lineage in `RememberedAnswer::leaves_out` (`stand_in::work_left_out`), which `SessionAnswers::load` honours, so it never answers the agent's own later questions; Settings' remembered-answer list names the agent's session it leaves out. It records `agent_stood_in` with `approval`, the question's id and `leaves_out`, in the asking session's trail for `once` and `session`; an answer remembered for a topic or everywhere outlasts that session, so its event is filed under no session and names it as `asking_session_id`. `offered` is narrowest first, and an allowing answer without `scope` is taken as `once`, which a site's or an unsandboxed-run question does not offer. An agent's allowing answer to an `unrestricted` question is refused with 409 (`permission_preset::refuse_agents_switch`), since it would switch that session's preset; a refusing one is taken. |
 | `surface` (not in the bundle) | Route-made (`tool/resource/surface.rs`): `list_surfaces`, `get_surface`, `create_surface`, `rename_surface`, `write_surface_module`, `delete_surface_module`, `move_surface_module`, `create_surface_annotation`, `update_surface_annotation`, `delete_surface_annotation`, `resolve_surface_annotation`, `save_surface_to_library`, `list_library`, `get_library_entry`, `delete_library_entry` | Any session's surfaces and the library as the surface panel and the library change them. The handlers take the author from `RouteCaller::author`: `user` for a person, the calling agent's id for an agent, so a note an agent leaves or edits is the agent's. `surface_read`, `surface_write` and `surface_library` stay the calling session's own surface tools. |
 | `workflow` (not in the bundle) | Route-made (`tool/resource/workflow.rs`): `list_workflow_scripts`, `get_workflow_script`, `list_workflow_runs`, `get_workflow_run`, `cancel_workflow_run`, `resume_workflow_run` | A topic's saved workflows, read only: `GET /api/workflow-scripts/{id}` returns `WorkflowScriptDetail`, the script with its `source`, so a change through `workflow_save` can start from what is saved. Runs as Activity shows them; a Stop through the tool records `WorkflowRunCancellation` with `source` `agent request`, `actor` `workflow` and the calling session. Answering a run is `workflow_hold`'s and `run_event_post`'s in the agent's own topic, and `workflow_question`'s in any. |
-| `workflow_question` (stand-in: by name only) | Route-made (`tool/resource/workflow_question.rs`): `answer_workflow_run_hold`, `post_workflow_run_event` | `POST /api/workflow-runs/{id}/holds` with `{hold_id, verdict}` and `POST /api/workflow-runs/{id}/events` with `{kind, payload}`, on a run in any topic. `stand_in::refuse_own_run` compares the work the caller acts in with the work behind the run (`work_behind.rs`), and answers 409 where they meet: a run dispatched in the caller's lineage, one dispatched elsewhere by a reply control the caller ran or in a turn that the caller's message, reply control or schedule (made, changed, resumed or fired by it) started, one the caller works in, and one whose chain or dispatching session is no longer stored. The hold or event names the agent as its source (`surface` `agent`), and `agent_stood_in` is recorded with `workflow_run` and the run's id, filed under no session because the run outlasts the one that dispatched it, which the event's detail names as `dispatching_session_id`. It has no readings: the agent reads the run with `workflow`'s `get_workflow_run`. The work behind a run is an audit event (`work_behind`, filed under no session) written as the run starts, and every session behind it is named there, so deleting a conversation or schedule on the way changes nothing. Schedules, their firings, sessions a schedule opens, and the turns and reply controls an agent starts keep the same event, a turn's and a control's written before it begins. `work_behind::of_session` counts the turn and every reply control running in a session at that moment; a control beside the person's turn counts as behind what either does. A turn that a restart continues takes the record of the one it continues (`of_continued_turn`). |
+| `workflow_question` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/workflow_question.rs`): `answer_workflow_run_hold`, `post_workflow_run_event` | `POST /api/workflow-runs/{id}/holds` with `{hold_id, verdict}` and `POST /api/workflow-runs/{id}/events` with `{kind, payload}`, on a run in any topic. `stand_in::refuse_own_run` compares the work the caller acts in with the work behind the run (`work_behind.rs`), and answers 409 where they meet: a run dispatched in the caller's lineage, one dispatched elsewhere by a reply control the caller ran or in a turn that the caller's message, reply control or schedule (made, changed, resumed or fired by it) started, one the caller works in, and one whose chain or dispatching session is no longer stored. The hold or event names the agent as its source (`surface` `agent`), and `agent_stood_in` is recorded with `workflow_run` and the run's id, filed under no session because the run outlasts the one that dispatched it, which the event's detail names as `dispatching_session_id`. It has no readings: the agent reads the run with `workflow`'s `get_workflow_run`. The work behind a run is an audit event (`work_behind`, filed under no session) written as the run starts, and every session behind it is named there, so deleting a conversation or schedule on the way changes nothing. Schedules, their firings, sessions a schedule opens, and the turns and reply controls an agent starts keep the same event, a turn's and a control's written before it begins. `work_behind::of_session` counts the turn and every reply control running in a session at that moment; a control beside the person's turn counts as behind what either does. A turn that a restart continues takes the record of the one it continues (`of_continued_turn`). |
 | `turn_graph` | Route-made (`tool/resource/turn_graph.rs`): `get_turn_graph`, `get_turn_graph_revision`, `diff_turn_graph`, `propose_turn_graph`, `activate_turn_graph_revision` | The install's turn graph as **Settings → Turn graph** changes it. A proposal carries the whole graph. It is recorded as the next revision whether or not it validates; a valid one serves at once, an invalid one leaves the earlier revision serving. `admits` is empty, so neither change is asked about for widening reach. A change is recorded as `turn_graph_revision_activated` or `turn_graph_revision_failed` against the calling session. See [Turn graph](interfaces-and-tooling.md#turn-graph) |
 | `security_settings` | `read` with `scope` (`install`, `topic` or `session`), `save` with `scope` (`install` or `topic`); `topic_id` for topic scope only | Session scope reads the running session's `permission_preset`; a `save` there is refused, the preset being the person's to switch. Installation and topic scope support `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), and `permission_preset`; `null` clears a scope's setting. `read` returns `effective`, `overrides`, `relaxed` and `available_tools` for the scope. `effective` is the scope's cascade result and no one session's state: its `permission_preset` is the preset a new session starts under, and a session whose preset was switched follows its own. A topic's reading is asked for here, one scope at a time |
 | `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section` and optional `key`; `save` additionally takes `revision` and `values` | A plugin section's defaults or one catalogue key's values. Save all fields or pass null to clear an override. See [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
 | `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable`, `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`, `revoke_secret` without `secret_id`; enablement changes with `scope` (`topic`, `install`, `none` for install only) and `topic_id` (`topic_id` alone means `scope` `topic`), defaulting with neither to the session's topic or, in the general scope, the install | Installed plugins, their enablement and secret grants, through `plugin::installation` and `PluginService::{remove, set_secret_binding}`; recorded as `plugin_installed`, `plugin_enabled`, `plugin_disabled`, `plugin_removed`, `secret_granted` and `secret_revoked` audit events against the session, not as `configuration_change`. `list` gives each plugin's declared `secrets` with `granted_secret_id`. An agent's grant is refused unless `secret::an_agent_may_hand_on` (managed, owned by `agent`): a plugin's isolate reads what it is granted, and the agent may have installed it. `remove` and `revoke_secret` are `Act`; `install`, `enable` and `grant_secret` are `Admit`. See [Plugin packages](interfaces-and-tooling.md#plugin-packages) |
 
-`list` and `read`, and a route-made tool's `explain` and its `GET` operations
-other than those in `admits` (`topic`'s `list_directories`),
-are observations (`Tool::effect` returns `Observe`): with the tool granted
-they run in a `read_only` session, where every other action is refused. On `model_provider`, `session_effort`, `security_settings` and `plugin_settings`, the arguments the tool's
-`IGNORED` table names for the call's `list` or `read` action are discarded
-after the call hook has seen the call as raised and before any check
-(`Tool::normalise_call`, `without_ignored_arguments` in
-`swage-tool/src/normalisation.rs`), and on `plugin_package` those it names
-for each action. Only the named arguments go: every other argument is
-validated as sent, so an argument the tool does not declare is still
-refused by the schema (`additionalProperties: false`). The call record keeps the
-arguments as raised; a call that discarded arguments and was not refused
-also records the arguments it ran with under `admitted_as`
+`list` and `read`, and a route-made tool's `explain` and the operations that
+only read, are observations (`Tool::effect` returns `Observe`): with the tool
+granted they run in a `read_only` session, where every other action is
+refused. An operation only reads where its route is a `GET`, but for `topic`'s
+`list_directories` and `settings`' `discover_provider_models`, which saves the
+listing it reads; `settings`' `describe_provider_capabilities`, a `POST`, only
+reads too.
+
+On `model_provider`, `session_effort`, `security_settings` and
+`plugin_settings`, the arguments the tool's `IGNORED` table names for the
+call's `list` or `read` action are discarded after the call hook has seen the
+call as raised and before any check (`Tool::normalise_call`,
+`without_ignored_arguments` in `swage-tool/src/normalisation.rs`), and on
+`plugin_package` those it names for each action. Only the named arguments go:
+every other argument is validated as sent, so an argument the tool does not
+declare is still refused by the schema (`additionalProperties: false`). The
+call record keeps the arguments as raised; a call that discarded arguments and
+was not refused also records the arguments it ran with under `admitted_as`
 (`Admission::admitted_as` is absent when they equal the raised ones).
 
-Every applied change the hand-written tools make is one
-`configuration_change` event with `source` the tool's name and
-`session_id` the calling session (`config_change.rs`),
-except `plugin_package`'s, which are `plugin_installed`, `plugin_enabled`,
-`plugin_disabled`, `plugin_removed`, `secret_granted` and `secret_revoked`
-events against the session.
-A route-made tool's
-change is recorded as the route records a person's, with the calling
-session in place of the operator wherever the route records one
-(`RouteCaller`); the call itself is in the tool-call record either way.
+The fields that name the caller differ by record. The call itself is in the
+tool-call record either way.
+
+| Change | Record | Names the caller in |
+|---|---|---|
+| By `agent_definition`, `model_provider`, `session_effort`, `security_settings`, `plugin_settings` or `settings`; `update_topic`; `set_default_agent`; a topic's folders; `switch_skill`; `set_conversation_model`; `set_conversation_effort` | `configuration_change` | `source` (the tool), `session_id` |
+| `create_channel_link_code` | `configuration_change`, `entity_kind` `channel_link_code`, with the code left out | `source`, `session_id` |
+| By `turn_graph` | `turn_graph_revision_activated` or `turn_graph_revision_failed` | `session_id` |
+| By `plugin_package` | `plugin_installed`, `plugin_enabled`, `plugin_disabled`, `plugin_removed`, `secret_granted` or `secret_revoked` | `session_id`; `source` too on the last three |
+| By `secret` | `created`, `generated`, `rotated`, `revoked` or `restored` | `source`, `session_id` |
+| `forget_remembered_answer` | `answer_forgotten` | `source`, `made_in_session`; `session_id` is the session the answer was remembered for, if any |
+| By a stand-in | `agent_stood_in` | `source`, `agent_id`, `agent_session_id`; `session_id` is the conversation acted in, where there is one |
+| By `surface` | The surface's own events | `author` (the agent's id), except `surface_created`; `session_id` is the surface's session, where there is one |
+| `add_topic_default_surface`, `remove_topic_default_surface` | `default_surface_designated`, `default_surface_withdrawn` | Nothing |
+| `cancel_workflow_run` | `cancellation_requested` on the run, or `drain_stop_requested` where its script had already returned or thrown | `actor` (the tool) and `session_id` in the event's metadata; `source` is `agent request` |
+| `create_conversation_branch`, `abandon_thread` | `thread_branched`, `thread_abandoned` | Nothing |
+| `cancel_conversation_turn` | The turn's `state_transition` | Nothing |
+| `resume_workflow_run` | `started` on the run | Nothing |
+| Creating or deleting a topic; creating or deleting a conversation; creating or archiving material; `create_recovery_export`; `restart_gateway` | None of its own beyond the tool call. Deleting a topic records `plugin_enablement_cleared` for each plugin the topic had an enablement answer for | Nothing |
+
 Changes apply to turns that start after them; a session keeps a model or
 effort chosen for it.
+
+### Settings from an agent
+
+`change_settings` takes `{"change": {…}}`, a JSON merge patch over the
+document `get_settings` returns: a named setting takes its value, an object
+merges, a list replaces the list, and `null` removes an entry or clears a
+setting. What the patch leaves out keeps its value. `restart_required` in the
+answer says that the change waits for a restart. `restart_gateway` ends every
+running turn, and is refused where the gateway was not started by something
+that starts it again (`SWAGE_MANAGED_GATEWAY` set to `1` or `true`).
+
+What an agent reads: each address (a provider's `base_url`, the search
+backend's `base_url`) as its origin, a provider's key as `has_credential`
+alone, `api_key_env` and `api_key_secret_ref` left out.
+
+Refused from an agent:
+
+| Change | Refused |
+|---|---|
+| Python `runtime_path`, browser `binary_path`, browser `allow_hosts` | Unless `null` |
+| A provider's `api_key_env`, `api_key_secret_ref`, `command` or `state_dir` | Unless `null`. Give a key the agent has as `api_key` |
+| A provider's `base_url`, `protocol`, `adapter` or `plaintext_credentials`, to a new value | Where the provider holds a key or any field of the row above. Removing the provider is allowed |
+| A provider's `base_url`, the search backend's `base_url` | Where the address resolves to a private, loopback, link-local or metadata address or one this machine holds, unless its scheme, host and port are already a provider's or the search backend's in the person's settings |
+
+Later calls to an address an agent set are held to the same rule by the peer
+each connection reaches, redirects included, and stop where it is refused. A
+plugin wrapped around calls to such an address is refused every granted secret
+for them, and a call it reports a secret on is stopped. `agent_set_addresses`
+in the settings answer names the settings that hold such an address, by dotted
+path (`providers.<id>.base_url`). The person's **Trust this address** in
+Settings makes one theirs and lifts both.
+
+No tool lists the models of a provider not yet saved, reads a provider's
+sign-in, or signs a provider in or out.
 
 ### Model settings
 
@@ -273,14 +270,14 @@ effort chosen for it.
 | Field | Values | `null` clears it, so that what applies is | Refused |
 |---|---|---|---|
 | `default_effort` | an effort level | the listing's default, where it declares one the model's effort control does not exclude | A new or changed level on a model served no effort control, naming the model; a level it already had is kept |
-| `reasoning_replay` | `off`, `tool_rounds`, `every_request` | the listing's value, else the provider's default | For a `codex` or `plugin` provider, `null` included |
+| `reasoning_replay` | `off`, `tool_rounds`, `every_request` | the listing's value, else the provider's default | For a `codex`, `antigravity`, `claude-subscription` or `plugin` provider, `null` included |
 | `accepts_supplied_reasoning` | `true`, `false` | false where the listing says the model does not reason, else the protocol's default | Never |
 | `drops_earlier_reasoning` | `true`, `false` | the protocol's default | Never |
 | `effort_change_costs_cache` | `true`, `false` | the listing's answer, else the protocol's for that model | Never |
 | `reads_images` | `true`, `false` | the listing's value, else the protocol's default; always false where the provider's protocol carries no images | `true` for a provider whose protocol carries no images |
 | `supports_tools` | `true`, `false` | the listing's value, else the protocol's default | Never |
-| `make_default` | `true` | — | — |
-| `make_light_work` | `true` makes the model the Light work model; `false` leaves the install with none where this model is it, and otherwise changes nothing | — | `true` for a switched-off model |
+| `make_default` | `true` | — | For a switched-off model |
+| `make_light_work` | `true` makes the model the Light work model; `false` leaves the install with none where this model is it, and otherwise changes nothing | — | `true`, for a switched-off model |
 
 - A refused `update` applies none of its settings and records no change.
 - `list` and `update` answer with `default_model` and `light_model` (null
@@ -290,8 +287,8 @@ effort chosen for it.
   `effort_change_costs_cache`, `reads_images` and `supports_tools` in force,
   each beside a `<name>_source`: `model`, `listing`, `protocol_default`,
   `provider` for an output limit the endpoint stated, or null where no
-  source gives a value. A model on a `codex` or `plugin` provider has
-  `reasoning_replay` `off` from `protocol_default`.
+  source gives a value. A model on a `codex`, `antigravity`, `claude-subscription`
+  or `plugin` provider has `reasoning_replay` `off` from `protocol_default`.
 - Only `list` gives the model's own `capabilities`, and `missing_from_listing`
   when the provider's listing no longer names it.
 - An `update` of one setting is recorded under that setting's action
@@ -372,42 +369,22 @@ Effort resolves through a three-step fallback:
 
 1. **Per-turn override** — an explicit `effort_override` passed by the
    caller (workflow dispatches, delegated turns).
-2. **Session metadata** — the `effort` key of the session's metadata JSON,
-   read back on each turn (`turn::requested_effort`). Set at session
-   creation via the `effort` field of `CreateConversationRequest`, and
-   changed or cleared at any point by `PUT /api/conversations/{id}/effort`
-   (`SetConversationEffortRequest { effort: Effort | null }`, answered with
-   `ConversationEffortResponse`; `conversation_effort::set`), and read by
-   `GET` on the same path. An agent holding `session_effort` reads and
-   changes its own session's the same way. `null`
-   removes the key (`clear_session_metadata_key`), so turns fall to step 3;
-   a JSON `null` *stored* under the key is a workflow worker's pin to no
-   effort and is distinct from an absent key. A change reaches the next
-   turn, never one already running; each one records a `set_session_effort`
-   config-change audit event with the effort before and after, and
-   announces `session_updated`. A session's changes, the model-switch fit
-   below included, are made one at a time (`AppState::effort_changes`),
-   each reading the effort it replaces once the one before it has
-   finished. The session's metadata is written first and the audit event
-   after, as a separate write (`conversation_effort.rs`): where the event
-   cannot be recorded the change still stands, the call fails, no
-   `session_updated` is announced, and the next change's event names that
-   unrecorded effort as its prior. `ConversationDetail.effort` and
-   `ConversationResponse.effort` carry the chosen effort (a valid level
-   only; absent otherwise). Where a person's message makes another model
-   the session's own (`turn.rs` as the turn takes the session, and
-   `websocket/dispatch.rs` `select_conversation_model` for a message that
-   waits), `conversation_effort::fit_to_selected_model` clears a chosen
-   effort the new model's `EffortChoices::serves` refuses, recording it with
-   source `model_choice`; a model the catalogue cannot describe leaves it.
-   Both paths act only where the message names a model other than the
-   session's `selected_model_id`, or the session's choice was unmatched;
-   naming the model it already has changes nothing.
-3. **Model default** — `ModelEndpointConfig::default_effort_in_force`:
-   the row's own `default_effort` (`ModelEndpointConfig` in config,
-   `ModelSettings` on the wire), else the listing's
-   `listed.default_effort` unless the model's effort control excludes that
-   level. Every turn using that model inherits it unless overridden above.
+2. **Session** — the effort chosen for the session. Set it with the `effort`
+   field when creating the conversation, read it with
+   `GET /api/conversations/{id}/effort`, and change it with `PUT` on the same
+   path (`{"effort": <level>}`; `null` clears it). `session_effort` does the
+   same for the calling session. A change reaches the next turn, never one
+   already running, and is recorded as `set_session_effort` with the effort
+   before and after. If the record cannot be written the call fails, though
+   the change stands. `ConversationDetail.effort` and
+   `ConversationResponse.effort` carry the chosen effort, and are absent
+   without one. When the session is moved to another model that does not take
+   the chosen effort, the effort is cleared: by a person's message, recorded
+   with source `model_choice`, or by `set_conversation_model`, recorded with
+   its caller. An effort the model does not list is otherwise kept, and clamped
+   when a turn runs.
+3. **Model default** — the row's own `default_effort`, else the listing's,
+   unless the model's effort control excludes that level.
 
 When none of these supplies a value, the turn sends no effort control.
 
@@ -415,77 +392,20 @@ Only an effort the person chose is stored: when conversation creation
 omits `effort`, the session keeps none, and each turn takes the default of
 whichever model serves it.
 
-The composer's **Effort** menu (`MessageInput.svelte`) is driven by the
-effort choices for the model the next turn runs on (the composer's choice,
-else the session's or default model):
-`ConversationModelCatalogue.effort_choices[<key>]`, or, where the
-composer's agent carries no catalogue and its model list falls back to
-Settings, `SettingsResponse.model_effort_choices[<key>]`. For a switch
-(`switch_on` set), **Reasoning off** and **On** (value `switch_on`; a
-stored level other than `off` shows as On); otherwise the `levels`, `off`
-among them where the model can switch off. With no levels and no switch,
-or no entry for the model, it offers no level: the menu shows only where a
-session keeps an effort, as a disabled `(not offered by this model)` or
-`(this model's levels are unknown)` option beside **Model's default**.
-Before a session exists the choice is a draft sent as the creation
-request's `effort`, reset to the default when the composer's model does
-not serve it. With a session open, every composer showing the
-session shows the same effort: the one the gateway last reported for it,
-read with `GET` when a composer opens the session and again on the
-session's `session_updated` and after the client's channel lags or
-reconnects. Until the gateway has answered, the composer shows
-`ConversationDetail.effort`. Changes made in quick succession are sent
-one after another, so the last one made stands. A change that lands
-becomes the shown effort; a refused change leaves the shown effort as it
-was and shows why, in whichever composer shows the session when the
-refusal arrives. A change counts as ended only once a read made after its
-answer has come back, because other clients may change the effort
-meanwhile. While a change is on its way, that session's composer refuses
-to send (Send and Queue are blocked, and a send prepared earlier, as a
-branch's is, checks again when it is used) and shows **Changing the
-effort…**; a refused change leaves the draft unsent. A model
-chosen in the composer but not yet sent changes nothing. The menu shows
-**Model's default** in place of a held effort only where sending makes
-that model the session's own (it differs from `selected_model_id`, or the
-session's choice was unmatched) and it does not serve the effort, which is
-what the gateway's fit leaves once the message goes; with the session's
-own model chosen again, the held effort is shown, as not offered where the
-model lacks it.
+`EffortChoices` says what a model takes: `levels`, `switch_on` for a model
+whose reasoning only switches, and `change_costs_cache`. Read it at
+`ConversationModelCatalogue.effort_choices[<key>]` or
+`SettingsResponse.model_effort_choices[<key>]`.
 
-Where `EffortChoices.change_costs_cache` is set for that model, or there
-is no entry for it, and a session is open, a change waits on an inline
-confirmation (**Change effort** / **Keep …**) before the route is called.
-The write reaches the session at once, while the session is still on its
-own model, so with another model chosen in the composer the session's
-model (`modelFallback`) is checked too, and the question names it.
-The question belongs to the model it was asked for: choosing another model
-drops it, and a confirmation is re-checked against the model's choices.
-`change_costs_cache` is `ModelEndpointConfig::effort_change_costs_cache`:
-the row's `capabilities.effort_change_costs_cache`, else the listing's
-(`listed.effort_change_costs_cache`, from a listing's `swage` block), else
-`Protocol::effort_change_costs_cache(model_id)` — `true` for `anthropic`,
-and for a Claude model id on any other protocol (`names_a_claude_model`:
-`claude-…` after the last `/`, so `anthropic/claude-…`, Vertex's
-`publishers/anthropic/models/claude-…` and Bedrock ARNs count, with any
-prefix up to `anthropic.` dropped, so Bedrock's `anthropic.claude-…` and
-its regional profiles `us.anthropic.claude-…` count), since Anthropic's
-prompt cache keeps no message across a change to thinking settings;
-`false` otherwise. Settings → Providers shows it as **Prompt
-cache after an effort change** (Lost / Kept) on rows that have an effort
-control, with each row's default in
-`ProviderCapabilitiesResponse.effort_change_costs_cache[<key>]`.
-
-Settings → Providers shows **Default effort** on a model row only where
-`SettingsResponse.model_effort_choices[<key>].levels` is non-empty or the
-row has its own `default_effort`. The options are those levels
-(`served_effort(protocol).choices()`), with **On** beside `off` where
-`switch_on` is set (a switch, saved as `switch_on` or kept as the level
-already saved), a first option that clears the row's value (labelled
-`From listing (<level>)` when a listed default applies to the effective
-choices, with Off or On for a switch, else `No effort`), and the row's own value
-as a disabled `(unavailable)` option when it is not among the levels and
-the control is not a switch (on a switch, a saved level other than `off`
-is the **On** option). It sets the row's `default_effort`.
+`change_costs_cache` says whether a request at another effort than the one
+before loses the provider's prompt cache. It is the row's
+`capabilities.effort_change_costs_cache`, else the listing's, else the
+protocol's default: `true` for `anthropic` and for a Claude model id on any
+other protocol (`claude-…` after the last `/`, with any prefix up to
+`anthropic.` dropped, so OpenRouter's `anthropic/claude-…`, Vertex's
+`publishers/anthropic/models/claude-…` and Bedrock's `us.anthropic.claude-…`
+count), `false` otherwise. The routes apply a change at once and ask nothing;
+the web composer asks the person first where the change costs the cache.
 
 A listing's switch that names no field for it (one that says only that
 the model reasons: `listed.effort` is `Switch`, the row has no
@@ -558,6 +478,7 @@ The built-in adapters declare:
 | Responses (OpenAI) | Same as Chat Completions |
 | Google | Budget (`google_effort_capability`, id trimmed and lower-cased): prefix `gemini-2.5-flash-lite` `512`–`24576` tokens, other prefix `gemini-2.5-flash` `1`–`24576` tokens; `can_disable: true`. Any other id returns `None`. |
 | Codex | Levels: `low`, `medium`, `high`, `xhigh`; `can_disable: false` for ids starting `gpt-5.`; others return `None` |
+| Antigravity, Claude subscription | `None` from the protocol; the program's listing declares levels, `can_disable: false` (`installed_program::account::models`) |
 | Plugin | `None` from the adapter's own account; a plugin adapter's `models()` declares controls as a listing |
 
 A catalogue entry's `capabilities.effort` overrides the listing's and the
@@ -569,7 +490,8 @@ own declaration and its provider's protocol: `None` on every protocol; any
 shape on `plugin`; `Levels` on `openai`, `openai-responses`, `anthropic`
 and `openrouter`; `Budget` on `google`; `Switch` on `openrouter`, and on
 `openai` when the row's own `effort_parameters.switch` is set; `Levels`
-with `can_disable: false` on `codex`. Config validation
+with `can_disable: false` on `codex`, `antigravity` and
+`claude-subscription`. Config validation
 (`swage-config/src/validation.rs`) refuses every other combination at
 `models.entries.<id>.capabilities.effort`.
 
@@ -741,7 +663,16 @@ plugin and nested Python dispatchers:
   leaves its navigation unfinished, and the page's next call releases it
   first (`release_unfinished_navigation`), so it does not wait behind it.
   With no call running, an undecided host is refused and reported with the
-  next observation. A
+  next observation. A frame's document requests are held and decided the
+  same way while a `browser_act` call runs, and go on undecided otherwise.
+  `watch_sites` hears those of frames in the page's own process and
+  `watch_moved_frames`, on the browser's own DevTools session, those of a
+  frame Chromium has moved to another process, as it does one that loaded
+  from another site; a frame nested inside such a frame is not held. A
+  refused frame fails the call where it belongs to the document the call
+  acted on, as when a form is posted into it. Where it belongs to a page the
+  call opened (`in_newer_document`), the call succeeds and the refusal is a
+  note. A
   decided host is kept for the page only while later calls run under the
   same call policy (`hold_sites` compares `TurnCallPolicy`).
   `browser_navigate` decides each site afresh, except the host the page
@@ -775,6 +706,14 @@ plugin and nested Python dispatchers:
   sandbox, but a command it was given leave to run may run outside it. The
   commands and file changes it asks to make are judged as calls of those tools
   (`ToolDispatcher::review_action`), and raise the same questions.
+- Turns in Antigravity and Claude Code (`installed_program/`) follow the
+  preset by the same review. Claude Code is started without tools of its own,
+  so all it does is a call of the session's tools. Antigravity asks leave for
+  each action of its own, which is judged as `shell`, `file_read`,
+  `file_write` or `file_edit` (`installed_program/requests.rs`). Its command
+  counts as confined only where every root of the session is writable with
+  nothing narrower inside it (`reach::holds_whole`) and the command does not
+  ask to leave Antigravity's sandbox.
 
 `GET`/`PUT /api/conversations/{id}/permission-preset` reads and switches it.
 The switch is the person's alone: no tool offers the `PUT`, and an agent
@@ -806,10 +745,9 @@ current `deny` list. Changes saved in Settings apply to new turns.
 1. **Deny wins.** A tool name or glob pattern matching the tool returns
    `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
-   `"*"` wildcard, or bundle expansion. `"*"` never matches
-   `security_settings`, `turn_graph`, `settings`, `channel`, `secret` or a
-   stand-in tool (`EXPLICIT_GRANT_TOOLS`), each of which needs a direct or bundle
-   grant. No match → `PermissionDenied(NotAllowed)`.
+   `"*"` wildcard, or bundle expansion. `"*"` never matches a tool in
+   `EXPLICIT_GRANT_TOOLS`: see [Tools a wildcard leaves
+   out](#tools-a-wildcard-leaves-out). No match → `PermissionDenied(NotAllowed)`.
 3. **Approval check.** If the tool matches a `require_approval` entry
    (direct or bundle-expanded), return `RequiresApproval` carrying the
    entry's own `timeout` and `timeout_policy`, if it sets them (the
@@ -847,13 +785,33 @@ re-exported by `swage-config/src/model.rs`) is:
   (`material_read`), `memory-authoring` (`memory_save`, `memory_edit`,
   `memory_delete`, offered only in a conversation a person opened)
 
+### Tools a wildcard leaves out
+
+`EXPLICIT_GRANT_TOOLS` (`swage-tool/src/permission.rs`) is
+`security_settings`, `settings`, `channel`, `turn_graph`, `secret`,
+`conversation_turn`, `pending_question` and `workflow_question`. The shipped
+`configuration` bundle lists the first four; no shipped bundle lists the
+others. An `allow` list grants one by its name or by a bundle that lists it,
+never by `*`.
+
+| Session's agent definition | Offered where |
+|---|---|
+| Sets no `tool_permissions` (the shipped `gateway` among them) | The resolved configuration's `allow` grants it |
+| Sets `tool_permissions` | The resolved configuration's `allow` and the definition's `allow` both grant it. A definition's omitted `allow` is `["*"]`, which does not |
+
+The resolved configuration's `allow` is that of the innermost layer that sets
+one: the agent's `config.toml`, else the topic's, else the install's
+(**Settings → Tools → Tool allow rules**).
+
 ### Effect of a restricted allow list
 
 When an agent definition sets `allow: ["tool_a", "tool_b"]`, the overlay
 intersects with the config's default `["*"]`. Since `*` on the config side
-defers to the overlay, the effective allow becomes `["tool_a", "tool_b"]`.
-Any configured `require_approval` entries for tools outside the effective
-allow list are inert. Setting `allow: []` yields zero permitted tools.
+defers to the overlay, the effective allow becomes `["tool_a", "tool_b"]`,
+less any tool in `EXPLICIT_GRANT_TOOLS`, which the config's `*` does not
+grant. Any configured `require_approval` entries for tools outside the
+effective allow list are inert. Setting `allow: []` yields zero permitted
+tools.
 
 ## Dispatch-bound grant intersection
 
@@ -1000,9 +958,11 @@ served outside the sandbox, under every `sandbox.network` value:
   connect to: its workspace and attachments, the SSH agent (`SSH_AUTH_SOCK`
   and each `IdentityAgent` ssh's configuration names), the sandbox's own
   channels to the gateway, and `sandbox.local_sockets`. One hidden by a mask
-  or by the sandbox's own `/tmp` or `/dev` is mounted read-only where it was
-  (`policy_mounts`); `/tmp` itself never is. `local_sockets.rs` adds the
-  system's name lookups. Landlock refuses the rest where it can
+  or by the sandbox's own `/tmp` or `/dev` is mounted where it was,
+  read-only but for the channels to the gateway. `/tmp`, `/dev` and
+  `/dev/shm` themselves are never mounted; naming `/tmp` opens the sockets
+  in folders beneath it that the turn can already see. `local_sockets.rs`
+  adds the system's name lookups. Landlock refuses the rest where it can
   (ABI 9 by path, ABI 6 for abstract sockets). On a kernel below ABI 9
   bubblewrap binds `/dev/null` over each refused socket found as the sandbox
   starts, and the command sandbox starts once more if one goes in between. `/run/user/<uid>` is masked
@@ -1028,10 +988,6 @@ may listen where a command can reach: Chromium is started with
 `--remote-debugging-pipe` and no debugging port. `browser/devtools_pipe.rs`
 joins the pipe to a loopback WebSocket that takes one connection, at a random
 path, for the client library that needs an address.
-
-A new way for a sandboxed process to reach the host, such as another socket
-the gateway serves it, goes in `reachable_sockets`; one the gateway opens for
-its own use must need a secret a command cannot read.
 
 #### Git, credentials and signing
 
@@ -1125,7 +1081,10 @@ also their session bus, runtime directory and GnuPG home
 or an agent's `config.toml` that sets that list fails to load. Nothing filters
 that list: a provider key or the secret store's key named in
 `environment_passthrough` reaches every such process, so they are absent
-only while the install leaves them off it.
+only while the install leaves them off it. The exception is an installed
+program that runs turns on the operator's own account
+(`CommandPlacement::OperatorAccount`: Antigravity, Claude Code), which takes
+what a host process does without that list.
 
 To turn sandboxing off for a topic, add this to its `config.toml`:
 
@@ -1536,46 +1495,42 @@ In the install's `config.toml` either key needs a gateway restart; a topic's or 
 agent's `config.toml` (the overlay's `PartialExperimentationConfig`) applies
 from the next turn under that scope.
 
-Location ids are application-defined strings. The shipped locations are
-`context.assembly`, `context.working_norms`,
-`context.material_quoting` (how much reference material a turn quotes whole), `task.prompt`,
-`prompts.memory_curator`, `prompts.succession_summary` (the instruction a
-conversation summary is written under, selected when a session first needs a
-summary), `prompts.request_judge` (the request judge's instruction),
-`turn.closing_account_request` (the request for a final account when the last
-round after tool rounds returns none; sets
-`AgentConfig::closing_account_request`), `turn.reasoning_replay_default`
-(the earlier-reasoning reach for a model with no `reasoning_replay` of its
-own; see [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)),
-`turn.short_replies_default` (the short-replies answer for a model with no
-`short_replies` of its own; see
-[Short replies](interfaces-and-tooling.md#short-replies)),
-`turn.recent_result_images` (how many of the newest tool-result images a
-model that reads images is sent as images; see
-[Images in tool results](interfaces-and-tooling.md#images-in-tool-results)),
-`browser.snapshot_priority` (which subtrees an over-limit browser snapshot
-elides last) and `prompts.delivered_material_frame`
-(the frame around material another conversation wrote — a delegated agent's
-result, a platform notice — drawn once per session). Constants:
-`LOCATION_*` in `swage-gateway/src/experimentation.rs`, and
-`SNAPSHOT_PRIORITY_LOCATION` in `swage-gateway/src/browser/lifecycle.rs`.
+The shipped locations:
+
+| Location | What it changes | Variants, the default first |
+|---|---|---|
+| `context.assembly` | How a turn's context is put together | The assembly `[context] assembly` names, then those in `[context] alternatives`: see [Alternatives](#alternatives) |
+| `context.working_norms` | The working-norms text a model is given | `authored-v1`, `family-fallback` |
+| `context.material_quoting` | How much reference material a turn quotes whole | `short-whole-v1` |
+| `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
+| `prompts.memory_curator` | The memory curator's instructions | `default` |
+| `prompts.succession_summary` | The instruction a conversation summary is written under, chosen when a session first needs one | `default` |
+| `prompts.request_judge` | The request judge's instruction | `default`, `reach-tiers` |
+| `prompts.delivered_material_frame` | The frame around material another conversation wrote, such as a delegated agent's result | `authored` |
+| `turn.closing_account_request` | The request for a final account when the model's last round after tool rounds returns none | `authored` |
+| `turn.reasoning_replay_default` | How far earlier reasoning is sent back to a model with no [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning) setting of its own | `provider_default` |
+| `turn.short_replies_default` | Whether a model with no [Short replies](interfaces-and-tooling.md#short-replies) setting of its own is asked for short replies | `model_default` |
+| `turn.recent_result_images` | How many of the newest [images in tool results](interfaces-and-tooling.md#images-in-tool-results) a model that reads images is sent as images, where `[tools] recent_result_images` is unset | `authored`, which sends three |
+| `browser.snapshot_priority` | What a browser snapshot too large for its limit keeps | `page-outline`, and `interactive` once the location has an entry of its own |
+
+A location with one variant always serves it, and forcing any other name is
+refused.
+
 Plugin packages add locations by their `variant_of` declarations:
 `slot.<slot>`, `tools.<name>`, `providers.<name>`, `reply_controls.<name>`,
-`hooks.<point>.<function>` and `provider_wrappers.<name>`
-(`WRAPPER_LOCATION` in `swage-gateway/src/plugin/function.rs`), each
-controlled by the same `enabled` and `forced_variant` keys.
+`hooks.<point>.<function>` and `provider_wrappers.<name>`. Their variants are
+the names of the plugins that share the function and, for a slot, the filler
+the turn graph names, which is its default. The same `enabled` and
+`forced_variant` keys apply.
 
-The request judge is configured at install scope. Set
-`prompts.request_judge` in the install's experimentation settings. Topic
-and agent settings do not affect this location.
+`prompts.request_judge` is read from the install's settings alone; a topic's
+or an agent's entry for it has no effect.
 
 ### Alternatives
 
 What can be forced or drawn at a location depends on the alternatives
-registered there. On this tree, alternatives are defined in code — each
-location's choice point names its registered variants — except for
-`context.assembly`, where the operator authors alternatives as JavaScript
-files.
+registered there. Those of `context.assembly` are JavaScript files the
+operator writes; every other location's are the ones in the table above.
 
 A context assembly alternative is a `<name>.js` file placed in an
 `assemblies/` directory under the config hierarchy (global, topic, or
@@ -1637,32 +1592,21 @@ which stay out. If the final composition ends up genuinely empty (every
 baseline element was declared omitted and the script added nothing else),
 the assembly also falls back to the default.
 
-Outside `context.assembly`, use the choices registered by the gateway.
-`context.working_norms` offers `authored-v1` (default) and
-`family-fallback`. `task.prompt` offers only `definition`.
-`prompts.memory_curator` offers only `default`.
-`turn.reasoning_replay_default` offers only `provider_default`; selection
-runs at turn admission, so it binds when the session starts its first turn
-and later turns reuse the record. A model's own `reasoning_replay`
-overrides it.
-`turn.short_replies_default` offers only `model_default` and binds the same
-way. A drawn answer is written into the turn's configuration for each model
-with no `short_replies` of its own
-(`turn::configuration::with_drawn_short_replies`), so the turn's provider is
-built with it; a model's own `short_replies` overrides it.
-`turn.recent_result_images` offers only `authored`
-(`swage_core::AUTHORED_RECENT_RESULT_IMAGES`, 3) and binds the same way. It
-is drawn only where `turn::configuration::recent_result_images_drawn` holds:
-the session model reads images and `[tools] recent_result_images` is unset,
-which overrides it.
-`browser.snapshot_priority` offers `page-outline` (default: subtrees holding
-a heading or navigation are elided last) and `interactive` (no outline
-preference). `interactive` is registered only while the resolved
-`experimentation.locations` has a `"browser.snapshot_priority"` key;
-otherwise only `page-outline` is registered. Selection runs only when a
-snapshot with accessibility page content exceeds `max_snapshot_bytes` (the
-flat DOM fallback returns before it), and there an invalid pin fails the
-snapshot call with "the browser snapshot settings are invalid".
+When a location is selected:
+
+- The `turn.` locations are selected at the session's first turn, and later
+  turns reuse the record. `turn.recent_result_images` is the exception: it is
+  selected at the first turn that runs on a model that reads images while
+  `[tools] recent_result_images` is unset, which may be a later turn or none.
+  A model's own `reasoning_replay` or `short_replies`, and a count set in
+  `[tools] recent_result_images`, override what is selected.
+- `browser.snapshot_priority` is selected when a snapshot with accessibility
+  page content first exceeds `max_snapshot_bytes`; a flat DOM fallback selects
+  none. `page-outline` elides subtrees holding a heading or navigation last;
+  `interactive` has no outline preference. `interactive` can be drawn or
+  forced only while `experimentation.locations` has a
+  `"browser.snapshot_priority"` key. An invalid pin fails the snapshot call
+  with "the browser snapshot settings are invalid".
 
 ### Where selections are shown
 

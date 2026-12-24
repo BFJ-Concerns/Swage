@@ -445,6 +445,23 @@ it("shows the tool permissions and workspace root the turn ran with", async () =
   expect(tools).toContain("Workspace root: /srv/topics/example");
 });
 
+it("shows the tools the turn was sent, and those its agent names without being given them", async () => {
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
+    effective_tool_permissions: {
+      sent: ["file_read", "shell"],
+      without_effect: [{ name: "settings", reason: "not_allowed" }],
+      allow: ["*"], deny: [], require_approval: [],
+    },
+  }, running: false, isolation: null });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "tools", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Tool settings"]')).not.toBeNull());
+  const tools = document.querySelector('[aria-label="Tool settings"]')!;
+  expect(tools.textContent).toContain("Sent to the model: file_read, shell");
+  expect(tools.querySelector("li")?.textContent).toBe(
+    "settings: not allowed on this installation. To allow it, name it in Tool allow rules under Settings → Tools.",
+  );
+});
+
 it("opens a succession summary's request and reply, with why it failed", async () => {
   vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
     compaction_applied: [{

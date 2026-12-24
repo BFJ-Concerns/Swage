@@ -25,7 +25,9 @@ one place for each kind of data:
   kept beside its store; it writes nothing there.
 - **Configuration.** The files the latest release writes beside the store
   are kept as it wrote them under
-  `crates/swage-config/tests/release_data_roots/`, and keep loading. A change
+  `crates/swage-config/tests/release_data_roots/`, and keep loading.
+  `just record-release-data-root <version>` records them as a release is
+  cut, and a test fails while the latest release's are missing. A change
   that refuses something a release accepted is named in the changelog as a
   thing to check before upgrading, in an entry under
   `changelog.d/before-upgrading/`.
@@ -73,6 +75,23 @@ sequences by hand:
 
   CI runs this same recipe, so a green run here means CI's checks passed — a
   new check belongs in `xtask`, not in the workflow file.
+
+- `just check-upgrade` for a change to how a data root is carried forward. It
+  builds the latest release from its own source, or the release you name,
+  uses a data root made for the purpose under it, and shows what it put there
+  being found by a build of the tree.
+- `just check-release --hosted <tag or commit>` once a release's commit is made
+  and before its tag is pushed. In a fresh checkout of that commit alone it
+  runs these in order, stopping at the first failure: the build, the upgrade
+  from the release before, and `just verify`. It also pushes the commit to a
+  branch under `release-candidate/` on origin, waits for CI to pass on it and
+  deletes the branch. `.githooks/check-release-tags` refuses the push of a
+  release tag whose own commit has not passed this in the clone, which
+  `just assert-release-checked <tag>` also tells.
+- `just check-release --quick` before that commit is made: the build and the
+  upgrade alone, on the commit that what is staged would be. It refuses a
+  checkout with a change not staged. A pass is no pass for the release's own
+  commit.
 
 A test that fails by chance — one that passes alone and fails in a full run,
 or fails and then passes on retry — is called mended only on the figures

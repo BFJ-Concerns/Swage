@@ -174,6 +174,10 @@ that address in the web UI to review and answer it. If the provider cuts a reply
 keeps the partial reply on stdout and reports the incomplete turn on stderr.
 Any ending but a completed reply exits non-zero.
 
+What the command prints has registered secrets masked, though an open
+conversation shows them as the model writes them. Where a hook or an output
+schema can still change the reply, the command prints it whole at the end.
+
 Programmatic clients can follow their own submission the same way, on a
 WebSocket at `/api/turns/follow`. Read the submission ID in `ready` before
 sending a `submit` frame, and send nothing after it: a further text or
@@ -399,13 +403,15 @@ before the provider reported any usage is left out.
 | `partly_served` | Was served some of that, well short of all |
 | `missed` | Was served none of it, though its cache had not outlived any lifetime the provider stated |
 | `lapsed` | Was served none of it, after the lifetime the provider stated had run out |
-| `changed` | Differs from the earlier request partway through; `changes` counts where: `tools`, `system`, `settings` or `message <n>`, counting from 0 |
+| `changed` | Differs from the closest earlier request before its own last part, so the conversation was sent again otherwise; `changes` counts where: `tools`, `system`, `settings` or `message <n>`, counting from 0. This comes before the verdicts above, even where the cache served an older, shorter request whole |
 | `nothing_to_read` | Was served nothing, and no earlier request is known to have left anything to read, as with a conversation's first call |
 | `unreported` | Came back with nothing said of the cache |
 
-Each call is compared with earlier calls of the same conversation, provider
-and model that the gateway still holds in memory; a restart forgets them.
-The web UI does not show this report.
+A request that differs only in its last part, as a branch from the same point
+does, is not `changed`: it is judged on the longest earlier request it repeats
+whole. Each call is compared with earlier calls of the same conversation,
+provider and model that the gateway still holds in memory; a restart forgets
+them. The web UI does not show this report.
 
 ## Turn context inspector
 
@@ -608,7 +614,7 @@ Which protocols' adapters carry images, and which URL forms they accept:
 | OpenAI Responses | Yes | Any `https` or `data:` URL |
 | Anthropic | Yes | Any `https` or `data:` URL |
 | Google | Yes | `data:` URLs (carried inline) and Google File API URIs; ordinary web URLs are refused |
-| Codex | No | — |
+| Codex, Antigravity, Claude subscription | No | — |
 | Plugin | No | — |
 
 When an image is present, each adapter converts it to the provider's native
@@ -622,24 +628,28 @@ round-trips.
 
 The composer's **Attach files** and **Attach folder** controls give a session
 material to work from. A PNG or JPEG image (chosen, or pasted into the message
-field) goes with the next message as an [image attachment](#image-attachments).
-A text file, and each text file of a chosen folder, is registered at once as
-the session's reference material through `POST /api/materials`, titled by its
-name or, for a folder, by its path within the folder. When attaching a folder,
-the composer skips files with any path segment starting with a dot. It rejects the whole folder
-if more than 500 files remain, before checking their size or content. For
-an accepted folder it skips empty files, files over 1 MiB and decoded files
-containing a NUL character. The list under the message field shows the
+field) goes with the next message as an [image
+attachment](#image-attachments). A text file, and each text file of a chosen
+folder, is registered at once as the session's reference material through
+`POST /api/materials`, titled by its name or, for a folder, by its path within
+the folder. When attaching a folder, the composer skips files with any path
+segment starting with a dot. It does not send a folder's images as image
+attachments: choose those with **Attach files** instead. It rejects the whole
+folder if more than 500 files remain, before checking their size or content.
+For an accepted folder it skips empty files, files over 1 MiB and decoded
+files containing a NUL character. The list under the message field shows the
 session's active material, and **Remove** archives one.
 
 Each turn's context carries the active material of its session and, inside a
 topic, of that topic: one entry per material with its title, type, size and
-id. The context quotes materials with a `text/` MIME type whole when
-they fit the 4 KiB per-material limit and the space left in the turn's
-16 KiB quote budget. Other materials remain listed by ID. The agent reads
-material by ID with `material_read`, in parts when it exceeds the tool output limit
-(`[tools] max_output_bytes`). Archived material, and material of another
-session or topic, is neither listed nor readable.
+id. The context quotes materials with a `text/` MIME type whole when they fit
+the 4 KiB per-material limit and the space left in the turn's 16 KiB quote
+budget. Other materials remain listed by ID. The agent reads material by ID
+with `material_read`, in parts when it exceeds the tool output limit (`[tools]
+max_output_bytes`). A turn's context and `material_read` leave out archived
+material and material of another session or topic. Archived material is kept:
+`GET /api/sessions/{id}/materials` and an agent granted `conversation` still
+list it, with its text, and `POST /api/materials/{id}/restore` puts it back.
 
 ## Provider setup
 
@@ -658,6 +668,7 @@ matches your endpoint:
 | Anthropic | `anthropic` | Anthropic Messages |
 | Google | `google` | Google's generative language API |
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
+| Codex | `codex` | The Codex program installed on the computer Swage runs on, signed in to a ChatGPT account. It takes no address and no key: [Provider credentials](#provider-credentials) says what it does |
 | Plugin adapter | `plugin` | An endpoint an installed plugin translates for; offered once a plugin declares an adapter (see [Model provider adapters](#model-provider-adapters)) |
 
 For **OpenAI compatible**, enter **Provider name** and **Base URL** in the
@@ -672,26 +683,33 @@ including any prefix such as `/v1`; Swage appends `/responses` or
 come before the `/v1/messages` and `/v1beta/models/...` paths their adapters
 append; do not copy an OpenAI `/v1` suffix into those routes.
 
-Paste your key into **API key** and wait for the saved notice and stored
-credential indicator. Settings autosaves the key into an encrypted managed
-secret and puts its reference in `api_key_secret_ref`; no shell export is
-needed. Once the provider is saved, Swage reads its model listing and offers
-every chat model the listing names, with what the listing declares about each
-(see [Models a provider offers](#models-a-provider-offers) and
-[What a model listing declares](#what-a-model-listing-declares)); nobody adds
-them one by one. **Read listing** beside the provider's models reads it again
-now. A model the listing does not name can still be entered by its upstream ID
-beside **Add model**. Discovery reads the saved credential, but some
-endpoints list their models without one, so a listing does not prove your key
-works. Choose **Make default** on the row of the model you want, or
-**Keep as default** on the row of the default Swage chose to keep it (or
-select a model under **Default model**), then wait for autosave
-confirmation. These changes apply to new
-turns without restarting the gateway. A save that changes nothing leaves
-`config.toml` as it is on disk, comments included. A save that changes a
-provider's protocol, or removes a provider or a model, is refused if it
-would break a topic's or an agent's own `config.toml` that loads today; the
-refusal names each such file and setting, so you can correct them first.
+Then give the provider its key and choose a model. A Codex provider has a
+sign-in in place of the first step.
+
+1. Paste your key into **API key** and wait for the saved notice and the stored
+   credential indicator.
+2. Let the provider's model listing load. Swage offers every chat model the
+   listing names, so you need not add them one by one. **Read listing** reads
+   it again now. For a model the listing does not name, enter its upstream ID
+   beside **Add model**.
+3. Choose **Make default** on the row of the model you want, or **Keep as
+   default** on the row of the default Swage chose. You can also select a model
+   under **Default model**.
+4. Wait for the save to be confirmed. New turns use the change without a
+   gateway restart.
+
+The key is stored as an encrypted managed secret, with its reference in
+`api_key_secret_ref`; no shell export is needed. Some endpoints list their
+models without a key, so a listing does not prove your key works. [Models a
+provider offers](#models-a-provider-offers) says which models are offered, and
+[What a model listing declares](#what-a-model-listing-declares) what Swage
+learns about each.
+
+Settings saves as you go. A save that changes nothing leaves `config.toml` as
+it is on disk, comments included. A save that changes a provider's protocol, or
+removes a provider or a model, is refused if it would break a topic's or an
+agent's own `config.toml` that loads today; the refusal names each such file
+and setting, so you can correct them first.
 
 For an interactive turn, the selected model's `provider_id` determines its
 route. An unreachable or
@@ -730,22 +748,12 @@ Handle any sandbox or tool approvals during its turns.
 
 ### Earlier reasoning
 
-A model that reasons before it answers returns that reasoning with its
-reply. Some servers leave it in the reply's text instead, as a block that
-opens the reply between `<think>` and `</think>`. On an **OpenAI**,
-**OpenAI compatible** or **OpenRouter** provider, Swage reads such a block
-out of the reply as the model's reasoning, so the reply is kept and shown
-without it. The block is kept as that reply's reasoning: where the reply's
-reasoning is sent back to the model (below), it goes back at the head of
-the reply, as the server sent it; otherwise the reply goes back without
-it. Only a block that opens the reply counts, leading whitespace aside; a
-later `<think>` in the text is part of what the model said. A server that
-gives the reasoning in a field of its own switches this off, unless some
-of the block has already streamed out as reasoning: then the block stays
-reasoning, and the field's reasoning is recorded beside it. Many such models work best when the reasoning is sent back to them on
-later requests of the same conversation. **Earlier reasoning** on the model's
-row in **Settings → Providers** controls how far back that goes. Swage omits
-the control for Codex and plugin providers because it cannot send earlier
+A model that reasons before it answers returns that reasoning with its reply,
+and many such models work best when it is sent back to them on later requests of
+the same conversation. **Earlier reasoning** on the model's row in **Settings →
+Providers** controls how far back that goes. Swage omits the control for plugin
+providers, and for providers that run their turns in an installed program
+(Codex, Antigravity and Claude subscription), because it cannot send earlier
 reasoning back through them.
 
 | Choice | `reasoning_replay` | What is sent back |
@@ -786,6 +794,21 @@ that model; after hand-editing `config.toml`, restart the gateway. An agent
 granted `model_provider` can also read and change it (see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
 
+#### Reasoning written in the reply's text
+
+Some servers leave the reasoning in the reply's text, as a block that opens the
+reply between `<think>` and `</think>`. On an **OpenAI**, **OpenAI compatible**
+or **OpenRouter** provider, Swage takes such a block out of the reply and keeps
+it as the reply's reasoning. Where that reasoning is sent back to the model, it
+goes back at the head of the reply, as the server sent it; otherwise the reply
+goes back without it.
+
+Only a block that opens the reply counts, leading whitespace aside; a later
+`<think>` in the text is part of what the model said. A server that gives the
+reasoning in a field of its own switches this off, unless some of the block has
+already streamed out as reasoning: then the block stays reasoning, and the
+field's reasoning is recorded beside it.
+
 ### Reasoning a plugin supplies
 
 A plugin's step before the model call can give an assistant message
@@ -819,7 +842,7 @@ what such a plugin can do, and a plugin reads both with `swage.model()`:
 | `openai-responses` | No | A `reasoning` item with a `reasoning_text` part | Yes |
 | `google` | No | A part marked `thought` | Yes |
 | `openrouter` | No | `reasoning_content` on the assistant message | Yes |
-| `codex`, `plugin` | No | Not sent; a plugin adapter is handed it only where the model accepts it | Yes |
+| `codex`, `antigravity`, `claude-subscription`, `plugin` | No | Not sent; a plugin adapter is handed it only where the model accepts it | Yes |
 
 These are defaults for the protocol. A model whose endpoint behaves
 otherwise, such as an Anthropic-compatible server that takes unsigned
@@ -860,7 +883,7 @@ whether the protocol's adapter can carry an image at all:
 | `anthropic` | Yes | The adapter carries `image` blocks |
 | `google` | Yes | The adapter carries inline data |
 | `openrouter` | Yes | The adapter carries `image_url` parts |
-| `codex`, `plugin` | No | The adapter carries no images |
+| `codex`, `antigravity`, `claude-subscription`, `plugin` | No | The adapter carries no images |
 
 A model whose provider's listing says whether it reads images takes that
 answer before the protocol's (see
@@ -872,8 +895,8 @@ names the answer the row takes without a setting of its own: **From
 listing** where the listing declares one, else **Protocol default**, with
 what that rests on. The
 control appears only for a provider whose adapter carries images: the
-adapter is the ceiling, so a model on a `codex` or `plugin` provider reads
-none whatever its setting says, and configuration validation refuses
+adapter is the ceiling, so a model on a `codex`, `antigravity`,
+`claude-subscription` or `plugin` provider reads none whatever its setting says, and configuration validation refuses
 `reads_images = true` for one. In `config.toml` the setting is
 `reads_images` under `[models.entries.<model>.capabilities]`, and an agent
 granted `model_provider` can read and change it too.
@@ -1003,18 +1026,18 @@ is switched exactly as its own row would switch it, so a provider listing
 hundreds of models can be cut down to a few by switching all off, searching
 for the ones wanted and switching those on.
 
-A model the listing alone supplies is not written to `config.toml` until
-you set something on it, make it the default, or name it as a diagnosis
-model under `[context]`; switching it off, giving it an alias or choosing
-an effort writes its row. A model with a row is yours:
-it stays when the listing drops it, marked **Not in the provider's listing**
+A model the listing alone supplies is not written to `config.toml` until you
+set something on it, make it the default or the Light work model, or name it
+as a diagnosis model under `[context]`; switching it off, giving it an alias
+or choosing an effort writes its row. A model with a row is yours: it stays
+when the listing drops it, marked **Not in the provider's listing**
 (`missing_from_listing`), with what was last listed. A model with no row
-leaves the catalogue when its listing drops it and comes back when the
-listing names it again. A model explicitly named as the default in
-`config.toml` stays offered even without a row. An automatic default
-recorded only in `model-listings.json` can be replaced. **Remove** on a row
-deletes what you set on it. A model the listing still names is then offered
-from the listing again.
+leaves the catalogue when its listing drops it and comes back when the listing
+names it again. A model explicitly named as the default in `config.toml` stays
+offered even without a row. An automatic default recorded only in
+`model-listings.json` can be replaced. **Remove** on a row deletes what you
+set on it. A model the listing still names is then offered from the listing
+again. Removing the default model there leaves the choice of default to Swage.
 
 A listing describes the endpoint it was read from. Pointing a provider at
 another address, adapter or credential sets its last listing aside until
@@ -1023,20 +1046,20 @@ switched-off model again or changes what is set on it.
 
 #### The default model
 
-The default model is yours once you pick one in Settings, the model Swage
-had chosen included; Settings says when the default in force is Swage's
-choice. A default you chose is written to `config.toml` and stays offered
-whatever its listing later says of it: dropped, described as a model that
-answers no chat, or not read at all because `model-listings.json` is lost
-or unreadable. It is then marked missing from the listing until a listing
-names it again or you choose another. A default whose key two providers could
-have written, such as `local/sub/alpha` with providers `local` and
-`local/sub`, would mean whichever model a listing happened to name, so a
-start refuses it, naming both, until a `[models.entries]` row says which
-provider and model it is; a diagnosis model under `[context]` named that
-way is refused the same way. Choosing a default in Settings writes that
-row. A default already present in an older `config.toml` is read as an
-explicit choice because the file does not record who picked it.
+The default model is yours once you pick one in Settings, the model Swage had
+chosen included; Settings says when the default in force is Swage's choice. A
+default you chose is written to `config.toml` and stays offered whatever its
+listing later says of it: dropped, described as a model that answers no chat,
+or not read at all because `model-listings.json` is lost or unreadable. It is
+then marked missing from the listing until a listing names it again or you
+choose another. A default whose key two providers could have written, such as
+`local/sub/alpha` with providers `local` and `local/sub`, would mean whichever
+model a listing happened to name, so a start refuses it, naming both, until a
+`[models.entries]` row says which provider and model it is; a Light work
+model, or a diagnosis model under `[context]`, named that way is refused the
+same way. Choosing a default in Settings writes that row. A default already
+present in an older `config.toml` is read as an explicit choice because the
+file does not record who picked it.
 
 Swage chooses the first offered key in sort order when no default has been
 chosen. It keeps its automatic choice while that model is offered. If the
@@ -1076,31 +1099,59 @@ had chosen there, under that model's key. Where the name it had chosen
 fitted no single model, the conversation asks for a model, naming its
 earlier choice, and runs nothing until you choose one.
 
+#### The Light work model
+
+**Settings → Providers** offers a second choice under the default: the
+**Light work model**, a cheaper or faster model for work that needs no strong
+one. In `config.toml` it is `light` under `[models]`, by the model's key, and
+a topic's or an agent's own file can name another. These run on it:
+
+- an agent whose definition is marked for light work, when another agent
+  delegates to it or a workflow runs it (see [Creating and editing
+  definitions](agents-and-permissions.md#creating-and-editing-definitions));
+- a task that the delegating agent marks light in its `delegate` call;
+- a workflow's [wake gate](workflow-engine.md#wake-gate-evaluation) that
+  names no model.
+
+A model named for the work itself wins over the mark: by the task, by the
+agent's definition or its own `config.toml`, or by the workflow's call. With
+no Light work model chosen, light work runs where it would without the mark:
+on the model of the conversation that set it going, or on the default for
+work no conversation started. A switched-off model cannot be chosen, and
+removing the chosen one from the provider's models leaves none chosen.
+
 #### When the listing is read again
 
 Swage follows each listing as it changes. It reads a provider's listing
 again:
 
 - when Settings opens a saved provider's models, and on **Read listing**;
+- when an agent asks for a provider's models with the `settings` tool;
 - when the gateway starts, in the background, and every hour after that,
-  for every provider.
+  for every provider but those that run their turns in an
+  installed program (Codex, Antigravity and Claude subscription).
 
 A Google provider reads the Gemini API's listing
 (`GET /v1beta/models`) and offers the models that serve `generateContent`,
 with their display name and input and output token limits.
 
-A listing that names a new model, or declares something new about one,
-changes the saved listing and nothing you set: what you set stays as it is,
-and goes on overriding it. A listing read writes `model-listings.json`
-alone and leaves `config.toml` as it is on disk, an edit you have made by
-hand and not yet restarted into included. Listings are followed in the
-order they were asked for: one answered after a later read of the same
-provider has been followed is dropped. A save that changes both files
-writes `config.toml` first. If writing is interrupted, the configuration
-on disk still has any listing it can use. Each change is written to the audit trail as a change to the
-provider's configuration by `model_listing`, with the provider's models
-before and after. A listing that cannot be read changes nothing; its models
-keep what was last listed, and the gateway logs a warning.
+A listing that names a new model, or declares something new about one, changes
+the saved listing and nothing you set: what you set stays as it is, and goes
+on overriding it. A listing read writes `model-listings.json` alone and leaves
+`config.toml` as it is on disk, an edit you have made by hand and not yet
+restarted into included. Listings are followed in the order they were asked
+for: one answered after a later read of the same provider has been followed is
+dropped. A save that changes both files writes `config.toml` first. If writing
+is interrupted, the configuration on disk still has any listing it can use.
+
+Each change is written to the audit trail as a change to the provider's
+configuration, with the provider's models before and after. It is recorded
+under `model_listing`, or, where an agent asked for the models, under
+`settings` with the agent's session.
+
+A listing that cannot be read changes nothing, and its models keep what was
+last listed. Settings or the agent is given the error; for a read at start or
+on the hour, the gateway logs a warning.
 
 ### Models that take no tools
 
@@ -1300,6 +1351,68 @@ use `openai-responses` for a GPT/Codex-family model served over Responses, or
 `openai` for an endpoint that serves it over Chat Completions. Add the
 upstream model ID to that provider and choose **Make default** on its row. A
 Codex sign-in supplies no credential for these routes.
+
+Two more kinds of provider run each turn in a program installed on the
+computer Swage runs on, on the subscription of whoever is signed in to it:
+
+| Kind | Protocol | Program | Sign in with |
+|---|---|---|---|
+| Antigravity | `antigravity` | `agy` | `agy login` |
+| Claude subscription | `claude-subscription` | Claude Code (`claude`) | `claude auth login` |
+
+Neither takes an address or a key. Install the program, sign in to it in a
+terminal on that computer, as the user Swage runs as, then add the provider in
+Settings → Providers. Its row says whether the program is signed in, and
+**Check now** asks again; once it is, the program's own list of models appears
+beside the row. Swage asks the program where the sign-in stands and which
+models it offers, and never reads, keeps or passes on the sign-in itself. To
+sign out, use the program. A program that is not on Swage's path can be named
+by its full path in the provider's command.
+
+Both programs can also work on an API key, a cloud account or a gateway, and
+bill you there. Swage therefore asks the program what it is signed in with
+before each turn, and runs the turn only on a Claude subscription, or for
+Antigravity on a Google sign-in. Otherwise the turn fails, saying what the
+program would have used, and the provider's row says **Not on a
+subscription**. Variables you list in `sandbox.environment_passthrough` are
+not given to either program, nor to the commands Antigravity runs itself, so a
+key listed there for your agents' commands is never used for a turn. Swage
+does not check what a Google sign-in is billed to: if you chose to pay by use
+through a Google Cloud project when you signed in to Antigravity, its turns
+are billed to that project.
+
+Swage starts the program for each turn, hands it the conversation and serves
+it the session's tools while the turn runs. The program's own agent does the
+work from there and its reply becomes the turn's reply. Later turns go on in the
+conversation the program keeps, as long as the thread stays on that provider
+and the session's folders stay the same; otherwise the program is handed the
+whole conversation afresh. Text only: an image attached to a message is
+refused.
+
+- Claude Code has no tools but the session's. Its commands, edits and reads
+  are the session's own tool calls, with the same permissions, approval cards
+  and sandbox as on any other model. Swage gives it the session's
+  instructions, and it reads none of your own Claude Code settings, memory or
+  `CLAUDE.md` files.
+- Antigravity keeps tools of its own for commands and files beside the
+  session's, and asks before using one. A command is checked as `shell`, a
+  read as `file_read`, a new or rewritten file as `file_write` and a change to
+  one as `file_edit`: what the session's permissions allow goes ahead, what
+  they ask about raises an approval card, and the rest is declined. A command
+  that Antigravity's sandbox would let reach further than the session may is
+  always asked about. A file outside the workspace, or in a part of it the
+  session may not touch, is declined without asking, and so is anything no
+  tool of the session does, such as Antigravity's own web access. In a session
+  whose commands run on another device, all of Antigravity's own actions are
+  declined and it works through the session's tools. The one exception, in any
+  session, is the program's own files on Swage's computer: its notes on the
+  conversation, and the descriptions it keeps of the session's tools.
+- Antigravity loads the skills, rules and tool servers you have set up for it,
+  as it does in a terminal. Its calls to those servers are declined.
+
+Like a Codex model, a model on either provider serves conversations only. To
+use a Google or Claude model with an API key, add it to a `google` or
+`anthropic` provider, where Swage runs the turn itself.
 
 ### Secret manager and backends
 
@@ -1775,11 +1888,18 @@ cancelled.
 ## A reply while it runs
 
 The conversation draws a reply as it happens: each passage of text and each
-tool call where it came, in the order they came. Where the record holds that
-delivery order, the settled reply keeps it, so nothing moves when the turn
-ends or the page is reloaded; a reply whose order could not be recovered
-(such as one rewritten after its rounds, or carried from a release that did
-not record delivery order) shows its calls and then its text.
+tool call where it came, in the order they came. The text and the reasoning
+appear as the model writes them, so they can hold a registered secret the
+model repeats. When the turn ends, the saved reply takes their place, with
+registered secrets masked and with any change a hook made. Where an output
+schema refuses an answer, its text is cleared and the model answers again.
+
+The saved reply keeps the order in which things came, so nothing moves when
+the turn ends or the page is reloaded. Text that a hook rewrote, or that
+answered an output schema at a later attempt, has no place among the calls:
+the reasoning and the calls keep their order and the text follows them. A
+reply carried from a release that did not record the order shows its calls
+and then its text.
 
 A page refreshed, or one whose connection dropped, shows the running turn
 from its start and goes on receiving it. A connection that has gone quiet
@@ -1896,8 +2016,7 @@ such as `GET /api/sessions?archived=maybe` can return a plain-text 400.
 If the masking middleware fails to read a response body, it returns an
 empty 500.
 
-The code vocabulary is defined as an enum in the protocol crate. Each code
-names exactly one HTTP status:
+Each code names exactly one HTTP status:
 
 | Code | Status | Meaning |
 |---|---|---|
@@ -1918,15 +2037,9 @@ names exactly one HTTP status:
 | `delivery_failed` | 502 | The gateway could not deliver output to its destination |
 | `provider_runtime_unavailable` | 503 | The provider runtime could not be reached |
 
-This contract is exhaustive: every gateway error variant maps to a code, so a
-new kind of failure chooses its code at the point it is defined. Body-parsing
-rejections — malformed JSON, wrong content type, unrecognised fields — answer
-in the same shape, with the message naming the rejected field where
-applicable.
-
-The Rust client parses the body into a typed error variant; the frontend has
-an `ApiError` class that extracts the code. The generated TypeScript client
-raises `ApiError` on any non-ok response.
+A body the gateway cannot parse — malformed JSON, a wrong content type, an
+unrecognised field — is refused in the same shape, with the message naming the
+rejected field where applicable.
 
 ## API reference
 
@@ -1990,26 +2103,11 @@ run `V8_FROM_SOURCE=1 cargo build --locked --bin swage`. This asks the
 `v8` crate to compile V8 from source. The prebuilt archive is pinned for
 `x86_64-unknown-linux-gnu`.
 
-## Client-side route handling
+## Conversation links and the Back button
 
-The web UI keeps the active conversation stable across browser navigation
-between a new session, conversations and their surfaces, the surface
-library, workflow runs, Activity, Schedules and settings.
-
-When the browser navigates to a conversation URL that is already the active
-conversation — the common case for back/forward navigation — the router skips
-replacing the conversation in view. It fetches the conversation to check
-that it still exists and discards the result. If the conversation
-is missing, the router clears it and shows a "not found" notice. If the check fails
-transiently (a network error, a momentary 503), the router keeps the
-conversation in place rather than evicting working state.
-
-For a conversation URL that is not the currently active one, the router loads
-it normally. A missing conversation reached through a stale link opens
-a new session with a notice. If an in-page selection returns 404 while a
-conversation is open, the UI displays the error and restores the open
-conversation's URL. Other load errors also display a message and restore
-the open conversation's URL, or a new session if none was open.
+Going Back or Forward to the conversation that is already open keeps it as it
+is, even through a brief network failure. A link to a conversation that has
+been deleted opens a new session with a notice.
 
 ## Hosted documentation
 
@@ -2557,41 +2655,49 @@ visible where it is installed.
 
 #### Installing from a conversation
 
-An agent installs and enables plugins through the `plugin_package` tool,
-when the person asks it to. It has four actions:
+An agent installs, enables, removes and grants secrets to plugins through the
+`plugin_package` tool, when the person asks it to. It has seven actions:
 
 | Action | Arguments | Does |
 |---|---|---|
-| `list` | none | Each installed plugin: version, revision, whether it loads, where it is enabled, its grants, the tools, steps, hooks and settings sections it provides, and its placements with their outcomes (`inactive` where the plugin is enabled nowhere) |
+| `list` | none | Each installed plugin: version, revision, whether it loads, where it is enabled, its grants, the tools, steps, hooks and settings sections it provides, the secrets it asks for with the `id` of the stored secret granted to each, and its placements with their outcomes (`inactive` where the plugin is enabled nowhere) |
 | `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it. A path outside the places the session may already read is refused: the agent lists it with `file_list` first, which asks about that place, and installs from it once the person allows it for the conversation, so the install's question can show the package |
 | `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
+| `remove` | `plugin` | Takes the plugin out of the whole install and clears its enablement, secret grants and settings. A plugin Swage ships cannot be removed, only disabled |
+| `grant_secret` | `plugin`, `revision`, `secret_name`, `secret_id` | Grants a stored secret to one the plugin asks for, so that its code can read the value. The secret must be active, managed, owned by `agent` (one an agent stored, until you give it a value yourself), and scoped `global` or to this plugin. On the Plugins page you can also grant an active secret in either scope that is not managed or not an agent's |
+| `revoke_secret` | `plugin`, `revision`, `secret_name` | Takes that grant away |
 
-`scope` is `topic`, `install`, or for `install` only `none`, which installs
-without enabling. `topic_id` names a topic other than the conversation's,
-and on its own means `scope` `topic` for that topic; it cannot be given
-with `install` or `none`. With neither `scope` nor `topic_id`, a change
-applies where the conversation is: its topic, or the whole install for a
-conversation outside any topic. Each change returns
-the plugin as `list` shows it, with a sentence saying what changed.
+`revision` is the plugin's revision as `list` gives it, and a call naming any
+other is refused: a grant belongs to one revision, and a new revision starts
+with none.
 
-The tool calls the service the HTTP routes call, so its installs meet the
-same checks and follow the same rules for `plugin_installed`,
-`plugin_enabled` and `plugin_disabled` events. Those events name the
-calling session. `list` is an observation. `install` and `enable` bring in
-code that runs outside
-the sandbox, so in a session that reviews actions the person is asked
-before each one runs, even in a sandboxed turn; `disable` is reviewed like
-any other action. An unattended turn, or a session that skips questions,
-asks nothing. The question names what the call would bring in, read from
-the package or the installed plugin at that moment: the plugin's name,
-version and description, whether it is new or replaces a serving
-revision, how it runs, its grants, tools and hooks, the steps and hooks it
-places in the turn, the secrets it asks for, and the scope it would be
-enabled for. A disable question names the scope, and says so where topics
-that enable the plugin themselves keep it. A
-person who rejects the call leaves nothing changed. The tool is outside
-the `configuration` bundle, so an agent granted that bundle does not
-receive it.
+For an install, an enablement or a disablement, `scope` is `topic`, `install`,
+or for `install` only `none`, which installs without enabling. `topic_id`
+names a topic other than the conversation's, and on its own means `scope`
+`topic` for that topic; it cannot be given with `install` or `none`. With
+neither `scope` nor `topic_id`, the change applies where the conversation is:
+its topic, or the whole install for a conversation outside any topic. Each
+change returns a sentence saying what changed and, but for a removal, the
+plugin as `list` shows it.
+
+The tool calls the service the HTTP routes call, so its changes meet the same
+checks and leave the same audit events: `plugin_installed`, `plugin_enabled`,
+`plugin_disabled`, `plugin_removed`, `secret_granted` and `secret_revoked`.
+Those events name the calling session. `list` is an observation. `install` and
+`enable` bring in code that runs outside the sandbox, and `grant_secret` lets
+that code read a credential, so in a session that reviews actions the person
+is asked before each one runs, even in a sandboxed turn; `disable`, `remove`
+and `revoke_secret` are reviewed like any other action. An unattended turn, or
+a session that skips questions, asks nothing. The question for an install or
+enablement names what the call would bring in, read from the package or the
+installed plugin at that moment: the plugin's name, version and description,
+whether it is new or replaces a serving revision, how it runs, its grants,
+tools and hooks, the steps and hooks it places in the turn, the secrets it
+asks for, and the scope it would be enabled for. A disable question names the
+scope, and says so where topics that enable the plugin themselves keep it. A
+question about a grant names the plugin and the secret. A person who rejects
+the call leaves nothing changed. The tool is outside the `configuration`
+bundle, so an agent granted that bundle does not receive it.
 
 Some of the gateway's own parts are plugins it ships: a package compiled
 into the binary (`shipped/plugins/<name>/`) that the gateway installs at

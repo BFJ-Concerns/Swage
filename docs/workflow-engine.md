@@ -123,11 +123,13 @@ them on resume. Each child run captures its own applicable roles. If the
 parent catches a role refusal, replay returns the recorded refusal even if
 the model becomes available later.
 
-A workflow a conversation starts, and a saved graph workflow, use the
-calling conversation's catalogue for role resolution, and calls without a
-model run on the model that conversation is on. A call whose agent or task
-names a model runs on that model instead, and an agent whose definition
-marks its work light runs on the Light work model where one is chosen. The run stays in
+A workflow a conversation starts, and a saved graph workflow, use the calling
+conversation's catalogue for role resolution, and calls without a model run on
+the model that conversation is on. A call whose agent or task names a model
+runs on that model instead, and an agent whose definition marks its work light
+runs on the [Light work model](interfaces-and-tooling.md#the-light-work-model)
+where one is chosen. In a run no conversation started, such a call runs on the
+Default where the conversation's model would have served it. The run stays in
 the saved workflow's execution scope. Read the captured keys under
 `run.models` in the run detail response, or under `metadata.models` in the
 `workflow_run` start event.
@@ -156,7 +158,7 @@ Every option may be left out:
 |---|---|---|---|
 | `agent` | agent id | none: a bare worker | Runs the call as this agent |
 | `task` | task definition id | none | Gives the worker this task definition; refused when the call continues an earlier session |
-| `model` | catalogue key or alias | the resolved default | The model to run on |
+| `model` | catalogue key or alias | see [Choosing worker models](#choosing-worker-models) | The model to run on |
 | `fallbackModel` | catalogue key or alias | none | The model used when `model` cannot begin the call; see [Model fallback](#model-fallback) |
 | `effort` | effort level | the effort recorded on the session it continues, else the model's default | Reasoning effort, from `off` to `max` |
 | `minEffort` | effort level | none | Refuses the call where the model would serve less; see [Effort floor](#effort-floor) |
@@ -176,7 +178,9 @@ Every option may be left out:
 | `variables` | object of strings | none | Template variables for this call |
 | `assembly` | string | the configured one | The context assembly to use, by name |
 
-Any other option throws `UnknownAgentOptionError` before a worker starts.
+Any other option throws `UnknownAgentOptionError` before a worker starts,
+unless its value is `undefined`: an option left `undefined` counts as not
+given.
 
 ### Held workers
 
@@ -199,7 +203,7 @@ await close(reviewer);
 
 A worker opened with a `task` keeps it for every send: each turn runs under
 the task's instructions, permissions and output schema as they then stand, on
-the model the worker opened on.
+the model the worker opened on, or on the `fallbackModel` that served it.
 
 `send()` accepts `schema`, `maxAttempts`, `timeoutMs`, and `label`. Turns are
 sequential: a second turn cannot start while the worker is busy. Effective
@@ -389,11 +393,14 @@ needs a ceiling beside it and may not exceed it, or the start is refused.
 
 ### Per-route budgets
 
-Token budgets can be partitioned by provider route. The `per_route` map on
-`WorkflowBudget` assigns each named provider entry its own ceiling
-(`max_total_tokens`) and optional closing reserve (`reserved_closing_tokens`).
-An agent call uses the ledger for its resolved provider route when one is
-configured. Routes without a `per_route` entry share the top-level ledger.
+Token budgets can be partitioned by provider. A call's *route* is the provider
+entry its model runs on. The `per_route` map in the budget gives each provider
+entry it names a ceiling of its own (`max_total_tokens`) and, if you want one,
+a closing reserve (`reserved_closing_tokens`).
+
+A *ledger* is a running count of the tokens spent against one ceiling. Each
+`per_route` entry has its own, and calls on every other route share one, the
+top-level ledger, which counts against the budget's own `max_total_tokens`.
 
 For an explicit route entry, admission checks settled spend against the
 working limit (`max_total_tokens - reserved_closing_tokens`). If a call
@@ -446,9 +453,11 @@ Only a ledger with a closing reserve winds down. A ledger whose
 never winds down, never raises `BudgetWindDownError` and never reports
 `winding_down: true`. Once it is spent, each new agent call on it throws an
 error whose `name` is `BudgetExceededError`, so a script working without a
-reserve catches that error to wrap up. With a reserve, the first refusal is
-a `BudgetWindDownError`, and `BudgetExceededError` follows only once the
-closing allowance is spent too.
+reserve catches that error to wrap up. With a reserve, an agent call that
+starts wind-down is refused with `BudgetWindDownError`, and
+`BudgetExceededError` follows once what is left of the closing allowance
+cannot fund another call. Where a `budgetSnapshot()` starts wind-down instead,
+nothing is refused then, and `BudgetExceededError` is the first refusal.
 
 On the top-level ledger, each new working-partition agent call reserves one
 equal share of the working partition per declared `max_agent_calls`, or per
@@ -467,14 +476,14 @@ counts as 1) where you declare no total, rounded down but never below 1. A
 `max_agent_calls` of 0 refuses every agent call, whatever the reserve.
 
 Wind-down triggers when a new agent call or a journalled `budgetSnapshot()`
-finds the working partition's remaining capacity has dropped below that
-estimate, and the `closing_limit` latches to `spent +
-reserved_closing_tokens`. When an agent call triggers it, a `wind_down`
-journal entry is written with a budget reading and that call is refused
-with `BudgetWindDownError`. When `budgetSnapshot()` triggers it, the
+finds the working partition's remaining capacity has dropped below the working
+estimate, one equal share of the working partition, and the `closing_limit`
+latches to `spent + reserved_closing_tokens`. When an agent call triggers it,
+a `wind_down` journal entry is written with a budget reading and that call is
+refused with `BudgetWindDownError`. When `budgetSnapshot()` triggers it, the
 snapshot's own `budget` entry records the reading with `winding_down: true`
-and the snapshot succeeds; the next agent call is admitted against the
-closing allowance.
+and the snapshot succeeds; the next agent call is admitted against the closing
+allowance.
 
 After wind-down, new agent calls are admitted against `closing_limit` rather
 than `max_total_tokens`. When the closing partition is also exhausted, calls
@@ -537,13 +546,13 @@ The run is then `parked`. Where it waits on a timer, the run detail's
 
 ### The wake loop
 
-A background loop ticks every five seconds. Each pass first ends every
-parked run owed an ending — one its engine reached, or a cancellation —
-whether or not it is due (see Cancellation). It then lists interrupted runs
-and parked runs whose `wake_at` has arrived, ends those owed an ending and
-relaunches the rest by replaying their journals. A relaunch that fails
-before the script starts returns the run to interrupted for the next pass,
-trying that write again until it succeeds. The first pass runs
+A background loop ticks every five seconds. Each pass first ends the parked
+runs that are not due but are owed an ending: one the engine reached, or a
+cancellation (see Cancellation). It then takes the interrupted runs, and after
+them the parked runs whose `wake_at` has arrived, and ends each one that is
+owed an ending or relaunches it by replaying its journal. Where the engine
+cannot be prepared for a relaunch, the run returns to interrupted for the next
+pass, and that write is tried again until it succeeds. The first pass runs
 immediately at gateway startup — the boot resume — picking up both stale
 interrupted runs and any parked runs that became due while the gateway was
 down.
@@ -579,7 +588,9 @@ script's criteria to decide whether a parked or waiting lead should wake:
 1. Pending (undelivered) events are loaded from storage.
 2. If none exist, the gate short-circuits with `wake: false`.
 3. A model call evaluates the events against the criteria, constrained to
-   a 500-token response.
+   a 500-token response. It runs on the `model` the gate names; else on the
+   Light work model where one is chosen; else on the model of the
+   conversation that started the run, or on the Default where none did.
 4. The model returns `{wake: bool, reasoning: string}`.
 5. On parse failure, the gate fails open (`wake: true`).
 
@@ -615,38 +626,56 @@ hold, below.
 ### Decision holds
 
 `hold({ content, verdicts })` waits on a decision, parking the run when
-nothing else in it is live (see *Parking conditions*). The script names
-the question and the verdicts it accepts — at least two distinct strings; a
-hold with fewer is refused at raise and never reaches a decider. The hold is
-registered on the run: the run page lists it, and an agent granted the
-`workflow_hold` tool lists the open holds in its topic (`action: "list"`) and
-answers one (`action: "answer"` with the `hold_id` and a `verdict` from the
-set), the answering session recorded; the script names no decider. An agent
-granted `workflow_question` can answer one in any topic in your place, except
-on a run its own work started, and `POST /api/workflow-runs/{id}/holds` with
-`{hold_id, verdict}` takes your own answer. An answer outside the
-set is refused with feedback and the hold keeps waiting. The run resumes with
-`{ verdict }`; cancelling the run releases its holds. The raise and the answer
-are journalled, each refused answer is kept on the hold's record with its
-feedback and source, and a replayed `hold` returns its recorded verdict. A hold differs from `awaitEvent` in who validates the
-reply: the engine checks the answer against the declared set, so a script
-never loops over events to find an acceptable one.
+nothing else in it is live (see [Parking conditions](#parking-conditions)).
+The script names the question and the verdicts it accepts, at least two
+distinct strings; a hold with fewer is refused when it is raised.
+
+To answer one yourself, send the hold's ID and one of its verdicts. The run
+page shows the question and the verdicts but takes no answer, and
+`GET /api/workflow-runs/{id}` lists each hold's `id` under `holds`:
+
+```sh
+curl -X POST http://127.0.0.1:3000/api/workflow-runs/<run-id>/holds \
+  -H 'Content-Type: application/json' \
+  -d '{"hold_id": "<hold-id>", "verdict": "approve"}'
+```
+
+An agent can answer with one of two tools:
+
+- `workflow_hold` lists the open holds in the agent's own topic
+  (`action: "list"`) and answers one (`action: "answer"` with the `hold_id`
+  and a `verdict`). It answers as itself, not for you.
+- `workflow_question` answers one in your place, in any topic, except on a run
+  the agent's own work started. A wildcard never grants it: see [Tools a
+  wildcard leaves out](agents-and-permissions.md#tools-a-wildcard-leaves-out).
+
+The script does not choose who answers, and an agent's answer is recorded with
+the session it came from.
+
+An answer outside the set is refused with feedback and the hold keeps waiting.
+The run resumes with `{ verdict }`; cancelling the run releases its holds. The
+raise and the answer are journalled, each refused answer is kept on the hold's
+record with its feedback and source, and a replayed `hold` returns its recorded
+verdict. With `awaitEvent` the script has to judge the reply itself; with a
+hold the engine checks it against the declared set.
 
 ## Worker session continuity
 
-A worker's session survives across parked and replayed runs through
-`AgentSessionRef`, a continuation token carrying `session_id` and `thread_id`.
-The flow:
+A later call can continue an earlier worker's conversation. Pass the `.session`
+of a finished `agentStart()` handle as the `session` option of the next
+`agent()` or `agentStart()` call:
 
-1. The first `agent()` or `agentStart()` call creates a new session and thread.
-2. The host returns both IDs in `AgentCallResult`.
-3. The engine surfaces them on the `agentStart` handle's `.session` field.
-4. The script passes the token back in the next call's `options.session`.
-5. The host validates the session was created by this run, then routes the turn
-   to the existing session and thread.
+```js
+const draft = agentStart("Draft the summary.");
+await draft.result;
+return await agent("Shorten it to one paragraph.", { session: draft.session });
+```
 
-Because the tokens come from journalled results, a replayed run rebuilds
-identical tokens.
+The session must come from the same run; one from any other run is refused. The
+worker keeps its model, so a continued call that names one is refused too.
+The session can still be continued after the run has parked and resumed,
+because a replayed run gets it back from its journal. To send a worker several turns,
+use a [held worker](#held-workers).
 
 ## Cancellation
 
@@ -745,7 +774,8 @@ Three limits bound concurrent work:
   check, and starts that arrive together can all pass it; runs above four
   run to their ending.
 - **Concurrent agent calls**: a run has at most `max_concurrent_agent_calls`
-  (4 unless set) under way at once; further calls wait their turn.
+  (4 unless set, and 0 counts as 1) under way at once; further calls wait
+  their turn.
 - **Total agent calls**: `max_agent_calls`, where set, caps the calls a run
   makes over its life.
 

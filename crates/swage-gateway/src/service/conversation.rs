@@ -593,7 +593,15 @@ impl ConversationService {
         )
         .await?
         {
-            Some(definition) => crate::turn::apply_agent_definition(config, &definition.definition),
+            Some(definition) => {
+                // Read for its model and preset, not for what its tools come to.
+                crate::turn::apply_agent_definition(
+                    config,
+                    &definition.definition,
+                    active_config,
+                    &Default::default(),
+                )
+            }
             None => config,
         };
         Ok(Some(config))

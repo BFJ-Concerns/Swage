@@ -2060,13 +2060,11 @@ impl Agent {
         };
 
         // 4. Build initial CompletionRequest from the assembled context.
-        let output_requirements = self.config.output_schema.as_ref().map(|schema| {
-            format!(
-                "## Output Requirements\n\nReturn ONLY a JSON value that conforms to this JSON Schema. The schema is authoritative, including required properties and whether additional properties are allowed.\n\n{}",
-                serde_json::to_string_pretty(schema)
-                    .expect("a validated JSON Schema value must serialise")
-            )
-        });
+        let output_requirements = self
+            .config
+            .output_schema
+            .as_ref()
+            .map(crate::schema_contract::output_requirements);
         // Earlier turns' reasoning goes back only to a model set to have it
         // sent on every request; this turn's own is added round by round.
         let mut assembled_context: Vec<ChatMessage> =
@@ -2429,25 +2427,12 @@ impl Agent {
 
                 // Build ephemeral feedback: the assistant's failed response followed by
                 // a user message describing the validation errors. Neither is persisted.
-                let error_description = validation_errors
-                    .iter()
-                    .map(|e| {
-                        if e.path.is_empty() {
-                            format!("- {}", e.message)
-                        } else {
-                            format!("- {}: {}", e.path, e.message)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-
                 let output_requirements = output_requirements
                     .as_ref()
                     .expect("schema validation retries require output requirements");
-                let feedback = format!(
-                    "Your response did not match the required JSON schema. \
-                     Please try again, producing ONLY valid JSON that conforms \
-                     to the schema.\n\nValidation errors:\n{error_description}\n\n{output_requirements}"
+                let feedback = crate::schema_contract::output_correction(
+                    &validation_errors,
+                    output_requirements,
                 );
 
                 let assistant_msg = ChatMessage::new(Role::Assistant, &accumulated);

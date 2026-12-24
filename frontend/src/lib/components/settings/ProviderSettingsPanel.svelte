@@ -5,6 +5,7 @@
   import type { ProviderCallPlacement } from "../../protocol/ProviderCallPlacement";
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
+  import { installedProgram } from "../../installed-programs";
   import { offeredModelKeys } from "./offered-models";
   import { providerBaseUrlError } from "./provider-endpoint";
   import ProviderConfiguration from "./ProviderConfiguration.svelte";
@@ -96,6 +97,8 @@
     { description: "Use OpenRouter to access its model catalogue.", id: "OpenRouter", label: "OpenRouter", protocol: "openrouter" },
     { description: "Use a proxy or local server offering the OpenAI Chat Completions API.", id: "OpenAiCompatible", label: "OpenAI compatible", protocol: "openai" },
     { description: "Use the Codex program installed on the computer Swage runs on, signed in to a ChatGPT account.", id: "Codex", label: "Codex", protocol: "codex" },
+    { description: "Use Google's Antigravity CLI installed on the computer Swage runs on, signed in to a Google account.", id: "Antigravity", label: "Antigravity", protocol: "antigravity" },
+    { description: "Use a Claude subscription. This runs the Claude Code program installed on the computer Swage runs on.", id: "ClaudeSubscription", label: "Claude subscription", protocol: "claude-subscription" },
     { description: "Use an installed plugin's adapter for an endpoint no other kind speaks.", id: "Plugin", label: "Plugin adapter", protocol: "plugin" },
   ] as const satisfies readonly ProviderKindDefinition[];
   // The model provider adapters installed plugins declare. A plugin kind is
@@ -153,6 +156,15 @@
     }
   });
 
+  // Someone may have signed in to a provider's program already, so each one
+  // is asked once its provider is saved.
+  $effect(() => {
+    for (const [id, provider] of Object.entries(settings.providers)) {
+      if (!installedProgram(provider.protocol)?.signInArguments || !savedProviders[id]) continue;
+      untrack(() => { if (!signInByProvider[id]) void loadSignInState(id); });
+    }
+  });
+
   onDestroy(() => {
     discoveryRequest += 1;
     for (const poll of signInPolls.values()) clearTimeout(poll);
@@ -187,7 +199,7 @@
   // A provider with no key and no address of its own is a hosted one that
   // will refuse the request: its listing is not asked for until a key is in.
   function awaitsKey(provider: ProviderSettings): boolean {
-    return provider.protocol !== "codex" && !hasKey(provider) && !provider.base_url;
+    return !installedProgram(provider.protocol) && !hasKey(provider) && !provider.base_url;
   }
 
   function hasKey(provider: ProviderSettings): boolean {
@@ -197,7 +209,10 @@
   function discoverySource(id: string): string {
     const provider = settings.providers[id];
     if (!provider || id in baseUrlDrafts || discoveryWaitingForSave(id) || awaitsKey(provider)) return "";
-    if (provider.protocol === "codex" && savedProviders[id] && !codexModelsUsable(id)) return "";
+    const program = installedProgram(provider.protocol);
+    // A program signed in to at a terminal is asked only about a provider
+    // that is saved.
+    if (program && (savedProviders[id] || program.signInArguments) && !signedIn(id)) return "";
     // Whether the provider is saved: only a saved provider's listing becomes
     // the models it offers, so saving it reads the listing again.
     return JSON.stringify([id, discoveryFields(provider), providerCredentialRevisions[id] ?? 0, id in savedProviders]);
@@ -243,8 +258,9 @@
     listingRefusal = null;
     if (!source) return;
     const provider = settings.providers[selectedProvider];
-    // Codex discovery for a saved provider uses its running sign-in state.
-    const discoveryDraft = provider.protocol === "codex" && savedProviders[selectedProvider]
+    // Reading a saved provider's listing from its program uses the sign-in
+    // the program holds.
+    const discoveryDraft = installedProgram(provider.protocol) && savedProviders[selectedProvider]
       ? undefined
       : {
           protocol: provider.protocol,
@@ -253,7 +269,7 @@
           api_key_env: provider.api_key_env,
           plaintext_credentials: provider.plaintext_credentials,
           ...(provider.protocol === "plugin" ? { adapter: provider.adapter } : {}),
-          ...(provider.protocol === "codex" ? {
+          ...(installedProgram(provider.protocol) ? {
             command: provider.command,
             state_dir: provider.state_dir,
           } : {}),
@@ -282,10 +298,17 @@
     void loadSignInState(id);
   }
 
+  // The latest check of each provider's sign-in, whose answer alone counts.
+  const signInChecks = new Map<string, symbol>();
+
   async function loadSignInState(id: string): Promise<void> {
-    if (settings.providers[id]?.protocol !== "codex" || !savedProviders[id]) return;
+    const provider = settings.providers[id];
+    if (!provider || !installedProgram(provider.protocol) || !savedProviders[id]) return;
+    const check = Symbol(id);
+    signInChecks.set(id, check);
     try {
       const state = await fetchProviderSignIn(id);
+      if (signInChecks.get(id) !== check) return;
       // The gateway reports the account alone: until there is one, a sign-in
       // begun here is still waiting on the person.
       signInByProvider[id] = state.status !== "signed_in" && signInPolls.has(id)
@@ -293,6 +316,9 @@
         : state;
       if (state.status === "signed_in" && selectedProvider === id) void loadModels();
     } catch (err) {
+      if (signInChecks.get(id) !== check) return;
+      // What an installed program said before may no longer hold.
+      if (installedProgram(provider.protocol)?.signInArguments) delete signInByProvider[id];
       error = err instanceof Error ? err.message : "The provider's sign-in state could not be read.";
     }
   }
@@ -311,7 +337,7 @@
     signInPolls.set(id, poll);
   }
 
-  function codexModelsUsable(id: string): boolean {
+  function signedIn(id: string): boolean {
     return signInByProvider[id]?.status === "signed_in";
   }
 
@@ -385,7 +411,7 @@
       api_key_env: null,
       has_credential: false,
       api_key: "",
-      command: kind.id === "Codex" ? "codex" : null,
+      command: installedProgram(kind.protocol)?.command ?? null,
       state_dir: null,
     };
     selectedProvider = id;

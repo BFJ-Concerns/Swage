@@ -107,6 +107,7 @@ async fn effective_agent_definitions_for_scope(
         .ok_or_else(|| ApiError::not_found("topic", scope_id))?;
     let scope = topic.location();
     let running = state.active_config();
+    let tools = state.tool_names();
     let mut definitions: Vec<_> =
         crate::service::effective_agent_definitions(state.storage.as_ref(), scope_id)
             .await?
@@ -118,9 +119,21 @@ async fn effective_agent_definitions_for_scope(
                     &scope,
                     &effective.definition.id,
                 )
-                .map(|config| crate::turn::apply_agent_definition(config, &effective.definition));
+                .map(|config| {
+                    crate::turn::apply_agent_definition(
+                        config,
+                        &effective.definition,
+                        &running,
+                        &tools,
+                    )
+                });
+                let tools_without_effect = config
+                    .as_ref()
+                    .map(|config| config.tools_without_effect.clone())
+                    .unwrap_or_default();
                 effective_agent_definition_response(
                     effective,
+                    tools_without_effect,
                     Some(conversation_model_catalogue(config)),
                 )
             })
@@ -155,6 +168,7 @@ async fn effective_agent_definitions_for_scope(
             instructions: String::new(),
             model_id: None,
             tool_permissions: None,
+            tools_without_effect: Vec::new(),
             skills: Vec::new(),
             output_schema: None,
             output_max_retries: None,
@@ -178,6 +192,7 @@ async fn effective_agent_definitions_for_scope(
 
 fn effective_agent_definition_response(
     effective: crate::service::EffectiveAgentDefinition,
+    tools_without_effect: Vec<swage_protocol::client::context::ToolWithoutEffect>,
     model_catalogue: Option<ConversationModelCatalogue>,
 ) -> EffectiveAgentDefinitionResponse {
     let definition = effective.definition;
@@ -195,6 +210,7 @@ fn effective_agent_definition_response(
         instructions: definition.instructions,
         model_id: definition.model_id,
         tool_permissions: definition.tool_permissions,
+        tools_without_effect,
         skills: definition.skills,
         output_schema: definition.output_schema,
         output_max_retries: definition.output_max_retries,

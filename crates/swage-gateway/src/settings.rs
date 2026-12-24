@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
+use crate::installed_program::{self, program::Program};
 use crate::secret::{
     CreateSecretRequest, RotateSecretRequest, parse_secret_reference, prepare_secret_creation,
     prepared_secret_reference,
@@ -1939,6 +1940,24 @@ pub async fn discover_models_for(
             None,
         ),
     };
+    // Listing a program's models runs it, so only the one saved is asked.
+    let runs_unsaved = Program::of(&provider.protocol).is_some_and(|program| {
+        let command = installed_program::account::command(program, &provider);
+        !config
+            .providers
+            .entries
+            .get(&provider_id)
+            .is_some_and(|saved| {
+                saved.protocol == provider.protocol
+                    && installed_program::account::command(program, saved) == command
+            })
+    });
+    if runs_unsaved {
+        return Err(ApiError::validation(
+            "save this provider before its models are listed: its program is asked for them"
+                .to_owned(),
+        ));
+    }
     let follows_listing = draft_api_key.is_none() && names_saved_endpoint(&provider);
 
     // The listing request and the rebuild that follows it share one read
@@ -2099,6 +2118,12 @@ pub(crate) async fn list_models(
             )
             .await?
         }
+        swage_config::Protocol::Antigravity => {
+            program_models(Program::Antigravity, &provider).await?
+        }
+        swage_config::Protocol::ClaudeSubscription => {
+            program_models(Program::ClaudeCode, &provider).await?
+        }
         swage_config::Protocol::Codex => {
             let response = state
                 .codex_supervisor
@@ -2201,6 +2226,18 @@ fn next_runtime_config(
     config.generation.presets = next.generation_presets;
     config.runtime = next.runtime;
     config
+}
+
+/// The models an installed program offers the person signed in to it.
+async fn program_models(
+    program: Program,
+    provider: &swage_config::ProviderEndpointConfig,
+) -> Result<Vec<DiscoveredModel>, ApiError> {
+    installed_program::account::models(program, provider)
+        .await
+        .map_err(|error| {
+            ApiError::from(swage_core::GatewayError::ProviderRuntimeUnavailable(error))
+        })
 }
 
 /// The models a listing names by an id that is not blank. A listing that

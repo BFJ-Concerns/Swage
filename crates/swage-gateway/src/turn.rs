@@ -1638,6 +1638,7 @@ async fn coordinate_turn(
         tool_surface.device.as_ref(),
         &remembered_answers,
     );
+    let sent_tools = offered_tools.clone();
     let replay_retrieval = swage_core::ReplayRetrieval::with_read_tool(
         offered_tools.is_offered(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL),
     );
@@ -1735,6 +1736,7 @@ async fn coordinate_turn(
         environment,
         available_skills,
         offered_tools,
+        config.tools_without_effect.clone(),
         config.default_model_id(),
         context_choices.working_norms_scaffold,
         &hierarchy,
@@ -1887,6 +1889,9 @@ async fn coordinate_turn(
     let effective_tool_permissions = effective_tool_permissions_record(
         dispatcher.permissions(),
         &dispatcher.enforced_approvals(),
+        &sent_tools,
+        &config.tools_without_effect,
+        dispatcher.registry(),
     );
     report_json["effective_tool_permissions"] =
         serde_json::to_value(&effective_tool_permissions)
