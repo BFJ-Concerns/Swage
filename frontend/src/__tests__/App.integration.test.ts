@@ -187,6 +187,7 @@ vi.mock("../lib/api/settings", () => ({
   discoverModels: vi.fn(),
   fetchSettings: vi.fn(),
   fetchProviderSecrets: vi.fn(),
+  fetchProviderWrappers: vi.fn(async () => ({ file: "", saved: [], restart_required: false, offered: [] })),
   restartGateway: vi.fn(),
   saveSettings: vi.fn(),
 }));

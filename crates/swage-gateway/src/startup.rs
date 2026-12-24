@@ -21,6 +21,8 @@ use swage_config::LogLevel;
 use swage_storage::{ChannelQueueStore, WorkflowStore};
 use tokio_util::sync::CancellationToken;
 
+use crate::self_restart::{RunEnd, StartedAs};
+
 const CODEX_COMPLETION_UNSUPPORTED_REASON: &str = "Codex turns run through the App Server harness";
 
 /// The store's file name under the data root.
@@ -40,13 +42,16 @@ pub(crate) fn gateway_bind_address(
     })
 }
 
-/// Run the gateway while the caller retains its hold through runtime shutdown.
+/// Run the gateway while the caller retains its hold through runtime
+/// shutdown, and say whether it ended to stop or to be started again as
+/// `started_as` says.
 pub async fn run_gateway(
     port: Option<u16>,
     host: Option<String>,
     log: Option<PathBuf>,
+    started_as: &StartedAs,
     hold: &mut Option<crate::data_root_hold::DataRootHold>,
-) -> Result<(), String> {
+) -> Result<RunEnd, String> {
     use crate::data_root_hold::DataRootHold;
     use crate::launch::{CommitRefused, Launch};
 
@@ -178,15 +183,22 @@ pub async fn run_gateway(
                 listener,
                 Arc::new(storage),
                 &mut admitted,
-                stop,
+                started_as,
+                stop.clone(),
             )
         })
         .await
     }
     .await;
+    let result = match result {
+        Ok(RunEnd::ToRestart) if crate::shutdown::stop_signalled_by_now(&stop).await => {
+            Ok(RunEnd::Stopped)
+        }
+        result => result,
+    };
     signals.abort();
     match &result {
-        Ok(()) => admitted.stopped(),
+        Ok(_) => admitted.stopped(),
         Err(error) => admitted.fail(error),
     }
     result
@@ -265,8 +277,9 @@ async fn run_admitted(
     listener: tokio::net::TcpListener,
     raw_storage: Arc<swage_storage::SqliteStorage>,
     admitted: &mut crate::launch::Admitted,
+    started_as: &StartedAs,
     stop: CancellationToken,
-) -> Result<(), String> {
+) -> Result<RunEnd, String> {
     let root = held.path().to_path_buf();
     let io_root = held.io_root();
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok().map(PathBuf::from);
@@ -340,6 +353,7 @@ async fn run_admitted(
     );
     state.replace_voice_provider(voice_provider);
     state.telegram = telegram;
+    state.restart_program = Some(started_as.program().into());
     // The wrappers are served from the plugins this state holds, loaded
     // below; a call made before they load is stopped, never sent unwrapped.
     if let Some(wrapper) = provider_calls {
@@ -796,7 +810,12 @@ async fn run_admitted(
     if let Err(e) = RuntimeMetadata::remove_at(&metadata_path) {
         warn!("Failed to remove runtime metadata on shutdown: {e}");
     }
-    served.map_err(|error| format!("Gateway server failed: {error}"))
+    served.map_err(|error| format!("Gateway server failed: {error}"))?;
+    Ok(if state.restart_asked() {
+        RunEnd::ToRestart
+    } else {
+        RunEnd::Stopped
+    })
 }
 
 /// Recover crash-stranded worktrees after durable workflow state is available.
@@ -1348,6 +1367,24 @@ pub(crate) fn check_restart_files(
     swage_config::ProviderCallPlacement::load(&root)
         .map(|_| ())
         .map_err(|problem| describe(problem.to_string()))
+}
+
+/// Check what a fresh start of `program` on `root` reads, while this gateway
+/// holds the root: the program, the store's schema, the configuration and
+/// the wrappers around provider calls.
+pub(crate) fn check_fresh_start(
+    program: &std::path::Path,
+    root: &std::path::Path,
+) -> Result<(), String> {
+    if !program.is_file() {
+        return Err(format!("{} is no longer there", program.display()));
+    }
+    check_data_root_store(root)?;
+    swage_config::load_running_config_with_listing_problem(root)
+        .map_err(|error| error.to_string())?;
+    swage_config::ProviderCallPlacement::load(root)
+        .map(|_| ())
+        .map_err(|problem| problem.to_string())
 }
 
 /// Classify the store's schema without writing to the database. If it

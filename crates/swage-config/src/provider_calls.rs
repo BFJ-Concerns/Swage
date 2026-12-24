@@ -16,11 +16,17 @@
 //!
 //! # Who places and removes a wrapper
 //!
-//! The person at the machine, by editing this file. The gateway reads it
-//! once as it starts and nothing it serves writes it: no route of the
-//! settings API, no control in Settings and no tool. A change to it takes
-//! effect at the next start. It is kept apart from `config.toml` for that
-//! reason, since the settings API rewrites that file.
+//! The person, in Settings or by editing this file, or an agent they allow
+//! to change Settings, through the same save. The gateway reads the file
+//! once as it starts, so a change takes effect at the next start however it
+//! was made. No command and no file tool writes it: the sandbox holds it
+//! read-only and the file tools refuse it, so a change made for an agent is
+//! always one its approval covered and the audit trail holds.
+//!
+//! A save ([`ProviderCallPlacement::save`]) writes over the file's own
+//! contents and never puts another file at its path. A running sandbox holds
+//! the file by a mount over its entry, and a new entry at the path would be
+//! outside that mount.
 //!
 //! An entry names the revision it places. The settings API can still
 //! install a new revision of the plugin, or remove it, and neither takes
@@ -92,7 +98,7 @@ impl ProviderCallPlacement {
     /// is a problem the caller must not take for an empty placement.
     pub fn load(root: &Path) -> Result<Self, ConfigProblem> {
         let path = Self::path(root);
-        match open_regular_file(&path) {
+        match open_regular_file(&path, Access::Read) {
             Ok(mut file) => Self::read_open_file(&path, &mut file),
             Err(Unread::Absent) => Ok(Self::default()),
             Err(error) => Err(read_problem(&path, error)),
@@ -121,18 +127,90 @@ impl ProviderCallPlacement {
                 error.message()
             ))
         })?;
-        for (position, placed) in placement.wrappers.iter().enumerate() {
-            if placement.wrappers[..position]
+        placement.check_each_placed_once().map_err(problem)?;
+        Ok(placement)
+    }
+
+    /// Refuse a placement that lists one wrapper twice, at one revision or
+    /// at two.
+    pub fn check_each_placed_once(&self) -> Result<(), String> {
+        for (position, placed) in self.wrappers.iter().enumerate() {
+            if self.wrappers[..position]
                 .iter()
                 .any(|earlier| earlier.plugin == placed.plugin && earlier.wrapper == placed.wrapper)
             {
-                return Err(problem(format!(
+                return Err(format!(
                     "the wrapper '{}' of plugin '{}' is placed twice",
                     placed.wrapper, placed.plugin
-                )));
+                ));
             }
         }
-        Ok(placement)
+        Ok(())
+    }
+
+    /// Write this placement over the file kept under `root`, which goes on
+    /// being the same file: see the module's account of who places a
+    /// wrapper. Anything at the path but a regular file with one name is
+    /// refused as [`Self::load`] refuses it. Where the write fails part-way,
+    /// what the file held is written back.
+    pub fn save(&self, root: &Path) -> Result<(), ConfigProblem> {
+        use std::io::{Read as _, Seek as _, Write as _};
+
+        let path = Self::path(root);
+        self.check_each_placed_once()
+            .map_err(|message| placement_problem(&path, message))?;
+        let text = self.to_file_text();
+        let mut file = match open_regular_file(&path, Access::Write) {
+            Err(Unread::Absent) => {
+                Self::settle(root)?;
+                open_regular_file(&path, Access::Write)
+            }
+            opened => opened,
+        }
+        .map_err(|error| read_problem(&path, error))?;
+        let unwritten = |error: std::io::Error| {
+            placement_problem(
+                &path,
+                format!("what stands around provider calls could not be written: {error}"),
+            )
+        };
+        let metadata = file.metadata().map_err(unwritten)?;
+        if let Some(kind) = unholdable(&metadata) {
+            return Err(read_problem(&path, Unread::NotRegular(kind)));
+        }
+        let mut held = Vec::new();
+        file.read_to_end(&mut held).map_err(unwritten)?;
+        let mut write_over = |contents: &[u8], length: usize| -> std::io::Result<()> {
+            file.rewind()?;
+            file.write_all(contents)?;
+            file.sync_all()?;
+            file.set_len(length as u64)?;
+            file.sync_all()
+        };
+        // Blank lines cover what is left of a longer old text, which a stop
+        // before the file is cut to its new length would otherwise leave
+        // after the new.
+        let mut contents = text.clone().into_bytes();
+        contents.resize(contents.len().max(held.len()), b'\n');
+        write_over(&contents, text.len()).map_err(|error| {
+            match write_over(&held, held.len()) {
+                Ok(()) => unwritten(error),
+                Err(lost) => placement_problem(
+                    &path,
+                    format!(
+                        "what stands around provider calls could not be written ({error}), nor what the file held put back ({lost}); check the file before Swage is restarted"
+                    ),
+                ),
+            }
+        })
+    }
+
+    fn to_file_text(&self) -> String {
+        if self.wrappers.is_empty() {
+            return EMPTY_PLACEMENT.to_owned();
+        }
+        let entries = toml::to_string(self).expect("a placement serialises");
+        format!("{EMPTY_PLACEMENT}\n{entries}")
     }
 
     /// Whether the entry at the placement's path under `root` is one the
@@ -262,16 +340,25 @@ fn publish_empty_placement(file: tempfile::NamedTempFile, path: &Path) -> std::i
         .map_err(|error| error.error)
 }
 
-/// The placement written where none exists: no wrappers, and how to add one.
+/// The placement that places nothing, which also opens every file a save
+/// writes: what the file is and how to change it.
 const EMPTY_PLACEMENT: &str = "\
 # What stands around every call Swage makes to a model provider: wrappers
 # that plugins provide, each a [[wrappers]] entry naming its plugin, its
 # wrapper and the plugin revision placed. Conversations that run in the
-# Codex app server pass none. Edit this file at the machine and restart
-# Swage; nothing Swage serves writes it.
+# Codex app server pass none. Change the list in Swage, under Settings,
+# Providers, or edit this file. Either takes effect when Swage restarts.
 ";
 
-/// Why [`read_regular_file`] read nothing.
+/// What [`open_regular_file`] opens a file for.
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    Read,
+    /// Reading and writing.
+    Write,
+}
+
+/// Why [`open_regular_file`] opened nothing, or what it opened was not read.
 enum Unread {
     Absent,
     /// Something other than a regular file is at the path, named for the
@@ -282,9 +369,9 @@ enum Unread {
 
 /// Open the entry without following a link in its last part or waiting
 /// on a pipe or device. The reader validates the opened descriptor.
-fn open_regular_file(path: &Path) -> Result<std::fs::File, Unread> {
+fn open_regular_file(path: &Path, access: Access) -> Result<std::fs::File, Unread> {
     let mut options = std::fs::OpenOptions::new();
-    options.read(true);
+    options.read(true).write(access == Access::Write);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -507,6 +594,75 @@ mod tests {
             1
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), placed);
+    }
+
+    /// A save writes over the file's own contents: whoever holds the file
+    /// open reads what was saved, and no text the file held before is left.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_changes_the_file_in_place_and_reads_back_in_order() {
+        use std::os::unix::fs::MetadataExt as _;
+        let root = tempfile::tempdir().expect("temporary root");
+        let path = ProviderCallPlacement::path(root.path());
+        ProviderCallPlacement::settle(root.path()).expect("settled");
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        let mut held = std::fs::File::open(&path).unwrap();
+        let placed = |plugin: &str| PlacedWrapper {
+            plugin: plugin.to_owned(),
+            wrapper: "w".to_owned(),
+            revision: 2,
+        };
+        let both = ProviderCallPlacement {
+            wrappers: vec![placed("b"), placed("a")],
+        };
+
+        both.save(root.path()).expect("saved");
+        assert_eq!(
+            ProviderCallPlacement::read_open_file(&path, &mut held).expect("held file reads"),
+            both
+        );
+        ProviderCallPlacement::default()
+            .save(root.path())
+            .expect("saved");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EMPTY_PLACEMENT);
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+
+        let twice = ProviderCallPlacement {
+            wrappers: vec![placed("a"), placed("a")],
+        };
+        let problem = twice.save(root.path()).expect_err("placed twice");
+        assert!(problem.to_string().contains("placed twice"), "{problem}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EMPTY_PLACEMENT);
+    }
+
+    /// A save makes a missing file, and never writes through a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_writes_only_a_regular_file_with_one_name() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let path = ProviderCallPlacement::path(root.path());
+        let placement = ProviderCallPlacement {
+            wrappers: vec![PlacedWrapper {
+                plugin: "a".to_owned(),
+                wrapper: "w".to_owned(),
+                revision: 1,
+            }],
+        };
+        placement.save(root.path()).expect("made and saved");
+        assert_eq!(
+            ProviderCallPlacement::load(root.path()).expect("loads"),
+            placement
+        );
+
+        let elsewhere = root.path().join("placed.toml");
+        std::fs::rename(&path, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        let before = std::fs::read_to_string(&elsewhere).unwrap();
+        let problem = ProviderCallPlacement::default()
+            .save(root.path())
+            .expect_err("a link");
+        assert!(problem.to_string().contains("this is a link"), "{problem}");
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), before);
     }
 
     /// A root the file cannot be written in is a problem, and no file is

@@ -10,15 +10,15 @@ use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::plugin::{
     InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
     PluginEnablementRequest, PluginListResponse, PluginSettingsQuery, PluginSettingsSectionValues,
-    PluginSummary, ReplyControlOffers, ReplyControlOutcome, SavePluginSettingsSection,
-    SetPluginSecretBinding,
+    PluginSummary, ProviderWrapperSettings, ReplyControlOffers, ReplyControlOutcome,
+    SavePluginSettingsSection, SaveProviderWrappersRequest, SetPluginSecretBinding,
 };
 use uuid::Uuid;
 
 use crate::{
     config_change::{ConfigChangeCaller, RouteCaller},
     error::{ApiError, Json, Path},
-    plugin::installation,
+    plugin::{installation, provider_wrapper_settings},
     state::AppState,
 };
 
@@ -32,6 +32,31 @@ pub async fn list_plugins(
         .await
         .map(Json)
         .map_err(plugin_service_error)
+}
+
+/// `GET /api/settings/provider-wrappers` — the saved wrappers around the
+/// install's provider calls, and those that can be added.
+pub async fn get_provider_wrappers(
+    State(state): State<AppState>,
+) -> Result<Json<ProviderWrapperSettings>, ApiError> {
+    provider_wrapper_settings::read(&state).await.map(Json)
+}
+
+/// `PUT /api/settings/provider-wrappers` — replace the saved wrappers,
+/// which the gateway takes up at its next start.
+pub async fn save_provider_wrappers(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Json(request): Json<SaveProviderWrappersRequest>,
+) -> Result<Json<ProviderWrapperSettings>, ApiError> {
+    // Finish the save and its record even if the request disconnects once
+    // the file is written.
+    tokio::spawn(async move {
+        provider_wrapper_settings::save(&state, request, caller.config_change()).await
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map(Json)
 }
 
 /// `POST /api/plugins` — install a package from a directory on this host as

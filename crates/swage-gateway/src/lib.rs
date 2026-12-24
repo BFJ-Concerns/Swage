@@ -93,6 +93,7 @@ pub mod schedule;
 mod scope_config;
 pub mod secret;
 pub mod security_settings;
+pub mod self_restart;
 pub mod server;
 pub mod service;
 pub mod session_archive;

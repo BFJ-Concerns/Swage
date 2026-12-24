@@ -52,6 +52,8 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         "change_settings",
         "discover_provider_models",
         "describe_provider_capabilities",
+        "get_provider_wrappers",
+        "save_provider_wrappers",
         "get_restart_status",
         "restart_gateway",
     ],

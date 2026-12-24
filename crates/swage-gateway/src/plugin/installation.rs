@@ -11,8 +11,8 @@
 use std::path::Path;
 
 use swage_protocol::client::plugin::{
-    PlacedProviderWrapper, PlacedWrapperEvidence, PluginInstallEnablement, PluginListResponse,
-    PluginProvenance, PluginSummary, ProviderCallPlacement,
+    PluginInstallEnablement, PluginListResponse, PluginProvenance, PluginSummary,
+    ProviderCallPlacement,
 };
 use swage_protocol::client::turn_graph::DeclaredPlacement;
 use uuid::Uuid;
@@ -49,22 +49,7 @@ fn provider_call_placement(state: &AppState) -> ProviderCallPlacement {
             .map(|wrapper| wrapper.placement())
             .unwrap_or_default()
             .iter()
-            .map(|placed| PlacedProviderWrapper {
-                plugin: placed.plugin.clone(),
-                wrapper: placed.wrapper.clone(),
-                revision: placed.revision,
-                problem: state.plugins.placement_problem(placed),
-                evidence: state
-                    .plugins
-                    .placed_evidence(placed)
-                    .into_iter()
-                    .map(|declared| PlacedWrapperEvidence {
-                        name: declared.name,
-                        path: declared.path,
-                        max_age_seconds: declared.max_age_seconds,
-                    })
-                    .collect(),
-            })
+            .map(|placed| super::provider_wrapper_settings::described(state, placed))
             .collect(),
     }
 }

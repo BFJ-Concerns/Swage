@@ -256,28 +256,40 @@ fn open_detached_output(
 }
 
 /// Move detached output to its permanent destination after the store commits.
+/// The temporary file is left empty, so a gateway that starts itself again
+/// adds nothing to the log that is there already.
 pub(crate) fn publish_detached_output(directory: &Path, path: &Path) -> Result<(), String> {
     use std::os::fd::AsRawFd;
 
     let publish = || -> std::io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         let (mut log, _) = open_detached_output(path, true)?;
-        match std::fs::File::open(crate::launch::output_file(directory)) {
+        let output = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(crate::launch::output_file(directory));
+        let copied = match output {
             Ok(mut output) => {
                 let source = output.metadata()?;
                 let target = log.metadata()?;
-                if (source.dev(), source.ino()) != (target.dev(), target.ino()) {
+                if (source.dev(), source.ino()) == (target.dev(), target.ino()) {
+                    None
+                } else {
                     std::io::copy(&mut output, &mut log)?;
+                    Some(output)
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
-        }
+        };
         for target in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
             // The file remains open throughout duplication.
             if unsafe { libc::dup2(log.as_raw_fd(), target) } < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+        }
+        if let Some(output) = copied {
+            output.set_len(0)?;
         }
         Ok(())
     };

@@ -761,6 +761,11 @@ fn api_routes() -> Router<AppState> {
                 .delete(handlers::providers::provider_sign_out),
         )
         .route(
+            "/api/settings/provider-wrappers",
+            get(handlers::plugins::get_provider_wrappers)
+                .put(handlers::plugins::save_provider_wrappers),
+        )
+        .route(
             "/api/settings/restart-required",
             get(handlers::gateway::restart_status),
         )

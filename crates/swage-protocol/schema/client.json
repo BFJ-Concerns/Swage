@@ -6821,7 +6821,7 @@
       "type": "object"
     },
     "ProviderCallPlacement": {
-      "description": "The wrappers placed around every call the install makes to a provider,\nas the gateway read them when it started. Nothing the gateway serves\nchanges them: the person at the machine edits `file` and restarts.",
+      "description": "The wrappers placed around every call the install makes to a provider,\nas the gateway read them when it started. A change saved since is among\nthem after the next start.",
       "properties": {
         "file": {
           "description": "Where the placement is set: the file's path on the gateway's host.",
@@ -7289,6 +7289,71 @@
           "description": "Where the turn's model takes no tools: that answer, where it comes\nfrom and why. The turn was offered no tools."
         }
       },
+      "type": "object"
+    },
+    "ProviderWrapperChoice": {
+      "additionalProperties": false,
+      "description": "A provider wrapper named as a placement names it.",
+      "properties": {
+        "plugin": {
+          "type": "string"
+        },
+        "revision": {
+          "description": "The plugin revision placed; no other revision stands in for it.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wrapper": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin",
+        "wrapper",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "ProviderWrapperSettings": {
+      "description": "The saved list of wrappers around the install's provider calls, which\nthe gateway takes up when it starts, and what can be added to it.",
+      "properties": {
+        "file": {
+          "description": "The file the list is kept in, on the gateway's host.",
+          "type": "string"
+        },
+        "offered": {
+          "description": "Every wrapper an installed plugin is serving now, at the revision it\nserves.",
+          "items": {
+            "$ref": "#/$defs/ProviderWrapperChoice"
+          },
+          "type": "array"
+        },
+        "problem": {
+          "description": "Why the file cannot be read as a list, so `saved` is empty and the\ngateway would not start; absent where it can.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "restart_required": {
+          "description": "Whether the saved list differs from the one in force, which a\nrestart settles.",
+          "type": "boolean"
+        },
+        "saved": {
+          "description": "The saved wrappers, in the order a request passes them, each with\nwhether it could be met now.",
+          "items": {
+            "$ref": "#/$defs/PlacedProviderWrapper"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "file",
+        "saved",
+        "restart_required",
+        "offered"
+      ],
       "type": "object"
     },
     "PythonExecuteToolConfig": {
@@ -8467,6 +8532,23 @@
       },
       "required": [
         "protocol"
+      ],
+      "type": "object"
+    },
+    "SaveProviderWrappersRequest": {
+      "additionalProperties": false,
+      "description": "Replaces the list of wrappers around the install's provider calls.",
+      "properties": {
+        "wrappers": {
+          "description": "The wrappers in the order a request passes them; its reply passes\nthem in reverse. An empty list places none.",
+          "items": {
+            "$ref": "#/$defs/ProviderWrapperChoice"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "wrappers"
       ],
       "type": "object"
     },
@@ -17671,6 +17753,9 @@
     "provider_sign_in_state": {
       "$ref": "#/$defs/ProviderSignInState"
     },
+    "provider_wrapper_settings": {
+      "$ref": "#/$defs/ProviderWrapperSettings"
+    },
     "queued_attachment": {
       "$ref": "#/$defs/QueuedAttachmentResponse"
     },
@@ -17709,6 +17794,9 @@
     },
     "save_provider_settings": {
       "$ref": "#/$defs/SaveProviderSettings"
+    },
+    "save_provider_wrappers": {
+      "$ref": "#/$defs/SaveProviderWrappersRequest"
     },
     "save_security_settings": {
       "$ref": "#/$defs/SaveSecuritySettingsRequest"
@@ -18013,6 +18101,8 @@
     "skill_switch_request",
     "skill_switch",
     "plugin_list",
+    "provider_wrapper_settings",
+    "save_provider_wrappers",
     "install_plugin_request",
     "plugin_enablement_request",
     "set_plugin_secret_binding",

@@ -48,6 +48,22 @@ pub(crate) fn watch_startup_signals(
     }))
 }
 
+/// Whether a stop signal has reached the process, asked once it has settled
+/// its work and is about to run afresh. From here the signals end the
+/// process themselves, as they do before a gateway watches for them, so one
+/// that comes while the process is replaced is a stop too.
+pub(crate) async fn stop_signalled_by_now(stop: &tokio_util::sync::CancellationToken) -> bool {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: restores the default disposition, which runs no code of
+        // this process.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+    // One already caught reaches the token through the watching task.
+    time::timeout(Duration::from_millis(100), stop.cancelled())
+        .await
+        .is_ok()
+}
+
 /// Cancel all active turn tokens and wait briefly for their tasks to save state.
 ///
 /// Called when a process signal or the HTTP shutdown request ends serving.

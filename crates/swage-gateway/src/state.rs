@@ -506,10 +506,14 @@ pub struct GatewayState {
     /// so this catalogue is intentionally process-local until the product has
     /// an explicit encrypted archive retention model.
     pub recovery_exports: Arc<AsyncMutex<Vec<RecoveryExportSnapshot>>>,
-    /// True after persisted global settings differ from this running process.
-    pub restart_required: Arc<AtomicBool>,
-    /// Whether this process can restart itself via the desktop/runtime wrapper.
-    pub managed_gateway: bool,
+    /// Whether something saved waits for the gateway to start again: the
+    /// wrappers around its provider calls, which it reads only then.
+    restart_required: Arc<AtomicBool>,
+    /// The program a restart runs, where this process is a gateway that can
+    /// start itself again ([`crate::self_restart`]).
+    pub(crate) restart_program: Option<Arc<std::path::Path>>,
+    /// Whether the stop under way is to be followed by a fresh start.
+    restart_asked: Arc<AtomicBool>,
     /// The token gate on a binding beyond loopback; open until startup reads
     /// the binding and the token (crate::access_gate).
     pub access_gate: crate::access_gate::SharedAccessGate,
@@ -757,9 +761,8 @@ impl AppState {
             telegram: None,
             recovery_exports: Arc::new(AsyncMutex::new(Vec::new())),
             restart_required: Arc::new(AtomicBool::new(false)),
-            managed_gateway: std::env::var("SWAGE_MANAGED_GATEWAY")
-                .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
+            restart_program: None,
+            restart_asked: Arc::new(AtomicBool::new(false)),
             access_gate: Arc::new(crate::access_gate::AccessGate::open()),
             host_sandbox_finding: Arc::default(),
             page_token: Arc::new(crate::page_token::PageToken::generate()),
@@ -818,12 +821,33 @@ impl AppState {
             .is_ok()
     }
 
-    pub fn clear_restart_required(&self) {
-        self.restart_required.store(false, Ordering::SeqCst);
+    /// Say whether anything saved waits for the gateway to start again.
+    pub(crate) fn set_restart_required(&self, required: bool) {
+        self.restart_required.store(required, Ordering::SeqCst);
     }
 
     pub fn restart_required(&self) -> bool {
         self.restart_required.load(Ordering::SeqCst)
+    }
+
+    /// Whether this gateway can start itself again.
+    pub fn can_restart(&self) -> bool {
+        self.restart_program.is_some()
+    }
+
+    /// Stop the gateway, and start it again afterwards where `restarting`.
+    /// `reason` is what connected pages are told. The latest request is the
+    /// one that stands, so a stop asked for during a restart is a stop.
+    pub(crate) fn end_run(&self, reason: String, restarting: bool) {
+        self.restart_asked.store(restarting, Ordering::SeqCst);
+        // Failing to send means no page is connected to be told.
+        let _ = self.broadcast.send(ServerEvent::Shutdown { reason });
+        self.shutdown_signal.cancel();
+    }
+
+    /// Whether the stop under way is to be followed by a fresh start.
+    pub(crate) fn restart_asked(&self) -> bool {
+        self.restart_asked.load(Ordering::SeqCst)
     }
 
     /// Register a test's channel to hear what the session's views are sent
@@ -1064,7 +1088,6 @@ impl AppState {
             .write()
             .unwrap_or_else(|error| error.into_inner()) = Arc::new(tool_dispatcher);
         self.reschedule_agent_message_expiry_if_needed(previous_communication, next_communication);
-        self.clear_restart_required();
     }
 
     /// Record what the chat providers just installed were given for their
