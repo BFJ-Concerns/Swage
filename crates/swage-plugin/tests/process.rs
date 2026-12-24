@@ -360,8 +360,9 @@ impl ProcessLauncher for NamedBoundary {
         &self,
         spec: &ProcessSpec,
         socket: &std::path::Path,
+        egress: Option<&std::path::Path>,
     ) -> Result<tokio::process::Command, PluginError> {
-        PlainLauncher.command(spec, socket)
+        PlainLauncher.command(spec, socket, egress)
     }
 
     fn boundary(&self) -> String {

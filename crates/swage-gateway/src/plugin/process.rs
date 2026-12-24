@@ -14,24 +14,33 @@ use std::sync::Arc;
 
 use swage_plugin::{PlainLauncher, PluginError, ProcessLauncher, ProcessObserver, ProcessSpec};
 use swage_protocol::plugin::{PLUGIN_SOCKET_ENV, PluginProcessStopReason};
-use swage_sandbox::SandboxConfig;
+use swage_sandbox::{EgressSetup, SandboxConfig};
 use swage_storage::model::NewAuditEvent;
 use swage_storage::store::Storage;
 use uuid::Uuid;
 
 /// Where a session's turn places the processes started on its behalf: the
 /// boundary its own commands run under.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ProcessPlacement {
     /// No boundary: the turn itself has none (a declared boundary, or the
     /// sandbox disabled), and the process runs as the gateway does.
     Plain,
     /// Inside bubblewrap with the sandbox `config` — namespaces, read-only
     /// root, mounts — and under its Landlock rules.
-    Sandboxed(SandboxConfig),
+    Sandboxed(SandboxedPlacement),
     /// The permitted fallback the turn's commands run under: no bubblewrap,
     /// but the sandbox's Landlock rules applied by the governor.
-    Fallback(SandboxConfig),
+    Fallback(SandboxedPlacement),
+}
+
+/// The policy a process runs under and, where the turn's commands reach the
+/// network through the recording proxy, what decides and records its
+/// connections.
+#[derive(Clone)]
+pub struct SandboxedPlacement {
+    config: SandboxConfig,
+    egress: Option<EgressSetup>,
 }
 
 impl ProcessPlacement {
@@ -39,12 +48,12 @@ impl ProcessPlacement {
         Self::Plain
     }
 
-    pub fn sandboxed(config: SandboxConfig) -> Self {
-        Self::Sandboxed(config)
+    pub fn sandboxed(config: SandboxConfig, egress: Option<EgressSetup>) -> Self {
+        Self::Sandboxed(SandboxedPlacement { config, egress })
     }
 
-    pub fn fallback(config: SandboxConfig) -> Self {
-        Self::Fallback(config)
+    pub fn fallback(config: SandboxConfig, egress: Option<EgressSetup>) -> Self {
+        Self::Fallback(SandboxedPlacement { config, egress })
     }
 }
 
@@ -64,6 +73,7 @@ impl ProcessLauncher for GatewayProcessLauncher {
         &self,
         spec: &ProcessSpec,
         socket: &Path,
+        egress: Option<&Path>,
     ) -> Result<tokio::process::Command, PluginError> {
         // The turn's rules mask the gateway's data root, where the package
         // is installed: the package joins them as a read-only path, which
@@ -77,12 +87,13 @@ impl ProcessLauncher for GatewayProcessLauncher {
             config
         };
         match &*self.placement {
-            ProcessPlacement::Sandboxed(config) => {
-                let config = with_install(config);
+            ProcessPlacement::Sandboxed(placement) => {
+                let config = with_install(&placement.config);
                 let mut command = swage_sandbox::build_bwrap_command_for(
                     &config,
                     socket,
                     PLUGIN_SOCKET_ENV,
+                    egress,
                     &spec.command,
                     &spec.args,
                     &[],
@@ -92,31 +103,52 @@ impl ProcessLauncher for GatewayProcessLauncher {
                 command.stdout(std::process::Stdio::null());
                 Ok(command)
             }
-            ProcessPlacement::Fallback(config) => {
-                let mut config = with_install(config);
-                config.reachable_sockets.push(socket.to_path_buf());
+            ProcessPlacement::Fallback(placement) => {
+                let mut config = with_install(&placement.config);
+                config
+                    .reachable_sockets
+                    .extend([Some(socket), egress].into_iter().flatten().map(Path::to_path_buf));
                 let mut command =
                     swage_sandbox::governed_command(&config, &spec.command, &spec.args)
                         .map_err(|error| PluginError::Process(error.to_string()))?;
                 command.env(PLUGIN_SOCKET_ENV, socket);
+                if let Some(egress) = egress {
+                    command.env(swage_sandbox::egress::EGRESS_SOCKET_ENV, egress);
+                }
                 command.stdin(std::process::Stdio::null());
                 command.stdout(std::process::Stdio::null());
                 Ok(command)
             }
-            ProcessPlacement::Plain => PlainLauncher.command(spec, socket),
+            ProcessPlacement::Plain => PlainLauncher.command(spec, socket, egress),
+        }
+    }
+
+    fn egress(&self) -> Option<EgressSetup> {
+        match &*self.placement {
+            ProcessPlacement::Sandboxed(placement) | ProcessPlacement::Fallback(placement) => {
+                placement.egress.clone()
+            }
+            ProcessPlacement::Plain => None,
         }
     }
 
     fn boundary(&self) -> String {
-        let policy = |kind: &str, config: &SandboxConfig| {
+        // The policy says the same of a network reached through the proxy as
+        // of none at all, and only one of them has a proxy to reach.
+        let policy = |kind: &str, placement: &SandboxedPlacement| {
             format!(
-                "{kind} {}",
-                serde_json::to_string(config).unwrap_or_default()
+                "{kind}{} {}",
+                if placement.egress.is_some() {
+                    " proxied"
+                } else {
+                    ""
+                },
+                serde_json::to_string(&placement.config).unwrap_or_default()
             )
         };
         match &*self.placement {
-            ProcessPlacement::Sandboxed(config) => policy("sandboxed", config),
-            ProcessPlacement::Fallback(config) => policy("fallback", config),
+            ProcessPlacement::Sandboxed(placement) => policy("sandboxed", placement),
+            ProcessPlacement::Fallback(placement) => policy("fallback", placement),
             ProcessPlacement::Plain => "plain".to_owned(),
         }
     }
@@ -240,6 +272,63 @@ mod tests {
             .unwrap()
     }
 
+    /// Allows nothing and records nothing: a proxy no test here connects to.
+    struct Unused;
+
+    #[async_trait::async_trait]
+    impl swage_sandbox::EgressPolicy for Unused {
+        async fn decide(&self, _: &swage_sandbox::EgressRequest) -> swage_sandbox::EgressVerdict {
+            swage_sandbox::EgressVerdict::Refused {
+                reason: "unused".into(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl swage_sandbox::EgressRecorder for Unused {
+        async fn record(&self, _: swage_sandbox::EgressConnection) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A process whose turn reaches the network through the proxy is given
+    /// the proxy's socket, and one started without it is not reused there.
+    #[test]
+    fn a_proxied_turns_process_is_given_the_proxy() {
+        let proxy = Path::new("/run/swage/egress.sock");
+        let setup = EgressSetup {
+            policy: Arc::new(Unused),
+            recorder: Arc::new(Unused),
+            gateway_port: None,
+        };
+        let launcher = |egress| {
+            GatewayProcessLauncher::new(Arc::new(ProcessPlacement::fallback(config(), egress)))
+        };
+        let proxied = launcher(Some(setup));
+        assert!(proxied.egress().is_some());
+        assert!(launcher(None).egress().is_none());
+        assert_ne!(proxied.boundary(), launcher(None).boundary());
+
+        let command = proxied
+            .command(&spec(), Path::new("/run/swage/plugin.sock"), Some(proxy))
+            .unwrap();
+        let variable = |wanted: &str| {
+            command
+                .as_std()
+                .get_envs()
+                .find(|(name, _)| *name == wanted)
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        assert_eq!(
+            variable(swage_sandbox::egress::EGRESS_SOCKET_ENV).as_deref(),
+            Some("/run/swage/egress.sock")
+        );
+        let rules = variable(swage_sandbox::SANDBOX_CONFIG_ENV).expect("the rules travel");
+        let rules: SandboxConfig = serde_json::from_str(&rules).unwrap();
+        assert!(rules.reachable_sockets.contains(&proxy.to_path_buf()));
+    }
+
     /// The placement decides the boundary: a sandboxed placement is the
     /// bubblewrap command through the governor, a fallback placement the
     /// governor alone, a plain placement the program itself.
@@ -257,13 +346,13 @@ mod tests {
         };
 
         let plain = GatewayProcessLauncher::new(Arc::new(ProcessPlacement::plain()))
-            .command(&spec(), socket)
+            .command(&spec(), socket, None)
             .unwrap();
         assert_eq!(program_of(&plain), "/data/plugins/driver/1/driver");
         assert_eq!(args_of(&plain), vec!["--serve"]);
 
-        let fallback = GatewayProcessLauncher::new(Arc::new(ProcessPlacement::fallback(config())))
-            .command(&spec(), socket)
+        let fallback = GatewayProcessLauncher::new(Arc::new(ProcessPlacement::fallback(config(), None)))
+            .command(&spec(), socket, None)
             .unwrap();
         let governor = swage_sandbox::resolve_agent_binary().unwrap();
         assert_eq!(program_of(&fallback), governor.as_os_str());
@@ -297,8 +386,8 @@ mod tests {
         assert!(env.iter().any(|(name, value)| name == PLUGIN_SOCKET_ENV
             && value.as_deref() == Some("/run/swage/plugin.sock")));
 
-        match GatewayProcessLauncher::new(Arc::new(ProcessPlacement::sandboxed(config())))
-            .command(&spec(), socket)
+        match GatewayProcessLauncher::new(Arc::new(ProcessPlacement::sandboxed(config(), None)))
+            .command(&spec(), socket, None)
         {
             Ok(sandboxed) => {
                 assert!(

@@ -30,6 +30,7 @@ pub mod python_execute;
 pub mod resource;
 pub(crate) mod result_images;
 pub mod run_event;
+pub(crate) mod sandbox_refusal;
 pub mod schedule;
 pub mod security_settings;
 pub mod session_effort;

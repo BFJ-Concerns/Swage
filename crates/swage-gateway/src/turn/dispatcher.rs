@@ -1712,7 +1712,8 @@ pub(crate) async fn build_gateway_dispatcher(
     // A process started on the session's behalf — a plugin's brokered
     // process — runs where the turn's commands run: inside the same sandbox
     // policy under bubblewrap, plainly where the turn itself has no
-    // boundary (declared, disabled, or the permitted fallback). It is placed
+    // boundary (declared, disabled, or the permitted fallback), and through
+    // the same recording proxy where they reach the network by it. It is placed
     // under the policy this build derived, and a later change does not
     // reach it.
     let policy = turn_sandbox.policy().await?;
@@ -1725,10 +1726,16 @@ pub(crate) async fn build_gateway_dispatcher(
     };
     let process_placement = Arc::new(match (turn_sandbox.backend(), policy) {
         (SandboxBackend::Bubblewrap, Some(policy)) => {
-            crate::plugin::process::ProcessPlacement::sandboxed(policy.reach().clone())
+            crate::plugin::process::ProcessPlacement::sandboxed(
+                policy.reach().clone(),
+                egress.clone(),
+            )
         }
         (SandboxBackend::Fallback, Some(policy)) => {
-            crate::plugin::process::ProcessPlacement::fallback(policy.reach().clone())
+            crate::plugin::process::ProcessPlacement::fallback(
+                policy.reach().clone(),
+                egress.clone(),
+            )
         }
         _ => crate::plugin::process::ProcessPlacement::plain(),
     });
@@ -1766,6 +1773,7 @@ pub(crate) async fn build_gateway_dispatcher(
         advertisement_filter: build_gateway_advertisement_filter(device.as_ref(), agent_config),
         device,
         process_placement,
+        turn_sandbox,
         inner_strategy,
         python_boundary,
         credentials,
@@ -1901,6 +1909,7 @@ struct DispatcherEnvironment {
     call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
     advertisement_filter: Option<Arc<GatewayToolAdvertisementFilter>>,
     process_placement: Arc<crate::plugin::process::ProcessPlacement>,
+    turn_sandbox: Arc<TurnSandbox>,
     inner_strategy: Option<Arc<dyn swage_tool::dispatch::ToolExecutionStrategy>>,
     python_boundary: crate::tool_executor::PythonBoundary,
     credentials: Arc<crate::git_credential::CredentialServer>,
@@ -1931,6 +1940,7 @@ impl DispatcherEnvironment {
             .with_skill_files(self.skill_files.clone())
             .with_plugin_completion_config(Arc::clone(&self.plugin_completion_config))
             .with_admission(admission.clone())
+            .with_turn_sandbox(Arc::clone(&self.turn_sandbox))
             .with_call_policy(call_policy)
         };
         let dispatcher = ToolDispatcher::new(
@@ -3162,6 +3172,54 @@ mod tests {
             "a sandbox switched off by configuration is recorded as that, not as degraded"
         );
         assert_eq!(build.backend(), SandboxBackend::None);
+    }
+
+    /// A command refused a local socket is told so and how the person can
+    /// allow it; once the socket is listed there is nothing to tell.
+    #[tokio::test]
+    async fn a_result_says_which_socket_the_sandbox_refused_until_it_is_listed() {
+        let (state, _session_id) = make_state_with_session(Vec::new()).await;
+        let state = state.with_test_sandbox();
+        let workspace = tempfile::tempdir().unwrap();
+        let services = tempfile::tempdir().unwrap();
+        let socket = services.path().canonicalize().unwrap().join("engine.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let refused = serde_json::json!({
+            "success": false,
+            "exit_code": 1,
+            "output": format!("dial unix {}: connect: permission denied", socket.display()),
+        });
+
+        for (listed, explained) in [(Vec::new(), true), (vec![socket.clone()], false)] {
+            let mut config = swage_config::ResolvedConfig::default();
+            config.sandbox.local_sockets = listed
+                .iter()
+                .map(|path: &PathBuf| path.display().to_string())
+                .collect();
+            let agent_config = AgentConfig::new("gateway")
+                .with_workspace(workspace.path(), vec![workspace.path().to_path_buf()]);
+            let sandbox = TurnSandbox::start(policy_source(&state, config, agent_config), None)
+                .await
+                .unwrap();
+            if !sandbox.refuses_sockets() {
+                return;
+            }
+            let mut result = refused.clone();
+            crate::tool::sandbox_refusal::explain(
+                &serde_json::json!({ "command": "docker ps" }),
+                &mut result,
+                &sandbox,
+            )
+            .await;
+            assert_eq!(
+                result
+                    .get(crate::tool::sandbox_refusal::REFUSALS_FIELD)
+                    .and_then(|said| said.as_str())
+                    .is_some_and(|said| said.contains(&socket.display().to_string())),
+                explained,
+                "{result}"
+            );
+        }
     }
 
     #[tokio::test]

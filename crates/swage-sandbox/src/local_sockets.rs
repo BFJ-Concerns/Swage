@@ -56,8 +56,10 @@ pub(crate) fn reachable(config: &SandboxConfig) -> Vec<PathBuf> {
 
 /// The sockets, and folders of them, that `config` names and this machine
 /// has, for the mount layer to show where an overlay hides them: each by the
-/// name it was given and by the one a link leads to, since a program may
-/// open either. A filesystem the sandbox has of its own, and its shared
+/// name it was given, by that name in the folder a linked folder leads to,
+/// and by the one a link leads to, since a program may open any of them. A
+/// name that climbs with `..` is shown by the others alone, which name the
+/// same file. A filesystem the sandbox has of its own, and its shared
 /// memory, are left out: a command needs those to be its own.
 pub(crate) fn named(config: &SandboxConfig) -> Vec<PathBuf> {
     let mut named = BTreeSet::new();
@@ -72,6 +74,12 @@ pub(crate) fn named(config: &SandboxConfig) -> Vec<PathBuf> {
             && let Ok(folder) = folder.canonicalize()
         {
             named.insert(folder.join(name));
+        }
+        if !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            named.insert(path.clone());
         }
         named.insert(target);
     }
@@ -89,6 +97,55 @@ pub(crate) fn refused(config: &SandboxConfig) -> Vec<PathBuf> {
         .into_iter()
         .filter(|socket| !reachable.iter().any(|path| socket.starts_with(path)))
         .collect()
+}
+
+/// The most paths one text is searched for.
+const NAMED_PATHS_LIMIT: usize = 500;
+
+/// The sockets on this machine, open to this user, that `text` names by an
+/// absolute path, or by one from `~/` or `$HOME/`: each as the text spells
+/// it, once however many of its names appear. Says what a command that
+/// failed was trying to reach. Reads the filesystem once for each path.
+pub fn sockets_named_in(text: &str, home: &Path) -> Vec<PathBuf> {
+    let home = home.display().to_string();
+    let text = text
+        .replace("${HOME}/", &format!("{home}/"))
+        .replace("$HOME/", &format!("{home}/"))
+        .replace("~/", &format!("{home}/"));
+    let mut tried = BTreeSet::new();
+    let mut found = BTreeSet::new();
+    let mut named = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || "\"'`<>()[]{},;=|&".contains(c)) {
+        // `unix:///run/engine.sock`, `UNIX-CONNECT:/run/engine.sock`.
+        let Some(start) = word.find('/') else {
+            continue;
+        };
+        let path = word[start..].trim_end_matches(['.', ':']);
+        if !tried.insert(path) {
+            continue;
+        }
+        if tried.len() > NAMED_PATHS_LIMIT {
+            break;
+        }
+        let Ok(target) = Path::new(path).canonicalize() else {
+            continue;
+        };
+        if is_socket(&target) && may_connect(&target) && found.insert(target) {
+            // Without the empty parts a `scheme://` leaves in front.
+            named.push(Path::new(path).components().collect());
+        }
+    }
+    named
+}
+
+/// Whether a command under `config` is kept from the socket at `path`, which
+/// exists on this machine.
+pub fn refuses_socket(config: &SandboxConfig, path: &Path) -> bool {
+    path.canonicalize().is_ok_and(|target| {
+        !reachable(config)
+            .iter()
+            .any(|allowed| target.starts_with(allowed))
+    })
 }
 
 /// Sockets on this machine that this user can connect to: those the system
@@ -197,6 +254,49 @@ mod tests {
             );
         }
         assert!(refused(&config(&[&root.join("other")])).contains(&socket));
+    }
+
+    #[test]
+    fn a_socket_in_a_linked_folder_is_named_as_it_was_listed_and_as_it_resolves() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("linked")).unwrap();
+        let _listener = UnixListener::bind(root.join("real/engine.sock")).unwrap();
+
+        assert_eq!(
+            named(&config(&[&root.join("linked/engine.sock")])),
+            [root.join("linked/engine.sock"), root.join("real/engine.sock")]
+        );
+        assert_eq!(
+            named(&config(&[&root.join("linked/../real/engine.sock")])),
+            [root.join("real/engine.sock")]
+        );
+    }
+
+    #[test]
+    fn a_text_names_the_sockets_it_spells_out_and_nothing_else() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let engine = root.join("engine.sock");
+        let _engine = UnixListener::bind(&engine).unwrap();
+        let _database = UnixListener::bind(root.join("db.sock")).unwrap();
+        std::os::unix::fs::symlink(&engine, root.join("link.sock")).unwrap();
+        std::fs::write(root.join("file"), "").unwrap();
+
+        let shown = root.display();
+        let text = format!(
+            "dial unix {shown}/engine.sock: connect: permission denied\n\
+             DOCKER_HOST=unix://{shown}/link.sock {shown}/file {shown}/absent.sock\n\
+             connect('~/db.sock')."
+        );
+        assert_eq!(
+            sockets_named_in(&text, &root),
+            [engine.clone(), root.join("db.sock")]
+        );
+        assert!(refuses_socket(&config(&[]), &engine));
+        assert!(!refuses_socket(&config(&[&root.join("link.sock")]), &engine));
+        assert!(!refuses_socket(&config(&[&root]), &engine));
     }
 
     #[test]
