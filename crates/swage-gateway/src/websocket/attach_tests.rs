@@ -679,6 +679,63 @@ async fn a_waiting_socket_takes_over_when_the_holder_closes_and_its_message_is_r
     server.abort();
 }
 
+/// A message written to an admitted socket that closes straight after is
+/// still run: a page that has left its conversation sends what waited for
+/// the connection and lets the connection go in one step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_written_as_its_socket_closes_is_run() {
+    let (state, session_id) = crate::test_support::make_state_with_session(vec![
+        swage_core::StreamChunk::Delta {
+            content: "Answered.".into(),
+        },
+        swage_core::StreamChunk::Done {
+            finish_reason: Some(swage_core::FinishReason::Stop),
+        },
+    ])
+    .await;
+    let (address, server) = serve(state.clone()).await;
+    let url = format!("ws://{address}/ws/{session_id}");
+    let (mut view, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    assert!(matches!(
+        next_event(&mut view).await,
+        ServerEvent::Attached { .. }
+    ));
+
+    view.send(Message::Text(
+        serde_json::json!({"type": "send_message", "content": "Sent on the way out"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    view.close(None).await.unwrap();
+
+    let thread = crate::thread_selection::resolve_thread_for_session(
+        state.storage.as_ref(),
+        session_id,
+        None,
+    )
+    .await
+    .unwrap();
+    let recorded = timeout(Duration::from_secs(10), async {
+        loop {
+            let messages = state
+                .storage
+                .list_messages_by_thread(thread.id)
+                .await
+                .unwrap();
+            if messages.len() == 2 {
+                break messages;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the message and its reply are recorded though the view has gone");
+    assert_eq!(recorded[0].content, "Sent on the way out");
+    server.abort();
+}
+
 /// A view that joins a running turn is sent the model's words as the first
 /// view was, whatever is registered. What a tool returned stays masked, and
 /// rotating or revoking the secret cannot expose it.
