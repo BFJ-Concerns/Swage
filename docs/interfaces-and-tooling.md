@@ -2306,8 +2306,10 @@ documentation (see [Hosted documentation](#hosted-documentation)).
 ### Shell commands
 
 The agent can run a non-interactive command in a fresh `sh` shell in the
-session’s working directory. Commands have five minutes by default. Set
-`shell_timeout_secs` under `[tools]` to change the default. An agent can
+session’s working directory. Commands have five minutes by default. Change
+**Shell command time limit** under **Settings → Tools** to change the default,
+or set `shell_timeout_secs` under `[tools]` in a topic's or an agent's
+`config.toml` to change it there. An agent can
 shorten or extend one command by passing `timeout_secs` in whole seconds
 from 1 to 3,600.
 
@@ -3065,8 +3067,9 @@ sections hold for every call: a section that varies by model is refused
 at install, since a wrapper is not told which model a call is for.
 
 Declaring a wrapper places it nowhere: the **Plugins** panel lists the
-wrappers a plugin declares, and the install places them in
-`provider-calls.toml` in the data root:
+wrappers a plugin declares, and **Settings → Providers** places them, under
+*Around every provider call*. The list is kept in `provider-calls.toml` in
+the data root:
 
 ```toml
 [[wrappers]]
@@ -3093,8 +3096,8 @@ duplicate entry stops startup. The gateway creates an empty placement
 when the file is absent. A change from the last recorded placement leaves
 a `configuration_change` event with the previous and current entries.
 
-Nothing the gateway serves makes, replaces or writes the file: no settings
-route, no control in Settings, and no file tool, by the file's own name or
+Only a save in Settings, or by an agent granted `settings`, writes the list
+through the gateway. No file tool writes the file, by its own name or
 another, even with the data root itself granted. A sandboxed command that
 is granted the data root sees the file read-only, mounted from the file
 the gateway opened and checked as it started, whatever the path has since
@@ -3102,9 +3105,15 @@ come to name; the entry is not checked again at each launch. An edit made
 to that same file in place shows to the next command, while the gateway
 acts on the placement it read until it restarts. A restart checks the
 entry again, and writes a missing one. Changing which file the path names takes effect at
-the next start. To place or remove a wrapper, edit the file at the machine
-and restart Swage. **Settings → Providers** shows where the file is and
-what it places, in order, or that it places nothing. For a wrapper that
+the next start. To add, move or remove a wrapper, change the saved list
+under **Settings → Providers** and save it, or edit the file at the machine.
+A save replaces the whole file, comments included, is recorded in the audit
+trail, and refuses to add a wrapper that would stop every call. The page then
+says that the saved list waits for a restart and offers **Restart Swage**,
+which ends every running turn and works however Swage was started. Where
+Swage could not start again, it says why and goes on running.
+The page also shows where the file is and
+what is in force, in order, or that nothing is placed. For a wrapper that
 reads what a provider publishes, it lists each path read and how long the
 answer is kept.
 

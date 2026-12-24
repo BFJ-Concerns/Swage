@@ -36,25 +36,29 @@ its hello frame) are ungated; assets outside `/api/` are never gated.
 
 Settings → Security (`security_settings.rs`, `GET`/`PUT
 /api/settings/security` and `/api/topics/{id}/settings/security`) reads
-and writes `sandbox_enabled`, `sandbox_network`, `require_approval`,
+and writes `sandbox_enabled`, `sandbox_network`, `local_sockets`,
+`egress_hosts`, `require_approval`,
 `permission_preset` (the preset new sessions in the scope start under) and,
 for the install only, `access_gate` (a topic request carrying it is
 refused). In `SaveSecuritySettingsRequest` an absent field keeps the stored
 override, `null` clears it so the scope beneath decides, and a supplied
-`require_approval` list replaces the stored one. A response
+list replaces the stored one. A `local_sockets` or `egress_hosts` entry that
+could never name a socket or a host is refused. A response
 (`SecuritySettingsResponse`) carries `available_tools` (the registered and
 serving plugin tool names the approval picker offers; a save checks only
 that no entry is blank, and an entry may also name a bundle, which applies
 to its member tools), `scope`, `effective` (`EffectiveSecurityChecks`:
-the five settings in force plus the read-only `questions_skipped`, true when
-`dangerously_skip_permissions` is set for the scope or the gateway), the
+the settings in force plus two read-only ones: `questions_skipped`, true when
+`dangerously_skip_permissions` is set for the scope or the gateway, and
+`environment_passthrough`), the
 scope's own `overrides`, and `relaxed`: each check below the shipped default
 with the scope that relaxed it. A save that changes the scope's overrides writes one
 `configuration_change` audit event (`entity_kind` `security_settings`,
 `action` `save_security_settings`) whose `prior_state` and `new_state` are
 the readings before and after, and whose summary names how each check
 moved: `relaxed`, `relaxed further`, `relaxed differently`, `partly
-restored`, `restored`, or, for the approval list, `tightened`. A save that
+restored`, `restored`, or, for the approval list, `tightened`; for the
+socket, host and variable lists it names the entries that joined and left. A save that
 changes nothing records nothing. A hand edit of the install's
 `config.toml` is recorded when the gateway next starts; a hand edit of a
 topic's or agent's file is recorded when the first turn or reply action
@@ -1780,6 +1784,16 @@ or read its provider placement. The service opens the path again after
 these checks, so they rely on the path and unit configuration staying
 stable until restart completes.
 
+`POST /api/settings/restart` (`settings::restart_gateway`, Settings' **Restart
+Swage** and the `settings` tool's `restart_gateway`) restarts the gateway from
+within, however it was started. `startup::check_fresh_start` first checks that
+the program is there and that the store, the configuration and the provider
+call placement can be read; a failure is refused and the gateway runs on. The
+gateway then stops as at any stop, and `self_restart.rs` (`StartedAs`)
+replaces its process with the program at the same path, under the arguments
+and environment it was started with, keeping its PID and passing on its hold.
+A stop asked for meanwhile is a stop.
+
 ## Wire error contract
 
 A gateway `ApiError` returns `{"code":"<snake_case>","message":"…"}`
@@ -2867,7 +2881,8 @@ defined once as `swage_protocol::plugin::ReturnedImage` and published in
 
 `shell` takes `command` and an optional `timeout_secs` (1–3,600 whole
 seconds). The latter overrides `[tools].shell_timeout_secs` (default 300)
-for one call. Python exposes `swage.shell(command, timeout_secs=None)`.
+for one call, and is `tools.shell_timeout_secs` in Settings → Tools and
+`change_settings`. Python exposes `swage.shell(command, timeout_secs=None)`.
 Each call runs a fresh non-interactive `sh -c` in the working directory.
 
 `output` holds stdout followed by labelled stderr. On failure, check
@@ -3432,8 +3447,17 @@ takes.
 `GET /api/plugins` carries `provider_calls` (file path, each placed
 wrapper with `problem` and `evidence`, the `name`, `path` and
 `max_age_seconds` of each source it reads) for Settings → Providers, which shows the path
-and the placement, read-only, also when it places nothing
+and the placement in force, also when it places nothing
 (`ProviderCallWrappers.svelte`).
+`GET`/`PUT /api/settings/provider-wrappers`
+(`plugin/provider_wrapper_settings.rs`) read and replace the saved list, on
+the page and through the `settings` tool. The answer has `saved`, `offered`
+(what serving plugins declare) and `restart_required`, true while the saved
+list differs from the one in force. A save refuses an added wrapper that
+could not be met, keeps one already listed whatever its state, writes over
+the file in place so that a running sandbox's read-only mount still shows it,
+and records a `configuration_change` under `provider_call_placement`
+(`action` `save_provider_wrappers`).
 `require_runtime_read_only` refuses file-tool writes to the file's path
 under any grant, whether or not it exists, and to the same file under
 another name. The sandbox binds it read-only, from the file the gateway
