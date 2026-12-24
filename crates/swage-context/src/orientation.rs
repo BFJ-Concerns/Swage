@@ -432,8 +432,9 @@ again from the next turn.";
 /// How an agent with the `topic` tool has the new place accepted. It stands
 /// in for [`MISSING_WORKING_DIRECTORY_RELINK`], under which a matching name
 /// is enough to relink. The operator's word is asked for because the call
-/// alone does not always ask them: a turn nobody attends, one that answers a
-/// messaging channel included, runs it unasked.
+/// alone does not always ask them, as where they have questions skipped. A
+/// turn nobody attends, one that answers a messaging channel included, is
+/// refused the relink.
 const WORKSPACE_LEADS_ELSEWHERE_RELINK: &str = "\
 With the `topic` tool, a workspace whose path now leads somewhere else can be \
 relinked to that place: give the place to `relink_topic_workspace` as the \
@@ -1022,26 +1023,36 @@ mod tests {
     /// session works in, the last where the agent can also relink it.
     #[test]
     fn missing_workspace_guidance_follows_the_folder_and_the_tools() {
-        for (is_working_directory, tool, expected) in [
-            (None, Some(WORKSPACE_RELINK_TOOL), [false, false, false]),
+        const TOOL: Option<&str> = Some(WORKSPACE_RELINK_TOOL);
+        const PLACE: Option<&str> = Some("/private");
+        // The missing folder, as whether it was the working one and where its
+        // path leads now; then the paragraphs stated, in the order below.
+        for (folder, tool, expected) in [
+            (None, TOOL, [false, false, false, false, false]),
             (
-                Some(false),
-                Some(WORKSPACE_RELINK_TOOL),
-                [true, false, false],
+                Some((false, None)),
+                TOOL,
+                [true, false, false, false, false],
             ),
-            (Some(true), None, [true, true, false]),
-            (Some(true), Some(WORKSPACE_RELINK_TOOL), [true, true, true]),
+            (Some((true, None)), None, [true, false, true, false, false]),
+            (Some((true, None)), TOOL, [true, false, true, true, false]),
+            (
+                Some((false, PLACE)),
+                None,
+                [true, true, false, false, false],
+            ),
+            (Some((false, PLACE)), TOOL, [true, true, false, false, true]),
+            (Some((true, PLACE)), None, [true, true, true, false, false]),
+            (Some((true, PLACE)), TOOL, [true, true, true, false, true]),
         ] {
             let mut environment = bare_environment();
-            environment
-                .missing_workspaces
-                .extend(
-                    is_working_directory.map(|is_working_directory| MissingWorkspace {
-                        path: "/projects/allotment".into(),
-                        leads_to: None,
-                        is_working_directory,
-                    }),
-                );
+            environment.missing_workspaces.extend(folder.map(
+                |(is_working_directory, leads_to)| MissingWorkspace {
+                    path: "/projects/allotment".into(),
+                    leads_to: leads_to.map(str::to_owned),
+                    is_working_directory,
+                },
+            ));
             let text = OrientationElement::new(
                 environment,
                 vec![],
@@ -1052,15 +1063,22 @@ mod tests {
                 .text_content();
             let stated = [
                 MISSING_WORKSPACES,
+                WORKSPACE_LEADS_ELSEWHERE,
                 MISSING_WORKING_DIRECTORY,
                 MISSING_WORKING_DIRECTORY_RELINK,
+                WORKSPACE_LEADS_ELSEWHERE_RELINK,
             ]
             .map(|paragraph| text.contains(paragraph));
             assert_eq!(stated, expected, "{text}");
-            let is_missing = is_working_directory.is_some();
+            let is_missing = folder.is_some();
             assert_eq!(
                 text.contains("Workspace: /projects/allotment — missing"),
                 is_missing,
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("; the path now leads to /private\n"),
+                folder.is_some_and(|(_, leads_to)| leads_to.is_some()),
                 "{text}"
             );
             assert_eq!(

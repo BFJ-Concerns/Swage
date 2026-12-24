@@ -14,7 +14,10 @@ use swage_storage::{
     },
 };
 
-use crate::config_change::{ConfigChange, ConfigChangeCaller, config_change_event};
+use swage_protocol::client::question::{LocationAccess, QuestionSubject};
+use swage_tool::session_policy::Reach;
+
+use crate::config_change::{ConfigChange, RouteCaller, config_change_event};
 use crate::state::AppState;
 
 pub use swage_protocol::client::topic::{
@@ -27,7 +30,7 @@ pub struct WorkspaceAttachmentService {
     pub(crate) storage: Arc<dyn Storage>,
     pub(crate) topic_store: Arc<dyn TopicStore>,
     state: AppState,
-    caller: ConfigChangeCaller<'static>,
+    caller: RouteCaller,
 }
 
 impl WorkspaceAttachmentService {
@@ -35,12 +38,12 @@ impl WorkspaceAttachmentService {
     /// Configuration mutations made through it are recorded with their
     /// complete attachment snapshots.
     pub fn from_state(state: AppState) -> Self {
-        Self::for_caller(state, ConfigChangeCaller::OPERATOR_HTTP)
+        Self::for_caller(state, RouteCaller::default())
     }
 
     /// Creates the mutation surface for `caller`, whose attribution every
     /// change made through it is recorded under.
-    pub fn for_caller(state: AppState, caller: ConfigChangeCaller<'static>) -> Self {
+    pub fn for_caller(state: AppState, caller: RouteCaller) -> Self {
         Self {
             storage: Arc::clone(&state.storage),
             topic_store: Arc::clone(&state.topic_store),
@@ -77,6 +80,8 @@ impl WorkspaceAttachmentService {
         req: CreateWorkspaceAttachmentRequest,
     ) -> Result<WorkspaceAttachmentResponse, GatewayError> {
         let canonical_path = self.folder_named(&req.path)?;
+        self.require_accepted(topic_id, None, &canonical_path)
+            .await?;
 
         let label = req
             .label
@@ -132,6 +137,8 @@ impl WorkspaceAttachmentService {
         req: RelinkWorkspaceAttachmentRequest,
     ) -> Result<WorkspaceAttachmentResponse, GatewayError> {
         let path = self.folder_named(&req.path)?;
+        self.require_accepted(topic_id, Some(workspace_id), &path)
+            .await?;
         self.edit_workspace(
             topic_id,
             workspace_id,
@@ -180,7 +187,7 @@ impl WorkspaceAttachmentService {
                 WorkspaceAttachmentEdit::Detach => ("detach_workspace", "detached workspace"),
             },
         };
-        let (source, session_id) = self.caller.audit_fields();
+        let (source, session_id) = self.caller.config_change().audit_fields();
         let storage = Arc::clone(&self.storage);
         let grants = self.state.sandbox_grants.clone();
         self.state
@@ -218,13 +225,54 @@ impl WorkspaceAttachmentService {
             })?
     }
 
+    /// Refuse an agent the place one of the topic's folders now leads to,
+    /// where nobody can be asked about it. The person accepts such a place
+    /// from an agent by approving its call, which a turn nobody attends does
+    /// without, so the place is held as any other reach nobody has answered
+    /// for is ([`swage_tool::session_policy::SessionPolicy::unanswered`]).
+    /// `relinked` is the folder a relink is for: one that leads elsewhere
+    /// waits for the person wherever it is to be pointed.
+    async fn require_accepted(
+        &self,
+        topic_id: Uuid,
+        relinked: Option<Uuid>,
+        path: &str,
+    ) -> Result<(), GatewayError> {
+        let Some(policy) = self.caller.agent().and_then(|agent| agent.policy) else {
+            return Ok(());
+        };
+        let subject = QuestionSubject::Location {
+            path: path.to_owned(),
+            access: LocationAccess::Read,
+        };
+        let verdict = policy.session.unanswered((), subject, policy.attendance);
+        if !matches!(verdict, Reach::Refuse(_)) {
+            return Ok(());
+        }
+        let attachments = self
+            .storage
+            .list_workspace_attachments_by_topic(topic_id)
+            .await?;
+        for attachment in attachments {
+            if let Ok(WorkspacePlace::LeadsTo(place)) = workspace_place(&attachment)
+                && (relinked == Some(attachment.id) || place == Path::new(path))
+            {
+                return Err(GatewayError::ValidationError(format!(
+                    "The path of the folder '{}' now leads to '{}'. The person has not accepted that place, and nobody attends this turn to be asked. They can accept it under Folders in the topic's settings, or approve this call in a conversation they attend.",
+                    attachment.label,
+                    place.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The folder a request to attach or relink names. A person's may name it
     /// by a link, and is shown where that led. An agent's is asked about by
     /// the path it gives, so that path is the folder's own: what the person
     /// allows is then what is attached, whatever becomes of a link meanwhile.
     fn folder_named(&self, requested: &str) -> Result<String, GatewayError> {
-        let (_, session_id) = self.caller.audit_fields();
-        if session_id.is_some()
+        if self.caller.agent().is_some()
             && let Some(refusal) = refusal_of_a_link(requested)
         {
             return Err(GatewayError::ValidationError(refusal));

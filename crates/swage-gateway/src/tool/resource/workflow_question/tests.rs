@@ -251,6 +251,7 @@ async fn deleting_the_conversation_between_leaves_the_work_the_agents() {
         tool: "pending_question",
         session_id,
         agent_id: "gateway".into(),
+        policy: None,
     }
     .into();
     assert!(

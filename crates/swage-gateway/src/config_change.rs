@@ -43,7 +43,7 @@ use uuid::Uuid;
 use swage_core::{GatewayError, ToolError};
 use swage_protocol::client::settings_labels::{FIELD_NAMES, SETTINGS_DOCUMENT, SettingLabels};
 use swage_protocol::hosting::SettingChange;
-use swage_tool::context::ToolContext;
+use swage_tool::{context::ToolContext, session_policy::TurnCallPolicy};
 
 use crate::state::AppState;
 
@@ -141,6 +141,9 @@ pub struct AgentCaller {
     /// The agent that made the call, which a record naming its author by
     /// agent, as a surface's does, names.
     pub agent_id: std::sync::Arc<str>,
+    /// The policy the agent's turn decides the call under, which says whether
+    /// anybody is there to be asked; `None` outside a turn.
+    pub policy: Option<TurnCallPolicy>,
 }
 
 impl AgentCaller {
@@ -150,6 +153,10 @@ impl AgentCaller {
             tool,
             session_id: calling_session(tool, context)?,
             agent_id: context.agent_id().into(),
+            policy: context
+                .as_any()
+                .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+                .and_then(crate::tool_executor::GatewayToolContext::call_policy),
         })
     }
 }

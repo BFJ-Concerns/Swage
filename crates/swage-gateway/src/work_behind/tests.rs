@@ -216,6 +216,7 @@ fn agent_in(session_id: Uuid) -> RouteCaller {
         tool: "workflow_question",
         session_id,
         agent_id: "reviewer".into(),
+        policy: None,
     }
     .into()
 }

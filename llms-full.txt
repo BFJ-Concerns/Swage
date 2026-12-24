@@ -3371,7 +3371,10 @@ its new path without detaching and re-attaching:
 `PUT /api/topics/{topic_id}/workspaces/{workspace_id}/relink`
 (`RelinkWorkspaceAttachmentRequest`: `path`). An attachment whose path a link
 has since taken somewhere else is listed with `is_missing` true and that
-place in `leads_to`; relinking to it accepts it. An agent's attach or relink
+place in `leads_to`; relinking to it accepts it. In a turn nobody attends,
+which passes reviews by itself, an agent's relink of such an attachment, or
+attach of the place it leads to, is refused (`require_accepted`), unless the
+session allows unanswered reach. An agent's attach or relink
 names the folder's own path: one that leads to another is refused, naming it,
 before the person is asked (`refusal_of_a_link` in
 `service/workspace_attachment.rs`). Relinking updates only the

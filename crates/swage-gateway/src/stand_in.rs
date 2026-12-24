@@ -355,6 +355,7 @@ mod tests {
             tool: "pending_question",
             session_id,
             agent_id: "reviewer".into(),
+            policy: None,
         }
         .into()
     }

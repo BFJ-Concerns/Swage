@@ -2206,6 +2206,7 @@ async fn a_run_an_agents_control_starts_is_that_agents() {
         tool: "conversation_turn",
         session_id: agents_session,
         agent_id: "gateway".into(),
+        policy: None,
     }
     .into();
     let person = RouteCaller::default();
