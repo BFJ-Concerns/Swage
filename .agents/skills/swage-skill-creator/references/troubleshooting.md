@@ -12,8 +12,8 @@ Check the description first:
   a scope or level it is not loaded at, a setting that hides it, a field the loader rejects, or
   a listing budget that shortens or drops descriptions when many skills are present.
 
-Debug technique: ask the agent in a fresh session, "When would you use the <name> skill?" The
-answer mirrors the description the loader exposed. Adjust what is missing.
+Read the description as the loader puts it in front of the agent, which may be a shortened copy of
+the one in the file.
 
 ## The skill triggers too often
 

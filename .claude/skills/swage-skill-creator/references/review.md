@@ -92,7 +92,8 @@ reason each; **Summary**.
 
 Check every finding against the text, the request, and the target tool's current
 documentation before acting. Adopt, adapt, or defend — a defended survival is a valid
-outcome, and so is rejecting a finding the reviewer could not see the reason for.
+outcome, and so is rejecting a finding the reviewer could not see the reason for. Decline a
+finding that would add a step, check or gate for a failure nobody has seen.
 
 For a preservation loss, a deliberate narrowing is the intended outcome until shown otherwise,
 and an unintended loss is restored. Record the disposition of every loss when surfacing
