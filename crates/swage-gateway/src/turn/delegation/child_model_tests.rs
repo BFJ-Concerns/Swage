@@ -571,6 +571,66 @@ async fn continue_named_child(
         .await
 }
 
+/// A child whose own configuration offers no model still runs on the one its
+/// conversation hands it, the first time and when it is continued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_with_every_model_of_its_own_switched_off_runs_on_its_conversations() {
+    let config = two_model_config();
+    let fixture = delegation_bounds_state(
+        vec![
+            delegation_answer(),
+            delegation_answer(),
+            delegation_answer(),
+        ],
+        config.clone(),
+    )
+    .await;
+    write_installation_config(&fixture, config);
+    let parent = parent_session(&fixture).await;
+    fixture
+        .storage
+        .set_session_selected_model(parent, Some("conversation".into()))
+        .await
+        .unwrap();
+    let dir = swage_core::ScopeLocation::General.agent_dir(&fixture.state.config_root, "a");
+    std::fs::create_dir_all(&dir).unwrap();
+    let off = [
+        ("install-default", "gpt-5.6-sol"),
+        ("conversation", "gpt-5.6-terra"),
+        ("light", "gpt-5.6-luna"),
+    ]
+    .map(|(key, id)| {
+        format!(
+            "[models.entries.{key}]\nprovider_id = \"local\"\nmodel_id = \"{id}\"\noffered = false\n"
+        )
+    })
+    .concat();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!("[models]\ndefault = \"\"\n\n{off}"),
+    )
+    .unwrap();
+
+    let child = delegate_to_a(&fixture).await;
+    assert_eq!(
+        child.delegated_selection.expect("selection").model_key,
+        "conversation"
+    );
+    for round in ["opened", "continued"] {
+        if let Err(error) = continue_named_child(&fixture).await {
+            panic!("the named child is {round}: {error}");
+        }
+    }
+
+    let captured = fixture.captured.lock().unwrap();
+    assert_eq!(captured.len(), 3);
+    assert!(
+        captured
+            .iter()
+            .all(|request| request.model.as_deref() == Some("gpt-5.6-terra"))
+    );
+}
+
 /// A conversation whose own model is switched off delegates nothing: the
 /// child is refused by that model's name, never moved to the Default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
