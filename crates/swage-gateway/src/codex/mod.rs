@@ -3107,6 +3107,57 @@ mod tests {
         }
     }
 
+    /// Codex cannot start its sandbox where one hidden place is named inside
+    /// another, or a single file as writable, and opens nothing inside a
+    /// hidden place but for writing. What it is told leaves those out and
+    /// hides all that the session's commands are not shown.
+    #[tokio::test]
+    async fn codex_s_sandbox_starts_with_private_places_inside_one_another() {
+        let home = tempfile::tempdir().unwrap();
+        let login = home.path().join(".netrc");
+        std::fs::write(&login, "machine").unwrap();
+        let mut reach = swage_sandbox::SandboxConfig::builder()
+            .working_directory("/home/me/data/work")
+            .write_path("/home/me/data/work")
+            .write_path(&login)
+            .read_only_path("/home/me/.ssh/config")
+            .read_only_path("/home/me/data/skills")
+            .masked_path("/home/me/.aws")
+            .masked_path("/home/me/.aws/credentials")
+            .masked_path("/home/me/.ssh")
+            .masked_path("/home/me/data")
+            .masked_path("/home/me/data/skills/private")
+            .masked_path("/home/me/data/work/private")
+            .masked_path(&login)
+            .build()
+            .unwrap();
+        reach.substituted_files = vec![swage_sandbox::SubstitutedFile {
+            path: "/home/me/.ssh/included".into(),
+            source: "/elsewhere".into(),
+        }];
+        let turn = hosted_turn(
+            own_action_tools(),
+            permissions(&["*"], &[]),
+            PermissionPreset::Workspace,
+            TurnAttendance::Attended,
+        )
+        .await;
+        let confinement = Confinement::of(&turn, Some(&reach)).unwrap();
+        let mut expected = json!({
+            ":root":"read",
+            "/home/me/.aws":"deny",
+            "/home/me/.ssh":"deny",
+            "/home/me/data":"deny",
+            "/home/me/data/work":"write",
+            "/home/me/data/work/private":"deny",
+        });
+        expected[login.to_str().unwrap()] = json!("read");
+        assert_eq!(
+            confinement.config["permissions"][PROFILE]["filesystem"],
+            expected
+        );
+    }
+
     /// Codex's commands are given the variables the session's own are, not
     /// the gateway's.
     #[tokio::test]

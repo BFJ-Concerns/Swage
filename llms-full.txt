@@ -2996,6 +2996,14 @@ What Codex may do without a request is `Confinement`
   what its commands may reach (`GrantedReach`, `turn/sandbox_policy.rs`):
   write, read-only and masked paths, the deepest deciding, with a read-only
   grant over a write grant over a mask at one path. Network is off.
+- Three things are told to Codex otherwise than the reach has them
+  (`places_told`), because its sandbox (read at 0.177.1) does not start where
+  a denied place is named inside another or a single file is named writable,
+  and opens nothing inside a denied place but a writable folder. A hidden
+  place inside a hidden one is left out, a writable file is named `read`, and
+  a read-only place inside a hidden one is left out and so stays hidden from
+  Codex's own commands. The session's `shell`, which Codex is offered as a
+  dynamic tool, runs in Swage's sandbox and reads it.
 - Each of `shell`, `file_edit` and `file_write` is judged alone, as a confined
   call of that tool (`ToolDispatcher::review_action`) that the session offers:
 
