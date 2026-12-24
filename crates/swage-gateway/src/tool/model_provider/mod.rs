@@ -225,10 +225,7 @@ pub(super) fn served_default_effort(
     let Some(Sourced { value, source }) = default else {
         return (None, None);
     };
-    (
-        swage_core::served_effort_level(value, served),
-        Some(source),
-    )
+    (swage_core::served_effort_level(value, served), Some(source))
 }
 
 /// A value and its source as two fields, each null where no source gives one.

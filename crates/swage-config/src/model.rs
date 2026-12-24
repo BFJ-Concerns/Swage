@@ -2429,9 +2429,8 @@ mod tests {
             },
             ..Default::default()
         };
-        let served = |model: &ModelEndpointConfig| {
-            model.effort_choices(&Protocol::OpenAi).served_default
-        };
+        let served =
+            |model: &ModelEndpointConfig| model.effort_choices(&Protocol::OpenAi).served_default;
 
         assert_eq!(
             served(&model(None, Some(Effort::Medium))),
