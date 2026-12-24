@@ -227,6 +227,72 @@ async fn failed_start_is_backed_off_before_another_spawn() {
     ));
 }
 
+#[tokio::test]
+async fn a_changed_command_is_not_held_back_by_the_former_ones_failures() {
+    let state = tempfile::tempdir().expect("temporary state");
+    let config = |command: &str| AppServerConfig {
+        command: command.to_string(),
+        state_dir: state.path().to_path_buf(),
+        request_timeout: Duration::from_millis(250),
+    };
+    let supervisor = AppServerSupervisor::new(config("/bin/false"));
+    assert!(supervisor.ensure_running().await.is_err());
+
+    // Being told again what it already does lifts nothing.
+    supervisor.reconfigure(config("/bin/false")).await;
+    assert!(matches!(
+        supervisor.ensure_running().await,
+        Err(SupervisorError::Backoff { .. })
+    ));
+
+    let missing = config("/nonexistent/codex");
+    assert!(supervisor.differs_from(&missing).await);
+    supervisor.reconfigure(missing.clone()).await;
+    assert!(!supervisor.differs_from(&missing).await);
+    assert!(matches!(
+        supervisor.ensure_running().await,
+        Err(SupervisorError::Spawn(_))
+    ));
+}
+
+#[cfg(feature = "fake-app-server")]
+#[tokio::test]
+async fn a_changed_folder_starts_another_server_and_leaves_the_running_one_to_its_turn() {
+    let fake = env!("CARGO_BIN_EXE_fake-app-server");
+    let (before, after) = (
+        tempfile::tempdir().expect("temporary state"),
+        tempfile::tempdir().expect("temporary state"),
+    );
+    let config = |state: &tempfile::TempDir| AppServerConfig {
+        command: fake.to_string(),
+        state_dir: state.path().to_path_buf(),
+        request_timeout: Duration::from_secs(2),
+    };
+    let supervisor = AppServerSupervisor::new(config(&before));
+    let mut runtime = supervisor.subscribe_runtime();
+    let first = supervisor.client().await.expect("start the first");
+    let _turn = first.subscribe_thread("fake-thread");
+
+    supervisor.reconfigure(config(&after)).await;
+    assert_eq!(supervisor.state_dir(), after.path());
+    supervisor.client().await.expect("start the second");
+    first
+        .request("account/read", serde_json::json!({}))
+        .await
+        .expect("the first still serves the turn on it");
+
+    supervisor.shutdown().await;
+    let mut seen = Vec::new();
+    while let Ok(event) = runtime.try_recv() {
+        seen.push(match event {
+            swage_codex::RuntimeEvent::Spawned { .. } => "spawned",
+            swage_codex::RuntimeEvent::Stopped { .. } => "stopped",
+            _ => continue,
+        });
+    }
+    assert_eq!(seen, ["spawned", "spawned", "stopped", "stopped"]);
+}
+
 #[cfg(feature = "fake-app-server")]
 #[tokio::test]
 async fn fake_server_handshakes_and_serves_requests() {

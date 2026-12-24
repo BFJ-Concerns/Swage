@@ -253,6 +253,12 @@ impl AppServerClient {
         }
     }
 
+    /// Whether any thread is being listened to, as one is for as long as a
+    /// turn runs on it.
+    pub fn is_listened_to(&self) -> bool {
+        !lock(&self.routes).listeners.is_empty()
+    }
+
     pub async fn closed(&self) {
         self.closed.cancelled().await;
     }
