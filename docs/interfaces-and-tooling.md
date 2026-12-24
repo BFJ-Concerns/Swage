@@ -77,11 +77,12 @@ assigned by the OS when configured with port `0`.
 
 Bound to loopback, the gateway asks nothing of a request. Bound to any other
 address, it serves a request from another machine only when the request
-carries the gateway's token; requests from the gateway's own machine —
-over loopback, or from the one address it is bound to — never need it.
-Bound to every address (`0.0.0.0` or `::`), the gateway has no one address of
-its own, so a request from its own machine to its network address carries the
-token like any other.
+carries the gateway's token. Bound to one address, it serves its own machine
+without the token, from any address that machine holds: Docker, for one,
+makes a request to its bridge's address (`172.17.0.1`) arrive from another.
+Bound to every address (`0.0.0.0` or `::`), it serves its own machine without
+the token over loopback only, so a request from its own machine to its
+network address carries the token like any other.
 Liveness (`/api/health`), the access status (`/api/access`) and pairing
 itself (`/api/pair`) answer anyone, and the web UI's own files load
 unpaired so the page can ask to pair. A device's link
@@ -97,12 +98,13 @@ socket token from `/api/page-token`, and the gateway generates a new one
 at each start. Without a recognised page marker, the gateway accepts
 `Sec-Fetch-Site` values of `same-origin` or `none`. If that header is absent,
 it compares the host and port in `Origin` with `Host` or
-`X-Forwarded-Host`. A request that fails the check receives a 403.
+`X-Forwarded-Host`. A request that fails the check receives a 403. No route
+changes anything under the methods it leaves out.
 
 A proxy must pass `Origin`, `Sec-Fetch-Site`, the socket's `page_token`
 query and the `x-swage-page-request` header through unchanged. If the proxy
-connects to Swage over loopback or from the gateway's bound address, pairing
-does not protect clients behind that proxy. Restrict access at the proxy
+connects to Swage over loopback, or runs on the machine of a gateway bound to
+one address, pairing does not protect clients behind that proxy. Restrict access at the proxy
 itself.
 
 The gateway generates the token on its first start, in `gateway-token` in

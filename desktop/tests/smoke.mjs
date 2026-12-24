@@ -197,21 +197,6 @@ function createMockGateway() {
       return;
     }
 
-    if (request.method === "GET" && pathname === "/api/recovery/export") {
-      writeJson(response, 200, {
-        version: 1,
-        topics: [topic],
-        workspaces: [],
-        sessions: [],
-        secrets: [],
-        channel_links: [],
-        devices: [],
-        scheduled_jobs: [],
-        heartbeats: [],
-      });
-      return;
-    }
-
     if (
       request.method === "GET"
       && pathname === `/api/topics/${topic.id}/sessions`

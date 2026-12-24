@@ -27,6 +27,7 @@ max_snapshot_bytes: number,
 screenshots: BrowserScreenshotPolicy,
 /**
  * Hosts the browser may reach beyond the defaults, private and
- * loopback addresses included.
+ * loopback addresses included. Swage's own address is refused
+ * whatever is listed here.
  */
 allow_hosts: Array<string>, };

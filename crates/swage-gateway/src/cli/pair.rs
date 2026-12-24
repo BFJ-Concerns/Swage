@@ -2,9 +2,8 @@
 //! network with the running gateway.
 //!
 //! A gateway bound beyond loopback admits paired devices only. Pairing codes
-//! are issued to loopback requests alone, so this command runs on the
-//! gateway's own machine: it finds the running gateway, asks it over loopback
-//! for a code, and prints the code for the person to type into the device's
+//! are issued to the gateway's own machine alone, so this command runs there:
+//! it finds the running gateway, asks it for a code, and prints the code for the person to type into the device's
 //! pairing prompt before it expires.
 
 use swage_client::{error::ClientError, http::GatewayClient, runtime::RuntimeMetadata};
@@ -42,10 +41,9 @@ pub async fn run() -> Result<(), ClientError> {
         });
     }
 
-    // The gateway issues codes to its own machine only — a request over
-    // loopback, or one arriving from the address it is bound to — and the
-    // recorded address is reachable from here either way: a wildcard binding
-    // over loopback, a specific address from itself.
+    // The gateway issues codes to its own machine only, and the recorded
+    // address reaches it as that: loopback for a wildcard binding, and the
+    // bound address for a specific one.
     let client = GatewayClient::from_local_address(&meta.address)?;
     let issued = client.issue_pairing_code().await?;
     println!("Pairing code: {}", issued.pairing_code);

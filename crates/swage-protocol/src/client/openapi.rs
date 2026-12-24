@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn string_path_and_optional_query_parameters_render_from_route_metadata() {
         let document = document();
-        let discover = &document["paths"]["/api/settings/providers/{id}/models"]["get"];
+        let discover = &document["paths"]["/api/settings/providers/{id}/models/refresh"]["post"];
         assert_eq!(discover["parameters"][0]["name"], "id");
         assert_eq!(discover["parameters"][0]["in"], "path");
         assert_eq!(discover["parameters"][0]["schema"]["type"], "string");

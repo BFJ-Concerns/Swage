@@ -476,8 +476,9 @@ pub struct GatewayState {
     /// The placement file the gateway read at startup, held for sandbox mounts.
     pub(crate) provider_call_placement_file: Option<Arc<swage_sandbox::HeldFile>>,
     /// The port this gateway serves, once startup has bound it. Sandboxed
-    /// commands are refused it (turn/sandbox_policy.rs).
-    pub gateway_port: Option<u16>,
+    /// commands are refused it (turn/sandbox_policy.rs), as is the browser an
+    /// agent drives (browser/own_address.rs).
+    pub(crate) gateway_port: Option<u16>,
     /// The turn graph's revisions and the one that serves.
     pub turn_graph: Arc<crate::turn_graph::TurnGraphService>,
     /// Which skills are switched on for the install.
@@ -971,6 +972,13 @@ impl AppState {
                 listeners.remove(&session_id);
             }
         }
+    }
+
+    /// The gateway serves `port`: refuse it to all that runs for an agent on
+    /// this machine, since a request from here is taken as the person's.
+    pub fn serve_on_port(&mut self, port: u16) {
+        self.gateway_port = Some(port);
+        self.browser_runtime.gateway_serves(port);
     }
 
     /// What this machine's sandbox probe found, probing on first read.

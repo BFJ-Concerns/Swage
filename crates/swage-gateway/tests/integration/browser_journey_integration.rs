@@ -1959,6 +1959,156 @@ async fn browser_survives_settings_save_and_grant_update() {
         .await;
 }
 
+/// The gateway takes a request from its own machine as the person's, so no
+/// page of the agent's browser reaches it, by any name and by any kind of
+/// request, though the person listed every name of this machine. A server on
+/// another port of the same hosts opens as they asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agents_browser_never_reaches_the_gateways_own_address() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let temp = TempDir::new().expect("temporary gateway root");
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.browser = browser_config(&binary, temp.path(), "localhost".into());
+    config.runtime.tools.browser.allow_hosts.extend([
+        "127.0.0.1".into(),
+        "swage.localhost".into(),
+        "0.0.0.0".into(),
+    ]);
+    let browser_settings = config.runtime.tools.browser.clone();
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let mut state = AppState::new_with_config_root(
+        storage.clone(),
+        storage,
+        Arc::new(ChannelProvider::new("browser-channel-model", vec![])),
+        config,
+        swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        temp.path().to_path_buf(),
+    );
+    let gateway = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind the gateway");
+    let port = gateway.local_addr().unwrap().port();
+    state.serve_on_port(port);
+    let reached = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let router = build_router(state.clone()).layer(axum::middleware::from_fn({
+        let reached = Arc::clone(&reached);
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            reached.lock().unwrap().push(request.uri().to_string());
+            next.run(request)
+        }
+    }));
+    tokio::spawn(async move { axum::serve(gateway, router).await.unwrap() });
+
+    // The person's own test server. Each page tries the gateway its own way.
+    let page = |body: String| get(move || async move { Html(body) });
+    let script = format!(
+        r#"<title>Script</title><main><p id="said">waiting</p></main><script>
+            fetch("http://127.0.0.1:{port}/api/settings", {{mode: "no-cors"}}).then(
+                () => {{ said.textContent = "the script got through"; }},
+                () => {{ said.textContent = "the script was refused"; }});
+        </script><img src="http://localhost:{port}/api/settings">"#
+    );
+    let server = Router::new()
+        .route("/", page("<title>Test server</title><main><p>Under test</p></main>".into()))
+        .route(
+            "/away",
+            get(move || async move {
+                Redirect::temporary(&format!("http://localhost:{port}/api/settings"))
+            }),
+        )
+        .route(
+            "/embed",
+            page(format!(
+                r#"<title>Embed</title><main><p>Around it</p><iframe src="http://localhost:{port}/api/settings"></iframe></main>"#
+            )),
+        )
+        .route(
+            "/form",
+            page(format!(
+                r#"<title>Form</title><main><form method="post" action="http://swage.localhost:{port}/api/settings/changes"><button type="submit">Send</button></form></main>"#
+            )),
+        )
+        .route(
+            "/popup",
+            page(format!(
+                r#"<title>Popup</title><main><button onclick="window.open('http://127.0.0.1:{port}/api/settings')">Open</button></main>"#
+            )),
+        )
+        .route("/script", page(script));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let test_server = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+
+    let host = state.browser_host_for_tests().await.expect("browser host");
+    let turn = BrowserTurn::new(host.clone(), "own-address".into(), &browser_settings);
+    let opened = turn
+        .navigate(&test_server)
+        .await
+        .expect("a listed host's other port opens");
+    assert!(opened.output.contains("Under test"), "{}", opened.output);
+
+    for name in ["localhost", "127.0.0.1", "swage.localhost", "0.0.0.0"] {
+        let error = turn
+            .navigate(&format!("http://{name}:{port}/api/settings"))
+            .await
+            .expect_err("the gateway's own address is refused")
+            .to_string();
+        assert!(error.contains("Swage's own address"), "{name}: {error}");
+    }
+    let error = turn
+        .navigate(&format!("{test_server}/away"))
+        .await
+        .expect_err("a redirect to the gateway is refused")
+        .to_string();
+    assert!(error.contains("Swage's own address"), "{error}");
+
+    let form = turn.navigate(&format!("{test_server}/form")).await.unwrap();
+    let send = extract_ref_for_name(&form.output, "Send").expect("send button");
+    let error = turn
+        .click(&send)
+        .await
+        .expect_err("a form posted to the gateway is refused")
+        .to_string();
+    assert!(error.contains("Swage's own address"), "{error}");
+
+    // A frame is refused and told, with no action running to decide it.
+    let opened = turn
+        .navigate(&format!("{test_server}/embed"))
+        .await
+        .expect("the page around the frame opens")
+        .output;
+    assert!(opened.contains("Around it"), "{opened}");
+    let told = opened + &turn.snapshot().await.unwrap().output;
+    assert!(
+        told.contains("A frame in the page tried to open localhost and was stopped"),
+        "{told}"
+    );
+
+    let popup = turn
+        .navigate(&format!("{test_server}/popup"))
+        .await
+        .unwrap();
+    let open = extract_ref_for_name(&popup.output, "Open").expect("open button");
+    turn.click(&open).await.expect("the page itself stays");
+
+    turn.navigate(&format!("{test_server}/script"))
+        .await
+        .unwrap();
+    let said = turn.snapshot().await.unwrap().output;
+    assert!(said.contains("the script was refused"), "{said}");
+
+    assert_eq!(
+        *reached.lock().unwrap(),
+        Vec::<String>::new(),
+        "no request reached the gateway"
+    );
+    host.shutdown().await;
+}
+
 /// A site question whose timer interrupts the turn leaves the page where it
 /// was; the next turn's `browser_navigate` starts at once and is told that
 /// nobody answered.
