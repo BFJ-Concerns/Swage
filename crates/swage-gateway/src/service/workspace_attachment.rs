@@ -294,7 +294,8 @@ fn workspace_to_response(workspace: WorkspaceAttachment) -> WorkspaceAttachmentR
     }
 }
 
-fn workspace_path(workspace: &WorkspaceAttachment) -> &Path {
+/// Where an attachment's folder is granted.
+pub(crate) fn workspace_path(workspace: &WorkspaceAttachment) -> &Path {
     Path::new(if workspace.canonical_path.is_empty() {
         &workspace.path
     } else {
@@ -303,17 +304,18 @@ fn workspace_path(workspace: &WorkspaceAttachment) -> &Path {
 }
 
 fn workspace_is_missing(workspace: &WorkspaceAttachment) -> bool {
-    !workspace_path(workspace).exists()
+    !workspace_path(workspace).is_dir()
 }
 
 /// Observe attachment availability without updating the stored missing flag.
 pub(super) fn current_workspace_response(
     workspace: WorkspaceAttachment,
 ) -> WorkspaceAttachmentResponse {
-    let availability = workspace_path(&workspace).try_exists();
+    let path = workspace_path(&workspace);
+    let availability = path.try_exists().map(|_| path.is_dir());
     let mut response = workspace_to_response(workspace);
     match availability {
-        Ok(exists) => response.is_missing = !exists,
+        Ok(is_folder) => response.is_missing = !is_folder,
         Err(error) => {
             response.is_missing = true;
             response.path_error = Some(error.to_string());

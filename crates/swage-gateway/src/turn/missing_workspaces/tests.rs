@@ -1,0 +1,189 @@
+use std::sync::Arc;
+
+use serde_json::json;
+use swage_core::StreamChunk;
+use swage_storage::model::NewWorkspaceAttachment;
+use swage_storage::store::{MessageStore, SessionStore, Storage};
+use tokio::sync::{Mutex, mpsc};
+
+use super::*;
+use crate::subscription::SubscriptionState;
+use crate::test_support::{CapturingMultiRoundProvider, make_state_with_tool_provider_and_storage};
+use crate::turn::process_turn;
+
+fn reply() -> Vec<StreamChunk> {
+    vec![
+        StreamChunk::Delta {
+            content: "done".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]
+}
+
+async fn attach(storage: &dyn Storage, topic_id: Uuid, path: &std::path::Path, is_default: bool) {
+    let attachment = storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id,
+            label: path.file_name().unwrap().to_string_lossy().into_owned(),
+            path: path.to_string_lossy().into_owned(),
+            permissions: vec!["read".into(), "write".into()],
+            is_trusted: true,
+        })
+        .await
+        .unwrap();
+    if is_default {
+        storage
+            .set_topic_default_workspace(topic_id, Some(attachment.id))
+            .await
+            .unwrap();
+    }
+}
+
+async fn say(state: &AppState, session_id: Uuid) {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        state,
+        session_id,
+        None,
+        "Change the heading".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+/// The notices the conversation holds, in order.
+async fn notices(storage: &dyn Storage, session_id: Uuid) -> Vec<String> {
+    let thread = crate::thread_selection::resolve_thread_for_session(storage, session_id, None)
+        .await
+        .unwrap();
+    storage
+        .list_messages_by_thread(thread.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|message| message.origin == MessageOrigin::Platform)
+        .map(|message| message.content)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gone_project_folder_is_told_once_each_time_it_goes_and_never_made() {
+    let (provider, captured) = CapturingMultiRoundProvider::new((0..5).map(|_| reply()).collect());
+    let (state, session_id, storage) =
+        make_state_with_tool_provider_and_storage(Arc::new(provider)).await;
+    let topic_id = storage
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let (project, moved) = (root.join("allotment"), root.join("mill-lane"));
+    std::fs::create_dir(&project).unwrap();
+    attach(storage.as_ref(), topic_id, &project, true).await;
+    // What the model was told of where it is, on its latest request.
+    let place = || {
+        let requests = captured.lock().unwrap();
+        requests.last().unwrap().messages[0]
+            .text_content()
+            .split_once("## Where you are")
+            .expect("the request says where the session is")
+            .1
+            .to_owned()
+    };
+    let working_in = format!("Working directory: {}", project.display());
+
+    say(&state, session_id).await;
+    assert!(place().contains(&working_in), "{}", place());
+    assert!(notices(storage.as_ref(), session_id).await.is_empty());
+
+    std::fs::rename(&project, &moved).unwrap();
+    let mut announced = state.broadcast.subscribe();
+    for _ in 0..2 {
+        say(&state, session_id).await;
+        assert!(!project.exists(), "the turn made the folder again");
+        let place = place();
+        assert!(!place.contains(&working_in), "{place}");
+        assert!(!place.contains("No workspace is attached"), "{place}");
+        assert!(place.contains(&project.display().to_string()), "{place}");
+    }
+    let told = notices(storage.as_ref(), session_id).await;
+    assert_eq!(told.len(), 1, "told once while it stays away: {told:?}");
+    assert!(told[0].contains(&project.display().to_string()), "{told:?}");
+    let mut live = Vec::new();
+    while let Ok(event) = announced.try_recv() {
+        if let swage_protocol::client::websocket::ServerEvent::MessageAppended { message, .. } =
+            event
+        {
+            live.push(message.content);
+        }
+    }
+    assert!(
+        live.contains(&told[0]),
+        "open views were not told: {live:?}"
+    );
+    // The model reads the same notice on the turn that met the absence.
+    assert!(
+        captured.lock().unwrap()[1]
+            .messages
+            .iter()
+            .any(|message| message.text_content().contains(&told[0]))
+    );
+
+    std::fs::rename(&moved, &project).unwrap();
+    say(&state, session_id).await;
+    assert!(place().contains(&working_in), "{}", place());
+    assert_eq!(notices(storage.as_ref(), session_id).await.len(), 1);
+
+    std::fs::rename(&project, &moved).unwrap();
+    say(&state, session_id).await;
+    assert_eq!(
+        notices(storage.as_ref(), session_id).await.len(),
+        2,
+        "a folder that goes again is told again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_goes_on_in_its_working_folder_when_another_has_gone() {
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![reply()]);
+    let (state, session_id, storage) =
+        make_state_with_tool_provider_and_storage(Arc::new(provider)).await;
+    let topic_id = storage
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let (project, reference) = (root.join("project"), root.join("reference"));
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&reference).unwrap();
+    attach(storage.as_ref(), topic_id, &project, true).await;
+    attach(storage.as_ref(), topic_id, &reference, false).await;
+    std::fs::remove_dir(&reference).unwrap();
+
+    say(&state, session_id).await;
+
+    let system = captured.lock().unwrap()[0].messages[0].text_content();
+    assert!(
+        system.contains(&format!("Working directory: {}", project.display())),
+        "{system}"
+    );
+    let told = notices(storage.as_ref(), session_id).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("goes on without it"), "{told:?}");
+    assert!(!reference.exists());
+    let session = storage.get_session(session_id).await.unwrap().unwrap();
+    assert_eq!(
+        session.metadata.unwrap()[TOLD_MISSING_METADATA_KEY],
+        json!([reference])
+    );
+}

@@ -39,6 +39,8 @@ pub struct SessionEnvironment {
     pub tool_root: ToolRoot,
     /// Attached workspaces readable under the resolved turn policy.
     pub workspaces: Vec<ReadableWorkspace>,
+    /// Trusted folders attached to the topic that are not at their paths.
+    pub missing_workspaces: Vec<MissingWorkspace>,
     /// Session start time. Rendered to the minute — stable across the
     /// session's turns, so the assembled prefix stays cache-friendly.
     pub started_at: DateTime<Utc>,
@@ -77,6 +79,15 @@ pub enum SshAgentStatus {
 pub struct ReadableWorkspace {
     pub path: String,
     pub can_write: bool,
+}
+
+/// An attached folder that is not at its path, so grants the session nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingWorkspace {
+    pub path: String,
+    /// Whether tool paths would resolve in it were it there. The session then
+    /// has a scratch directory in its stead.
+    pub is_working_directory: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -424,9 +435,15 @@ impl OrientationElement {
                 place.push_str(&format!("Working directory: {dir}. {WORKING_FILES}\n"));
             }
             ToolRoot::ManagedScratch(dir) => {
-                if self.environment.workspaces.is_empty() {
+                if self.environment.workspaces.is_empty()
+                    && self.environment.missing_workspaces.is_empty()
+                {
                     place.push_str(&format!(
                         "No workspace is attached. Tool paths resolve at {dir}, a scratch directory for this work. {WORKING_FILES}\n"
+                    ));
+                } else if self.environment.workspaces.is_empty() {
+                    place.push_str(&format!(
+                        "Tool paths resolve at {dir}, a scratch directory for this work. {WORKING_FILES}\n"
                     ));
                 } else {
                     place.push_str(&format!(
@@ -442,6 +459,17 @@ impl OrientationElement {
                 "read-only"
             };
             place.push_str(&format!("Workspace: {} — {access}\n", workspace.path));
+        }
+        for workspace in &self.environment.missing_workspaces {
+            let role = if workspace.is_working_directory {
+                ", the working directory"
+            } else {
+                ""
+            };
+            place.push_str(&format!(
+                "Workspace: {}{role} — no longer at this path\n",
+                workspace.path
+            ));
         }
         place.push_str(&format!(
             "Session started: {}\n",
@@ -533,6 +561,7 @@ mod tests {
                 .unwrap()
                 .with_timezone(&Utc),
             workspaces: vec![],
+            missing_workspaces: vec![],
             channel: None,
             sandboxed_ssh: None,
         }

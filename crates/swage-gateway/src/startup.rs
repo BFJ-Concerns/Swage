@@ -5086,6 +5086,7 @@ mod tests {
         let text = swage_context::orientation::OrientationElement::new(
             swage_context::orientation::SessionEnvironment {
                 workspaces: vec![],
+                missing_workspaces: vec![],
                 topic_name: String::new(),
                 topic_description: String::new(),
                 tool_root: swage_context::orientation::ToolRoot::ManagedScratch(
