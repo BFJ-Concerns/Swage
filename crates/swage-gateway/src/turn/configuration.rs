@@ -427,7 +427,11 @@ pub(super) fn resolve_agent_tool_root_from_policy(
             source: ToolRootSource::ManagedScratch,
         },
     };
-    if let Err(error) = std::fs::create_dir_all(&tool_root.path) {
+    // Only a scratch folder is Swage's to make. An attached folder that is
+    // not at its path has moved, and an empty one there would pass for it.
+    if tool_root.source == ToolRootSource::ManagedScratch
+        && let Err(error) = std::fs::create_dir_all(&tool_root.path)
+    {
         tracing::warn!(
             path = %tool_root.path.display(),
             %error,

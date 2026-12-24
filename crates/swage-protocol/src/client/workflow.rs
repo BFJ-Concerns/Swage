@@ -446,12 +446,24 @@ pub struct WorkflowRunTerminalAccount {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct WorkflowRunModelBindings {
-    pub roles: BTreeMap<String, String>,
+    /// Each of the script's model roles, with the catalogue key it was given
+    /// or null where the role names no model and runs on the run's own.
+    pub roles: BTreeMap<String, Option<String>>,
+    /// The vendor family of the model each role runs on, where it is known.
+    pub role_families: BTreeMap<String, String>,
+    /// The model of the conversation that started the run, which work naming
+    /// no model runs on.
     pub inherited: Option<String>,
-    /// The calling topic supplying the catalogue for a graph-invoked run.
+    /// The topic whose catalogue a model the run names is read in.
     pub catalogue_topic_id: Option<Uuid>,
-    /// The calling agent whose catalogue layers apply to a graph-invoked run.
+    /// The agent whose layer of that catalogue applies, for a run a
+    /// conversation started.
     pub catalogue_agent_id: Option<String>,
+    /// The topic whose catalogue `inherited` is read in, where the run
+    /// recorded one for it.
+    pub inherited_topic_id: Option<Uuid>,
+    /// The agent whose layer of that catalogue `inherited` comes from.
+    pub inherited_agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

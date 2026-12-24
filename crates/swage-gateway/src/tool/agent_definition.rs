@@ -384,7 +384,8 @@ impl Tool for AgentDefinitionTool {
          A `model_id` must \
          be one the gateway's model catalogue configures; a refusal names the configured ids. \
          `light_work` marks the work other agents delegate to this one as light, so that it \
-         runs on the installation's Light work model where the person has chosen one; a \
+         runs on the Light work model in this agent's own configuration, where one is chosen: \
+         the installation's, unless the topic or the agent sets another; a \
          definition that names a `model_id` runs on that model whatever the mark says. \
          A definition carries no reasoning effort of its own: a model's default effort is \
          changed with `model_provider`, for every session on that model."
@@ -439,7 +440,7 @@ impl Tool for AgentDefinitionTool {
                 },
                 "light_work": {
                     "type": "boolean",
-                    "description": "Whether the work other agents delegate to this agent is light work: simple enough that a smaller model would do it as well. True runs each session another agent starts under this definition with `delegate` on the installation's Light work model, which the person chooses for work of this kind and `model_provider` shows, in place of the model of the conversation that delegated. A `model_id` on the definition wins over the mark: with one set, the mark changes nothing. With no Light work model chosen, those sessions run as an unmarked agent's would, and none is refused for it. The mark does not change what a conversation the person opens under the agent starts on. Left out on create, false; on update, left out keeps the stored mark and false removes it."
+                    "description": "Whether the work other agents delegate to this agent is light work: simple enough that a smaller model would do it as well. True runs each session another agent starts under this definition with `delegate` on the Light work model in this agent's own configuration, in place of the model of the conversation that delegated. A `model_id` on the definition wins over the mark: with one set, the mark changes nothing. The Light work model is the installation's, which the person chooses for work of this kind and `model_provider` shows, unless the topic's configuration or the agent's own sets another. With no Light work model chosen, those sessions run as an unmarked agent's would, and none is refused for it. The mark does not change what a conversation the person opens under the agent starts on. Left out on create, false; on update, left out keeps the stored mark and false removes it."
                 },
                 "tool_permissions": {
                     "type": ["object", "null"],

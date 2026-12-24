@@ -1503,7 +1503,7 @@ pub(super) async fn choose_worker_model(
             key: run_models
                 .roles
                 .values()
-                .any(|bound| bound == named)
+                .any(|bound| bound.as_deref() == Some(named))
                 .then(|| named.to_owned()),
             opened_on: None,
         };

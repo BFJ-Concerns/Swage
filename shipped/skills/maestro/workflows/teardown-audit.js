@@ -6,17 +6,18 @@
 // nothing usable.
 
 export const meta = {
+  // Each role runs on the model the caller names for it under args.models,
+  // and on the model of the conversation that started the run where none is
+  // named, or the topic's default model where no conversation started it.
+  // A role marked light takes the Light work model before either.
   modelRoles: {
-    "workflow.teardown-audit.sweep.gpt": {"defaultModel": "openai:gpt-6-luna", "when": {"type": "object", "required": ["auditFamily"], "properties": {"auditFamily": {"const": "gpt"}}}},
-    "workflow.teardown-audit.sweep.claude": {"defaultModel": "anthropic:claude-haiku-4-5", "when": {"type": "object", "required": ["auditFamily"], "properties": {"auditFamily": {"const": "claude"}}}},
-    "workflow.teardown-audit.adjudicator.gpt": {"defaultModel": "openai:gpt-6.1-sol", "when": {"type": "object", "required": ["auditFamily"], "properties": {"auditFamily": {"const": "gpt"}}}},
-    "workflow.teardown-audit.adjudicator.claude": {"defaultModel": "anthropic:claude-opus-5-5", "when": {"type": "object", "required": ["auditFamily"], "properties": {"auditFamily": {"const": "claude"}}}}
+    "sweep": {"lightWork": true, "overrideFrom": "/models/sweep"},
+    "adjudicator": {"overrideFrom": "/models/adjudicator"}
   },
 };
 
 export const defaults = {
-  // Cheap volume for the blind sweep; adjudication compares finished lists
-  // against records, so it rides a mid tier. Pinned because per-model effort
+  // The blind sweep is cheap volume. Pinned because per-model effort
   // defaults are uneven.
   effort: "low",
 };
@@ -36,16 +37,18 @@ export const defaults = {
 //   teardownsDir: absolute path to build/teardowns/ (per-teardown sweep records)
 //   reportPath:   absolute path the adjudicator writes the report to
 //   sweeps:       optional blind-sweep worker count (default 3)
-//   auditFamily:  "gpt" | "claude" — the model family OPPOSITE the session
-//                 running the structural phase (the audit's independence is
-//                 relative to the seat, not absolute); required
+//   models:       optional {sweep?, adjudicator?} — the model each role runs
+//                 on, by catalogue key or alias. Name a family other than the
+//                 one running the structural phase: the audit's independence
+//                 is relative to the seat. Unnamed, the sweep takes the
+//                 Light work model.
 //
 // Blindness: sweep workers get the repo and the window only — never the
 // ledger, retired file, or sweep records; a sweeper that can read the
 // records rediscovers them instead of checking them. They are told not to
 // consult commit messages or the annexe for the same reason.
 
-const { repo, baseCommit, headCommit, obligationsDir, retiredPath, teardownsDir, reportPath, auditFamily } = args;
+const { repo, baseCommit, headCommit, obligationsDir, retiredPath, teardownsDir, reportPath } = args;
 if (typeof repo !== "string" || !repo.startsWith("/"))
   throw new Error("teardown-audit: repo is required and must be an absolute path to the code repository");
 if (typeof baseCommit !== "string" || !/^[0-9a-f]{7,64}$/i.test(baseCommit))
@@ -58,9 +61,7 @@ if (typeof teardownsDir !== "string" || !teardownsDir.startsWith("/"))
   throw new Error("teardown-audit: teardownsDir is required and must be an absolute path to build/teardowns/");
 if (typeof reportPath !== "string" || !reportPath.startsWith("/"))
   throw new Error("teardown-audit: reportPath is required and must be an absolute path for the audit report");
-if (auditFamily !== "gpt" && auditFamily !== "claude")
-  throw new Error("teardown-audit: auditFamily is required ('gpt' or 'claude') — pass the model family OPPOSITE the seat running the structural phase");
-const sweepModel = workerModel(`workflow.teardown-audit.sweep.${auditFamily}`);
+const sweepModel = workerModel("sweep");
 const sweeps = Number(args.sweeps) || 3;
 
 // Every dispatch records on the run journal whether it continued a held
@@ -190,7 +191,7 @@ const adjudicationSchema = {
   },
 };
 
-dispatching("adjudicate", "re-briefed", "the adjudicator compares the blind lists against the records on a stronger tier than any sweeper; continuing a sweeper would let it grade its own claims");
+dispatching("adjudicate", "re-briefed", "the adjudicator compares the blind lists against the records afresh; continuing a sweeper would let it grade its own claims");
 const adjudication = await agent(
   `You are adjudicating a teardown audit for the window ${baseCommit}..${headCommit} in ${repo}. The restructuring session kept records of what its removals displaced; independent sweepers have re-derived the removed capabilities blind. Compare all the accounts.
 
@@ -215,7 +216,7 @@ Then write the full report as markdown to ${reportPath}: a header naming the aud
 
 Reply with a single JSON value conforming to the schema. Reason first if you need to, then give the JSON inside a single \`\`\`json fenced code block — every JSON value in your reply is checked against the schema and the LAST valid one is read, so use exactly one fence and put nothing schema-shaped after it. A reply that is the bare JSON value alone, with no prose at all, also works. Never restate the schema or show a sample answer; the only JSON value in your reply is your actual answer.`,
   {
-    model: workerModel(`workflow.teardown-audit.adjudicator.${auditFamily}`),
+    model: workerModel("adjudicator"),
     effort: "medium",
     schema: adjudicationSchema,
     cwd: repo,
@@ -238,6 +239,12 @@ if (!/\bOK\b/.test(reportCheck || ""))
 
 return {
   window: `${baseCommit}..${headCommit}`,
+  // What each role ran on: whether the audit was cross-family is the seat's
+  // to judge, against its own.
+  staffing: {
+    sweep: { model: sweepModel, family: workerFamily("sweep") },
+    adjudicator: { model: workerModel("adjudicator"), family: workerFamily("adjudicator") },
+  },
   blind_claims: blindList.length,
   sweep_workers: sweepsOut.length,
   report: reportPath,

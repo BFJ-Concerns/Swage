@@ -373,7 +373,11 @@ run's evidence and does not wait for it.
 
 Apply after every pipeline run:
 
-- **Pins are verified, not assumed.** Read the run record's per-model
-  usage for the models that actually served the run — a missing or renamed
-  model silently rides the ambient default, and a verdict from the wrong
-  family is not the cross-family property the design claims.
+- **Pins are verified, not assumed.** Read `staffing` in the run's result,
+  and the run record's per-model usage for the models that actually served
+  it. A role left out of the run's `models` rides this conversation's own
+  model and the run finishes just the same, but a verdict without
+  `cross_family: true` is not the cross-family property the design claims:
+  have a reader from another family verify the unit, or where the catalogue
+  offers none, treat the property as unavailable (SKILL.md, *Quota Is
+  Observed, Never Assumed*).
