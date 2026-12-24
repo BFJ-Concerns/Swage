@@ -1552,6 +1552,8 @@ swage-login --username "work mail"  # the user name kept with it
 
 Most programs take a command to fetch a password with. In an `msmtp`
 configuration, for instance, that is `passwordeval swage-login "work mail"`.
+A name is matched whatever its capitals, and `login:work mail`, the form an
+agent sees, finds the same login.
 
 `swage-login` works only for a program that belongs to an agent's run on the
 machine Swage runs on, in the sandbox or out of it, whether you are in the

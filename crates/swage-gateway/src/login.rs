@@ -118,6 +118,23 @@ impl NoLogin {
     }
 }
 
+/// The name in what a program `asked` for, which can also be written as an
+/// agent is shown it, `login:` and the name. A login whose own name begins
+/// so is found by it.
+pub(crate) fn name_asked_for<'a>(logins: &[SecretRecord], asked: &'a str) -> &'a str {
+    let asked = asked.trim();
+    match asked.strip_prefix("login:") {
+        Some(name)
+            if !logins
+                .iter()
+                .any(|login| same_login_name(&login.name, asked)) =>
+        {
+            name.trim()
+        }
+        _ => asked,
+    }
+}
+
 /// The login a program names. A name is matched without regard to case.
 pub(crate) fn named<'a>(
     logins: &'a [SecretRecord],
@@ -251,5 +268,26 @@ mod tests {
             let says = named(&logins, name).unwrap_err().says(name);
             assert!(says.contains(kept_for), "{says}");
         }
+    }
+
+    #[test]
+    fn a_program_may_name_a_login_as_an_agent_is_shown_it() {
+        let any = LoginDetails::default;
+        let logins = [
+            login("work mail", (GLOBAL_SCOPE, None), any()),
+            login("login:odd", (GLOBAL_SCOPE, None), any()),
+            login("odd", (GLOBAL_SCOPE, None), any()),
+        ];
+        for (asked, name) in [
+            ("work mail", "work mail"),
+            (" login:work mail ", "work mail"),
+            ("login:odd", "login:odd"),
+            ("odd", "odd"),
+            ("login:post", "post"),
+        ] {
+            assert_eq!(name_asked_for(&logins, asked), name, "{asked}");
+        }
+        let shown = resource(&logins[0]).to_string();
+        assert_eq!(name_asked_for(&logins, &shown), logins[0].name);
     }
 }

@@ -15,7 +15,7 @@ use swage_tool::run_access::{NEEDS, REFUSED, RunAccess, names_needs};
 use swage_tool::tool::Tool;
 
 use super::{Decision, NamedBy, NamingCall, TurnAccess, lacked};
-use crate::login::{LoginServer, NoLogin, PROGRAM, add_to, named, resource};
+use crate::login::{LoginServer, NoLogin, PROGRAM, add_to, name_asked_for, named, resource};
 use crate::secret::{GLOBAL_SCOPE, SITE_SCOPE, is_login};
 use crate::turn::Uuid;
 
@@ -166,13 +166,13 @@ impl TurnAccess {
     }
 
     async fn fetched(&self, asked: &LoginFetchRequest, run: RunningIn) -> Result<String, String> {
-        let name = asked.name.trim();
         let logins = self
             .state
             .secret_manager
             .usable_logins()
             .await
             .map_err(in_words)?;
+        let name = name_asked_for(&logins, &asked.name);
         let login = match named(&logins, name) {
             Ok(login) => login,
             Err(none) => {

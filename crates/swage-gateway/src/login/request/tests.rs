@@ -155,7 +155,9 @@ async fn a_request_can_be_declined_and_is_met_by_a_login_stored_in_settings() {
 
     // What is stored is not asked for again.
     let refused = ask(&state, mail(session_id)).await.unwrap_err();
-    assert!(refused.to_string().contains("already stored"), "{refused}");
+    let refused = refused.to_string();
+    assert!(refused.contains("already stored"), "{refused}");
+    assert!(refused.contains("Settings, under Logins"), "{refused}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

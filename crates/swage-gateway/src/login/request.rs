@@ -54,7 +54,8 @@ pub(crate) async fn ask(
         .find(|login| crate::secret::is_login(login) && same_login_name(&login.name, &wanted.name))
     {
         return invalid(format!(
-            "a login called \"{}\" is already stored",
+            "a login called \"{}\" is already stored; the person chooses which agents may use it \
+             in Settings, under Logins",
             login.name
         ));
     }
