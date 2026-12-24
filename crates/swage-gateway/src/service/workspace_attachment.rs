@@ -64,7 +64,9 @@ impl WorkspaceAttachmentService {
         })
     }
 
-    /// Attach a folder and record the grant, including any default or active selection.
+    /// Attach a folder and record the grant, including any default or active
+    /// selection. A topic's first folder becomes its default whoever attaches
+    /// it and whether or not they ask.
     pub async fn attach_workspace(
         &self,
         topic_id: Uuid,

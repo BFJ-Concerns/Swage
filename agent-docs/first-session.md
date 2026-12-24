@@ -98,11 +98,9 @@ The path must exist on the gateway host and is canonicalised. Use an
 absolute path. The attach request also accepts `label`, `set_as_default`
 (default false), `active_session_id` (a session in the same topic),
 and `permissions` (default `["read","write"]`; use `["read"]` to disallow
-writes; `[]` also means read only). Set `set_as_default: true` to make the
-attachment the topic's default. Omitted, the attachment is not made the
-default, even as the topic's first; the web UI sends `set_as_default: true`
-for a topic's first attachment and `false` for later ones
-(`TopicSettingsPage.svelte`).
+writes; `[]` also means read only). A topic's first attachment
+becomes its default; set `set_as_default: true` to make a later one the
+default in its place.
 
 Attaching a folder trusts it: the file tools can work in it from the
 agent's next call, a running turn included, and its workspace guidance

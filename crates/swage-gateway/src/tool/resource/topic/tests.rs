@@ -142,6 +142,10 @@ async fn an_agent_creates_renames_gives_a_folder_to_and_deletes_a_topic() {
         .await
         .expect("the topic's folders");
     assert_eq!(listed["workspaces"][0]["id"], attached["id"]);
+    assert_eq!(
+        attached["is_default"], true,
+        "a topic's first folder is its default, whoever attaches it: {attached}"
+    );
     let workspace_id = attached["id"].as_str().expect("an id").to_owned();
     let moved = tempfile::TempDir::new().unwrap();
     call(json!({
