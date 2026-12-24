@@ -656,6 +656,7 @@
       "description": "The expanded tool settings in force for this turn.",
       "properties": {
         "allow": {
+          "description": "What the rules allow: `*` for every tool a wildcard grants, or tools\nby name. A tool `deny` withholds is not listed, nor is `*` where\n`deny` withholds every tool it stands for.",
           "items": {
             "type": "string"
           },
@@ -670,6 +671,23 @@
         "require_approval": {
           "items": {
             "$ref": "#/$defs/RequireApprovalEntry"
+          },
+          "type": "array"
+        },
+        "sent": {
+          "description": "The tools the turn's model was sent, by name. Absent from a record\nthat kept only the rules.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "without_effect": {
+          "description": "The tools the agent's definition names that its turns are not sent,\neach with why.",
+          "items": {
+            "$ref": "#/$defs/ToolWithoutEffect"
           },
           "type": "array"
         }
@@ -2471,6 +2489,47 @@
         "effective_root"
       ],
       "type": "object"
+    },
+    "ToolWithoutEffect": {
+      "description": "A name in an agent definition's allow list that gives the agent nothing,\nwith one rule that has to change before it does. A name that takes\nchanges to several rules is listed once for each.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/ToolWithoutEffectReason"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "ToolWithoutEffectReason": {
+      "description": "Why a name in an agent definition's allow list gives the agent nothing.",
+      "oneOf": [
+        {
+          "const": "not_allowed",
+          "description": "The installation's allow rules do not grant the tool. Some tools a\n`*` rule leaves out, so a rule has to name them.",
+          "type": "string"
+        },
+        {
+          "const": "denied",
+          "description": "One of the installation's deny rules withholds the tool.",
+          "type": "string"
+        },
+        {
+          "const": "withheld_by_file",
+          "description": "The configuration file of the topic or of the agent withholds the\ntool: by an allow list, which stands in place of the installation's\nand leaves the tool out, or by a deny list.",
+          "type": "string"
+        },
+        {
+          "const": "installation_bundle",
+          "description": "The name is a tool bundle of the installation's. A definition reads\nonly the bundles it defines itself.",
+          "type": "string"
+        }
+      ]
     },
     "TurnGraphAccount": {
       "description": "The revision, slot implementations, hooks and branches recorded for a turn.",

@@ -118,7 +118,7 @@ These connections use their own TLS instead:
   Electron.
 - Processes Swage spawns use their own TLS: git (including clones and
   pushes through the credential helper), the Codex app server
-  (`swage-codex`), the Chromium that chromiumoxide drives for browser
+  (`swage-codex`), Antigravity and Claude Code, the Chromium that chromiumoxide drives for browser
   tools, shell and Python commands, and plugin processes.
 
 Two recipes check this from a checkout, each without writing to the data
@@ -473,6 +473,7 @@ accepts:
 | `Anthropic` | Yes | `AnyUrl` | `{"type":"image","source":{"type":"url","url":"…"}}` for URLs; `{"type":"image","source":{"type":"base64","media_type":"…","data":"…"}}` for `data:` URLs |
 | `Google` | Yes | `InlineOrHostedFile` — `data:` URLs (carried as `inlineData`) and Google File API URIs (`https://generativelanguage.googleapis.com/…`, carried as `fileData.fileUri`); arbitrary web URLs are refused at intake | `inlineData` blob or `fileData` reference |
 | `Codex` | No | — | App Server integration; assembled text only |
+| `Antigravity`, `ClaudeSubscription` | No | — | Turn runs in the installed program; assembled text only |
 | `Plugin` | No | — | No image mapping |
 
 Vision is claimed only where the adapter's message conversion maps
@@ -498,7 +499,7 @@ to a `ModelAnswer` like the supplied-reasoning answers: the model's own
 value, else its listing's (`listed.reads_images`), else
 `Protocol::reads_images` (true where `carries_images`). The
 protocol is the ceiling: over a protocol that cannot carry images
-(`codex`, `plugin`) the answer is false whatever is set, and
+(`codex`, `antigravity`, `claude-subscription`, `plugin`) the answer is false whatever is set, and
 `validation.rs` refuses `reads_images = true` there. Consumers:
 
 - `WorkflowCapabilities::for_config` — image attachments refused at intake.
@@ -587,8 +588,9 @@ that is offered, else the same provider's same upstream model under another
 key, else the first offered key in sort order. A save that names another
 `default_model` makes it the owner's.
 
-**When a listing is read.** At start and hourly for every provider but a Codex
-one, when Settings opens a saved provider's models, on **Read listing**, and
+**When a listing is read.** At start and hourly for every provider but those
+that run an installed program (Codex, Antigravity, Claude subscription), when
+Settings opens a saved provider's models, on **Read listing**, and
 by `settings`' `discover_provider_models`. No read changes an owner setting or
 `config.toml`. One that changes the saved listing is recorded as a
 `configuration_change` with action `follow_model_listing`. Its source is
@@ -830,13 +832,14 @@ reasoning** on rows for providers that support replay.
 
 | Value | Settings choice | Sent back |
 |---|---|---|
-| absent | Provider default | The listing's `reasoning_replay` where it declares one; otherwise `every_request` for protocols `openai`, `openai-responses`, `anthropic`, `google`, `openrouter`; `off` for `codex` and `plugin` (`Protocol::default_reasoning_replay`) |
+| absent | Provider default | The listing's `reasoning_replay` where it declares one; otherwise `every_request` for protocols `openai`, `openai-responses`, `anthropic`, `google`, `openrouter`; `off` for `codex`, `antigravity`, `claude-subscription` and `plugin` (`Protocol::default_reasoning_replay`) |
 | `every_request` | Sent back | On requests after a tool result and on every later turn |
 | `tool_rounds` | Within a turn only | Only within the producing turn, on requests after its tool results |
 | `off` | Not sent back | Never |
 
 - Resolution per turn (`turn_reasoning_replay` in
-  `turn/configuration.rs`): `off` for Codex, plugin and missing providers.
+  `turn/configuration.rs`): `off` for providers that run an installed
+  program, plugin and missing providers.
   For the other providers, use the model's own value, then its listing's
   (`listed.reasoning_replay`), then the session's draw at
   `turn.reasoning_replay_default`, then the protocol default.
@@ -860,7 +863,8 @@ reasoning** on rows for providers that support replay.
   [Effort](agents-and-permissions.md#effort).
 - A Settings save or a `model_provider` `update` applies from each
   session's next turn; a hand edit of `config.toml` needs a restart.
-- `model_provider` gives a model on a `codex` or `plugin` provider as `off`
+- `model_provider` gives a model on a `codex`, `antigravity`,
+  `claude-subscription` or `plugin` provider as `off`
   from `protocol_default` and refuses a `reasoning_replay` argument for it,
   `null` included; on the other protocols `null` clears the model's own
   value (see
@@ -914,7 +918,7 @@ the protocol to answer), else `Protocol::accepts_supplied_reasoning` /
 | `openai-responses` | false | `{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text"}]}` item before the message | true |
 | `google` | false | `{"text","thought":true}` part opening the content | true |
 | `openrouter` | false | as `openai` | true |
-| `codex`, `plugin` | false | plugin adapter: the field stays on the handed message only when accepted | true |
+| `codex`, `antigravity`, `claude-subscription`, `plugin` | false | plugin adapter: the field stays on the handed message only when accepted | true |
 
 - Settings: `POST /api/settings/provider-capabilities`
   (`describe_provider_capabilities`, `settings.rs`) answers each protocol's
@@ -1148,6 +1152,55 @@ GPT/Codex-family models are also reachable by API key: `openai-responses`
 where they are served over Responses, `openai` only for an endpoint serving
 Chat Completions. Add the upstream model ID under that provider and select it
 with **Make default**. A Codex sign-in supplies no credential for these routes.
+
+An `antigravity` or `claude-subscription` provider runs each turn in the
+installed `agy` or `claude` (`swage-gateway/src/installed_program/`; the
+provider's `command` overrides the name). It needs no `base_url` and no key.
+One process per prompt: the program's agent owns the model loop and
+`HostedTurn` the Swage side, as with Codex.
+
+- `link.rs` serves the session's tools over MCP (Streamable HTTP, single JSON
+  answers) at a loopback port with a bearer token, both made for one run of the
+  program. The server is named `session`. Calls run one at a time, and one
+  still open when the program fails is stopped with the turn.
+- `claude.rs` runs `claude -p` with `stream-json` output, `--tools ""`,
+  `--strict-mcp-config` and `--setting-sources ""`. The instructions and the
+  MCP configuration are passed in files of mode 0600, removed after the run.
+- `antigravity.rs` speaks the Agent Client Protocol to `agy acp --sandbox`
+  under `--cli_dir_name swage`, whose settings
+  (`~/.gemini/antigravity-cli/swage/settings.json`) have it ask leave for every
+  action. `agy` ends a tool call after three minutes but waits any length for
+  leave, so a session tool is run while leave is pending and its result handed
+  over when the call comes (`ToolLink::run_ahead`).
+- `requests.rs` reviews an action of the program's own with
+  `HostedTurn::review`, all but one on files the program keeps for itself (its
+  notes on the conversation, the descriptions of the session's tools), which
+  is let go ahead. It records each answer first as an
+  `installed_program_action` audit event (`request`, `reviewed_as`, `allowed`,
+  `reason`); if the record cannot be written, the action is declined. Actions
+  the program carried out are `installed_program_item` events, not tool calls.
+- `threads.program_conversation_json` keeps the program's conversation id, the
+  setup it was held under (the provider and the session's folders among it),
+  the last turn it served, and what was said and which tools were called in the
+  thread before it began, which goes with the instructions of every turn that
+  resumes it. A turn
+  resumes it only when that is the thread's previous turn and the setup is
+  unchanged; a resume that fails before anything comes of it starts over once
+  with the whole conversation. A call or an action the turn took up counts as
+  something that came of it.
+- Sign-in: `GET` of the provider's sign-in state runs `agy login --status` or
+  `claude --setting-sources "" auth status`. Starting a sign-in or signing out
+  through Swage is refused.
+- Billing: every run asks the same first (`account::ensure_on_plan`) and stops
+  with `Failure::NotOnPlan` unless the answer is `authMethod: "claude.ai"` with
+  `apiProvider: "firstParty"`, or `Signed in as … (Google OAuth)`. The
+  sign-in state is then `not_on_plan`. A program nobody is signed in to, or
+  whose answer cannot be read, is given no turn either. The programs are started with
+  `CommandPlacement::OperatorAccount`, which leaves out
+  `sandbox.environment_passthrough`. A Google sign-in that pays by use through
+  a Google Cloud project is not told apart from one on a plan.
+- Model listing: `agy models`, or Claude Code's `initialize` control request,
+  which calls no model. Read on request only, not in the hourly refresh.
 
 ### Secret manager and backends
 
@@ -1966,7 +2019,7 @@ the turn has ended: the distinct `{model_id, provider, provider_id?}`
 pairs that supplied its reply or part of it, in order of first
 contribution, read from the turn's snapshot (`handlers::turns`): each
 provider attempt that succeeded or contributed output, then the models a
-runtime that owns its own calls (Codex) reported. `[]` means the record
+runtime that owns its own calls (Codex, Antigravity, Claude Code) reported. `[]` means the record
 holds no such evidence; the field is absent while the turn runs, on a
 `queued` or `discarded` submission, which never became a turn, and where
 the snapshot could not be read.
@@ -2258,14 +2311,15 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     `step_message_value` names a tool result without its `id`, a
     `supplied_reasoning` that is not a string, and text that keeps
     `reasoning` beside `supplied_reasoning`. It runs every round, after the `context_program`
-    after steps. On Codex it runs once per turn, over the context the thread
-    is handed. A failed or refused step leaves the messages unchanged.
+    after steps. On Codex and an installed program's turn it runs once per
+    turn, over the context the program is handed. A failed or refused step leaves the messages unchanged.
   - `model_call`, after: receives each round's `ModelReply`
     `{text, tool_calls, finish_reason}` and returns the reply the turn
     keeps and the calls that run, under the session's grants and
     approvals. Call IDs must be non-empty and unique, and
     `finish_reason` must not change. The round's text is held until the
-    steps return. On Codex the reply carries no calls in or out. A failed
+    steps return. On Codex and an installed program's turn the reply
+    carries no calls in or out. A failed
     or refused step leaves the reply unchanged.
   - `curator`, before: receives `CuratorInput` `{brief}` and returns the
     brief. A failed step fails the pass.
@@ -3025,7 +3079,8 @@ when the plugin has the `tools` grant.
 `swage.complete` takes a catalogue key or unique alias in `model`. The
 gateway uses the named entry's provider, credential and upstream model ID.
 An unknown or ambiguous name is refused before any request is sent.
-Codex App Server entries have no completion adapter.
+Entries of a provider that runs an installed program (Codex, Antigravity,
+Claude subscription) have no completion adapter.
 Omitting `model` uses the model and provider serving the conversation.
 The succession slot receives the catalogue key in its request's `model`
 field. A completion's reply reports the provider-facing model ID, and its
@@ -3046,8 +3101,9 @@ provider answers it (`ModelRouterProvider`,
 never stands under it; each `completion` event names the model that served.
 A request naming a model no provider is configured for is refused rather
 than sent to any provider under that name, and the refusal is recorded as a
-`completion` event; a completion asking for a Codex entry is refused, since
-Codex serves no completions. Like every
+`completion` event; a completion asking for an entry whose provider
+runs an installed program is refused, since such a program serves whole turns
+and no completions. Like every
 host call, it is refused once the invocation has read a secret. It answers
 in a slot, step or hook using the turn's captured configuration,
 including a context-program body (`CompositionHost` forwards to its slot
@@ -3113,7 +3169,7 @@ A wrapper stands around every HTTP request the gateway sends to a provider
 (`swage_provider::call_wrapper::send`, the one place adapters send from):
 turn rounds, summaries, `swage.complete`, pinned routes, voice, and every
 model listing (`settings/listing_call.rs`, `plugin::provider::discover_models`).
-Codex App Server turns pass none. `provider-calls.toml` in the data root
+Turns in an installed program (Codex, Antigravity, Claude Code) pass none. `provider-calls.toml` in the data root
 (`swage_config::ProviderCallPlacement`: `[[wrappers]]` of `plugin`,
 `wrapper`, `revision`) places them. Startup opens the entry through
 `DataRootLock::open_entry` and validates the descriptor with

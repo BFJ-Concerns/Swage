@@ -596,7 +596,7 @@ Which protocols' adapters carry images, and which URL forms they accept:
 | OpenAI Responses | Yes | Any `https` or `data:` URL |
 | Anthropic | Yes | Any `https` or `data:` URL |
 | Google | Yes | `data:` URLs (carried inline) and Google File API URIs; ordinary web URLs are refused |
-| Codex | No | — |
+| Codex, Antigravity, Claude subscription | No | — |
 | Plugin | No | — |
 
 When an image is present, each adapter converts it to the provider's native
@@ -733,9 +733,10 @@ Handle any sandbox or tool approvals during its turns.
 A model that reasons before it answers returns that reasoning with its reply,
 and many such models work best when it is sent back to them on later requests of
 the same conversation. **Earlier reasoning** on the model's row in **Settings →
-Providers** controls how far back that goes. Swage omits the control for Codex
-and plugin providers because it cannot send earlier reasoning back through
-them.
+Providers** controls how far back that goes. Swage omits the control for plugin
+providers, and for providers that run their turns in an installed program
+(Codex, Antigravity and Claude subscription), because it cannot send earlier
+reasoning back through them.
 
 | Choice | `reasoning_replay` | What is sent back |
 |---|---|---|
@@ -823,7 +824,7 @@ what such a plugin can do, and a plugin reads both with `swage.model()`:
 | `openai-responses` | No | A `reasoning` item with a `reasoning_text` part | Yes |
 | `google` | No | A part marked `thought` | Yes |
 | `openrouter` | No | `reasoning_content` on the assistant message | Yes |
-| `codex`, `plugin` | No | Not sent; a plugin adapter is handed it only where the model accepts it | Yes |
+| `codex`, `antigravity`, `claude-subscription`, `plugin` | No | Not sent; a plugin adapter is handed it only where the model accepts it | Yes |
 
 These are defaults for the protocol. A model whose endpoint behaves
 otherwise, such as an Anthropic-compatible server that takes unsigned
@@ -864,7 +865,7 @@ whether the protocol's adapter can carry an image at all:
 | `anthropic` | Yes | The adapter carries `image` blocks |
 | `google` | Yes | The adapter carries inline data |
 | `openrouter` | Yes | The adapter carries `image_url` parts |
-| `codex`, `plugin` | No | The adapter carries no images |
+| `codex`, `antigravity`, `claude-subscription`, `plugin` | No | The adapter carries no images |
 
 A model whose provider's listing says whether it reads images takes that
 answer before the protocol's (see
@@ -876,8 +877,8 @@ names the answer the row takes without a setting of its own: **From
 listing** where the listing declares one, else **Protocol default**, with
 what that rests on. The
 control appears only for a provider whose adapter carries images: the
-adapter is the ceiling, so a model on a `codex` or `plugin` provider reads
-none whatever its setting says, and configuration validation refuses
+adapter is the ceiling, so a model on a `codex`, `antigravity`,
+`claude-subscription` or `plugin` provider reads none whatever its setting says, and configuration validation refuses
 `reads_images = true` for one. In `config.toml` the setting is
 `reads_images` under `[models.entries.<model>.capabilities]`, and an agent
 granted `model_provider` can read and change it too.
@@ -1109,7 +1110,8 @@ again:
 - when Settings opens a saved provider's models, and on **Read listing**;
 - when an agent asks for a provider's models with the `settings` tool;
 - when the gateway starts, in the background, and every hour after that,
-  for every provider but a Codex one.
+  for every provider but those that run their turns in an
+  installed program (Codex, Antigravity and Claude subscription).
 
 A Google provider reads the Gemini API's listing
 (`GET /v1beta/models`) and offers the models that serve `generateContent`,
@@ -1331,6 +1333,68 @@ use `openai-responses` for a GPT/Codex-family model served over Responses, or
 `openai` for an endpoint that serves it over Chat Completions. Add the
 upstream model ID to that provider and choose **Make default** on its row. A
 Codex sign-in supplies no credential for these routes.
+
+Two more kinds of provider run each turn in a program installed on the
+computer Swage runs on, on the subscription of whoever is signed in to it:
+
+| Kind | Protocol | Program | Sign in with |
+|---|---|---|---|
+| Antigravity | `antigravity` | `agy` | `agy login` |
+| Claude subscription | `claude-subscription` | Claude Code (`claude`) | `claude auth login` |
+
+Neither takes an address or a key. Install the program, sign in to it in a
+terminal on that computer, as the user Swage runs as, then add the provider in
+Settings → Providers. Its row says whether the program is signed in, and
+**Check now** asks again; once it is, the program's own list of models appears
+beside the row. Swage asks the program where the sign-in stands and which
+models it offers, and never reads, keeps or passes on the sign-in itself. To
+sign out, use the program. A program that is not on Swage's path can be named
+by its full path in the provider's command.
+
+Both programs can also work on an API key, a cloud account or a gateway, and
+bill you there. Swage therefore asks the program what it is signed in with
+before each turn, and runs the turn only on a Claude subscription, or for
+Antigravity on a Google sign-in. Otherwise the turn fails, saying what the
+program would have used, and the provider's row says **Not on a
+subscription**. Variables you list in `sandbox.environment_passthrough` are
+not given to either program, nor to the commands Antigravity runs itself, so a
+key listed there for your agents' commands is never used for a turn. Swage
+does not check what a Google sign-in is billed to: if you chose to pay by use
+through a Google Cloud project when you signed in to Antigravity, its turns
+are billed to that project.
+
+Swage starts the program for each turn, hands it the conversation and serves
+it the session's tools while the turn runs. The program's own agent does the
+work from there and its reply becomes the turn's reply. Later turns go on in the
+conversation the program keeps, as long as the thread stays on that provider
+and the session's folders stay the same; otherwise the program is handed the
+whole conversation afresh. Text only: an image attached to a message is
+refused.
+
+- Claude Code has no tools but the session's. Its commands, edits and reads
+  are the session's own tool calls, with the same permissions, approval cards
+  and sandbox as on any other model. Swage gives it the session's
+  instructions, and it reads none of your own Claude Code settings, memory or
+  `CLAUDE.md` files.
+- Antigravity keeps tools of its own for commands and files beside the
+  session's, and asks before using one. A command is checked as `shell`, a
+  read as `file_read`, a new or rewritten file as `file_write` and a change to
+  one as `file_edit`: what the session's permissions allow goes ahead, what
+  they ask about raises an approval card, and the rest is declined. A command
+  that Antigravity's sandbox would let reach further than the session may is
+  always asked about. A file outside the workspace, or in a part of it the
+  session may not touch, is declined without asking, and so is anything no
+  tool of the session does, such as Antigravity's own web access. In a session
+  whose commands run on another device, all of Antigravity's own actions are
+  declined and it works through the session's tools. The one exception, in any
+  session, is the program's own files on Swage's computer: its notes on the
+  conversation, and the descriptions it keeps of the session's tools.
+- Antigravity loads the skills, rules and tool servers you have set up for it,
+  as it does in a terminal. Its calls to those servers are declined.
+
+Like a Codex model, a model on either provider serves conversations only. To
+use a Google or Claude model with an API key, add it to a `google` or
+`anthropic` provider, where Swage runs the turn itself.
 
 ### Secret manager and backends
 

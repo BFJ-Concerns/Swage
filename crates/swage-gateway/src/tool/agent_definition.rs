@@ -11,6 +11,8 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use swage_core::{GatewayError, ToolError};
+use swage_protocol::client::context::ToolWithoutEffect;
+use swage_protocol::client::settings_labels::SETTINGS_DOCUMENT;
 use swage_storage::{AgentDefinition, NewAgentDefinition};
 use swage_tool::context::ToolContext;
 use swage_tool::normalisation::{IgnoredArguments, without_ignored_arguments};
@@ -222,14 +224,68 @@ fn session_id(ctx: &dyn ToolContext) -> Option<Uuid> {
 
 /// A stored definition as the tool reports it: its fields with `scope` in
 /// place of the row's topic id.
-fn definition_json(definition: &AgentDefinition) -> Value {
+fn definition_json(definition: &AgentDefinition) -> Map<String, Value> {
     let mut fields = match serde_json::to_value(definition) {
         Ok(Value::Object(fields)) => fields,
         _ => Map::new(),
     };
     fields.remove("topic_id");
     fields.insert("scope".into(), json!(scope_word(definition.topic_id)));
-    Value::Object(fields)
+    fields
+}
+
+/// What a stored definition names to no effect where it is stored: in its
+/// topic, or in the general scope for one every topic sees.
+async fn without_effect_at_its_scope(
+    state: &AppState,
+    definition: AgentDefinition,
+) -> Result<Vec<ToolWithoutEffect>, GatewayError> {
+    let topic = match definition.topic_id {
+        Some(id) => state
+            .topic_store
+            .get(id)
+            .await?
+            .ok_or(GatewayError::TopicNotFound { id })?,
+        None => state.topic_store.general_scope().await?,
+    };
+    let definition = service::stored_definition(definition).definition;
+    service::tools_without_effect(state, &topic.location(), &definition)
+}
+
+/// What a create, update or list result says beside a definition's
+/// `tools_without_effect`, as `tools_without_effect_note`: the names, why
+/// each gives the agent nothing and where that is changed, and that the
+/// person is to be told. `None` for a definition that names nothing to no
+/// effect, which carries no note.
+///
+/// The calling agent reads this having just saved or listed the definition,
+/// and may be about to report the agent as made. The note leaves it nothing
+/// to try: what withholds a tool is the person's to change, and this tool
+/// reaches none of it. A name under several rules is on a line for each, so
+/// the note asks for what every line that lists a name says: an agent that
+/// passed on one change would leave the person with a tool still withheld.
+fn without_effect_note(tools: &[ToolWithoutEffect]) -> Option<String> {
+    if tools.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "As the installation stands, an agent run under this definition is not given these \
+         tools, though the definition names them:\n{}\n\n\
+         Tell the person which of these names have no effect and, from every line that \
+         lists a name, why and where that is changed, and do not describe the agent as \
+         having them. What the installation's rules or a `config.toml` withhold is the \
+         person's to change: no call to `{NAME}` grants it.",
+        swage_context::tools_without_effect::lines(tools)
+    ))
+}
+
+/// Put what a definition names to no effect among the fields a result shows
+/// of it, with the note that explains a list that is not empty.
+fn insert_without_effect(fields: &mut Map<String, Value>, tools: &[ToolWithoutEffect]) {
+    fields.insert("tools_without_effect".into(), json!(tools));
+    if let Some(note) = without_effect_note(tools) {
+        fields.insert("tools_without_effect_note".into(), json!(note));
+    }
 }
 
 /// The change the service reports, with the definition as it now stands.
@@ -237,10 +293,20 @@ async fn changed(
     state: &AppState,
     change: service::AgentDefinitionChange,
 ) -> Result<Value, ToolError> {
-    let definition = stored(state, &change.agent_id, change.topic_id)
+    let definition = match stored(state, &change.agent_id, change.topic_id)
         .await
         .map_err(ToolError::after_execution)?
-        .map(|definition| definition_json(&definition));
+    {
+        Some(definition) => {
+            let mut fields = definition_json(&definition);
+            let tools = without_effect_at_its_scope(state, definition)
+                .await
+                .map_err(|error| failed(error).after_execution())?;
+            insert_without_effect(&mut fields, &tools);
+            Some(fields)
+        }
+        None => None,
+    };
     Ok(json!({
         "id": change.agent_id,
         "scope": scope_word(change.topic_id),
@@ -268,7 +334,7 @@ impl Tool for AgentDefinitionTool {
         "Create, update, delete or list agent definitions, and choose which agent new \
          conversations start with. An agent definition is a durable, named agent a person \
          can choose when starting a session, with its own instructions, preferred model, tool \
-         grants, skills and output contract. It applies when the person asks for an agent to \
+         limits, skills and output contract. It applies when the person asks for an agent to \
          be made, changed or removed for later sessions, asks which agents exist, or asks \
          which agent new conversations should open with. Nothing here changes the session \
          you are in: a definition governs sessions started under it, a change reaches a \
@@ -307,7 +373,15 @@ impl Tool for AgentDefinitionTool {
          and, when it is selectable, the one the new-session picker offers. The built-in \
          assistant agent and the memory curator cannot be changed or deleted. \
          `tool_permissions` can only narrow what the configuration already grants, never widen \
-         it, and approval requirements are set in configuration, not here. A `model_id` must \
+         it, and approval requirements are set in configuration, not here. A tool reaches an \
+         agent only where the installation's own tool rules grant it as well, and no call to \
+         this tool changes those rules, for the calling agent or for any other. Each \
+         definition that `create`, `update` and `list` return carries `tools_without_effect`: \
+         the names in its allow list that give the agent nothing as the installation stands, \
+         each listed once for every rule that has to change before it does. Beside a list \
+         that is not empty, `tools_without_effect_note` says what leaves each name without \
+         effect, where that is changed, and what to tell the person. \
+         A `model_id` must \
          be one the gateway's model catalogue configures; a refusal names the configured ids. \
          `light_work` marks the work other agents delegate to this one as light, so that it \
          runs on the installation's Light work model where the person has chosen one; a \
@@ -324,6 +398,12 @@ impl Tool for AgentDefinitionTool {
 
     fn parameters(&self) -> Value {
         let string_array = |description: &str| json!({"type": "array", "items": {"type": "string"}, "description": description});
+        let allow_rules = SETTINGS_DOCUMENT.label(&["tools", "allow"]);
+        let named_grants = swage_tool::permission::EXPLICIT_GRANT_TOOLS
+            .iter()
+            .map(|tool| format!("`{tool}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
         json!({
             "type": "object",
             "properties": {
@@ -363,14 +443,14 @@ impl Tool for AgentDefinitionTool {
                 },
                 "tool_permissions": {
                     "type": ["object", "null"],
-                    "description": "Narrows the tools sessions under this agent may call. The result intersects with what the configuration grants: it can only remove tools, never add them. Left out on create, the configuration's grants apply unchanged. Approval requirements cannot be set here.",
+                    "description": "Narrows the tools sessions under this agent may call. The result intersects with what the configuration grants: it can only remove tools, never add them, and a name here that the configuration does not grant gives the agent nothing, which the result reports under `tools_without_effect`. Left out on create, the configuration's grants apply unchanged. Approval requirements cannot be set here.",
                     "properties": {
-                        "allow": string_array("Tool names, bundle names, or `*` for every tool the configuration grants."),
+                        "allow": string_array(&format!("The tools the agent keeps: tool names, names of bundles defined in `bundles` beside this list, or `*` for the tools the configuration grants. `*` does not stand for these tools: {named_grants}. The agent keeps one of them only where this list and the installation's {allow_rules} each name it, directly or through a bundle of their own. A bundle defined in the installation's settings is not read here, so its name gives the agent nothing: name the tools wanted from it, or define the bundle in `bundles`.")),
                         "deny": string_array("Tool names withheld even when allowed."),
                         "bundles": {
                             "type": "object",
                             "additionalProperties": {"type": "array", "items": {"type": "string"}},
-                            "description": "Bundle name to the tool names it stands for; an empty object when none are defined here."
+                            "description": "Bundle name to the tool names it stands for. These are the only bundles `allow` reads; an empty object when none are defined here."
                         }
                     },
                     "required": ["allow", "deny", "bundles"],
@@ -450,6 +530,7 @@ impl Tool for AgentDefinitionTool {
                     .await
                     .map_err(map)?;
                 let default_id = choice.effective;
+                let location = topic.location();
                 let definitions = definitions
                     .into_iter()
                     .map(|effective| {
@@ -474,9 +555,18 @@ impl Tool for AgentDefinitionTool {
                         }
                         fields.insert("scope".into(), json!(scope));
                         fields.insert("selectable".into(), json!(effective.selectable));
-                        Value::Object(fields)
+                        insert_without_effect(
+                            &mut fields,
+                            &service::tools_without_effect(
+                                gateway,
+                                &location,
+                                &effective.definition,
+                            )?,
+                        );
+                        Ok(Value::Object(fields))
                     })
-                    .collect::<Vec<_>>();
+                    .collect::<Result<Vec<_>, GatewayError>>()
+                    .map_err(map)?;
                 Ok(json!({"definitions": definitions}))
             }
             "set_default" | "clear_default" => {
@@ -715,6 +805,54 @@ mod tests {
                     && event.entity_kind == "agent_definition"
             })
             .collect()
+    }
+
+    /// Whoever saves or lists a definition is told which of its tools the
+    /// installation's rules leave without effect, with a note on why, until
+    /// those rules name them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_definition_is_reported_with_the_tools_it_names_without_effect() {
+        let (ctx, state, _storage, _) = session_ctx().await;
+        let tool = AgentDefinitionTool;
+        let missing = json!([
+            {"name": "channel", "reason": "not_allowed"},
+            {"name": "settings", "reason": "not_allowed"},
+        ]);
+
+        let assert_explained = |definition: &Value| {
+            let note = definition["tools_without_effect_note"].as_str().unwrap();
+            assert!(note.contains("- `channel`, `settings`: "), "{note}");
+        };
+
+        for scope in ["global", "topic"] {
+            let mut call = heron(Some(scope));
+            call["tool_permissions"] =
+                json!({"allow": ["*", "settings", "channel"], "deny": [], "bundles": {}});
+            let created = tool.execute(call, &ctx).await.expect("create");
+            assert_eq!(created["definition"]["tools_without_effect"], missing);
+            assert_explained(&created["definition"]);
+        }
+        let listed = |listing: Value| {
+            listing["definitions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == "heron")
+                .unwrap()
+                .clone()
+        };
+        let list = json!({"action": "list"});
+        let row = listed(tool.execute(list.clone(), &ctx).await.unwrap());
+        assert_eq!(row["tools_without_effect"], missing);
+        assert_explained(&row);
+
+        let mut config = state.active_config();
+        config.runtime.tools.permissions.allow =
+            vec!["*".into(), "settings".into(), "channel".into()];
+        *state.runtime_config.write().unwrap() = config;
+        let row = listed(tool.execute(list, &ctx).await.unwrap());
+        assert_eq!(row["tools_without_effect"], json!([]));
+        assert!(row.get("tools_without_effect_note").is_none(), "{row}");
     }
 
     /// The agent creates a definition, changes one field of it without

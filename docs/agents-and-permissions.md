@@ -499,6 +499,7 @@ The resolution rules are:
 | Responses (OpenAI) | Same as Chat Completions | Same |
 | Google | Budget: ids starting `gemini-2.5-flash-lite` `512`–`24576` tokens, other ids starting `gemini-2.5-flash` `1`–`24576` tokens | Yes (those ids only; other Google models declare no control) |
 | Codex | `low`, `medium`, `high`, `xhigh` | No (GPT-5.x models only; others declare no control) |
+| Antigravity, Claude subscription | None of its own: the program's list of models says which levels each takes | No |
 | Plugin | None of its own: a plugin adapter's `models()` declares each model's control, as a listing does | — |
 
 A catalogue entry's `capabilities.effort` overrides both the listing's
@@ -515,7 +516,7 @@ switches it. On an OpenAI-compatible provider, a row that declares a
 switch and names no request field at all is not refused, and the model
 has no effort control until the provider's listing names the field; one
 that names its effort's fields but no switch field is refused. A plugin adapter's provider takes every shape, and a
-Codex provider named levels without `off`. A control the provider's listing
+Codex, Antigravity or Claude subscription provider named levels without `off`. A control the provider's listing
 declares is never refused this way: one the provider cannot carry gives
 the model no control.
 
@@ -1060,7 +1061,10 @@ another variable, name it in `environment_passthrough`, in the install's
 `config.toml`; the list is read once, when the gateway starts, and a
 topic's or an agent's `config.toml` that sets it fails to load. Every name on
 the list is passed as it stands, with no exception for credentials: naming a
-provider key or the secret store's key there hands it to every command.
+provider key or the secret store's key there hands it to every command. The
+programs of an Antigravity or Claude subscription provider are the exception:
+they are given none of the list, so that a key on it is never billed for a
+turn meant to run on your subscription.
 
 ```toml
 [sandbox]

@@ -68,6 +68,10 @@ pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: 
         }
     }
     if let Some(permissions) = &mut report.effective_tool_permissions {
+        permissions.sent.iter_mut().flatten().for_each(&text);
+        for tool in &mut permissions.without_effect {
+            text(&mut tool.name);
+        }
         permissions.allow.iter_mut().for_each(&text);
         permissions.deny.iter_mut().for_each(&text);
         for approval in &mut permissions.require_approval {

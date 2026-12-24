@@ -1,0 +1,129 @@
+[providers]
+default = "local"
+
+[providers.entries.local]
+display_name = "Local llama-swap"
+protocol = "openai"
+base_url = "http://127.0.0.1:38411/v1"
+plaintext_credentials = "warn"
+
+[models]
+default = "local/local-chat"
+
+[models.entries."local/local-chat"]
+provider_id = "local"
+model_id = "local-chat"
+aliases = ["chat"]
+generation_preset = "short"
+
+[models.entries."local/local-small"]
+provider_id = "local"
+model_id = "local-small"
+context_window = 8192
+offered = false
+
+[judge]
+model = ""
+
+[memory]
+curator = true
+curator_idle_minutes = 25
+
+[attachments]
+accepted_schemes = [
+    "https",
+    "data",
+]
+
+[voice]
+
+[observability]
+force_on = false
+
+[context]
+assembly = "default"
+alternatives = []
+timeout = 5
+
+[pricing.models]
+
+[hitl]
+timeout_policy = "reject"
+
+[communication]
+message_ttl_secs = 86400
+expiry_interval_secs = 60
+
+[communication.context_transfer]
+mode = "none"
+allowed_fields = []
+
+[communication.context_transfer.targets]
+
+[tools]
+max_identical_failures = 3
+shell_timeout_secs = 45
+max_output_bytes = 100000
+allow = ["*"]
+deny = []
+
+[tools.python_execute]
+enabled = true
+timeout_secs = 30
+startup_timeout_secs = 10
+idle_ttl_secs = 60
+warm_target = 1
+max_workers = 8
+runtime_policy = "bundled_then_system"
+
+[tools.browser]
+page_idle_secs = 300
+process_idle_secs = 600
+max_snapshot_bytes = 40000
+screenshots = "actions"
+allow_hosts = []
+
+[tools.bundles]
+browser_actions = ["browser_act"]
+browsing = [
+    "browser_navigate",
+    "browser_snapshot",
+]
+configuration = [
+    "agent_definition",
+    "model_provider",
+    "topic",
+    "security_settings",
+    "session_permission_preset",
+]
+definition-authoring = [
+    "agent_definition",
+    "task_definition",
+]
+knowledge-citation = ["knowledge_cite"]
+knowledge-curation = ["knowledge_curate"]
+knowledge-orientation-curation = ["knowledge_curate_orientation"]
+knowledge-read = [
+    "knowledge_search",
+    "knowledge_orient",
+]
+knowledge-write = ["knowledge_record"]
+materials-read = ["material_read"]
+scheduling = [
+    "schedule",
+    "wake_me_later",
+]
+session-authoring = ["session_values"]
+surfaces-read = [
+    "surface_read",
+    "surface_library",
+]
+surfaces-write = ["surface_write"]
+
+[sessions]
+max_delegation_depth = 4
+archive_after_days = 7
+
+[generation.presets.short]
+max_tokens = 1024
+temperature = 0.3

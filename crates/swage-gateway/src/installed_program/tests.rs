@@ -1,0 +1,1422 @@
+//! Turns run in a program a test plays the part of: it reads what a program
+//! would, answers in the program's own protocol, and calls the session's
+//! tools over the link as the program does.
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use swage_agent::AgentConfig;
+use swage_agent::approval::{AnswerScope, ApprovalDecisionValue};
+use swage_core::{Effort, ToolCall};
+use swage_protocol::client::permission::PermissionPreset;
+use swage_storage::store::{AuditStore, ToolCallStore};
+use swage_storage::{NewTurn, ThreadStore};
+use swage_tool::permission::{PermissionConfig, RequireApprovalEntry};
+use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+use swage_tool::tool::Tool;
+use tokio::io::{
+    AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex,
+};
+
+use super::process::{Launch, Running};
+use super::*;
+use crate::test_support::{MockStorage, NamedTool};
+
+/// The program's side of one run.
+struct Stage {
+    launch: Launch,
+    input: Lines<BufReader<DuplexStream>>,
+    output: DuplexStream,
+}
+
+impl Stage {
+    async fn say(&mut self, message: Value) {
+        // A turn that has ended reads no more.
+        let _ = self
+            .output
+            .write_all(format!("{message}\n").as_bytes())
+            .await;
+    }
+
+    /// The next message the program is sent; none once its input is closed.
+    async fn hear(&mut self) -> Option<Value> {
+        let line = self.input.next_line().await.unwrap()?;
+        Some(serde_json::from_str(&line).unwrap())
+    }
+
+    async fn everything_heard(&mut self) -> String {
+        let mut heard = String::new();
+        self.input
+            .get_mut()
+            .read_to_string(&mut heard)
+            .await
+            .unwrap();
+        heard
+    }
+
+    /// What the program was started with after `name`.
+    fn argument(&self, name: &str) -> Option<&OsString> {
+        let at = self.launch.args.iter().position(|arg| arg == name)?;
+        self.launch.args.get(at + 1)
+    }
+
+    fn argument_file(&self, name: &str) -> String {
+        std::fs::read_to_string(self.argument(name).unwrap()).unwrap()
+    }
+}
+
+type Part = Box<dyn FnOnce(Stage) -> BoxFuture<'static, ()> + Send>;
+
+fn part<F: Future<Output = ()> + Send + 'static>(
+    play: impl FnOnce(Stage) -> F + Send + 'static,
+) -> Part {
+    Box::new(|stage| Box::pin(play(stage)))
+}
+
+/// Plays each part in turn, one to a run of the program, and answers for its
+/// sign-in in between.
+struct Playing {
+    /// What the program says of its sign-in, or none where it is not
+    /// installed.
+    sign_in: Option<&'static str>,
+    parts: Mutex<VecDeque<Part>>,
+    played: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    home: PathBuf,
+}
+
+impl Launcher for Playing {
+    fn launch(&self, launch: Launch) -> std::io::Result<Running> {
+        let Some(sign_in) = self.sign_in else {
+            return Err(std::io::ErrorKind::NotFound.into());
+        };
+        let asks_of_sign_in = launch
+            .args
+            .last()
+            .is_some_and(|last| last == "status" || last == "--status");
+        let part = if asks_of_sign_in {
+            part(move |mut stage: Stage| async move {
+                let _ = stage.output.write_all(sign_in.as_bytes()).await;
+            })
+        } else {
+            self.parts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("the program is run as often as expected")
+        };
+        let (input, heard) = duplex(64 * 1024);
+        let (said, output) = duplex(64 * 1024);
+        let stage = Stage {
+            launch,
+            input: BufReader::new(heard).lines(),
+            output: said,
+        };
+        self.played.lock().unwrap().push(tokio::spawn(part(stage)));
+        Ok(Running::over(input, output))
+    }
+
+    fn home(&self) -> Option<PathBuf> {
+        Some(self.home.clone())
+    }
+}
+
+/// Grants the workspace, all but its `.git`, to write in until a file named
+/// `withdrawn` is beside it.
+struct Workspace(PathBuf);
+
+#[async_trait::async_trait]
+impl crate::turn::GrantedReach for Workspace {
+    async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
+        Ok(swage_sandbox::SandboxConfig {
+            write_paths: if self.0.with_file_name("withdrawn").exists() {
+                Vec::new()
+            } else {
+                vec![self.0.clone()]
+            },
+            read_only_paths: Some(self.0.join(".git"))
+                .filter(|git| git.exists())
+                .into_iter()
+                .collect(),
+            ..swage_sandbox::SandboxConfig::builder()
+                .working_directory(&self.0)
+                .build()
+                .unwrap()
+        })
+    }
+}
+
+/// Steps that change the instructions before the model call and the reply
+/// after it, or fail there where the turn requires them.
+#[derive(Default)]
+struct Steps {
+    fails: bool,
+    failures: Arc<crate::turn_graph::steps::StepFailurePolicy>,
+}
+
+#[async_trait::async_trait]
+impl ModelCallSteps for Steps {
+    async fn before(&self, _: usize, mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+        messages.insert(0, system("Added by a step."));
+        messages
+    }
+
+    fn serves_after(&self) -> bool {
+        true
+    }
+
+    async fn after(&self, _: usize, mut reply: ModelReply, _: ReplyCalls) -> ModelReply {
+        if self.fails {
+            self.failures.stop("the check failed".to_owned());
+        } else {
+            reply.text = "Rewritten.".to_owned();
+        }
+        reply
+    }
+}
+
+/// One session's thread, over the turns a test runs in it.
+struct Session {
+    folder: tempfile::TempDir,
+    storage: Arc<MockStorage>,
+    state: AppState,
+    session_id: Uuid,
+    thread_id: Uuid,
+    program: Program,
+    sign_in: Option<&'static str>,
+    provider_id: &'static str,
+    steps: Option<Arc<Steps>>,
+    /// Whether the session's files are on this machine.
+    here: bool,
+    schema: Option<(Value, u32)>,
+    answers: Vec<ApprovalDecisionValue>,
+    /// Stop the turn once a question is open that nobody answers.
+    stops_at_an_open_question: bool,
+    /// Withdraw the session's leave to write while a question is open.
+    withdraws_at_an_open_question: bool,
+}
+
+struct Ran {
+    result: Result<OutboundMessage, AgentError>,
+    events: Vec<AgentEvent>,
+    turn_id: Uuid,
+}
+
+impl Ran {
+    fn reply(&self) -> &str {
+        &self.result.as_ref().expect("the turn completes").response
+    }
+
+    fn shown(&self) -> String {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Token { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn questions(&self) -> Vec<&str> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ApprovalRequired { tool_name, .. } => tool_name.as_deref(),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl Session {
+    async fn new(program: Program) -> Self {
+        let storage = Arc::new(MockStorage::new());
+        let (state, session_id) =
+            crate::test_support::make_state_with_storage(Vec::new(), Arc::clone(&storage)).await;
+        let thread_id = storage.list_by_session(session_id).await.unwrap()[0].id;
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(folder.path().join("work/.git")).unwrap();
+        Self {
+            folder,
+            storage,
+            state,
+            session_id,
+            thread_id,
+            program,
+            sign_in: Some(match program {
+                Program::Antigravity => "Signed in as someone@example.com (Google OAuth).\n",
+                Program::ClaudeCode => {
+                    r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}"#
+                }
+            }),
+            provider_id: "subscription",
+            steps: None,
+            here: true,
+            schema: None,
+            answers: Vec::new(),
+            stops_at_an_open_question: false,
+            withdraws_at_an_open_question: false,
+        }
+    }
+
+    fn workspace(&self) -> PathBuf {
+        self.folder.path().canonicalize().unwrap().join("work")
+    }
+
+    fn dispatcher() -> ToolDispatcher {
+        let tools: [Arc<dyn Tool>; 4] = [
+            Arc::new(NamedTool::echoing("note")),
+            Arc::new(NamedTool::new("shell")),
+            Arc::new(NamedTool::new("file_read")),
+            Arc::new(NamedTool::new("file_write")),
+        ];
+        ToolDispatcher::new(
+            Arc::clone(ToolDispatcher::allow_all(tools).registry()),
+            PermissionConfig {
+                allow: vec!["*".into()],
+                deny: Vec::new(),
+                bundles: Default::default(),
+                require_approval: ["shell", "file_write"]
+                    .map(|name| RequireApprovalEntry {
+                        tool_name: name.into(),
+                        timeout_secs: None,
+                        timeout_policy: None,
+                    })
+                    .into(),
+            },
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        )
+        .with_call_policy(TurnCallPolicy {
+            session: SessionPolicy {
+                preset: PermissionPreset::Workspace,
+                sandbox_enabled: true,
+                skip_questions: false,
+                allow_unanswered_unattended: false,
+            },
+            attendance: TurnAttendance::Attended,
+            sandboxed: true,
+        })
+    }
+
+    async fn run(
+        &self,
+        context: Vec<ChatMessage>,
+        message: &str,
+        parts: impl IntoIterator<Item = Part>,
+    ) -> Ran {
+        let turn = {
+            use swage_storage::TurnStore;
+            self.storage
+                .create_turn(NewTurn {
+                    thread_id: self.thread_id,
+                    agent_id: "gateway".to_owned(),
+                    state: TurnState::Pending,
+                    user_input: Some(message.to_owned()),
+                    parent_turn_id: None,
+                })
+                .await
+                .unwrap()
+        };
+        let playing = Arc::new(Playing {
+            sign_in: self.sign_in,
+            parts: Mutex::new(parts.into_iter().collect()),
+            played: Mutex::default(),
+            home: self.folder.path().join("home"),
+        });
+        let workspace = self.workspace();
+        let mut config =
+            AgentConfig::new("gateway").with_workspace(&workspace, vec![workspace.clone()]);
+        if let Some((schema, retries)) = &self.schema {
+            config = config.with_output_schema(schema.clone(), *retries);
+        }
+        let agent = swage_agent::AgentBuilder::new()
+            .config(config)
+            .provider(Arc::new(swage_provider::UnsupportedLlmProvider::new(
+                "the program runs the model",
+            )))
+            .storage(self.state.storage.clone())
+            .tool_dispatcher(Self::dispatcher())
+            .leak_detector(Arc::new(swage_safety::LeakDetector::default()))
+            .approval_registrar(crate::turn::build_approval_registrar(
+                self.state.approval_channels.clone(),
+            ))
+            .interruption(Arc::clone(&self.state.turn_interruption))
+            .build()
+            .unwrap();
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let cancellation = CancellationToken::new();
+        let request = ProgramTurn {
+            turn: HostedTurn::new(
+                agent,
+                swage_agent::context::TurnExecutionContext {
+                    session_id: self.session_id,
+                    thread_id: self.thread_id,
+                    turn_id: turn.id,
+                    topic_id: None,
+                },
+                context,
+                event_tx,
+                cancellation.clone(),
+            ),
+            reach: self
+                .here
+                .then(|| Arc::new(Workspace(workspace)) as Arc<dyn crate::turn::GrantedReach>),
+            program: self.program,
+            command: self.program.default_command().to_owned(),
+            launcher: playing.clone(),
+            model: "a-model".to_owned(),
+            provider_id: self.provider_id.to_owned(),
+            effort: Some(swage_core::resolve_effort(
+                Effort::High,
+                &swage_core::EffortCapability::Levels {
+                    levels: vec![Effort::High],
+                    can_disable: false,
+                },
+            )),
+            user_message: message.to_owned(),
+            model_call_steps: self
+                .steps
+                .clone()
+                .map(|steps| steps as Arc<dyn ModelCallSteps>),
+            step_failures: self.steps.as_ref().map(|steps| Arc::clone(&steps.failures)),
+            failure_wording: crate::turn::TurnFailureWording::new("a-model", None),
+        };
+        let state = self.state.clone();
+        let mut answers = self.answers.clone().into_iter();
+        let stops = self.stops_at_an_open_question;
+        let withdrawn = self
+            .withdraws_at_an_open_question
+            .then(|| self.folder.path().join("withdrawn"));
+        let person = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(event) = events.recv().await {
+                if let AgentEvent::ApprovalRequired { approval_id, .. } = &event {
+                    if let Some(withdrawn) = &withdrawn {
+                        std::fs::write(withdrawn, "").unwrap();
+                    }
+                    if let Some(decision) = answers.next() {
+                        let approval = state
+                            .storage
+                            .get_approval(*approval_id)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        crate::approval_scope::decide_approval(
+                            &state,
+                            &approval,
+                            swage_agent::ApprovalDecision {
+                                decision,
+                                scope: AnswerScope::Once,
+                                reason: None,
+                            },
+                            &[],
+                        )
+                        .await
+                        .unwrap_or_else(|_| panic!("the answer is taken"));
+                    } else if stops {
+                        cancellation.cancel();
+                    }
+                }
+                seen.push(event);
+            }
+            seen
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            Box::pin(run_turn(self.state.clone(), request)),
+        )
+        .await
+        .expect("the turn ends");
+        assert!(
+            playing.parts.lock().unwrap().is_empty(),
+            "the program was run fewer times than expected: {result:?}"
+        );
+        let played = std::mem::take(&mut *playing.played.lock().unwrap());
+        for part in played {
+            tokio::time::timeout(Duration::from_secs(5), part)
+                .await
+                .expect("the program's part ends")
+                .expect("the program was asked what it expected");
+        }
+        Ran {
+            result,
+            events: person.await.unwrap(),
+            turn_id: turn.id,
+        }
+    }
+
+    async fn turn(&self, id: Uuid) -> swage_storage::model::Turn {
+        self.storage.db.lock().await.turns[&id].clone()
+    }
+
+    async fn actions(&self) -> Vec<Value> {
+        self.storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_kind == "installed_program_action")
+            .map(|event| event.metadata)
+            .collect()
+    }
+}
+
+/// Speak to the session's tools as a program does.
+async fn over_the_link(url: &str, authorization: &str, method: &str, params: Value) -> Value {
+    reqwest::Client::new()
+        .post(url)
+        .header("Authorization", authorization)
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["result"]
+        .clone()
+}
+
+fn system(text: &str) -> ChatMessage {
+    ChatMessage::new(Role::System, text)
+}
+
+fn user(text: &str) -> ChatMessage {
+    ChatMessage::new(Role::User, text)
+}
+
+fn assistant(text: &str) -> ChatMessage {
+    ChatMessage::new(Role::Assistant, text)
+}
+
+// --- Claude Code ---
+
+fn claude_opens(conversation: &str) -> Value {
+    json!({
+        "type": "system",
+        "subtype": "init",
+        "session_id": conversation,
+        "mcp_servers": [{ "name": "session", "status": "connected" }],
+    })
+}
+
+async fn claude_says(stage: &mut Stage, message: &str, text: &str) {
+    for event in [
+        json!({ "type": "message_start", "message": {
+            "id": message, "model": "claude-a",
+            "usage": {
+                "input_tokens": 10, "cache_read_input_tokens": 200,
+                "cache_creation_input_tokens": 30, "output_tokens": 1,
+            },
+        }}),
+        json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text" } }),
+        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": text } }),
+        json!({ "type": "message_delta", "usage": {
+            "input_tokens": 10, "cache_read_input_tokens": null, "output_tokens": 5,
+        }}),
+    ] {
+        stage
+            .say(json!({ "type": "stream_event", "event": event }))
+            .await;
+    }
+}
+
+fn claude_done() -> Value {
+    json!({ "type": "result", "subtype": "success", "is_error": false, "result": "" })
+}
+
+/// A run that answers `reply` in conversation `conversation`, once it has
+/// checked what it was started with and asked.
+fn claude_replies(
+    conversation: &'static str,
+    reply: &'static str,
+    check: impl FnOnce(&Stage, &str) + Send + 'static,
+) -> Part {
+    part(move |mut stage| async move {
+        let prompt = stage.everything_heard().await;
+        check(&stage, &prompt);
+        stage.say(claude_opens(conversation)).await;
+        claude_says(&mut stage, "m1", reply).await;
+        stage.say(claude_done()).await;
+    })
+}
+
+#[tokio::test]
+async fn claude_code_works_with_the_session_s_tools_and_nothing_of_its_own() {
+    let session = Session::new(Program::ClaudeCode).await;
+    let workspace = session.workspace();
+    let ran = session
+        .run(
+            vec![system("Be brief."), user("Take a note.")],
+            "Take a note.",
+            [part(move |mut stage: Stage| async move {
+                assert_eq!(stage.launch.command, "claude");
+                assert_eq!(stage.launch.directory.as_deref(), Some(workspace.as_path()));
+                assert_eq!(stage.argument("--model").unwrap(), "a-model");
+                assert_eq!(stage.argument("--effort").unwrap(), "high");
+                assert_eq!(stage.argument("--tools").unwrap(), "");
+                assert_eq!(stage.argument("--resume"), None);
+                assert_eq!(
+                    stage.argument_file("--append-system-prompt-file"),
+                    "Be brief."
+                );
+                assert_eq!(stage.everything_heard().await, "Take a note.");
+                stage.say(claude_opens("conversation-1")).await;
+                claude_says(&mut stage, "m1", "One moment.").await;
+
+                let config: Value =
+                    serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+                let server = &config["mcpServers"]["session"];
+                let url = server["url"].as_str().unwrap();
+                let key = server["headers"]["Authorization"].as_str().unwrap();
+                let refused = reqwest::Client::new()
+                    .post(url)
+                    .header("Authorization", "Bearer guessed")
+                    .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(refused.status(), 401);
+                let listed = over_the_link(url, key, "tools/list", json!({})).await;
+                assert!(
+                    listed["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["name"] == "note" && tool["inputSchema"].is_object())
+                );
+                let called = over_the_link(
+                    url,
+                    key,
+                    "tools/call",
+                    json!({
+                        "name": "note",
+                        "arguments": { "text": "milk" },
+                        "_meta": { "claudecode/toolUseId": "toolu_1" },
+                    }),
+                )
+                .await;
+                assert_eq!(called["isError"], false);
+                assert!(
+                    called["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("milk")
+                );
+                claude_says(&mut stage, "m2", "Noted.").await;
+                stage.say(claude_done()).await;
+            })],
+        )
+        .await;
+
+    assert_eq!(ran.reply(), "One moment.\n\nNoted.");
+    assert_eq!(ran.shown(), "One moment.\n\nNoted.");
+    let sent = ran.result.as_ref().unwrap();
+    assert_eq!((sent.input_tokens, sent.output_tokens), (480, 10));
+    assert_eq!(sent.tool_calls_count, 1);
+    assert!(ran.events.iter().any(|event| matches!(
+        event,
+        AgentEvent::RuntimeModelServed { model, .. }
+            if model.model_id == "claude-a" && model.provider == "anthropic"
+    )));
+    let calls = session
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool, "note");
+}
+
+/// The next turn goes on with the conversation the program kept, and is
+/// handed only what is new. One another model answered in between is not
+/// the thread as it stands, so the program is handed the whole again, and
+/// told on every turn after it what its new conversation does not hold.
+#[tokio::test]
+async fn a_thread_goes_on_in_the_program_s_own_conversation_while_it_is_whole() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    let first = vec![system("Be brief."), user("One?")];
+    session
+        .run(
+            first.clone(),
+            "One?",
+            [claude_replies("kept", "One.", |_, _| {})],
+        )
+        .await;
+
+    let mut second = first;
+    second.extend([assistant("One."), user("Two?")]);
+    session
+        .run(
+            second.clone(),
+            "Two?",
+            [claude_replies("kept", "Two.", |stage, prompt| {
+                assert_eq!(stage.argument("--resume").unwrap(), "kept");
+                assert_eq!(prompt, "Two?");
+                assert_eq!(
+                    stage.argument_file("--append-system-prompt-file"),
+                    "Be brief."
+                );
+            })],
+        )
+        .await;
+
+    {
+        use swage_storage::TurnStore;
+        session
+            .storage
+            .create_turn(NewTurn {
+                thread_id: session.thread_id,
+                agent_id: "gateway".to_owned(),
+                state: TurnState::Completed,
+                user_input: Some("Three?".to_owned()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+    }
+    let mut fourth = second;
+    fourth.extend([
+        assistant("Two."),
+        user("Three?"),
+        assistant("Three."),
+        user("Four?"),
+    ]);
+    session
+        .run(
+            fourth.clone(),
+            "Four?",
+            [claude_replies("new", "Four.", |stage, prompt| {
+                assert_eq!(stage.argument("--resume"), None);
+                assert_eq!(prompt, "Four?");
+                let instructions = stage.argument_file("--append-system-prompt-file");
+                assert!(instructions.starts_with("Be brief."));
+                assert!(instructions.contains("[assistant] Three."));
+                assert!(!instructions.contains("Four?"));
+            })],
+        )
+        .await;
+
+    let mut fifth = fourth;
+    fifth.extend([assistant("Four."), user("Five?")]);
+    session
+        .run(
+            fifth.clone(),
+            "Five?",
+            [claude_replies("new", "Five.", |stage, prompt| {
+                assert_eq!(stage.argument("--resume").unwrap(), "new");
+                assert_eq!(prompt, "Five?");
+                let instructions = stage.argument_file("--append-system-prompt-file");
+                assert!(instructions.contains("[assistant] Three."));
+                assert!(!instructions.contains("Four."));
+            })],
+        )
+        .await;
+
+    // Another provider's sign-in may be another person's.
+    session.provider_id = "another";
+    fifth.extend([assistant("Five."), user("Six?")]);
+    session
+        .run(
+            fifth,
+            "Six?",
+            [claude_replies("other", "Six.", |stage, _| {
+                assert_eq!(stage.argument("--resume"), None);
+                let instructions = stage.argument_file("--append-system-prompt-file");
+                assert!(instructions.contains("[assistant] Five."));
+            })],
+        )
+        .await;
+}
+
+/// What the session's tools have done is told with the rest, so that a
+/// program taking over a thread does not do it again.
+#[tokio::test]
+async fn a_program_taking_over_a_thread_is_told_which_tools_ran_and_what_they_returned() {
+    let session = Session::new(Program::ClaudeCode).await;
+    let mut context = vec![system("Be brief."), user("Take a note.")];
+    context.extend(swage_core::build_tool_round_messages(
+        &[ToolCall {
+            call_id: "c1".into(),
+            name: "note".into(),
+            arguments: json!({ "text": "milk" }),
+        }],
+        &[swage_core::ToolResult {
+            call_id: "c1".into(),
+            content: "kept as note 7".into(),
+            is_error: false,
+        }],
+        "One moment.",
+    ));
+    context.push(user("Go on."));
+    session
+        .run(
+            context,
+            "Go on.",
+            [claude_replies("new", "Done.", |stage, prompt| {
+                assert_eq!(prompt, "Go on.");
+                let instructions = stage.argument_file("--append-system-prompt-file");
+                for told in [
+                    "[user] Take a note.",
+                    "[assistant] One moment.",
+                    "milk",
+                    "[tool] ",
+                    "kept as note 7",
+                ] {
+                    assert!(instructions.contains(told), "{told}: {instructions}");
+                }
+            })],
+        )
+        .await;
+}
+
+/// A result that arrived as the turn began is handed over with the person's
+/// message, and does not take its place.
+#[tokio::test]
+async fn what_was_delivered_after_the_person_spoke_goes_with_what_they_asked() {
+    let session = Session::new(Program::ClaudeCode).await;
+    let context = vec![
+        system("Be brief."),
+        user("Look into it."),
+        assistant("Looking."),
+        user("What of the other matter?"),
+        user("The look is done.").with_delivered(true),
+    ];
+    session
+        .run(
+            context,
+            "What of the other matter?",
+            [claude_replies("new", "Done.", |stage, prompt| {
+                assert_eq!(prompt, "What of the other matter?\n\nThe look is done.");
+                let instructions = stage.argument_file("--append-system-prompt-file");
+                assert!(instructions.contains("[user] Look into it."));
+                assert!(!instructions.contains("other matter"));
+            })],
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn a_conversation_the_program_no_longer_has_starts_over_whole() {
+    let session = Session::new(Program::ClaudeCode).await;
+    let first = vec![system("Be brief."), user("One?")];
+    session
+        .run(
+            first.clone(),
+            "One?",
+            [claude_replies("lost", "One.", |_, _| {})],
+        )
+        .await;
+    let mut second = first;
+    second.extend([assistant("One."), user("Two?")]);
+    let ran = session
+        .run(
+            second,
+            "Two?",
+            [
+                part(|mut stage: Stage| async move {
+                    stage.everything_heard().await;
+                    stage
+                        .say(json!({
+                            "type": "result", "subtype": "error_during_execution",
+                            "is_error": true, "errors": ["No conversation found"],
+                        }))
+                        .await;
+                }),
+                claude_replies("new", "Two.", |stage, _| {
+                    assert_eq!(stage.argument("--resume"), None);
+                    assert!(
+                        stage
+                            .argument_file("--append-system-prompt-file")
+                            .contains("[assistant] One.")
+                    );
+                }),
+            ],
+        )
+        .await;
+    assert_eq!(ran.reply(), "Two.");
+}
+
+/// The person sees a reply once the steps after it are done with it, and
+/// nothing of one that a step they require failed on.
+#[tokio::test]
+async fn a_reply_is_shown_as_its_steps_leave_it_and_not_where_one_fails() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    for fails in [false, true] {
+        session.steps = Some(Arc::new(Steps {
+            fails,
+            ..Steps::default()
+        }));
+        let ran = session
+            .run(
+                vec![user("Hello?")],
+                "Hello?",
+                [claude_replies(
+                    "kept",
+                    "As the model said it.",
+                    |stage, _| {
+                        assert_eq!(
+                            stage.argument_file("--append-system-prompt-file"),
+                            "Added by a step."
+                        );
+                    },
+                )],
+            )
+            .await;
+        if fails {
+            assert!(matches!(ran.result, Err(AgentError::RequiredStepFailed(_))));
+            assert_eq!(ran.shown(), "");
+            let kept = session.turn(ran.turn_id).await.assistant_response;
+            assert_eq!(kept.unwrap_or_default(), "");
+        } else {
+            assert_eq!(ran.reply(), "Rewritten.");
+            assert_eq!(ran.shown(), "Rewritten.");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_program_nobody_is_signed_in_to_says_what_to_run() {
+    // The sign-in may end between the program's word on it and the turn.
+    let mut session = Session::new(Program::ClaudeCode).await;
+    let ended = session
+        .run(
+            vec![user("Hello?")],
+            "Hello?",
+            [part(|mut stage: Stage| async move {
+                stage.everything_heard().await;
+                stage.say(claude_opens("none")).await;
+                stage
+                    .say(json!({
+                        "type": "assistant", "error": "authentication_failed",
+                        "message": { "content": [{ "type": "text", "text": "Not logged in" }] },
+                    }))
+                    .await;
+            })],
+        )
+        .await;
+    session.sign_in = Some(r#"{"loggedIn":false,"authMethod":"none"}"#);
+    let signed_out = session.run(vec![user("Hello?")], "Hello?", []).await;
+    for ran in [ended, signed_out] {
+        let error = ran.result.unwrap_err().to_string();
+        assert!(error.contains("`claude auth login`"), "{error}");
+        assert!(ran.events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Error { message, .. } if message.contains("`claude auth login`")
+        )));
+    }
+
+    session.sign_in = None;
+    let ran = session.run(vec![user("Hello?")], "Hello?", []).await;
+    let error = ran.result.unwrap_err().to_string();
+    assert!(
+        error.contains("Check that it is installed there"),
+        "{error}"
+    );
+}
+
+/// A program signed in with a key or a cloud account works as well as on the
+/// person's plan, and bills them for it, so it is not started on the turn.
+#[tokio::test]
+async fn a_program_that_would_bill_another_way_is_not_given_the_turn() {
+    for (program, sign_in, how, command) in [
+        (
+            Program::ClaudeCode,
+            r#"{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY"}"#,
+            "'ANTHROPIC_API_KEY'",
+            "`claude auth login`",
+        ),
+        (
+            Program::Antigravity,
+            "Signed in via Gemini API key (GEMINI_API_KEY).\n",
+            "'Gemini API key (GEMINI_API_KEY)'",
+            "`agy login`",
+        ),
+        // Nor is one that does not say, whatever it might have used.
+        (
+            Program::Antigravity,
+            "Error: the keyring could not be opened\n",
+            "did not say",
+            "Antigravity",
+        ),
+    ] {
+        let mut session = Session::new(program).await;
+        session.sign_in = Some(sign_in);
+        let ran = session.run(vec![user("Hello?")], "Hello?", []).await;
+        let error = ran.result.unwrap_err().to_string();
+        assert!(error.contains(how) && error.contains(command), "{error}");
+    }
+}
+
+/// A reply of the wrong shape is corrected in the same conversation, so the
+/// calls already made are not made again.
+#[tokio::test]
+async fn a_reply_of_the_wrong_shape_is_corrected_where_it_was_given() {
+    // What is wrong with it quotes a key, which goes no further.
+    const KEY: &str = "AKIAABCDEFGHIJKLMNOP"; // Invented. gitleaks:allow
+    const WRONG: &str = r#"{"answer":"yes","AKIAABCDEFGHIJKLMNOP":1}"#; // gitleaks:allow
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.schema = Some((
+        json!({
+            "type": "object",
+            "properties": { "answer": { "type": "string" } },
+            "required": ["answer"],
+            "additionalProperties": false,
+        }),
+        1,
+    ));
+    let ran = session
+        .run(
+            vec![user("The answer?")],
+            "The answer?",
+            [
+                claude_replies("kept", WRONG, |stage, _| {
+                    assert!(
+                        stage
+                            .argument_file("--append-system-prompt-file")
+                            .contains("answer")
+                    );
+                }),
+                claude_replies("kept", r#"{"answer":"yes"}"#, |stage, prompt| {
+                    assert_eq!(stage.argument("--resume").unwrap(), "kept");
+                    assert!(!prompt.contains("The answer?"));
+                    assert!(
+                        prompt.contains("unexpected") && !prompt.contains(KEY),
+                        "{prompt}"
+                    );
+                }),
+            ],
+        )
+        .await;
+    assert_eq!(ran.reply(), r#"{"answer":"yes"}"#);
+    assert_eq!(ran.shown(), format!(r#"{WRONG}{{"answer":"yes"}}"#));
+    assert!(ran.events.iter().any(|event| matches!(
+        event,
+        AgentEvent::OutputSchemaRetry { errors, .. }
+            if !errors.is_empty() && errors.iter().all(|error| !error.message.contains(KEY))
+    )));
+    assert_eq!(
+        ran.result.unwrap().structured_output,
+        Some(json!({ "answer": "yes" }))
+    );
+}
+
+// --- Antigravity ---
+
+/// Answer what the program is asked up to its prompt, and give the prompt's
+/// request with the parameters the conversation was opened with.
+async fn antigravity_opens(stage: &mut Stage) -> (Value, Value) {
+    let mut opening = Value::Null;
+    let mut chosen = Vec::new();
+    loop {
+        let asked = stage.hear().await.expect("the turn goes on");
+        let result = match asked["method"].as_str().unwrap() {
+            "initialize" => json!({ "protocolVersion": 1 }),
+            method @ ("session/new" | "session/resume") => {
+                opening = asked["params"].clone();
+                opening["method"] = method.into();
+                json!({ "sessionId": "conversation-1" })
+            }
+            "session/set_config_option" => {
+                let choice = &asked["params"];
+                assert_eq!(choice["sessionId"], "conversation-1");
+                chosen.push(json!([choice["configId"], choice["value"]]));
+                json!({ "configOptions": [{ "id": "model", "currentValue": "gemini-a" }] })
+            }
+            "session/prompt" => {
+                let session_s = [["model", "a-model"], ["thought_level", "high"]];
+                assert_eq!(json!(chosen), json!(session_s));
+                return (asked, opening);
+            }
+            other => panic!("unexpected request: {other}"),
+        };
+        stage
+            .say(json!({ "jsonrpc": "2.0", "id": asked["id"], "result": result }))
+            .await;
+    }
+}
+
+/// Ask leave for `call`, and give whether it was granted.
+async fn leave_for(stage: &mut Stage, call: Value) -> bool {
+    stage
+        .say(json!({
+            "jsonrpc": "2.0", "id": "leave", "method": "session/request_permission",
+            "params": {
+                "sessionId": "conversation-1",
+                "options": [
+                    { "optionId": "yes", "kind": "allow_once" },
+                    { "optionId": "always", "kind": "allow_always" },
+                    { "optionId": "no", "kind": "reject_once" },
+                ],
+                "toolCall": call,
+            },
+        }))
+        .await;
+    let answer = stage.hear().await.expect("the program is answered");
+    assert_eq!(answer["id"], "leave");
+    match answer["result"]["outcome"]["optionId"].as_str() {
+        Some("yes") => true,
+        Some("no") => false,
+        other => panic!("unexpected answer: {other:?}"),
+    }
+}
+
+async fn antigravity_ends(stage: &mut Stage, prompt: &Value, reply: &str) {
+    stage
+        .say(
+            json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "update": {
+                "sessionUpdate": "agent_message_chunk", "messageId": "m1",
+                "content": { "type": "text", "text": reply },
+            }}}),
+        )
+        .await;
+    stage
+        .say(json!({ "jsonrpc": "2.0", "id": prompt["id"], "result": {
+            "stopReason": "end_turn",
+            "usage": { "inputTokens": 40, "cachedReadTokens": 60, "outputTokens": 7 },
+        }}))
+        .await;
+}
+
+/// Three minutes is all the program allows a call, so the call is made while
+/// it waits for leave, and once only.
+#[tokio::test]
+async fn antigravity_is_given_leave_for_a_session_tool_once_its_result_is_there() {
+    let session = Session::new(Program::Antigravity).await;
+    let storage = Arc::clone(&session.storage);
+    let ran = session
+        .run(
+            vec![system("Be brief."), user("Take a note.")],
+            "Take a note.",
+            [part(move |mut stage: Stage| async move {
+                let (prompt, opening) = antigravity_opens(&mut stage).await;
+                assert_eq!(opening["method"], "session/new");
+                assert_eq!(
+                    opening["_meta"]["antigravity"]["systemPrompt"]["append"],
+                    "Be brief."
+                );
+                assert_eq!(prompt["params"]["prompt"][0]["text"], "Take a note.");
+                let allowed = leave_for(
+                    &mut stage,
+                    json!({
+                        "toolCallId": "c1", "name": "call_mcp_tool", "kind": "other",
+                        "rawInput": {
+                            "ServerName": "session", "ToolName": "note",
+                            "Arguments": { "text": "milk" },
+                        },
+                    }),
+                )
+                .await;
+                assert!(allowed);
+                assert_eq!(storage.db.lock().await.tool_calls.len(), 1);
+                let server = &opening["mcpServers"][0];
+                let called = over_the_link(
+                    server["url"].as_str().unwrap(),
+                    server["headers"][0]["value"].as_str().unwrap(),
+                    "tools/call",
+                    json!({ "name": "note", "arguments": { "text": "milk" } }),
+                )
+                .await;
+                assert!(
+                    called["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("milk")
+                );
+                antigravity_ends(&mut stage, &prompt, "Noted.").await;
+            })],
+        )
+        .await;
+    assert_eq!(ran.reply(), "Noted.");
+    let sent = ran.result.as_ref().unwrap();
+    assert_eq!((sent.input_tokens, sent.output_tokens), (100, 7));
+    let calls = session
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 1, "the call ran once");
+    let settings = session
+        .folder
+        .path()
+        .join("home/.gemini/antigravity-cli/swage/settings.json");
+    let settings: Value = serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
+    assert_eq!(settings["permissions"]["allow"], json!([]));
+}
+
+fn command(line: &str) -> Value {
+    json!({
+        "toolCallId": "c1", "name": "run_command", "kind": "execute",
+        "rawInput": { "CommandLine": line },
+    })
+}
+
+fn reading(path: &Path) -> Value {
+    json!({
+        "toolCallId": "c2", "name": "read_file", "kind": "read",
+        "locations": [{ "path": path }],
+    })
+}
+
+fn writing(path: &Path) -> Value {
+    json!({
+        "toolCallId": "c3", "name": "write_file", "kind": "edit",
+        "locations": [{ "path": path }],
+        "rawInput": { "Path": path, "Content": "x" },
+    })
+}
+
+/// A run that asks leave for each of `calls` in turn.
+fn asks_leave_for(calls: Vec<(Value, bool)>) -> Part {
+    part(move |mut stage| async move {
+        let (prompt, _) = antigravity_opens(&mut stage).await;
+        for (call, expected) in calls {
+            assert_eq!(
+                leave_for(&mut stage, call.clone()).await,
+                expected,
+                "{call}"
+            );
+        }
+        antigravity_ends(&mut stage, &prompt, "Done.").await;
+    })
+}
+
+#[tokio::test]
+async fn what_antigravity_does_itself_is_put_to_the_person_as_the_session_s_tool_would_be() {
+    let mut session = Session::new(Program::Antigravity).await;
+    session.answers = vec![
+        ApprovalDecisionValue::Approved,
+        ApprovalDecisionValue::Rejected,
+    ];
+    let workspace = session.workspace();
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [asks_leave_for(vec![
+                (command("make"), true),
+                (writing(&workspace.join("notes.md")), false),
+                // None of these is the person's to be asked about.
+                (reading(&workspace.join("notes.md")), true),
+                (writing(&workspace.join(".git/config")), false),
+                (reading(Path::new("/etc/passwd")), false),
+                (
+                    json!({ "toolCallId": "c4", "name": "browse", "kind": "fetch" }),
+                    false,
+                ),
+            ])],
+        )
+        .await;
+    assert_eq!(ran.reply(), "Done.");
+    assert_eq!(ran.questions(), ["shell", "file_write"]);
+    let actions = session.actions().await;
+    assert_eq!(actions.len(), 6);
+    let mut allowed: Vec<_> = actions
+        .iter()
+        .filter(|action| action["allowed"] == true)
+        .map(|action| action["reviewed_as"]["tool"].as_str().unwrap())
+        .collect();
+    allowed.sort_unstable();
+    assert_eq!(allowed, ["file_read", "shell"]);
+}
+
+#[tokio::test]
+async fn leave_the_session_lost_while_the_person_thought_is_not_given() {
+    let mut session = Session::new(Program::Antigravity).await;
+    session.answers = vec![ApprovalDecisionValue::Approved];
+    session.withdraws_at_an_open_question = true;
+    let notes = session.workspace().join("notes.md");
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [asks_leave_for(vec![(writing(&notes), false)])],
+        )
+        .await;
+    assert_eq!(ran.questions(), ["file_write"]);
+    assert_eq!(
+        session.actions().await[0]["reason"],
+        "it changes a place the session may only read"
+    );
+}
+
+/// The program's sandbox goes on opening what the session has lost, so a
+/// command that sandbox was to hold is no longer held by it.
+#[tokio::test]
+async fn a_command_is_not_let_run_in_a_sandbox_that_opens_more_than_the_session_has_left() {
+    let mut session = Session::new(Program::Antigravity).await;
+    std::fs::remove_dir(session.workspace().join(".git")).unwrap();
+    session.answers = vec![ApprovalDecisionValue::Approved];
+    for withdraws in [false, true] {
+        session.withdraws_at_an_open_question = withdraws;
+        let ran = session
+            .run(
+                vec![user("Go.")],
+                "Go.",
+                [asks_leave_for(vec![(command("make"), !withdraws)])],
+            )
+            .await;
+        assert_eq!(ran.questions(), ["shell"]);
+    }
+    let actions = session.actions().await;
+    assert_eq!(
+        actions[1]["reason"],
+        "what the session may reach narrowed while it was reviewed"
+    );
+}
+
+/// The program works on this machine, so it is let do nothing itself for a
+/// session whose commands and files are on another.
+#[tokio::test]
+async fn antigravity_does_nothing_itself_for_a_session_on_another_machine() {
+    let mut session = Session::new(Program::Antigravity).await;
+    session.here = false;
+    let workspace = session.workspace();
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(move |mut stage: Stage| async move {
+                let directory = stage.launch.directory.clone().unwrap();
+                assert_ne!(directory, workspace);
+                assert!(!stage.launch.args.iter().any(|arg| arg == "--add-dir"));
+                let (prompt, _) = antigravity_opens(&mut stage).await;
+                assert!(!leave_for(&mut stage, command("ls")).await);
+                assert!(!leave_for(&mut stage, reading(&directory.join("a"))).await);
+                antigravity_ends(&mut stage, &prompt, "Done.").await;
+            })],
+        )
+        .await;
+    assert_eq!(ran.reply(), "Done.");
+    assert!(ran.questions().is_empty());
+}
+
+#[tokio::test]
+async fn a_stop_while_a_question_is_open_ends_the_program_unanswered() {
+    let mut session = Session::new(Program::Antigravity).await;
+    session.stops_at_an_open_question = true;
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(|mut stage: Stage| async move {
+                antigravity_opens(&mut stage).await;
+                stage
+                    .say(json!({
+                        "jsonrpc": "2.0", "id": "leave", "method": "session/request_permission",
+                        "params": {
+                            "options": [{ "optionId": "yes", "kind": "allow_once" }],
+                            "toolCall": command("make"),
+                        },
+                    }))
+                    .await;
+                assert_eq!(stage.hear().await, None);
+            })],
+        )
+        .await;
+    assert!(matches!(ran.result, Err(AgentError::Cancelled)));
+    let turn = session.storage.db.lock().await.turns[&ran.turn_id].clone();
+    assert_eq!(turn.state, TurnState::Cancelled);
+}
+
+/// The program's conversation notes are its own, and its leave to touch them
+/// is on the record beside every other.
+#[tokio::test]
+async fn antigravity_keeps_its_own_notes_and_the_record_says_it_was_let() {
+    let session = Session::new(Program::Antigravity).await;
+    let notes = session
+        .folder
+        .path()
+        .join("home/.gemini/antigravity-cli/brain/conversation-1/plan.md");
+    std::fs::create_dir_all(notes.parent().unwrap()).unwrap();
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [asks_leave_for(vec![(writing(&notes), true)])],
+        )
+        .await;
+    assert!(ran.questions().is_empty());
+    let actions = session.actions().await;
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["allowed"], true);
+}
+
+/// Nothing the person could answer would reach a program that has gone.
+#[tokio::test]
+async fn a_program_that_ends_while_a_question_is_open_ends_the_turn() {
+    let session = Session::new(Program::Antigravity).await;
+    let storage = Arc::clone(&session.storage);
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(move |mut stage: Stage| async move {
+                antigravity_opens(&mut stage).await;
+                stage
+                    .say(json!({
+                        "jsonrpc": "2.0", "method": "session/update", "params": { "update": {
+                            "sessionUpdate": "usage_update",
+                            "_meta": { "antigravity": { "turnUsage": {
+                                "inputTokens": 40, "outputTokens": 7,
+                            }}},
+                        }},
+                    }))
+                    .await;
+                stage
+                    .say(json!({
+                        "jsonrpc": "2.0", "id": "leave", "method": "session/request_permission",
+                        "params": {
+                            "options": [{ "optionId": "yes", "kind": "allow_once" }],
+                            "toolCall": command("make"),
+                        },
+                    }))
+                    .await;
+                while storage.db.lock().await.approvals.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })],
+        )
+        .await;
+    assert_eq!(ran.questions(), ["shell"]);
+    let turn = session.turn(ran.turn_id).await;
+    assert!(matches!(turn.state, TurnState::Failed), "{:?}", turn.state);
+    assert_eq!((turn.input_tokens, turn.output_tokens), (Some(40), Some(7)));
+}
+
+/// What a program was let do it may have done, though it never said so.
+#[tokio::test]
+async fn a_resumed_program_that_fails_once_let_act_is_not_asked_again() {
+    let mut session = Session::new(Program::Antigravity).await;
+    let first = vec![user("One?")];
+    session
+        .run(
+            first.clone(),
+            "One?",
+            [part(|mut stage: Stage| async move {
+                let (prompt, _) = antigravity_opens(&mut stage).await;
+                antigravity_ends(&mut stage, &prompt, "One.").await;
+            })],
+        )
+        .await;
+    session.answers = vec![ApprovalDecisionValue::Approved];
+    let mut second = first;
+    second.extend([assistant("One."), user("Two?")]);
+    let ran = session
+        .run(
+            second,
+            "Two?",
+            [part(|mut stage: Stage| async move {
+                let (_, opening) = antigravity_opens(&mut stage).await;
+                assert_eq!(opening["method"], "session/resume");
+                assert!(leave_for(&mut stage, command("make")).await);
+            })],
+        )
+        .await;
+    assert!(matches!(ran.result, Err(AgentError::ProviderFailed(_))));
+}

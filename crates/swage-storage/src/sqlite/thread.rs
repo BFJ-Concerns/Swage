@@ -6,7 +6,9 @@ use uuid::Uuid;
 
 use swage_core::StorageError;
 
-use crate::model::{InboundAudit, NewThread, Thread, ThreadBranch, ThreadState, TurnState};
+use crate::model::{
+    InboundAudit, NewThread, ProgramConversation, Thread, ThreadBranch, ThreadState, TurnState,
+};
 use crate::sqlite::SqliteStorage;
 use crate::store::ThreadStore;
 
@@ -492,6 +494,50 @@ impl ThreadStore for SqliteStorage {
             conn.execute(
                 "UPDATE threads SET codex_thread_setup_json = ?2, updated_at = ?3 WHERE id = ?1",
                 params![id.to_string(), setup_json, Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_program_conversation(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<ProgramConversation>, StorageError> {
+        let kept: Option<String> = self
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT program_conversation_json FROM threads WHERE id = ?1",
+                    params![id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map(Option::flatten)
+            })
+            .await?;
+        kept.map(|kept| {
+            serde_json::from_str(&kept).map_err(|error| StorageError::Corruption {
+                message: format!("thread {id} keeps no readable program conversation: {error}"),
+            })
+        })
+        .transpose()
+    }
+
+    async fn set_program_conversation(
+        &self,
+        id: Uuid,
+        conversation: Option<&ProgramConversation>,
+    ) -> Result<(), StorageError> {
+        let conversation = conversation
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| StorageError::Serialisation {
+                message: error.to_string(),
+            })?;
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE threads SET program_conversation_json = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id.to_string(), conversation, Utc::now().to_rfc3339()],
             )?;
             Ok(())
         })

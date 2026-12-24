@@ -9,6 +9,7 @@ use swage_protocol::client::settings::ModelDiscoveryQuery;
 use crate::{
     config_change::{ConfigChangeCaller, RouteCaller},
     error::{ApiError, Json, Path},
+    installed_program::program::Program,
     settings::SaveProviderSettings,
     state::AppState,
 };
@@ -51,29 +52,55 @@ pub async fn describe_provider_capabilities(
     )?))
 }
 
-fn ensure_codex_provider(state: &AppState, provider_id: &str) -> Result<(), ApiError> {
+/// What keeps the sign-in of a provider that takes one.
+enum SignInKeeper {
+    /// Codex, which Swage can have start and end a sign-in.
+    Codex,
+    /// A maker's program the person signs in to at a terminal.
+    Program(Program, swage_config::ProviderEndpointConfig),
+}
+
+fn sign_in_keeper(state: &AppState, provider_id: &str) -> Result<SignInKeeper, ApiError> {
     let config = state.active_config();
     let provider = config
         .providers
         .entries
         .get(provider_id)
         .ok_or_else(|| ApiError::not_found_str("provider", provider_id))?;
-    if provider.protocol != swage_config::Protocol::Codex {
-        return Err(ApiError::from(GatewayError::SignInUnsupported(
-            provider_id.to_string(),
-        )));
+    if provider.protocol == swage_config::Protocol::Codex {
+        return Ok(SignInKeeper::Codex);
     }
-    Ok(())
+    match Program::of(&provider.protocol) {
+        Some(program) => Ok(SignInKeeper::Program(program, provider.clone())),
+        None => Err(sign_in_unsupported(provider_id)),
+    }
+}
+
+fn sign_in_unsupported(provider_id: &str) -> ApiError {
+    ApiError::from(GatewayError::SignInUnsupported(provider_id.to_string()))
+}
+
+/// Refuse a provider whose sign-in Swage cannot start or end.
+fn ensure_sign_in_from_here(state: &AppState, provider_id: &str) -> Result<(), ApiError> {
+    match sign_in_keeper(state, provider_id)? {
+        SignInKeeper::Codex => Ok(()),
+        SignInKeeper::Program(..) => Err(sign_in_unsupported(provider_id)),
+    }
 }
 
 pub async fn provider_sign_in_state(
     State(state): State<AppState>,
     Path(provider_id): Path<String>,
 ) -> Result<Json<swage_protocol::client::provider_signin::ProviderSignInState>, ApiError> {
-    ensure_codex_provider(&state, &provider_id)?;
-    Ok(Json(crate::codex::sign_in_state(&state).await.map_err(
-        |error| ApiError::from(GatewayError::ProviderRuntimeUnavailable(error)),
-    )?))
+    let read = match sign_in_keeper(&state, &provider_id)? {
+        SignInKeeper::Codex => crate::codex::sign_in_state(&state).await,
+        SignInKeeper::Program(program, provider) => {
+            crate::installed_program::account::sign_in_state(program, &provider).await
+        }
+    };
+    Ok(Json(read.map_err(|error| {
+        ApiError::from(GatewayError::ProviderRuntimeUnavailable(error))
+    })?))
 }
 
 pub async fn start_provider_sign_in(
@@ -81,7 +108,7 @@ pub async fn start_provider_sign_in(
     Path(provider_id): Path<String>,
     Json(request): Json<swage_protocol::client::provider_signin::StartProviderSignInRequest>,
 ) -> Result<Json<swage_protocol::client::provider_signin::StartProviderSignInResponse>, ApiError> {
-    ensure_codex_provider(&state, &provider_id)?;
+    ensure_sign_in_from_here(&state, &provider_id)?;
     Ok(Json(
         crate::codex::start_sign_in(&state, request)
             .await
@@ -96,7 +123,7 @@ pub async fn provider_sign_out(
     caller: RouteCaller,
     Path(provider_id): Path<String>,
 ) -> Result<Json<swage_protocol::client::provider_signin::ProviderSignInState>, ApiError> {
-    ensure_codex_provider(&state, &provider_id)?;
+    ensure_sign_in_from_here(&state, &provider_id)?;
     let signed_out = crate::codex::sign_out(&state)
         .await
         .map_err(|error| ApiError::from(GatewayError::SignInFailed(error)))?;
@@ -116,4 +143,117 @@ pub async fn provider_sign_out(
     )
     .await?;
     Ok(Json(signed_out))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use swage_config::{Protocol, ProviderEndpointConfig, ResolvedConfig};
+    use swage_protocol::client::provider_signin::{
+        ProviderSignInStatus, StartProviderSignInRequest,
+    };
+
+    /// Stands in for Claude Code, answering what is asked of it between
+    /// turns.
+    const PROGRAM: &str = r#"#!/bin/sh
+case "$*" in
+*"auth status") echo '{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "someone@example.com"}' ;;
+*) read -r asked
+   echo '{"type":"control_response","response":{"response":{"models":[{"value":"opus","displayName":"Opus"}]}}}' ;;
+esac
+"#;
+
+    fn state_with(command: &std::path::Path) -> AppState {
+        let mut config = ResolvedConfig::default();
+        config.providers.entries.insert(
+            "subscription".into(),
+            ProviderEndpointConfig {
+                protocol: Protocol::ClaudeSubscription,
+                command: Some(command.to_str().unwrap().to_owned()),
+                ..Default::default()
+            },
+        );
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        AppState::for_test(
+            storage.clone(),
+            storage,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            config,
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        )
+    }
+
+    /// The program answers for its own sign-in and models, and Swage neither
+    /// starts nor ends a sign-in it does not keep.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_installed_program_answers_for_its_sign_in_and_models() {
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("program");
+        swage_sandbox::fixtures::write_executable(&program, PROGRAM);
+        let state = state_with(&program);
+        let id = || Path("subscription".to_owned());
+
+        let Ok(Json(signed_in)) = provider_sign_in_state(State(state.clone()), id()).await else {
+            panic!("the program says who is signed in");
+        };
+        assert!(matches!(signed_in.status, ProviderSignInStatus::SignedIn));
+        assert_eq!(
+            signed_in.account.unwrap().email.as_deref(),
+            Some("someone@example.com")
+        );
+
+        let listed = crate::settings::discover_models(&state, "subscription".into(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(listed.models.len(), 1);
+        assert_eq!(listed.models[0].id, "opus");
+
+        let Err(started) = start_provider_sign_in(
+            State(state.clone()),
+            id(),
+            Json(StartProviderSignInRequest::default()),
+        )
+        .await
+        else {
+            panic!("the person signs in at a terminal");
+        };
+        assert_eq!(
+            started.into_response().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(
+            provider_sign_out(State(state), RouteCaller::default(), id())
+                .await
+                .is_err()
+        );
+    }
+
+    /// Listing a program's models runs it, so a program a request names and
+    /// no saved provider does is not run.
+    #[tokio::test]
+    async fn a_program_no_saved_provider_names_is_not_run() {
+        let folder = tempfile::tempdir().unwrap();
+        let ran = folder.path().join("ran");
+        let program = folder.path().join("program");
+        swage_sandbox::fixtures::write_executable(
+            &program,
+            &format!("#!/bin/sh\ntouch '{}'\n", ran.display()),
+        );
+        let state = state_with(std::path::Path::new("/saved/program"));
+        let draft = serde_json::from_value(serde_json::json!({
+            "protocol": "claude-subscription", "command": program,
+        }))
+        .unwrap();
+        let refused =
+            crate::settings::discover_models(&state, "subscription".into(), None, Some(draft))
+                .await
+                .unwrap_err();
+        assert!(refused.to_string().contains("save this provider"));
+        assert!(!ran.exists());
+    }
 }

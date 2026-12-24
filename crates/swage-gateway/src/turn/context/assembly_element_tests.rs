@@ -166,6 +166,7 @@ fn named_assembly_elements_include_prompts_skills_memory_and_history() {
         test_environment(),
         vec![],
         swage_tool::registry::OfferedTools::default(),
+        vec![],
         "claude-test-model",
         swage_context::working_norms::WorkingNormsScaffold::Native,
         &[],
@@ -204,6 +205,7 @@ fn elements_built_without_memory_omit_the_memory_element() {
         test_environment(),
         vec![],
         swage_tool::registry::OfferedTools::default(),
+        vec![],
         "claude-test-model",
         swage_context::working_norms::WorkingNormsScaffold::Native,
         &[],
@@ -267,6 +269,7 @@ fn named_assembly_composes_the_memory_element_like_any_other() {
         test_environment(),
         vec![],
         swage_tool::registry::OfferedTools::default(),
+        vec![],
         "claude-test-model",
         swage_context::working_norms::WorkingNormsScaffold::Native,
         &[],
@@ -346,6 +349,7 @@ fn build_assembly_elements_memory_element_contains_provided_content() {
         test_environment(),
         vec![],
         swage_tool::registry::OfferedTools::default(),
+        vec![],
         "claude-test-model",
         swage_context::working_norms::WorkingNormsScaffold::Native,
         &[],
@@ -404,7 +408,7 @@ fn instruction_provenance_counts_configured_files_at_their_own_levels() {
         };
         let config = if extra_global {
             let config = crate::turn::configuration::apply_agent_definition(
-                config,
+                config.clone(),
                 &swage_storage::NewAgentDefinition {
                     light_work: false,
                     id: "test-agent".into(),
@@ -418,6 +422,8 @@ fn instruction_provenance_counts_configured_files_at_their_own_levels() {
                     output_schema: None,
                     output_max_retries: None,
                 },
+                &config,
+                &Default::default(),
             );
             expected.push_str("\n\nAgent file.\n\nTask file.");
             crate::turn::configuration::apply_task_definition(
@@ -432,6 +438,7 @@ fn instruction_provenance_counts_configured_files_at_their_own_levels() {
                     created_at: chrono::Utc::now(),
                     updated_at: chrono::Utc::now(),
                 },
+                &Default::default(),
             )
             .unwrap()
         } else {
@@ -448,6 +455,7 @@ fn instruction_provenance_counts_configured_files_at_their_own_levels() {
             test_environment(),
             vec![],
             swage_tool::registry::OfferedTools::default(),
+            vec![],
             "gpt-test-model",
             swage_context::working_norms::WorkingNormsScaffold::Native,
             &[],
@@ -502,6 +510,7 @@ fn assembly_elements_layer_operator_guidance_after_instructions() {
         test_environment(),
         vec![],
         swage_tool::registry::OfferedTools::default(),
+        vec![],
         "claude-test-model",
         swage_context::working_norms::WorkingNormsScaffold::Native,
         &[],
@@ -783,6 +792,7 @@ mod reference_materials {
             test_environment(),
             vec![],
             swage_tool::registry::OfferedTools::default(),
+            vec![],
             "claude-test-model",
             swage_context::working_norms::WorkingNormsScaffold::Native,
             &[],
@@ -805,6 +815,7 @@ mod reference_materials {
             test_environment(),
             vec![],
             swage_tool::registry::OfferedTools::default(),
+            vec![],
             "claude-test-model",
             swage_context::working_norms::WorkingNormsScaffold::Native,
             &[],
