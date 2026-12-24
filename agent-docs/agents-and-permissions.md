@@ -165,7 +165,7 @@ parameters and body schema and runs nothing.
 
 | Tool | Actions | Changes |
 |---|---|---|
-| `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
+| `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic. `set_default` and `clear_default` choose the starting agent, as `topic`'s `set_default_agent` does, and are reviewed as it is (`CallEffect::Admit`). Each action is asked about apart |
 | `model_provider` | `list`; `update`: see [Model settings](#model-settings) | The install's providers and models |
 | `session_effort` (in `session-authoring`, not in the `configuration` bundle) | `read`; `set`: see [The session's effort](#the-sessions-effort) | The calling session's chosen effort only |
 | `settings` | Route-made (`tool/resource/settings.rs`): `get_settings`, `change_settings`, `discover_provider_models`, `describe_provider_capabilities`, `get_restart_status`, `restart_gateway` | The install's Settings document. See [Settings from an agent](#settings-from-an-agent) |
@@ -234,7 +234,10 @@ effort chosen for it.
 `change_settings` takes `{"change": {…}}`, a JSON merge patch over the
 document `get_settings` returns: a named setting takes its value, an object
 merges, a list replaces the list, and `null` removes an entry or clears a
-setting. What the patch leaves out keeps its value. A `default_model` moves
+setting. A setting that is one of several choices takes the choice the patch
+names and keeps nothing of the other (`settings_change::lay_over`), so
+`compaction_threshold` moves between `tokens` and `messages`. What the patch
+leaves out keeps its value. A `default_model` moves
 `default_provider` to the provider that serves it. A change is refused whole
 where it names something the document has no place for, a value the reading
 only reports, or `null` for an entry that is not there

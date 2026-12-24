@@ -183,7 +183,7 @@ out](#tools-a-wildcard-leaves-out).
 
 | Tool | What it reads or changes |
 |---|---|
-| `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic. |
+| `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic, and choose the agent new conversations there start as, which a session that reviews actions asks you about first, as with `topic`. |
 | `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. Attaching, trusting or relinking a folder, and choosing the starting agent, widen what later sessions can reach, and listing the machine's folders reads outside the session's own, so a session that reviews actions asks you before any of these, even in a sandboxed turn. An agent cannot delete the topic its own conversation is in. |
 | `security_settings` | The installation or topic security settings, including the preset for new sessions. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. It reads the permission preset of the session it runs in and cannot change it. The gateway token check is installation-wide. |
@@ -327,7 +327,7 @@ on.
 
 `remembered_answer` lists the answers the installation remembers, as Settings
 → Security shows them, and forgets one, so that what it allowed is asked about
-again. A forgotten answer is recorded as forgotten by you or by the agent, in
+again, unless a wider answer still allows it. A forgotten answer is recorded as forgotten by you or by the agent, in
 the conversation it worked in.
 
 `recovery_export` captures a recovery export and lists those captured, as
