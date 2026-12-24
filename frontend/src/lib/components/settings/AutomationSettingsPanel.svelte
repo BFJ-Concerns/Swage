@@ -14,17 +14,24 @@
   import type { SettingsResponse } from "../../types";
   // bundlesDraft is Tool bundles text that does not parse: the page holds it
   // so its save state counts it, and the editor shows it until it parses.
-  interface Props { refusals?: Partial<Record<RefusedField, string>>; settings: SettingsResponse; bundlesDraft?: string | null; onNavigate?: (path: string) => void; }
-  let { refusals = {}, settings = $bindable(), bundlesDraft = $bindable(null), onNavigate }: Props = $props();
+  // savedSearch is the web search the gateway holds, apart from the draft.
+  interface Props { refusals?: Partial<Record<RefusedField, string>>; settings: SettingsResponse; savedSearch?: SettingsResponse["tools"]["search"]; bundlesDraft?: string | null; onNavigate?: (path: string) => void; }
+  let { refusals = {}, settings = $bindable(), savedSearch = null, bundlesDraft = $bindable(null), onNavigate }: Props = $props();
   const BUNDLES_SHAPE_MESSAGE = "Tool bundles must be a JSON object of string arrays.";
   const id = $props.id();
   const bundlesError = $derived(bundlesDraft == null ? null : describeBundlesError(bundlesDraft));
   function changed(): void { settings = { ...settings }; }
 
+  // An address an agent set, still saved as the agent left it.
+  const agentSetSearchAddress = $derived(
+    !!savedSearch && savedSearch.base_url === settings.tools.search?.base_url
+      && (settings.agent_set_addresses ?? []).includes("tools.search.base_url"),
+  );
+
+  // Trusts the address the gateway holds and calls, and saves no draft.
   async function trustSearchAddress(): Promise<void> {
-    const search = settings.tools.search;
-    if (!search) return;
-    const answer = await trustServiceAddress({ tools: { search: { provider_type: search.provider_type, base_url: search.base_url } } });
+    if (!savedSearch) return;
+    const answer = await trustServiceAddress({ tools: { search: { base_url: savedSearch.base_url } } });
     settings.agent_set_addresses = answer.agent_set_addresses ?? [];
   }
   // A kind of question with a timer of its own keeps it when the timer for
@@ -102,7 +109,7 @@
         </select></label>
         <label class="under">{settingsLabels["tools.search.base_url"]}<input type="url" class="input mono" aria-label="Search base URL" bind:value={settings.tools.search.base_url} oninput={changed} autocomplete="off" placeholder="https://search.example.org" required/></label>
         <small class="setting-note">Search is saved once the address is filled in. Other settings save as usual.</small>
-        {#if (settings.agent_set_addresses ?? []).includes("tools.search.base_url")}<AgentSetAddressNote ontrust={trustSearchAddress} />{/if}
+        {#if agentSetSearchAddress}<AgentSetAddressNote ontrust={trustSearchAddress} />{/if}
       {/if}
     </div>
   </div>
