@@ -266,7 +266,10 @@ mod tests {
 
         assert_eq!(
             named(&config(&[&root.join("linked/engine.sock")])),
-            [root.join("linked/engine.sock"), root.join("real/engine.sock")]
+            [
+                root.join("linked/engine.sock"),
+                root.join("real/engine.sock")
+            ]
         );
         assert_eq!(
             named(&config(&[&root.join("linked/../real/engine.sock")])),
@@ -295,7 +298,10 @@ mod tests {
             [engine.clone(), root.join("db.sock")]
         );
         assert!(refuses_socket(&config(&[]), &engine));
-        assert!(!refuses_socket(&config(&[&root.join("link.sock")]), &engine));
+        assert!(!refuses_socket(
+            &config(&[&root.join("link.sock")]),
+            &engine
+        ));
         assert!(!refuses_socket(&config(&[&root]), &engine));
     }
 

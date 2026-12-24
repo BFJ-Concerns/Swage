@@ -69,17 +69,16 @@ pub(crate) async fn explain(
         .into_iter()
         .filter(|socket| swage_sandbox::refuses_socket(policy, socket))
         .collect();
-    let ports: Vec<_> =
-        if policy.host_network && swage_sandbox::KernelRefusals::here().tcp_ports {
-            policy
-                .refused_ports
-                .iter()
-                .copied()
-                .filter(|port| account.names_port(*port))
-                .collect()
-        } else {
-            Vec::new()
-        };
+    let ports: Vec<_> = if policy.host_network && swage_sandbox::KernelRefusals::here().tcp_ports {
+        policy
+            .refused_ports
+            .iter()
+            .copied()
+            .filter(|port| account.names_port(*port))
+            .collect()
+    } else {
+        Vec::new()
+    };
     if let Some(refusals) = in_words(&sockets, &ports)
         && let Some(result) = result.as_object_mut()
     {
@@ -175,11 +174,8 @@ mod tests {
 
     #[test]
     fn a_port_is_named_by_an_address_or_beside_a_refusal() {
-        let named = |command: &str, output: &str| {
-            account(command, output, false)
-                .unwrap()
-                .names_port(3000)
-        };
+        let named =
+            |command: &str, output: &str| account(command, output, false).unwrap().names_port(3000);
         assert!(named("curl -s http://localhost:3000/api/health", ""));
         assert!(named(
             "python3 probe.py",

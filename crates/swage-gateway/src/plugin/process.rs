@@ -105,9 +105,12 @@ impl ProcessLauncher for GatewayProcessLauncher {
             }
             ProcessPlacement::Fallback(placement) => {
                 let mut config = with_install(&placement.config);
-                config
-                    .reachable_sockets
-                    .extend([Some(socket), egress].into_iter().flatten().map(Path::to_path_buf));
+                config.reachable_sockets.extend(
+                    [Some(socket), egress]
+                        .into_iter()
+                        .flatten()
+                        .map(Path::to_path_buf),
+                );
                 let mut command =
                     swage_sandbox::governed_command(&config, &spec.command, &spec.args)
                         .map_err(|error| PluginError::Process(error.to_string()))?;
@@ -351,9 +354,10 @@ mod tests {
         assert_eq!(program_of(&plain), "/data/plugins/driver/1/driver");
         assert_eq!(args_of(&plain), vec!["--serve"]);
 
-        let fallback = GatewayProcessLauncher::new(Arc::new(ProcessPlacement::fallback(config(), None)))
-            .command(&spec(), socket, None)
-            .unwrap();
+        let fallback =
+            GatewayProcessLauncher::new(Arc::new(ProcessPlacement::fallback(config(), None)))
+                .command(&spec(), socket, None)
+                .unwrap();
         let governor = swage_sandbox::resolve_agent_binary().unwrap();
         assert_eq!(program_of(&fallback), governor.as_os_str());
         assert_eq!(

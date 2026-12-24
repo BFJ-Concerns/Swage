@@ -2455,7 +2455,9 @@ pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, 
             ))
         })?;
     if state.shutdown_signal.is_cancelled() {
-        return Err(ApiError::conflict("the gateway is already stopping".to_owned()));
+        return Err(ApiError::conflict(
+            "the gateway is already stopping".to_owned(),
+        ));
     }
     let answer = restart_status(state);
     state.end_run("the gateway is restarting".to_owned(), true);

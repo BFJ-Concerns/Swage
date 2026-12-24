@@ -133,7 +133,10 @@ fn settings(
             .display()
             .to_string(),
         restart_required: problem.is_none() && saved != in_force(state),
-        saved: saved.iter().map(|placed| described(state, placed)).collect(),
+        saved: saved
+            .iter()
+            .map(|placed| described(state, placed))
+            .collect(),
         problem,
         offered: state
             .plugins
