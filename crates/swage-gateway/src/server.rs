@@ -160,6 +160,11 @@ pub fn build_router(state: AppState) -> Router {
             std::sync::Arc::clone(&state.page_token),
             crate::same_origin::same_origin_middleware,
         ))
+        // Refuse what a browser asks for ahead of a click, by whichever
+        // route (crate::fetched_ahead).
+        .layer(middleware::from_fn(
+            crate::fetched_ahead::refuse_fetched_ahead,
+        ))
         // Emit a tracing span for every inbound request.
         .layer(TraceLayer::new_for_http())
         // Assign a UUID request_id to each request; the ID is inherited by all

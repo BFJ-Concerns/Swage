@@ -101,6 +101,10 @@ it compares the host and port in `Origin` with `Host` or
 `X-Forwarded-Host`. A request that fails the check receives a 403. No route
 changes anything under the methods it leaves out.
 
+A request a browser makes ahead of a click, which it marks with
+`Sec-Purpose: prefetch`, receives a 403 on any binding. The page loads as usual
+when it is opened.
+
 A proxy must pass `Origin`, `Sec-Fetch-Site`, the socket's `page_token`
 query and the `x-swage-page-request` header through unchanged. If the proxy
 connects to Swage over loopback, or runs on the machine of a gateway bound to
