@@ -3,7 +3,7 @@
 //! (`/api/settings/restart`) and its shutdown (`/api/shutdown`), with the
 //! check that a shutdown request came from this machine.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use axum::{
     extract::{ConnectInfo, Extension, State},
@@ -74,7 +74,10 @@ pub async fn shutdown(
     // leave a stale allow-list. Same-process calls without ConnectInfo retain
     // the router's existing test behaviour.
     if let Some(Extension(ConnectInfo(addr))) = connect_info
-        && !shutdown_peer_is_local(addr.ip(), local_interface_addresses)
+        && !swage_provider::own_addresses::is_held(addr.ip()).unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot check a shutdown request's address against this machine's own");
+            false
+        })
     {
         return ApiError::forbidden("shutdown is only accessible from this machine")
             .into_response();
@@ -101,80 +104,6 @@ pub async fn shutdown(
         })),
     )
         .into_response()
-}
-
-/// Both the peer and interface addresses use their canonical IP form so a
-/// dual-stack listener applies the same rule as an IPv4 listener.
-fn shutdown_peer_is_local(
-    peer: IpAddr,
-    read_addresses: impl FnOnce() -> std::io::Result<Vec<IpAddr>>,
-) -> bool {
-    let peer = peer.to_canonical();
-    if peer.is_loopback() {
-        return true;
-    }
-    match read_addresses() {
-        Ok(addresses) => addresses
-            .into_iter()
-            .any(|address| address.to_canonical() == peer),
-        Err(error) => {
-            tracing::warn!(%error, "Cannot verify shutdown peer against local interfaces");
-            false
-        }
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn local_interface_addresses() -> std::io::Result<Vec<IpAddr>> {
-    struct Interfaces(*mut libc::ifaddrs);
-    impl Drop for Interfaces {
-        fn drop(&mut self) {
-            // SAFETY: this list was returned by getifaddrs and is freed once.
-            unsafe { libc::freeifaddrs(self.0) };
-        }
-    }
-
-    let mut head = std::ptr::null_mut();
-    // SAFETY: head points to writable storage for getifaddrs' list pointer.
-    if unsafe { libc::getifaddrs(&raw mut head) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let interfaces = Interfaces(head);
-    let mut cursor = interfaces.0;
-    let mut addresses = Vec::new();
-    // SAFETY: getifaddrs returned this linked list. The guard keeps it alive
-    // throughout traversal; each address cast is checked against sa_family.
-    unsafe {
-        while let Some(entry) = cursor.as_ref() {
-            if !entry.ifa_addr.is_null() {
-                match (*entry.ifa_addr).sa_family as i32 {
-                    libc::AF_INET => {
-                        let address = &*entry.ifa_addr.cast::<libc::sockaddr_in>();
-                        addresses.push(IpAddr::V4(std::net::Ipv4Addr::from(
-                            address.sin_addr.s_addr.to_ne_bytes(),
-                        )));
-                    }
-                    libc::AF_INET6 => {
-                        let address = &*entry.ifa_addr.cast::<libc::sockaddr_in6>();
-                        addresses.push(IpAddr::V6(std::net::Ipv6Addr::from(
-                            address.sin6_addr.s6_addr,
-                        )));
-                    }
-                    _ => {}
-                }
-            }
-            cursor = entry.ifa_next;
-        }
-    }
-    Ok(addresses)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn local_interface_addresses() -> std::io::Result<Vec<IpAddr>> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "local interface enumeration is unavailable",
-    ))
 }
 
 #[cfg(test)]

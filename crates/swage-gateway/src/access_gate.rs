@@ -125,7 +125,8 @@ impl AccessGate {
     }
 
     /// Whether `peer` is the gateway's own machine: loopback, or, for a
-    /// gateway bound to one address, any address the machine holds now. The
+    /// gateway bound to one address, any address one of the machine's
+    /// interfaces holds now; where they cannot be read, loopback alone. The
     /// peer is not always the bound address: a rule that rewrites the source
     /// of what leaves a network, as Docker adds for each bridge, applies to a
     /// connection from a bridge's address to itself, and the gateway sees it
@@ -140,7 +141,10 @@ impl AccessGate {
         let peer = peer.to_canonical();
         peer.is_loopback()
             || (self.bound_to_one_address
-                && swage_provider::endpoint_reach::is_this_machines_address(peer))
+                && swage_provider::own_addresses::is_held(peer).unwrap_or_else(|error| {
+                    tracing::warn!(%error, %peer, "cannot read this machine's interfaces; the peer is taken as another machine");
+                    false
+                }))
     }
 
     /// Whether the binding reaches beyond loopback at all.
@@ -504,7 +508,7 @@ mod tests {
 
     /// An address of this machine's that is not loopback, where it has one.
     fn own_network_address() -> Option<IpAddr> {
-        crate::handlers::gateway::local_interface_addresses()
+        swage_provider::own_addresses::interface_addresses()
             .unwrap()
             .into_iter()
             .find(|address| address.is_ipv4() && !address.is_loopback())

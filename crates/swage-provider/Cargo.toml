@@ -23,6 +23,7 @@ tower-layer = { workspace = true }
 tower-service = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
+libc = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }

@@ -1023,7 +1023,7 @@ mod tests {
     async fn a_gateway_bound_to_one_network_address_pairs_from_its_own_machine() {
         use std::net::SocketAddr;
 
-        let addresses: Vec<_> = crate::handlers::gateway::local_interface_addresses()
+        let addresses: Vec<_> = swage_provider::own_addresses::interface_addresses()
             .unwrap()
             .into_iter()
             .filter(|address| address.is_ipv4() && !address.is_loopback())

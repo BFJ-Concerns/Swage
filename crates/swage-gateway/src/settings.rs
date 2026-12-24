@@ -3222,7 +3222,7 @@ mod tests {
     async fn model_discovery_follows_the_plaintext_credential_policy() {
         use swage_storage::store::AuditStore;
 
-        let Some(address) = crate::handlers::gateway::local_interface_addresses()
+        let Some(address) = swage_provider::own_addresses::interface_addresses()
             .ok()
             .and_then(|addresses| {
                 addresses.into_iter().find(
