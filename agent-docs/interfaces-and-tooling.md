@@ -1268,7 +1268,7 @@ The request fields (`CreateSecretRequest` in `secret.rs`):
 |---|---|---|
 | `name` | Yes | Human-readable label |
 | `material_kind` | Yes | What the secret is — `"provider_key"` for provider credentials |
-| `owner_kind` | Yes | Who owns it — `"operator"`, `"harness"`, etc. |
+| `owner_kind` | Yes | Who owns it — `"operator"`, `"harness"`, etc. `"agent"` is the gateway's mark on a secret an agent stored, and is refused from anyone else with `validation_error` |
 | `backend_kind` | Yes | `"file"`, `"env"`, or `"managed"` |
 | `scope_kind` | Yes | Scope category — `"provider"`, `"plugin"`, `"site"`, `"global"`, etc. |
 | `scope_id` | For `site` | Scope within the category. For `site`, the site's address alone (`https://example.org`), stored as its origin; anything else is refused with `validation_error` |
@@ -1305,7 +1305,15 @@ API key inline in `value`:
 
 Replace the placeholder. The response's `reference` is used verbatim for
 `api_key_secret_ref`. Create echoes the submitted value in `revealed_value`;
-keep that response out of logs and reports.
+keep that response out of logs and reports. An agent's call is answered
+without it.
+
+`POST /api/secrets/{id}/rotate` (`RotateSecretRequest`: `value?`,
+`external_reference?`, `metadata?`) holds the secret to what creation
+checks (`validate_backing` in `secret.rs`) and changes nothing where it
+refuses. A `managed` secret needs a `value` that suits its `material_kind`;
+an `env` or `file` secret refuses a `value`, and keeps the
+`external_reference` and `metadata` the request leaves out.
 
 `POST /api/secrets/generate` (`GenerateSecretRequest`: `name`,
 `material_kind`, `owner_kind`, `scope_kind`, `scope_id?`, `length?`,
@@ -1335,6 +1343,10 @@ call before anyone is asked where the secret's scope does not cover it:
 | `scope_kind` `global` | Any |
 | Any other `scope_kind` | None |
 | `material_kind` in `KINDS_SWAGE_PRESENTS` (`provider_key`, `channel_token`, `device_credential`, `shared_token`, `plugin_secret`, `oauth_access_token`, `oauth_refresh_token`), at any scope | None |
+
+Settings → Security → Website passwords (`WebsitePasswords.svelte`) lists
+the secrets at the `site` scope and stores a `password` at it, giving the
+origin of whatever address is typed as `scope_id`.
 
 An origin is scheme, host and port. A call names one secret at most. A tool
 that names no destination has no reference resolved. A reviewed call is
@@ -1851,9 +1863,13 @@ Get the conversation ID from `GET /api/conversations` or the response to
 `POST /api/conversations`. Open a WebSocket at
 `ws://<gateway>/api/conversations/<id>/ws` (use `wss://` over TLS). The
 socket is a view of the conversation, and the gateway admits one view per
-conversation at a time. A second socket receives an `error` event with code
-`already_connected`, then closes. It may dial again, and is admitted once
-the holding view has closed its socket or fallen silent. When pairing is
+conversation at a time. A second socket has the gateway ask the holding view
+for a sign that it is there, with a `heartbeat` sent at once, and waits for
+its first frame. Once the holder answers, the second socket receives an
+`error` event with code `already_connected`, then closes. It may dial again.
+If the holder closes its socket or falls silent instead, the second socket
+is admitted at that moment and its first frame is `attached`. Send nothing
+you mean the gateway to act on before `attached`. When pairing is
 required, send the gateway token in the upgrade's `Authorization: Bearer <token>`
 header and on the HTTP request. See [Access gate beyond loopback](#access-gate-beyond-loopback)
 for other token carriers. The frames and their order are the contract in

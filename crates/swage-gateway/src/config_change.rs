@@ -85,6 +85,15 @@ impl<'a> ConfigChangeCaller<'a> {
         (self.source, self.session_id)
     }
 
+    /// Who a store that changes a secret or a grant is told made the change.
+    pub(crate) fn secret_change_maker(&self) -> swage_storage::model::SecretChangeMaker<'a> {
+        swage_storage::model::SecretChangeMaker {
+            source: self.source,
+            session_id: self.session_id,
+            by_agent: self.made_by_an_agent(),
+        }
+    }
+
     /// Whether an agent made the change: only an agent's tool makes one
     /// inside a conversation, and only such a change carries its session.
     pub(crate) fn made_by_an_agent(&self) -> bool {

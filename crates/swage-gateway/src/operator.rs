@@ -116,7 +116,7 @@ async fn list_operator_sessions(
         .into_iter()
         .map(|topic| (topic.id, topic))
         .collect();
-    let active_connections = state.active_connections.lock().await.clone();
+    let active_connections = state.view_holds.sessions();
     let activities = state
         .storage
         .list_recent_sessions(SessionListing {

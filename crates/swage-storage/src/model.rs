@@ -663,6 +663,36 @@ pub struct SecretRecord {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
+/// The owner of a secret whose value is an agent's: an agent gave it, or had
+/// it generated and it was shown to no one. It is the only kind an agent may
+/// grant to a plugin.
+pub const AGENT_OWNER: &str = "agent";
+
+/// The owner a secret of [`AGENT_OWNER`]'s has once anyone other than an
+/// agent gives it a value.
+pub const PERSON_OWNER: &str = "operator";
+
+/// Who a change to a secret or a grant is recorded as made by.
+#[derive(Debug, Clone, Copy)]
+pub struct SecretChangeMaker<'a> {
+    /// The surface the change came through.
+    pub source: &'a str,
+    /// The session that made it, where one did.
+    pub session_id: Option<Uuid>,
+    /// Whether an agent made it, which decides what it may do and whose the
+    /// secret is afterwards.
+    pub by_agent: bool,
+}
+
+/// What a rotation leaves a secret with.
+#[derive(Debug, Clone)]
+pub struct SecretRotation {
+    /// The new value; the stored one is kept where there is none.
+    pub value: Option<String>,
+    pub external_reference: Option<String>,
+    pub metadata: serde_json::Value,
+}
+
 /// Input for creating a new secret record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewSecretRecord {
@@ -2231,6 +2261,8 @@ pub enum PluginSecretGrantChange {
     Applied,
     StaleRevision,
     UnavailableSecret,
+    /// An agent named a secret that is not an agent's.
+    NotAnAgentsSecret,
 }
 
 /// The values a person saved for one of a plugin's settings sections, and

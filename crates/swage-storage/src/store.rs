@@ -23,14 +23,14 @@ use crate::model::{
     PluginRevisionRecord, PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange,
     PluginSettingsRecord, ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText,
     QueuedInputAdmission, QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun,
-    ScheduleRunUpdate, SecretRecord, Session, SessionActivity, SessionDispatchBounds,
-    SessionListing, SessionRuntime, SessionVariable, SkillSwitchRecord, SourceCapture,
-    SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
-    TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,
-    TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule,
-    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
-    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
-    WorkflowScriptVersion, WorkspaceAttachment,
+    ScheduleRunUpdate, SecretChangeMaker, SecretRecord, SecretRotation, Session, SessionActivity,
+    SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable, SkillSwitchRecord,
+    SourceCapture, SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation,
+    SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
+    TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState,
+    UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord,
+    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
+    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };
 use crate::model::{NewQueuedTurnInput, PromptCacheObservation, QueuedTurnInput};
 
@@ -701,15 +701,20 @@ pub trait SecretStore: AuditStore + Send + Sync {
     async fn create_secret(&self, secret: NewSecretRecord) -> Result<SecretRecord, StorageError>;
     async fn list_secrets(&self) -> Result<Vec<SecretRecord>, StorageError>;
     async fn get_secret(&self, id: Uuid) -> Result<Option<SecretRecord>, StorageError>;
-    /// Replace a secret's value, where it is read from and its metadata, and
-    /// record `owner_kind` as its owner, in one write.
-    async fn update_secret_value(
+    /// Replace a secret's value, where it is read from and its metadata.
+    ///
+    /// A value anyone but an agent gives an [`AGENT_OWNER`] secret makes it
+    /// [`PERSON_OWNER`]'s, and the same transaction takes back every grant an
+    /// agent made of it and records each, so no plugin an agent chose reads
+    /// the new value.
+    ///
+    /// [`AGENT_OWNER`]: crate::model::AGENT_OWNER
+    /// [`PERSON_OWNER`]: crate::model::PERSON_OWNER
+    async fn rotate_secret(
         &self,
         id: Uuid,
-        value: Option<String>,
-        external_reference: Option<String>,
-        metadata: serde_json::Value,
-        owner_kind: &str,
+        rotation: SecretRotation,
+        maker: SecretChangeMaker<'_>,
     ) -> Result<SecretRecord, StorageError>;
     async fn revoke_secret(&self, id: Uuid) -> Result<SecretRecord, StorageError>;
     async fn restore_secret(&self, id: Uuid) -> Result<SecretRecord, StorageError>;
@@ -1589,13 +1594,14 @@ pub trait PluginStore: Send + Sync {
     async fn list_plugin_secret_grants(&self) -> Result<Vec<PluginSecretGrant>, StorageError>;
 
     /// Change the grant and record its old and new IDs in one transaction,
-    /// with the surface (`source`) and the session that changed it.
+    /// with who changed it. An agent's grant is refused unless the secret is
+    /// a managed one of an agent's as the grant is written. A person's grant
+    /// of what an agent had granted makes the grant the person's.
     async fn set_plugin_secret_grant(
         &self,
         declaration: &PluginSecretDeclaration,
         secret_id: Option<Uuid>,
-        source: &str,
-        session_id: Option<Uuid>,
+        maker: SecretChangeMaker<'_>,
     ) -> Result<PluginSecretGrantChange, StorageError>;
 
     /// Find the reference only while this revision and grant can serve it.
@@ -3250,13 +3256,11 @@ mod tests {
         async fn get_secret(&self, _: Uuid) -> Result<Option<SecretRecord>, StorageError> {
             unimplemented!()
         }
-        async fn update_secret_value(
+        async fn rotate_secret(
             &self,
             _: Uuid,
-            _: Option<String>,
-            _: Option<String>,
-            _: serde_json::Value,
-            _: &str,
+            _: SecretRotation,
+            _: SecretChangeMaker<'_>,
         ) -> Result<SecretRecord, StorageError> {
             unimplemented!()
         }
@@ -3990,8 +3994,7 @@ mod tests {
             &self,
             _: &PluginSecretDeclaration,
             _: Option<Uuid>,
-            _: &str,
-            _: Option<Uuid>,
+            _: SecretChangeMaker<'_>,
         ) -> Result<PluginSecretGrantChange, StorageError> {
             Err(StorageError::QueryFailed(
                 "plugin secret grants require SQLite".into(),
@@ -4824,12 +4827,18 @@ mod tests {
             }));
             std::mem::drop(t.list_secrets());
             std::mem::drop(t.get_secret(id));
-            std::mem::drop(t.update_secret_value(
+            std::mem::drop(t.rotate_secret(
                 id,
-                Some("rotated".into()),
-                None,
-                serde_json::json!({}),
-                "operator",
+                SecretRotation {
+                    value: Some("rotated".into()),
+                    external_reference: None,
+                    metadata: serde_json::json!({}),
+                },
+                SecretChangeMaker {
+                    source: "operator_http",
+                    session_id: None,
+                    by_agent: false,
+                },
             ));
             std::mem::drop(t.revoke_secret(id));
             std::mem::drop(t.restore_secret(id));

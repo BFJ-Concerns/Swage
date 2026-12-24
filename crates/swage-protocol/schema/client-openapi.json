@@ -19131,7 +19131,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Generate a managed secret and reveal its value once."
+        "summary": "Generate a managed secret."
       }
     },
     "/api/secrets/{id}": {

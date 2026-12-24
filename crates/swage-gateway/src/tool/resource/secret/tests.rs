@@ -63,6 +63,8 @@ async fn a_secret_an_agent_stores_is_its_own_and_recorded_against_its_session() 
         .await
         .expect("the agent rotates a managed secret by its value");
     assert_eq!(rotated["status"], "active");
+    assert_eq!(rotated["revealed_value"], Value::Null, "{rotated}");
+    assert_eq!(stored["revealed_value"], Value::Null, "{stored}");
 
     let recorded: Vec<_> = changes_by(&state, "secret")
         .await
@@ -177,7 +179,7 @@ async fn a_secret_an_agent_stored_is_the_persons_once_the_person_replaces_its_va
     .await
     .unwrap();
     let kept = state.storage.get_secret(id).await.unwrap().unwrap();
-    assert!(crate::secret::an_agent_may_hand_on(&kept));
+    assert_eq!(kept.owner_kind, AGENT_OWNER);
 
     // The person's value is one no agent was given.
     state
@@ -194,11 +196,10 @@ async fn a_secret_an_agent_stored_is_the_persons_once_the_person_replaces_its_va
         .unwrap();
     let replaced = state.storage.get_secret(id).await.unwrap().unwrap();
     assert_eq!(replaced.owner_kind, crate::secret::PERSON_OWNER);
-    assert!(!crate::secret::an_agent_may_hand_on(&replaced));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_generated_value_is_masked_before_the_agent_reads_the_answer() {
+async fn no_answer_gives_an_agent_a_generated_value_and_its_records_are_masked() {
     let _key = crate::secret::tests::with_secret_env().await;
     let (state, session_id) = sqlite_state_with_session().await;
     let generated = resource_tool("secret")
@@ -218,11 +219,217 @@ async fn a_generated_value_is_masked_before_the_agent_reads_the_answer() {
         .await
         .expect("generated");
 
-    // The answer is masked by the registered values on its way to the model,
-    // so the value must be registered by the time the tool answers.
-    let mut answer = generated.to_string();
-    let value = generated["revealed_value"].as_str().expect("a value");
-    assert!(answer.contains(value));
-    assert!(state.storage.registered_secret_values().mask(&mut answer));
-    assert!(!answer.contains(value), "{answer}");
+    let id: uuid::Uuid = generated["id"].as_str().unwrap().parse().unwrap();
+    let mut value = state
+        .storage
+        .get_managed_secret_value(id)
+        .await
+        .unwrap()
+        .expect("a value was stored");
+    assert_eq!(generated["revealed_value"], Value::Null);
+    assert!(!generated.to_string().contains(&value), "{generated}");
+    assert!(state.storage.registered_secret_values().mask(&mut value));
+}
+
+/// One stored secret that cannot be read stops the read of every value that
+/// follows a change, and the change's own value is masked all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_value_is_masked_though_another_secret_cannot_be_read() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = sqlite_state_with_session().await;
+    let tool = resource_tool("secret");
+    let context = context(&state, session_id);
+    state
+        .storage
+        .create_secret(swage_storage::NewSecretRecord {
+            id: uuid::Uuid::new_v4(),
+            name: "unreadable".into(),
+            material_kind: "token".into(),
+            owner_kind: "operator".into(),
+            backend_kind: MANAGED_BACKEND.into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            external_reference: None,
+            metadata: json!({}),
+            value: None,
+        })
+        .await
+        .unwrap();
+    assert!(state.secret_manager.known_values().await.is_err());
+
+    let stored = tool
+        .execute(creation(MANAGED_BACKEND, AGENT_OWNER), &context)
+        .await
+        .unwrap();
+    tool.execute(
+        json!({"operation": "rotate_secret", "path": {"id": stored["id"]}, "body": {"value": "a-rotated-value"}}),
+        &context,
+    )
+    .await
+    .unwrap();
+    for value in ["a-value-the-agent-gives", "a-rotated-value"] {
+        let mut text = format!("the value is {value}");
+        assert!(state.storage.registered_secret_values().mask(&mut text));
+        assert!(!text.contains(value), "{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_creation_would_refuse_leaves_the_working_value() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = sqlite_state_with_session().await;
+    let tool = resource_tool("secret");
+    let context = context(&state, session_id);
+    let persons = state
+        .secret_manager
+        .create_secret(CreateSecretRequest {
+            name: "one-time-codes".into(),
+            material_kind: "totp_secret".into(),
+            owner_kind: "operator".into(),
+            backend_kind: MANAGED_BACKEND.into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: Some("ABCDEFGHIJKLMNOP".into()),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
+    for (body, expected) in [
+        (json!({}), "require a value"),
+        (json!({"metadata": {"note": "x"}}), "require a value"),
+        (json!({"value": "  "}), "must not be empty"),
+        (json!({"value": "not base32"}), "base32"),
+    ] {
+        let by_agent = tool
+            .execute(
+                json!({"operation": "rotate_secret", "path": {"id": persons.id}, "body": body}),
+                &context,
+            )
+            .await
+            .expect_err("an agent's rotation is refused");
+        assert!(
+            by_agent.to_string().contains(expected),
+            "{body}: {by_agent}"
+        );
+        let by_person = state
+            .secret_manager
+            .rotate_secret(persons.id, serde_json::from_value(body.clone()).unwrap())
+            .await
+            .expect_err("a person's rotation is refused");
+        assert!(
+            by_person.to_string().contains(expected),
+            "{body}: {by_person}"
+        );
+    }
+    assert_eq!(
+        state
+            .secret_manager
+            .resolve(&persons.reference)
+            .await
+            .unwrap()
+            .value,
+        "ABCDEFGHIJKLMNOP"
+    );
+    assert!(
+        !state
+            .storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.event_kind == "rotated"),
+        "no refused rotation is on record as made"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_is_refused_for_a_secret_read_from_elsewhere() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let (state, _) = sqlite_state_with_session().await;
+    let request: CreateSecretRequest = serde_json::from_value(json!({
+        "name": "from-a-file", "material_kind": "token", "owner_kind": "operator",
+        "backend_kind": FILE_BACKEND, "scope_kind": "global",
+        "external_reference": "/nonexistent/token",
+    }))
+    .unwrap();
+    let secret = state.secret_manager.create_secret(request).await.unwrap();
+    let refused = state
+        .secret_manager
+        .rotate_secret(
+            secret.id,
+            serde_json::from_value(json!({"value": "never-read"})).unwrap(),
+        )
+        .await
+        .expect_err("the value would be stored and never used");
+    assert!(
+        refused.to_string().contains("would change nothing"),
+        "{refused}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_agents_call_makes_a_secret_an_agents() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let (state, _) = sqlite_state_with_session().await;
+    let mut request = creation(MANAGED_BACKEND, AGENT_OWNER)["body"].clone();
+    for owner in ["agent", " agent "] {
+        request["owner_kind"] = json!(owner);
+        let refused = state
+            .secret_manager
+            .create_secret(serde_json::from_value(request.clone()).unwrap())
+            .await
+            .expect_err("a person's request cannot say a secret is an agent's");
+        assert!(refused.to_string().contains("`owner_kind`"), "{refused}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_stores_a_password_for_one_website() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = sqlite_state_with_session().await;
+    let tool = resource_tool("secret");
+    let context = context(&state, session_id);
+    let mut call = creation(MANAGED_BACKEND, AGENT_OWNER);
+    call["body"]["material_kind"] = json!("password");
+    call["body"]["scope_kind"] = json!("site");
+    call["body"]["scope_id"] = json!("https://example.org/login");
+    let refused = tool
+        .execute(call.clone(), &context)
+        .await
+        .expect_err("a page is not a site");
+    assert!(
+        refused.to_string().contains("https://example.org"),
+        "{refused}"
+    );
+
+    call["body"]["scope_id"] = json!("https://Example.org/");
+    let stored = tool.execute(call, &context).await.expect("stored");
+    assert_eq!(stored["scope_id"], "https://example.org");
+    let reference = stored["reference"].as_str().unwrap();
+    state
+        .secret_manager
+        .resolve_for_site(reference, None, "https://example.org")
+        .await
+        .expect("entered on its own site");
+    state
+        .secret_manager
+        .resolve_for_site(reference, None, "https://example.com")
+        .await
+        .expect_err("and on no other");
+
+    let generated = tool
+        .execute(
+            json!({"operation": "generate_secret", "body": {
+                "name": "made-for-a-site", "material_kind": "password", "owner_kind": AGENT_OWNER,
+                "scope_kind": "site", "scope_id": "example.org",
+            }}),
+            &context,
+        )
+        .await
+        .expect_err("a generated secret's site is checked too");
+    assert!(
+        generated.to_string().contains("https://example.org"),
+        "{generated}"
+    );
 }

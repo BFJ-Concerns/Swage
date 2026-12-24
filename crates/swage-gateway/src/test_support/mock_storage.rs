@@ -4226,8 +4226,7 @@ impl PluginStore for MockStorage {
         &self,
         _: &swage_storage::model::PluginSecretDeclaration,
         _: Option<Uuid>,
-        _: &str,
-        _: Option<Uuid>,
+        _: swage_storage::model::SecretChangeMaker<'_>,
     ) -> Result<swage_storage::model::PluginSecretGrantChange, StorageError> {
         Err(StorageError::QueryFailed(
             "plugin secret grants require SQLite".into(),
@@ -5529,16 +5528,15 @@ impl swage_storage::store::SecretStore for MockStorage {
         Ok(self.db.lock().await.secrets.get(&id).cloned())
     }
 
-    async fn update_secret_value(
+    async fn rotate_secret(
         &self,
         id: Uuid,
-        value: Option<String>,
-        external_reference: Option<String>,
-        metadata: serde_json::Value,
-        owner_kind: &str,
+        rotation: swage_storage::model::SecretRotation,
+        maker: swage_storage::model::SecretChangeMaker<'_>,
     ) -> Result<swage_storage::SecretRecord, StorageError> {
         let mut db = self.db.lock().await;
-        if let Some(value) = value {
+        let persons_value = rotation.value.is_some() && !maker.by_agent;
+        if let Some(value) = rotation.value {
             db.managed_secret_values.insert(id, value);
         }
         let record = db
@@ -5548,9 +5546,11 @@ impl swage_storage::store::SecretStore for MockStorage {
                 entity: "secret".into(),
                 id: id.to_string(),
             })?;
-        record.external_reference = external_reference;
-        record.metadata = metadata;
-        owner_kind.clone_into(&mut record.owner_kind);
+        record.external_reference = rotation.external_reference;
+        record.metadata = rotation.metadata;
+        if persons_value && record.owner_kind == swage_storage::model::AGENT_OWNER {
+            record.owner_kind = swage_storage::model::PERSON_OWNER.into();
+        }
         record.updated_at = chrono::Utc::now();
         Ok(record.clone())
     }

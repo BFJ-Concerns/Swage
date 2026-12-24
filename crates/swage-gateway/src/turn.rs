@@ -61,6 +61,7 @@ mod dispatcher_settlement;
 mod entry_points;
 mod history;
 mod inbound_hooks;
+mod missing_workspaces;
 mod operator_guidance;
 pub(crate) mod ownership;
 mod projection;
@@ -1506,6 +1507,26 @@ async fn coordinate_turn(
         serde_json::json!({ "sessionId": session_id, "turnId": prepared_turn_id }),
     ))
     .await;
+
+    // A placed worker works in the directory it was given, whatever becomes
+    // of the topic's folders.
+    if tool_root.source != ToolRootSource::WorkerPlacement {
+        record_failed_turn_on_error(
+            state,
+            session_id,
+            prepared_turn_id,
+            heap_future::build(|| {
+                missing_workspaces::tell_missing_workspaces(
+                    state,
+                    &session,
+                    thread_id,
+                    &workspace_policy.missing,
+                )
+            })
+            .await,
+        )
+        .await?;
+    }
 
     // Step 7: Deliver detached delegations' results still waiting for this
     // thread (turn/detached_delivery.rs).
