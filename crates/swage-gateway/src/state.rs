@@ -476,8 +476,9 @@ pub struct GatewayState {
     /// The placement file the gateway read at startup, held for sandbox mounts.
     pub(crate) provider_call_placement_file: Option<Arc<swage_sandbox::HeldFile>>,
     /// The port this gateway serves, once startup has bound it. Sandboxed
-    /// commands are refused it (turn/sandbox_policy.rs).
-    pub gateway_port: Option<u16>,
+    /// commands are refused it (turn/sandbox_policy.rs), as is the browser an
+    /// agent drives (browser/own_address.rs).
+    pub(crate) gateway_port: Option<u16>,
     /// The turn graph's revisions and the one that serves.
     pub turn_graph: Arc<crate::turn_graph::TurnGraphService>,
     /// Which skills are switched on for the install.
@@ -973,6 +974,13 @@ impl AppState {
         }
     }
 
+    /// The gateway serves `port`: refuse it to all that runs for an agent on
+    /// this machine, since a request from here is taken as the person's.
+    pub fn serve_on_port(&mut self, port: u16) {
+        self.gateway_port = Some(port);
+        self.browser_runtime.gateway_serves(port);
+    }
+
     /// What this machine's sandbox probe found, probing on first read.
     pub fn host_sandbox(&self) -> &crate::host_sandbox::HostSandbox {
         self.host_sandbox_finding
@@ -1044,6 +1052,18 @@ impl AppState {
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    /// The names of the tools installed here, those plugins provide among
+    /// them, which no dispatcher holds until a turn's own is built.
+    pub(crate) fn tool_names(&self) -> std::collections::BTreeSet<String> {
+        self.active_tool_dispatcher()
+            .registry()
+            .list()
+            .into_iter()
+            .map(str::to_owned)
+            .chain(self.plugins.serving_tool_names())
+            .collect()
     }
 
     pub fn replace_runtime(

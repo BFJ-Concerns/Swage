@@ -39,8 +39,9 @@ pub use model::{
     PlaintextCredentialPolicy, PricingConfig, Protocol, ProviderCatalogConfig,
     ProviderEndpointConfig, ProviderRoute, PythonExecuteToolConfig, PythonRuntimePolicy,
     QuestionTimers, ReasoningReplay, RequireApprovalEntry, ResolvedConfig, SandboxConfig,
-    SandboxNetwork, SearchProviderConfig, ServerConfig, SessionsConfig, SettledAnswer, Sourced,
-    TelegramChannelConfig, ToolConfig, ToolPermissionConfig, VoiceConfig, resolve_provider_route,
+    SandboxNetwork, ScopedToolLists, SearchProviderConfig, ServerConfig, SessionsConfig,
+    SettledAnswer, Sourced, TelegramChannelConfig, ToolConfig, ToolPermissionConfig, VoiceConfig,
+    resolve_provider_route,
 };
 
 pub use agent_set_endpoints::{

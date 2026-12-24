@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""Run a release's gateway on a data root made for the purpose.
+
+  release-data-root.py upgrade OLD NEW   use a data root under OLD, then open
+                                         it under NEW and look for what was
+                                         put there
+  release-data-root.py record SWAGE DIR  keep in DIR the files SWAGE writes
+                                         beside its store after a save in
+                                         Settings and a model listing read
+
+OLD, NEW and SWAGE are gateway executables. Everything a gateway writes stays
+in a temporary directory this script makes and removes; the end of the
+gateways' log is printed when something fails. An upgrade's gateways listen on
+every address, behind the token they ask other machines for. The model is a stub this script serves on loopback.
+
+Exit status: 0 when everything was found, or recorded; 1 otherwise.
+"""
+
+import base64
+import contextlib
+import http.client
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+START_LIMIT = 120
+TURN_LIMIT = 60
+# The address the recorded configurations name, so that each release's differ
+# only by what the release writes.
+RECORDED_PORT = 38411
+RECORDED = ("config.toml", "model-listings.json")
+
+QUESTION = "Which files are here?"
+ANSWER = "The working directory was listed."
+MEMORY = "general/upgrades"
+REMEMBERED = "Their data root is carried from release to release."
+PLUGIN_QUESTION = "What does the plugin say?"
+PLUGIN_TOOL = "release_check_echo"
+PLUGIN_SAYS = "the plugin still runs"
+# The memory curator is offered the first and a conversation the others.
+CALLS = {
+    "memory_write": {"reference": MEMORY, "summary": "How they upgrade.",
+                     "body": REMEMBERED},
+    PLUGIN_TOOL: {"text": PLUGIN_SAYS},
+    "file_list": {"path": "."},
+}
+PLUGIN = "release-check"
+PLUGIN_FILES = {
+    "plugin.toml": f'''name = "{PLUGIN}"
+version = "1.0.0"
+description = "Answers with the text it is given."
+script = "plugin.js"
+
+[[provides.tools]]
+name = "{PLUGIN_TOOL}"
+description = "Answer with the text given."
+parameters = {{ type = "object", properties = {{ text = {{ type = "string" }} }}, required = ["text"] }}
+''',
+    "plugin.js": f'''swage.provide.tool("{PLUGIN_TOOL}", async (given) => "Plugin: " + given.text);
+''',
+}
+SECONDS_FOR_SHELL = 45
+
+
+class Failed(Exception):
+    pass
+
+
+class NoSuchRoute(Failed):
+    """The gateway serves nothing by that method and path."""
+
+
+class Unanswered(Failed):
+    """A request the gateway gave no answer to."""
+
+
+class StubModel(BaseHTTPRequestHandler):
+    """An OpenAI-compatible model that calls the first tool of `CALLS` it is
+    offered, the plugin's only where asked for, then answers."""
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if not self.path.startswith("/v1/models"):
+            return self.send_error(404)
+        self.answer("application/json", json.dumps({
+            "object": "list",
+            "data": [
+                {"id": "local-chat", "object": "model",
+                 "swage": {"name": "Local chat", "context_window": 32768}},
+                {"id": "local-small", "object": "model"},
+            ],
+        }))
+
+    def do_POST(self):
+        if not self.path.startswith("/v1/chat/completions"):
+            return self.send_error(404)
+        length = int(self.headers.get("content-length", 0))
+        request = json.loads(self.rfile.read(length))
+        offered = {tool["function"]["name"] for tool in request.get("tools", [])}
+        asked = json.dumps([message for message in request["messages"]
+                            if message["role"] == "user"][-1])
+        name = next((name for name in CALLS if name in offered
+                     and (name != PLUGIN_TOOL or PLUGIN_QUESTION in asked)), None)
+        # The turn's own call is answered once a result follows its request.
+        if name is None or request["messages"][-1]["role"] == "tool":
+            delta, reason = {"content": ANSWER}, "stop"
+        else:
+            call = {"name": name, "arguments": json.dumps(CALLS[name])}
+            delta = {"tool_calls": [
+                {"index": 0, "id": f"call-{len(request['messages'])}",
+                 "type": "function", "function": call}
+            ]}
+            reason = "tool_calls"
+        chunk = {"id": "stub", "object": "chat.completion.chunk", "created": 0,
+                 "model": request["model"]}
+        choices = [
+            [{"index": 0, "delta": {"role": "assistant", **delta}, "finish_reason": None}],
+            [{"index": 0, "delta": {}, "finish_reason": reason}],
+        ]
+        events = [json.dumps({**chunk, "choices": choice}) for choice in choices]
+        self.answer("text/event-stream",
+                    "".join(f"data: {event}\n\n" for event in [*events, "[DONE]"]))
+
+    def answer(self, kind, body):
+        body = body.encode()
+        self.send_response(200)
+        self.send_header("content-type", kind)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@contextlib.contextmanager
+def stub_model(port=0):
+    server = ThreadingHTTPServer(("127.0.0.1", port), StubModel)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/v1"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class Gateway:
+    """A gateway running on `work`'s data root, spoken to over its API."""
+
+    def __init__(self, swage, work, host="127.0.0.1"):
+        self.swage, self.work, self.host = Path(swage).resolve(), work, host
+        self.log = work / "gateway.log"
+
+    def __enter__(self):
+        # Nothing of the person's own is in reach of either gateway.
+        environment = {"PATH": os.environ["PATH"], "SWAGE_HOME": str(self.work / "root")}
+        for name in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+                     "XDG_STATE_HOME", "XDG_RUNTIME_DIR"):
+            directory = self.work / "home" / name
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            environment[name] = str(directory)
+        self.port = free_port()
+        with self.log.open("a") as log:
+            log.write(f"== {self.swage}\n")
+            log.flush()
+            self.process = subprocess.Popen(
+                [self.swage, "gateway", "start", "--foreground",
+                 "--host", self.host, "--port", str(self.port)],
+                env=environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                cwd=self.work)
+        try:
+            wait_for("the gateway to answer", START_LIMIT, self.healthy)
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.process.send_signal(signal.SIGTERM)
+        try:
+            self.process.wait(30)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+            raise Failed("the gateway did not stop when asked") from None
+
+    def healthy(self):
+        if self.process.poll() is not None:
+            raise Failed(f"the gateway stopped with status {self.process.returncode}")
+        try:
+            self.call("GET", "/api/health", read=False)
+            return True
+        except Unanswered:
+            return False
+
+    def status_beyond_loopback(self, path, headers):
+        """What a client on another machine is answered: a request from an
+        address of this machine that is not loopback, which the gateway,
+        bound to every address, asks for its token as it would any other."""
+        connection = http.client.HTTPConnection(outward_address(), self.port, timeout=30)
+        try:
+            connection.request("GET", path, headers=headers)
+            return connection.getresponse().status
+        except (OSError, http.client.HTTPException) as error:
+            raise Unanswered(f"GET {path} got no answer: {error!r}") from None
+        finally:
+            connection.close()
+
+    def call(self, method, path, body=None, read=True):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", method=method,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"content-type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                text = response.read()
+        except urllib.error.HTTPError as error:
+            failed = NoSuchRoute if error.code in (404, 405) else Failed
+            raise failed(f"{method} {path} answered {error.code}: "
+                         f"{error.read().decode(errors='replace')}") from None
+        except (OSError, http.client.HTTPException) as error:
+            raise Unanswered(f"{method} {path} got no answer: {error!r}") from None
+        return json.loads(text) if read and text else None
+
+
+def free_port():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
+def outward_address():
+    """The address this machine would reach another from. Connecting a
+    datagram socket chooses it and sends nothing."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as chosen:
+        try:
+            chosen.connect(("192.0.2.1", 9))
+        except OSError as error:
+            raise Failed("a paired client is checked from an address that is not "
+                         f"loopback, and this machine has none: {error}") from None
+        return chosen.getsockname()[0]
+
+
+def wait_for(what, limit, ready):
+    until = time.monotonic() + limit
+    while time.monotonic() < until:
+        if answer := ready():
+            return answer
+        time.sleep(0.1)
+    raise Failed(f"waited {limit} seconds for {what}")
+
+
+def configure(work, base_url):
+    """The least a gateway needs to reach the stub, as a person writes it."""
+    root = work / "root"
+    root.mkdir()
+    (root / "config.toml").write_text(
+        '[providers]\ndefault = "local"\n\n[providers.entries.local]\n'
+        'display_name = "Local llama-swap"\nprotocol = "openai"\n'
+        f'base_url = "{base_url}"\n')
+
+
+# A save writes a section it is given, so each is given for the recorded files
+# to hold the section's form.
+SAVED_AS_SHOWN = ("judge", "attachments", "voice", "observability", "context", "pricing",
+                  "hitl", "communication", "display", "sessions")
+
+
+def read_listing(gateway):
+    """Have the gateway read the provider's models and save them. Release
+    0.0.8 and those before it do so under GET."""
+    provider = "/api/settings/providers/local/models"
+    try:
+        gateway.call("POST", f"{provider}/refresh")
+    except NoSuchRoute:
+        gateway.call("GET", provider)
+
+
+def save_settings(gateway):
+    """The save in Settings that every recorded configuration holds."""
+    read_listing(gateway)
+    shown = gateway.call("GET", "/api/settings")
+    provider = shown["providers"]["local"]
+    provider.pop("has_credential")
+    tools = {**shown["tools"], "shell_timeout_secs": SECONDS_FOR_SHELL}
+    tools.pop("require_approval", None)
+    save = {
+        "default_provider": "local",
+        "providers": {"local": provider},
+        "default_model": "local/local-chat",
+        "models": {
+            "local/local-chat": {
+                "provider_id": "local", "model_id": "local-chat",
+                "aliases": ["chat"], "generation_preset": "short"},
+            "local/local-small": {
+                "provider_id": "local", "model_id": "local-small",
+                "aliases": [], "context_window": 8192, "offered": False},
+        },
+        "generation_presets": {"short": {"max_tokens": 1024, "temperature": 0.3}},
+        **{name: shown[name] for name in SAVED_AS_SHOWN if name in shown},
+        "memory": {**shown["memory"], "curator_idle_minutes": 25},
+        "tools": tools,
+    }
+    gateway.call("PUT", "/api/settings", save)
+
+
+def take_turn(gateway, conversation, question=QUESTION):
+    turn = gateway.call("POST", "/api/turns",
+                        {"conversation_id": conversation, "message": question})["turn_id"]
+
+    def settled():
+        polled = gateway.call("GET", f"/api/turns/{turn}")
+        return polled if polled["state"] in ("completed", "failed", "cancelled") else None
+
+    ended = wait_for("a turn to end", TURN_LIMIT, settled)
+    if ended["state"] != "completed" or ended["assistant_response"] != ANSWER:
+        raise Failed(f"a turn did not end with the model's answer: {ended}")
+
+
+def messages(gateway, conversation):
+    """What was said in the conversation, in order: one turn of several alike
+    going missing shows."""
+    read = gateway.call("GET", f"/api/conversations/{conversation}")
+    return [(message["role"], message["content"]) for message in read["messages"]]
+
+
+def pair(gateway):
+    code = gateway.call("POST", "/api/pair/codes")["pairing_code"]
+    return gateway.call("POST", "/api/pair", {"pairing_code": code})["token"]
+
+
+def use(gateway, work):
+    """Leave on the data root one of each thing a person would miss."""
+    save_settings(gateway)
+    topic = gateway.call("POST", "/api/topics", {"name": "Kept across an upgrade"})["id"]
+    conversation = gateway.call("POST", f"/api/topics/{topic}/sessions", {})["id"]
+    take_turn(gateway, conversation)
+    gateway.call("POST", "/api/memory/instructions",
+                 {"scope": {"kind": "general"}, "instruction": "Remember how I upgrade."})
+    secret = gateway.call("POST", "/api/secrets", {
+        "name": "kept", "material_kind": "api_key", "owner_kind": "user",
+        "backend_kind": "managed", "scope_kind": "global", "value": "a stored value"})["id"]
+    package = work / PLUGIN
+    package.mkdir()
+    for name, text in PLUGIN_FILES.items():
+        (package / name).write_text(text)
+    gateway.call("POST", "/api/plugins", {"source_path": str(package)})
+    # The install keeps a copy of its own.
+    shutil.rmtree(package)
+    return {"topic": topic, "conversation": conversation, "secret": secret,
+            "messages": messages(gateway, conversation), "token": pair(gateway)}
+
+
+def found(gateway, kept):
+    """What `use` left, each by the name a person would know it by and whether
+    this gateway has it."""
+    call = gateway.call
+
+    def topic():
+        return call("GET", f"/api/topics/{kept['topic']}")["name"] == "Kept across an upgrade"
+
+    def conversation():
+        said = messages(gateway, kept["conversation"])
+        whole = call("GET", f"/api/conversations/{kept['conversation']}")
+        return (("user", QUESTION) in said and ("assistant", ANSWER) in said
+                and said[:len(kept["messages"])] == kept["messages"]
+                and "file_list" in json.dumps(whole["messages"]))
+
+    def settings():
+        shown = call("GET", "/api/settings")
+        return (shown["tools"]["shell_timeout_secs"] == SECONDS_FOR_SHELL
+                and shown["memory"]["curator_idle_minutes"] == 25
+                and shown["models"]["local/local-chat"]["aliases"] == ["chat"]
+                and shown["models"]["local/local-small"]["offered"] is False)
+
+    def memory():
+        return call("GET", f"/api/memory/page?reference={MEMORY}")["body"].strip() == REMEMBERED
+
+    def secret():
+        return call("POST", f"/api/secrets/{kept['secret']}/validate")["valid"]
+
+    def plugin():
+        take_turn(gateway, kept["conversation"], PLUGIN_QUESTION)
+        read = call("GET", f"/api/conversations/{kept['conversation']}")
+        return f"Plugin: {PLUGIN_SAYS}" in json.dumps(read["messages"][-2:])
+
+    def paired_client():
+        # With the token it was given before the upgrade, carried each way a
+        # client carries it; and the gate is there, so being served means
+        # something.
+        token = kept["token"]
+        socket_path = f"/api/conversations/{kept['conversation']}/ws"
+        upgrade = {"connection": "Upgrade", "upgrade": "websocket",
+                   "sec-websocket-version": "13",
+                   "sec-websocket-key": base64.b64encode(os.urandom(16)).decode()}
+        answers = {
+            "no token": (gateway.status_beyond_loopback("/api/topics", {}), 401),
+            "another token": (gateway.status_beyond_loopback(
+                "/api/topics", {"x-swage-token": "0" * len(token)}), 401),
+            "header": (gateway.status_beyond_loopback(
+                "/api/topics", {"x-swage-token": token}), 200),
+            "bearer": (gateway.status_beyond_loopback(
+                "/api/topics", {"authorization": f"Bearer {token}"}), 200),
+            "cookie": (gateway.status_beyond_loopback(
+                "/api/topics", {"cookie": f"swage_token={token}"}), 200),
+            "WebSocket": (gateway.status_beyond_loopback(
+                f"{socket_path}?token={token}", upgrade), 101),
+        }
+        wrong = [f"{how} was answered {got}, not {due}"
+                 for how, (got, due) in answers.items() if got != due]
+        if wrong:
+            raise Failed("; ".join(wrong))
+        return True
+
+    def another_turn():
+        take_turn(gateway, kept["conversation"])
+        return True
+
+    for name, look in {
+        "the topic": topic,
+        "the conversation, its tool call included": conversation,
+        "the settings saved": settings,
+        "the memory entry": memory,
+        "the stored secret, which still opens": secret,
+        "the installed plugin, by running it": plugin,
+        "the paired client, served without pairing again": paired_client,
+        "a new turn in the same conversation": another_turn,
+    }.items():
+        try:
+            yield name, look(), ""
+        except (Failed, KeyError) as error:
+            yield name, False, f": {error!r}"
+
+
+def upgrade(work, old, new):
+    with stub_model() as base_url:
+        configure(work, base_url)
+        with Gateway(old, work, "0.0.0.0") as gateway:
+            kept = use(gateway, work)
+            absent = [name + why for name, there, why in found(gateway, kept) if not there]
+            if absent:
+                raise Failed(f"the earlier release itself lacks {'; '.join(absent)}")
+            # The turns taken in looking are history to be kept too.
+            kept["messages"] = messages(gateway, kept["conversation"])
+        with Gateway(new, work, "0.0.0.0") as gateway:
+            lost = False
+            for name, there, why in found(gateway, kept):
+                print(f"  {'found' if there else 'LOST '}  {name}{why}")
+                lost = lost or not there
+        if lost:
+            raise Failed("the upgrade lost what is named above")
+
+
+def record(work, swage, directory):
+    with stub_model(RECORDED_PORT) as base_url:
+        configure(work, base_url)
+        with Gateway(swage, work) as gateway:
+            save_settings(gateway)
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in RECORDED:
+        shutil.copyfile(work / "root" / name, directory / name)
+        print(f"  recorded  {directory / name}")
+
+
+def main():
+    commands = {"upgrade": upgrade, "record": record}
+    if len(sys.argv) != 4 or sys.argv[1] not in commands:
+        sys.exit(__doc__)
+    work = Path(tempfile.mkdtemp(prefix="swage-data-root."))
+    try:
+        commands[sys.argv[1]](work, *sys.argv[2:])
+    except Failed as failure:
+        log = work / "gateway.log"
+        if log.exists():
+            print("The gateways' last words:", *log.read_text().splitlines()[-30:],
+                  sep="\n  ", file=sys.stderr)
+        sys.exit(f"error: {failure}")
+    finally:
+        shutil.rmtree(work)
+
+
+if __name__ == "__main__":
+    main()

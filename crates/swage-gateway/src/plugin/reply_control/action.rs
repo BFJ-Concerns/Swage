@@ -1143,7 +1143,8 @@ impl swage_python::NestedToolHost for ActionPythonHost {
                 tool_name,
                 arguments,
                 |call_id, admission, stop| async move {
-                    let dispatch = async {
+                    // Boxed: any granted tool's work runs in it, however large.
+                    let dispatch = Box::pin(async {
                         let Some(state) = self.context.app_state() else {
                             return Err(HostCallFailure {
                                 name: "HostUnavailableError".into(),
@@ -1167,7 +1168,7 @@ impl swage_python::NestedToolHost for ActionPythonHost {
                                 Some(&self.parent_call_id),
                             )
                             .await
-                    };
+                    });
                     let stopped = |message: String, execution| {
                         Err(DispatchFailure {
                             failure: HostCallFailure {

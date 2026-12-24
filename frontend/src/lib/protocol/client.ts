@@ -807,7 +807,7 @@ export async function discoverProviderModels(id: string, q?: string | null): Pro
   const query = new URLSearchParams();
   if (q != null) query.set("q", q);
   const suffix = query.size === 0 ? "" : `?${query}`;
-  return request<ModelDiscoveryResponse>("GET", `/api/settings/providers/${encodeURIComponent(id)}/models${suffix}`);
+  return request<ModelDiscoveryResponse>("POST", `/api/settings/providers/${encodeURIComponent(id)}/models/refresh${suffix}`);
 }
 
 /** Discover models for draft provider settings. */

@@ -3,12 +3,36 @@
 /**
  * Catalogue keys recorded when the workflow was admitted.
  */
-export type WorkflowRunModelBindings = { roles: { [key in string]: string }, inherited?: string | null,
+export type WorkflowRunModelBindings = {
 /**
- * The calling topic supplying the catalogue for a graph-invoked run.
+ * Each of the script's model roles, with the catalogue key it was given
+ * or null where the role names no model and runs on the run's own.
+ */
+roles: { [key in string]: string | null },
+/**
+ * The vendor family of the model each role runs on, where it is known.
+ */
+role_families: { [key in string]: string },
+/**
+ * The model of the conversation that started the run, which work naming
+ * no model runs on.
+ */
+inherited?: string | null,
+/**
+ * The topic whose catalogue a model the run names is read in.
  */
 catalogue_topic_id?: string | null,
 /**
- * The calling agent whose catalogue layers apply to a graph-invoked run.
+ * The agent whose layer of that catalogue applies, for a run a
+ * conversation started.
  */
-catalogue_agent_id?: string | null, };
+catalogue_agent_id?: string | null,
+/**
+ * The topic whose catalogue `inherited` is read in, where the run
+ * recorded one for it.
+ */
+inherited_topic_id?: string | null,
+/**
+ * The agent whose layer of that catalogue `inherited` comes from.
+ */
+inherited_agent_id?: string | null, };

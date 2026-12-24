@@ -6,6 +6,7 @@ import WorkflowRunView from "../components/WorkflowRunView.svelte";
 import type { WorkflowRun } from "../protocol/WorkflowRun";
 import type { WorkflowRunDetailResponse } from "../protocol/WorkflowRunDetailResponse";
 import type { WorkflowRunEnding } from "../protocol/WorkflowRunEnding";
+import type { WorkflowRunHandover } from "../protocol/WorkflowRunHandover";
 import type { WorkflowRunTerminalAccount } from "../protocol/WorkflowRunTerminalAccount";
 
 type MountedComponent = ReturnType<typeof mount>;
@@ -115,6 +116,60 @@ describe("WorkflowRunView", () => {
     component = render(run(account));
     expect(document.querySelector(".ending-line")?.textContent).toBe("Author error — UnknownAgentOptionError: unknown option bogusOption");
     expect(document.body.textContent).not.toContain("Partial results");
+  });
+
+  it("a failed run shows the call it failed in, its worker's conversation and the waiting events", () => {
+    const failed: WorkflowRun = {
+      ...run(emptyAccount({ ending: "threw", error: "Error: no plan" })),
+      state: "failed",
+      handover: {
+        classification: "interrupted",
+        failure: "Error: no plan",
+        failed_call: { journal_entry_id: "entry-3", seq: 3, kind: "agent_call", label: "planner", error: "the worker timed out" },
+        last_journal_seq: 4,
+        events_delivered_to_failed_call: 1,
+        events_pending: 1,
+        events: [
+          { id: "event-1", seq: 1, kind: "worker.escalation", journal_entry_id: "entry-1", delivery: "delivered_to_failed_call" },
+          { id: "event-2", seq: 2, kind: "decision.answer", journal_entry_id: "entry-2", delivery: "pending" },
+        ],
+      },
+    };
+    const onNavigate = vi.fn();
+    component = mount(WorkflowRunView, { target: document.body, props: {
+      detail: { ...detail(failed), journal: [{ id: "entry-3", agent_call: { session_id: "session-9" } }] } as unknown as WorkflowRunDetailResponse,
+      loadState: "loaded", errorMessage: "", onNavigate,
+    } });
+
+    const section = document.querySelector('[aria-label="Handover"]')!;
+    const text = section.textContent!.replace(/\s+/g, " ");
+    expect(text).toContain("Error: no plan");
+    expect(text).toContain("Failed in planner agent call, journal entry 3");
+    expect(text).toContain("the worker timed out");
+    expect(text).toContain("A replay would repeat the journal up to entry 4.");
+    expect([...section.querySelectorAll("li")].map((item) => item.textContent!.replace(/\s+/g, " ").trim())).toEqual([
+      "worker.escalation delivered to the failed call",
+      "decision.answer pending",
+    ]);
+    const link = section.querySelector<HTMLAnchorElement>("a")!;
+    link.click();
+    expect(onNavigate).toHaveBeenCalledWith(link.getAttribute("href"));
+    expect(link.getAttribute("href")).toContain("session-9");
+  });
+
+  it.each([
+    [{ classification: "author_error", failure: "UnknownAgentOptionError: bogus" }, ["UnknownAgentOptionError: bogus"]],
+    [{ classification: "interrupted_unattributed", failure: "no call was open", terminal_error: "TypeError: x" }, ["no call was open", "TypeError: x"]],
+    [{ classification: "reconstruction_failed", failure: "the journal could not be read", failed_call: { journal_entry_id: "entry-5", seq: 5 }, terminal_error: null }, ["the journal could not be read", "call 5"]],
+  ] as [WorkflowRunHandover, string[]][])("a handover of another classification shows what it holds: %o", (handover, shown) => {
+    component = render({ ...run(emptyAccount({ ending: "threw", error: "Error" })), state: "failed", handover });
+    const text = document.querySelector('[aria-label="Handover"]')!.textContent;
+    for (const part of shown) expect(text).toContain(part);
+  });
+
+  it("a run with no handover shows no handover section", () => {
+    component = render(run(emptyAccount({ ending: "cancelled" })));
+    expect(document.querySelector('[aria-label="Handover"]')).toBeNull();
   });
 
   it("run accounts render cancellation provenance", () => {

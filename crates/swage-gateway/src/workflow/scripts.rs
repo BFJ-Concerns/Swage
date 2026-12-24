@@ -12,9 +12,10 @@ use uuid::Uuid;
 
 use super::internal;
 use super::resolution::{
-    EffectiveWorkflow, discover_skills_for_topic, list_effective_workflows, resolve_workflow_by_id,
+    EffectiveWorkflow, discover_skills_for_reader, list_effective_workflows, resolve_workflow_by_id,
 };
 
+use crate::config_change::RouteCaller;
 use crate::error::{ApiError, Json, Path};
 use crate::state::AppState;
 
@@ -43,6 +44,7 @@ fn argument_contract(schema: Option<Value>) -> WorkflowArgumentContract {
 
 pub async fn create_script(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(topic_id): Path<Uuid>,
     Json(request): Json<CreateWorkflowScriptRequest>,
 ) -> Result<Json<WorkflowScript>, ApiError> {
@@ -68,11 +70,15 @@ pub async fn create_script(
     )
     .await
     .map_err(ApiError::from)?;
-    changed_script(&state, change.script_id).await
+    changed_script(&state, &caller, change.script_id).await
 }
 
+/// `GET /api/topics/:id/workflow-scripts` — the workflows a start in the
+/// topic can name. An agent is listed the ones it would start itself, those
+/// its own skills carry included.
 pub async fn list_scripts(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(topic_id): Path<Uuid>,
 ) -> Result<Json<WorkflowScriptListResponse>, ApiError> {
     state
@@ -81,7 +87,7 @@ pub async fn list_scripts(
         .await
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("topic", topic_id))?;
-    let skills = discover_skills_for_topic(&state, topic_id, None)
+    let skills = discover_skills_for_reader(&state, topic_id, calling_agent(&caller))
         .await
         .map_err(internal)?;
     let scripts = list_effective_workflows(&state, topic_id, &skills)
@@ -112,9 +118,18 @@ pub(crate) async fn list_scripts_for_session(
     Ok(WorkflowScriptListResponse { scripts })
 }
 
-/// The workflow `id` resolves to now, as a session starting it would run it.
-async fn resolve_script(state: &AppState, id: Uuid) -> Result<EffectiveWorkflow, ApiError> {
-    resolve_workflow_by_id(state, id, None)
+/// The agent a reading of scripts resolves for, where an agent asks.
+fn calling_agent(caller: &RouteCaller) -> Option<&str> {
+    caller.agent().map(|agent| agent.agent_id.as_ref())
+}
+
+/// The workflow `id` resolves to now, as `caller` starting it would run it.
+async fn resolve_script(
+    state: &AppState,
+    caller: &RouteCaller,
+    id: Uuid,
+) -> Result<EffectiveWorkflow, ApiError> {
+    resolve_workflow_by_id(state, id, calling_agent(caller))
         .await
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("workflow script", id))
@@ -124,9 +139,10 @@ async fn resolve_script(state: &AppState, id: Uuid) -> Result<EffectiveWorkflow,
 /// runs, so that whoever changes it can start from what is saved.
 pub async fn get_script(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<Json<WorkflowScriptDetail>, ApiError> {
-    let mut workflow = resolve_script(&state, id).await?;
+    let mut workflow = resolve_script(&state, &caller, id).await?;
     let source = std::mem::take(&mut workflow.source);
     Ok(Json(WorkflowScriptDetail {
         script: effective_script_wire(workflow),
@@ -136,18 +152,23 @@ pub async fn get_script(
 
 /// The workflow as a change to it answers: without its script, which the
 /// caller has just sent.
-async fn changed_script(state: &AppState, id: Uuid) -> Result<Json<WorkflowScript>, ApiError> {
+async fn changed_script(
+    state: &AppState,
+    caller: &RouteCaller,
+    id: Uuid,
+) -> Result<Json<WorkflowScript>, ApiError> {
     Ok(Json(effective_script_wire(
-        resolve_script(state, id).await?,
+        resolve_script(state, caller, id).await?,
     )))
 }
 
 pub async fn update_script(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
     Json(request): Json<UpdateWorkflowScriptRequest>,
 ) -> Result<Json<WorkflowScript>, ApiError> {
-    let workflow = resolve_script(&state, id).await?;
+    let workflow = resolve_script(&state, &caller, id).await?;
     if workflow.immutable {
         return Err(ApiError::conflict(
             "carried and built-in workflow scripts are immutable; create a same-named workflow in the topic to customise it".into(),
@@ -168,11 +189,13 @@ pub async fn update_script(
     )
     .await
     .map_err(ApiError::from)?;
-    changed_script(&state, id).await
+    changed_script(&state, &caller, id).await
 }
 
 /// The surface name an operator's own change is recorded under.
 const OPERATOR_SURFACE: &str = "operator_http";
 
+#[cfg(test)]
+mod shipped_start_tests;
 #[cfg(test)]
 mod tests;

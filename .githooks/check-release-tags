@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Refuse to push a release tag unless `just check-release --hosted` passed its
+# commit.
+# `pre-push` runs this; it can also be registered on its own:
+#
+#   git config hook.release-tags.event pre-push
+#   git config hook.release-tags.command .githooks/check-release-tags
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+# Git gives each ref on a line: local ref, local commit, remote ref, remote
+# commit, the local commit all zeros where the push deletes the ref.
+while read -r _ pushed remote_ref _; do
+  if [[ "$remote_ref" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ && ! "$pushed" =~ ^0+$ ]]; then
+    just assert-release-checked "$pushed" </dev/null
+  fi
+done

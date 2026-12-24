@@ -202,8 +202,12 @@ their own floors, but drivers never step below the driver default —
 exploration under-staffed fails silently, so the affected charters
 pause instead. Never silently drop a judgement leg to save quota — an
 unjudged session is spend without evidence. When no family other than
-the driver's has allowance, the cross-family judgement property is
-unavailable: pause what needs it and tell the user.
+the driver's has allowance, or `model_list` offers no other, the
+cross-family judgement property is unavailable: pause what needs it and
+tell the user. The carried workflows will not stop you: they run on the
+models their args name, and on this conversation's own where the args name
+none ([references/charters.md](references/charters.md), *Staffing and
+Escalation*).
 
 ## State and Resilience
 

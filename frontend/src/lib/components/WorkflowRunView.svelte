@@ -3,6 +3,9 @@
   worker it dispatched stood at that moment, and — for a run that never
   returned — the completed work still recoverable from it.
 
+  A failed run also shows its handover: the call it failed in, with a link to
+  the worker's own conversation, and the events that were waiting.
+
   A run still going says so; the account appears only once the run has ended,
   because it is the record of an ending rather than a progress reading.
 -->
@@ -13,6 +16,7 @@
   import { conversationPath } from "../router";
   import type { WorkflowRunDetailResponse } from "../protocol/WorkflowRunDetailResponse";
   import type { WorkflowRunEnding } from "../protocol/WorkflowRunEnding";
+  import type { WorkflowRunHandover } from "../protocol/WorkflowRunHandover";
   import type { WorkflowWorkerAccount } from "../protocol/WorkflowWorkerAccount";
 
   interface Props {
@@ -109,6 +113,15 @@
     return "an event";
   }
 
+  function journalEntry(id: string) {
+    return detail?.journal.find((entry) => entry.id === id);
+  }
+
+  function workerSession(journalEntryId: string): string | undefined {
+    const call = journalEntry(journalEntryId)?.agent_call;
+    return call?.session_id ?? call?.dispatch?.attempts.at(-1)?.session_id ?? undefined;
+  }
+
   function navigate(event: MouseEvent, path: string) {
     if (onNavigate && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && event.button === 0) {
       event.preventDefault();
@@ -186,6 +199,8 @@
         {/if}
       </section>
 
+      {#if run.handover}{@render handoverRecord(run.handover)}{/if}
+
       <section class="workers">
         <h3>Workers</h3>
         {#each placements as placement (placement)}
@@ -198,9 +213,8 @@
                   <h4>{standing} ({placedWorkers.length})</h4>
                   <ul>
                     {#each placedWorkers as worker (worker.journal_entry_id)}
-                      {@const entry = detail?.journal.find((entry) => entry.id === worker.journal_entry_id)}
-                      {@const result = entry?.result}
-                      {@const sessionId = entry?.agent_call?.session_id ?? entry?.agent_call?.dispatch?.attempts.at(-1)?.session_id}
+                      {@const result = journalEntry(worker.journal_entry_id)?.result}
+                      {@const sessionId = workerSession(worker.journal_entry_id)}
                       <li>
                         <span class="worker">
                           {#if sessionId}
@@ -248,6 +262,7 @@
         </section>
       {/if}
     {:else}
+      {#if run.handover}{@render handoverRecord(run.handover)}{/if}
       {#if parked || openHolds.length > 0}
         <section class="awaited" aria-label="Awaited work">
           <h3>Waiting for</h3>
@@ -274,6 +289,45 @@
     {/if}
   {/if}
 </article>
+
+{#snippet handoverRecord(handover: WorkflowRunHandover)}
+  <section class="handover" aria-label="Handover">
+    <h3>Handover</h3>
+    <p class="output">{handover.failure}</p>
+    {#if "terminal_error" in handover && handover.terminal_error && handover.terminal_error !== handover.failure}
+      <p class="output">{handover.terminal_error}</p>
+    {/if}
+    {#if "failed_call" in handover}
+      {@const call = handover.failed_call}
+      {@const sessionId = workerSession(call.journal_entry_id)}
+      {@const name = "label" in call && call.label ? call.label : `call ${call.seq}`}
+      <p>
+        Failed in
+        {#if sessionId}
+          <a href={conversationPath(sessionId)} onclick={(event) => navigate(event, conversationPath(sessionId))}>{name}</a>
+        {:else}
+          <span class="worker">{name}</span>
+        {/if}
+        <span class="detail">{"kind" in call ? `${call.kind.replaceAll("_", " ")}, ` : ""}journal entry {call.seq}</span>
+      </p>
+      {#if "error" in call && !handover.failure.includes(call.error)}<p class="output">{call.error}</p>{/if}
+    {/if}
+    {#if handover.classification === "interrupted"}
+      <p class="detail">A replay would repeat the journal up to entry {handover.last_journal_seq}.</p>
+      {#if handover.events.length > 0}
+        <h4>Events ({handover.events_delivered_to_failed_call} delivered to the failed call, {handover.events_pending} pending)</h4>
+        <ul>
+          {#each handover.events as event (event.id)}
+            <li>
+              <span class="worker">{event.kind}</span>
+              <span class="detail">{event.delivery === "pending" ? "pending" : "delivered to the failed call"}</span>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    {/if}
+  </section>
+{/snippet}
 
 {#snippet recordedTime(stamp: string)}
   <time datetime={stamp} title={stamp}>{formatRunTime(stamp)}</time>

@@ -54,7 +54,7 @@ a Svelte 5 web UI and an Electron desktop shell.
 
 | Area | What's there |
 |---|---|
-| **Providers** | Anthropic, OpenAI Chat Completions and Responses, Google, OpenRouter and plugin adapters; the installed Codex program on a ChatGPT sign-in; retries; interactive turns honour the selected model's provider; per-model reasoning effort, and how far a model's earlier reasoning is sent back to it |
+| **Providers** | Anthropic, OpenAI Chat Completions and Responses, Google, OpenRouter and plugin adapters; the installed Codex, Antigravity and Claude Code programs, each on its own sign-in; retries; interactive turns honour the selected model's provider; per-model reasoning effort, and how far a model's earlier reasoning is sent back to it |
 | **Tools** | File read/write/edit/search, shell, URL fetch, web search¹, a Chromium browser¹, Python execution¹, memory, a knowledge base with citations, schedules, workflows, and agent-built *surfaces* |
 | **Safety** | Per-tool permissions with interactive approvals, grants that narrow as work is delegated, per-turn bubblewrap sandboxing with Landlock on supported kernels, and credential leak detection with redaction |
 | **Workflows** | A JavaScript workflow engine (V8, one isolate per run) whose runs are journalled: a run interrupted by a crash or restart replays and carries on. Token budgets per provider route, durable parking on long timers, and runs that pause on a decision until an agent answers it |
@@ -326,7 +326,7 @@ once that client has paired: run `swage gateway pair` on the gateway's
 machine for a one-time code and enter it on the client, which remembers the
 gateway's token from then on. A few wrong codes spend every outstanding code.
 Requests from the gateway's own machine need no pairing when they arrive over
-loopback or from the one address the gateway is bound to; bound to every
+loopback or the gateway is bound to one address of that machine; bound to every
 address (`0.0.0.0`), a browser on the same machine that uses its network
 address still pairs. The gate is a token,
 not authentication for the public internet, so bind only to a trusted private

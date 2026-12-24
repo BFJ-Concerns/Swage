@@ -167,8 +167,9 @@ impl From<ResolvedConfig> for PartialConfig {
     /// session's scope layers starts from this conversion of the running
     /// configuration, so a field left behind here would reset to its default
     /// on every turn. The exhaustive destructuring makes a new field a
-    /// compile error until it is carried. Instructions and declared skills
-    /// are not configuration fields and are carried by the resolver; the
+    /// compile error until it is carried. Instructions, declared
+    /// skills and the tools a definition names without effect are not
+    /// configuration fields and are carried by the resolver; the
     /// revision numbers the running configuration alone.
     fn from(r: ResolvedConfig) -> Self {
         let ResolvedConfig {
@@ -180,6 +181,8 @@ impl From<ResolvedConfig> for PartialConfig {
             experimentation,
             output,
             declared_skills: _,
+            tools_without_effect: _,
+            scoped_tool_lists: _,
             scheduling,
             runtime,
             generation,
@@ -616,6 +619,8 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
             }
         },
         declared_skills: Vec::new(),
+        tools_without_effect: Vec::new(),
+        scoped_tool_lists: Default::default(),
         scheduling: {
             let ds = SchedulingConfig::default();
             let s = partial.scheduling.unwrap_or_default();

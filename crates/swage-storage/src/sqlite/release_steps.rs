@@ -1,8 +1,9 @@
 //! The releases whose stores this build carries forward, and the step that
 //! carries each one.
 //!
-//! For each release, keep the configuration and provider listing files its
-//! gateway writes beside the store in `crates/swage-config/tests/release_data_roots/`.
+//! For each release, `just record-release-data-root` keeps the configuration
+//! and provider listing files its gateway writes beside the store in
+//! `crates/swage-config/tests/release_data_roots/`.
 //! The configuration load test reads those files from a copy of the release's
 //! data root.
 //!
@@ -277,6 +278,11 @@ pub(super) const CARRIED: &[Release] = &[
         version: "0.0.8",
         definitions: include_str!("release_steps/0.0.8.sql"),
         step: &from_0_0_8::STEP,
+    },
+    Release {
+        version: "0.1.0",
+        definitions: include_str!("release_steps/0.1.0.sql"),
+        step: &Step::BY_NAME,
     },
 ];
 

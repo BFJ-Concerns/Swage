@@ -1074,7 +1074,7 @@ async fn saved_succession_workflows_receive_the_callers_catalogue_key() {
         assert_eq!(run.state, "completed");
         assert_eq!(run.args["model"], key);
         assert_eq!(run.models.inherited.as_deref(), Some(key));
-        assert_eq!(run.models.roles["summary"], key);
+        assert_eq!(run.models.roles["summary"].as_deref(), Some(key));
     }
     let requests = captured.lock().unwrap();
     assert_eq!(requests.len(), 1);

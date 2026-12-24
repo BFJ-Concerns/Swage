@@ -505,6 +505,20 @@ impl GatewayDelegatedContextAssembler {
             serde_json::json!({ "sessionId": session.id, "turnId": turn_id }),
         )
         .await;
+        // The child's own dispatcher holds every tool it is sent: a plugin's
+        // tool that is a variant joins only once the session and turn exist.
+        let mut effective_tool_permissions = dispatcher.as_ref().map_or_else(
+            || self.effective_tool_permissions.clone(),
+            |dispatcher| {
+                effective_tool_permissions_record(
+                    dispatcher.permissions(),
+                    &dispatcher.enforced_approvals(),
+                    &dispatcher.offered(),
+                    &self.config.tools_without_effect,
+                    dispatcher.registry(),
+                )
+            },
+        );
         // A child on a model that takes no tools is offered none, and its
         // context names none.
         let tools_withheld = super::runtime_launch::tools_withheld(&self.config);
@@ -610,6 +624,7 @@ impl GatewayDelegatedContextAssembler {
             environment,
             available_skills,
             offered_tools,
+            self.config.tools_without_effect.clone(),
             self.config.default_model_id(),
             context_choices.working_norms_scaffold,
             &hierarchy,
@@ -677,7 +692,10 @@ impl GatewayDelegatedContextAssembler {
             branches: Vec::new(),
         });
         super::redact_report_texts(&self.state, &mut assembly_report).await;
-        assembly_report.effective_tool_permissions = Some(self.effective_tool_permissions.clone());
+        if tools_withheld.is_some() {
+            effective_tool_permissions.sent = Some(Vec::new());
+        }
+        assembly_report.effective_tool_permissions = Some(effective_tool_permissions);
         assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {
             effective_root: self.tool_root.path.clone(),
         });
@@ -1458,14 +1476,45 @@ impl DelegationHandler for GatewayDelegationHandler {
                 .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
             (target_resolved, browser)
         };
-        // Nobody can choose another model while every model is switched
-        // off, so that is said before any remedy that asks for one.
-        super::ensure_any_model_offered(
-            &target_resolved.models,
-            &format!("delegated agent '{target_agent_id}'"),
-            "Switch one on and try again.",
-        )
-        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        let agent_choice =
+            super::agent_model_choice(&self.state, &topic.location(), target_agent_id, topic_id)
+                .await
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        let task_record = match task_definition.as_deref() {
+            Some(id) => Some(
+                crate::service::resolve_task_definition(self.state.storage.as_ref(), id)
+                    .await
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
+            ),
+            None => None,
+        };
+        let task_names_model = task_record
+            .as_ref()
+            .and_then(|definition| definition.model_id.as_deref())
+            .is_some_and(|model| !model.trim().is_empty());
+        // Work on the conversation's model runs in the catalogue that model
+        // came from, so what the child's own offers says nothing of it.
+        let on_the_conversations_model = match existing_named_child.as_ref() {
+            Some(child) => child
+                .session
+                .delegated_selection
+                .as_ref()
+                .is_some_and(|selection| {
+                    selection.model_source
+                        == Some(swage_storage::DelegatedModelSource::Conversation)
+                }),
+            None => !task_names_model && !agent_choice.names_model,
+        };
+        if !on_the_conversations_model {
+            // Nobody can choose another model while every model is switched
+            // off, so that is said before any remedy that asks for one.
+            super::ensure_any_model_offered(
+                &target_resolved.models,
+                &format!("delegated agent '{target_agent_id}'"),
+                "Switch one on and try again.",
+            )
+            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        }
         let fixed_selection = existing_named_child
             .as_ref()
             .map(|child| {
@@ -1480,17 +1529,8 @@ impl DelegationHandler for GatewayDelegationHandler {
             })
             .transpose()?;
         let mut prompt_decision = None;
-        let mut task_names_model = false;
-        let mut target_resolved = match task_definition.as_deref() {
-            Some(id) => {
-                let mut definition =
-                    crate::service::resolve_task_definition(self.state.storage.as_ref(), id)
-                        .await
-                        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-                task_names_model = definition
-                    .model_id
-                    .as_deref()
-                    .is_some_and(|model| !model.trim().is_empty());
+        let mut target_resolved = match task_record {
+            Some(mut definition) => {
                 if fixed_selection.is_some() {
                     // The permissions still resolve on every call; the child's
                     // model and prompt choice belong to its creation record.
@@ -1506,7 +1546,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                     prompt_decision = Some(decision);
                 }
-                super::apply_task_definition(target_resolved, &definition)
+                super::apply_task_definition(target_resolved, &definition, &self.state.tool_names())
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
             }
             None => target_resolved,
@@ -1552,14 +1592,6 @@ impl DelegationHandler for GatewayDelegationHandler {
                 selection
             }
             None => {
-                let agent_choice = super::agent_model_choice(
-                    &self.state,
-                    &topic.location(),
-                    target_agent_id,
-                    topic_id,
-                )
-                .await
-                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                 let sender_session = self
                     .state
                     .storage
@@ -1626,7 +1658,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
         }
         let child_provider =
-            crate::startup::selected_model_provider(&self.state, &target_resolved).await;
+            crate::startup::conversation_completion_provider(&self.state, &target_resolved).await;
         if !retain_effort {
             // A child on its conversation's model starts at the effort the
             // conversation chose for it, where it chose one.
@@ -1683,8 +1715,11 @@ impl DelegationHandler for GatewayDelegationHandler {
         )
         .await
         .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-        let effective_target_resolved =
-            apply_workflow_call_tools(effective_target_resolved, bounds.tools.as_deref());
+        let effective_target_resolved = apply_workflow_call_tools(
+            effective_target_resolved,
+            bounds.tools.as_deref(),
+            &self.state.tool_names(),
+        );
 
         if let Some(existing) = existing_named_child.as_ref() {
             session_metadata = existing.metadata.clone();
@@ -1916,6 +1951,9 @@ impl DelegationHandler for GatewayDelegationHandler {
                 effective_tool_permissions_record(
                     target_dispatcher.permissions(),
                     &target_dispatcher.enforced_approvals(),
+                    &target_dispatcher.offered(),
+                    &target_resolved.tools_without_effect,
+                    target_dispatcher.registry(),
                 ),
                 composition.clone(),
                 target_dispatcher.offered(),

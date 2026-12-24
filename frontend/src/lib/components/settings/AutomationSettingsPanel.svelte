@@ -122,7 +122,7 @@
     <a href="/settings/security" onclick={(event) => { if (!onNavigate || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); onNavigate("/settings/security"); }}>Security</a>.
   </p>
   <div class="setting">
-    <div class="setting-text"><label for={`${id}-allow`}>{settingsLabels["tools.allow"]}</label><small>One tool name or pattern to a line. A lone * offers every tool.</small></div>
+    <div class="setting-text"><label for={`${id}-allow`}>{settingsLabels["tools.allow"]}</label><small>One tool or bundle name to a line. A * offers every tool but the few that change what Swage allows or act in your place, such as settings and channel. An agent gets one of those only where it is named here and, if the agent lists its own tools, there too.</small></div>
     <div class="setting-control"><textarea class="input mono" rows="4" id={`${id}-allow`} value={lines(settings.tools.allow)} oninput={(event)=>{settings.tools.allow=parseLines(event.currentTarget.value);changed();}}></textarea></div>
   </div>
   <div class="setting">

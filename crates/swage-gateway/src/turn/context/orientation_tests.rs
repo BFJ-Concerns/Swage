@@ -3,7 +3,9 @@ use std::sync::Arc;
 use swage_core::{Role, StreamChunk};
 use swage_storage::fixtures::new_session;
 use swage_storage::model::NewWorkspaceAttachment;
-use swage_storage::store::{SessionStore, TopicStore, WorkspaceAttachmentStore};
+use swage_storage::store::{
+    AgentDefinitionStore, SessionStore, ThreadStore, TopicStore, WorkspaceAttachmentStore,
+};
 use tokio::sync::{Mutex, mpsc};
 
 use super::*;
@@ -248,5 +250,90 @@ async fn ssh_guidance_reaches_the_provider_only_for_sandboxed_commands() {
                 && message.text_content().contains("## SSH from your commands")
         });
         assert_eq!(guidance, isolated);
+    }
+}
+
+/// A turn under a definition that names a tool the installation does not
+/// allow tells its agent so, and says nothing of it once the installation
+/// allows the tool.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_tells_its_agent_which_named_tools_it_was_not_given() {
+    let reply = || {
+        vec![
+            StreamChunk::Delta {
+                content: "done".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]
+    };
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
+            id: "steward".into(),
+            topic_id: None,
+            display_name: "Steward".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: Some(serde_json::json!({
+                "allow": ["*", "settings"], "deny": [], "bundles": {}
+            })),
+            skills: vec![],
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .unwrap();
+    let session = storage
+        .create_session(swage_storage::NewSession {
+            agent_id: "steward".into(),
+            ..new_session(topic.id)
+        })
+        .await
+        .unwrap();
+    ThreadStore::create(
+        storage.as_ref(),
+        swage_storage::NewThread {
+            session_id: session.id,
+            agent_id: "steward".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![reply(), reply()]);
+    let state = crate::state::AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(provider),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    for allowed in [false, true] {
+        if allowed {
+            let mut config = state.active_config();
+            config.runtime.tools.permissions.allow = vec!["*".into(), "settings".into()];
+            *state.runtime_config.write().unwrap() = config;
+        }
+        let (tx, _rx) = mpsc::unbounded_channel();
+        process_turn(
+            &state,
+            session.id,
+            None,
+            "Use the dark theme",
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .unwrap();
+        let requests = captured.lock().unwrap();
+        let told = crate::test_support::system_text(requests.last().unwrap())
+            .contains("- `settings`: not granted by the installation's");
+        assert_eq!(told, !allowed, "allowed: {allowed}");
     }
 }

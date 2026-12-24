@@ -621,6 +621,7 @@ pub(crate) struct InMemoryDb {
     pub(crate) threads: HashMap<Uuid, Thread>,
     pub(crate) codex_thread_ids: HashMap<Uuid, String>,
     pub(crate) codex_thread_setup_json: HashMap<Uuid, String>,
+    pub(crate) program_conversations: HashMap<Uuid, swage_storage::model::ProgramConversation>,
     pub(crate) turns: HashMap<Uuid, Turn>,
     /// Each turn's id in the order it was written.
     pub(crate) turns_written: Vec<Uuid>,
@@ -2755,6 +2756,26 @@ impl ThreadStore for MockStorage {
                 Ok(())
             }
         }
+    }
+
+    async fn get_program_conversation(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<swage_storage::model::ProgramConversation>, StorageError> {
+        Ok(self.db.lock().await.program_conversations.get(&id).cloned())
+    }
+
+    async fn set_program_conversation(
+        &self,
+        id: Uuid,
+        conversation: Option<&swage_storage::model::ProgramConversation>,
+    ) -> Result<(), StorageError> {
+        let conversations = &mut self.db.lock().await.program_conversations;
+        match conversation {
+            Some(conversation) => conversations.insert(id, conversation.clone()),
+            None => conversations.remove(&id),
+        };
+        Ok(())
     }
 
     async fn get_codex_thread_id(&self, id: Uuid) -> Result<Option<String>, StorageError> {

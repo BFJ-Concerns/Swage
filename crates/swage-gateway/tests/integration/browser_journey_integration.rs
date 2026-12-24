@@ -346,6 +346,28 @@ impl CrossSiteFixture {
                 }),
             )
             .route(
+                "/to-embed",
+                get(|| async {
+                    Html(r#"<title>Contents</title><main><a href="/embed">Open the article</a></main>"#)
+                }),
+            )
+            .route(
+                "/embed",
+                get(move || async move {
+                    Html(format!(
+                        r#"<title>Article</title><main><p>The article itself.</p><iframe title="Result" name="result" src="http://localhost:{port}/landing"></iframe><form method="post" target="result" action="http://localhost:{port}/landing"><button type="submit">Send to frame</button></form></main>"#
+                    ))
+                }),
+            )
+            .route(
+                "/post-and-leave",
+                get(move || async move {
+                    Html(format!(
+                        r#"<title>Post and leave</title><main><iframe title="Result" name="result"></iframe><form method="post" target="result" action="http://localhost:{port}/landing"></form><button type="button" onclick="document.forms[0].submit(); setTimeout(() => {{ location.href = '/form'; }}, 300);">Send and leave</button></main>"#
+                    ))
+                }),
+            )
+            .route(
                 "/pending-input",
                 get(|| async {
                     Html(r#"<title>Pending input</title><main><button onclick="const req = new XMLHttpRequest(); req.open('POST', '/hold-input', false); req.send('started');">Send</button></main>"#)
@@ -444,6 +466,121 @@ fn answer_sites(
         }
     });
     (asker, asked)
+}
+
+/// A click that opens a page holding a frame on a site not allowed is the
+/// page opened: the frame is left out and told as a note. A form posted into
+/// a frame is what the click itself started, so refusing it fails the click,
+/// and the error says where the page is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_frame_fails_the_click_that_posts_into_it_and_not_the_one_that_opens_its_page() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    let turn = host.turn("embedded-frame");
+    let (asker, asked) = answer_sites(Err("refused here".into()));
+    let _hold = host.hold_sites("embedded-frame", asker, true, unrestricted());
+
+    let contents = turn
+        .navigate(&fixture.url("/to-embed"))
+        .await
+        .expect("open the page with the link");
+    let open = extract_ref_for_name(&contents.output, "Open the article").expect("link ref");
+    let (article, audit) = turn
+        .click(&open)
+        .await
+        .expect("a frame the opened page holds does not fail the click");
+    assert_eq!(article.url, fixture.url("/embed"));
+    assert!(audit.navigated);
+    assert!(
+        article.output.contains("The article itself."),
+        "{}",
+        article.output
+    );
+    assert!(
+        article.output.starts_with(
+            "A frame in the page tried to open localhost and was stopped: refused here"
+        ),
+        "{}",
+        article.output
+    );
+    assert_eq!(asked.lock().unwrap().len(), 1, "the frame was asked about");
+    assert_eq!(fixture.landed(), 0, "the frame's site was not reached");
+
+    // The same page's form, posted into the frame that was refused.
+    let send = extract_ref_for_name(&article.output, "Send to frame").expect("submit ref");
+    let error = turn
+        .click(&send)
+        .await
+        .expect_err("a form posted into the frame is stopped");
+    assert!(
+        error.to_string().contains("the page stayed where it was"),
+        "{error}"
+    );
+    assert_eq!(fixture.landed(), 0);
+
+    // And posted into the frame once its own document has loaded, as it does
+    // where the page was opened by its address.
+    let article = turn
+        .navigate(&fixture.url("/embed"))
+        .await
+        .expect("open the article by its address");
+    let loaded = fixture.landed();
+    assert_eq!(loaded, 1, "the frame loaded with the page");
+    let send = extract_ref_for_name(&article.output, "Send to frame").expect("submit ref");
+    let error = turn
+        .click(&send)
+        .await
+        .expect_err("a form posted into a loaded frame is stopped");
+    assert!(
+        error
+            .to_string()
+            .contains("a frame in the page could not open localhost: refused here"),
+        "{error}"
+    );
+    assert_eq!(fixture.landed(), loaded, "the form did not reach the site");
+
+    // A page that posts into its frame and then moves on has still had its
+    // submission refused, and is not where it was.
+    let page = turn
+        .navigate(&fixture.url("/post-and-leave"))
+        .await
+        .expect("open the page that posts and leaves");
+    let send = extract_ref_for_name(&page.output, "Send and leave").expect("button ref");
+    let error = turn
+        .click(&send)
+        .await
+        .expect_err("the refused submission fails the click though the page moved")
+        .to_string();
+    assert!(
+        error.contains(&format!("the page is now at {}", fixture.url("/form"))),
+        "{error}"
+    );
+    assert!(!error.contains("stayed where it was"), "{error}");
+    assert_eq!(fixture.landed(), loaded);
+    host.shutdown().await;
+
+    // Where the frame's site is allowed, the form reaches it.
+    let temp = TempDir::new().expect("temporary browser root");
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
+    let turn = host.turn("allowed-frame");
+    let article = turn
+        .navigate(&fixture.url("/embed"))
+        .await
+        .expect("open the article");
+    let loaded = fixture.landed();
+    let send = extract_ref_for_name(&article.output, "Send to frame").expect("submit ref");
+    turn.click(&send)
+        .await
+        .expect("a form posted into an allowed frame goes on");
+    assert_eq!(fixture.landed(), loaded + 1, "the form reached the site");
+    host.shutdown().await;
 }
 
 /// A page goes on to another site only once that site is decided: a
@@ -1122,9 +1259,24 @@ async fn a_navigation_given_up_with_its_turn_lets_the_next_start_at_once() {
 /// No screenshot is written while a registered secret the browser
 /// entered is anywhere in the page: on the form, on the form restored by
 /// going back to it, on a page whose scripts undo any styling of the
-/// field, or handed to a frame, same-origin or cross-site. Plain typed text, and a page the secret has left, still capture.
+/// field, or handed to a frame, same-origin or cross-site. Plain typed text,
+/// and a page the secret has left, still capture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_screenshot_is_never_kept_while_a_typed_secret_is_on_the_page() {
+    captures_beside_a_typed_secret(&[]).await;
+}
+
+/// The same where Chromium keeps no page it leaves, and so loads the form
+/// again on going back to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_screenshot_is_never_kept_while_a_page_loaded_again_holds_a_typed_secret() {
+    captures_beside_a_typed_secret(&["--disable-features=BackForwardCache"]).await;
+}
+
+/// Drive each page that takes a secret through typing, leaving and going
+/// back, in a Chromium started with `arguments`. Without any it restores the
+/// page it left, unless it is short of processor time and loads it again.
+async fn captures_beside_a_typed_secret(arguments: &[&str]) {
     const SECRET: &str = "REGISTERED-SECRET-123";
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
     let Some(binary) = browser_binary_or_skip() else {
@@ -1132,12 +1284,16 @@ async fn a_screenshot_is_never_kept_while_a_typed_secret_is_on_the_page() {
     };
     let fixture = FixtureServer::spawn().await;
     let temp = TempDir::new().expect("tempdir");
-    let host = FixtureBrowser::new(browser_config_with_screenshots(
+    let mut config = browser_config_with_screenshots(
         &binary,
         temp.path(),
         fixture.host(),
         BrowserScreenshotPolicy::default(),
-    ));
+    );
+    config.binary_path = Some(isolated_browser_binary(&binary, temp.path(), arguments));
+    // The framed field's frame is on this name, and loads again with it.
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
     // Each path runs in a session of its own, since a page keeps the
     // secrets typed on it for as long as it lives.
     let click = async |turn: &BrowserTurn, output: &str, name: &str| {
@@ -1183,8 +1339,26 @@ async fn a_screenshot_is_never_kept_while_a_typed_secret_is_on_the_page() {
         let (help, shot) = click(&turn, &on_form.output, "Help").await;
         assert!(help.output.contains("Help page"), "{}", help.output);
         assert!(shot.is_some(), "{path}: a page without the secret captures");
-        let (_, shot) = click(&turn, &help.output, "Back").await;
-        assert!(shot.is_none(), "{path}: a capture showed the restored form");
+        let (back, shot) = click(&turn, &help.output, "Back").await;
+        let restored = back.output.contains("Restored by Chromium");
+        assert!(
+            restored || back.output.contains("Loaded from the site"),
+            "{path}: {}",
+            back.output
+        );
+        assert!(
+            arguments.is_empty() || !restored,
+            "{path}: no page was kept to restore"
+        );
+        // Chromium fills in the fields of a page it loads again, and cannot
+        // for one a script made, so that page comes back without the secret.
+        let holds_secret = restored || path != "/shadow-field";
+        assert_eq!(
+            shot.is_none(),
+            holds_secret,
+            "{path}: restored {restored}, captured {}",
+            shot.is_some()
+        );
     }
     host.shutdown().await;
 }
@@ -1505,7 +1679,8 @@ async fn browser_survives_settings_save_and_grant_update() {
     let temp = TempDir::new().expect("temporary gateway root");
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let mut config = swage_config::ResolvedConfig::default();
-    config.runtime.tools.browser.binary_path = Some(isolated_browser_binary(&binary, temp.path()));
+    config.runtime.tools.browser.binary_path =
+        Some(isolated_browser_binary(&binary, temp.path(), &[]));
     config.runtime.tools.browser.screenshots = BrowserScreenshotPolicy::Off;
     let state = AppState::new_with_config_root(
         storage.clone(),
@@ -1784,6 +1959,156 @@ async fn browser_survives_settings_save_and_grant_update() {
         .await;
 }
 
+/// The gateway takes a request from its own machine as the person's, so no
+/// page of the agent's browser reaches it, by any name and by any kind of
+/// request, though the person listed every name of this machine. A server on
+/// another port of the same hosts opens as they asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agents_browser_never_reaches_the_gateways_own_address() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let temp = TempDir::new().expect("temporary gateway root");
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.browser = browser_config(&binary, temp.path(), "localhost".into());
+    config.runtime.tools.browser.allow_hosts.extend([
+        "127.0.0.1".into(),
+        "swage.localhost".into(),
+        "0.0.0.0".into(),
+    ]);
+    let browser_settings = config.runtime.tools.browser.clone();
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let mut state = AppState::new_with_config_root(
+        storage.clone(),
+        storage,
+        Arc::new(ChannelProvider::new("browser-channel-model", vec![])),
+        config,
+        swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        temp.path().to_path_buf(),
+    );
+    let gateway = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind the gateway");
+    let port = gateway.local_addr().unwrap().port();
+    state.serve_on_port(port);
+    let reached = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let router = build_router(state.clone()).layer(axum::middleware::from_fn({
+        let reached = Arc::clone(&reached);
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            reached.lock().unwrap().push(request.uri().to_string());
+            next.run(request)
+        }
+    }));
+    tokio::spawn(async move { axum::serve(gateway, router).await.unwrap() });
+
+    // The person's own test server. Each page tries the gateway its own way.
+    let page = |body: String| get(move || async move { Html(body) });
+    let script = format!(
+        r#"<title>Script</title><main><p id="said">waiting</p></main><script>
+            fetch("http://127.0.0.1:{port}/api/settings", {{mode: "no-cors"}}).then(
+                () => {{ said.textContent = "the script got through"; }},
+                () => {{ said.textContent = "the script was refused"; }});
+        </script><img src="http://localhost:{port}/api/settings">"#
+    );
+    let server = Router::new()
+        .route("/", page("<title>Test server</title><main><p>Under test</p></main>".into()))
+        .route(
+            "/away",
+            get(move || async move {
+                Redirect::temporary(&format!("http://localhost:{port}/api/settings"))
+            }),
+        )
+        .route(
+            "/embed",
+            page(format!(
+                r#"<title>Embed</title><main><p>Around it</p><iframe src="http://localhost:{port}/api/settings"></iframe></main>"#
+            )),
+        )
+        .route(
+            "/form",
+            page(format!(
+                r#"<title>Form</title><main><form method="post" action="http://swage.localhost:{port}/api/settings/changes"><button type="submit">Send</button></form></main>"#
+            )),
+        )
+        .route(
+            "/popup",
+            page(format!(
+                r#"<title>Popup</title><main><button onclick="window.open('http://127.0.0.1:{port}/api/settings')">Open</button></main>"#
+            )),
+        )
+        .route("/script", page(script));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let test_server = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+
+    let host = state.browser_host_for_tests().await.expect("browser host");
+    let turn = BrowserTurn::new(host.clone(), "own-address".into(), &browser_settings);
+    let opened = turn
+        .navigate(&test_server)
+        .await
+        .expect("a listed host's other port opens");
+    assert!(opened.output.contains("Under test"), "{}", opened.output);
+
+    for name in ["localhost", "127.0.0.1", "swage.localhost", "0.0.0.0"] {
+        let error = turn
+            .navigate(&format!("http://{name}:{port}/api/settings"))
+            .await
+            .expect_err("the gateway's own address is refused")
+            .to_string();
+        assert!(error.contains("Swage's own address"), "{name}: {error}");
+    }
+    let error = turn
+        .navigate(&format!("{test_server}/away"))
+        .await
+        .expect_err("a redirect to the gateway is refused")
+        .to_string();
+    assert!(error.contains("Swage's own address"), "{error}");
+
+    let form = turn.navigate(&format!("{test_server}/form")).await.unwrap();
+    let send = extract_ref_for_name(&form.output, "Send").expect("send button");
+    let error = turn
+        .click(&send)
+        .await
+        .expect_err("a form posted to the gateway is refused")
+        .to_string();
+    assert!(error.contains("Swage's own address"), "{error}");
+
+    // A frame is refused and told, with no action running to decide it.
+    let opened = turn
+        .navigate(&format!("{test_server}/embed"))
+        .await
+        .expect("the page around the frame opens")
+        .output;
+    assert!(opened.contains("Around it"), "{opened}");
+    let told = opened + &turn.snapshot().await.unwrap().output;
+    assert!(
+        told.contains("A frame in the page tried to open localhost and was stopped"),
+        "{told}"
+    );
+
+    let popup = turn
+        .navigate(&format!("{test_server}/popup"))
+        .await
+        .unwrap();
+    let open = extract_ref_for_name(&popup.output, "Open").expect("open button");
+    turn.click(&open).await.expect("the page itself stays");
+
+    turn.navigate(&format!("{test_server}/script"))
+        .await
+        .unwrap();
+    let said = turn.snapshot().await.unwrap().output;
+    assert!(said.contains("the script was refused"), "{said}");
+
+    assert_eq!(
+        *reached.lock().unwrap(),
+        Vec::<String>::new(),
+        "no request reached the gateway"
+    );
+    host.shutdown().await;
+}
+
 /// A site question whose timer interrupts the turn leaves the page where it
 /// was; the next turn's `browser_navigate` starts at once and is told that
 /// nobody answered.
@@ -1800,7 +2125,8 @@ async fn a_site_question_that_interrupts_its_turn_is_told_to_the_next_navigation
     let temp = TempDir::new().expect("temporary gateway root");
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let mut config = swage_config::ResolvedConfig::default();
-    config.runtime.tools.browser.binary_path = Some(isolated_browser_binary(&binary, temp.path()));
+    config.runtime.tools.browser.binary_path =
+        Some(isolated_browser_binary(&binary, temp.path(), &[]));
     config.runtime.tools.browser.screenshots = BrowserScreenshotPolicy::Off;
     let state = AppState::new_with_config_root(
         storage.clone(),
@@ -2989,7 +3315,7 @@ fn browser_config_with_screenshots(
     screenshots: BrowserScreenshotPolicy,
 ) -> BrowserToolConfig {
     BrowserToolConfig {
-        binary_path: Some(isolated_browser_binary(binary, root)),
+        binary_path: Some(isolated_browser_binary(binary, root, &[])),
         page_idle_secs: 30,
         process_idle_secs: 30,
         max_snapshot_bytes: 40_000,
@@ -3031,7 +3357,7 @@ impl std::ops::Deref for FixtureBrowser {
 
 /// Chromium keeps crash reports and certificate stores outside its profile.
 /// Give those child-process paths the same lifetime as the browser fixture.
-fn isolated_browser_binary(binary: &str, root: &std::path::Path) -> String {
+fn isolated_browser_binary(binary: &str, root: &std::path::Path, arguments: &[&str]) -> String {
     use std::os::unix::fs::PermissionsExt;
 
     let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
@@ -3053,7 +3379,11 @@ fn isolated_browser_binary(binary: &str, root: &std::path::Path) -> String {
             quote(directory.to_str().expect("UTF-8 browser environment path"))
         ));
     }
-    script.push_str(&format!("exec {} \"$@\"\n", quote(binary)));
+    script.push_str(&format!("exec {}", quote(binary)));
+    for argument in arguments {
+        script.push_str(&format!(" {}", quote(argument)));
+    }
+    script.push_str(" \"$@\"\n");
     let launcher = root.join("chromium-isolated");
     std::fs::write(&launcher, script).expect("write isolated browser launcher");
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700))
@@ -3306,7 +3636,7 @@ async fn spawn_probe_browser(
         .await
         .expect("probe profile");
     let child = swage_gateway::browser::chromium_command(
-        std::path::Path::new(&isolated_browser_binary(binary, root)),
+        std::path::Path::new(&isolated_browser_binary(binary, root, &[])),
         &profile,
         false,
     )
@@ -3495,9 +3825,24 @@ async fn login_page() -> Html<&'static str> {
     )
 }
 
+// `page`, saying whether Chromium restored it from the pages it keeps or
+// loaded it.
+fn telling_how_it_came(page: &str) -> Html<String> {
+    Html(format!(
+        r#"{page}
+        <p id="arrival"></p>
+        <script>
+            addEventListener('pageshow', event => {{
+                document.getElementById('arrival').textContent =
+                    event.persisted ? 'Restored by Chromium' : 'Loaded from the site';
+            }});
+        </script>"#
+    ))
+}
+
 // A visible text field, a link away and a button that does nothing.
-async fn typed_field_page() -> Html<&'static str> {
-    Html(
+async fn typed_field_page() -> Html<String> {
+    telling_how_it_came(
         r#"<!doctype html>
         <title>Typed field</title>
         <label>Account <input name="account"></label>
@@ -3535,7 +3880,7 @@ async fn same_origin_framed_field_page() -> Html<String> {
 }
 
 fn framed_field(frame: &str) -> Html<String> {
-    Html(format!(
+    telling_how_it_came(&format!(
         r#"<!doctype html>
         <title>Framed field</title>
         <label>Account <input name="account"></label>
@@ -3547,8 +3892,8 @@ fn framed_field(frame: &str) -> Html<String> {
 
 // A field whose button moves its value into a closed shadow root, which
 // shows it, and clears the field.
-async fn shadow_field_page() -> Html<&'static str> {
-    Html(
+async fn shadow_field_page() -> Html<String> {
+    telling_how_it_came(
         r#"<!doctype html>
         <title>Shadow field</title>
         <label>Account <input name="account"></label>
@@ -3572,8 +3917,8 @@ async fn frame_sink_page() -> Html<&'static str> {
 }
 
 // A text area in place of the field.
-async fn typed_area_page() -> Html<&'static str> {
-    Html(
+async fn typed_area_page() -> Html<String> {
+    telling_how_it_came(
         r#"<!doctype html>
         <title>Typed area</title>
         <label>Account <textarea name="account"></textarea></label>
@@ -3583,8 +3928,8 @@ async fn typed_area_page() -> Html<&'static str> {
 }
 
 // The same field, under a script that strips any styling put on it.
-async fn guarded_field_page() -> Html<&'static str> {
-    Html(
+async fn guarded_field_page() -> Html<String> {
+    telling_how_it_came(
         r#"<!doctype html>
         <title>Guarded field</title>
         <label>Account <input name="account"></label>

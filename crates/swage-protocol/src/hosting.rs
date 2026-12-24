@@ -702,6 +702,11 @@ pub struct EffectiveAgentDefinitionResponse {
     pub model_id: Option<String>,
     #[ts(optional, type = "unknown")]
     pub tool_permissions: Option<serde_json::Value>,
+    /// The tools `tool_permissions` names that the agent is not given in
+    /// this scope, each with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub tools_without_effect: Vec<crate::client::context::ToolWithoutEffect>,
     pub skills: Vec<String>,
     #[ts(optional, type = "unknown")]
     pub output_schema: Option<serde_json::Value>,

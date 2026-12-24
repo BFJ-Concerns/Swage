@@ -336,7 +336,9 @@ fn gated_tools(
             .clone()
             .into_iter()
             .collect(),
-        require_approval: crate::turn::expand_require_approval_entries(config),
+        require_approval: crate::turn::expand_require_approval_entries(config, |name| {
+            tools.iter().any(|tool| tool.name() == name)
+        }),
     };
     swage_tool::dispatch::enforced_approvals(&grants, Some(&policy), tools)
         .into_iter()
@@ -664,17 +666,7 @@ impl ResolvedScope {
 
 /// Tools currently registered with the gateway, for the approval picker.
 fn available_tools(state: &AppState) -> Vec<String> {
-    let dispatcher = state.active_tool_dispatcher();
-    let mut tools: Vec<String> = dispatcher
-        .registry()
-        .list()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    tools.extend(state.plugins.serving_tool_names());
-    tools.sort();
-    tools.dedup();
-    tools
+    state.tool_names().into_iter().collect()
 }
 
 /// The shipped defaults every relaxation is measured against.
@@ -1317,6 +1309,39 @@ mod tests {
             "a bundle of the shipped tools still asks about each: {:?}",
             reading.relaxed
         );
+    }
+
+    #[tokio::test]
+    async fn an_approval_entry_covers_the_tool_whose_name_a_bundle_shares() {
+        let (state, _, _root) = fixture().await;
+        let mut config = state.active_config();
+        config
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .insert("file_read".into(), vec!["web_fetch".into()]);
+        config.runtime.tools.permissions.require_approval =
+            vec![swage_config::model::RequireApprovalEntry::Simple(
+                "file_read".into(),
+            )];
+        state.replace_runtime(
+            config,
+            state.active_provider(),
+            crate::tool::ToolDispatcher::allow_all(vec![Arc::new(
+                crate::tool::file_read::FileReadTool {
+                    max_output_bytes: 4096,
+                },
+            )
+                as Arc<dyn crate::tool::Tool>]),
+        );
+        let reading = ResolvedScope::resolve(&state, &SettingsScope::Install)
+            .await
+            .unwrap()
+            .reading(&state)
+            .await
+            .unwrap();
+        assert_eq!(reading.gated_tools, ["file_read", "web_fetch"]);
     }
 
     #[tokio::test]

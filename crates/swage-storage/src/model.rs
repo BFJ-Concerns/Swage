@@ -1386,6 +1386,22 @@ impl TurnIsolation {
     }
 }
 
+/// The conversation a maker's program keeps of a thread, by which the next
+/// turn can go on with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramConversation {
+    /// The program's own id for it.
+    pub id: String,
+    /// What the program was run with, which a turn going on with it must
+    /// match.
+    pub setup: String,
+    /// The last turn the conversation holds.
+    pub last_turn_id: Uuid,
+    /// What was said in the thread before the conversation began, as the
+    /// program was told it. The conversation itself does not hold it.
+    pub said_before: String,
+}
+
 /// A single agent turn within a thread.
 ///
 /// Turns belong to a thread (not directly to a session). Each turn captures
@@ -3035,9 +3051,16 @@ pub struct WorkflowRunWorkerPlacement {
 /// with the turn-graph step a run serves.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkflowRunModels {
-    pub roles: std::collections::BTreeMap<String, String>,
+    /// The model each of the script's applicable roles was given, by
+    /// catalogue key, or `None` for a role that names none: its work runs
+    /// where the run's other unnamed work does.
+    pub roles: std::collections::BTreeMap<String, Option<String>>,
+    /// The vendor family of the model each role runs on, where known.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub role_families: std::collections::BTreeMap<String, String>,
     /// The scope whose catalogue the run's own model names are read in: the
-    /// conversation that started the run, for a run a conversation started.
+    /// conversation that started the run, for a run a conversation started,
+    /// and the topic's workflow catalogue for any other.
     pub catalogue_scope: Option<WorkflowCatalogueScope>,
     /// The model of the conversation that started the run, which its work
     /// that names no model runs on.

@@ -1,37 +1,44 @@
 // divergent-survey — blind divergent survey of approaches to one design
 // problem: survey the published theory of the outcome, then propose several
-// genuinely different approaches split across both model families — half
+// genuinely different approaches split across two proposers — half
 // seeded with disjoint slices of the research, half blank-slate — each
 // abandoning a named assumption of the conventional route, cross-critique
-// with the opposite family, then surface a RANKED comparison (never a single
+// by the other one, then surface a RANKED comparison (never a single
 // winner) for the human and main agent to decide together.
 
 export const meta = {
+  // Each role runs on the model the caller names for it under args.models,
+  // and on the model of the conversation that started the run where none is
+  // named, or the topic's default model where no conversation started it.
   modelRoles: {
-    "workflow.divergent-survey.worker.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
-    "workflow.divergent-survey.worker.claude": {"defaultModel": "anthropic:claude-opus-5-5"},
-    "workflow.divergent-survey.proposer.claude": {"defaultModel": "anthropic:claude-fable-5-1"}
+    "first": {"overrideFrom": "/models/first"},
+    "second": {"overrideFrom": "/models/second"}
   },
 };
 
-// Worker policy — declared once per family; every agent() call spreads its
-// family's pins. Critique and
-// synthesis work over a decided table, so they hold the resting level, with
-// Claude's adversarial critique leg priced at high (references/
-// effort-calibration.md). The GPT side pins the flagship: every GPT leg
-// here researches, critiques, or synthesises — judgement work, not the
-// collection floor. Pin model and effort together on every call: an unpinned
-// call has no model to ride.
 const run_dir = args.run_dir;
 if (typeof run_dir !== "string" || !run_dir.startsWith("/"))
   throw new Error(
     "divergent-survey: run_dir is required — an isolated empty directory outside the project where every worker is placed, so no proposer finds an incumbent to anchor on"
   );
 
-const FAMILY = {
-  gpt: () => ({ model: workerModel("workflow.divergent-survey.worker.gpt"), effort: "medium", cwd: run_dir }),
-  claude: () => ({ model: workerModel("workflow.divergent-survey.worker.claude"), effort: "high", cwd: run_dir }),
-};
+const READERS = ["first", "second"];
+// What each reader ran on, for whoever reads the result: a finding counts as
+// cross-family only where both families are known and differ.
+const readers = Object.fromEntries(
+  READERS.map((name) => [name, { model: workerModel(name), family: workerFamily(name) }]),
+);
+const crossFamily = Boolean(readers.first.family && readers.second.family
+  && readers.first.family !== readers.second.family);
+if (!crossFamily)
+  log("[staffing] the two readers are not known to be of different model families; name one of each in args.models.first and args.models.second for a cross-family survey");
+
+// Adversarial reading is priced at high effort on a Claude model and at the
+// resting level on any other (references/effort-calibration.md).
+const readerEffort = (name) => (readers[name].family === "claude" ? "high" : "medium");
+const WORKER = Object.fromEntries(
+  READERS.map((name) => [name, () => ({ model: workerModel(name), effort: readerEffort(name), cwd: run_dir })]),
+);
 
 // Run this when an important part's option space has not been walked, or when the
 // human has offered a specific approach where only an outcome was required (anchor
@@ -64,11 +71,13 @@ const FAMILY = {
 //       "constraints": "hard external facts that bound any approach (integrations, environments, limits)",
 //       "importance":  "why this part is load-bearing (optional; scales how hard critics push)"
 //     },
+//     "models": { "first": "…", "second": "…" },  // optional: the model each reader runs on, by catalogue key or alias; name two families for a cross-family run
 //     "count":  4,            // how many divergent approaches (default 4; even keeps the family split balanced)
 //     "angles": ["...", ...]  // optional divergence stances; sensible defaults below
 //   }
 //
-// OUTPUT (the run's result): { brief, angles, research[], approaches[], syntheses[] }.
+// OUTPUT (the run's result): { readers, cross_family, brief, angles, research[], approaches[],
+// syntheses[] }. readers gives the model and family each of the two ran on.
 // The main session reads this, relays the ranked options + decisive questions to the
 // human, and they choose. The research digest is worth carrying into that discussion.
 // Nothing is written to disk here.
@@ -90,29 +99,19 @@ const angles =
     ? args.angles
     : DEFAULT_ANGLES;
 
-// 50/50 family split for proposers: even indices propose on the GPT side, odd
-// on Claude, so
-// neither family dominates the idea pool. The critic is always the OTHER family, so no
-// approach is ever judged only by its own kind.
-const proposerFamily = (i) => (i % 2 === 0 ? "gpt" : "claude");
-const opposite = (family) => (family === "gpt" ? "claude" : "gpt");
+// 50/50 split for proposers: even indices propose on the first reader's model, odd
+// on the second's, so neither dominates the idea pool. The critic always runs on the
+// OTHER one, so with two families no approach is judged only by its own kind.
+const proposerFor = (i) => READERS[i % 2];
+const other = (reader) => (reader === "first" ? "second" : "first");
 
-// Proposing explores a deliberately open option space — the named residue that steps
-// the GPT side above its declared default. The Claude proposers also step UP a tier: the
-// surviving proposals feed a commission — intent text that steers an entire build —
-// so the drafting leg runs the top Claude tier (references/model-selection.md —
-// leverage prices the top tier). Critique and synthesis stay on the declared
-// defaults deliberately, not as an economy: a reviewer below the drafting tier
-// previews the weakest reader who will execute the finished text.
-const PROPOSE_OPTS = {
-  gpt: () => ({ ...FAMILY.gpt(), effort: "high" }),
-  claude: () => ({ model: workerModel("workflow.divergent-survey.proposer.claude"), effort: "high", cwd: run_dir }),
-};
+// Proposing explores a deliberately open option space, the named residue that
+// prices every proposer at high effort.
 
 // Stage 0 surveys the published theory of the OUTCOME — how outcomes of this kind
 // are achieved well, and where common approaches fail — before any approach exists.
 // Two complementary questions, so the digest carries both the attractors and the
-// repellers of the design space. Research runs on the GPT side with
+// repellers of the design space. Research runs on the first reader's model with
 // web-search tool grants, and on the declared default level: the
 // survey is bounded retrieval whose digest informs proposing without itself being
 // the proposal.
@@ -463,7 +462,7 @@ const research = (
     RESEARCH_QUESTIONS.map(({ kind, question }) => () => {
       dispatching(`research:${kind}`, "re-briefed", "each survey question is bounded retrieval on its own; the two questions deliberately look in opposite directions");
       return agent(researchPrompt(question), {
-        ...FAMILY.gpt(),
+        ...WORKER.first(),
         schema: researchSchema,
         label: `research:${kind}`,
       }).then((r) => (r ? r.findings.map((f) => ({ kind, ...f })) : []));
@@ -476,8 +475,8 @@ log(`${research.length} research findings gathered`);
 // brief alone — grounded prior art and unanchored invention in one pool, with the
 // cross-critique arbitrating between them. Dealing the findings round-robin keeps
 // the informed proposers from converging on one discovered pattern. At the default
-// even count >= 4 the informed half spans both families (even/odd indices alternate
-// family); a smaller or odd count collapses that to one family, so it is logged
+// even count >= 4 the informed half spans both readers (even/odd indices alternate
+// between them); a smaller or odd count collapses that to one, so it is logged
 // rather than silently assumed. An empty slice (digest smaller than the informed
 // half) degrades that slot to blank-slate rather than shipping an empty block.
 const informedCount = research.length ? Math.floor(count / 2) : 0;
@@ -488,42 +487,43 @@ const researchSlice = (k) => {
 if (informedCount === 0) {
   log("research digest empty — every proposer runs blank-slate");
 } else if (informedCount < 2) {
-  log("informed half is a single proposer — research-seeded proposing is one family only this run");
+  log("informed half is a single proposer — research-seeded proposing is on one reader's model only this run");
 }
 
-// Stage 1+2 as a pipeline: each proposal flows straight into its cross-family critique,
+// Stage 1+2 as a pipeline: each proposal flows straight into its critique by the other reader,
 // so a fast proposer is critiqued while a slow proposer is still thinking.
 phase("propose+critique");
 const items = Array.from({ length: count }, (_, i) => ({
   i,
   angle: angles[i % angles.length],
-  family: proposerFamily(i),
+  reader: proposerFor(i),
   findings: i < informedCount ? researchSlice(i) : null,
 }));
 
 const pairs = await pipeline(
   items,
   (item) => {
-    dispatching(`propose:${item.family}:${item.i}`, "re-briefed", "every proposer is an independent angle by design — a research-seeded or blank-slate worker that shares no other proposer's context, so the pool diverges");
+    dispatching(`propose:${item.reader}:${item.i}`, "re-briefed", "every proposer is an independent angle by design — a research-seeded or blank-slate worker that shares no other proposer's context, so the pool diverges");
     return agent(proposePrompt(item.angle, item.findings), {
-      ...PROPOSE_OPTS[item.family](),
+      ...WORKER[item.reader](),
+      effort: "high",
       schema: approachSchema,
-      label: `propose:${item.family}:${item.i}`,
+      label: `propose:${item.reader}:${item.i}`,
     });
   },
   (approach, item) => {
     if (!approach) return null; // proposer collapsed after retries; drop this slot
-    const critic = opposite(item.family);
-    dispatching(`critique:${critic}:${item.i}`, "re-briefed", "the critic is the opposite family by design: a proposer continuing into its own critique would judge its own kind's work");
+    const critic = other(item.reader);
+    dispatching(`critique:${critic}:${item.i}`, "re-briefed", "the critic is the other reader by design: a proposer continuing into its own critique would judge its own work");
     // The critic sees the same findings slice the proposer had, so research-backed
     // evidence is checkable rather than waved through on the citation's say-so.
     return agent(critiquePrompt(approach, item.findings), {
-      ...FAMILY[critic](),
+      ...WORKER[critic](),
       schema: critiqueSchema,
       label: `critique:${critic}:${item.i}`,
     }).then((critique) => ({
       angle: item.angle,
-      proposer: item.family,
+      proposer: item.reader,
       critic,
       researched: item.findings !== null,
       approach,
@@ -544,7 +544,7 @@ if (flagged.length) {
   log(`${flagged.length} critique(s) carry a concern about the brief or inputs themselves — read these before acting on the verdicts: ${flagged.map((p) => p.approach.approach_name).join(", ")}`);
 }
 
-// Both families synthesise from everything, so the ranking is not one family's read of
+// Both readers synthesise from everything, so the ranking is not one reader's view of
 // the table. The main session compares the two rankings when relaying to the human.
 // Fan-in guard applied here: over the bound, distil each pair to a synopsis first
 // (each distiller reads ONE pair — bounded input by construction), then rank the
@@ -555,12 +555,12 @@ if (JSON.stringify(valid).length > SYNTHESIS_INPUT_BOUND) {
   log(`pairs exceed ${SYNTHESIS_INPUT_BOUND} chars serialised — distilling before synthesis`);
   const synopses = await parallel(
     valid.map((pair, k) => () => {
-      dispatching(`distil:${k}`, "re-briefed", "distillation compresses one decided pair; a fresh worker on an alternating family keeps neither family's compression the only view");
+      dispatching(`distil:${k}`, "re-briefed", "distillation compresses one decided pair; a fresh worker on alternating readers keeps neither one's compression the only view");
       return agent(synopsisPrompt(pair), {
         // Distillation is compression of a single decided pair, not judgement over
-        // the table — but alternate the family per pair so neither family's
+        // the table — but alternate the reader per pair so neither one's
         // compression is the only view the rankers ever see.
-        ...FAMILY[k % 2 === 0 ? "gpt" : "claude"](),
+        ...WORKER[READERS[k % 2]](),
         schema: synopsisSchema,
         label: `distil:${k}`,
       });
@@ -592,18 +592,20 @@ if (JSON.stringify(valid).length > SYNTHESIS_INPUT_BOUND) {
 
 const syntheses = (
   await parallel(
-    ["gpt", "claude"].map((family) => () => {
-      dispatching(`synthesise:${family}`, "re-briefed", "both families rank the whole table fresh, so the ranking is not one proposer's or critic's read of its own entries");
+    READERS.map((reader) => () => {
+      dispatching(`synthesise:${reader}`, "re-briefed", "both readers rank the whole table fresh, so the ranking is not one proposer's or critic's read of its own entries");
       return agent(synthesisPrompt(table), {
-        ...FAMILY[family](),
+        ...WORKER[reader](),
         schema: synthesisSchema,
-        label: `synthesise:${family}`,
-      }).then((s) => (s ? { family, ...s } : null));
+        label: `synthesise:${reader}`,
+      }).then((s) => (s ? { reader, family: readers[reader].family, ...s } : null));
     }),
   )
 ).filter(Boolean);
 
 return {
+  readers,
+  cross_family: crossFamily,
   brief,
   angles,
   research,

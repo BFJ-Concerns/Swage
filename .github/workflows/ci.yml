@@ -8,7 +8,10 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    # A release's commit is pushed to a branch under release-candidate/ before
+    # it is tagged (`just check-release --hosted`), so it is checked here
+    # while nobody has been offered it.
+    branches: [main, "release-candidate/**"]
 
 permissions:
   contents: read

@@ -1503,7 +1503,7 @@ pub(super) async fn choose_worker_model(
             key: run_models
                 .roles
                 .values()
-                .any(|bound| bound == named)
+                .any(|bound| bound.as_deref() == Some(named))
                 .then(|| named.to_owned()),
             opened_on: None,
         };
@@ -1694,7 +1694,7 @@ async fn resolve_agent_call_config(
         if !task_model || holds_its_model {
             definition.model_id = None;
         }
-        config = crate::turn::apply_task_definition(config, &definition)
+        config = crate::turn::apply_task_definition(config, &definition, &state.tool_names())
             .map_err(|error| error.to_string())?;
     }
     Ok(CallConfig {

@@ -1093,6 +1093,11 @@ async fn delegated_turn_uses_its_own_catalogue_key_for_plugin_settings() {
         .entries
         .insert("local".into(), Default::default());
     config.models.default = "parent-route".into();
+    // The plugin's tool shares its name with a bundle that holds another, and
+    // is a variant, which is chosen only once the child's session exists.
+    config.runtime.tools.permissions.allow = vec!["read_prefs".into()];
+    config.runtime.tools.permissions.bundles =
+        [("read_prefs".into(), vec!["file_read".into()])].into();
     for key in ["parent-route", "child-route"] {
         config.models.entries.insert(
             key.into(),
@@ -1157,6 +1162,7 @@ async fn delegated_turn_uses_its_own_catalogue_key_for_plugin_settings() {
         version = "1"
         description = "Editing preferences."
         script = "plugin.js"
+        variant_of = ["tools.read_prefs"]
         [[provides.tools]]
         name = "read_prefs"
         description = "Read preferences."
@@ -1229,7 +1235,7 @@ async fn delegated_turn_uses_its_own_catalogue_key_for_plugin_settings() {
         .await
         .unwrap();
     assert!(matches!(outcome, DelegationOutcome::Completed(_)));
-    let requests = captured.lock().unwrap();
+    let requests = std::mem::take(&mut *captured.lock().unwrap());
     assert_eq!(requests.len(), 2);
     assert!(
         requests[1]
@@ -1243,6 +1249,26 @@ async fn delegated_turn_uses_its_own_catalogue_key_for_plugin_settings() {
             )),
         "{:?}",
         requests[1].messages
+    );
+    let child = storage
+        .list_sessions_by_agent_id("a")
+        .await
+        .unwrap()
+        .remove(0);
+    let thread = storage.list_by_session(child.id).await.unwrap().remove(0);
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&storage.get_snapshot(turn.id).await.unwrap().unwrap()).unwrap();
+    assert_eq!(
+        snapshot["effective_tool_permissions"],
+        json!({
+            "sent": ["read_prefs"], "allow": ["read_prefs"], "deny": [], "require_approval": []
+        }),
+        "the record names the tool the plugin gave the child"
     );
 }
 
