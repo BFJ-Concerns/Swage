@@ -9,8 +9,10 @@
 //! the output limit asked for, why generation stopped (a response cut off at
 //! its length limit included), the tokens and cost reported, and what came
 //! back — text, reasoning and the tool calls asked for — or the error that
-//! ended it, with the body sent where the adapter prepares it as it sends
-//! and no request snapshot can reproduce it. Recorded text is masked of every
+//! ended it, with the request it sent: the one its adapter built, or the
+//! one an adapter that prepares its body as it sends, or a wrapper that
+//! replaced the body, stated. A call whose request never left records
+//! none. Recorded text is masked of every
 //! registered secret value before it is written. A completion that does not
 //! stream comes back naming the model that served it, so a caller behind a
 //! chain of several providers can tell which one answered.
@@ -183,8 +185,11 @@ struct CompletionAccount {
     /// The provider's own account of the response: its raw stop reason,
     /// usage and the size of each kind of content block.
     provider_witness: Option<swage_core::ProviderResponseWitness>,
-    /// The body an adapter that prepares it as it sends stated it sent.
+    /// The request the call sent: the one its adapter built for a stream,
+    /// or the one an adapter or a wrapper stated it sent.
     sent_request: Option<Value>,
+    /// Whether a stream's request may have left, where its adapter says.
+    departure: Option<swage_core::RequestDeparture>,
     /// Supplied reasoning the request carried that the model does not take.
     left_out_reasoning: Option<LeftOutReasoning>,
     /// The provider the call went to, where it is a configured one.
@@ -228,6 +233,7 @@ impl CompletionAccount {
             interrupted: false,
             provider_witness: None,
             sent_request: None,
+            departure: None,
             left_out_reasoning: None,
             provider_id: None,
             sent_at: Utc::now(),
@@ -402,8 +408,12 @@ impl CompletionAccount {
                 self.opening = RequestOpening::of(&request["body"]);
                 self.sent_request = Some(request.clone());
             }
-            // The failure that follows it is what the record keeps.
-            StreamChunk::ProviderRequestNotSent | StreamChunk::ProviderRequestHeld(_) => {}
+            // The failure that follows it is what the record keeps, and no
+            // request was sent.
+            StreamChunk::ProviderRequestNotSent => self.sent_request = None,
+            StreamChunk::ProviderRequestHeld(departure) => {
+                self.departure = Some(departure.clone());
+            }
             // A one-off completion has no later request to send it back on.
             StreamChunk::NativeReasoning(_)
             | StreamChunk::ProviderAttempt(_)
@@ -496,8 +506,15 @@ impl CompletionAccount {
             cost_usd: self.cost,
             duration_ms: Some(duration_ms),
         };
+        // A stream stopped before its transport was handed the request sent
+        // none.
+        let request = self.sent_request.as_ref().filter(|_| {
+            self.departure
+                .as_ref()
+                .is_none_or(swage_core::RequestDeparture::may_have_left)
+        });
         let mut returned = json!({
-            "request": self.sent_request,
+            "request": request,
             "provider_stop_reason": self.provider_stop_reason,
             "provider_witness": self.provider_witness,
             "content": self.content,
@@ -914,13 +931,15 @@ impl LlmProvider for RecordingProvider {
             request.max_tokens,
             true,
         );
-        // A stream states the body it sent only where a wrapper replaced
-        // it, so a conversation's call is judged by the body its adapter
-        // builds, which is the one sent otherwise.
+        // A stream states the request it sent only where a wrapper replaced
+        // the body or its adapter prepares it as it sends. Otherwise the one
+        // its adapter builds is the one sent: the call's record keeps it, and
+        // a conversation's call is judged by it.
+        let built = self.inner.provider_request_snapshot(&request, true);
         if account.attribution.is_some() {
-            account.opening =
-                RequestOpening::of(&self.inner.provider_request_snapshot(&request, true)["body"]);
+            account.opening = RequestOpening::of(&built["body"]);
         }
+        account.sent_request = (!built["body"].is_null()).then_some(built);
         let pending = self.pending(account, &request.messages);
         Box::pin(RecordingStream {
             inner: self.inner.stream(request),
@@ -1570,6 +1589,75 @@ mod tests {
         assert_eq!(record[0].cache_read_tokens, 3000);
         assert_eq!(record[0].cache_write_tokens, 3100);
         assert_eq!(record[0].stated_lifetime_seconds, Some(3600));
+    }
+
+    /// A streamed call's record holds the request its adapter built, which
+    /// is the one sent where nothing replaced it. One whose request never
+    /// left, or whose stream was stopped before its transport was handed
+    /// the request, holds none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_streamed_completion_is_recorded_with_the_request_it_sent() {
+        let streaming = |storage: &Arc<SqliteStorage>, chunks: Vec<StreamChunk>| {
+            let storage = Arc::clone(storage) as Arc<dyn Storage>;
+            RecordingProvider::new(
+                Arc::new(crate::test_support::MockProvider::new(chunks)),
+                Arc::clone(&storage),
+                SecretManager::new(storage),
+            )
+        };
+        let asked = || CompletionRequest {
+            messages: vec![ChatMessage::new(swage_core::Role::User, "What was sent")],
+            ..request(None)
+        };
+        let done = || StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        };
+        let recorded = |chunks: Vec<StreamChunk>| async move {
+            let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+            let _: Vec<StreamChunk> = streaming(&storage, chunks).stream(asked()).collect().await;
+            completions(&storage, 1).await.remove(0).metadata
+        };
+
+        let sent = recorded(vec![done()]).await;
+        assert_eq!(sent["streamed"], true);
+        assert_eq!(
+            sent["request"]["body"]["messages"][0]["content"][0]["text"],
+            "What was sent"
+        );
+
+        let left = swage_core::RequestDeparture::default();
+        left.mark();
+        let sent = recorded(vec![StreamChunk::ProviderRequestHeld(left), done()]).await;
+        assert!(sent["request"]["body"].is_object());
+
+        // A wrapper replaced the body: the record keeps the one that left.
+        let replaced = recorded(vec![
+            StreamChunk::ProviderRequestSent {
+                request: json!({ "body": { "marker": "as-it-left" } }),
+                destination: None,
+            },
+            done(),
+        ])
+        .await;
+        assert_eq!(replaced["request"]["body"]["marker"], "as-it-left");
+
+        let never_left = recorded(vec![
+            StreamChunk::ProviderRequestNotSent,
+            StreamChunk::Error {
+                message: "no connection".into(),
+            },
+        ])
+        .await;
+        assert_eq!(never_left["request"], Value::Null);
+
+        let held = recorded(vec![
+            StreamChunk::ProviderRequestHeld(swage_core::RequestDeparture::default()),
+            StreamChunk::Error {
+                message: "stopped".into(),
+            },
+        ])
+        .await;
+        assert_eq!(held["request"], Value::Null);
     }
 
     #[tokio::test(flavor = "multi_thread")]
