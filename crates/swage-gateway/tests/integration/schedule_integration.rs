@@ -2033,6 +2033,7 @@ async fn completed_runs_deliver_to_a_surface_through_the_surface_substrate() {
             title: "Schedule output".into(),
             library_entry_id: None,
         },
+        "user",
     )
     .await
     .unwrap();
@@ -2108,6 +2109,7 @@ async fn surface_delivery_rejects_a_surface_of_another_session_and_any_fresh_pol
             title: "Owner's surface".into(),
             library_entry_id: None,
         },
+        "user",
     )
     .await
     .unwrap();

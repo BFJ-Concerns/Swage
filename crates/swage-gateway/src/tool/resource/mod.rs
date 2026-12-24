@@ -78,6 +78,8 @@ mod conversation;
 mod conversation_turn;
 mod definition;
 mod pending_question;
+#[cfg(test)]
+mod recorded_acts_tests;
 mod recovery_export;
 mod remembered_answer;
 mod route_call;

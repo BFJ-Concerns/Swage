@@ -344,14 +344,18 @@ that made them. Changes to the turn graph, secrets, plugins, surfaces and
 remembered answers, and what an agent does in your place, have records of
 their own kinds in the same audit trail.
 
-Branching a conversation, setting a branch aside, stopping a turn, resuming a
-workflow run, creating a surface and choosing the surfaces new sessions in a
-topic open with are in the audit trail too, but the record does not say whether
-you or an agent asked for them. Some changes have no record of their own,
-whether an agent or you make them: creating or deleting a topic, starting or
-deleting a conversation, attaching or archiving reference material, capturing a
-recovery export and restarting the gateway. For all of these, an agent's call
-is still in the record of its own turn.
+Creating or deleting a topic, deleting a conversation, attaching or archiving
+reference material and capturing a recovery export are recorded there too, and
+the record stays when the conversation is deleted. So are branching a
+conversation, setting a branch aside, stopping a turn and creating a surface,
+in the record of the conversation they were done to. Each names the agent and
+its conversation where an agent did it.
+
+Resuming a workflow run and choosing the surfaces new sessions in a topic open
+with are in the audit trail, but the record does not say whether you or an
+agent asked for them. Starting a conversation and restarting the gateway have
+no record of their own, whether an agent or you do it. For all of these, an
+agent's call is still in the record of its own turn.
 
 ## Effort
 

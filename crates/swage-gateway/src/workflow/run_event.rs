@@ -73,7 +73,7 @@ impl RunEventSource {
                 surface: "agent",
                 agent_id: Some(agent.agent_id.to_string()),
                 session_id: Some(agent.session_id),
-                turn_id: None,
+                turn_id: agent.turn_id,
             },
             None => Self {
                 surface: "operator",

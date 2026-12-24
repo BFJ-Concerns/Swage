@@ -2,6 +2,7 @@
 //! A claim holds only this session's lock across creation of the pending row.
 //! The turn then owns the slot while admission, execution and delivery await.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as IndexLock, Weak};
 
@@ -107,7 +108,9 @@ enum Slot {
         /// Withdraws the turn's provider calls; a child of `token`, which
         /// a Stop cancels first.
         withdrawal: CancellationToken,
-        stop_requested: bool,
+        /// Who asked for the Stop, in the words its questions are settled
+        /// with, once one is accepted.
+        stop_requested: Option<Cow<'static, str>>,
     },
     /// The owner has chosen its terminal state and is delivering it. Stop
     /// is no longer acknowledged; the session is not yet free.
@@ -190,7 +193,11 @@ impl SessionTurns {
     /// settled with the Stop's reason before the turn's own cancellation can
     /// settle it with another. The owner waits under the slot lock, so it
     /// settles the turn after both.
-    pub async fn stop(&self, record_stop: impl AsyncFnOnce(Uuid)) -> Option<Uuid> {
+    pub async fn stop(
+        &self,
+        reason: Cow<'static, str>,
+        record_stop: impl AsyncFnOnce(Uuid),
+    ) -> Option<Uuid> {
         let mut slot = self.slot.lock().await;
         let Slot::Running {
             turn_id,
@@ -202,22 +209,23 @@ impl SessionTurns {
             return None;
         };
         tracing::info!(session_id = %self.id, %turn_id, "turn stop accepted");
-        *stop_requested = true;
+        *stop_requested = Some(reason);
         withdrawal.cancel();
         record_stop(*turn_id).await;
         token.cancel();
         Some(*turn_id)
     }
 
-    /// Read the cancellation reason after any Stop has recorded its questions.
-    pub async fn cancellation_reason(&self, turn_id: Uuid) -> &'static str {
+    /// Who stopped `turn_id`, where a Stop did, read after that Stop has
+    /// recorded its questions.
+    pub async fn stop_reason(&self, turn_id: Uuid) -> Option<Cow<'static, str>> {
         match &*self.slot.lock().await {
             Slot::Running {
                 turn_id: running,
-                stop_requested: true,
+                stop_requested,
                 ..
-            } if *running == turn_id => super::STOPPED_BY_PERSON,
-            _ => "turn cancelled",
+            } if *running == turn_id => stop_requested.clone(),
+            _ => None,
         }
     }
 
@@ -305,7 +313,7 @@ impl SessionTurns {
                 ..
             } if *running == turn_id => {
                 let cancelled = token.is_cancelled() && proposed != TurnState::Interrupted;
-                let state = if *stop_requested || cancelled {
+                let state = if stop_requested.is_some() || cancelled {
                     TurnState::Cancelled
                 } else {
                     proposed
@@ -359,7 +367,7 @@ impl TurnClaim {
             turn_id,
             token: token.clone(),
             withdrawal: withdrawal.clone(),
-            stop_requested: false,
+            stop_requested: None,
         };
         OwnedTurn {
             session: self.session,
@@ -373,7 +381,7 @@ impl TurnClaim {
 }
 
 /// Unique authority to settle the claimed turn. Its token is shared with
-/// execution and shutdown, while only a person's Stop sets stop_requested.
+/// execution and shutdown, while only a Stop sets stop_requested.
 /// An owner dropped without releasing — its task panicked or was dropped —
 /// frees the session without draining its queue.
 pub(crate) struct OwnedTurn {
@@ -577,7 +585,10 @@ mod tests {
                     .await
                     .unwrap()
                     .start(turn_id, CancellationToken::new());
-                session.stop(async |_| {}).await.unwrap();
+                session
+                    .stop(crate::turn::STOPPED_BY_PERSON.into(), async |_| {})
+                    .await
+                    .unwrap();
                 assert!(owner.release(TurnState::Cancelled).await.is_none());
             })
             .await;
@@ -663,7 +674,7 @@ mod tests {
         assert!(!withdrawal.is_cancelled());
         assert_eq!(
             session
-                .stop(async |id| {
+                .stop(crate::turn::STOPPED_BY_PERSON.into(), async |id| {
                     assert_eq!(id, turn_id);
                     assert!(withdrawal.is_cancelled(), "withdrawn before the record");
                     assert!(!token.is_cancelled());

@@ -524,6 +524,9 @@ pub struct ConversationService {
     /// The work the conversations this service creates are opened in:
     /// nothing where the person opens them.
     opened_in: crate::work_behind::Behind,
+    /// The agent making or setting aside a branch through this service,
+    /// where it is not the person.
+    made_by: Option<swage_storage::ActingAgent>,
 }
 
 impl ConversationService {
@@ -536,6 +539,7 @@ impl ConversationService {
             broadcast,
             turns: None,
             opened_in: crate::work_behind::Behind::NOTHING,
+            made_by: None,
         }
     }
 
@@ -543,6 +547,13 @@ impl ConversationService {
     /// ([`crate::work_behind`]).
     pub(crate) fn opened_in(mut self, work: crate::work_behind::Behind) -> Self {
         self.opened_in = work;
+        self
+    }
+
+    /// Name the agent this service acts for in the record of each branch it
+    /// makes or sets aside.
+    pub(crate) fn made_by(mut self, agent: Option<swage_storage::ActingAgent>) -> Self {
+        self.made_by = agent;
         self
     }
 
@@ -1068,6 +1079,7 @@ impl ConversationService {
                 req.from_message_id,
                 req.before.unwrap_or(false),
                 unsettled_turn,
+                self.made_by.clone(),
             )
             .await?;
 
@@ -1130,6 +1142,14 @@ impl ConversationService {
         self.storage
             .update_state(thread.id, ThreadState::Abandoned)
             .await?;
+        let mut metadata = serde_json::json!({
+            "child_thread_id": branch.child_thread_id,
+            "parent_thread_id": branch.parent_thread_id,
+            "branched_from_message_id": branch.branched_from_message_id,
+        });
+        if let Some(agent) = &self.made_by {
+            agent.name_in(&mut metadata);
+        }
         self.storage
             .create_audit_event(NewAuditEvent {
                 id: Uuid::new_v4().to_string(),
@@ -1141,11 +1161,7 @@ impl ConversationService {
                     "Abandoned branch thread {} (branched from thread {} at message {})",
                     thread.id, branch.parent_thread_id, branch.branched_from_message_id
                 ),
-                metadata: serde_json::json!({
-                    "child_thread_id": branch.child_thread_id,
-                    "parent_thread_id": branch.parent_thread_id,
-                    "branched_from_message_id": branch.branched_from_message_id,
-                }),
+                metadata,
             })
             .await?;
 

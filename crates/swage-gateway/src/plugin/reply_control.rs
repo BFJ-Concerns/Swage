@@ -45,6 +45,9 @@ use crate::config_change::RouteCaller;
 use crate::state::AppState;
 use crate::tool_executor::GatewayToolContext;
 
+/// The audit event that keeps a control's start, before its handler can act.
+const STARTED_EVENT_KIND: &str = "plugin_reply_control_started";
+
 /// The audit event that accounts for a control once it has ended, whose id is
 /// the invocation's.
 pub(crate) const INVOKED_EVENT_KIND: &str = "plugin_reply_control_invoked";
@@ -87,6 +90,16 @@ pub struct ReplyControlCall<'a> {
     pub plugin: &'a str,
     pub control: &'a str,
     pub request: InvokeReplyControlRequest,
+}
+
+impl ControlAdmission<'_> {
+    /// The operation the control was run by, by its route's `operation_id`.
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::Private { .. } => "invoke_reply_control",
+            Self::Offered { .. } => "invoke_offered_reply_control",
+        }
+    }
 }
 
 enum ControlAdmission<'a> {
@@ -271,6 +284,7 @@ async fn invoke_control(
     }
     let (settled, browser) = session_config_with_browser(state, &session).await?;
     let scope = SessionScope::build(state, &session, settled, browser).await;
+    let operation = admission.operation();
     let (plugin, target) = match admission {
         ControlAdmission::Private {
             plugin,
@@ -387,6 +401,10 @@ async fn invoke_control(
     // The action runs to its end and its account is written on a task of
     // its own: a person who leaves the page while the action waits on their
     // answer, or a dropped request, leaves the action and its record whole.
+    // An agent's request is dropped only where the agent is stopped, and
+    // what it set going in another conversation is stopped with it.
+    let agent_stopped = tokio_util::sync::CancellationToken::new();
+    let _stops_with_agent = caller.agent().map(|_| agent_stopped.clone().drop_guard());
     tokio::spawn(async move {
         let _admission = authority;
         // The invocation is on the record before the plugin can act, so an
@@ -398,7 +416,7 @@ async fn invoke_control(
                 session_id: Some(session_id),
                 entity_kind: "plugin".to_owned(),
                 entity_id: plugin.clone(),
-                event_kind: "plugin_reply_control_started".to_owned(),
+                event_kind: STARTED_EVENT_KIND.to_owned(),
                 summary: format!(
                     "Reply control {} of plugin {} started on a reply",
                     control, plugin
@@ -424,6 +442,7 @@ async fn invoke_control(
         record_agents(
             &state,
             &caller,
+            operation,
             &work,
             &action.reference,
             session_id,
@@ -442,6 +461,10 @@ async fn invoke_control(
             biased;
             () = authority_stop.cancelled() => {
                 action.lifetime.interrupt("the session permission preset changed".to_owned());
+                run.await
+            }
+            () = agent_stopped.cancelled() => {
+                action.lifetime.interrupt("the agent that ran it was stopped".to_owned());
                 run.await
             }
             outcome = &mut run => outcome,
@@ -591,11 +614,70 @@ async fn invoke_control(
     .map_err(|error| ReplyControlError::Internal(format!("the reply control stopped: {error}")))?
 }
 
+/// Record the ending of each reply control an agent ran that the gateway
+/// stopped under, or whose ending could not be recorded: it is not running
+/// now, and without an ending it would count for ever as behind whatever its
+/// conversation does ([`crate::work_behind`]). Called at startup, before any
+/// control can run. Answers with how many there were.
+pub(crate) async fn end_unfinished(state: &AppState) -> Result<usize, swage_core::StorageError> {
+    let of_kind = |entity_kind: Option<&str>, session_id, event_kind: &str| {
+        state
+            .storage
+            .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                entity_kind: entity_kind.map(str::to_owned),
+                session_id,
+                event_kind: Some(event_kind.to_owned()),
+                limit: usize::MAX,
+                ..Default::default()
+            })
+    };
+    let mut ended = 0;
+    for begun in of_kind(
+        Some(crate::work_behind::REPLY_CONTROL),
+        None,
+        crate::work_behind::EVENT_KIND,
+    )
+    .await?
+    {
+        let invoked = of_kind(None, begun.session_id, INVOKED_EVENT_KIND).await?;
+        if invoked.iter().any(|event| event.id == begun.entity_id) {
+            continue;
+        }
+        let started = of_kind(None, begun.session_id, STARTED_EVENT_KIND)
+            .await?
+            .into_iter()
+            .find(|event| event.metadata["invocation_id"] == begun.entity_id.as_str());
+        let Some(started) = started else { continue };
+        let mut metadata = started.metadata;
+        metadata["outcome"] = "interrupted".into();
+        metadata["error"] = "the gateway stopped before the control's ending was recorded".into();
+        state
+            .storage
+            .create_audit_event(NewAuditEvent {
+                id: begun.entity_id,
+                session_id: begun.session_id,
+                entity_kind: "plugin".to_owned(),
+                entity_id: started.entity_id.clone(),
+                event_kind: INVOKED_EVENT_KIND.to_owned(),
+                summary: format!(
+                    "Reply control {} of plugin {} interrupted on a reply",
+                    metadata["control"].as_str().unwrap_or_default(),
+                    started.entity_id
+                ),
+                metadata,
+            })
+            .await?;
+        ended += 1;
+    }
+    Ok(ended)
+}
+
 /// Record a control an agent is about to run as that agent's, with its work.
 /// Nothing is recorded for the person.
 async fn record_agents(
     state: &AppState,
     caller: &RouteCaller,
+    operation: &'static str,
     work: &crate::work_behind::Behind,
     invocation: &ReplyActionRef,
     session_id: Uuid,
@@ -624,7 +706,7 @@ async fn record_agents(
             session_id: Some(session_id),
             entity_kind: "message",
             entity_id: invocation.message_id.to_string(),
-            action: "invoke_reply_control",
+            action: operation,
             summary: format!(
                 "{} ran the reply control {plugin}/{control}",
                 caller.author()

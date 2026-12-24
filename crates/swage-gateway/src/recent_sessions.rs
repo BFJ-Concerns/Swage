@@ -20,7 +20,7 @@ use swage_protocol::client::conversation::{
     RecentSession, RecentSessionsEntry, RecentSessionsResponse, RecentSessionsSource,
     SessionOrigin as WireSessionOrigin,
 };
-use swage_storage::{SessionActivity, SessionListing, SessionOrigin};
+use swage_storage::{Session, SessionActivity, SessionListing, SessionOrigin};
 
 use crate::state::AppState;
 
@@ -99,7 +99,7 @@ pub async fn list_recent_sessions(
         ) {
             continue;
         }
-        let root = root_of(state, &activity.session.id, &activity.session.origin).await?;
+        let root = root_of(state, &activity.session).await?;
         if !groups.contains_key(&root) {
             sources.push(root.clone());
             groups.insert(root.clone(), Vec::new());
@@ -204,24 +204,23 @@ fn wire_origin(origin: &SessionOrigin) -> WireSessionOrigin {
 
 /// Follow a session's origin to the conversation, schedule or operator-started
 /// workflow run at the top of its lineage.
-async fn root_of(
-    state: &AppState,
-    session_id: &Uuid,
-    origin: &SessionOrigin,
-) -> Result<Root, GatewayError> {
-    let mut current_session = *session_id;
-    let mut current_origin = origin.clone();
+///
+/// The sessions passed on the way are those of
+/// [`crate::session_lineage`], and a deleted one is passed over by the same
+/// record. The two end differently at a schedule's run: its lineage goes on
+/// to the agent that made the schedule, whose work it is, and the list
+/// stops at the schedule, which is what the person looks for it under.
+async fn root_of(state: &AppState, session: &Session) -> Result<Root, GatewayError> {
+    let session_id = session.id;
+    let mut current = session.clone();
     for _ in 0..MAX_ORIGIN_HOPS {
-        match current_origin {
-            SessionOrigin::Direct => return Ok(Root::Conversation(current_session)),
+        match current.origin {
+            SessionOrigin::Direct => return Ok(Root::Conversation(current.id)),
             SessionOrigin::ScheduleRun { schedule_id } => return Ok(Root::Schedule(schedule_id)),
             SessionOrigin::Delegation { parent_session_id } => {
-                match state.storage.get_session(parent_session_id).await? {
-                    Some(parent) => {
-                        current_session = parent.id;
-                        current_origin = parent.origin;
-                    }
-                    // The parent is gone; the child is the best root left.
+                match nearest_stored(state, &current, parent_session_id).await? {
+                    Some(above) => current = above,
+                    // Nothing above it is left; the child is the best root.
                     None => return Ok(Root::Conversation(parent_session_id)),
                 }
             }
@@ -230,16 +229,13 @@ async fn root_of(
             // Settings) is its own root.
             SessionOrigin::MemoryCuration {
                 attended_session_id: Some(attended),
-            } => match state.storage.get_session(attended).await? {
-                Some(parent) => {
-                    current_session = parent.id;
-                    current_origin = parent.origin;
-                }
+            } => match nearest_stored(state, &current, attended).await? {
+                Some(above) => current = above,
                 None => return Ok(Root::Conversation(attended)),
             },
             SessionOrigin::MemoryCuration {
                 attended_session_id: None,
-            } => return Ok(Root::Conversation(current_session)),
+            } => return Ok(Root::Conversation(current.id)),
             SessionOrigin::WorkflowWorker { run_id } => {
                 let mut run_id = run_id;
                 let mut dispatching_session = None;
@@ -257,10 +253,7 @@ async fn root_of(
                 }
                 match dispatching_session {
                     Some(session_id) => match state.storage.get_session(session_id).await? {
-                        Some(session) => {
-                            current_session = session.id;
-                            current_origin = session.origin;
-                        }
+                        Some(session) => current = session,
                         None => return Ok(Root::Conversation(session_id)),
                     },
                     None => return Ok(Root::WorkflowRun(run_id)),
@@ -269,7 +262,25 @@ async fn root_of(
         }
     }
     tracing::warn!(%session_id, "session origin chain exceeded {MAX_ORIGIN_HOPS} hops; treating as its own root");
-    Ok(Root::Conversation(*session_id))
+    Ok(Root::Conversation(session_id))
+}
+
+/// The session that opened `session`, or where that is no longer stored the
+/// nearest one above it that is.
+async fn nearest_stored(
+    state: &AppState,
+    session: &Session,
+    parent: Uuid,
+) -> Result<Option<Session>, GatewayError> {
+    if let Some(parent) = state.storage.get_session(parent).await? {
+        return Ok(Some(parent));
+    }
+    for above in crate::session_lineage::kept_above(session) {
+        if let Some(above) = state.storage.get_session(above).await? {
+            return Ok(Some(above));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -735,5 +746,45 @@ mod tests {
             panic!("expected the parent conversation as source");
         };
         assert!(session.archived_at.is_some());
+    }
+
+    /// A session whose parent is deleted is filed under the nearest one
+    /// above it that is still there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_is_filed_past_a_deleted_parent() {
+        let (state, storage) = make_state();
+        let general = storage.general_scope().await.expect("general scope");
+        let conversation = open(&storage, general.id, SessionOrigin::Direct).await;
+        let mut above = conversation;
+        let mut opened = Vec::new();
+        for _ in 0..2 {
+            let work = crate::work_behind::of_session(&state, above).await.unwrap();
+            let mut metadata = serde_json::json!({});
+            crate::session_lineage::keep_what_opens(&state, above, &work, &mut metadata)
+                .await
+                .unwrap();
+            above = storage
+                .create_session(NewSession {
+                    origin: SessionOrigin::Delegation {
+                        parent_session_id: above,
+                    },
+                    metadata: Some(metadata),
+                    ..swage_storage::fixtures::new_session(general.id)
+                })
+                .await
+                .unwrap()
+                .id;
+            opened.push(above);
+        }
+        storage.delete_session(opened[0]).await.unwrap();
+
+        let response = list_recent_sessions(&state, SessionListing::default())
+            .await
+            .expect("listing");
+
+        assert_eq!(
+            entry_ids(&response),
+            vec![(format!("conversation:{conversation}"), vec![opened[1]])]
+        );
     }
 }

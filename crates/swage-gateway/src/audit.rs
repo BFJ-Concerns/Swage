@@ -31,7 +31,8 @@ pub struct OperatorSearchResponse {
     pub results: Vec<OperatorSearchResult>,
 }
 
-/// The audit surface's query: filters by session, entity and kind, a
+/// The audit surface's query: filters by the session an event was in or was
+/// done from, by entity and kind, a
 /// `before` cursor from the previous page, and a page size.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AuditEventQuery {
@@ -79,12 +80,13 @@ pub async fn list_audit_events(
     let events = state
         .storage
         .list_audit_events_filtered(swage_storage::AuditEventFilter {
-            session_id: query.session_id,
+            involving_session: query.session_id,
             entity_kind: blank_is_none(query.entity_kind),
             entity_id: blank_is_none(query.entity_id),
             event_kind: blank_is_none(query.event_kind),
             before,
             limit,
+            ..Default::default()
         })
         .await?;
     let next_cursor = (events.len() == limit)

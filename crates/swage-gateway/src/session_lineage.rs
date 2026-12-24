@@ -20,17 +20,83 @@
 //! a parent can hand its work to a child and a child can reach a sibling
 //! through the parent they share.
 //!
+//! What started a session is settled as it is opened, and any session above
+//! it may be deleted while it goes on. So a session that work opens keeps
+//! its lineage with it from then ([`STARTED_IN`]), and is read from that: no
+//! deletion shortens a lineage. A session opened by 0.0.8 keeps none, and
+//! its lineage is followed through the sessions still stored.
+//!
 //! A rule that outlasts the moment it is applied keeps a lineage, since the
 //! sessions it would be read from again may be gone by then
 //! ([`whole_lineage`]): an answer an agent gives is remembered with that
 //! agent's lineage, and applies to no question whose asking session shares
 //! it (`RememberedAnswer::leaves_out`).
 
+use serde::{Deserialize, Serialize};
 use swage_core::GatewayError;
-use swage_storage::SessionOrigin;
+use swage_storage::{Session, SessionOrigin};
 use uuid::Uuid;
 
 use crate::state::AppState;
+
+/// The session metadata key of the lineage above a session that other work
+/// opened, as it stood then. Absent from one a person opened, and from one
+/// an agent opened for the person, whose opener is kept with the work it was
+/// opened in ([`crate::work_behind::METADATA_KEY`]).
+pub(crate) const STARTED_IN: &str = "started_in";
+
+/// The lineage above a session, as it keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StartedIn {
+    /// The sessions above it, nearest first.
+    sessions: Vec<Uuid>,
+    /// Those that are above it only as the work a conversation was opened in
+    /// ([`Openers`]).
+    openers: Vec<Uuid>,
+    /// Whether the lineage was followed to a session nothing started.
+    whole: bool,
+}
+
+impl StartedIn {
+    fn of(session: &Session) -> Option<Self> {
+        let kept = session.metadata.as_ref()?.get(STARTED_IN)?;
+        // A record that cannot be read names nobody, and is no evidence of
+        // a stranger.
+        Some(serde_json::from_value(kept.clone()).unwrap_or(Self {
+            sessions: Vec::new(),
+            openers: Vec::new(),
+            whole: false,
+        }))
+    }
+}
+
+/// Keep with a session about to be opened by the work of `parent`, in its
+/// `metadata`, the lineage above it and the work behind it
+/// ([`crate::work_behind`]).
+pub(crate) async fn keep_what_opens(
+    state: &AppState,
+    parent: Uuid,
+    work: &crate::work_behind::Behind,
+    metadata: &mut serde_json::Value,
+) -> Result<(), GatewayError> {
+    let started_by = lineage(state, parent, Openers::Apart).await?;
+    let mut all = lineage(state, parent, Openers::Counted).await?;
+    all.sessions
+        .retain(|session| !started_by.sessions.contains(session));
+    metadata[STARTED_IN] = serde_json::json!(StartedIn {
+        sessions: started_by.sessions,
+        openers: all.sessions,
+        whole: started_by.whole && all.whole,
+    });
+    metadata[crate::work_behind::METADATA_KEY] = serde_json::json!(work);
+    Ok(())
+}
+
+/// The sessions above `session` as it keeps them, nearest first, leaving out
+/// the agents that opened a conversation among them.
+pub(crate) fn kept_above(session: &Session) -> Vec<Uuid> {
+    StartedIn::of(session).map_or_else(Vec::new, |kept| kept.sessions)
+}
 
 /// How many parents a lineage is followed through. Delegation is bounded
 /// far below this, so a longer chain is a fault in the stored origins and
@@ -100,25 +166,56 @@ struct Lineage {
     whole: bool,
 }
 
-/// `session_id` and each session above it, nearest first. A parent that is
-/// no longer stored is the last one named, since nothing above it can be
-/// read. What is kept with a conversation an agent opened, or with a session
-/// a schedule opened, names the rest of the chain whatever has been deleted
-/// since.
+/// `session_id` and each session above it, nearest first. What is kept with
+/// a session as it is opened names the rest of the chain whatever has been
+/// deleted since, and so does what is kept with the run a worker's session
+/// serves. Where neither is kept, a parent that is no longer stored is the
+/// last one named, since nothing above it can be read.
 async fn lineage(
+    state: &AppState,
+    session_id: Uuid,
+    openers: Openers,
+) -> Result<Lineage, GatewayError> {
+    // Boxed, since every tool call that may ask a question holds this walk.
+    Box::pin(follow(state, session_id, openers)).await
+}
+
+async fn follow(
     state: &AppState,
     session_id: Uuid,
     openers: Openers,
 ) -> Result<Lineage, GatewayError> {
     let mut sessions = vec![session_id];
     let mut current = session_id;
+    // The run whose dispatching session is `current`.
+    let mut dispatched = None;
     for _ in 0..MAX_LINEAGE_HOPS {
         let Some(session) = state.storage.get_session(current).await? else {
+            // The run's record names what started the turn it was made in as
+            // well, so it says no less than the session would have.
+            let kept = match dispatched.take() {
+                Some(run) => crate::work_behind::of_run(state, &run).await?,
+                None => crate::work_behind::Behind {
+                    whole: false,
+                    ..crate::work_behind::Behind::NOTHING
+                },
+            };
+            extend(&mut sessions, kept.sessions);
             return Ok(Lineage {
                 sessions,
-                whole: false,
+                whole: kept.whole,
             });
         };
+        if let Some(kept) = StartedIn::of(&session) {
+            extend(&mut sessions, kept.sessions);
+            if openers == Openers::Counted {
+                extend(&mut sessions, kept.openers);
+            }
+            return Ok(Lineage {
+                sessions,
+                whole: kept.whole,
+            });
+        }
         let kept = match &session.origin {
             SessionOrigin::Direct if openers == Openers::Counted => {
                 crate::work_behind::opened_in(&session)
@@ -129,15 +226,16 @@ async fn lineage(
             _ => None,
         };
         if let Some(kept) = kept {
-            for above in kept.sessions {
-                if !sessions.contains(&above) {
-                    sessions.push(above);
-                }
-            }
+            extend(&mut sessions, kept.sessions);
             return Ok(Lineage {
                 sessions,
                 whole: kept.whole,
             });
+        }
+        if let SessionOrigin::WorkflowWorker { run_id } = session.origin
+            && let Some(run) = state.storage.get_workflow_run(run_id).await?
+        {
+            dispatched = crate::workflow::originating_run(state, &run).await?;
         }
         match parent_session(state, &session.origin).await? {
             // A stored cycle ends where it closes.
@@ -157,6 +255,15 @@ async fn lineage(
         sessions,
         whole: false,
     })
+}
+
+/// Add the sessions of `more` that `sessions` does not name.
+fn extend(sessions: &mut Vec<Uuid>, more: Vec<Uuid>) {
+    for session in more {
+        if !sessions.contains(&session) {
+            sessions.push(session);
+        }
+    }
 }
 
 /// `session_id` and each session above it, nearest first, where the chain
@@ -409,5 +516,120 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(whole_lineage(&state, deepest).await.unwrap(), None);
+    }
+
+    /// Open a session beneath `parent` as delegating to it does.
+    async fn started_by(state: &AppState, topic_id: Uuid, parent: Uuid) -> Uuid {
+        let work = crate::work_behind::of_session(state, parent).await.unwrap();
+        let mut metadata = serde_json::json!({});
+        keep_what_opens(state, parent, &work, &mut metadata)
+            .await
+            .unwrap();
+        state
+            .storage
+            .create_session(NewSession {
+                origin: SessionOrigin::Delegation {
+                    parent_session_id: parent,
+                },
+                metadata: Some(metadata),
+                ..swage_storage::fixtures::new_session(topic_id)
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
+    /// Whichever sessions between are deleted, those left know each other
+    /// for the same work and a stranger for a stranger, both ways round.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_the_sessions_between_leaves_a_lineage_whole() {
+        let (state, storage, topic) = state().await;
+        let stranger = open(&storage, topic, SessionOrigin::Direct).await;
+        let conversation = open(&storage, topic, SessionOrigin::Direct).await;
+        let child = started_by(&state, topic, conversation).await;
+        let sibling = started_by(&state, topic, conversation).await;
+        let grandchild = started_by(&state, topic, child).await;
+        let deepest = started_by(&state, topic, grandchild).await;
+        let left = [sibling, deepest];
+
+        for deleted in [grandchild, child, conversation] {
+            storage.delete_session(deleted).await.unwrap();
+            assert_eq!(
+                whole_lineage(&state, deepest).await.unwrap(),
+                Some(vec![deepest, grandchild, child, conversation])
+            );
+            for openers in [Openers::Counted, Openers::Apart] {
+                for (one, other) in [(left[0], left[1]), (left[1], left[0])] {
+                    assert!(share_lineage(&state, one, other, openers).await.unwrap());
+                }
+                for own in left {
+                    assert!(
+                        !share_lineage(&state, own, stranger, openers).await.unwrap()
+                            && !share_lineage(&state, stranger, own, openers).await.unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    /// What opened a conversation stays its opener, and no more than that,
+    /// for the sessions opened beneath it once it is deleted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opener_is_kept_apart_once_the_conversation_it_opened_is_deleted() {
+        let (state, storage, topic) = state().await;
+        let agent = open(&storage, topic, SessionOrigin::Direct).await;
+        let work = crate::work_behind::of_session(&state, agent).await.unwrap();
+        let opened = storage
+            .create_session(NewSession {
+                metadata: Some(serde_json::json!({ crate::work_behind::METADATA_KEY: work })),
+                ..swage_storage::fixtures::new_session(topic)
+            })
+            .await
+            .unwrap()
+            .id;
+        let child = started_by(&state, topic, opened).await;
+        storage.delete_session(opened).await.unwrap();
+
+        for (openers, shared) in [(Openers::Counted, true), (Openers::Apart, false)] {
+            assert_eq!(
+                share_lineage(&state, agent, child, openers).await.unwrap(),
+                shared
+            );
+        }
+    }
+
+    /// A worker is known by the record kept with its run once the
+    /// conversation that dispatched it is deleted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_keeps_its_lineage_once_the_dispatching_conversation_is_deleted() {
+        let (state, storage, topic) = state().await;
+        let stranger = open(&storage, topic, SessionOrigin::Direct).await;
+        let conversation = open(&storage, topic, SessionOrigin::Direct).await;
+        let child = started_by(&state, topic, conversation).await;
+        let run = storage
+            .create_workflow_run(NewWorkflowRun {
+                dispatching_session_id: Some(child),
+                ..swage_storage::fixtures::new_workflow_run(topic)
+            })
+            .await
+            .unwrap();
+        crate::work_behind::keep_as_dispatched(&state, &run).await;
+        let worker = open(
+            &storage,
+            topic,
+            SessionOrigin::WorkflowWorker { run_id: run.id },
+        )
+        .await;
+        storage.delete_session(child).await.unwrap();
+
+        assert_eq!(
+            whole_lineage(&state, worker).await.unwrap(),
+            Some(vec![worker, child, conversation])
+        );
+        assert!(
+            !share_lineage(&state, stranger, worker, Openers::Counted)
+                .await
+                .unwrap()
+        );
     }
 }

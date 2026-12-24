@@ -123,6 +123,7 @@ mod tests {
             tool: "conversation",
             session_id: agent_session,
             agent_id: "gateway".into(),
+            turn_id: None,
         }
         .into();
         let config = swage_config::ResolvedConfig::default();

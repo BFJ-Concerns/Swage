@@ -83,6 +83,16 @@ pub(super) fn cancellation_request_event(
     id: Uuid,
     cancellation: &swage_protocol::client::workflow::WorkflowRunCancellation,
 ) -> NewAuditEvent {
+    let mut metadata = serde_json::to_value(cancellation).expect("cancellation serialises");
+    // An agent's Stop is found from its conversation as its other acts are.
+    if let (Some(agent_id), Some(session_id)) = (&cancellation.actor, cancellation.session_id) {
+        swage_storage::ActingAgent {
+            agent_id: agent_id.clone(),
+            session_id,
+            turn_id: None,
+        }
+        .name_in(&mut metadata);
+    }
     NewAuditEvent {
         id: Uuid::new_v4().to_string(),
         session_id: None,
@@ -90,7 +100,7 @@ pub(super) fn cancellation_request_event(
         entity_id: id.to_string(),
         event_kind: "cancellation_requested".into(),
         summary: format!("Workflow cancellation requested ({})", cancellation.source),
-        metadata: serde_json::to_value(cancellation).expect("cancellation serialises"),
+        metadata,
     }
 }
 
@@ -130,7 +140,7 @@ pub async fn cancel_run(
     Path(id): Path<Uuid>,
 ) -> Result<Json<WorkflowRun>, ApiError> {
     let (source, actor) = match caller.agent() {
-        Some(agent) => ("agent request", Some(agent.tool.to_owned())),
+        Some(agent) => ("agent request", Some(agent.agent_id.to_string())),
         None => ("API request", None),
     };
     let cancellation = swage_protocol::client::workflow::WorkflowRunCancellation {

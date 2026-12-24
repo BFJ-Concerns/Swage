@@ -440,6 +440,14 @@ async fn run_admitted(
         }
     }
 
+    match crate::plugin::reply_control::end_unfinished(&state).await {
+        Ok(0) => {}
+        Ok(n) => info!("Recorded {n} reply control(s) as interrupted by a previous shutdown"),
+        Err(e) => {
+            return Err(format!("Reply control startup recovery failed: {e}"));
+        }
+    }
+
     match crate::shutdown::recover_orphaned_background_runs(&*raw_storage).await {
         Ok(counts) => {
             if counts.schedule_runs_failed > 0 {

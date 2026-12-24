@@ -329,6 +329,10 @@ CREATE INDEX idx_audit_events_entity
 CREATE INDEX idx_audit_events_created_at
         ON audit_events(created_at);
 
+-- What an agent did in another conversation, found from its own.
+CREATE INDEX idx_audit_events_agent_session
+        ON audit_events(json_extract(metadata_json, '$.agent_session_id'));
+
 -- Each provider call's use of its prompt cache: how much of its input the
 -- cache served and wrote, and how it fared with the cache it could expect
 -- from the earlier requests of its conversation on the same provider and
@@ -1467,6 +1471,9 @@ CREATE TABLE surface_annotations (
     body        TEXT NOT NULL,
     tags        TEXT NOT NULL,
     author      TEXT NOT NULL,
+    -- Who last changed the note's words or tags; NULL while they are the
+    -- author's own, and for a note last changed before this was kept.
+    edited_by   TEXT,
     resolved_at TEXT,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL

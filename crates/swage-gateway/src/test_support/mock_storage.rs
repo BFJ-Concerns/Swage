@@ -367,7 +367,7 @@ impl swage_storage::WorkflowStore for MockStorage {
         &self,
         _: Uuid,
     ) -> Result<Vec<swage_storage::WorkflowRunRecord>, StorageError> {
-        unimplemented!()
+        Ok(Vec::new())
     }
     async fn update_workflow_run_state(
         &self,
@@ -2836,6 +2836,7 @@ impl ThreadStore for MockStorage {
         branched_from_message_id: Uuid,
         before: bool,
         unsettled_turn: Option<Uuid>,
+        _made_by: Option<swage_storage::ActingAgent>,
     ) -> Result<swage_storage::ThreadBranch, StorageError> {
         let mut db = self.db.lock().await;
         let parent =
@@ -3132,6 +3133,7 @@ impl swage_storage::SurfaceAnnotationStore for MockStorage {
         _: Uuid,
         _: &str,
         _: &[String],
+        _: &str,
     ) -> Result<(), StorageError> {
         unimplemented!()
     }
@@ -4610,7 +4612,7 @@ impl ApprovalStore for MockStorage {
         &self,
         id: Uuid,
         _: &str,
-        _: Option<Uuid>,
+        _: Option<swage_storage::ActingAgent>,
     ) -> Result<Option<RememberedAnswer>, StorageError> {
         let mut db = self.db.lock().await;
         let position = db
@@ -4856,6 +4858,19 @@ impl swage_storage::store::AuditStore for MockStorage {
                 filter
                     .session_id
                     .is_none_or(|id| event.session_id == Some(id))
+            })
+            .filter(|event| {
+                filter.involving_session.is_none_or(|id| {
+                    event.session_id == Some(id)
+                        || event.metadata["agent_session_id"] == id.to_string()
+                        || (matches!(
+                            event.entity_kind.as_str(),
+                            "conversation"
+                                | "session"
+                                | "session_effort"
+                                | "session_permission_preset"
+                        ) && event.entity_id == id.to_string())
+                })
             })
             .filter(|event| {
                 filter

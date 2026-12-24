@@ -825,6 +825,7 @@ async fn an_agents_stop_is_recorded_against_its_session() {
         tool: "workflow",
         session_id,
         agent_id: "gateway".into(),
+        turn_id: None,
     };
     cancel_run(State(state.clone()), caller.into(), Path(run.id))
         .await
@@ -835,7 +836,23 @@ async fn an_agents_stop_is_recorded_against_its_session() {
         .cancellation
         .expect("the Stop is recorded");
     assert_eq!(cancellation.source, "agent request");
-    assert_eq!(cancellation.actor.as_deref(), Some("workflow"));
+    assert_eq!(cancellation.actor.as_deref(), Some("gateway"));
+    let found = state
+        .storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            involving_session: Some(session_id),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        found
+            .iter()
+            .any(|event| event.event_kind == "cancellation_requested"
+                && event.metadata["agent_id"] == "gateway"),
+        "the Stop is found from the agent's conversation: {found:?}"
+    );
     assert_eq!(cancellation.session_id, Some(session_id));
 }
 

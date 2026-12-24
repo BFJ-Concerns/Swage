@@ -716,7 +716,12 @@ mod tests {
             .await
             .unwrap()
             .start(turn.id, Default::default());
-        assert_eq!(session.stop(async |_| {}).await, Some(turn.id));
+        assert_eq!(
+            session
+                .stop(crate::turn::STOPPED_BY_PERSON.into(), async |_| {})
+                .await,
+            Some(turn.id)
+        );
         shutdown_active_turns(&state).await;
         let turn = state.storage.get_turn(turn.id).await.unwrap().unwrap();
         assert_eq!(turn.state, TurnState::Cancelled);

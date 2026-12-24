@@ -1439,7 +1439,7 @@ module grain — there is no per-surface or intra-module positioning.
 `tags` for `POST /api/surfaces/{surface_id}/annotations`. To update,
 send `{body, tags?}` to `POST /api/surface-annotations/{annotation_id}`.
 The update replaces both fields, with omitted `tags` defaulting to an
-empty list. The displaced text survives in the surface's provenance trail.
+empty list, and `edited_by` names who made it beside the note's `author`. The displaced text survives in the surface's provenance trail.
 
 To close a note and keep it in the record, send
 `POST /api/surfaces/{surface_id}/annotations/{annotation_id}/resolve`
@@ -3555,5 +3555,7 @@ the conversation store's `openBranch`. Audit events, all with the session:
 | `plugin_reply_control_call_settled` | after each tool call, with `admitted_as` where the call ran as other than raised | the call has run; the handler is told it failed (`HostUnavailableError`) |
 | `plugin_reply_control_invoked` | after the handler, with `outcome` `succeeded`, `fresh_reply_not_started` (the handler finished but the fresh reply it asked for was refused), `failed` or `interrupted`, every call, and `fresh_reply` (`data` with `thread_id` and `turn_id`, or `not_started`) | the action's effects stand unrecorded; the request returns 500 |
 
-A question timer running out under `interrupt`, or the gateway stopping,
-ends the action as `interrupted`.
+A question timer running out under `interrupt`, the gateway stopping, or
+the stopping of the agent that ran the control ends the action as
+`interrupted`. One the gateway could not record the ending of is recorded
+as `interrupted` when it next starts (`reply_control::end_unfinished`).

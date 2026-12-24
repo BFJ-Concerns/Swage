@@ -851,7 +851,7 @@ async fn stop_plugin_completion(hook: bool) {
     let id = state
         .turn_ownership
         .session(session_id)
-        .stop(async |_| {
+        .stop(crate::turn::STOPPED_BY_PERSON.into(), async |_| {
             // Execution is still live until this callback returns.
             wrapper.release.notify_one();
             loop {

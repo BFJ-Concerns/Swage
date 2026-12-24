@@ -8,8 +8,8 @@
 //! thing takes the record of whatever started it and adds itself, so no
 //! record needs another to be read.
 //!
-//! - A conversation an agent opens keeps it in its metadata
-//!   ([`METADATA_KEY`]), written with the conversation.
+//! - A conversation an agent opens, and a session its work opens beneath it,
+//!   keep it in their metadata ([`METADATA_KEY`]), written with the session.
 //! - Everything else keeps it as an event of its own in the audit trail
 //!   ([`EVENT_KIND`]), against the schedule, firing, turn, reply control,
 //!   session or run.
@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use crate::{config_change::RouteCaller, session_lineage, state::AppState};
 
-/// The session metadata key of the work a conversation was opened in.
+/// The session metadata key of the work a session was opened in.
 /// Absent from one a person opened.
 pub(crate) const METADATA_KEY: &str = "opened_in_work";
 
@@ -94,7 +94,7 @@ impl Behind {
     }
 }
 
-/// The work a conversation was opened in, where an agent opened it. A
+/// The work a session was opened in, where other work opened it. A
 /// record that cannot be read is work that cannot.
 pub(crate) fn opened_in(session: &Session) -> Option<Behind> {
     let kept = session.metadata.as_ref()?.get(METADATA_KEY)?;
@@ -129,6 +129,9 @@ async fn follow(state: &AppState, session_id: Uuid) -> Result<Behind, GatewayErr
     // A turn's last steps run once its reply is complete and before it hands
     // the session on, and are its work still.
     let mut held_by = state.turn_ownership.session(session_id).holder().await;
+    // Whether a session below keeps the work it was opened in, which names
+    // everything above it whether or not that is still stored.
+    let mut kept_below = false;
     while let Some((session_id, mut moments)) = next.take() {
         if behind.sessions.len() == MAX_SESSIONS {
             behind.whole = false;
@@ -139,12 +142,13 @@ async fn follow(state: &AppState, session_id: Uuid) -> Result<Behind, GatewayErr
             ..Behind::NOTHING
         });
         let Some(session) = state.storage.get_session(session_id).await? else {
-            behind.whole = false;
+            behind.whole &= kept_below;
             break;
         };
         behind.add(of_running(state, session_id, &moments, held_by.take()).await?);
         if let Some(opened) = opened_in(&session) {
             behind.add(opened);
+            kept_below = true;
         }
         moments.push(session.created_at);
         next = match session.origin {
