@@ -189,3 +189,33 @@ published to them.
 No wire type is hand-authored in the gateway, the clients, or the frontend.
 Frontend view types may adapt imports from `frontend/src/lib/protocol/`, but
 the wire definition remains in `swage-protocol` and its generated projections.
+
+## Code Review Rules
+
+### Security faults
+
+This settles what a builder protects against as much as what a reviewer
+raises. Four things are security faults in Swage, and each is reason to hold a
+change back:
+
+1. Someone who is not signed in gets in, or another website acts as the person
+   using Swage.
+2. An agent gets something that waits for the person's yes without that yes,
+   through Swage's own tools, or gets out of the strict setting, under which it
+   has only what the person gave it.
+3. One of Swage's own parts shows, logs or sends astray a stored secret.
+4. Swage says a limit is in force and it is not.
+
+Nothing else is one. Judge anything else as an ordinary bug, by what it does
+to a person using Swage. Where it does nothing to them, leave it: build no
+protection against it and ask for none.
+
+An agent's limits are there to catch mistakes, because nothing can be reliably
+designed to hold an agent determined to get round them. An agent that sets out
+to do so, whether of its own accord or because something it read told it to, is
+not a fault, and a limit that only such an agent gets past is in force.
+
+This is no leave to remove a protection Swage already has as a side effect of
+other work. Nor does it touch the lines in the project's contract (`README.md`
+in its annexe) on which cryptographic algorithms Swage chooses: a change that
+breaks one is raised as a breach of the contract.
