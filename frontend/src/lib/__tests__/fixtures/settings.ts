@@ -78,6 +78,7 @@ export function emptySettings(): SettingsResponse {
     memory: { curator: true, curator_idle_minutes: 10 },
     attachments: { accepted_schemes: ["https", "data"] },
     judge: { model: "" },
+    logins: { save_command: "", read_command: "", remove_command: "" },
     voice: {},
     restart_required: false,
     can_restart: false,

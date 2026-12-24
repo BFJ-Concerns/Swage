@@ -7,6 +7,7 @@ import type { EffortChoices } from "./EffortChoices";
 import type { GenerationPresetConfig } from "./GenerationPresetConfig";
 import type { HitlConfig } from "./HitlConfig";
 import type { JudgeConfig } from "./JudgeConfig";
+import type { LoginsConfig } from "./LoginsConfig";
 import type { MemoryConfig } from "./MemoryConfig";
 import type { ModelSettings } from "./ModelSettings";
 import type { ObservabilityConfig } from "./ObservabilityConfig";
@@ -51,4 +52,4 @@ light_model?: string, generation_presets: { [key in string]: GenerationPresetCon
  * address; a change from the person that names the address makes it
  * theirs, called wherever it leads.
  */
-agent_set_addresses?: Array<string>, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };
+agent_set_addresses?: Array<string>, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, logins: LoginsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };

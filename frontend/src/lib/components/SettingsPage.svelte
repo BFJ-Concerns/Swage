@@ -19,6 +19,7 @@
   import DevicesPanel from "./DevicesPanel.svelte";
   import GenerationSettingsPanel from "./settings/GenerationSettingsPanel.svelte";
   import ProviderSettingsPanel from "./settings/ProviderSettingsPanel.svelte";
+  import LoginsPanel from "./settings/LoginsPanel.svelte";
   import RecoverySettingsPanel from "./settings/RecoverySettingsPanel.svelte";
   import MemoryPanel from "./MemoryPanel.svelte";
   import PluginsPanel from "./PluginsPanel.svelte";
@@ -470,7 +471,7 @@
 
   const heading = $derived(settingsPage(tab));
   // The pages whose fields are the gateway's settings, saved from here.
-  const GATEWAY_SETTINGS_TABS: ReadonlySet<SettingsTab> = new Set(["providers", "generation", "tools", "voice"]);
+  const GATEWAY_SETTINGS_TABS: ReadonlySet<SettingsTab> = new Set(["providers", "generation", "tools", "voice", "logins"]);
   const editsGatewaySettings = $derived(GATEWAY_SETTINGS_TABS.has(tab));
 
   // Agents, skills, commands, plugins and channels are resolved for a topic,
@@ -618,6 +619,8 @@
       <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} />
     {:else if tab === "tools" && settings}
       <AutomationSettingsPanel bind:settings savedSearch={saved?.tools.search} bind:bundlesDraft {onNavigate} {refusals} />
+    {:else if tab === "logins" && settings}
+      <LoginsPanel bind:settings {refusals} />
     {:else if tab === "security"}
       <SecuritySettingsPanel onSaved={securitySaved} />
     {:else if tab === "agents"}

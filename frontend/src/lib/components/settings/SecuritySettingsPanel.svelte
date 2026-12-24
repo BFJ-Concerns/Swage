@@ -10,7 +10,6 @@
   import type { PermissionPreset } from "../../protocol/PermissionPreset";
   import ApprovalToolPicker from "./ApprovalToolPicker.svelte";
   import RememberedAnswers from "./RememberedAnswers.svelte";
-  import WebsitePasswords from "./WebsitePasswords.svelte";
   import { CHECK_LABELS, relaxedBy } from "../../security-settings";
   import { latestSecurityRequest, savedInstallSecurity, securityRequestOrder } from "../../stores/install-security";
 
@@ -221,7 +220,6 @@
 </section>
 
 <RememberedAnswers {topicId} />
-{#if !topicId}<WebsitePasswords />{/if}
 
 <style>
   .in-force {

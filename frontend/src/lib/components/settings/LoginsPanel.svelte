@@ -1,0 +1,381 @@
+<!--
+  Every login Swage keeps, in one list: what each is for, which agents may
+  use it, how long it is kept and when it was last used, with the logins
+  agents are waiting for above them. A login is added, changed, stopped and
+  removed here. No value is ever shown.
+
+  The credentials Swage signs in with itself (a model provider's key, a
+  channel's token) are in the list too, so nothing the person has given is
+  out of sight; each is changed on the page of the thing that uses it.
+-->
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { globalAgentDefinitions, listEffectiveAgentDefinitions } from "../../api/agent-definitions";
+  import { listSchedules } from "../../api/operator";
+  import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../../api/work-surface";
+  import {
+    answer, creation, draftDetails, draftFor, draftName, draftOf, emptyDraft, endWords, fetchCommand, kindWords, LOGIN_KINDS,
+    whoWords, type LoginAgent, type LoginDraft,
+  } from "../../logins";
+  import { messagePreview } from "../../message-preview";
+  import * as generated from "../../protocol/client";
+  import type { LoginRequest } from "../../protocol/LoginRequest";
+  import type { Schedule } from "../../protocol/Schedule";
+  import type { SecretResponse } from "../../protocol/SecretResponse";
+  import type { RuntimeRefusals } from "../../runtime-settings";
+  import { momentWords } from "../../schedule-words";
+  import type { SettingsResponse } from "../../types";
+  import LoginForm from "../LoginForm.svelte";
+  import RuntimeSettingsFields from "./RuntimeSettingsFields.svelte";
+
+  interface Props {
+    settings: SettingsResponse;
+    refusals: RuntimeRefusals;
+    openChannel?: () => WorkSurfaceChannel;
+  }
+
+  let { settings = $bindable(), refusals, openChannel = openSharedWorkSurfaceChannel }: Props = $props();
+
+  let kept = $state<SecretResponse[] | null>(null);
+  let waiting = $state<LoginRequest[]>([]);
+  let agents = $state<LoginAgent[]>([]);
+  let schedules = $state<Schedule[]>([]);
+  /** What is open below a login, and which login that is. */
+  let open = $state<{ id: string; as: "change" | "replace" | "remove" } | null>(null);
+  let answering = $state<string | null>(null);
+  let adding = $state(false);
+  let replacement = $state("");
+  let busy = $state(false);
+  let loadError = $state<string | null>(null);
+  let error = $state<string | null>(null);
+  let notice = $state("");
+
+  const logins = $derived(kept?.filter((secret) => secret.presented_by_swage == null) ?? []);
+  const swagesOwn = $derived(kept?.filter((secret) => secret.presented_by_swage != null) ?? []);
+  const ownStore = $derived(Boolean(settings.logins.save_command.trim()));
+
+  onMount(() => {
+    void load();
+    void loadNames();
+    // A login is stored, used and asked for elsewhere while this is open.
+    const channel = openChannel();
+    channel.onSignal((event) => {
+      if (event.type === "session_updated" || event.type === "lagged") void load();
+    });
+    channel.onReconnect(() => void load());
+    return () => channel.close();
+  });
+
+  let asked = 0;
+  async function load(): Promise<void> {
+    const turn = ++asked;
+    try {
+      const [{ secrets }, { requests }] = await Promise.all([generated.listSecrets(), generated.listLoginRequests()]);
+      if (turn !== asked) return;
+      kept = secrets;
+      waiting = requests;
+      loadError = null;
+    } catch (err) {
+      if (turn === asked) loadError = err instanceof Error ? err.message : "Your logins could not be read.";
+    }
+  }
+
+  /** What agents and schedules are called. Without them a login shows their ids. */
+  async function loadNames(): Promise<void> {
+    const [general, everywhere, scheduled] = await Promise.allSettled([
+      listEffectiveAgentDefinitions(null), globalAgentDefinitions(), listSchedules(),
+    ]);
+    const known = new Map<string, LoginAgent>();
+    if (general.status === "fulfilled") for (const agent of general.value) known.set(agent.id, agent);
+    if (everywhere.status === "fulfilled") {
+      for (const agent of everywhere.value.definitions) if (!known.has(agent.id)) known.set(agent.id, agent);
+    }
+    agents = [...known.values()];
+    if (scheduled.status === "fulfilled") schedules = scheduled.value.schedules;
+  }
+
+  function scheduleWords(id: string): string {
+    const schedule = schedules.find((known) => known.id === id);
+    return schedule ? `the schedule “${messagePreview(schedule.message)}”` : "its schedule";
+  }
+
+  function agentName(id: string): string {
+    return agents.find((agent) => agent.id === id)?.display_name ?? id;
+  }
+
+  function close(): void {
+    open = null;
+    replacement = "";
+  }
+
+  function show(id: string, as: "change" | "replace" | "remove"): void {
+    replacement = "";
+    error = null;
+    notice = "";
+    open = { id, as };
+  }
+
+  /** Make one change, then show the list as the gateway holds it. */
+  async function change(act: () => Promise<unknown>, done: string, failed: string): Promise<void> {
+    if (busy) return;
+    busy = true;
+    error = null;
+    notice = "";
+    try {
+      await act();
+      notice = done;
+      close();
+      await load();
+    } catch (err) {
+      error = err instanceof Error ? err.message : failed;
+    } finally {
+      busy = false;
+    }
+  }
+
+  /** Save from a form, which says itself what went wrong. */
+  async function saved(act: Promise<unknown>, done: string): Promise<void> {
+    await act;
+    error = null;
+    notice = done;
+    adding = false;
+    answering = null;
+    close();
+    await load();
+  }
+
+  /** Whether the person's own password store keeps this login. */
+  function inOwnStore(login: SecretResponse): boolean {
+    return ownStore && login.backend_kind === "command" && login.external_reference === settings.logins.read_command;
+  }
+
+  function whereKept(login: SecretResponse): string | null {
+    if (inOwnStore(login)) return "Kept in your own password store";
+    switch (login.backend_kind) {
+      case "env": return `Read from the environment variable ${login.external_reference}`;
+      case "file": return `Read from the file ${login.external_reference}`;
+      case "command": return `Read with the command ${login.external_reference}`;
+      default: return null;
+    }
+  }
+</script>
+
+{#snippet lastUse(secret: SecretResponse)}
+  {secret.last_used_at ? `Last used ${momentWords(secret.last_used_at)}` : "Not used yet"}
+{/snippet}
+
+{#if waiting.length}
+  <section class="settings-group" aria-label="Logins agents are waiting for">
+    <div class="settings-group-head"><h2>Waiting for you</h2></div>
+    <p class="settings-group-lead">An agent asked for these. Once you store one, the agent that asked carries on.</p>
+    <ul class="ruled-list">
+      {#each waiting as request (request.id)}
+        <li>
+          <div class="login">
+            <strong>{request.name}</strong>
+            <span>{request.purpose}</span>
+            <small>{agentName(request.agent_id)} asked for this {momentWords(request.created_at)}</small>
+          </div>
+          {#if answering !== request.id}
+            <div class="actions">
+              <button type="button" class="btn small primary" aria-label={`Enter ${request.name}`} onclick={() => (answering = request.id)}>Enter it</button>
+              <button
+                type="button" class="btn small" aria-label={`Don’t store ${request.name}`} disabled={busy}
+                onclick={() => change(() => generated.declineLoginRequest(request.id), `${agentName(request.agent_id)} is told that ${request.name} will not be stored.`, "That did not reach Swage. Try again.")}
+              >Don’t store it</button>
+            </div>
+          {:else}
+            <div class="below">
+              <LoginForm
+                start={draftFor(request)} {agents} {schedules} askedBy={request.agent_id} saveLabel="Store login"
+                save={(draft) => saved(generated.storeRequestedLogin(request.id, answer(draft)), `${draftName(draft)} is stored.`)}
+                leave={() => { answering = null; }}
+              />
+            </div>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+  </section>
+{/if}
+
+<section class="settings-group" aria-label="Your logins">
+  <div class="settings-group-head">
+    <h2>Your logins</h2>
+    {#if !adding}<button type="button" class="btn small" onclick={() => { adding = true; notice = ""; }}>Add a login</button>{/if}
+  </div>
+  <p class="settings-group-lead">
+    An agent uses these to sign in to websites, and a program it runs can fetch
+    one by name. The model never sees a value, and one that a program prints is
+    blanked.
+  </p>
+  {#if adding}
+    <LoginForm
+      start={emptyDraft()} {agents} {schedules} saveLabel="Store login"
+      save={(draft: LoginDraft) => saved(generated.createSecret(creation(draft)), `${draftName(draft)} is stored.`)}
+      leave={() => { adding = false; }}
+    />
+  {/if}
+  {#if loadError}
+    <p class="notice error" role="alert"><span>{loadError}</span> <button type="button" class="btn small" onclick={load}>Try again</button></p>
+  {/if}
+  {#if error}<p class="notice error" role="alert"><span>{error}</span></p>{/if}
+  {#if notice}<p class="notice success" role="status"><span>{notice}</span></p>{/if}
+  {#if kept}
+    <ul class="ruled-list">
+      {#each logins as login (login.id)}
+        {@const active = login.status === "active"}
+        {@const command = fetchCommand(login)}
+        {@const end = endWords(login.details.kept_until, scheduleWords)}
+        {@const where = whereKept(login)}
+        {@const here = open?.id === login.id ? open.as : null}
+        <li>
+          <div class="login">
+            <strong>{login.name}{active ? "" : " (revoked: nothing can use it)"}</strong>
+            {#if login.details.purpose}<span>{login.details.purpose}</span>{/if}
+            <small>
+              {kindWords(login.material_kind)}{login.details.username ? ` for ${login.details.username}` : ""}{login.scope_kind === "global" ? "" : `, for ${login.scope_id} only`}
+            </small>
+            <small>{whoWords(login.details, agents)}. {@render lastUse(login)}.</small>
+            {#if end}<small>{end}</small>{/if}
+            {#if login.owner_kind === "agent"}<small>Stored by an agent</small>{/if}
+            {#if where}<small>{where}</small>{/if}
+            {#if command}<small>In a program: <code>{command}</code></small>{/if}
+          </div>
+          {#if here === null}
+            <div class="actions">
+              <button type="button" class="btn small" aria-label={`Change ${login.name}`} disabled={busy} onclick={() => show(login.id, "change")}>Change</button>
+              {#if active && (login.backend_kind === "managed" || inOwnStore(login))}
+                <button type="button" class="btn small" aria-label={`Replace the value of ${login.name}`} disabled={busy} onclick={() => show(login.id, "replace")}>New value</button>
+              {/if}
+              {#if active}
+                <button
+                  type="button" class="btn small" aria-label={`Revoke ${login.name}`} disabled={busy}
+                  onclick={() => change(() => generated.revokeSecret(login.id), `${login.name} is revoked. Nothing can use it until you restore it.`, "Nothing was changed. Try again.")}
+                >Revoke</button>
+              {:else}
+                <button
+                  type="button" class="btn small" aria-label={`Restore ${login.name}`} disabled={busy}
+                  onclick={() => change(() => generated.restoreSecret(login.id), `${login.name} can be used again.`, "Nothing was changed. Try again.")}
+                >Restore</button>
+              {/if}
+              <button type="button" class="btn small" aria-label={`Remove ${login.name}`} disabled={busy} onclick={() => show(login.id, "remove")}>Remove</button>
+            </div>
+          {:else if here === "change"}
+            <div class="below">
+              <LoginForm
+                start={draftOf(login)} {agents} {schedules} valueWanted={false} saveLabel="Save"
+                save={(draft) => saved(
+                  generated.changeSecret(login.id, { name: draftName(draft), details: draftDetails(draft) }),
+                  `${draftName(draft)} is changed.`,
+                )}
+                leave={close}
+              />
+            </div>
+          {:else if here === "replace"}
+            <form class="below replace" onsubmit={(event) => {
+              event.preventDefault();
+              void change(() => generated.rotateSecret(login.id, { value: replacement }), `${login.name} has its new value.`, "The value was not replaced. Try again.");
+            }}>
+              {#if login.material_kind === "ssh_key"}
+                <textarea class="input mono" rows="4" autocomplete="off" spellcheck="false" aria-label={`New value for ${login.name}`} bind:value={replacement}></textarea>
+              {:else}
+                <input class="input" type="password" autocomplete="new-password" aria-label={`New value for ${login.name}`} placeholder={LOGIN_KINDS[login.material_kind]?.value} bind:value={replacement} />
+              {/if}
+              <button type="submit" class="btn small primary" disabled={busy || !replacement}>Save</button>
+              <button type="button" class="btn small" disabled={busy} onclick={close}>Cancel</button>
+            </form>
+          {:else}
+            <div class="below">
+              <p class="question">
+                {#if login.backend_kind === "managed" || inOwnStore(login)}
+                  Remove {login.name}? Its value is deleted, and whatever uses it can no longer sign in. This cannot be undone.
+                {:else}
+                  Remove {login.name} from Swage? Its value stays where it is kept.
+                {/if}
+              </p>
+              <div class="actions">
+                <button
+                  type="button" class="btn small danger" disabled={busy}
+                  onclick={() => change(() => generated.removeSecret(login.id), `${login.name} is removed.`, `${login.name} was not removed. Try again.`)}
+                >Remove login</button>
+                <button type="button" class="btn small" disabled={busy} onclick={close}>Keep it</button>
+              </div>
+            </div>
+          {/if}
+        </li>
+      {:else}
+        <li class="none">You have no logins stored.</li>
+      {/each}
+    </ul>
+  {:else if !loadError}<p class="settings-empty" role="status">Loading…</p>{/if}
+</section>
+
+{#if swagesOwn.length}
+  <section class="settings-group" aria-label="What Swage signs in with itself">
+    <div class="settings-group-head"><h2>What Swage signs in with itself</h2></div>
+    <p class="settings-group-lead">No agent is given these. Change one on the page of the provider, channel, device or plugin that uses it.</p>
+    <ul class="ruled-list">
+      {#each swagesOwn as secret (secret.id)}
+        <li>
+          <div class="login">
+            <strong>{secret.name}{secret.status === "active" ? "" : " (revoked)"}</strong>
+            <small>This is {secret.presented_by_swage}. {@render lastUse(secret)}.</small>
+          </div>
+        </li>
+      {/each}
+    </ul>
+  </section>
+{/if}
+
+<section class="settings-group">
+  <h2>Keep logins in your own password store</h2>
+  <p class="settings-group-lead">
+    {ownStore ? "Logins you add are kept in your own store, and read from it each time one is used." : "Swage keeps logins itself, encrypted. A password manager with a command of its own can keep them instead."}
+  </p>
+  <RuntimeSettingsFields panel="automation" sections={["logins"]} bind:settings {refusals} />
+</section>
+
+<style>
+  li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2) var(--space-4);
+    padding: 0.6rem 0;
+    font-size: var(--font-body-sm);
+  }
+
+  .login {
+    display: grid;
+    gap: var(--space-1);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .login small,
+  .none {
+    color: var(--ink-mute);
+  }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: var(--font-label-md);
+  }
+
+  .actions,
+  .replace {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+
+  .below {
+    flex-basis: 100%;
+  }
+
+  .question {
+    padding-bottom: var(--space-2);
+  }
+</style>

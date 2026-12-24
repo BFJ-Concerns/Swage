@@ -127,6 +127,13 @@ export function runtimeFieldRefusals(current: RuntimeSettings): RuntimeRefusals 
       refusals[path] = `${schema.title} must be one of ${schema.enum.join(", ")}.`;
     }
   }
+  // The gateway takes the three commands together or none of them, so the
+  // section waits here until it is whole.
+  const commands = runtimeControls.filter(({ section }) => section === "logins");
+  const given = commands.filter(({ name }) => (current.logins as Record<string, string>)[name]?.trim());
+  if (given.length > 0 && given.length < commands.length) {
+    for (const { path } of commands) refusals[path] = "Not saved yet. Your own password store needs all three commands.";
+  }
   return refusals;
 }
 

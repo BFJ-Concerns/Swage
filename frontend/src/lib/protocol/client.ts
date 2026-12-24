@@ -8,6 +8,7 @@ import type { AnswerWorkflowRunHoldResponse } from "./AnswerWorkflowRunHoldRespo
 import type { ApprovalDecisionRequest } from "./ApprovalDecisionRequest";
 import type { ApprovalDecisionResponse } from "./ApprovalDecisionResponse";
 import type { ApprovalListResponse } from "./ApprovalListResponse";
+import type { ChangeSecretRequest } from "./ChangeSecretRequest";
 import type { ChannelLinkCodeListResponse } from "./ChannelLinkCodeListResponse";
 import type { ChannelLinkCodeResponse } from "./ChannelLinkCodeResponse";
 import type { ChannelLinkListResponse } from "./ChannelLinkListResponse";
@@ -42,6 +43,8 @@ import type { InvokeOfferedReplyControlRequest } from "./InvokeOfferedReplyContr
 import type { InvokeReplyControlRequest } from "./InvokeReplyControlRequest";
 import type { LibraryEntryResponse } from "./LibraryEntryResponse";
 import type { LibraryListResponse } from "./LibraryListResponse";
+import type { LoginRequest } from "./LoginRequest";
+import type { LoginRequestListResponse } from "./LoginRequestListResponse";
 import type { MaterialListResponse } from "./MaterialListResponse";
 import type { MaterialResponse } from "./MaterialResponse";
 import type { MemoryInstructionRequest } from "./MemoryInstructionRequest";
@@ -81,6 +84,7 @@ import type { SaveSecuritySettingsRequest } from "./SaveSecuritySettingsRequest"
 import type { SaveSettingsRequest } from "./SaveSettingsRequest";
 import type { SaveSurfaceToLibraryRequest } from "./SaveSurfaceToLibraryRequest";
 import type { SecretListResponse } from "./SecretListResponse";
+import type { SecretRemovalResponse } from "./SecretRemovalResponse";
 import type { SecretResponse } from "./SecretResponse";
 import type { SecretValidationResponse } from "./SecretValidationResponse";
 import type { SecuritySettingsResponse } from "./SecuritySettingsResponse";
@@ -95,6 +99,7 @@ import type { SkillSwitchRequest } from "./SkillSwitchRequest";
 import type { SkillSwitchResponse } from "./SkillSwitchResponse";
 import type { StartProviderSignInRequest } from "./StartProviderSignInRequest";
 import type { StartProviderSignInResponse } from "./StartProviderSignInResponse";
+import type { StoreRequestedLoginRequest } from "./StoreRequestedLoginRequest";
 import type { SubmitTurnRequest } from "./SubmitTurnRequest";
 import type { SubmitTurnResponse } from "./SubmitTurnResponse";
 import type { SurfaceAnnotationView } from "./SurfaceAnnotationView";
@@ -654,6 +659,16 @@ export async function getSecret(id: string): Promise<SecretResponse> {
   return request<SecretResponse>("GET", `/api/secrets/${encodeURIComponent(id)}`);
 }
 
+/** Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these. */
+export async function changeSecret(id: string, body: ChangeSecretRequest): Promise<SecretResponse> {
+  return request<SecretResponse>("PUT", `/api/secrets/${encodeURIComponent(id)}/details`, body);
+}
+
+/** Remove a stored secret and its value for good. */
+export async function removeSecret(id: string): Promise<SecretRemovalResponse> {
+  return request<SecretRemovalResponse>("DELETE", `/api/secrets/${encodeURIComponent(id)}`);
+}
+
 /** Replace a stored secret's value, or where an environment or file secret is read from; whatever uses the secret reads the new value from then on. */
 export async function rotateSecret(id: string, body: RotateSecretRequest): Promise<SecretResponse> {
   return request<SecretResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/rotate`, body);
@@ -672,6 +687,24 @@ export async function restoreSecret(id: string): Promise<SecretResponse> {
 /** Report whether a secret can be read and its value suits its kind. */
 export async function validateSecret(id: string): Promise<SecretValidationResponse> {
   return request<SecretValidationResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/validate`);
+}
+
+/** List the logins agents are waiting for the person to store, in one conversation or in all. */
+export async function listLoginRequests(sessionId?: string | null): Promise<LoginRequestListResponse> {
+  const query = new URLSearchParams();
+  if (sessionId != null) query.set("session_id", sessionId);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<LoginRequestListResponse>("GET", `/api/login-requests${suffix}`);
+}
+
+/** Store the login the person entered for an agent's request, among the logins that agent may use. */
+export async function storeRequestedLogin(id: string, body: StoreRequestedLoginRequest): Promise<LoginRequest> {
+  return request<LoginRequest>("POST", `/api/login-requests/${encodeURIComponent(id)}/store`, body);
+}
+
+/** Decline to store a login an agent asked for. */
+export async function declineLoginRequest(id: string): Promise<LoginRequest> {
+  return request<LoginRequest>("POST", `/api/login-requests/${encodeURIComponent(id)}/decline`);
 }
 
 /** List the recovery exports this gateway process holds, newest first, each as a summary that counts what it holds. */

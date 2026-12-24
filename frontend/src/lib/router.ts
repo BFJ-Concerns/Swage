@@ -18,6 +18,7 @@ export type SettingsTab =
   | "turn-graph"
   | "tools"
   | "security"
+  | "logins"
   | "recovery"
   | "channels"
   | "devices"
@@ -26,7 +27,7 @@ export type SettingsTab =
 
 const SETTINGS_TABS: readonly SettingsTab[] = [
   "providers", "generation", "voice", "agents", "skills", "commands", "memory", "plugins", "turn-graph",
-  "tools", "security", "recovery", "channels", "devices", "appearance", "accessibility",
+  "tools", "security", "logins", "recovery", "channels", "devices", "appearance", "accessibility",
 ];
 
 // Slugs an address may still carry for a page that has since been renamed.

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { runtimeControls, runtimeSettingsForSave } from "../runtime-settings";
+import { runtimeControls, runtimeFieldRefusals, runtimeSettingsForSave } from "../runtime-settings";
 import { emptySettings } from "./fixtures/settings";
 
 // The same schemes `image_scheme_settings_refuse_bad_shapes_and_scheme_forms`
@@ -26,5 +26,17 @@ describe("the Settings page's save", () => {
     expect(update).toHaveProperty("sessions");
     expect(update).not.toHaveProperty("display");
     expect(update).not.toHaveProperty("observability");
+  });
+
+  it("holds the commands of the person's own password store until all three are given", () => {
+    const read = emptySettings();
+    const draft = { ...read, logins: { save_command: "pass insert", read_command: "pass show", remove_command: "" } };
+    const refusals = runtimeFieldRefusals(draft);
+    expect(Object.keys(refusals).sort()).toEqual(["logins.read_command", "logins.remove_command", "logins.save_command"]);
+    expect(runtimeSettingsForSave(draft, read, refusals).logins).toEqual(read.logins);
+
+    draft.logins.remove_command = "pass rm";
+    expect(runtimeSettingsForSave(draft, read, runtimeFieldRefusals(draft)).logins).toEqual(draft.logins);
+    expect(runtimeFieldRefusals(read)).toEqual({});
   });
 });

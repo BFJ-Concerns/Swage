@@ -697,6 +697,46 @@ export const settingsControls = [
   },
   {
     "fields": {
+      "read_command": {
+        "default": "",
+        "description": "A shell command that prints a login your own password store keeps. It runs each time the login is used.",
+        "title": "Command that reads a login",
+        "type": "string",
+        "x-input-label": "Read a login with",
+        "x-settings-host-reach": true,
+        "x-settings-levels": [
+          "Global"
+        ]
+      },
+      "remove_command": {
+        "default": "",
+        "description": "A shell command that removes a login from your own password store.",
+        "title": "Command that removes a login",
+        "type": "string",
+        "x-input-label": "Remove a login with",
+        "x-settings-host-reach": true,
+        "x-settings-levels": [
+          "Global"
+        ]
+      },
+      "save_command": {
+        "default": "",
+        "description": "A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID and SWAGE_LOGIN_NAME saying which it is. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.",
+        "title": "Command that saves a login",
+        "type": "string",
+        "x-input-label": "Save a login with",
+        "x-settings-host-reach": true,
+        "x-settings-levels": [
+          "Global"
+        ]
+      }
+    },
+    "panel": "automation",
+    "saveRoute": "general",
+    "section": "logins"
+  },
+  {
+    "fields": {
       "curator": {
         "default": true,
         "description": "Whether the curator reads conversations you are in into your memory once they go quiet. Off stops every pass it would run unasked; an instruction you give it in Settings still runs.",

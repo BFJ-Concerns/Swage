@@ -1,0 +1,172 @@
+<!--
+  The box a login is entered in while a conversation goes on: for the login
+  an agent asked for, or for one the person adds unasked. It lies over the
+  foot of the conversation as a question does, and what is typed in it goes
+  straight to Swage's list of logins, never into the conversation.
+
+  A request waits until it is answered, here or on the Logins page of
+  Settings, so the box can be put away meanwhile (`open` brings it back).
+-->
+<script lang="ts">
+  import * as generated from "../protocol/client";
+  import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
+  import { answer, creation, draftFor, emptyDraft, type LoginAgent, type LoginDraft } from "../logins";
+  import type { LoginRequest } from "../protocol/LoginRequest";
+  import LoginForm from "./LoginForm.svelte";
+
+  interface Props {
+    sessionId: string;
+    /** The agent this session runs as, which a login added here is given to. */
+    agentId: string;
+    agents: readonly LoginAgent[];
+    /** Whether the box has anything to show. */
+    showing?: boolean;
+    openChannel?: () => WorkSurfaceChannel;
+  }
+
+  let {
+    sessionId, agentId, agents, showing = $bindable(false), openChannel = openSharedWorkSurfaceChannel,
+  }: Props = $props();
+
+  let waiting = $state<LoginRequest[]>([]);
+  // The requests the person put away for now, by id.
+  let putAway = $state<string[]>([]);
+  let adding = $state(false);
+
+  const request = $derived(waiting.find((asked) => !putAway.includes(asked.id)));
+  const more = $derived(waiting.filter((asked) => !putAway.includes(asked.id)).length - 1);
+
+  $effect(() => {
+    showing = adding || request !== undefined;
+  });
+
+  /** Show the box: for what is waiting, or else to add a login. */
+  export function open(): void {
+    putAway = [];
+    adding = waiting.length === 0;
+  }
+
+  let asked = 0;
+  async function reread(id: string): Promise<void> {
+    const turn = ++asked;
+    try {
+      const { requests } = await generated.listLoginRequests(id);
+      if (turn === asked) waiting = requests;
+    } catch (err) {
+      console.warn("Could not read the logins this session is waiting for:", err);
+    }
+  }
+
+  // A request is made and settled in other places too: by the agent's call,
+  // in another window, on the Logins page. Derived, so that a fresh reading
+  // of the same session never clears what is being typed.
+  const session = $derived(sessionId);
+  $effect(() => {
+    const id = session;
+    waiting = [];
+    putAway = [];
+    adding = false;
+    void reread(id);
+    const channel = openChannel();
+    channel.onSignal((event) => {
+      if ((event.type === "session_updated" && event.session_id === id) || event.type === "lagged") void reread(id);
+    });
+    channel.onReconnect(() => void reread(id));
+    return () => {
+      asked++;
+      channel.close();
+    };
+  });
+
+  function settled(id: string): void {
+    waiting = waiting.filter((other) => other.id !== id);
+  }
+
+  async function store(asked: LoginRequest, draft: LoginDraft): Promise<void> {
+    await generated.storeRequestedLogin(asked.id, answer(draft));
+    settled(asked.id);
+  }
+
+  async function decline(asked: LoginRequest): Promise<void> {
+    await generated.declineLoginRequest(asked.id);
+    settled(asked.id);
+  }
+
+  async function add(draft: LoginDraft): Promise<void> {
+    await generated.createSecret(creation(draft));
+    adding = false;
+  }
+
+  function nameOf(agent: string): string {
+    return agents.find((known) => known.id === agent)?.display_name ?? agent;
+  }
+</script>
+
+{#snippet privacy()}
+  <p class="lead">
+    What you type here goes straight to your logins, kept in Settings under Logins.
+    No model sees it, and it is not part of this conversation.
+  </p>
+{/snippet}
+
+{#if adding}
+  <div class="login-card float" role="dialog" aria-label="Add a login">
+    <h2>Add a login</h2>
+    {@render privacy()}
+    <LoginForm
+      start={emptyDraft({ sessionId, anyAgent: false, agents: [agentId] })} {agents} compact
+      saveLabel="Store login" save={add} leave={() => { adding = false; }}
+    />
+  </div>
+{:else if request}
+  {#key request.id}
+    <div class="login-card float" role="dialog" aria-label="An agent asks for a login">
+      <header>
+        <h2>{nameOf(request.agent_id)} asks for a login: {request.name}</h2>
+        <button type="button" class="btn small quiet" title="Put this away. It stays in Settings, under Logins, until you answer it." onclick={() => (putAway = [...putAway, request.id])}>Later</button>
+      </header>
+      <p class="purpose">{request.purpose}</p>
+      {@render privacy()}
+      <LoginForm
+        start={draftFor(request)} {agents} askedBy={request.agent_id} compact
+        saveLabel="Store login" save={(draft) => store(request, draft)}
+        leaveLabel="Don’t store it" leave={() => decline(request)}
+      />
+      {#if more > 0}<p class="lead">{more === 1 ? "One more login is" : `${more} more logins are`} asked for after this.</p>{/if}
+    </div>
+  {/key}
+{/if}
+
+<style>
+  .login-card {
+    display: grid;
+    gap: var(--space-2);
+    max-width: 50rem;
+    margin: 0 auto;
+    padding: 0.7rem 0.9rem 0.8rem;
+  }
+
+  header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--space-3);
+  }
+
+  h2 {
+    font-size: var(--font-body-lg);
+    font-weight: 600;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+
+  .purpose {
+    overflow-wrap: anywhere;
+    font-size: var(--font-body-sm);
+  }
+
+  .lead {
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+</style>
