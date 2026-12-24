@@ -333,6 +333,10 @@ CREATE INDEX idx_audit_events_created_at
 CREATE INDEX idx_audit_events_agent_session
         ON audit_events(json_extract(metadata_json, '$.agent_session_id'));
 
+-- What was done to something of a conversation's, found from it.
+CREATE INDEX idx_audit_events_acted_on_session
+        ON audit_events(json_extract(metadata_json, '$.acted_on_session_id'));
+
 -- Each provider call's use of its prompt cache: how much of its input the
 -- cache served and wrote, and how it fared with the cache it could expect
 -- from the earlier requests of its conversation on the same provider and

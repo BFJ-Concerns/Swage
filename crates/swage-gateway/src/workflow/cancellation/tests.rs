@@ -879,7 +879,7 @@ async fn the_wake_pass_ends_a_stopped_run_whose_ending_was_not_written() {
         actor: None,
         requested_at: chrono::Utc::now(),
     };
-    super::record_cancellation_request(storage.as_ref(), run.id, &cancellation)
+    super::record_cancellation_request(storage.as_ref(), run.id, None, &cancellation)
         .await
         .unwrap();
     storage

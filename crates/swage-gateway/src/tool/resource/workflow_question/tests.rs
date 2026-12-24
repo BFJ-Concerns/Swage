@@ -145,6 +145,20 @@ async fn an_agent_answers_a_run_in_another_topic_and_it_is_recorded_as_the_agent
         assert_eq!(act.metadata["agent_session_id"], json!(session_id));
         assert_eq!(act.metadata["agent_turn_id"], json!(CALLING_TURN));
         assert_eq!(act.metadata["source"], "workflow_question");
+        for session in [other, session_id] {
+            let found = state
+                .storage
+                .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                    involving_session: Some(session),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(
+                found.iter().any(|event| event.id == act.id),
+                "{action} is found from both conversations"
+            );
+        }
     }
 }
 

@@ -34,7 +34,7 @@ use swage_storage::{
 use crate::channel_gateway::{
     DeliveryRoutingRequest, deliver_to_targets, resolve_delivery_targets,
 };
-use crate::config_change::{ConfigChange, RouteCaller, record_config_change};
+use crate::config_change::{ConfigChange, RouteCaller, config_change_event, write_change};
 use crate::service::ConversationService;
 use crate::state::AppState;
 use crate::work_behind::Behind;
@@ -279,6 +279,7 @@ pub(crate) async fn create_schedule_change(
     }
 
     let schedule_id = intended.id;
+    let continued = continued_session(&intended.session_policy);
     let summary = format!("created schedule '{}'", intended.message);
     crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
     state.storage.create_schedule(intended).await?;
@@ -287,8 +288,9 @@ pub(crate) async fn create_schedule_change(
         .await
         .map_err(ScheduleChangeError::Applied)?;
 
-    record_config_change(
+    record_schedule_change(
         state,
+        continued,
         ConfigChange {
             entity_kind: "schedule",
             entity_id: &schedule_id.to_string(),
@@ -389,6 +391,7 @@ pub(crate) async fn update_schedule_change(
     validate_resolved_schedule(state, &intended).await?;
 
     let prior = schedule_snapshot(state, schedule_id).await?;
+    let continued = continued_session(&intended.session_policy);
     let summary = format!("updated schedule '{}'", intended.message);
     crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
     state.storage.update_schedule(schedule_id, update).await?;
@@ -397,8 +400,9 @@ pub(crate) async fn update_schedule_change(
         .await
         .map_err(ScheduleChangeError::Applied)?;
 
-    record_config_change(
+    record_schedule_change(
         state,
+        continued,
         ConfigChange {
             entity_kind: "schedule",
             entity_id: &schedule_id.to_string(),
@@ -504,6 +508,7 @@ pub(crate) async fn pause_schedule_change(
     validate_schedule_shape(&intended)?;
 
     let prior = schedule_snapshot(state, schedule_id).await?;
+    let continued = continued_session(&intended.session_policy);
     let summary = format!("paused schedule '{}'", intended.message);
     apply_schedule_pause(state, &intended).await?;
     notify_schedules_changed(state);
@@ -511,8 +516,9 @@ pub(crate) async fn pause_schedule_change(
         .await
         .map_err(ScheduleChangeError::Applied)?;
 
-    record_config_change(
+    record_schedule_change(
         state,
+        continued,
         ConfigChange {
             entity_kind: "schedule",
             entity_id: &schedule_id.to_string(),
@@ -567,6 +573,7 @@ pub(crate) async fn resume_schedule_change(
     validate_resolved_schedule(state, &intended).await?;
 
     let prior = schedule_snapshot(state, schedule_id).await?;
+    let continued = continued_session(&intended.session_policy);
     let summary = format!("resumed schedule '{}'", intended.message);
     crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
     apply_schedule_resume(state, &intended).await?;
@@ -575,8 +582,9 @@ pub(crate) async fn resume_schedule_change(
         .await
         .map_err(ScheduleChangeError::Applied)?;
 
-    record_config_change(
+    record_schedule_change(
         state,
+        continued,
         ConfigChange {
             entity_kind: "schedule",
             entity_id: &schedule_id.to_string(),
@@ -671,6 +679,28 @@ fn validate_schedule_shape(schedule: &NewSchedule) -> Result<(), GatewayError> {
     Ok(())
 }
 
+/// The conversation a schedule goes on with, where it goes on with one.
+fn continued_session(policy: &SessionPolicy) -> Option<Uuid> {
+    match policy {
+        SessionPolicy::Continuation { session_id } => Some(*session_id),
+        SessionPolicy::Fresh { .. } => None,
+    }
+}
+
+/// Record a change to a schedule, to be found from the conversation the
+/// schedule goes on with as well as from the one the change was made in.
+async fn record_schedule_change(
+    state: &AppState,
+    continued: Option<Uuid>,
+    change: ConfigChange<'_>,
+) -> Result<(), GatewayError> {
+    let mut event = config_change_event(change);
+    if let Some(session_id) = continued {
+        swage_storage::name_acted_on(session_id, &mut event.metadata);
+    }
+    write_change(state.storage.as_ref(), event).await
+}
+
 /// The schedule's current stored state, `None` when absent — the snapshots
 /// a recorded configuration change carries.
 pub(crate) async fn schedule_snapshot(
@@ -734,6 +764,7 @@ pub(crate) async fn delete_schedule_change(
     let Some(schedule) = state.storage.get_schedule(schedule_id).await? else {
         return Ok(false);
     };
+    let continued = continued_session(&schedule.session_policy);
     let prior = Some(serde_json::to_value(schedule).unwrap_or(serde_json::Value::Null));
 
     if !state.storage.delete_schedule(schedule_id).await? {
@@ -742,8 +773,9 @@ pub(crate) async fn delete_schedule_change(
     notify_schedules_changed(state);
     let summary = format!("deleted schedule {schedule_id}");
 
-    record_config_change(
+    record_schedule_change(
         state,
+        continued,
         ConfigChange {
             entity_kind: "schedule",
             entity_id: &schedule_id.to_string(),
@@ -1325,7 +1357,8 @@ async fn record_firing(
         state,
         caller,
         crate::stand_in::Act {
-            session_id: None,
+            session_id: continued_session(&schedule.session_policy),
+            outlasts_session: true,
             entity_kind: "schedule_run",
             entity_id: run.id.to_string(),
             action: "trigger_schedule",

@@ -4,7 +4,8 @@ use swage_protocol::client::security_settings::SettingsScope;
 use uuid::Uuid;
 
 use crate::config_change::{
-    ConfigChange, ConfigChangeCaller, RouteCaller, record_callers_change, record_config_change,
+    Changed, ConfigChange, ConfigChangeCaller, RouteCaller, record_callers_change,
+    record_config_change,
 };
 use crate::state::AppState;
 
@@ -302,7 +303,11 @@ pub(crate) async fn create_topic(
     record_callers_change(
         state,
         caller,
-        (swage_tool::configuration::TOPIC.kind(), topic.id),
+        Changed {
+            entity_kind: swage_tool::configuration::TOPIC.kind(),
+            entity_id: topic.id,
+            conversation: None,
+        },
         "create_topic",
         &format!("Created topic {}", topic.name),
         None,
@@ -324,7 +329,11 @@ pub(crate) async fn delete_topic(
     record_callers_change(
         state,
         caller,
-        (swage_tool::configuration::TOPIC.kind(), id),
+        Changed {
+            entity_kind: swage_tool::configuration::TOPIC.kind(),
+            entity_id: id,
+            conversation: None,
+        },
         "delete_topic",
         &format!("Deleted topic {}", topic.name),
         Some(topic_fields(&topic)),

@@ -60,6 +60,7 @@ pub async fn cancel_conversation_turn(
             &caller,
             crate::stand_in::Act {
                 session_id: Some(id),
+                outlasts_session: false,
                 entity_kind: "turn",
                 entity_id: turn_id.to_string(),
                 action: "cancel_conversation_turn",
@@ -188,6 +189,7 @@ pub async fn submit_turn(
             &caller,
             crate::stand_in::Act {
                 session_id: Some(conversation_id),
+                outlasts_session: false,
                 entity_kind: "turn",
                 entity_id: response.turn_id.to_string(),
                 action: "submit_turn",

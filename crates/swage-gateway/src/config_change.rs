@@ -285,6 +285,15 @@ pub async fn record_config_change(
     record_config_change_in(state.storage.as_ref(), change).await
 }
 
+/// What a change was made to, as [`record_callers_change`] records it.
+pub(crate) struct Changed<'a> {
+    pub entity_kind: &'a str,
+    pub entity_id: Uuid,
+    /// The conversation it is, or belongs to, which the record is found
+    /// from. `None` for what belongs to none.
+    pub conversation: Option<Uuid>,
+}
+
 /// Record a change `caller` made to a thing that may outlast every
 /// conversation, or that ends with the change: the record is filed under no
 /// session, so deleting one never takes it, and names the agent, its
@@ -295,15 +304,15 @@ pub async fn record_config_change(
 pub(crate) async fn record_callers_change(
     state: &AppState,
     caller: &RouteCaller,
-    (entity_kind, entity_id): (&str, Uuid),
+    changed: Changed<'_>,
     action: &str,
     summary: &str,
     prior_state: Option<serde_json::Value>,
     new_state: Option<serde_json::Value>,
 ) -> Result<(), GatewayError> {
     let mut event = config_change_event(ConfigChange {
-        entity_kind,
-        entity_id: &entity_id.to_string(),
+        entity_kind: changed.entity_kind,
+        entity_id: &changed.entity_id.to_string(),
         action,
         source: caller.config_change().source,
         session_id: None,
@@ -313,6 +322,9 @@ pub(crate) async fn record_callers_change(
     });
     if let Some(agent) = caller.acting() {
         agent.name_in(&mut event.metadata);
+    }
+    if let Some(session_id) = changed.conversation {
+        swage_storage::name_acted_on(session_id, &mut event.metadata);
     }
     write_change(state.storage.as_ref(), event).await
 }

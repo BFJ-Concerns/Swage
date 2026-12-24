@@ -606,10 +606,11 @@ async fn record_recovery_export(
     crate::config_change::record_callers_change(
         state,
         caller,
-        (
-            swage_tool::configuration::RECOVERY_EXPORT.kind(),
-            summary.id,
-        ),
+        crate::config_change::Changed {
+            entity_kind: swage_tool::configuration::RECOVERY_EXPORT.kind(),
+            entity_id: summary.id,
+            conversation: None,
+        },
         "capture_gateway_recovery_export",
         "Captured a recovery export",
         None,

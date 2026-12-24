@@ -4886,6 +4886,7 @@ impl swage_storage::store::AuditStore for MockStorage {
                 filter.involving_session.is_none_or(|id| {
                     event.session_id == Some(id)
                         || event.metadata["agent_session_id"] == id.to_string()
+                        || event.metadata["acted_on_session_id"] == id.to_string()
                         || (matches!(
                             event.entity_kind.as_str(),
                             "conversation"

@@ -228,7 +228,14 @@ async fn record_change(
     crate::config_change::record_callers_change(
         state,
         caller,
-        ("material", material.id),
+        crate::config_change::Changed {
+            entity_kind: "material",
+            entity_id: material.id,
+            // One moved out of a conversation is found from where it was.
+            conversation: material
+                .session_id
+                .or_else(|| prior.and_then(|prior| prior.session_id)),
+        },
         action,
         &format!("{done} material '{}'", material.title),
         prior.map(material_fields),

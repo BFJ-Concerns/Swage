@@ -704,6 +704,7 @@ async fn record_agents(
         caller,
         crate::stand_in::Act {
             session_id: Some(session_id),
+            outlasts_session: false,
             entity_kind: "message",
             entity_id: invocation.message_id.to_string(),
             action: operation,

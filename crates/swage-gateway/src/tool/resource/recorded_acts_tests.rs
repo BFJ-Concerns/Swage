@@ -132,7 +132,7 @@ async fn material_attached_and_archived_is_recorded_as_the_agents() {
     .await;
 
     for action in ["create_material", "archive_material"] {
-        assert_recorded(&state, agent, action, &[]).await;
+        assert_recorded(&state, agent, action, &[other]).await;
         let record = the_record(&state, agent, action).await;
         assert_eq!(record.metadata["new_state"]["session_id"], json!(other));
         assert!(!record.metadata.to_string().contains("moved to Friday"));
@@ -382,5 +382,184 @@ async fn a_turn_an_agent_stops_says_which_agent_stopped_it() {
     assert!(
         settled.contains("stopped by gateway, from another conversation"),
         "{settled}"
+    );
+}
+
+/// A conversation's material brought back or moved out to its topic is found
+/// from the conversation, whoever does it.
+#[tokio::test(flavor = "multi_thread")]
+async fn material_restored_or_moved_out_is_found_from_its_conversation() {
+    let (state, agent) = sqlite_state_replying(vec![]).await;
+    let other = persons_conversation(&state).await;
+    let topic = state.topic_store.general_scope().await.unwrap().id;
+    let material = call(
+        &state,
+        agent,
+        "conversation",
+        json!({"operation": "create_material", "body": {
+            "scope_kind": "session",
+            "session_id": other,
+            "title": "Notes",
+            "relative_path": "notes.md",
+            "content_text": "The meeting moved to Friday.",
+        }}),
+    )
+    .await;
+    let id = material["id"].as_str().unwrap().parse().unwrap();
+    let person = crate::config_change::RouteCaller::PERSON;
+    crate::material::archive_material(&state, &person, id)
+        .await
+        .unwrap();
+    crate::material::restore_material(&state, &person, id)
+        .await
+        .unwrap();
+    crate::material::promote_material(
+        &state,
+        &person,
+        id,
+        serde_json::from_value(json!({
+            "scope_kind": "topic",
+            "topic_id": topic,
+            "relative_path": "notes.md",
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    for action in ["restore_material", "promote_material"] {
+        the_record(&state, other, action).await;
+    }
+}
+
+/// A run an agent stops is found from the conversation that started it,
+/// where that started the run it was composed from as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workflow_run_stopped_is_found_from_the_conversation_that_started_it() {
+    let (state, agent) = sqlite_state_replying(vec![]).await;
+    let topic = state.topic_store.general_scope().await.unwrap().id;
+    for composed in [false, true] {
+        let other = persons_conversation(&state).await;
+        let mut stopped = None;
+        for step in 0..=usize::from(composed) {
+            let run = state
+                .storage
+                .create_workflow_run(swage_storage::NewWorkflowRun {
+                    dispatching_session_id: (step == 0).then_some(other),
+                    parent_run_id: stopped,
+                    parent_seq: stopped.map(|_| 1),
+                    ..swage_storage::fixtures::new_workflow_run(topic)
+                })
+                .await
+                .unwrap();
+            stopped = Some(run.id);
+        }
+        let stopped = stopped.unwrap();
+        state
+            .storage
+            .update_workflow_run_state(stopped, "parked", None, None, None)
+            .await
+            .unwrap();
+        call(
+            &state,
+            agent,
+            "workflow",
+            json!({"operation": "cancel_workflow_run", "path": {"id": stopped}}),
+        )
+        .await;
+
+        let record = the_record(&state, other, "cancellation_requested").await;
+        assert_eq!(record.entity_id, stopped.to_string());
+        assert_eq!(record.metadata["agent_id"], "gateway");
+        assert!(
+            involving(&state, agent)
+                .await
+                .iter()
+                .any(|event| event.id == record.id)
+        );
+    }
+}
+
+/// What an agent does to a schedule that goes on with another conversation
+/// is found from that conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_changed_or_run_is_found_from_the_conversation_it_goes_on_with() {
+    use swage_tool::tool::Tool;
+
+    let (state, agent) = sqlite_state_replying(vec![]).await;
+    let other = persons_conversation(&state).await;
+    let schedule = crate::schedule::create_schedule(
+        &state,
+        serde_json::from_value(json!({
+            "message": "Look again",
+            "spec": {"kind": "interval", "every": "every 1 hour"},
+            "session": {"policy": "continuation", "session_id": other},
+        }))
+        .unwrap(),
+        swage_storage::ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    for action in ["pause", "resume", "run_now", "remove"] {
+        crate::tool::schedule::ScheduleTool
+            .execute(
+                json!({"action": action, "schedule_id": schedule.id}),
+                &context(&state, agent),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{action}: {error}"));
+    }
+
+    for action in [
+        "create_schedule",
+        "pause_schedule",
+        "resume_schedule",
+        "trigger_schedule",
+        "delete_schedule",
+    ] {
+        let record = the_record(&state, other, action).await;
+        if action != "create_schedule" {
+            assert_eq!(the_record(&state, agent, action).await.id, record.id);
+        }
+    }
+}
+
+/// A folder attached as another conversation's own is found from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_attached_for_a_conversation_is_found_from_it() {
+    let (state, agent) = sqlite_state_replying(vec![]).await;
+    let folder = tempfile::tempdir().unwrap();
+    let topic = call(
+        &state,
+        agent,
+        "topic",
+        json!({"operation": "create_topic", "body": {"name": "Garden"}}),
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let other = state
+        .storage
+        .create_session(swage_storage::fixtures::new_session(topic))
+        .await
+        .unwrap()
+        .id;
+    call(
+        &state,
+        agent,
+        "topic",
+        json!({"operation": "attach_topic_workspace", "path": {"id": topic}, "body": {
+            "path": folder.path(),
+            "active_session_id": other,
+        }}),
+    )
+    .await;
+
+    let record = the_record(&state, other, "attach_workspace").await;
+    assert_eq!(
+        the_record(&state, agent, "attach_workspace").await.id,
+        record.id
     );
 }

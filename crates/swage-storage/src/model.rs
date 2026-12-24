@@ -620,7 +620,8 @@ pub struct AuditEventFilter {
     /// Events filed under this session.
     pub session_id: Option<Uuid>,
     /// Events this session has any part in: filed under it, about the
-    /// conversation itself, or done elsewhere by an agent calling from it.
+    /// conversation itself or something of its own, or done elsewhere by an
+    /// agent calling from it.
     pub involving_session: Option<Uuid>,
     pub entity_kind: Option<String>,
     pub entity_id: Option<String>,
@@ -1354,6 +1355,13 @@ impl ActingAgent {
         metadata["agent_session_id"] = self.session_id.to_string().into();
         metadata["agent_turn_id"] = serde_json::json!(self.turn_id);
     }
+}
+
+/// Name in `metadata`, an audit event's, the conversation something was done
+/// to, so that the event is found from there whichever session it is filed
+/// under ([`AuditEventFilter::involving_session`]).
+pub fn name_acted_on(session_id: Uuid, metadata: &mut serde_json::Value) {
+    metadata["acted_on_session_id"] = session_id.to_string().into();
 }
 
 /// How a turn was admitted, including retries and inbound rewrites.

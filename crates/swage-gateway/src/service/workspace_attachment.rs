@@ -176,6 +176,13 @@ impl WorkspaceAttachmentService {
                 WorkspaceAttachmentEdit::Detach => ("detach_workspace", "detached workspace"),
             },
         };
+        // A folder attached as a conversation's own is found from there.
+        let chosen_in = match &change {
+            WorkspaceAttachmentChange::Attach {
+                active_session_id, ..
+            } => *active_session_id,
+            WorkspaceAttachmentChange::Edit { .. } => None,
+        };
         let (source, session_id) = self.caller.audit_fields();
         let storage = Arc::clone(&self.storage);
         let grants = self.state.sandbox_grants.clone();
@@ -191,7 +198,7 @@ impl WorkspaceAttachmentService {
                             } else {
                                 summary_prefix.to_owned()
                             };
-                            Ok(config_change_event(ConfigChange {
+                            let mut event = config_change_event(ConfigChange {
                                 entity_kind: "workspace_attachment",
                                 entity_id: &workspace.id.to_string(),
                                 action,
@@ -200,7 +207,11 @@ impl WorkspaceAttachmentService {
                                 summary: &summary,
                                 prior_state: prior.map(workspace_snapshot).transpose()?,
                                 new_state: new.map(workspace_snapshot).transpose()?,
-                            }))
+                            });
+                            if let Some(session_id) = chosen_in {
+                                swage_storage::name_acted_on(session_id, &mut event.metadata);
+                            }
+                            Ok(event)
                         }),
                     )
                     .await

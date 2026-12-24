@@ -572,6 +572,7 @@ async fn start_generation(
             let recorded = match super::cancellation::record_cancellation_request(
                 state.storage.as_ref(),
                 record.id,
+                record.dispatching_session_id,
                 &cancellation,
             )
             .await
@@ -621,6 +622,7 @@ async fn start_generation(
     tokio::spawn(supervise_generation(
         state,
         record.id,
+        record.dispatching_session_id,
         run_budget,
         generation,
         park,
@@ -641,6 +643,7 @@ async fn start_generation(
 async fn supervise_generation(
     state: AppState,
     run_id: Uuid,
+    dispatched_from: Option<Uuid>,
     terminal_budget: swage_protocol::client::workflow::WorkflowBudget,
     generation: ActiveWorkflowRun,
     park: CancellationToken,
@@ -793,6 +796,7 @@ async fn supervise_generation(
         if !requester.recorded {
             events.push(super::cancellation::cancellation_request_event(
                 run_id,
+                dispatched_from,
                 &requester.cancellation,
             ));
         }

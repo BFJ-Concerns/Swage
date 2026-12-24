@@ -66,6 +66,7 @@ pub use store::{
 };
 
 // The turn queue: messages held behind a running turn.
+pub use model::name_acted_on;
 pub use model::{
     NewQueuedTurnInput, PromptCacheObservation, QueuedApiRequest, QueuedTurnInput,
     QueuedTurnOptions,

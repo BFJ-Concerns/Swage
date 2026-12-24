@@ -17,7 +17,7 @@ use swage_protocol::client::workflow::WorkflowRunCancellation;
 use uuid::Uuid;
 
 use crate::{
-    config_change::{RouteCaller, record_callers_change},
+    config_change::{Changed, RouteCaller, record_callers_change},
     service::ConversationService,
     state::AppState,
 };
@@ -45,7 +45,11 @@ pub(crate) async fn delete_conversation(
     record_callers_change(
         state,
         caller,
-        (swage_tool::configuration::CONVERSATION.kind(), id),
+        Changed {
+            entity_kind: swage_tool::configuration::CONVERSATION.kind(),
+            entity_id: id,
+            conversation: Some(id),
+        },
         "delete_conversation",
         "Deleted a conversation",
         Some(json!({

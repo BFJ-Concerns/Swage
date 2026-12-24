@@ -235,11 +235,14 @@ pub(crate) async fn to_its_end<T: Send + 'static>(
 
 /// One thing an agent did in the person's place.
 pub(crate) struct Act<'a> {
-    /// The session it was done in, where what was done goes when that
-    /// session is deleted, since the record goes then too. `None` for what
-    /// outlasts it: an answer to a workflow run, or one remembered beyond
-    /// its session. Its `detail` then names the session.
+    /// The conversation it was done to, which the record is found from: the
+    /// one that asked, or that started the run acted on.
     pub session_id: Option<Uuid>,
+    /// Whether what was done outlasts that conversation, as an answer to a
+    /// workflow run does, or one remembered beyond its session. The record
+    /// is then filed under no session, since deleting a session deletes what
+    /// is filed under it.
+    pub outlasts_session: bool,
     /// What was acted on, by the kind and id its other audit events carry
     /// (`approval` and the question's id, `turn` and the turn's,
     /// `workflow_run` and the run's), so that this event reads beside them.
@@ -278,11 +281,14 @@ pub(crate) async fn record(
         "detail": act.detail,
     });
     agent.acting().name_in(&mut metadata);
+    if let Some(session_id) = act.session_id {
+        swage_storage::name_acted_on(session_id, &mut metadata);
+    }
     state
         .storage
         .create_audit_event(swage_storage::NewAuditEvent {
             id: Uuid::new_v4().to_string(),
-            session_id: act.session_id,
+            session_id: act.session_id.filter(|_| !act.outlasts_session),
             entity_kind: act.entity_kind.to_owned(),
             entity_id: act.entity_id,
             event_kind: EVENT_KIND.to_owned(),
@@ -473,6 +479,7 @@ mod tests {
         let stranger = open(&storage, topic, SessionOrigin::Direct).await;
         let act = || Act {
             session_id: Some(stranger),
+            outlasts_session: false,
             entity_kind: "approval",
             entity_id: "question-1".into(),
             action: "answer_pending_question",

@@ -173,7 +173,8 @@ pub async fn post_run_event(
             &state,
             &caller,
             stand_in::Act {
-                session_id: None,
+                session_id: dispatching,
+                outlasts_session: true,
                 entity_kind: "workflow_run",
                 entity_id: id.to_string(),
                 action: "post_workflow_run_event",
