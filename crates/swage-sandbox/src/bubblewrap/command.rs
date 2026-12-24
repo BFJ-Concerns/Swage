@@ -225,6 +225,12 @@ const RUNTIME_DIRECTORY: &str = "/tmp/runtime";
 /// Where every sandbox has a filesystem of its own in place of the host's.
 pub(crate) const OWN_FILESYSTEMS: &[&str] = &["/dev", "/tmp"];
 
+/// Whether `config` gives the whole machine for writing, so that only what
+/// it masks or holds read-only is kept from a command.
+fn gives_the_machine(config: &SandboxConfig) -> bool {
+    config.write_paths.iter().any(|path| path == Path::new("/"))
+}
+
 /// Construct the shared namespace and filesystem boundary for a child.
 pub fn policy_command(
     bwrap_path: &Path,
@@ -280,9 +286,12 @@ fn policy_command_covering(
     // orphaned sandbox processes when the daemon crashes or is killed.
     cmd.arg("--die-with-parent");
 
-    // Read-only root — must come before every overlay mount, including the
-    // minimal /dev and /tmp filesystems below.
-    cmd.args(["--ro-bind", "/", "/"]);
+    // The root, read-only unless the policy gives the whole machine for
+    // writing — must come before every overlay mount, including the minimal
+    // /dev and /tmp filesystems below.
+    let whole_machine = gives_the_machine(config);
+    let root = if whole_machine { "--bind" } else { "--ro-bind" };
+    cmd.args([root, "/", "/"]);
 
     // Minimal virtual filesystem. These mounts must overlay the read-only
     // root: mounting the root afterwards exposes the host's nodev /dev, and
@@ -290,12 +299,18 @@ fn policy_command_covering(
     // /proc/<pid>/root walks around every mask below.
     cmd.args(["--dev", "/dev"]);
     cmd.args(["--proc", "/proc"]);
-    cmd.args(["--tmpfs", "/tmp"]);
+    // Given the whole machine, a command shares its /tmp as well.
+    let runtime_directory = if whole_machine {
+        "/dev/shm/runtime"
+    } else {
+        cmd.args(["--tmpfs", "/tmp"]);
+        RUNTIME_DIRECTORY
+    };
     // A runtime directory of the command's own, private to it as a
     // session's is: pnpm and others keep their locks there, and the host's,
     // holding the operator's session sockets, is not the command's to use.
-    cmd.args(["--perms", "0700", "--dir", RUNTIME_DIRECTORY]);
-    cmd.args(["--setenv", "XDG_RUNTIME_DIR", RUNTIME_DIRECTORY]);
+    cmd.args(["--perms", "0700", "--dir", runtime_directory]);
+    cmd.args(["--setenv", "XDG_RUNTIME_DIR", runtime_directory]);
 
     if let Some(egress) = egress_socket {
         cmd.arg("--setenv")
@@ -405,6 +420,8 @@ fn policy_mounts<'a>(
         config
             .write_paths
             .iter()
+            // The machine itself is mounted before everything here.
+            .filter(|path| path.parent().is_some())
             .map(|path| (path.as_path(), PolicyMount::Write)),
     );
     mounts.extend(
@@ -422,7 +439,7 @@ fn policy_mounts<'a>(
     for path in &config.masked_paths {
         if path.is_dir() {
             mounts.push((path.as_path(), PolicyMount::MaskDirectory));
-        } else if path.is_file() {
+        } else if path.exists() {
             mounts.push((path.as_path(), PolicyMount::MaskFile));
         }
     }
@@ -655,6 +672,51 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// Given the whole machine, a command writes anywhere, the host's `/tmp`
+    /// included, but in what is held read-only or masked; and it has a
+    /// runtime directory of its own all the same.
+    #[tokio::test]
+    async fn a_policy_that_gives_the_machine_keeps_only_what_it_names() {
+        if probe_host().is_err() {
+            return;
+        }
+        let outside = tempfile::tempdir_in("/tmp").unwrap();
+        let root = outside.path().canonicalize().unwrap();
+        for folder in ["open", "kept", "masked"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join("masked/secret"), "secret").unwrap();
+        let config = SandboxConfig::builder()
+            .working_directory(root.join("open"))
+            .write_path("/")
+            .read_only_path(root.join("kept"))
+            .masked_path(root.join("masked"))
+            .build()
+            .unwrap();
+        let output = policy_command(&find_bwrap().unwrap(), &config, &[], &[], None)
+            .unwrap()
+            .args(["--", "sh", "-c"])
+            .arg(
+                "cd \"$0\"; for folder in open kept; do\n\
+                 (echo x > $folder/written) 2>/dev/null && echo $folder written || echo $folder refused\n\
+                 done\n\
+                 cat masked/secret 2>/dev/null || echo masked hidden\n\
+                 echo x > \"$XDG_RUNTIME_DIR/lock\" && echo runtime \"$XDG_RUNTIME_DIR\"",
+            )
+            .arg(&root)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "open written\nkept refused\nmasked hidden\nruntime /dev/shm/runtime\n",
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(root.join("open/written").exists());
+        assert!(!root.join("kept/written").exists());
     }
 
     /// A folder the turn may write to stays writable though its sockets are
