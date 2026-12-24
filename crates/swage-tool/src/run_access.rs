@@ -290,13 +290,26 @@ pub const NEEDS: &str = "needs";
 // agent does next.
 pub const REFUSED: &str = "refused";
 
+/// What a model is told of [`NEEDS`], once for every tool that takes it. It
+/// names the kinds of thing the gateway's `TurnAccess::settle` opens, so a
+/// kind added there is added here.
+const NEEDS_DESCRIPTION: &str = "What this call uses that you do not have yet, each by its name. \
+     Swage settles all of them before anything runs. One you can take is yours once named. One \
+     that waits for the person's yes is put to them, and the call waits for the answer. If any is \
+     refused, nothing runs, and `refused` in the error says which and why. What you are given \
+     stays yours until your turn ends.\n\n\
+     `folder:PATH` is an existing folder and what is in it, to read and change, and \
+     `folder.read:PATH` is the same to read only. `login:NAME` is a stored login that a program in \
+     this call fetches. Name only what the call uses, and the narrowest folder that serves. \
+     Nothing can be named for a call that runs on another device.";
+
 /// The schema of [`NEEDS`], for a tool to put among its parameters.
-// It has no `description` yet. What belongs there, written once for every
-// tool: that these are the things outside the run's own that this call uses,
-// how a thing is named, and that naming one that waits for a yes puts the
-// question to the person.
 pub fn needs_schema() -> Value {
-    json!({ "type": "array", "items": { "type": "string" } })
+    json!({
+        "type": "array",
+        "items": { "type": "string" },
+        "description": NEEDS_DESCRIPTION
+    })
 }
 
 /// Whether a call of `tool` names what it needs in [`NEEDS`]. A plugin's

@@ -10,13 +10,14 @@ pub(super) const SECRET: ResourceRoutes = ResourceRoutes {
     resource: configuration::SECRET,
     about: "Read, store, generate, change, rotate, revoke, restore, remove or check this \
         installation's secrets: \
-        the credentials the gateway keeps and hands, by reference, to a provider, a plugin or a \
-        tool. No answer from this tool gives you a secret's value: `revealed_value` is always \
+        the credentials the gateway keeps and hands to a provider, a plugin, a tool or a \
+        program. No answer from this tool gives you a secret's value: `revealed_value` is always \
         null for you, including where you have just stored, generated or rotated the secret. A \
         secret is used without its value: by its `id`, which this tool's other operations and \
-        `plugin_package`'s `grant_secret` take, or by its `reference` (`secret://...`), written \
-        where the value would go in a parameter of a tool that resolves references. Each reading \
-        returns a secret's `id`, its `reference`, its `status`, where its value is kept \
+        `plugin_package`'s `grant_secret` take, by its `reference` (`secret://...`), written \
+        where the value would go in a parameter of a tool that resolves references, or by its \
+        name, with which a program fetches it through `swage-login`, as `shell` describes. Each \
+        reading returns a secret's `id`, its `reference`, its `status`, where its value is kept \
         (`backend_kind`: `managed`, held by the gateway, or `env`, `file` or `command`, read \
         from the gateway's environment, from a file on its host or from what a command prints \
         there, which `external_reference` names), \
@@ -37,12 +38,25 @@ pub(super) const SECRET: ResourceRoutes = ResourceRoutes {
         `scope_kind` `site` and, as `scope_id`, the site's address alone: its scheme, host and \
         any port, such as `https://example.org`. An address with a page in it is refused. The \
         password is typed on that site and no other, not even a subdomain of it, so name the \
-        site whose page asks for it. Where a secret may be typed depends on its kind as well as \
+        site whose page asks for it. Where a secret may be used depends on its kind as well as \
         its scope. A `provider_key`, `channel_token`, `device_credential`, `shared_token`, \
-        `plugin_secret`, `oauth_access_token` or `oauth_refresh_token` is typed on no website, \
-        whatever its scope, because the gateway or a plugin uses it directly. A secret of any \
-        other kind is typed on any website if its scope is `global`, on its own site alone if \
-        it is `site`, and on none otherwise.\n\n\
+        `plugin_secret`, `oauth_access_token` or `oauth_refresh_token` is typed on no website \
+        and fetched by no program, whatever its scope, because the gateway or a plugin uses it \
+        directly. A secret of any other kind is a login. If its scope is `global`, it can be \
+        typed on any website and fetched by a program. If it is `site`, it is typed on its own \
+        site alone and fetched by no program. Otherwise it is neither typed nor fetched. A \
+        `totp_secret` is given to a site or a program as the code valid at that moment, and \
+        never as the key. No two logins can have the same name, however it is capitalised, so \
+        storing or renaming one under a name already taken is refused.\n\n\
+        `change_secret` changes a secret's `name` and, in `details`, its `purpose` and \
+        `username`. It replaces all of `details`, so read the secret first and send the rest of \
+        them as they stand. Which agents may use a login (`agents`), whether it waits for the \
+        person's yes (`waits_for_yes`) and how long it is kept (`kept_until`) can be given as you \
+        store it. After that they are the person's to change, in Settings under Logins, and a \
+        change you make to them is refused. Programs that fetch a login by its old name stop \
+        finding it once it is renamed. `remove_secret` deletes a secret and its value for good, \
+        and works only on one whose `owner_kind` is `agent`. One of the person's own can be \
+        revoked instead.\n\n\
         `rotate_secret` replaces a managed secret's value with the `value` you give, and \
         whatever uses the secret reads the new value from then on. The `value` must suit the \
         secret's kind: with none, an empty one or a malformed one the call is refused and the \
@@ -56,8 +70,10 @@ pub(super) const SECRET: ResourceRoutes = ResourceRoutes {
         meanwhile. `validate_secret` reports, as `valid` and `detail`, whether a secret can be \
         read and its value suits its kind.\n\n\
         It applies when the person asks which secrets are stored, asks for a value they give you \
-        to be stored or to replace a stored one, or asks for a secret to be generated, withdrawn \
-        or put back. A provider's key is set with `settings`, and a stored secret is granted to \
+        to be stored or to replace a stored one, or asks for a secret to be generated, changed, \
+        withdrawn, put back or removed. Where you need a login you do not have, ask for it with \
+        `login`, which has the person enter it where you do not see it, and not for its value in \
+        the conversation. A provider's key is set with `settings`, and a stored secret is granted to \
         a plugin with `plugin_package`.",
     operations: &[
         "list_secrets",

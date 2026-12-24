@@ -17,9 +17,10 @@ const TOOL: &str = "login";
 
 /// Where the person enters a login an agent asked for, which the agent tells
 /// them.
-const WHERE_TO_ENTER_IT: &str = "In Swage itself: the box in this conversation there, or \
-     Settings, under Logins. A login sent as a message, in a linked chat app or by voice reaches \
-     the model.";
+const WHERE_TO_ENTER_IT: &str = "In Swage itself: in the box this conversation now shows there, \
+     or in Settings, under Logins. Tell the person so in your reply, and that they should not say \
+     it or send it to you, because it would then stay in the conversation. If they are speaking \
+     to you or writing from a linked chat app, they need to open Swage to enter it.";
 
 pub struct LoginTool;
 
@@ -51,34 +52,62 @@ impl Tool for LoginTool {
     }
 
     fn description(&self) -> &str {
-        "List the stored logins you may use, without their values, or ask the person to store one."
+        "List the stored logins you may use, or ask the person to store one you lack. A login is \
+         a password, an access token, an SSH key or an app's one-time codes, which Swage keeps \
+         under a name. You use it by its name or its reference, and no call shows you its \
+         value.\n\n\
+         Look here when something has to be signed in to. Get a login that is not here with \
+         `ask`, and never by having the person tell you a password or a code: what they type or \
+         say to you reaches you and stays in the conversation.\n\n\
+         `list` returns each login you can use or ask to use: its `name`, which is `login:` and \
+         the name it is kept under, its `kind`, its `reference`, its `purpose` and `username` \
+         where it has them, and `only_on`, the one website it is kept for, where there is one. \
+         `standing` is `has` or `can_take` where you may use it now with nobody asked, and \
+         `must_ask` where using it waits for the person's yes. A stored login that is kept from \
+         you is not listed. The person can open it to you in Settings, under Logins.\n\n\
+         To sign in on a website, give the `reference` as the `text` of `browser_act`'s `type`, \
+         which puts any question to the person itself. A login with `only_on` is typed on that \
+         website and used nowhere else. Any other can also be fetched by a program as it runs, \
+         which `shell` describes. One-time codes give the code valid at that moment.\n\n\
+         `ask` returns at once, before anything is stored. The person reads the `name` and \
+         `purpose` you give and enters the login in Swage, where no model sees it. `entered_at` \
+         says where that is, and they may not be looking at it, so tell them. The request waits \
+         until they answer, so it can be made with nobody there. A later message in this \
+         conversation says that the login is stored, and under what name, or that they chose not \
+         to store it. Meanwhile do other work, or end your turn: asking or listing again brings \
+         the answer no sooner. A `name` that a stored login already has is refused, whether or \
+         not that login is listed for you."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "ask"]},
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "ask"],
+                    "description": "`list` returns the logins you may use and takes nothing else. `ask` asks the person to store one, and needs `name` and `purpose`."
+                },
                 "name": {
                     "type": "string",
-                    "description": "For ask: what the login is to be listed as."
+                    "description": "For `ask`: a short name that tells the person which account this is. They read it, can change it, and see the login under it in their list. Programs fetch the login by it."
                 },
                 "purpose": {
                     "type": "string",
-                    "description": "For ask: what it is for, which the person reads."
+                    "description": "For `ask`: what you need the login for, said to the person in a sentence. They read it as they decide whether to store it, and it is kept with the login."
                 },
                 "kind": {
                     "type": "string",
                     "enum": ["password", "token", "totp_secret", "ssh_key"],
-                    "description": "For ask: what kind of login it is. Defaults to password."
+                    "description": "For `ask`: what the person is to enter. `password` where left out. `token` is an access token or API key. `totp_secret` is the setup key a site shows for an authenticator app, from which Swage works out each one-time code. `ssh_key` is a private key."
                 },
                 "username": {
                     "type": "string",
-                    "description": "For ask: the user name it signs in with, where known."
+                    "description": "For `ask`: the user name or address the login goes with, where you know it."
                 },
                 "site": {
                     "type": "string",
-                    "description": "For ask: the address of the one website it is for, such as https://example.org. Omit for a login a program uses."
+                    "description": "For `ask`: the address of the website whose page asks for the login, as scheme, host and any port, such as https://example.org, with no page in it. The login is then typed on that site alone, not even on a subdomain of it, and no program can fetch it. Leave it out for a login that a program uses."
                 }
             },
             "additionalProperties": false,

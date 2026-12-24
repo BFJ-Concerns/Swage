@@ -98,7 +98,25 @@ impl Tool for ShellTool {
          NUL byte, or is not text as `file_read` judges one. It stays at its path for a later command to examine. A \
          stream holding bytes that are not UTF-8 shows them replaced in `output` and is \
          marked `stdout_not_utf8` or `stderr_not_utf8`, however short it is; its exact bytes \
-         are saved at its artifact path."
+         are saved at its artifact path.\n\n\
+         A program that signs in somewhere can fetch a stored login as it runs. `swage-login \
+         NAME` prints the password, token or key, or the one-time code valid now, and \
+         `swage-login --username NAME` prints the user name kept with it. NAME is what `login` \
+         lists after `login:`, in quotes where it holds a space. Have the program call it, as \
+         its password command or as `$(swage-login NAME)` where it takes the value, so that no \
+         copy is written to a file or printed. A printed password, token or key is blanked \
+         before you read it, and a one-time code is not. It works in programs that `shell` and \
+         `python_execute` start on the machine Swage runs on, until your turn ends, and not on \
+         another device. A login kept for one website is given to no program: the browser types \
+         it from its reference. The fetch asks nobody, so name a login that waits for the \
+         person's yes in `needs`, and they are asked before the command starts.\n\n\
+         `refused` in a result says that Swage, and not the machine, kept something from the \
+         command. `lacks` names each thing, with your `standing` towards it, and is empty where \
+         the command's own output does not say what it was. Where the standing is `can_take` or \
+         `must_ask` with no `because`, name the thing in `needs` and run the command again. \
+         Where it is `cannot_have`, naming it does not help. `because` says why where there is \
+         more to say, and `open` names what you do have of the same kind. A refused login is \
+         reported there only if the program passes on the error `swage-login` wrote."
     }
 
     fn execution_outcome(

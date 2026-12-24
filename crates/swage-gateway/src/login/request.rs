@@ -185,12 +185,14 @@ async fn tell(state: &AppState, request: &LoginRequest, name: &str) -> Result<()
     announce_session_updated(&state.broadcast, request.session_id);
     let told = if request.secret_id.is_some() {
         format!(
-            "The login asked for as \"{}\" is stored in Swage: login:{name}",
+            "The login you asked for as \"{}\" is now stored in Swage as `login:{name}`. `list` in \
+             the `login` tool shows how you may use it. Carry on with what you needed it for.",
             request.name
         )
     } else {
         format!(
-            "The person chose not to store the login \"{}\".",
+            "The person chose not to store the login you asked for as \"{}\". Do what you can \
+             without it and say what is left undone. Ask for it again only if they bring it up.",
             request.name
         )
     };
