@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-/// The result field holding the refusals, a sentence or two for each.
+/// The result field holding the refusals, each in words for the model.
 pub(crate) const REFUSALS_FIELD: &str = "sandbox_refused";
 
 /// How programs report a connection the sandbox kept from them, in lower
@@ -142,13 +142,13 @@ fn in_words(sockets: &[PathBuf], ports: &[u16]) -> Option<String> {
             .map(|socket| socket.display().to_string())
             .collect();
         said.push(format!(
-            "The sandbox does not let this command connect to {}, because what listens there runs outside the sandbox. The person can allow it by adding the path to Local sockets, under Settings → Security.",
+            "The sandbox refuses commands a connection to {}, because what listens there runs outside the sandbox and can act as the person. Do not retry, or look for another way to reach the same service. If the work needs it, tell the person which path and what it is for: they can allow it by adding the path to Local sockets, under Settings → Security, which applies from the next turn.",
             listed.join(" or ")
         ));
     }
     for port in ports {
         said.push(format!(
-            "The sandbox does not let any command connect to port {port}, which is Swage's own. No setting allows it."
+            "The sandbox refuses commands a connection to port {port} on any machine, because on this one it is Swage's own and Swage takes a request there as the person's. No setting opens it to a sandboxed command, so do not retry, or look for another way to reach Swage from a command. What you may read or change in Swage, you do with your own tools."
         ));
     }
     (!said.is_empty()).then(|| said.join(" "))
