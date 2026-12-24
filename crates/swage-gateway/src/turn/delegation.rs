@@ -1476,14 +1476,45 @@ impl DelegationHandler for GatewayDelegationHandler {
                 .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
             (target_resolved, browser)
         };
-        // Nobody can choose another model while every model is switched
-        // off, so that is said before any remedy that asks for one.
-        super::ensure_any_model_offered(
-            &target_resolved.models,
-            &format!("delegated agent '{target_agent_id}'"),
-            "Switch one on and try again.",
-        )
-        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        let agent_choice =
+            super::agent_model_choice(&self.state, &topic.location(), target_agent_id, topic_id)
+                .await
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        let task_record = match task_definition.as_deref() {
+            Some(id) => Some(
+                crate::service::resolve_task_definition(self.state.storage.as_ref(), id)
+                    .await
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
+            ),
+            None => None,
+        };
+        let task_names_model = task_record
+            .as_ref()
+            .and_then(|definition| definition.model_id.as_deref())
+            .is_some_and(|model| !model.trim().is_empty());
+        // Work on the conversation's model runs in the catalogue that model
+        // came from, so what the child's own offers says nothing of it.
+        let on_the_conversations_model = match existing_named_child.as_ref() {
+            Some(child) => child
+                .session
+                .delegated_selection
+                .as_ref()
+                .is_some_and(|selection| {
+                    selection.model_source
+                        == Some(swage_storage::DelegatedModelSource::Conversation)
+                }),
+            None => !task_names_model && !agent_choice.names_model,
+        };
+        if !on_the_conversations_model {
+            // Nobody can choose another model while every model is switched
+            // off, so that is said before any remedy that asks for one.
+            super::ensure_any_model_offered(
+                &target_resolved.models,
+                &format!("delegated agent '{target_agent_id}'"),
+                "Switch one on and try again.",
+            )
+            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        }
         let fixed_selection = existing_named_child
             .as_ref()
             .map(|child| {
@@ -1498,17 +1529,8 @@ impl DelegationHandler for GatewayDelegationHandler {
             })
             .transpose()?;
         let mut prompt_decision = None;
-        let mut task_names_model = false;
-        let mut target_resolved = match task_definition.as_deref() {
-            Some(id) => {
-                let mut definition =
-                    crate::service::resolve_task_definition(self.state.storage.as_ref(), id)
-                        .await
-                        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-                task_names_model = definition
-                    .model_id
-                    .as_deref()
-                    .is_some_and(|model| !model.trim().is_empty());
+        let mut target_resolved = match task_record {
+            Some(mut definition) => {
                 if fixed_selection.is_some() {
                     // The permissions still resolve on every call; the child's
                     // model and prompt choice belong to its creation record.
@@ -1570,14 +1592,6 @@ impl DelegationHandler for GatewayDelegationHandler {
                 selection
             }
             None => {
-                let agent_choice = super::agent_model_choice(
-                    &self.state,
-                    &topic.location(),
-                    target_agent_id,
-                    topic_id,
-                )
-                .await
-                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                 let sender_session = self
                     .state
                     .storage

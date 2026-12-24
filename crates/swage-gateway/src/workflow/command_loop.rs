@@ -2600,6 +2600,10 @@ async fn run_host_commands_inner(
                             complete_gate_entry(&state, run_id, entry.id, request, cancellation)
                                 .await
                         }
+                        None if request.criteria.trim().is_empty() => Err(
+                            "RunEventError: gate() needs `criteria`, a sentence saying what would be worth waking for"
+                                .into(),
+                        ),
                         None => {
                             match state
                                 .create_workflow_journal_intent(NewWorkflowJournalIntent {

@@ -225,6 +225,25 @@ pub(super) async fn discover_skills_for_topic(
     crate::skill::discover_available_for_topic_from_config(state, topic_id, agent_id).await
 }
 
+/// The skills whose workflows `agent_id` would find in a topic it may not
+/// belong to: with its own skill layer where the topic holds that agent, and
+/// the topic's alone where it does not, or where a person is asking.
+pub(super) async fn discover_skills_for_reader(
+    state: &AppState,
+    topic_id: Uuid,
+    agent_id: Option<&str>,
+) -> Result<Vec<SkillDefinition>, String> {
+    let layer = match agent_id {
+        // A bare workflow worker has no skill layer of its own.
+        None | Some(swage_config::RESERVED_WORKFLOW_AGENT_ID) => None,
+        Some(agent_id) => crate::skill::agent_scope_is_visible(state, topic_id, agent_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .then_some(agent_id),
+    };
+    discover_skills_for_topic(state, topic_id, layer).await
+}
+
 async fn authored_workflow(
     state: &AppState,
     record: WorkflowScriptRecord,
@@ -281,14 +300,13 @@ pub(super) async fn resolve_workflow_by_name(
         .find(|workflow| workflow.name == name))
 }
 
+/// The workflow `id` names, as `agent_id` starting it by name would run it,
+/// or as a person would where there is none.
 pub(super) async fn resolve_workflow_by_id(
     state: &AppState,
     id: Uuid,
     agent_id: Option<&str>,
 ) -> Result<Option<EffectiveWorkflow>, String> {
-    if let Some(agent_id) = agent_id {
-        crate::skill::validate_agent_scope_id(agent_id).map_err(|error| error.to_string())?;
-    }
     if let Some(record) = state
         .storage
         .get_workflow_script(id)
@@ -303,14 +321,7 @@ pub(super) async fn resolve_workflow_by_id(
         .await
         .map_err(|error| error.to_string())?
     {
-        if let Some(agent_id) = agent_id
-            && !crate::skill::agent_scope_is_visible(state, topic.id, agent_id)
-                .await
-                .map_err(|error| error.to_string())?
-        {
-            continue;
-        }
-        let skills = discover_skills_for_topic(state, topic.id, agent_id).await?;
+        let skills = discover_skills_for_reader(state, topic.id, agent_id).await?;
         if let Some(workflow) = list_effective_workflows(state, topic.id, &skills)
             .await?
             .into_iter()

@@ -1093,13 +1093,15 @@ a topic's or an agent's own file can name another. These run on it:
   definitions](agents-and-permissions.md#creating-and-editing-definitions));
 - a task that the delegating agent marks light in its `delegate` call;
 - a workflow's [wake gate](workflow-engine.md#wake-gate-evaluation) that
-  names no model.
+  names no model;
+- a workflow's model role marked `lightWork`, where the run names no model for
+  it (see [Choosing worker models](workflow-engine.md#choosing-worker-models)).
 
 A model named for the work itself wins over the mark: by the task, by the
 agent's definition or its own `config.toml`, or by the workflow's call. With
 no Light work model chosen, light work runs where it would without the mark:
-on the model of the conversation that set it going, or on the default for
-work no conversation started. A switched-off model cannot be chosen, and
+on the model of the conversation that set it going, or on the topic's
+default for work no conversation started. A switched-off model cannot be chosen, and
 removing the chosen one from the provider's models leaves none chosen.
 
 #### When the listing is read again
@@ -2239,7 +2241,8 @@ session topic: a run in another topic reads as absent rather than forbidden.
 `model_list` lists the models the catalogue serves to the session — each id,
 its aliases, the provider's name for it, its vendor family where the name
 shows one, and the effort levels it serves as asked — for a workflow call's
-`model` and `minEffort` or an agent definition's model.
+`model` and `minEffort` or an agent definition's model. It also says which
+model the conversation is on, which work naming no model runs on.
 
 **Surfaces and delivery** — `surface_read`, `surface_write`, `surface_library`, and `run_event_post`.
 

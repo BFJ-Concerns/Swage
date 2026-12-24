@@ -110,14 +110,35 @@ the default.
 
 ### Choosing worker models
 
-Declare the roles a workflow uses in `meta.modelRoles`. Each role has a
-`defaultModel` from the Settings catalogue. An optional `when` JSON Schema
-selects the runs that need the role, and `overrideFrom` is an optional JSON
-Pointer into the caller's arguments. An explicit override must resolve.
-Catalogue keys take precedence over unique aliases.
+Declare the roles a workflow uses in `meta.modelRoles`, each with any of:
+
+- `overrideFrom`: a JSON Pointer into the caller's arguments, where a run may
+  name the role's model.
+- `defaultModel`: the model the role takes where the run names none, for a
+  workflow written for one installation's catalogue.
+- `lightWork: true`: the role takes the
+  [Light work model](interfaces-and-tooling.md#the-light-work-model), where
+  one is chosen, when neither of those names a model.
+- `when`: a JSON Schema selecting the runs that need the role.
+
+A model the run or the role names must resolve, or the start is refused.
+Catalogue keys take precedence over unique aliases. A role left without a
+model runs where a call naming no model does: on the model its conversation
+is on, or, in a run no conversation started, on the topic's Default.
+
+The shipped workflows name no `defaultModel`, so each starts whatever your
+models are called. To put a role on a model of your choice, name it in the
+arguments the workflow's opening comment lists, usually `models`. A workflow
+that checks one reader's work with another says in its result which model
+and family each ran on: name models of two families to have the check cross
+families. `grounding` clears nothing to shed unless its two readers are of
+different families.
 
 The gateway captures every applicable role before starting the script. Use
-`workerModel(role)` to read its catalogue key, including in a defaults header.
+`workerModel(role)` to read its catalogue key, or `null` for a role left
+without a model, including in a defaults header. `workerFamily(role)` reads
+the vendor family (`claude`, `gpt` or `gemini`) of the model the role runs on,
+or `null` where its name shows none.
 The run records those keys separately from the original arguments and reuses
 them on resume. Each child run captures its own applicable roles. If the
 parent catches a role refusal, replay returns the recorded refusal even if
@@ -129,7 +150,8 @@ the model that conversation is on. A call whose agent or task names a model
 runs on that model instead, and an agent whose definition marks its work light
 runs on the [Light work model](interfaces-and-tooling.md#the-light-work-model)
 where one is chosen. In a run no conversation started, such a call runs on the
-Default where the conversation's model would have served it. The run stays in
+topic's Default where the conversation's model would have served it: the
+installation's, unless the topic's own configuration names another. The run stays in
 the saved workflow's execution scope. Read the captured keys under
 `run.models` in the run detail response, or under `metadata.models` in the
 `workflow_run` start event.
@@ -583,14 +605,16 @@ and the queue assigns events increasing sequence numbers.
 ### Wake-gate evaluation
 
 `gate({ criteria, model? })` evaluates accumulated pending events against the
-script's criteria to decide whether a parked or waiting lead should wake:
+script's criteria to decide whether a parked or waiting lead should wake. A
+gate without `criteria` is refused.
 
 1. Pending (undelivered) events are loaded from storage.
 2. If none exist, the gate short-circuits with `wake: false`.
 3. A model call evaluates the events against the criteria, constrained to
    a 500-token response. It runs on the `model` the gate names; else on the
    Light work model where one is chosen; else on the model of the
-   conversation that started the run, or on the Default where none did.
+   conversation that started the run, or on the topic's Default where none
+   did.
 4. The model returns `{wake: bool, reasoning: string}`.
 5. On parse failure, the gate fails open (`wake: true`).
 
@@ -743,7 +767,8 @@ the response, and `journal` lists the run's journal entries, each with its
 `id` is `failed_call.journal_entry_id` (and whose `seq` is
 `failed_call.seq`) is the call that failed; its call detail (see
 [Run detail](#run-detail)) gives the worker's dispatch, attempts and
-settlement. The web UI's run page shows the journal but not the handover.
+settlement. The web UI's run page shows the handover under *Handover*, with a
+link to the failed worker's conversation.
 
 ### The handover record
 
