@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde_json::json;
 use swage_core::StreamChunk;
 use swage_storage::model::NewWorkspaceAttachment;
-use swage_storage::store::{MessageStore, SessionStore, Storage};
+use swage_storage::store::{SessionStore, Storage};
 use tokio::sync::{Mutex, mpsc};
 
 use super::*;

@@ -384,6 +384,10 @@ this work. The operator can put the folder back, or give its new place under \
 Folders in the topic's settings, and it is the working directory again from \
 the next turn.";
 
+/// The tool `MISSING_WORKING_DIRECTORY_RELINK` names. The gateway holds it to
+/// a registered tool, as it does the preferences' tools.
+pub const WORKSPACE_RELINK_TOOL: &str = "topic";
+
 /// How an agent with the `topic` tool finds the folder and points the topic
 /// at it. The listing shows names alone and a relinked folder keeps its
 /// trust, so a doubtful match goes to the operator. The files are within
@@ -413,7 +417,7 @@ fn missing_workspaces_guidance(
         .any(|workspace| workspace.is_working_directory)
     {
         paragraphs.push(MISSING_WORKING_DIRECTORY);
-        if offered_tools.contains("topic") {
+        if offered_tools.contains(WORKSPACE_RELINK_TOOL) {
             paragraphs.push(MISSING_WORKING_DIRECTORY_RELINK);
         }
     }
@@ -957,6 +961,63 @@ mod tests {
             text.contains("Workspace: /references/pack — read-only\n"),
             "{text}"
         );
+    }
+
+    /// Each paragraph on missing workspaces is stated in its own case: the
+    /// first for any missing folder, the next where it is the one the
+    /// session works in, the last where the agent can also relink it.
+    #[test]
+    fn missing_workspace_guidance_follows_the_folder_and_the_tools() {
+        for (is_working_directory, tool, expected) in [
+            (None, Some(WORKSPACE_RELINK_TOOL), [false, false, false]),
+            (
+                Some(false),
+                Some(WORKSPACE_RELINK_TOOL),
+                [true, false, false],
+            ),
+            (Some(true), None, [true, true, false]),
+            (Some(true), Some(WORKSPACE_RELINK_TOOL), [true, true, true]),
+        ] {
+            let mut environment = bare_environment();
+            environment
+                .missing_workspaces
+                .extend(
+                    is_working_directory.map(|is_working_directory| MissingWorkspace {
+                        path: "/projects/allotment".into(),
+                        is_working_directory,
+                    }),
+                );
+            let text = OrientationElement::new(
+                environment,
+                vec![],
+                tool.into_iter().map(str::to_owned).collect(),
+                BTreeMap::new(),
+            )
+            .content()[0]
+                .text_content();
+            let stated = [
+                MISSING_WORKSPACES,
+                MISSING_WORKING_DIRECTORY,
+                MISSING_WORKING_DIRECTORY_RELINK,
+            ]
+            .map(|paragraph| text.contains(paragraph));
+            assert_eq!(stated, expected, "{text}");
+            let is_missing = is_working_directory.is_some();
+            assert_eq!(
+                text.contains("Workspace: /projects/allotment — missing"),
+                is_missing,
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("No workspace is attached"),
+                !is_missing,
+                "{text}"
+            );
+            assert!(
+                !text.contains("The workspaces below are reached at their own paths"),
+                "no workspace listed can be reached: {text}"
+            );
+        }
     }
 
     #[test]
