@@ -279,6 +279,11 @@ pub(super) const CARRIED: &[Release] = &[
         definitions: include_str!("release_steps/0.0.8.sql"),
         step: &from_0_0_8::STEP,
     },
+    Release {
+        version: "0.1.0",
+        definitions: include_str!("release_steps/0.1.0.sql"),
+        step: &Step::BY_NAME,
+    },
 ];
 
 /// A release that shipped, unchanged, the schema of the release in
