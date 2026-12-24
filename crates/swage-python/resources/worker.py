@@ -140,6 +140,7 @@ def _execute_python(request_id, connection, reader, payload):
         # Run user code relative to the requested tool context directory so
         # imports and file access behave like the host-side invocation.
         os.chdir(payload["working_directory"])
+        os.environ.update(payload["environment"])
         exec(compile(payload["code"], "<python_execute>", "exec"), globals_dict, globals_dict)
         return None, None
     except BaseException as error:

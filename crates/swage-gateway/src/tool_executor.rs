@@ -109,6 +109,9 @@ pub struct GatewayToolContext {
     /// stop, and has one of its own only where its caller gives it one
     /// ([`Self::with_call_stop`]).
     call_stop: Option<swage_tool::call_stop::CallStop>,
+    /// What a program this call starts on the host fetches logins with
+    /// (`crate::login`).
+    program_environment: Vec<(String, String)>,
     /// The registered secret this call's parameters named by reference, as
     /// resolved for it: a tool that shows its work, as a browser does in
     /// screenshots, keeps the value out of what it records.
@@ -158,6 +161,7 @@ impl GatewayToolContext {
             plugin_completion_config: None,
             call_admission: None,
             call_stop: None,
+            program_environment: Vec::new(),
             resolved_secret: None,
             on_session_behalf: false,
             call_progress: ctx.call_progress().cloned(),
@@ -357,6 +361,10 @@ impl ToolContext for GatewayToolContext {
 
     fn call_stop(&self) -> Option<&swage_tool::call_stop::CallStop> {
         self.call_stop.as_ref()
+    }
+
+    fn program_environment(&self) -> &[(String, String)] {
+        &self.program_environment
     }
 }
 
@@ -658,15 +666,23 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         }
         // What the call was given is among the places its context reaches.
         let mut gateway_ctx = self.file_access_context(ctx).await;
+        // A program run on this machine can ask for a login.
+        let runs_programs = self.access.as_ref().filter(|_| {
+            self.remote_device().is_none()
+                && tool.effect(&params) == swage_tool::session_policy::CallEffect::Run
+        });
+        if let Some(access) = runs_programs {
+            access.running_in(ctx);
+            gateway_ctx.program_environment = access.login_environment();
+        }
         let mut result = self
             .run_call(tool, tool_name, &params, ctx, &mut gateway_ctx)
             .await?;
-        if let Some(access) = &self.access
-            && self.call_policy.is_some_and(|policy| policy.sandboxed)
-            && self.remote_device().is_none()
-            && tool.effect(&params) == swage_tool::session_policy::CallEffect::Run
-        {
-            access.explain(tool, &mut result).await;
+        if let Some(access) = runs_programs {
+            if self.call_policy.is_some_and(|policy| policy.sandboxed) {
+                access.explain(tool, &mut result).await;
+            }
+            access.explain_logins(tool, &mut result).await;
         }
         crate::tool::result_images::save_result_images(
             &mut result,
@@ -771,6 +787,17 @@ impl GatewayExecutionStrategy {
             .before_execution());
         }
         if let Some(secret) = secret {
+            if let Some(access) = &self.access {
+                let call = crate::turn::NamingCall {
+                    tool,
+                    arguments: params,
+                    ctx,
+                    here: self.remote_device().is_none(),
+                };
+                access
+                    .sign_in_with(&secret.record, review.is_some(), call)
+                    .await?;
+            }
             let value = self
                 .secret_manager
                 .resolve_for_site(
@@ -1746,6 +1773,7 @@ mod tests {
                 metadata: None,
                 value: Some("host-only-secret".into()),
                 external_reference: None,
+                details: Default::default(),
             })
             .await
             .unwrap();
@@ -1868,6 +1896,7 @@ mod tests {
                 metadata: None,
                 value: Some(format!("the value of {name}")),
                 external_reference: None,
+                details: Default::default(),
             })
             .await
             .unwrap()

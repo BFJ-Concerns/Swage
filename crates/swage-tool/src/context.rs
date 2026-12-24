@@ -235,6 +235,13 @@ pub trait ToolContext: Send + Sync {
         None
     }
 
+    /// What a program this call starts on the host is given in its
+    /// environment beside the environment every program has. A program run in
+    /// a sandbox has the same from the sandbox's own policy.
+    fn program_environment(&self) -> &[(String, String)] {
+        &[]
+    }
+
     /// The turn_id for the currently executing turn.
     ///
     /// Available when the dispatcher is invoked from within an agent turn.

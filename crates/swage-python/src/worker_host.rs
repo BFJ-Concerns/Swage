@@ -325,6 +325,7 @@ impl PythonWorkerRuntime {
                 stdout: Some(stdout),
                 transport,
                 uses_worker_directory: sandboxed && !scoped,
+                program_environment: Default::default(),
                 _egress_proxy: proxy,
                 _egress_bridge: bridge,
                 _worker_dir: worker_dir,
@@ -381,6 +382,7 @@ impl PythonWorkerRuntime {
         let payload = ExecutePayload::PythonExecute {
             code: code.to_string(),
             working_directory: execution_working_directory.display().to_string(),
+            environment: std::mem::take(&mut worker.program_environment),
         };
         self.run_payload_with_timeout(worker, payload, timeout, tool_host, stop, printout)
             .await
@@ -577,12 +579,19 @@ pub struct ReadyWorker {
     child: WorkerProcess,
     transport: WorkerTransport,
     uses_worker_directory: bool,
+    program_environment: std::collections::BTreeMap<String, String>,
     _worker_dir: WorkerDirectory,
     _egress_proxy: Option<swage_sandbox::egress::EgressProxy>,
     _egress_bridge: Option<WorkerEgressBridge>,
 }
 
 impl ReadyWorker {
+    /// Give the program this worker runs `environment` beside the worker's
+    /// own, which was settled before any call took the worker.
+    pub fn set_program_environment(&mut self, environment: &[(String, String)]) {
+        self.program_environment = environment.iter().cloned().collect();
+    }
+
     fn execution_working_directory<'a>(&'a self, logical_working_directory: &'a Path) -> &'a Path {
         if self.uses_worker_directory {
             // Sandboxed workers are pooled before a turn supplies its logical
@@ -2118,6 +2127,7 @@ print([name for name in dir(swage) if name.startswith("memory_")])
                 ExecutePayload::PythonExecute {
                     code: "print(42, end='')\nwhile True:\n    pass\n".to_string(),
                     working_directory: "/tmp".to_string(),
+                    environment: Default::default(),
                 },
                 Duration::from_secs(1),
                 &NoopToolHost,

@@ -155,6 +155,7 @@ impl Tool for ShellTool {
             );
         }
         process
+            .envs(ctx.program_environment().iter().cloned())
             .arg("-c")
             .arg(command)
             .current_dir(ctx.working_directory())

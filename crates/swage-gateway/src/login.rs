@@ -1,0 +1,229 @@
+//! Logins as a run uses them: which of the stored ones it may have, and how a
+//! program it starts fetches one by name.
+//!
+//! The logins are the entries of the one secret list that Swage does not
+//! present for itself (`crate::secret`). Whether a run may use one is
+//! `RunAccess`'s to say, as it is of everything else an agent may use
+//! (`swage_tool::run_access`); [`add_to`] tells it what the person decided
+//! about each login:
+//!
+//! - an agent left out of the list a login names cannot have it;
+//! - an agent the list names has it, unless the login waits for a yes;
+//! - a login that waits for a yes waits, whoever is named;
+//! - a login that names nobody is open as far as the run's own permissions go.
+//!
+//! A program asks with `swage-login <name>` and is answered over a socket that
+//! lives as long as the run does ([`LoginServer`]). The socket and the command
+//! are the same under the sandbox, under its fallback and with no sandbox, and
+//! in a turn nobody attends, so a mail program's password command is written
+//! once. Nothing is given once the run has ended.
+//!
+//! A login kept for one website, one provider or one plugin is given to that
+//! and to no program: a program could take it anywhere.
+
+mod program;
+mod server;
+
+pub use program::{is_invocation, run_program};
+pub(crate) use server::LoginServer;
+
+use swage_protocol::client::resource::{Resource, ResourceItem};
+use swage_storage::SecretRecord;
+use swage_tool::run_access::RunAccess;
+
+use crate::secret::{GLOBAL_SCOPE, SITE_SCOPE, same_login_name};
+
+/// The command a program fetches a login with.
+pub(crate) const PROGRAM: &str = "swage-login";
+
+/// The variable naming the socket [`PROGRAM`] asks over.
+pub(crate) const SOCKET_ENV: &str = "SWAGE_LOGIN_SOCKET";
+
+/// `record` as an agent names it and the person is asked about it.
+pub(crate) fn resource(record: &SecretRecord) -> Resource {
+    Resource::here(ResourceItem::Login {
+        name: record.name.clone(),
+    })
+}
+
+/// Tell `access` what the person decided about each of `logins` for the agent
+/// `agent_id`.
+pub(crate) fn add_to(access: &mut RunAccess, logins: &[SecretRecord], agent_id: &str) {
+    for login in logins {
+        let named = login
+            .details
+            .agents
+            .as_ref()
+            .map(|agents| agents.iter().any(|agent| agent == agent_id));
+        let list = match (named, login.details.waits_for_yes) {
+            (Some(false), _) => &mut access.refused,
+            (_, true) => &mut access.asks,
+            (Some(true), false) => &mut access.held,
+            (None, false) => continue,
+        };
+        list.push(resource(login));
+    }
+}
+
+/// Why a name finds no login a program can be given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NoLogin {
+    /// None is stored under the name.
+    Unknown,
+    /// Several are, from before two logins could not share a name.
+    Several,
+    /// The one there is belongs to something other than a program.
+    KeptFor(String),
+}
+
+impl NoLogin {
+    /// What a program's person or agent reads.
+    pub(crate) fn says(&self, name: &str) -> String {
+        match self {
+            Self::Unknown => format!("no login called \"{name}\" is stored in Swage"),
+            Self::Several => format!(
+                "several logins are called \"{name}\", so none was given; the person can rename \
+                 them in Settings, under Logins"
+            ),
+            Self::KeptFor(what) => {
+                format!("the login \"{name}\" is kept for {what} alone, so no program is given it")
+            }
+        }
+    }
+}
+
+/// The login a program names. A name is matched without regard to case.
+pub(crate) fn named<'a>(
+    logins: &'a [SecretRecord],
+    name: &str,
+) -> Result<&'a SecretRecord, NoLogin> {
+    let mut found = logins
+        .iter()
+        .filter(|login| same_login_name(&login.name, name));
+    let login = found.next().ok_or(NoLogin::Unknown)?;
+    if found.next().is_some() {
+        return Err(NoLogin::Several);
+    }
+    match (login.scope_kind.as_str(), login.scope_id.as_deref()) {
+        (GLOBAL_SCOPE, _) => Ok(login),
+        (SITE_SCOPE, Some(site)) => Err(NoLogin::KeptFor(site.to_owned())),
+        (kind, Some(id)) => Err(NoLogin::KeptFor(format!("the {kind} \"{id}\""))),
+        (kind, None) => Err(NoLogin::KeptFor(format!("the {kind}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swage_protocol::client::permission::PermissionPreset;
+    use swage_protocol::client::resource::Standing;
+    use swage_protocol::hosting::LoginDetails;
+
+    fn login(name: &str, scope: (&str, Option<&str>), details: LoginDetails) -> SecretRecord {
+        let id = uuid::Uuid::new_v4();
+        SecretRecord {
+            id,
+            name: name.into(),
+            material_kind: "password".into(),
+            owner_kind: "operator".into(),
+            backend_kind: "managed".into(),
+            scope_kind: scope.0.into(),
+            scope_id: scope.1.map(str::to_owned),
+            reference: format!("secret://managed/{id}"),
+            external_reference: None,
+            metadata: serde_json::json!({}),
+            status: "active".into(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            revoked_at: None,
+            details,
+            last_used_at: None,
+        }
+    }
+
+    fn for_agents(agents: Option<&[&str]>, waits_for_yes: bool) -> LoginDetails {
+        LoginDetails {
+            agents: agents.map(|agents| agents.iter().map(|agent| (*agent).to_owned()).collect()),
+            waits_for_yes,
+            ..LoginDetails::default()
+        }
+    }
+
+    #[test]
+    fn who_may_use_a_login_is_what_the_person_said_of_it() {
+        let logins = [
+            login("open", (GLOBAL_SCOPE, None), for_agents(None, false)),
+            login(
+                "mine",
+                (GLOBAL_SCOPE, None),
+                for_agents(Some(&["post"]), false),
+            ),
+            login(
+                "others",
+                (GLOBAL_SCOPE, None),
+                for_agents(Some(&["bank"]), false),
+            ),
+            login(
+                "nobodys",
+                (GLOBAL_SCOPE, None),
+                for_agents(Some(&[]), false),
+            ),
+            login("marked", (GLOBAL_SCOPE, None), for_agents(None, true)),
+            login(
+                "mine-marked",
+                (GLOBAL_SCOPE, None),
+                for_agents(Some(&["post"]), true),
+            ),
+        ];
+        use Standing::{CanTake, CannotHave, Has, MustAsk};
+        for (preset, expected) in [
+            (
+                PermissionPreset::TakesWhatItNeeds,
+                [CanTake, Has, CannotHave, CannotHave, MustAsk, MustAsk],
+            ),
+            (
+                PermissionPreset::Workspace,
+                [MustAsk, Has, CannotHave, CannotHave, MustAsk, MustAsk],
+            ),
+            (
+                PermissionPreset::UnrestrictedButAsks,
+                [Has, Has, CannotHave, CannotHave, MustAsk, MustAsk],
+            ),
+        ] {
+            let mut access = RunAccess {
+                preset,
+                refused: Vec::new(),
+                asks: Vec::new(),
+                workspaces: Vec::new(),
+                held: Vec::new(),
+                own: Vec::new(),
+                handed_on: None,
+            };
+            add_to(&mut access, &logins, "post");
+            let standings = logins
+                .iter()
+                .map(|login| access.standing(&resource(login)))
+                .collect::<Vec<_>>();
+            assert_eq!(standings, expected, "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_finds_the_one_login_a_program_may_be_given() {
+        let any = LoginDetails::default;
+        let logins = [
+            login("Mail", (GLOBAL_SCOPE, None), any()),
+            login("twice", (GLOBAL_SCOPE, None), any()),
+            login("Twice", (GLOBAL_SCOPE, None), any()),
+            login("shop", (SITE_SCOPE, Some("https://shop.example")), any()),
+            login("main", ("provider", Some("main")), any()),
+        ];
+        assert_eq!(named(&logins, " mail ").unwrap().name, "Mail");
+        assert_eq!(named(&logins, "post").unwrap_err(), NoLogin::Unknown);
+        assert_eq!(named(&logins, "twice").unwrap_err(), NoLogin::Several);
+        for (name, kept_for) in [("shop", "https://shop.example"), ("main", "provider")] {
+            let says = named(&logins, name).unwrap_err().says(name);
+            assert!(says.contains(kept_for), "{says}");
+        }
+    }
+}

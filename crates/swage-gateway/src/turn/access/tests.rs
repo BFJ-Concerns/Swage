@@ -385,6 +385,7 @@ async fn a_folder_the_handing_run_lacked_is_not_open_for_writing() {
             session_id: None,
             handed_on,
             taken: Default::default(),
+            logins: Default::default(),
         };
         let folder = access.folders().await.active_workspace.unwrap();
         assert_eq!((folder.can_read, folder.can_write), (true, writes));
@@ -423,4 +424,241 @@ fn a_complaint_is_read_for_the_path_it_names() {
     let nameless = Complaint::in_output("touch: cannot touch 'a': Read-only file system").unwrap();
     assert!(nameless.paths.is_empty() && nameless.of_a_read_only_mount);
     assert!(Complaint::in_output("all well\n/srv/a").is_none());
+}
+
+/// Ask for the login `$1` as `swage-login` does and print what comes back.
+const ASK_FOR_LOGIN: &str = r#"python3 -c '
+import json, os, socket, sys
+asked = socket.socket(socket.AF_UNIX)
+asked.connect(os.environ["SWAGE_LOGIN_SOCKET"])
+asked.sendall(json.dumps({"name": sys.argv[1], "part": sys.argv[2]}).encode() + b"\n")
+answer = json.loads(asked.makefile().readline())
+print(answer.get("given") or answer["refused"])
+sys.exit("given" not in answer)
+'"#;
+
+impl Turn {
+    async fn store_login(
+        &self,
+        name: &str,
+        value: &str,
+        agents: Option<&[&str]>,
+        waits_for_yes: bool,
+    ) -> Uuid {
+        self.state
+            .secret_manager
+            .create_secret(crate::secret::CreateSecretRequest {
+                name: name.into(),
+                material_kind: "password".into(),
+                owner_kind: "operator".into(),
+                backend_kind: "managed".into(),
+                scope_kind: "global".into(),
+                scope_id: None,
+                metadata: None,
+                value: Some(value.into()),
+                external_reference: None,
+                details: swage_protocol::hosting::LoginDetails {
+                    username: Some("ada@example.org".into()),
+                    agents: agents
+                        .map(|agents| agents.iter().map(|agent| (*agent).to_owned()).collect()),
+                    waits_for_yes,
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn shell(&self, command: &str, needs: &[&str]) -> Result<Value, ToolError> {
+        let mut params = json!({ "command": command });
+        if !needs.is_empty() {
+            params[NEEDS] = json!(needs);
+        }
+        self.dispatcher
+            .dispatch("shell", params, &self.ctx, "gateway")
+            .await
+            .map(|output| output.result)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_fetches_a_login_under_the_sandbox_and_out_of_it() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    for (preset, taken) in [
+        (PermissionPreset::TakesWhatItNeeds, true),
+        (PermissionPreset::Unrestricted, false),
+    ] {
+        // Nobody attends the turn, as nobody attends a schedule's.
+        let Some(turn) = turn(preset, None).await else {
+            return;
+        };
+        let id = turn
+            .store_login("Mail", "a-stored-password", None, false)
+            .await;
+        let result = turn
+            .shell(
+                &format!(
+                    "test -L \"${{PATH%%:*}}/swage-login\" && echo on-the-path\n\
+                     [ \"$({ASK_FOR_LOGIN} mail value)\" = a-stored-password ] && echo same\n\
+                     {ASK_FOR_LOGIN} mail username\n\
+                     echo \"at $SWAGE_LOGIN_SOCKET\""
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        let output = result["output"].as_str().unwrap();
+        for said in ["on-the-path", "same", "ada@example.org"] {
+            assert!(output.contains(said), "{preset:?}: {result}");
+        }
+        assert!(result.get(REFUSED).is_none(), "{result}");
+
+        let kept = turn.state.storage.get_secret(id).await.unwrap().unwrap();
+        assert!(kept.last_used_at.is_some(), "the fetch is its last use");
+        let events = turn.state.storage.list_audit_events().await.unwrap();
+        let fetched: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_kind == "accessed" && event.entity_id == id.to_string())
+            .collect();
+        assert_eq!(fetched.len(), 2, "each fetch is on the record");
+        for event in fetched {
+            assert_eq!(event.metadata["by"], "swage-login");
+            assert_eq!(event.metadata["agent_id"], "gateway");
+            assert_eq!(event.metadata["turn_id"], json!(turn.turn_id));
+            assert!(event.session_id.is_some());
+        }
+        let decided = turn.decided().await;
+        assert_eq!(decided.len(), usize::from(taken), "{decided:?}");
+        if taken {
+            assert_eq!(decided[0]["resource"], "login:Mail");
+            assert_eq!(decided[0]["tool"], "swage-login");
+        }
+
+        let socket = output
+            .lines()
+            .find_map(|line| line.strip_prefix("at "))
+            .map(PathBuf::from)
+            .unwrap();
+        assert!(socket.exists());
+        let Turn {
+            dispatcher, guard, ..
+        } = turn;
+        if let Some(guard) = guard {
+            guard.shutdown().await.unwrap();
+        }
+        drop(dispatcher);
+        assert!(!socket.exists(), "nothing is given once the run has ended");
+        assert!(!socket.with_extension("bin").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_is_refused_a_login_its_agent_may_not_use() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    for preset in [
+        PermissionPreset::TakesWhatItNeeds,
+        PermissionPreset::Unrestricted,
+    ] {
+        let Some(turn) = turn(preset, None).await else {
+            return;
+        };
+        let bank = turn
+            .store_login("bank", "the-bank-password", Some(&["accounts"]), false)
+            .await;
+        turn.store_login("mail", "a-stored-password", None, false)
+            .await;
+        let result = turn
+            .shell(&format!("{ASK_FOR_LOGIN} bank value"), &[])
+            .await
+            .unwrap();
+        assert_eq!(result["success"], false, "{result}");
+        assert!(!result.to_string().contains("the-bank-password"));
+        assert_eq!(
+            result[REFUSED],
+            json!({
+                "lacks": [{ "name": "login:bank", "standing": "cannot_have" }],
+                "open": ["login:mail"],
+                "name_in": "needs",
+            })
+        );
+        assert_eq!(turn.decided().await[0]["decision"], "refused");
+        let kept = turn.state.storage.get_secret(bank).await.unwrap().unwrap();
+        assert!(kept.last_used_at.is_none());
+
+        // A login there is none of is told apart from one that is withheld.
+        let result = turn
+            .shell(&format!("{ASK_FOR_LOGIN} post value"), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            result[REFUSED]["lacks"],
+            json!([{ "name": "login:post", "standing": "cannot_have", "because": "not_found" }])
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_strict_run_has_the_logins_that_name_its_agent() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let Some(turn) = turn(PermissionPreset::Workspace, None).await else {
+        return;
+    };
+    turn.store_login("mail", "a-stored-password", Some(&["gateway"]), false)
+        .await;
+    turn.store_login("backup", "another-password", None, false)
+        .await;
+    let given = turn
+        .shell(&format!("{ASK_FOR_LOGIN} mail value > /dev/null"), &[])
+        .await
+        .unwrap();
+    assert_eq!(given["success"], true, "{given}");
+    let withheld = turn
+        .shell(&format!("{ASK_FOR_LOGIN} backup value"), &[])
+        .await
+        .unwrap();
+    assert_eq!(withheld["success"], false, "{withheld}");
+    assert_eq!(
+        withheld[REFUSED]["lacks"],
+        json!([{ "name": "login:backup", "standing": "must_ask" }])
+    );
+    turn.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_marked_login_waits_for_a_yes_given_to_the_call_that_runs_the_program() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let once: fn() -> _ = || Ok(AnswerScope::Once);
+    let Some(attended) = turn(PermissionPreset::TakesWhatItNeeds, Some(once)).await else {
+        return;
+    };
+    attended
+        .store_login("bank", "the-bank-password", None, true)
+        .await;
+    let fetch = format!("{ASK_FOR_LOGIN} bank value > /dev/null");
+    let printed = format!("{ASK_FOR_LOGIN} bank value");
+    let refused = attended.shell(&printed, &[]).await.unwrap();
+    assert_eq!(
+        refused[REFUSED]["lacks"],
+        json!([{ "name": "login:bank", "standing": "must_ask" }])
+    );
+    let person = attended.ctx.person.clone().unwrap();
+    assert!(person.asked.lock().unwrap().is_empty());
+    let given = attended.shell(&fetch, &["login:bank"]).await.unwrap();
+    assert_eq!(given["success"], true, "{given}");
+    assert_eq!(person.asked.lock().unwrap().len(), 1);
+    attended.end().await;
+
+    let alone = turn(PermissionPreset::TakesWhatItNeeds, None)
+        .await
+        .unwrap();
+    alone
+        .store_login("bank", "the-bank-password", None, true)
+        .await;
+    let refusal = Turn::refusal(alone.shell(&fetch, &["login:bank"]).await.unwrap_err());
+    assert_eq!(
+        refusal["lacks"],
+        json!([{ "name": "login:bank", "standing": "must_ask", "because": "nobody_to_ask" }])
+    );
+    alone.end().await;
 }

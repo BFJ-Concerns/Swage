@@ -243,6 +243,12 @@ impl Tool for PythonExecuteTool {
                 message: error.to_string(),
             })?;
 
+        if policy.is_none() {
+            lease
+                .worker_mut()
+                .set_program_environment(ctx.program_environment());
+        }
+
         let mut attended = ctx.call_stop().map(|stop| stop.attend());
         let mut printout = Printout {
             ctx,

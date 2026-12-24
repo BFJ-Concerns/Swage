@@ -24,7 +24,10 @@
 //!    can write there, and so can a file tool called after it.
 //!
 //! Another kind of thing gets an arm in [`TurnAccess::settle`], and whatever
-//! opens it reads `now()` as the sandbox policy does.
+//! opens it reads `now()` as the sandbox policy does. A login is such a kind:
+//! `logins` holds what a program of the turn is answered when it asks for one.
+
+mod logins;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -39,6 +42,8 @@ use swage_tool::context::ToolContext;
 use swage_tool::question::{QuestionError, ToolQuestion};
 use swage_tool::run_access::{NEEDS, REFUSED, RunAccess, names_needs};
 use swage_tool::tool::Tool;
+
+use logins::TurnLogins;
 
 use super::dispatcher::{
     PolicyRoots, apply_worker_placement_permission, grant_remembered_locations, masked_paths,
@@ -63,6 +68,8 @@ pub(crate) struct TurnAccess {
     pub(super) handed_on: Option<RunAccess>,
     /// What the turn took or was allowed since it began.
     pub(super) taken: Mutex<Vec<Resource>>,
+    /// How the turn's programs fetch logins.
+    pub(super) logins: TurnLogins,
 }
 
 /// The call that named something, for the question and the record.
@@ -74,6 +81,15 @@ pub(crate) struct NamingCall<'a> {
     pub(crate) ctx: &'a dyn ToolContext,
     /// Whether the call runs on this machine.
     pub(crate) here: bool,
+}
+
+/// Whose naming of something a decision answers, for its record.
+struct NamedBy<'a> {
+    session_id: Option<Uuid>,
+    turn_id: Option<Uuid>,
+    /// The tool, or the command a program of the turn asked with.
+    asker: &'a str,
+    call_id: Option<&'a str>,
 }
 
 /// What was decided about something a call named, as the record says it.
@@ -89,7 +105,9 @@ impl TurnAccess {
     /// What the turn may use as the record stands now.
     pub(crate) async fn now(&self) -> RunAccess {
         let (policy, answers) = self.given().await;
-        self.account(&policy, &answers)
+        let mut access = self.account(&policy, &answers);
+        self.add_logins(&mut access).await;
+        access
     }
 
     /// The folders open to the turn as the record stands now, for the
@@ -147,7 +165,7 @@ impl TurnAccess {
         let mut lacks = Vec::new();
         let mut wanted = Vec::new();
         for named in needs {
-            let (resource, because) = match self.settle(named, call) {
+            let (resource, because) = match self.settle(named, call).await {
                 Ok(resource) => (resource, None),
                 Err(because) => (named.clone(), Some(because)),
             };
@@ -166,7 +184,7 @@ impl TurnAccess {
             }
         }
         if !lacks.is_empty() {
-            return Err(refused(call, lacks, &access));
+            return Err(self.refused(call, lacks, &access).await);
         }
         for (resource, standing) in wanted {
             let decision = match standing {
@@ -178,7 +196,7 @@ impl TurnAccess {
             self.record(&resource, standing, &decision, call).await?;
             if let Decision::Refused(because) = decision {
                 let lacks = vec![lacked(&resource, standing, because)];
-                return Err(refused(call, lacks, &access));
+                return Err(self.refused(call, lacks, &access).await);
             }
             // Two calls made at once may each have named it.
             let mut taken = self.taken();
@@ -221,7 +239,11 @@ impl TurnAccess {
 
     /// `named` as this machine has it: the one place that says which kinds of
     /// thing a call can name here, and what its name comes to.
-    fn settle(&self, named: &Resource, call: NamingCall<'_>) -> Result<Resource, RefusedBecause> {
+    async fn settle(
+        &self,
+        named: &Resource,
+        call: NamingCall<'_>,
+    ) -> Result<Resource, RefusedBecause> {
         if named.machine.is_some() || !call.here {
             return Err(RefusedBecause::NotOffered);
         }
@@ -239,8 +261,8 @@ impl TurnAccess {
                 let path = path_text(&path).ok_or(RefusedBecause::NotOffered)?;
                 Ok(Resource::folder(path, *access))
             }
+            ResourceItem::Login { name } => self.settle_login(name).await,
             ResourceItem::Tool { .. }
-            | ResourceItem::Login { .. }
             | ResourceItem::Setting { .. }
             | ResourceItem::Site { .. }
             | ResourceItem::LocalService { .. }
@@ -289,27 +311,51 @@ impl TurnAccess {
         decision: &Decision,
         call: NamingCall<'_>,
     ) -> Result<(), ToolError> {
+        // A delegated turn's tools are made before its session is, so the
+        // call says whose it is.
+        let by = NamedBy {
+            session_id: call.ctx.session_id().parse().ok(),
+            turn_id: call.ctx.turn_id(),
+            asker: call.tool.name(),
+            call_id: call.ctx.call_id(),
+        };
+        self.record_named(resource, standing, decision, by)
+            .await
+            .map_err(|message| {
+                ToolError::ExecutionFailed {
+                    name: call.tool.name().to_owned(),
+                    message,
+                }
+                .before_execution()
+            })
+    }
+
+    async fn record_named(
+        &self,
+        resource: &Resource,
+        standing: Standing,
+        decision: &Decision,
+        by: NamedBy<'_>,
+    ) -> Result<(), String> {
         let (decided, scope, because) = match decision {
             Decision::Taken => ("taken", None, None),
             Decision::Allowed(scope) => ("allowed", Some(scope), None),
             Decision::Refused(because) => ("refused", None, *because),
         };
-        // A delegated turn's tools are made before its session is, so the
-        // call says whose it is.
-        let session_id = call.ctx.session_id().parse::<Uuid>().ok();
-        let (entity_kind, entity_id) = match call.ctx.turn_id() {
-            Some(turn_id) => ("turn", turn_id.to_string()),
-            None => ("session", call.ctx.session_id().to_owned()),
+        let (entity_kind, entity_id) = match (by.turn_id, by.session_id) {
+            (Some(turn_id), _) => ("turn", turn_id.to_string()),
+            (None, Some(session_id)) => ("session", session_id.to_string()),
+            (None, None) => ("agent", self.agent_config.agent_id.clone()),
         };
         self.state
             .storage
             .create_audit_event(swage_storage::NewAuditEvent {
                 id: format!("resource-decided-{}", Uuid::new_v4()),
-                session_id,
+                session_id: by.session_id,
                 entity_kind: entity_kind.into(),
                 entity_id,
                 event_kind: "resource_decided".into(),
-                summary: format!("{resource} {decided} for {}", call.tool.name()),
+                summary: format!("{resource} {decided} for {}", by.asker),
                 metadata: serde_json::json!({
                     "resource": resource.to_string(),
                     "standing": standing,
@@ -318,21 +364,32 @@ impl TurnAccess {
                     "because": because,
                     "preset": self.config.permission_preset,
                     "limits_handed_on": self.handed_on.is_some(),
-                    "tool": call.tool.name(),
-                    "call_id": call.ctx.call_id(),
+                    "tool": by.asker,
+                    "call_id": by.call_id,
                 }),
             })
             .await
+            .map(|_| ())
             .map_err(|error| {
-                ToolError::ExecutionFailed {
-                    name: call.tool.name().to_owned(),
-                    message: format!(
-                        "what was decided about {resource} could not be recorded, so nothing ran: {error}"
-                    ),
-                }
-                .before_execution()
-            })?;
-        Ok(())
+                format!(
+                    "what was decided about {resource} could not be recorded, so nothing ran: {error}"
+                )
+            })
+    }
+
+    /// The error of a call refused what `lacks` names.
+    async fn refused(
+        &self,
+        call: NamingCall<'_>,
+        lacks: Vec<LackedResource>,
+        access: &RunAccess,
+    ) -> ToolError {
+        let mut refusal = refusal(call.tool, lacks, access);
+        self.name_open_logins(&mut refusal, access).await;
+        ToolError::ResourceRefused {
+            name: call.tool.name().to_owned(),
+            refusal: Box::new(refusal),
+        }
     }
 
     fn taken(&self) -> std::sync::MutexGuard<'_, Vec<Resource>> {
@@ -512,13 +569,6 @@ fn refusal(tool: &dyn Tool, lacks: Vec<LackedResource>, access: &RunAccess) -> R
             .map(Resource::to_string)
             .collect(),
         name_in: names_needs(tool).then(|| NEEDS.to_owned()),
-    }
-}
-
-fn refused(call: NamingCall<'_>, lacks: Vec<LackedResource>, access: &RunAccess) -> ToolError {
-    ToolError::ResourceRefused {
-        name: call.tool.name().to_owned(),
-        refusal: Box::new(refusal(call.tool, lacks, access)),
     }
 }
 

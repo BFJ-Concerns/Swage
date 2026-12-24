@@ -1716,6 +1716,7 @@ pub(crate) async fn build_gateway_dispatcher(
         session_id,
         handed_on: None,
         taken: Default::default(),
+        logins: Default::default(),
     });
     // The turn's sandbox, and the policy its commands run under: derived
     // from the record here and again whenever the record's grants change,
@@ -3065,6 +3066,7 @@ mod tests {
                 session_id: None,
                 handed_on: None,
                 taken: Default::default(),
+                logins: Default::default(),
             }),
             skill_files: Default::default(),
             turn_id: None,

@@ -140,6 +140,7 @@ impl PolicySource {
         };
         let mut sandbox = reach.clone();
         self.credentials.configure(&mut sandbox)?;
+        self.access.open_logins_to(&mut sandbox)?;
         if let Some(signer) = &signer {
             signer.configure(&mut sandbox)?;
         }
@@ -619,6 +620,7 @@ mod tests {
                 session_id: None,
                 handed_on: None,
                 taken: Default::default(),
+                logins: Default::default(),
             }),
             credentials,
             skill_files: Default::default(),
@@ -705,6 +707,7 @@ mod tests {
                 session_id: None,
                 handed_on: None,
                 taken: Default::default(),
+                logins: Default::default(),
             }),
             skill_files: Default::default(),
             turn_id: None,
@@ -768,6 +771,7 @@ mod tests {
                 session_id: None,
                 handed_on: None,
                 taken: Default::default(),
+                logins: Default::default(),
             }),
             skill_files: Default::default(),
             turn_id: None,
@@ -936,6 +940,7 @@ mod tests {
                     session_id: Some(session.id),
                     handed_on: None,
                     taken: Default::default(),
+                    logins: Default::default(),
                 }),
                 skill_files: Default::default(),
                 turn_id: Some(turn.id),
@@ -1043,6 +1048,7 @@ mod tests {
                         session_id: None,
                         handed_on: None,
                         taken: Default::default(),
+                        logins: Default::default(),
                     }),
                     skill_files: Default::default(),
                     turn_id: None,
@@ -1124,6 +1130,7 @@ mod tests {
                     session_id: None,
                     handed_on: None,
                     taken: Default::default(),
+                    logins: Default::default(),
                 }),
                 skill_files: Default::default(),
                 turn_id: None,
