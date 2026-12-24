@@ -17,8 +17,11 @@ use swage_storage::{
 
 use crate::{config_change::RouteCaller, state::AppState, tool::workspace::validate_path};
 
+use swage_protocol::client::websocket::ServerEvent;
+
 pub use swage_protocol::client::material::{
-    CreateMaterialRequest, MaterialListResponse, MaterialResponse, PromoteMaterialRequest,
+    AttachedMaterialsResponse, CreateMaterialRequest, MaterialListResponse, MaterialResponse,
+    MaterialTitle, PromoteMaterialRequest,
 };
 
 pub async fn create_material(
@@ -71,10 +74,14 @@ pub async fn create_material(
 /// Tell every open view of the session a material is kept for that the
 /// session's material changed, so that a list of it is read again whichever
 /// client or agent made the change. A topic's material is listed by no
-/// view, and its change is told to none.
+/// view, and its change is told to none. The signal is the material's own:
+/// a folder attaches hundreds of files one by one, and nothing that shows
+/// the session's row, effort or preset has anything to read again for them.
 fn announce_session_material_changed(state: &AppState, session_id: Option<Uuid>) {
     if let Some(session_id) = session_id {
-        crate::service::announce_session_updated(&state.broadcast, session_id);
+        let _ = state
+            .broadcast
+            .send(ServerEvent::SessionMaterialsChanged { session_id });
     }
 }
 
@@ -207,6 +214,31 @@ pub async fn list_session_materials(
         items.push(map_material_response(state, material).await?);
     }
     Ok(MaterialListResponse { materials: items })
+}
+
+/// What is attached to the session now, by title. A view that lists a
+/// session's material reads this on every signal about the session, so it
+/// carries no material's text and none that has been removed.
+pub async fn list_attached_materials(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<AttachedMaterialsResponse, GatewayError> {
+    state
+        .storage
+        .get_session(session_id)
+        .await?
+        .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+    let materials = state
+        .storage
+        .list_attached_material_titles(session_id)
+        .await?
+        .into_iter()
+        .map(|material| MaterialTitle {
+            id: material.id,
+            title: material.title,
+        })
+        .collect();
+    Ok(AttachedMaterialsResponse { materials })
 }
 
 pub async fn list_topic_materials(

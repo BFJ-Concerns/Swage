@@ -20,7 +20,7 @@ import type { ServerEvent } from "../protocol/ServerEvent";
 
 vi.mock("../api/conversations");
 vi.mock("../api/skills");
-vi.mock("../api/materials", () => ({ listSessionMaterials: vi.fn(async () => []) }));
+vi.mock("../api/materials", () => ({ listAttachedMaterials: vi.fn(async () => []) }));
 
 type MountedComponent = ReturnType<typeof mount>;
 

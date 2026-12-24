@@ -436,6 +436,21 @@
         ],
         "type": "object"
       },
+      "AttachedMaterialsResponse": {
+        "description": "The reference material attached to a conversation now, oldest first.\nMaterial that was removed, or moved to a topic or another conversation,\nis not in it.",
+        "properties": {
+          "materials": {
+            "items": {
+              "$ref": "#/components/schemas/MaterialTitle"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "materials"
+        ],
+        "type": "object"
+      },
       "AttachmentListResponse": {
         "properties": {
           "attachments": {
@@ -4555,6 +4570,23 @@
           "content_text",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "MaterialTitle": {
+        "description": "A material as a list of what is attached names it, without its text.",
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title"
         ],
         "type": "object"
       },
@@ -9957,7 +9989,7 @@
             "type": "object"
           },
           {
-            "description": "A session row may have changed or entered or left a list, or what\nthe session holds beside its messages changed: its model, its\neffort, the material attached to it. Refetch session lists to read\nthe current rows from the gateway, and in a view of the session,\nwhat it shows of those.",
+            "description": "A session row may have changed or entered or left a list, or what\nthe session holds beside its messages changed: its model, its\neffort. Refetch session lists to read the current rows from the\ngateway, and in a view of the session, what it shows of those.",
             "properties": {
               "session_id": {
                 "format": "uuid",
@@ -9965,6 +9997,24 @@
               },
               "type": {
                 "const": "session_updated",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The reference material attached to a session changed: some was\nattached, removed, restored or moved. A view that lists the session's\nmaterial refetches the list. No session list changes with it, and a\nturn's start and end are not told this way, so the list is read only\nwhen it may have changed.",
+            "properties": {
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "session_materials_changed",
                 "type": "string"
               }
             },
@@ -19427,6 +19477,38 @@
           }
         },
         "summary": "List the reference material attached to a conversation, each with its status."
+      }
+    },
+    "/api/sessions/{id}/materials/attached": {
+      "get": {
+        "operationId": "list_attached_materials",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachedMaterialsResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the reference material attached to a conversation now, by title and without its text."
       }
     },
     "/api/sessions/{session_id}/surfaces": {

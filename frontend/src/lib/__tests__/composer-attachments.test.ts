@@ -25,13 +25,16 @@ afterEach(() => {
 
 // The gateway's materials routes: each session starts with none, a POST
 // registers one, archive takes it off the session's active material, and
-// the session's list gives every material registered for it with its
-// status. `attachElsewhere` and `removeElsewhere` change a session's
-// material as another client or an agent would, with no request from here.
+// the session's list names what is attached to it now, by id and title.
+// `attachElsewhere`, `removeElsewhere` and `moveElsewhere` change a
+// session's material as another client or an agent would, with no request
+// from here. `failListings` has the list refused until it is turned off.
 function materialServer() {
   const created: CreateMaterialRequest[] = [];
   const archived: string[] = [];
-  const records: { id: string; session_id: string; title: string; status: string }[] = [];
+  const records: { id: string; session_id: string | null; title: string; status: string }[] = [];
+  const listings: string[] = [];
+  let failing = false;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     if (init?.method === "POST" && url.endsWith("/api/materials")) {
       const body = JSON.parse(init.body as string) as CreateMaterialRequest;
@@ -46,12 +49,22 @@ function materialServer() {
       for (const record of records) if (record.id === id) record.status = "archived";
       return new Response(JSON.stringify({ status: "archived" }), { status: 200 });
     }
-    const session = /\/api\/sessions\/([^/]+)\/materials$/.exec(url)?.[1];
-    return new Response(JSON.stringify({ materials: records.filter((record) => record.session_id === session) }), { status: 200 });
+    const session = /\/api\/sessions\/([^/]+)\/materials\/attached$/.exec(url)?.[1];
+    if (session === undefined) throw new Error(`the composer asked for ${url}`);
+    listings.push(session);
+    if (failing) return new Response(JSON.stringify({ error: "the store is busy" }), { status: 503 });
+    const attached = records.filter((record) => record.session_id === session && record.status === "active");
+    return new Response(JSON.stringify({ materials: attached.map(({ id, title }) => ({ id, title })) }), { status: 200 });
   }));
   return {
     created,
     archived,
+    // The sessions whose list was asked for, in the order asked.
+    listings,
+    failListings(fail: boolean) { failing = fail; },
+    moveElsewhere(title: string, sessionId: string | null) {
+      for (const record of records) if (record.title === title) record.session_id = sessionId;
+    },
     attachElsewhere(sessionId: string, title: string) {
       records.push({ id: `elsewhere-${records.length + 1}`, session_id: sessionId, title, status: "active" });
     },
@@ -286,7 +299,7 @@ describe("composer attachments", () => {
   });
 
   it("drops a reference removed by anyone else, and shows one they attached, when the gateway signals the session", async () => {
-    const { signal, attachElsewhere, removeElsewhere, sendMessage } = await setup();
+    const { signal, attachElsewhere, removeElsewhere, sendMessage, listings } = await setup();
     choose([new File(["Budget first."], "agenda.txt")]);
     await expectSessionReference("agenda.txt");
     choose([inFolder("notes/note.txt", "A note.")], "Attach folder");
@@ -298,12 +311,16 @@ describe("composer attachments", () => {
     removeElsewhere("notes/note.txt");
     attachElsewhere("session-one", "minutes.txt");
     attachElsewhere("session-two", "theirs.txt");
-    // Another session's signal says nothing of this one.
-    signal({ type: "session_updated", session_id: "session-two" });
+    // Another session's signal says nothing of this one, and neither does
+    // this session's own at a turn's start and end: the list is not read.
+    const read = listings.length;
+    signal({ type: "session_materials_changed", session_id: "session-two" });
+    signal({ type: "session_updated", session_id: "session-one" });
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(removeButton("agenda.txt")).not.toBeNull();
+    expect(listings).toHaveLength(read);
 
-    signal({ type: "session_updated", session_id: "session-one" });
+    signal({ type: "session_materials_changed", session_id: "session-one" });
     await expectSessionReference("minutes.txt");
     expect(removeButton("agenda.txt")).toBeNull();
     expect(removeButton("notes/note.txt")).toBeNull();
@@ -312,12 +329,90 @@ describe("composer attachments", () => {
 
     // No message carries the list: the gateway reads what is attached for each turn.
     send("What is left?");
-    expect(sendMessage.mock.calls[0]?.[3]).toBeUndefined();
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage.mock.calls[0].slice(0, 4)).toEqual(["session-one", "What is left?", null, undefined]);
   });
 
-  it("answers the signals sent while it attaches a folder with one reading of the list and of the effort", async () => {
-    const { signal } = await setup();
-    const listings = () => vi.mocked(fetch).mock.calls.filter(([url, init]) => String(url).endsWith("/materials") && init?.method === "GET").length;
+  it("drops a reference moved to a topic or to another session, so that Remove cannot reach it there", async () => {
+    const { signal, moveElsewhere, archived } = await setup();
+    choose([new File(["Budget first."], "agenda.txt"), new File(["Who came."], "minutes.txt")]);
+    await expectSessionReference("agenda.txt");
+    await expectSessionReference("minutes.txt");
+
+    // Moved, a material is in no list of this session, attached or removed.
+    moveElsewhere("agenda.txt", null);
+    moveElsewhere("minutes.txt", "session-two");
+    signal({ type: "session_materials_changed", session_id: "session-one" });
+    await vi.waitFor(() => expect(removeButton("agenda.txt")).toBeNull());
+    expect(removeButton("minutes.txt")).toBeNull();
+    expect(archived).toEqual([]);
+  });
+
+  it("keeps a file registered while the list was being read, which that list could not know of", async () => {
+    const { signal, listings } = await setup();
+    await vi.waitFor(() => expect(listings).toHaveLength(1));
+    // The list read as the composer opened has been answered.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const known = vi.mocked(fetch).getMockImplementation()!;
+    let answer!: () => void;
+    const held = new Promise<void>((resolve) => { answer = resolve; });
+    // The list is read before the file is kept, and answers after it.
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      if (init?.method === "POST") return known(url, init);
+      await held;
+      listings.push("session-one");
+      return new Response(JSON.stringify({ materials: [] }), { status: 200 });
+    });
+    signal({ type: "session_materials_changed", session_id: "session-one" });
+    choose([new File(["notes"], "late.md")]);
+    await expectSessionReference("late.md");
+    answer();
+    await vi.waitFor(() => expect(listings).toHaveLength(2));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(removeButton("late.md")).not.toBeNull();
+  });
+
+  it("takes away the notice that the files could not be listed once they have been, and keeps what a folder brought in", async () => {
+    const { signal, failListings } = await setup();
+    choose([inFolder("notes/note.txt", "A note.")], "Attach folder");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("1 file attached from the folder."));
+
+    failListings(true);
+    signal({ type: "session_materials_changed", session_id: "session-one" });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Could not list this session's files"));
+    expect(document.body.textContent).toContain("1 file attached from the folder.");
+
+    failListings(false);
+    signal({ type: "session_materials_changed", session_id: "session-one" });
+    await vi.waitFor(() => expect(document.body.textContent).not.toContain("Could not list this session's files"));
+    expect(document.body.textContent).toContain("1 file attached from the folder.");
+    expect(removeButton("notes/note.txt")).not.toBeNull();
+  });
+
+  it("reads nothing for a session once the composer showing it has closed", async () => {
+    const { input, signal, listings } = await setup();
+    await vi.waitFor(() => expect(listings).toHaveLength(1));
+    const known = vi.mocked(fetch).getMockImplementation()!;
+    let answer!: () => void;
+    const held = new Promise<void>((resolve) => { answer = resolve; });
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      if (init?.method === "POST") await held;
+      return known(url, init);
+    });
+    // A change is signalled while a file is being attached, so the list is
+    // owed once the attach ends; the composer closes before it does.
+    choose([new File(["notes"], "late.md")]);
+    await vi.waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === "POST")).toBe(true));
+    signal({ type: "session_materials_changed", session_id: "session-one" });
+    input.$destroy();
+    answer();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(listings).toHaveLength(1);
+  });
+
+  it("answers the signals sent while it attaches a folder with one reading of the list, and reads no effort for them", async () => {
+    const { signal, listings: asked } = await setup();
+    const listings = () => asked.length;
     const effortReads = vi.mocked(getConversationEffort);
     await vi.waitFor(() => expect(listings()).toBe(1));
     effortReads.mockClear();
@@ -326,14 +421,13 @@ describe("composer attachments", () => {
       inFolder("notes/two.txt", "two"),
       inFolder("notes/three.txt", "three"),
     ], "Attach folder");
-    // The gateway signals the session as each file registers.
-    for (let sent = 0; sent < 3; sent += 1) signal({ type: "session_updated", session_id: "session-one" });
-    expect(effortReads).not.toHaveBeenCalled();
+    // The gateway signals the session's material as each file registers.
+    for (let sent = 0; sent < 3; sent += 1) signal({ type: "session_materials_changed", session_id: "session-one" });
     await vi.waitFor(() => expect(document.body.textContent).toContain("3 files attached from the folder."));
     await vi.waitFor(() => expect(listings()).toBe(2));
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(listings()).toBe(2);
-    expect(effortReads).toHaveBeenCalledTimes(1);
+    expect(effortReads).not.toHaveBeenCalled();
     await expectSessionReference("notes/three.txt");
     expect(document.body.textContent).toContain("3 files attached from the folder.");
   });

@@ -4,7 +4,9 @@
 use serde_json::json;
 use swage_core::ToolError;
 
-use super::super::tests::{context, resource_tool, told_the_session_changed};
+use super::super::tests::{
+    context, resource_tool, told_the_session_changed, told_the_sessions_material_changed,
+};
 use crate::test_support::make_state_with_session;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -115,9 +117,9 @@ async fn an_agent_attaches_reference_material_to_a_conversation() {
 }
 
 /// The composer lists the conversation's material and reads it again on
-/// the gateway's session signal. No message carries the list: each turn
-/// reads what is attached when it runs, so material an agent removes is out
-/// of the next turn whatever a composer still shows.
+/// the gateway's signal that the material changed. No message carries the
+/// list: each turn reads what is attached when it runs, so material an
+/// agent removes is out of the next turn whatever a composer still shows.
 #[tokio::test(flavor = "multi_thread")]
 async fn material_an_agent_attaches_or_removes_is_told_to_the_open_conversation_and_leaves_its_turns()
  {
@@ -125,6 +127,7 @@ async fn material_an_agent_attaches_or_removes_is_told_to_the_open_conversation_
     let tool = resource_tool("conversation");
     let context = context(&state, session_id);
     let mut events = state.broadcast.subscribe();
+    let mut session_signals = state.broadcast.subscribe();
     let carried_by_the_next_turn = || async {
         let session = state
             .storage
@@ -164,7 +167,7 @@ async fn material_an_agent_attaches_or_removes_is_told_to_the_open_conversation_
         .await
         .expect("the material is attached");
     assert!(
-        told_the_session_changed(&mut events, session_id),
+        told_the_sessions_material_changed(&mut events, session_id),
         "a composer open on the conversation is told of the new material"
     );
     assert!(carried_by_the_next_turn().await);
@@ -176,7 +179,7 @@ async fn material_an_agent_attaches_or_removes_is_told_to_the_open_conversation_
     .await
     .expect("the conversation's material");
     assert!(
-        !told_the_session_changed(&mut events, session_id),
+        !told_the_sessions_material_changed(&mut events, session_id),
         "a reading changes nothing, and tells no view to read again"
     );
 
@@ -187,12 +190,93 @@ async fn material_an_agent_attaches_or_removes_is_told_to_the_open_conversation_
     .await
     .expect("the material is removed");
     assert!(
-        told_the_session_changed(&mut events, session_id),
+        told_the_sessions_material_changed(&mut events, session_id),
         "a composer open on the conversation is told the material has gone"
     );
     assert!(
         !carried_by_the_next_turn().await,
         "a turn after the removal carries none of it"
+    );
+    assert!(
+        !told_the_session_changed(&mut session_signals, session_id),
+        "a change to the material has no session list, effort or preset read again"
+    );
+}
+
+/// What a composer reads when its conversation's material changes is the
+/// titles of what is attached now, with no material's text and nothing
+/// that was removed or moved elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_a_composer_reads_names_what_is_attached_now_without_its_text() {
+    let (state, session_id) = super::super::tests::sqlite_state_with_session().await;
+    let tool = resource_tool("conversation");
+    let context = context(&state, session_id);
+    let attach = |title: &'static str| {
+        let tool = tool.clone();
+        let context = context.clone();
+        async move {
+            tool.execute(
+                json!({"operation": "create_material", "body": {
+                    "scope_kind": "session",
+                    "session_id": session_id,
+                    "title": title,
+                    "relative_path": format!("{title}.txt"),
+                    "mime_type": "text/plain",
+                    "content_text": "The whole text of the file.",
+                }}),
+                &context,
+            )
+            .await
+            .expect("the material is attached")["id"]
+                .clone()
+        }
+    };
+    let attached = || async {
+        serde_json::to_value(
+            crate::material::list_attached_materials(&state, session_id)
+                .await
+                .expect("what is attached"),
+        )
+        .unwrap()
+    };
+
+    let agenda = attach("Agenda").await;
+    let minutes = attach("Minutes").await;
+    let moved = attach("Budget").await;
+    assert_eq!(
+        attached().await,
+        json!({"materials": [
+            {"id": agenda, "title": "Agenda"},
+            {"id": minutes, "title": "Minutes"},
+            {"id": moved, "title": "Budget"},
+        ]}),
+        "each by its id and title, and nothing else of it"
+    );
+
+    tool.execute(
+        json!({"operation": "archive_material", "path": {"id": minutes}}),
+        &context,
+    )
+    .await
+    .expect("the material is removed");
+    let topic_id = state.topic_store.general_scope().await.unwrap().id;
+    crate::material::promote_material(
+        &state,
+        &crate::config_change::RouteCaller::PERSON,
+        moved.as_str().unwrap().parse().unwrap(),
+        crate::material::PromoteMaterialRequest {
+            scope_kind: "topic".into(),
+            session_id: None,
+            topic_id: Some(topic_id),
+            relative_path: "shared/budget.txt".into(),
+        },
+    )
+    .await
+    .expect("the material is moved to the topic");
+    assert_eq!(
+        attached().await,
+        json!({"materials": [{"id": agenda, "title": "Agenda"}]}),
+        "what was removed, and what was moved to the topic, are attached no longer"
     );
 }
 

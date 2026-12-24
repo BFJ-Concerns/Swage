@@ -94,6 +94,21 @@ pub(super) fn told_the_session_changed(
     })
 }
 
+/// Whether the gateway has told its open views, since `events` was last
+/// read, that the material attached to `session_id` changed.
+pub(super) fn told_the_sessions_material_changed(
+    events: &mut tokio::sync::broadcast::Receiver<swage_protocol::client::websocket::ServerEvent>,
+    session_id: Uuid,
+) -> bool {
+    std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(
+            event,
+            swage_protocol::client::websocket::ServerEvent::SessionMaterialsChanged { session_id: told }
+                if told == session_id
+        )
+    })
+}
+
 /// A conversation started as the sidebar starts one, with its first
 /// thread, by an agent calling from `from`.
 pub(super) async fn started_conversation(state: &AppState, from: Uuid) -> Uuid {

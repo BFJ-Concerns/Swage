@@ -166,7 +166,7 @@ vi.mock("../lib/api/agent-definitions", () => ({
 
 vi.mock("../lib/api/materials", () => ({
   listTopicMaterials: vi.fn(),
-  listSessionMaterials: vi.fn(),
+  listAttachedMaterials: vi.fn(),
   createMaterial: vi.fn(),
 }));
 
@@ -507,7 +507,7 @@ describe("App", () => {
     delete window.swageDesktop;
     localStorage.clear();
     vi.mocked(materialsApi.listTopicMaterials).mockResolvedValue([]);
-    vi.mocked(materialsApi.listSessionMaterials).mockResolvedValue([]);
+    vi.mocked(materialsApi.listAttachedMaterials).mockResolvedValue([]);
     // Selecting a conversation lists its branches beside its detail; these
     // journeys run on conversations that have none.
     vi.mocked(conversationsApi.listBranches).mockResolvedValue([]);

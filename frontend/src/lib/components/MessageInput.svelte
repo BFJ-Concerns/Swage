@@ -8,7 +8,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { randomUuid } from "../random-uuid";
-  import { archiveMaterial, createMaterial, listSessionMaterials } from "../api/materials";
+  import { archiveMaterial, createMaterial, listAttachedMaterials } from "../api/materials";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
   import type { TurnPrompt } from "../types";
   import type { RefusedSend, StreamingStore } from "../stores/streaming";
@@ -127,15 +127,21 @@
   type DraftImage = { name: string; url: string };
   let images = $state<DraftImage[]>([]);
   let materials = $state<{ id: string; title: string }[]>([]);
-  // The session's material is read one list at a time. A change to the
-  // session the gateway signals while a list is being read, or while files
-  // are being attached here, is answered by one more read of its effort and
-  // its material once that has ended: each file a folder registers is
-  // signalled, and the folder is answered once.
+  // The session's material is read one list at a time. A change to it the
+  // gateway signals while a list is being read, or while files are being
+  // attached here, is answered by one more read once that has ended: each
+  // file a folder registers is signalled, and the folder is answered once.
   let materialReads = 0;
-  let sessionStale = false;
+  let materialsStale = false;
+  // Lists begun so far, and for each material registered here, how many
+  // had begun when its registration ended: a list begun by then may have
+  // been read before the material was kept, and cannot speak for it.
+  let listsBegun = 0;
+  const registeredAfter = new Map<string, number>();
   let attachmentError = $state<string | null>(null);
   let attachmentNotice = $state<string | null>(null);
+  // Why the session's material could not be listed, until it has been.
+  let listingFailure = $state<string | null>(null);
   let pendingReads = $state(0);
   let sending = $state(false);
   let refusal = $state<{ sessionId: string; threadId: string | null; reason: string } | null>(null);
@@ -195,9 +201,11 @@
     attachmentGeneration += 1;
     images = [];
     materials = [];
-    sessionStale = false;
+    materialsStale = false;
+    registeredAfter.clear();
     attachmentError = null;
     attachmentNotice = null;
+    listingFailure = null;
   }
 
   // A creation this composer started has settled with `created`, the new
@@ -218,40 +226,42 @@
 
   async function loadMaterials(target: string, generation: number): Promise<void> {
     materialReads += 1;
+    const list = ++listsBegun;
     try {
-      const all = await listSessionMaterials(target);
+      const attached = await listAttachedMaterials(target);
       if (generation !== attachmentGeneration) return;
-      const listed = all
-        .filter((material) => material.status === "active")
-        .map(({ id, title }) => ({ id, title }));
-      // Material the list does not know was registered while it was being
-      // read, and stays shown. Material it knows and no longer gives as
-      // active was removed, here or by anyone else, and goes.
-      const known = new Set(all.map((material) => material.id));
-      const shown = [...listed, ...materials.filter((own) => !known.has(own.id))];
+      // The list is what is attached now. Material shown here and not in
+      // it was removed or moved elsewhere, by this composer or by anyone
+      // else, and goes; only what was registered here after the list was
+      // begun stays, since the list may have been read before it was kept.
+      const listed = new Set(attached.map((material) => material.id));
+      const shown = [
+        ...attached,
+        ...materials.filter((own) => !listed.has(own.id) && (registeredAfter.get(own.id) ?? 0) >= list),
+      ];
       // A notice of what a folder brought in no longer describes the list.
       if (materials.some((own) => !shown.some((material) => material.id === own.id))) attachmentNotice = null;
       materials = shown;
+      listingFailure = null;
     } catch (error) {
       // Not something the person did: said beside the list, not as an alert.
-      if (generation === attachmentGeneration) attachmentNotice = `Could not list this session's files: ${describe(error, "the gateway did not answer")}`;
+      if (generation === attachmentGeneration) listingFailure = `Could not list this session's files: ${describe(error, "the gateway did not answer")}`;
     } finally {
       materialReads -= 1;
-      rereadStaleSession();
+      rereadStaleMaterials();
     }
   }
 
-  function rereadStaleSession(): void {
-    if (!sessionStale || materialReads > 0 || pendingReads > 0 || !sessionId) return;
-    sessionStale = false;
-    void readSessionEffort(sessionId);
+  function rereadStaleMaterials(): void {
+    if (!materialsStale || materialReads > 0 || pendingReads > 0 || !sessionId) return;
+    materialsStale = false;
     void loadMaterials(sessionId, attachmentGeneration);
   }
 
-  // The session changed somewhere: read its effort and its material again.
-  function refreshSession(): void {
-    sessionStale = true;
-    rereadStaleSession();
+  // The session's material changed somewhere: list it again.
+  function refreshMaterials(): void {
+    materialsStale = true;
+    rereadStaleMaterials();
   }
 
   function describe(error: unknown, fallback: string): string {
@@ -302,6 +312,7 @@
       content_text: body,
     });
     if (generation !== attachmentGeneration) return;
+    registeredAfter.set(registered.id, listsBegun);
     materials = [...materials, { id: registered.id, title: registered.title }];
   }
 
@@ -338,7 +349,7 @@
     } finally {
       pendingReads -= 1;
       if (generation === attachmentGeneration && errors.length) attachmentError = errors.join("\n");
-      rereadStaleSession();
+      rereadStaleMaterials();
     }
   }
 
@@ -378,7 +389,7 @@
         attachmentNotice = `${attached} file${attached === 1 ? "" : "s"} attached from the folder` +
           (skipped ? `; ${skipped} skipped (not text, empty, over 1 MB, or hidden)` : "") + ".";
       }
-      rereadStaleSession();
+      rereadStaleMaterials();
     }
   }
 
@@ -387,6 +398,7 @@
     attachmentError = null;
     try {
       await archiveMaterial(id);
+      registeredAfter.delete(id);
       if (generation === attachmentGeneration) materials = materials.filter((material) => material.id !== id);
     } catch (error) {
       if (generation === attachmentGeneration) attachmentError = describe(error, "Could not remove the file.");
@@ -437,19 +449,36 @@
 
   // A change made anywhere else — another tab, another client, an agent,
   // the gateway itself — reaches the open session through the gateway's
-  // session signal: its effort, and the material attached to it.
+  // signals: its effort by the session's, and the material attached to it
+  // by the material's own, which no turn's start or end sends.
   $effect(() => {
     const id = sessionId;
     if (!id) return;
     const channel = openChannel();
+    const rereadEffort = () => void readSessionEffort(id);
     channel.onSignal((event) => {
-      if ((event.type === "session_updated" && event.session_id === id) || event.type === "lagged") refreshSession();
+      if (event.type === "lagged") {
+        rereadEffort();
+        refreshMaterials();
+      } else if (event.type === "session_updated" && event.session_id === id) {
+        rereadEffort();
+      } else if (event.type === "session_materials_changed" && event.session_id === id) {
+        refreshMaterials();
+      }
     });
-    channel.onReconnect(refreshSession);
+    channel.onReconnect(() => {
+      rereadEffort();
+      refreshMaterials();
+    });
     // The effort may have changed while nothing here was listening; the
     // material is listed as the composer comes to the session.
-    void readSessionEffort(id);
-    return () => channel.close();
+    rereadEffort();
+    return () => {
+      channel.close();
+      // Nothing is read for a session this composer has left: a list still
+      // owed when it closes is not begun once an attach or a read ends.
+      materialsStale = false;
+    };
   });
 
   const effortLabels: Record<Effort, string> = {
@@ -814,6 +843,7 @@
     {#if pendingReads > 0}<p class="feedback" role="status">Attaching…</p>{/if}
     {#if effortChanging}<p class="feedback" role="status">Changing the effort…</p>{/if}
     {#if attachmentNotice}<p class="feedback" role="status">{attachmentNotice}</p>{/if}
+    {#if listingFailure}<p class="feedback" role="status">{listingFailure}</p>{/if}
     {#if attachmentError}<p class="feedback bad" role="alert">{attachmentError}</p>{/if}
     {#if pendingEffort !== null && pendingEffort.model === effortModel}
       <div class="feedback effort-confirmation">

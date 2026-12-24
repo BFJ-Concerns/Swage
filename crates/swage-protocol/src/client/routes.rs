@@ -39,7 +39,9 @@ use super::{
     },
     docs::{DocumentListResponse, DocumentResponse},
     host::{HostSandboxResponse, WorkflowCapabilitiesResponse},
-    material::{CreateMaterialRequest, MaterialListResponse, MaterialResponse},
+    material::{
+        AttachedMaterialsResponse, CreateMaterialRequest, MaterialListResponse, MaterialResponse,
+    },
     memory::{
         MemoryInstructionRequest, MemoryInstructionResponse, MemoryPageListResponse,
         MemoryPageQuery, MemoryPageResponse, MemoryScopeQuery,
@@ -1145,6 +1147,23 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<MaterialListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "list_attached_materials",
+            method: Method::Get,
+            path: "/api/sessions/{id}/materials/attached",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "List the reference material attached to a conversation now, by title and without its text.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<AttachedMaterialsResponse>(),
             },
         },
         Route {

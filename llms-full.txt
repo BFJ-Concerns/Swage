@@ -2576,6 +2576,7 @@ agents to read.
 |---|---|
 | `POST /api/materials` | Registers material and answers `201` with a `MaterialResponse`, whose `id` the other requests take |
 | `GET /api/sessions/{id}/materials`, `GET /api/topics/{id}/materials` | Lists a session's or a topic's material, `{"materials": […]}`, each with its `status` |
+| `GET /api/sessions/{id}/materials/attached` | Lists what is attached to a session now, `{"materials": [{"id", "title"}]}` (`AttachedMaterialsResponse`): no text, and nothing archived or moved elsewhere |
 | `GET /api/materials/{id}` | Reads one, with its `content_text` |
 | `POST /api/materials/{id}/archive`, `POST /api/materials/{id}/restore` | Takes one out of context, or puts it back |
 
@@ -2601,7 +2602,14 @@ budget. Read any other with `material_read`: `id`, optional `offset_bytes`
 bounded by `[tools] max_output_bytes`. Archived material, and material of
 another session or topic, is left out of the context and refused by
 `material_read`. The requests above, and the `conversation` tool's
-`list_session_materials`, still return archived material with its text.
+`list_session_materials`, still return archived material with its text;
+only the `attached` listing leaves both out.
+
+A change to a session's material, whoever makes it, sends
+`session_materials_changed` with the `session_id` on the work-surface
+channel. The composer reads the `attached` listing again on it, so its
+list costs nothing at a turn's start and end, which send `session_updated`
+alone, and no session list is read again for a file attached.
 
 The composer's **Attach files** and **Attach folder** register text files as
 session material. A folder of more than 500 files, dot-paths aside, is
