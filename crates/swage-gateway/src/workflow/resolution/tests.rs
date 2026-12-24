@@ -461,6 +461,7 @@ async fn an_agent_lists_and_reads_the_script_its_own_skill_carries() {
         tool: "workflow",
         session_id: session.id,
         agent_id: AGENT_ID.into(),
+        turn_id: None,
     });
 
     let mut read = Vec::new();

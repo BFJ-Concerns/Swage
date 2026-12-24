@@ -5,7 +5,7 @@ use swage_core::StorageError;
 use swage_protocol::client::question::{QuestionPlace, RememberedAnswer};
 
 use crate::model::{
-    ActiveSkillRecord, AgentDefinition, AgentMessage, AppendMessage, ApprovalRequest,
+    ActingAgent, ActiveSkillRecord, AgentDefinition, AgentMessage, AppendMessage, ApprovalRequest,
     ApprovalState, Attachment, AttachmentStatus, AuditEvent, AuditEventFilter, BackgroundJob,
     ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
     DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
@@ -283,6 +283,16 @@ pub trait SessionStore: Send + Sync {
         &self,
         id: Uuid,
         selected_model_id: Option<String>,
+    ) -> Result<Session, StorageError>;
+    /// Make `model` the session's own, set or remove each key of its
+    /// metadata that `metadata` names, and write `records`, all together or
+    /// not at all.
+    async fn change_session_model(
+        &self,
+        id: Uuid,
+        model: String,
+        metadata: Vec<(&'static str, Option<serde_json::Value>)>,
+        records: Vec<NewAuditEvent>,
     ) -> Result<Session, StorageError>;
     /// Find a session whose metadata records the given external channel origin.
     async fn find_session_by_channel_origin(
@@ -1446,8 +1456,14 @@ pub trait ThreadStore: Send + Sync {
         branched_from_message_id: Uuid,
         before: bool,
     ) -> Result<ThreadBranch, StorageError> {
-        self.create_branch_beside(parent_thread_id, branched_from_message_id, before, None)
-            .await
+        self.create_branch_beside(
+            parent_thread_id,
+            branched_from_message_id,
+            before,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Create a branch from `parent_thread_id` at `branched_from_message_id`.
@@ -1455,13 +1471,15 @@ pub trait ThreadStore: Send + Sync {
     /// `unsettled_turn` names a turn that still holds its conversation: its
     /// ending, recorded or not, may yet be missing the account of why it
     /// ended, so the branch copies it as work up to the cut and not as an
-    /// ended turn.
+    /// ended turn. `made_by` is the agent the branch's record names, where
+    /// one made it.
     async fn create_branch_beside(
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
         before: bool,
         unsettled_turn: Option<Uuid>,
+        made_by: Option<ActingAgent>,
     ) -> Result<ThreadBranch, StorageError>;
 
     /// List branch lineage rows for a session ordered by creation time.
@@ -1771,7 +1789,7 @@ pub trait ApprovalStore: Send + Sync {
         &self,
         id: Uuid,
         source: &str,
-        made_in: Option<Uuid>,
+        forgotten_by: Option<ActingAgent>,
     ) -> Result<Option<RememberedAnswer>, StorageError>;
 }
 
@@ -2487,6 +2505,7 @@ pub trait SurfaceAnnotationStore: Send + Sync {
         id: Uuid,
         body: &str,
         tags: &[String],
+        edited_by: &str,
     ) -> Result<(), StorageError>;
     /// Delete an annotation, advance its surface timestamp, and append its
     /// provenance event in one transaction. `false` means another writer
@@ -2735,6 +2754,15 @@ mod tests {
             &self,
             _: Uuid,
             _: Option<String>,
+        ) -> Result<Session, StorageError> {
+            unimplemented!()
+        }
+        async fn change_session_model(
+            &self,
+            _: Uuid,
+            _: String,
+            _: Vec<(&'static str, Option<serde_json::Value>)>,
+            _: Vec<NewAuditEvent>,
         ) -> Result<Session, StorageError> {
             unimplemented!()
         }
@@ -3594,6 +3622,7 @@ mod tests {
             _: Uuid,
             _: &str,
             _: &[String],
+            _: &str,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
@@ -3820,6 +3849,7 @@ mod tests {
             _: Uuid,
             _: bool,
             _: Option<Uuid>,
+            _: Option<ActingAgent>,
         ) -> Result<ThreadBranch, StorageError> {
             unimplemented!()
         }
@@ -4114,7 +4144,7 @@ mod tests {
             &self,
             _: Uuid,
             _: &str,
-            _: Option<Uuid>,
+            _: Option<ActingAgent>,
         ) -> Result<Option<RememberedAnswer>, StorageError> {
             unimplemented!()
         }

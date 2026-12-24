@@ -101,7 +101,8 @@ pub async fn decide_approval(
             &state,
             &caller,
             stand_in::Act {
-                session_id: approval.session_id.filter(|_| !outlasts),
+                session_id: approval.session_id,
+                outlasts_session: outlasts,
                 entity_kind: "approval",
                 entity_id: approval_id.to_string(),
                 action: "answer_pending_question",

@@ -28,9 +28,13 @@ fn turn_graph_tool() -> Arc<dyn Tool> {
     resource_tool("turn_graph")
 }
 
+/// The turn [`context`]'s calls are made in.
+pub(super) const CALLING_TURN: Uuid = Uuid::from_u128(1);
+
 /// The context of a call an agent makes from `session_id`.
 pub(super) fn context(state: &AppState, session_id: Uuid) -> GatewayToolContext {
-    let base = MockToolContext::new("gateway", session_id.to_string());
+    let mut base = MockToolContext::new("gateway", session_id.to_string());
+    base.turn_id = Some(CALLING_TURN);
     let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
     GatewayToolContext::new(&base, ws_tx, Arc::clone(&state.storage) as Arc<dyn Storage>)
         .with_app_state(Some(state.clone()))

@@ -2563,7 +2563,7 @@ mod tests {
         let stopped = state
             .turn_ownership
             .session(session_id)
-            .stop(async |_| {})
+            .stop(crate::turn::STOPPED_BY_PERSON.into(), async |_| {})
             .await;
         assert_eq!(stopped, Some(running.id), "the Stop is acknowledged");
 

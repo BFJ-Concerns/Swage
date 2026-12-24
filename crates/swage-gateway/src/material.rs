@@ -15,7 +15,7 @@ use swage_storage::{
     Storage,
 };
 
-use crate::{state::AppState, tool::workspace::validate_path};
+use crate::{config_change::RouteCaller, state::AppState, tool::workspace::validate_path};
 
 pub use swage_protocol::client::material::{
     CreateMaterialRequest, MaterialListResponse, MaterialResponse, PromoteMaterialRequest,
@@ -23,6 +23,7 @@ pub use swage_protocol::client::material::{
 
 pub async fn create_material(
     state: &AppState,
+    caller: &RouteCaller,
     request: CreateMaterialRequest,
 ) -> Result<MaterialResponse, GatewayError> {
     if request.title.trim().is_empty() {
@@ -62,6 +63,7 @@ pub async fn create_material(
             content_text: request.content_text,
         })
         .await?;
+    record_change(state, caller, "create_material", "Added", None, &material).await?;
     map_material_response(state, material).await
 }
 
@@ -213,48 +215,109 @@ pub async fn list_topic_materials(
     Ok(MaterialListResponse { materials: items })
 }
 
+/// Record a change to a material as `caller`'s, with where it stood and
+/// where it stands. The text itself is the material's file, not the record's.
+async fn record_change(
+    state: &AppState,
+    caller: &RouteCaller,
+    action: &str,
+    done: &str,
+    prior: Option<&Material>,
+    material: &Material,
+) -> Result<(), GatewayError> {
+    crate::config_change::record_callers_change(
+        state,
+        caller,
+        crate::config_change::Changed {
+            entity_kind: "material",
+            entity_id: material.id,
+            // One moved out of a conversation is found from where it was.
+            conversation: material
+                .session_id
+                .or_else(|| prior.and_then(|prior| prior.session_id)),
+        },
+        action,
+        &format!("{done} material '{}'", material.title),
+        prior.map(material_fields),
+        Some(material_fields(material)),
+    )
+    .await
+}
+
+fn material_fields(material: &Material) -> serde_json::Value {
+    serde_json::json!({
+        "title": material.title,
+        "scope_kind": material.scope_kind,
+        "session_id": material.session_id,
+        "topic_id": material.topic_id,
+        "relative_path": material.relative_path,
+        "status": material.status,
+    })
+}
+
 pub async fn archive_material(
     state: &AppState,
+    caller: &RouteCaller,
     material_id: Uuid,
 ) -> Result<MaterialResponse, GatewayError> {
-    let material = state
+    let prior = state
         .storage
         .get_material(material_id)
         .await?
         .ok_or_else(|| {
             GatewayError::ValidationError(format!("material {material_id} not found"))
         })?;
-    let active_path = material_absolute_path(state, &material).await?;
-    let archive_path = archived_material_path(state, &material).await?;
+    let active_path = material_absolute_path(state, &prior).await?;
+    let archive_path = archived_material_path(state, &prior).await?;
     move_material_file(&active_path, &archive_path).await?;
     let archived = state.storage.archive_material(material_id).await?;
+    record_change(
+        state,
+        caller,
+        "archive_material",
+        "Archived",
+        Some(&prior),
+        &archived,
+    )
+    .await?;
     map_material_response(state, archived).await
 }
 
 pub async fn restore_material(
     state: &AppState,
+    caller: &RouteCaller,
     material_id: Uuid,
 ) -> Result<MaterialResponse, GatewayError> {
-    let material = state
+    let prior = state
         .storage
         .get_material(material_id)
         .await?
         .ok_or_else(|| {
             GatewayError::ValidationError(format!("material {material_id} not found"))
         })?;
-    let archive_path = archived_material_path(state, &material).await?;
-    let active_path = material_active_path(state, &material).await?;
+    let archive_path = archived_material_path(state, &prior).await?;
+    let active_path = material_active_path(state, &prior).await?;
     move_material_file(&archive_path, &active_path).await?;
     let restored = state.storage.restore_material(material_id).await?;
+    record_change(
+        state,
+        caller,
+        "restore_material",
+        "Restored",
+        Some(&prior),
+        &restored,
+    )
+    .await?;
     map_material_response(state, restored).await
 }
 
 pub async fn promote_material(
     state: &AppState,
+    caller: &RouteCaller,
     material_id: Uuid,
     request: PromoteMaterialRequest,
 ) -> Result<MaterialResponse, GatewayError> {
-    let material = state
+    let prior = state
         .storage
         .get_material(material_id)
         .await?
@@ -268,7 +331,7 @@ pub async fn promote_material(
         request.topic_id,
     )
     .await?;
-    let current_path = material_absolute_path(state, &material).await?;
+    let current_path = material_absolute_path(state, &prior).await?;
     let target_path = validate_material_relative_path(&target_scope.root, &request.relative_path)?;
     move_material_file(&current_path, &target_path).await?;
     let promoted = state
@@ -281,6 +344,15 @@ pub async fn promote_material(
             &request.relative_path,
         )
         .await?;
+    record_change(
+        state,
+        caller,
+        "promote_material",
+        "Moved",
+        Some(&prior),
+        &promoted,
+    )
+    .await?;
     map_material_response(state, promoted).await
 }
 

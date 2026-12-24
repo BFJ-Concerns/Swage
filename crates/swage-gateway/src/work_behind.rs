@@ -8,8 +8,8 @@
 //! thing takes the record of whatever started it and adds itself, so no
 //! record needs another to be read.
 //!
-//! - A conversation an agent opens keeps it in its metadata
-//!   ([`METADATA_KEY`]), written with the conversation.
+//! - A conversation an agent opens, and a session its work opens beneath it,
+//!   keep it in their metadata ([`METADATA_KEY`]), written with the session.
 //! - Everything else keeps it as an event of its own in the audit trail
 //!   ([`EVENT_KIND`]), against the schedule, firing, turn, reply control,
 //!   session or run.
@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use crate::{config_change::RouteCaller, session_lineage, state::AppState};
 
-/// The session metadata key of the work a conversation was opened in.
+/// The session metadata key of the work a session was opened in.
 /// Absent from one a person opened.
 pub(crate) const METADATA_KEY: &str = "opened_in_work";
 
@@ -94,7 +94,7 @@ impl Behind {
     }
 }
 
-/// The work a conversation was opened in, where an agent opened it. A
+/// The work a session was opened in, where other work opened it. A
 /// record that cannot be read is work that cannot.
 pub(crate) fn opened_in(session: &Session) -> Option<Behind> {
     let kept = session.metadata.as_ref()?.get(METADATA_KEY)?;
@@ -129,6 +129,9 @@ async fn follow(state: &AppState, session_id: Uuid) -> Result<Behind, GatewayErr
     // A turn's last steps run once its reply is complete and before it hands
     // the session on, and are its work still.
     let mut held_by = state.turn_ownership.session(session_id).holder().await;
+    // Whether a session below keeps the work it was opened in, which names
+    // everything above it whether or not that is still stored.
+    let mut kept_below = false;
     while let Some((session_id, mut moments)) = next.take() {
         if behind.sessions.len() == MAX_SESSIONS {
             behind.whole = false;
@@ -139,12 +142,13 @@ async fn follow(state: &AppState, session_id: Uuid) -> Result<Behind, GatewayErr
             ..Behind::NOTHING
         });
         let Some(session) = state.storage.get_session(session_id).await? else {
-            behind.whole = false;
+            behind.whole &= kept_below;
             break;
         };
         behind.add(of_running(state, session_id, &moments, held_by.take()).await?);
         if let Some(opened) = opened_in(&session) {
             behind.add(opened);
+            kept_below = true;
         }
         moments.push(session.created_at);
         next = match session.origin {
@@ -355,6 +359,19 @@ pub(crate) async fn keep(
     if *behind == Behind::NOTHING {
         return Ok(());
     }
+    let metadata = serde_json::to_value(behind)
+        .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
+    write(state, session_id, entity_kind, entity_id, behind, metadata).await
+}
+
+async fn write(
+    state: &AppState,
+    session_id: Option<Uuid>,
+    entity_kind: &str,
+    entity_id: Uuid,
+    behind: &Behind,
+    metadata: serde_json::Value,
+) -> Result<(), GatewayError> {
     state
         .storage
         .create_audit_event(NewAuditEvent {
@@ -368,11 +385,50 @@ pub(crate) async fn keep(
                 behind.sessions.len(),
                 if behind.sessions.len() == 1 { "" } else { "s" }
             ),
-            metadata: serde_json::to_value(behind)
-                .map_err(|error| GatewayError::RuntimeError(error.to_string()))?,
+            metadata,
         })
         .await?;
     Ok(())
+}
+
+/// What a run keeps of the session that dispatches it: the work behind it,
+/// and the lineage its workers' sessions have above them.
+pub(crate) struct Dispatch {
+    behind: Behind,
+    started_in: session_lineage::StartedIn,
+}
+
+impl Dispatch {
+    /// Read while the turn or reply control that dispatches is running.
+    pub(crate) async fn from_session(
+        state: &AppState,
+        session_id: Uuid,
+    ) -> Result<Self, GatewayError> {
+        Ok(Self {
+            behind: of_session(state, session_id).await?,
+            started_in: session_lineage::StartedIn::beneath(state, session_id).await?,
+        })
+    }
+
+    /// Keep it with the run, under no session, since the run outlasts the
+    /// one that dispatched it.
+    pub(crate) async fn keep(&self, state: &AppState, run_id: Uuid) -> Result<(), GatewayError> {
+        let mut metadata = serde_json::json!(self.behind);
+        metadata[session_lineage::STARTED_IN] = serde_json::json!(self.started_in);
+        write(state, None, "workflow_run", run_id, &self.behind, metadata).await
+    }
+}
+
+/// The lineage above the workers of a chain's first run, as the run keeps
+/// it. `None` for one nothing was kept with.
+pub(crate) async fn run_started_in(
+    state: &AppState,
+    run_id: Uuid,
+) -> Result<Option<session_lineage::StartedIn>, GatewayError> {
+    Ok(kept_events(state, "workflow_run", run_id)
+        .await?
+        .iter()
+        .find_map(|event| session_lineage::StartedIn::read(&event.metadata)))
 }
 
 /// Everything kept with the thing `entity_kind` and `entity_id` name.
@@ -381,7 +437,22 @@ pub(crate) async fn kept(
     entity_kind: &str,
     entity_id: Uuid,
 ) -> Result<Option<Behind>, GatewayError> {
-    let events = state
+    Ok(kept_events(state, entity_kind, entity_id)
+        .await?
+        .into_iter()
+        .map(|event| read(event.metadata))
+        .reduce(|mut all, one| {
+            all.add(one);
+            all
+        }))
+}
+
+async fn kept_events(
+    state: &AppState,
+    entity_kind: &str,
+    entity_id: Uuid,
+) -> Result<Vec<swage_storage::AuditEvent>, GatewayError> {
+    Ok(state
         .storage
         .list_audit_events_filtered(AuditEventFilter {
             entity_kind: Some(entity_kind.into()),
@@ -390,14 +461,7 @@ pub(crate) async fn kept(
             limit: usize::MAX,
             ..Default::default()
         })
-        .await?;
-    Ok(events
-        .into_iter()
-        .map(|event| read(event.metadata))
-        .reduce(|mut all, one| {
-            all.add(one);
-            all
-        }))
+        .await?)
 }
 
 fn read(metadata: serde_json::Value) -> Behind {
@@ -431,8 +495,10 @@ pub(crate) async fn keep_with_schedule(
 #[cfg(test)]
 pub(crate) async fn keep_as_dispatched(state: &AppState, run: &WorkflowRunRecord) {
     if let Some(session_id) = run.dispatching_session_id {
-        let behind = of_session(state, session_id).await.expect("its work");
-        keep(state, None, "workflow_run", run.id, &behind)
+        Dispatch::from_session(state, session_id)
+            .await
+            .expect("its work")
+            .keep(state, run.id)
             .await
             .expect("the record is kept");
     }

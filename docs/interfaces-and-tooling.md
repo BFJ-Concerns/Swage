@@ -1609,7 +1609,8 @@ user or an agent — reaches every open catalogue live, without a reload.
 Annotations are notes attached to individual modules of a surface. Each note
 carries a body and optional tags. Updating an annotation replaces its body
 and tags together; the prior text is preserved in the surface's provenance
-trail. In the surfaces pane, use **Add note** on a module or **Edit**
+trail, and the note names who edited it where that was not its author.
+In the surfaces pane, use **Add note** on a module or **Edit**
 on an existing note. When a note has been addressed, click **Resolve**
 to hide it from the working view and retain it in the surface's record.
 **Remove** deletes the live annotation. The deletion audit event retains

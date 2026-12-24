@@ -518,6 +518,7 @@ impl SurfaceWriteTool {
                     // library is surface_library's affordance.
                     library_entry_id: None,
                 },
+                ctx.agent_id(),
             )
             .await
             .map_err(|error| failed(WRITE_TOOL, error))?;
@@ -831,6 +832,7 @@ impl Tool for SurfaceLibraryTool {
                     title,
                     library_entry_id: Some(entry_id),
                 },
+                ctx.agent_id(),
             )
             .await
             .map_err(|error| failed(LIBRARY_TOOL, error))?;
@@ -1366,6 +1368,7 @@ mod tests {
                 title: "Foreign".into(),
                 library_entry_id: None,
             },
+            "gateway",
         )
         .await
         .unwrap();

@@ -526,6 +526,7 @@ mod tests {
             _branched_from_message_id: Uuid,
             _before: bool,
             _unsettled_turn: Option<Uuid>,
+            _made_by: Option<swage_storage::ActingAgent>,
         ) -> Result<swage_storage::ThreadBranch, StorageError> {
             unimplemented!()
         }

@@ -201,26 +201,29 @@ pub(super) async fn request_sandbox_degradation_approval(
             }
         }
         ApprovalWait::Cancelled => {
-            let reason = state
+            let stopped = state
                 .turn_ownership
                 .session(session_id)
-                .cancellation_reason(turn_id)
+                .stop_reason(turn_id)
                 .await;
-            let shutting_down = reason != super::STOPPED_BY_PERSON
+            let shutting_down = stopped.is_none()
                 && state
                     .turn_shutdown_started
                     .load(std::sync::atomic::Ordering::Acquire);
             let (outcome, reason) = if shutting_down {
                 (
                     SandboxDegradationApproval::Shutdown,
-                    crate::shutdown::TURN_SHUTDOWN_REASON,
+                    crate::shutdown::TURN_SHUTDOWN_REASON.into(),
                 )
             } else {
-                (SandboxDegradationApproval::Cancelled, reason)
+                (
+                    SandboxDegradationApproval::Cancelled,
+                    stopped.unwrap_or("turn cancelled".into()),
+                )
             };
             state
                 .storage
-                .update_approval_state(approval.id, ApprovalState::Expired, Some(reason))
+                .update_approval_state(approval.id, ApprovalState::Expired, Some(&reason))
                 .await?;
             outcome
         }

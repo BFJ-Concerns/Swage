@@ -31,7 +31,7 @@ use swage_storage::{
 
 use swage_protocol::hosting::MAX_GENERATED_SECRET_LENGTH;
 
-use crate::config_change::{ConfigChangeCaller, HeldConfigChangeCaller};
+use crate::config_change::{ConfigChangeCaller, HeldConfigChangeCaller, RouteCaller};
 
 /// Backend identifiers as stored in `secrets.backend_kind`.
 pub const MANAGED_BACKEND: &str = "managed";
@@ -441,12 +441,25 @@ impl SecretManager {
         Ok(secret_response(record, None))
     }
 
+    /// Read a secret as something using it would and say whether that works,
+    /// for `caller`, whose access the reading is recorded as.
     pub async fn validate_secret(
         &self,
         id: Uuid,
+        caller: &RouteCaller,
     ) -> Result<SecretValidationResponse, GatewayError> {
         let record = self.required_secret(id).await?;
-        let resolution = self.resolve(&record.reference).await;
+        let mut used = json!({});
+        if let Some(agent) = caller.acting() {
+            agent.name_in(&mut used);
+        }
+        let resolution = match self
+            .active_secret(&record.reference, caller.session_id())
+            .await
+        {
+            Ok(record) => self.access(record, caller.session_id(), used).await,
+            Err(error) => Err(error),
+        };
         match resolution {
             Ok(resolved) => {
                 validate_resolved_material(&record.material_kind, &resolved.value)?;

@@ -114,7 +114,10 @@ pub async fn restore_secret(
 /// `POST /api/secrets/:id/validate` — resolve and validate a governed secret.
 pub async fn validate_secret(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SecretValidationResponse>, ApiError> {
-    Ok(Json(state.secret_manager.validate_secret(id).await?))
+    Ok(Json(
+        state.secret_manager.validate_secret(id, &caller).await?,
+    ))
 }

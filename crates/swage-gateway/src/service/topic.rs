@@ -3,7 +3,10 @@ use std::{path::PathBuf, sync::Arc};
 use swage_protocol::client::security_settings::SettingsScope;
 use uuid::Uuid;
 
-use crate::config_change::{ConfigChange, ConfigChangeCaller, record_config_change};
+use crate::config_change::{
+    Changed, ConfigChange, ConfigChangeCaller, RouteCaller, record_callers_change,
+    record_config_change,
+};
 use crate::state::AppState;
 
 use swage_core::GatewayError;
@@ -285,6 +288,58 @@ pub(crate) async fn list_topics(
         general,
         topics: entries,
     })
+}
+
+/// Create a topic, recorded as `caller`'s.
+pub(crate) async fn create_topic(
+    state: &AppState,
+    request: CreateTopicRequest,
+    caller: &RouteCaller,
+) -> Result<TopicResponse, GatewayError> {
+    let _update = state.config_updates.lock().await;
+    let topic = TopicService::for_gateway(state)
+        .create_topic(request)
+        .await?;
+    record_callers_change(
+        state,
+        caller,
+        Changed {
+            entity_kind: swage_tool::configuration::TOPIC.kind(),
+            entity_id: topic.id,
+            conversation: None,
+        },
+        "create_topic",
+        &format!("Created topic {}", topic.name),
+        None,
+        Some(topic_fields(&topic)),
+    )
+    .await?;
+    Ok(topic)
+}
+
+/// Delete a topic and every conversation in it, recorded as `caller`'s.
+/// What is running in it is stopped first ([`crate::removal`]).
+pub(crate) async fn delete_topic(
+    state: &AppState,
+    id: Uuid,
+    caller: &RouteCaller,
+) -> Result<(), GatewayError> {
+    let topic = TopicService::for_gateway(state).get_topic(id).await?;
+    crate::removal::remove_topic(state, id, caller).await?;
+    record_callers_change(
+        state,
+        caller,
+        Changed {
+            entity_kind: swage_tool::configuration::TOPIC.kind(),
+            entity_id: id,
+            conversation: None,
+        },
+        "delete_topic",
+        &format!("Deleted topic {}", topic.name),
+        Some(topic_fields(&topic)),
+        None,
+    )
+    .await
 }
 
 /// Update the topic's authored fields and attribute the change to its caller.

@@ -617,7 +617,12 @@ pub struct AuditCursor {
 /// handed back, and `limit` bounds the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEventFilter {
+    /// Events filed under this session.
     pub session_id: Option<Uuid>,
+    /// Events this session has any part in: filed under it, about the
+    /// conversation itself or something of its own, or done elsewhere by an
+    /// agent calling from it.
+    pub involving_session: Option<Uuid>,
     pub entity_kind: Option<String>,
     pub entity_id: Option<String>,
     pub event_kind: Option<String>,
@@ -629,6 +634,7 @@ impl Default for AuditEventFilter {
     fn default() -> Self {
         Self {
             session_id: None,
+            involving_session: None,
             entity_kind: None,
             entity_id: None,
             event_kind: None,
@@ -1359,6 +1365,35 @@ pub struct NewAuditEvent {
     pub metadata: serde_json::Value,
 }
 
+/// The agent that did something, as the audit record of it names it.
+///
+/// The record of an act names its agent in its metadata, whichever session
+/// the event is filed under, so that it is found from the agent's own
+/// conversation as well as from what was acted on
+/// ([`AuditEventFilter::involving_session`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActingAgent {
+    pub agent_id: String,
+    pub session_id: Uuid,
+    pub turn_id: Option<Uuid>,
+}
+
+impl ActingAgent {
+    /// Name the agent in `metadata`, an audit event's.
+    pub fn name_in(&self, metadata: &mut serde_json::Value) {
+        metadata["agent_id"] = self.agent_id.as_str().into();
+        metadata["agent_session_id"] = self.session_id.to_string().into();
+        metadata["agent_turn_id"] = serde_json::json!(self.turn_id);
+    }
+}
+
+/// Name in `metadata`, an audit event's, the conversation something was done
+/// to, so that the event is found from there whichever session it is filed
+/// under ([`AuditEventFilter::involving_session`]).
+pub fn name_acted_on(session_id: Uuid, metadata: &mut serde_json::Value) {
+    metadata["acted_on_session_id"] = session_id.to_string().into();
+}
+
 /// How a turn was admitted, including retries and inbound rewrites.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InboundAudit {
@@ -1601,6 +1636,8 @@ pub struct SurfaceAnnotation {
     pub tags: Vec<String>,
     /// Who left the note: an agent id, or "user" for the web surface.
     pub author: String,
+    /// Who last changed what the note says, where anybody has.
+    pub edited_by: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
