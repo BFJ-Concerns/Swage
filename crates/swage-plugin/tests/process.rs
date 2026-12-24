@@ -13,6 +13,10 @@ use swage_plugin::{
     ProcessLauncher, ProcessObserver, ProcessPlugin, ProcessSpec, SilentObserver,
 };
 use swage_protocol::plugin::PluginProcessStopReason;
+use swage_sandbox::egress::EGRESS_SOCKET_ENV;
+use swage_sandbox::{
+    EgressConnection, EgressPolicy, EgressRecorder, EgressRequest, EgressSetup, EgressVerdict,
+};
 
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_swage-plugin-fixture"))
@@ -25,7 +29,13 @@ fn spec(grants: Vec<HostGrant>, args: Vec<String>, idle: Duration) -> ProcessSpe
         args,
         idle,
         grants,
-        tools: vec!["echo".into(), "count".into(), "call".into(), "log".into()],
+        tools: vec![
+            "echo".into(),
+            "count".into(),
+            "call".into(),
+            "log".into(),
+            "reach".into(),
+        ],
     }
 }
 
@@ -538,4 +548,118 @@ async fn closing_a_keeper_waits_for_an_in_progress_start_and_stops_it() {
         *process.0.lock().unwrap(),
         Some(PluginProcessStopReason::Removed)
     );
+}
+
+/// A turn's own list of hosts, and what its connections were recorded as.
+#[derive(Default)]
+struct TurnHosts {
+    listed: &'static str,
+    recorded: Mutex<Vec<(String, bool)>>,
+}
+
+#[async_trait]
+impl EgressPolicy for TurnHosts {
+    async fn decide(&self, request: &EgressRequest) -> EgressVerdict {
+        if request.host == self.listed {
+            EgressVerdict::Allowed {
+                basis: "listed".into(),
+            }
+        } else {
+            EgressVerdict::Refused {
+                reason: "not listed".into(),
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl EgressRecorder for TurnHosts {
+    async fn record(&self, connection: EgressConnection) -> Result<(), String> {
+        self.recorded
+            .lock()
+            .unwrap()
+            .push((connection.host, connection.verdict.is_allowed()));
+        Ok(())
+    }
+}
+
+/// A launcher whose processes reach the network by the proxy alone.
+struct ProxiedTurn(Arc<TurnHosts>);
+
+impl ProcessLauncher for ProxiedTurn {
+    fn command(
+        &self,
+        spec: &ProcessSpec,
+        socket: &std::path::Path,
+        egress: Option<&std::path::Path>,
+    ) -> Result<tokio::process::Command, PluginError> {
+        let mut command = PlainLauncher.command(spec, socket, egress)?;
+        command.env(EGRESS_SOCKET_ENV, egress.expect("a proxied turn's proxy"));
+        Ok(command)
+    }
+
+    fn egress(&self) -> Option<EgressSetup> {
+        Some(EgressSetup {
+            policy: Arc::clone(&self.0) as Arc<dyn EgressPolicy>,
+            recorder: Arc::clone(&self.0) as Arc<dyn EgressRecorder>,
+            gateway_port: None,
+        })
+    }
+
+    fn boundary(&self) -> String {
+        "proxied".to_owned()
+    }
+}
+
+/// Two conversations whose topics list different hosts call one plugin in
+/// turn, under boundaries that read the same. Each has a process and a proxy
+/// of its own, so a connection is allowed by its own list alone, whichever
+/// conversation called last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_is_allowed_by_its_own_conversations_hosts_alone() {
+    let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = destination.local_addr().unwrap().port();
+    let plugin = ProcessPlugin::new(
+        spec(vec![], vec![], Duration::from_secs(60)),
+        Arc::new(SilentObserver),
+    );
+    let turn = |listed| {
+        ProxiedTurn(Arc::new(TurnHosts {
+            listed,
+            ..Default::default()
+        }))
+    };
+    let (by_address, by_name) = (turn("127.0.0.1"), turn("localhost"));
+    let host = Arc::new(RecordingHost::default()) as Arc<dyn PluginHost>;
+    let reach = async |session: &str, turn: &ProxiedTurn, wanted: &str| {
+        let answer = plugin
+            .invoke_tool(
+                "reach",
+                &json!({ "host": wanted, "port": port }),
+                &context(session),
+                Arc::clone(&host),
+                turn,
+            )
+            .await
+            .expect("serves");
+        answer.as_str().unwrap().contains(" 200 ")
+    };
+    for _ in 0..2 {
+        assert!(reach("address", &by_address, "127.0.0.1").await);
+        assert!(reach("name", &by_name, "localhost").await);
+        assert!(!reach("address", &by_address, "localhost").await);
+        assert!(!reach("name", &by_name, "127.0.0.1").await);
+    }
+    assert_eq!(plugin.serving_sessions(), ["address", "name"]);
+    for (turn, other) in [(&by_address, "localhost"), (&by_name, "127.0.0.1")] {
+        let own = (turn.0.listed.to_owned(), true);
+        let others = (other.to_owned(), false);
+        assert_eq!(
+            *turn.0.recorded.lock().unwrap(),
+            [own.clone(), others.clone(), own, others]
+        );
+    }
+    plugin
+        .stop_all(PluginProcessStopReason::GatewayStopping)
+        .await;
 }
