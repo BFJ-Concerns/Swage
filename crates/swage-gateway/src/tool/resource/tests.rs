@@ -1007,6 +1007,56 @@ async fn a_listing_an_agent_asks_for_is_recorded_against_its_session() {
     );
 }
 
+/// A listing the provider answers with an error was asked for, so it is told
+/// as a call that failed; one refused before it was sent, as a call that
+/// never ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_providers_own_error_is_told_as_a_call_that_ran() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let endpoint =
+        axum::Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE });
+    let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let (state, session_id, _home) = configured_state().await;
+    crate::settings::apply_settings_change(
+        &state,
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        crate::settings::ChangeMadeBy::Person,
+        json!({"providers": {"down": {"protocol": "openai", "base_url": base_url}}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
+    .await
+    .expect("the person's provider");
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let listing =
+        |id: &str| json!({"operation": "discover_provider_models", "path": {"id": id}});
+
+    let failed = tool
+        .execute(listing("down"), &context)
+        .await
+        .expect_err("the provider answers with an error");
+    server.abort();
+    assert!(
+        matches!(failed, ToolError::ExecutionFailed { .. }),
+        "{failed:?}"
+    );
+    assert!(failed.to_string().contains("HTTP 503"), "{failed}");
+
+    let refused = tool
+        .execute(listing("nowhere"), &context)
+        .await
+        .expect_err("no such provider");
+    assert!(
+        matches!(refused, ToolError::BeforeExecution { .. }),
+        "{refused:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_settings_change_the_document_cannot_hold_is_refused_and_changes_nothing() {
     let (state, session_id, _home) = configured_state().await;

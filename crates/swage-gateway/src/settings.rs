@@ -2255,7 +2255,7 @@ pub(crate) async fn list_models(
                 listing_wrapper(state, &provider_id, &provider),
             )
             .await
-            .map_err(|error| ApiError::validation(error.to_string()))?
+            .map_err(|error| adapter_listing_failure(&error))?
         }
         swage_config::Protocol::Anthropic => {
             let base_url = provider.request_base_url();
@@ -2333,6 +2333,19 @@ pub(crate) async fn list_models(
         }
     };
     named_models(models)
+}
+
+/// A listing a plugin's adapter reads, as [`listing_call`] tells one: a
+/// refusal where nothing was sent, and the call's failure otherwise.
+fn adapter_listing_failure(error: &swage_core::ProviderError) -> ApiError {
+    use swage_core::ProviderError;
+
+    match error {
+        ProviderError::InvalidConfig { .. }
+        | ProviderError::ClientUnavailable { .. }
+        | ProviderError::CallStopped { sent: false, .. } => ApiError::validation(error.to_string()),
+        _ => listing_call::listing_failure(error.to_string()),
+    }
 }
 
 /// What a settings save makes of the catalogue and runtime settings.
@@ -2414,8 +2427,8 @@ fn named_models(models: Vec<DiscoveredModel>) -> Result<Vec<DiscoveredModel>, Ap
         .filter(|model| !model.id.trim().is_empty())
         .collect();
     if given > 0 && named.is_empty() {
-        return Err(ApiError::validation(
-            "model discovery answered with models none of which is named by an id".to_owned(),
+        return Err(listing_call::listing_failure(
+            "model discovery answered with models none of which is named by an id",
         ));
     }
     Ok(named)
@@ -2864,7 +2877,7 @@ async fn discover_openai_compatible_models(
         .await
         .map_err(|error| call.unreadable(error))?;
     model_listing::read_listing(&body).ok_or_else(|| {
-        ApiError::validation(format!(
+        listing_call::listing_failure(format!(
             "model discovery at {endpoint} answered without a list of models"
         ))
     })

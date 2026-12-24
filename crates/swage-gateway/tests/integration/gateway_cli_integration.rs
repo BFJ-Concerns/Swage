@@ -432,7 +432,7 @@ async fn model_discovery_works_without_a_certificate_store(root: &std::path::Pat
     let response = discover(format!("https://{listing_address}/v1"))
         .await
         .unwrap();
-    assert!(response.status().is_client_error());
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_GATEWAY);
     let body = response.text().await.unwrap();
     assert!(body.contains("model discovery at https://"), "{body}");
     listing_server.abort();
