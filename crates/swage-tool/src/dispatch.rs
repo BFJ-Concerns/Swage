@@ -573,17 +573,36 @@ impl ToolDispatcher {
     /// only when a direct, wildcard, or bundle-expanded allow entry grants it;
     /// execution then pauses for human approval before the tool runs.
     pub fn tool_definitions(&self) -> Vec<serde_json::Value> {
-        if let Some(sent) = &self.sent_definitions {
-            return sent.clone();
+        match &self.sent_definitions {
+            Some(sent) => sent.clone(),
+            None => self.definitions_beside(|_| false),
         }
-        self.registry
+    }
+
+    /// The offered tools' definitions for a request that also lists the tools
+    /// `also_listed` names, offered or not: what a definition says of other
+    /// tools goes by which of them are listed with it.
+    pub fn definitions_beside(&self, also_listed: impl Fn(&str) -> bool) -> Vec<serde_json::Value> {
+        let offered: Vec<_> = self
+            .registry
             .list()
             .into_iter()
             .filter_map(|name| self.offered_tool(name))
+            .collect();
+        let listed =
+            |name: &str| also_listed(name) || offered.iter().any(|tool| tool.name() == name);
+        offered
+            .iter()
             .map(|tool| {
+                let mut description = tool.description().to_owned();
+                for stretch in tool.about_other_tools() {
+                    if !stretch.tools.iter().any(|name| listed(name)) {
+                        description = description.replacen(stretch.text, "", 1);
+                    }
+                }
                 serde_json::json!({
                     "name": tool.name(),
-                    "description": tool.description(),
+                    "description": description,
                     "parameters": tool.parameters(),
                 })
             })

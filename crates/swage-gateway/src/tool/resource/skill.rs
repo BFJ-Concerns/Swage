@@ -22,6 +22,7 @@ pub(super) const SKILL: ResourceRoutes = ResourceRoutes {
         well as to later turns.\n\n\
         It applies when the person asks which skills there are or what one does, or asks for a \
         skill to be switched on or off.",
+    about_other_tools: &[],
     operations: &["list_skills", "switch_skill"],
     admits: &[],
 };

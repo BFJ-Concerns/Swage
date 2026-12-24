@@ -52,6 +52,7 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         checks, the sandbox and what an agent must ask before doing are \
         `security_settings`'s; a plugin's own settings are `plugin_settings`'s; which \
         skills are switched on is `skill`'s.",
+    about_other_tools: &[],
     operations: &[
         "get_settings",
         "change_settings",

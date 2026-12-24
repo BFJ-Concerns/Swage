@@ -79,6 +79,7 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         Sessions already started keep their agent. A session started afterwards with no \
         agent named runs under the chosen agent's instructions and tool grants, so the \
         person may be asked to approve the change.",
+    about_other_tools: &[],
     operations: &[
         "list_topics",
         "get_topic",

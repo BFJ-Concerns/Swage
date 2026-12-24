@@ -141,8 +141,8 @@ pub(super) struct OpeningTurn<'a> {
     pub policy: OpeningPolicy,
     pub config: &'a swage_config::ResolvedConfig,
     pub variables: &'a BTreeMap<String, String>,
-    /// The definitions of the tools the turn offers.
-    pub definitions: Vec<serde_json::Value>,
+    /// What offers the turn its tools; `None` for a turn that has none.
+    pub dispatcher: Option<&'a crate::tool::ToolDispatcher>,
 }
 
 /// What a turn sends ahead of its conversation, and the conversation.
@@ -304,6 +304,23 @@ async fn tools_as_sent(
     Ok(Some((definitions, changes)))
 }
 
+/// Each tool the turn offers, by name, with its definition and that one's
+/// digest, for a request that also lists the tools `also_listed` names.
+fn offered_tools(
+    turn: &OpeningTurn<'_>,
+    also_listed: impl Fn(&str) -> bool,
+) -> BTreeMap<String, (String, serde_json::Value)> {
+    turn.dispatcher
+        .map(|dispatcher| dispatcher.definitions_beside(also_listed))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|definition| {
+            let name = definition["name"].as_str().unwrap_or_default().to_owned();
+            (name, (definition_digest(&definition), definition))
+        })
+        .collect()
+}
+
 fn definition_digest(definition: &serde_json::Value) -> String {
     swage_core::replay_digest(&definition.to_string())
 }
@@ -343,14 +360,7 @@ pub(super) async fn settle(
         .into_iter()
         .filter(|element| KeptElement::of(element.as_ref(), turn.variables).is_none())
         .collect();
-    let tools: BTreeMap<String, (String, serde_json::Value)> = turn
-        .definitions
-        .into_iter()
-        .map(|definition| {
-            let name = definition["name"].as_str().unwrap_or_default().to_owned();
-            (name, (definition_digest(&definition), definition))
-        })
-        .collect();
+    let tools = offered_tools(&turn, |_| false);
     let afresh = SentOpening {
         model: turn
             .config
@@ -376,7 +386,8 @@ pub(super) async fn settle(
             let sent_history = under_opening.as_deref().unwrap_or(&messages);
             if standing.unmask(&now, &values) {
                 let told = standing.known(sent_history);
-                match tools_as_sent(state, &standing, &told, &tools).await? {
+                let beside = offered_tools(&turn, |name| standing.sent.tools.contains_key(name));
+                match tools_as_sent(state, &standing, &told, &beside).await? {
                     Some((definitions, tool_changes)) => {
                         let mut changed = changes(&told, &now);
                         // A skill loaded in the conversation is told again

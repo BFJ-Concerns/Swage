@@ -56,6 +56,7 @@ pub(super) const SECRET: ResourceRoutes = ResourceRoutes {
         to be stored or to replace a stored one, or asks for a secret to be generated, withdrawn \
         or put back. A provider's key is set with `settings`, and a stored secret is granted to \
         a plugin with `plugin_package`.",
+    about_other_tools: &[],
     operations: &[
         "list_secrets",
         "get_secret",

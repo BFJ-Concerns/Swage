@@ -9,6 +9,8 @@ use swage_storage::store::{ThreadStore, TurnStore};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
+use swage_tool::tool::AboutOtherTools;
+
 use crate::state::AppState;
 use crate::subscription::SubscriptionState;
 use crate::test_support::{
@@ -40,6 +42,39 @@ fn calls(call_id: &str, tool: &str, arguments: serde_json::Value) -> Vec<StreamC
             finish_reason: Some(FinishReason::ToolUse),
         },
     ]
+}
+
+/// A tool whose description tells it apart from `echo`.
+struct Shout;
+
+#[async_trait::async_trait]
+impl Tool for Shout {
+    fn name(&self) -> &str {
+        "shout"
+    }
+
+    fn description(&self) -> &str {
+        "Says the words loudly. To hear them back as they are, use `echo`."
+    }
+
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        &[AboutOtherTools {
+            tools: &["echo"],
+            text: " To hear them back as they are, use `echo`.",
+        }]
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+
+    async fn execute(
+        &self,
+        _params: serde_json::Value,
+        _ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, swage_core::ToolError> {
+        Ok(serde_json::json!({}))
+    }
 }
 
 struct Conversation {
@@ -88,6 +123,7 @@ impl Conversation {
             ToolDispatcher::allow_all(vec![
                 Arc::new(echo_tool()) as Arc<dyn Tool>,
                 Arc::new(SkillActivateTool),
+                Arc::new(Shout),
             ]),
         );
     }
@@ -287,6 +323,39 @@ async fn a_tool_withdrawn_mid_conversation_stays_listed_and_is_refused() {
     let restored = last_words(&requests[3]);
     assert!(restored.contains("echo"), "{restored}");
     assert!(result_of(&requests[4], "allowed").contains("hello"));
+}
+
+#[tokio::test]
+async fn a_description_speaks_of_another_tool_only_where_it_is_listed() {
+    let description = |request: &CompletionRequest| {
+        request
+            .tool_definitions
+            .iter()
+            .find(|definition| definition["name"] == "shout")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let without_echo = |config: &mut swage_config::ResolvedConfig| {
+        config.runtime.tools.permissions.deny = vec!["echo".into()];
+    };
+
+    let never_had_it = Conversation::new(vec![says("One.")]).await;
+    never_had_it.configure(without_echo);
+    never_had_it.turn("First").await;
+    assert_eq!(
+        description(&never_had_it.requests()[0]),
+        "Says the words loudly."
+    );
+
+    let lost_it = Conversation::new(vec![says("One."), says("Two.")]).await;
+    lost_it.turn("First").await;
+    lost_it.configure(without_echo);
+    lost_it.turn("Second").await;
+    let requests = lost_it.requests();
+    assert!(description(&requests[0]).ends_with("use `echo`."));
+    assert!(goes_on_from(&requests[1], &requests[0]));
 }
 
 #[tokio::test]

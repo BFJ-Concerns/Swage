@@ -689,7 +689,7 @@ impl GatewayDelegatedContextAssembler {
                 policy: context_choices.opening,
                 config: &self.config,
                 variables: &session_variables,
-                definitions: sent_definitions.clone(),
+                dispatcher: dispatcher.as_ref(),
             },
             standing,
             elements,

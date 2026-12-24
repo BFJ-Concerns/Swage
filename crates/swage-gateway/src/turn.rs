@@ -1784,7 +1784,7 @@ async fn coordinate_turn(
             policy: context_choices.opening,
             config: &config,
             variables: &session_variables,
-            definitions: dispatcher_build.dispatcher.tool_definitions(),
+            dispatcher: Some(&dispatcher_build.dispatcher),
         },
         standing_opening,
         elements,
