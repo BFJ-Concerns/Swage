@@ -2711,7 +2711,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::trigger_schedule`, spawned, so the call answers `started` before the run ends); `runs` lists the schedule's recorded runs. |
+| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped` or `failed` where it never began; `runs` lists the schedule's recorded runs. |
 | `wake_me_later` | Schedule a later wake for this session. |
 
 ### Definition authoring

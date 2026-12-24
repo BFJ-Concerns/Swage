@@ -339,10 +339,12 @@ async fn what_a_schedule_fired_stays_the_work_of_each_agent_that_set_it_going() 
 
     let fired = on.conversation().await;
     let schedule = on.schedule(continuing(fired), None).await;
-    let work = of_session(state, agent).await.unwrap();
-    crate::schedule::trigger_schedule_in(state, schedule, work)
+    crate::schedule::fire_now(state, schedule, agent_in(agent))
         .await
-        .expect("fired");
+        .expect("fired")
+        .begun()
+        .await
+        .expect("begun");
     on.delete_schedule(schedule).await;
 
     for session in [made, changed, resumed, fired] {
