@@ -266,6 +266,12 @@
   function keyRefused(id: string): boolean {
     return id in keyRefusedAt && keyRefusedAt[id] === discoverySource(id);
   }
+  /** The other providers, by name, that use the saved key this one uses. */
+  function keySharedWith(id: string): string[] {
+    const reference = settings.providers[id]?.api_key_secret_ref;
+    if (!reference) return [];
+    return providerIds.filter((other) => other !== id && settings.providers[other]?.api_key_secret_ref === reference).map(providerDisplayName);
+  }
   const listingNote = $derived.by(() => {
     const provider = settings.providers[selectedProvider];
     if (!provider) return null;
@@ -601,7 +607,7 @@
         {secrets} {secretsError} {secretsReading} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
         context={settings.context}
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} saved={!!savedProviders[id]} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
-        {deviceCode} selected={selectedProvider === id} startsOpen={addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={keyRefused(id)} nameRefusal={refusedName} discoveryWaiting={selectedProvider === id && discoveryWaitingForSave(id)} query={modelQuery} {listedCount} listingNote={selectedProvider === id ? listingNote : null} {isPersisting}
+        {deviceCode} selected={selectedProvider === id} startsOpen={addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={keyRefused(id)} keySharedWith={keySharedWith(id)} nameRefusal={refusedName} discoveryWaiting={selectedProvider === id && discoveryWaitingForSave(id)} query={modelQuery} {listedCount} listingNote={selectedProvider === id ? listingNote : null} {isPersisting}
         onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}
         onselect={selectProvider} onquery={updateModelQuery} onrefresh={refreshModels}
         onbegin={beginSignIn} oncheck={loadSignInState} oncopy={copyDeviceCode} onend={endSignIn}

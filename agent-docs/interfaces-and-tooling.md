@@ -859,9 +859,13 @@ A new key becomes an encrypted managed `provider_key` secret named
 `metadata.description` line, and the saved provider entry receives its
 `api_key_secret_ref`. No shell export is needed. The key field replaces
 that secret on a later paste; over a key read from the environment or a
-file, or one whose `metadata.provider_id` is another provider's, the page
-sends the pasted key with no `api_key_secret_ref`, which stores a new secret
-for this provider and leaves the other where it is. **Use another saved
+file, one whose `metadata.provider_id` is another provider's, or one
+another provider also names, the page sends the pasted key with no
+`api_key_secret_ref`, which stores a new secret for this provider and
+leaves the other where it is. The save holds to the same rule for any
+client: a pasted key sent with an `api_key_secret_ref` that another provider
+in the request also names is stored as a new secret, never as a rotation of
+the shared one. **Use another saved
 key** sets `api_key_secret_ref`; **Use no key** clears it. A listing refused
 with `provider_refused_key` is said at the key field (**Key refused**) while
 the provider has a key, and beside the models as a key not yet entered

@@ -39,6 +39,8 @@
     startsOpen?: boolean;
     /** Whether the provider's endpoint refused the key the provider uses now. */
     keyRefused?: boolean;
+    /** The other providers, by name, that use the saved key this one uses. */
+    keySharedWith?: readonly string[];
     /** Why a name cannot be given to a model: another model has it. */
     nameRefusal: (modelKey: string, name: string) => string | null;
     /** Whether an agent set the saved address, and the way to trust it. */
@@ -49,7 +51,7 @@
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider's section is closed until the person opens it, and then stays
   // as they left it whatever they do with the others. One just added, or one
   // a link named, starts open.
@@ -146,8 +148,9 @@
     if (provider.api_key) return "The key you entered is stored on this machine once it is saved, and is never shown again.";
     if (provider.api_key_secret_ref) {
       if (!selectedSecret) return secretsReading === "read" ? "The saved key this provider used cannot be found." : "This provider uses a saved key.";
-      if (storedFor(selectedSecret)) return `This provider's key is stored on this machine as “${selectedSecret.name}” and is never shown again.`;
-      return `This provider uses the saved key “${selectedSecret.name}”, ${whereKept(selectedSecret)}.`;
+      const shared = keySharedWith.length > 0 ? ` ${new Intl.ListFormat("en", { type: "conjunction" }).format(keySharedWith)} ${keySharedWith.length === 1 ? "uses" : "use"} it too.` : "";
+      if (storedFor(selectedSecret)) return `This provider's key is stored on this machine as “${selectedSecret.name}” and is never shown again.${shared}`;
+      return `This provider uses the saved key “${selectedSecret.name}”, ${whereKept(selectedSecret)}.${shared}`;
     }
     if (provider.api_key_env) return `This provider's key is read from the environment variable ${provider.api_key_env}.`;
     return "This provider has no key yet.";
@@ -159,8 +162,13 @@
     if (!provider.api_key) untrack(() => { replaced = null; });
   });
 
+  // Whether a pasted key replaces the key in use: only this provider's own,
+  // and only while no other provider uses it, so that a key pasted for one
+  // provider never changes the key another sends.
+  const replaceable = $derived(storedFor(selectedSecret) && keySharedWith.length === 0);
+
   // What pasting a key does, which depends on the key in use: one stored
-  // for this provider is replaced, and any other is left where it is.
+  // for this provider alone is replaced, and any other is left where it is.
   // A key in use that the page cannot yet say anything of is not pasted
   // over: it may be this provider's own, which a pasted key replaces, or
   // one kept elsewhere, which it leaves alone.
@@ -169,7 +177,7 @@
     ? "A new key can be pasted once the saved keys have been read."
     : !provider.api_key_secret_ref && !provider.api_key_env
       ? "Paste the key from your provider's account."
-      : storedFor(selectedSecret) || replaced
+      : replaceable || replaced
         ? "Paste a new key to replace it."
         : selectedSecret || provider.api_key_env
           ? "Paste a key to store one for this provider in its place; the key in use now stays where it is kept."
@@ -182,9 +190,9 @@
   /** Take what is typed in the key's field as the provider's new key. */
   function enterKey(event: Event): void {
     const text = (event.currentTarget as HTMLInputElement).value;
-    if (text && !replaced && hasKeyChoice && !storedFor(selectedSecret)) {
-      // A key this provider does not hold for itself is left as it is: the
-      // pasted one is stored as this provider's own.
+    if (text && !replaced && hasKeyChoice && !replaceable) {
+      // A key this provider does not hold for itself alone is left as it
+      // is: the pasted one is stored as this provider's own.
       replaced = { reference: provider.api_key_secret_ref ?? null, env: provider.api_key_env ?? null };
       provider.api_key_secret_ref = null;
       provider.api_key_env = null;
@@ -293,7 +301,7 @@
               <span class="credential-status" class:set={hasKeyChoice && !keyRefused && !provider.api_key}>{provider.api_key ? isPersisting ? "Saving the key…" : "Key not saved yet" : credentialSource}</span>
             </div>
             {#if keyRefused}
-              <p id={`provider-${id}-key-refused`} class="setting-error field-error" role="alert">{displayName} refused this key, so its models cannot be listed or used. {storedFor(selectedSecret) ? "Paste a new key here to replace it." : selectedSecret && selectedSecret.backend_kind !== "managed" ? `It is ${whereKept(selectedSecret)}: change it there, or paste a key here.` : "Paste a key here to use another."}</p>
+              <p id={`provider-${id}-key-refused`} class="setting-error field-error" role="alert">{displayName} refused this key, so its models cannot be listed or used. {replaceable ? "Paste a new key here to replace it." : selectedSecret && selectedSecret.backend_kind !== "managed" ? `It is ${whereKept(selectedSecret)}: change it there, or paste a key here.` : "Paste a key here to use another."}</p>
             {/if}
             {#if otherSecrets.length > 0 || hasKeyChoice}
               <div class="key-choices">

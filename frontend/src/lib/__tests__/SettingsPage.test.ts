@@ -1708,6 +1708,29 @@ describe("SettingsPage", () => {
     expect(sent.api_key).toBe("replacement-key");
   });
 
+  it("stores a pasted key as the provider's own where another provider shares the key in use, and says who shares it", async () => {
+    const settings = configuredProvider("stored");
+    settings.providers.second = { ...settings.providers.proxy, display_name: "Second proxy" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Homelab proxy API key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" }, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("proxy");
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="API key for Homelab proxy"]')!;
+    // The key is this provider's own, and the other provider is named
+    // beside it: a pasted key is this provider's alone.
+    expect(descriptionOf(input)).toContain("This provider's key is stored on this machine as “Homelab proxy API key” and is never shown again. Second proxy uses it too.");
+    expect(descriptionOf(input)).toContain("Paste a key to store one for this provider in its place; the key in use now stays where it is kept.");
+    expect(descriptionOf(input)).not.toContain("Paste a new key to replace it.");
+    input.value = "replacement-key"; input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers;
+    expect(sent.proxy.api_key).toBe("replacement-key");
+    expect(sent.proxy.api_key_secret_ref).toBeNull();
+    expect(sent.second.api_key_secret_ref).toBe("secret:existing");
+    expect(sent.second.api_key ?? "").toBe("");
+  });
+
   it.each(["available", "missing", "failed"] as const)("loads the newly stored credential after saving a first key: %s record", async (record) => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
     const reference = "secret://managed/00000000-0000-4000-8000-000000000004";

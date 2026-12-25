@@ -787,7 +787,9 @@ that key is kept: stored on this machine for this provider, another saved
 key, an environment variable or a file. Paste a key there to store one for
 the provider, or to replace the one stored for it; a key kept in the
 environment or a file, or one another provider also uses, is left where it
-is and the pasted key is stored for this provider in its place. **Use
+is and the pasted key is stored for this provider in its place, so a key
+pasted for one provider never changes the key another sends. The control
+names the other providers that use the same key. **Use
 another saved key** switches to a key Swage already holds, and **Use no
 key** leaves the provider without one. A stored key is never shown again.
 When the provider refuses the key, the field says so in place of its stored

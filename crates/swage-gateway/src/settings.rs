@@ -1743,7 +1743,17 @@ pub(super) async fn change_catalogue_on_publish(
     }
     let mut credentials = Vec::new();
     for (provider_id, provider) in &requested_providers {
-        let Some(write) = provider_credential_write(state, provider_id, provider).await? else {
+        let named_by_another = provider
+            .api_key_secret_ref
+            .as_deref()
+            .is_some_and(|reference| {
+                requested_providers.iter().any(|(other, named)| {
+                    other != provider_id && named.api_key_secret_ref.as_deref() == Some(reference)
+                })
+            });
+        let Some(write) =
+            provider_credential_write(state, provider_id, provider, named_by_another).await?
+        else {
             continue;
         };
         if let CredentialWrite::Create(record) = &write {
@@ -2842,12 +2852,16 @@ fn provider_key_words(provider_id: &str, display_name: Option<&str>) -> (String,
 }
 
 /// What a provider's pasted key asks to store: a rotation of the managed
-/// credential it names, or a new managed credential. A key pasted over a
-/// credential read from elsewhere is refused, naming where it is read from.
+/// credential it names, or a new managed credential. A credential another
+/// provider names too (`named_by_another`) is left as it is and the pasted
+/// key stored as this provider's own, so that a key pasted for one provider
+/// never changes the key another sends. A key pasted over a credential read
+/// from elsewhere is refused, naming where it is read from.
 async fn provider_credential_write(
     state: &AppState,
     provider_id: &str,
     provider: &SaveProviderSettings,
+    named_by_another: bool,
 ) -> Result<Option<CredentialWrite>, ApiError> {
     let Some(value) = provider
         .api_key
@@ -2869,12 +2883,14 @@ async fn provider_credential_write(
                 "This credential is read from its {source}. Update it there instead of pasting a replacement key."
             )));
         }
-        crate::secret::validate_resolved_material(&existing.material_kind, value)?;
-        return Ok(Some(CredentialWrite::Rotate {
-            id,
-            value: value.to_string(),
-            prior_updated_at: existing.updated_at,
-        }));
+        if !named_by_another {
+            crate::secret::validate_resolved_material(&existing.material_kind, value)?;
+            return Ok(Some(CredentialWrite::Rotate {
+                id,
+                value: value.to_string(),
+                prior_updated_at: existing.updated_at,
+            }));
+        }
     }
     let (name, description) = provider_key_words(provider_id, provider.display_name.as_deref());
     Ok(Some(CredentialWrite::Create(Box::new(
@@ -4009,6 +4025,80 @@ mod tests {
         assert_eq!(named.metadata["provider_id"], "local");
         // A provider with no name of its own goes by its id.
         assert_eq!(key_of("bare").name, "bare API key");
+    }
+
+    /// A key pasted for a provider replaces the stored key it names only
+    /// while no other provider names that key too: one two providers share
+    /// is left as it is for the other, and the pasted key becomes the first
+    /// provider's own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_pasted_for_one_provider_leaves_the_key_another_shares() {
+        let home = SwageHomeGuard::new();
+        let _key = crate::secret::tests::with_secret_env().await;
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        // What the two providers name, and what `local` pastes, in a save.
+        let saving = |local: Option<&str>, other: Option<&str>, pasted: Option<&str>| {
+            let mut request = succession_settings_request(None);
+            let provider = request.providers.get_mut("local").unwrap();
+            provider.api_key_secret_ref = local.map(str::to_owned);
+            let mut second = provider.clone();
+            second.api_key_secret_ref = other.map(str::to_owned);
+            request.providers.insert("other".into(), second);
+            request.providers.get_mut("local").unwrap().api_key = pasted.map(str::to_owned);
+            request
+        };
+        let key_named = |saved: &SettingsResponse, provider: &str| {
+            saved.providers[provider]
+                .api_key_secret_ref
+                .clone()
+                .expect("the provider names a saved key")
+        };
+        let stored = async |reference: &str| {
+            let listed = state.secret_manager.list_secrets().await.unwrap().secrets;
+            listed
+                .into_iter()
+                .find(|secret| secret.reference == reference)
+                .expect("the saved key is listed")
+        };
+
+        let first = save_settings(&state, saving(None, None, Some("the-first-key")))
+            .await
+            .unwrap();
+        let shared = key_named(&first, "local");
+        let shared_before = stored(&shared).await.updated_at;
+
+        // Alone on its key, a provider's pasted key replaces it in place.
+        let alone = save_settings(&state, saving(Some(&shared), None, Some("the-second-key")))
+            .await
+            .unwrap();
+        assert_eq!(key_named(&alone, "local"), shared);
+        let shared_replaced = stored(&shared).await.updated_at;
+        assert_ne!(shared_replaced, shared_before);
+
+        // Shared with another provider, the key stays as it is for that
+        // one, and the pasted key is stored as the first provider's own.
+        let apart = save_settings(
+            &state,
+            saving(Some(&shared), Some(&shared), Some("the-third-key")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(key_named(&apart, "other"), shared);
+        assert_ne!(key_named(&apart, "local"), shared);
+        assert_eq!(stored(&shared).await.updated_at, shared_replaced);
+        assert_eq!(
+            stored(&key_named(&apart, "local")).await.metadata["provider_id"],
+            "local"
+        );
     }
 
     /// A name given to a model is refused where another model has it, as
