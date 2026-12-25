@@ -834,8 +834,10 @@ while it exists).
 | A continued named child, a message to another conversation, a schedule's continuation, a reply control an agent runs | The session's own narrowed to the limit for that turn or call, and not stored (`held_to`) |
 | A workflow worker | The limit itself, set again at every call |
 
-A helper's session the person has switched keeps their choice
-(`is_the_persons_choice`), and so does what it sets going. A turn that runs
+A helper's session the person has switched keeps their choice against the
+sessions it was started from (`holding`, `work_behind::started_from`), and so
+does what it sets going. Work any other session hands it is still held to
+that session's preset. A turn that runs
 under less than its session's own preset is recorded as
 `permission_preset_held` against the turn, with `session_preset` and
 `preset`. A turn already running keeps the preset it was admitted under.

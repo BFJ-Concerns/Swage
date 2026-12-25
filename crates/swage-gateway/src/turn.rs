@@ -742,10 +742,10 @@ async fn coordinate_turn(
         }
         let work = crate::work_behind::of_workers_run(state, run_id).await?;
         let preset =
-            heap_future::build(|| crate::permission_preset::limit_of(state, &work)).await?;
+            heap_future::build(|| crate::permission_preset::limit_in(state, &session, &work))
+                .await?;
         if let Some(preset) = preset
             && session.permission_preset != Some(preset)
-            && !crate::permission_preset::is_the_persons_choice(state, &session, &work).await?
         {
             session = state
                 .storage

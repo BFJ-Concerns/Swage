@@ -36,7 +36,7 @@ use crate::error::ApiError;
 use crate::plugin::process::{LimitsChangedFor, limits_changed};
 use crate::question::{SessionAnswers, deadline, question_place};
 use crate::state::AppState;
-use crate::work_behind::Behind;
+use crate::work_behind::{Behind, HeldBy};
 
 /// The entity a switch of a session's preset is recorded against. Only the
 /// person's switches are.
@@ -79,15 +79,33 @@ pub(crate) async fn session_preset(
     settle(state.storage.as_ref(), session, config.permission_preset).await
 }
 
-/// The narrowest preset of the sessions that hold `behind`, each as it
-/// stands now, or as it stood when the work was recorded where the session
-/// has been deleted. `None` for the person's own work, which nothing holds.
+/// The narrowest preset of the sessions that hold `behind`. `None` for the
+/// person's own work, which nothing holds.
 pub(crate) async fn limit_of(
     state: &AppState,
     behind: &Behind,
 ) -> Result<Option<PermissionPreset>, GatewayError> {
+    narrowest(state, behind.held_by()).await
+}
+
+/// The narrowest preset that holds the work `behind` where `session` does
+/// it. `None` where the session's own preset is all there is.
+pub(crate) async fn limit_in(
+    state: &AppState,
+    session: &Session,
+    behind: &Behind,
+) -> Result<Option<PermissionPreset>, GatewayError> {
+    narrowest(state, holding(state, session, behind).await?).await
+}
+
+/// The narrowest preset among `holders`, each as it stands now, or as it
+/// stood when the work was recorded where the session has been deleted.
+async fn narrowest(
+    state: &AppState,
+    holders: Vec<HeldBy>,
+) -> Result<Option<PermissionPreset>, GatewayError> {
     let mut limit = None::<PermissionPreset>;
-    for holder in behind.held_by() {
+    for holder in holders {
         let preset = match state.storage.get_session(holder.session).await? {
             Some(session) => Some(session_preset(state, &session).await?),
             None => holder.preset,
@@ -111,49 +129,46 @@ pub(crate) async fn for_session_opened_by(
         .map_or(default, |limit| default.narrower(limit)))
 }
 
-/// The preset `session` does the work `behind` under: its own, or the preset
-/// that work runs under if that is narrower. The session's own stands where
-/// the person chose it ([`is_the_persons_choice`]).
+/// The preset `session` does the work `behind` under: its own, or that of
+/// what holds the work there ([`holding`]) if that is narrower.
 pub(crate) async fn held_to(
     state: &AppState,
     session: &Session,
     own: PermissionPreset,
     behind: &Behind,
 ) -> Result<PermissionPreset, GatewayError> {
-    let held = for_session_opened_by(state, own, behind).await?;
-    if held != own && is_the_persons_choice(state, session, behind).await? {
-        return Ok(own);
-    }
-    Ok(held)
+    Ok(limit_in(state, session, behind)
+        .await?
+        .map_or(own, |limit| own.narrower(limit)))
 }
 
-/// Whether `session` is a helper of the work `behind`, whose preset the
-/// person has switched since that work started it. In a conversation that
-/// is no part of the work, the person's switch says nothing of what another
-/// agent may have done there.
-pub(crate) async fn is_the_persons_choice(
+/// The sessions other than `session` whose presets hold the work `behind`
+/// where `session` does it.
+///
+/// Once the person has switched `session`, their choice stands in place of
+/// the sessions it was started from. It says nothing of any other session:
+/// what an agent elsewhere may do is not widened by handing the work to a
+/// session the person has freed for its own.
+pub(crate) async fn holding(
     state: &AppState,
     session: &Session,
     behind: &Behind,
-) -> Result<bool, GatewayError> {
-    let started_it = |id: &Uuid| {
-        crate::work_behind::opened_in(session).is_some_and(|work| work.sessions.contains(id))
-            || session.origin
-                == swage_storage::SessionOrigin::Delegation {
-                    parent_session_id: *id,
-                }
-    };
-    let helper = matches!(
-        session.origin,
-        swage_storage::SessionOrigin::WorkflowWorker { .. }
-    ) || behind.sessions.iter().any(started_it);
-    if !helper {
-        return Ok(false);
+) -> Result<Vec<HeldBy>, GatewayError> {
+    let mut holders = behind.held_by();
+    holders.retain(|holder| holder.session != session.id);
+    if holders.is_empty() || !switched_by_the_person(state, session.id).await? {
+        return Ok(holders);
     }
+    let started_from = crate::work_behind::started_from(state, session).await?;
+    holders.retain(|holder| !started_from.contains(&holder.session));
+    Ok(holders)
+}
+
+async fn switched_by_the_person(state: &AppState, session_id: Uuid) -> Result<bool, GatewayError> {
     Ok(!state
         .storage
         .list_audit_events_filtered(swage_storage::AuditEventFilter {
-            session_id: Some(session.id),
+            session_id: Some(session_id),
             entity_kind: Some(SWITCHED_KIND.into()),
             event_kind: Some("configuration_change".into()),
             limit: 1,

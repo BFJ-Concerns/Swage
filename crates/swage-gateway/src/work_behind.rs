@@ -181,21 +181,36 @@ async fn holders(state: &AppState, session_id: Uuid) -> Result<Vec<HeldBy>, Gate
         session: session_id,
         preset: Some(crate::permission_preset::session_preset(state, &session).await?),
     }];
-    let running = match session.origin {
-        SessionOrigin::WorkflowWorker { run_id } => of_workers_run(state, run_id).await?,
-        _ => {
-            let held_turn = state.turn_ownership.session(session_id).holder().await;
-            of_running(state, session_id, &[Utc::now()], held_turn).await?
+    let held_turn = state.turn_ownership.session(session_id).holder().await;
+    let mut running = of_running(state, session_id, &[Utc::now()], held_turn).await?;
+    // A worker's calls keep no work of their own: the run's is theirs. A
+    // turn another agent's message started there is held by both.
+    if let SessionOrigin::WorkflowWorker { run_id } = session.origin {
+        running.add(of_workers_run(state, run_id).await?);
+    }
+    holders.extend(crate::permission_preset::holding(state, &session, &running).await?);
+    Ok(holders)
+}
+
+/// The sessions whose work `session` was started in, at every depth.
+pub(crate) async fn started_from(
+    state: &AppState,
+    session: &Session,
+) -> Result<Vec<Uuid>, GatewayError> {
+    let mut sessions = opened_in(session).map_or_else(Vec::new, |work| work.sessions);
+    match session.origin {
+        SessionOrigin::Delegation { parent_session_id } => sessions.push(parent_session_id),
+        SessionOrigin::WorkflowWorker { run_id } => {
+            sessions.extend(of_workers_run(state, run_id).await?.sessions);
         }
-    };
-    if !crate::permission_preset::is_the_persons_choice(state, &session, &running).await? {
-        for holder in running.held_by() {
-            if holder.session != session_id {
-                holders.push(holder);
+        SessionOrigin::ScheduleRun { .. } => {
+            if let Some(work) = of_scheduled_session(state, session.id).await? {
+                sessions.extend(work.sessions);
             }
         }
+        SessionOrigin::Direct | SessionOrigin::MemoryCuration { .. } => {}
     }
-    Ok(holders)
+    Ok(sessions)
 }
 
 /// The work behind a workflow worker's calls: that of the session that

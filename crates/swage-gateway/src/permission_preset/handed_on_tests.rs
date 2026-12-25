@@ -673,3 +673,134 @@ async fn a_limit_outlives_the_conversation_it_came_from() {
     assert_eq!(limit(&as_0_1_0_recorded).await, None);
     assert_eq!(limit(&Behind::NOTHING).await, None, "the person's own");
 }
+
+impl Gateway {
+    /// The conversation of a worker in a workflow run that `dispatching`
+    /// started, or the person where there is none.
+    async fn worker(&self, dispatching: Option<Uuid>) -> Uuid {
+        let run = self
+            .state
+            .storage
+            .create_workflow_run(swage_storage::NewWorkflowRun {
+                dispatching_session_id: dispatching,
+                ..swage_storage::fixtures::new_workflow_run(self.topic)
+            })
+            .await
+            .unwrap();
+        crate::work_behind::keep_as_dispatched(&self.state, &run).await;
+        let worker = self
+            .storage
+            .create_session(NewSession {
+                agent_id: "gateway".into(),
+                origin: swage_storage::SessionOrigin::WorkflowWorker { run_id: run.id },
+                ..swage_storage::fixtures::new_session(self.topic)
+            })
+            .await
+            .unwrap()
+            .id;
+        ThreadStore::create(
+            &*self.storage,
+            NewThread {
+                session_id: worker,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap();
+        self.set(worker, Workspace).await;
+        worker
+    }
+
+    /// What `session` would do the work of `agent` under.
+    async fn held(&self, session: Uuid, agent: Uuid) -> PermissionPreset {
+        let session = read_session(&self.state, session).await.unwrap();
+        let work = crate::work_behind::of_session(&self.state, agent)
+            .await
+            .unwrap();
+        held_to(
+            &self.state,
+            &session,
+            session.permission_preset.unwrap(),
+            &work,
+        )
+        .await
+        .unwrap()
+    }
+}
+
+/// The person's switch of a worker's or a helper's conversation frees it
+/// from what started it, and from no other agent that hands it work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switched_helper_is_still_held_for_another_agents_work() {
+    let on = Gateway::new(acting_turns(2)).await;
+    let starter = on.conversation(Workspace).await;
+    let stranger = on.conversation(ReadOnly).await;
+    for dispatching in [Some(starter), None] {
+        let worker = on.worker(dispatching).await;
+        on.person_switches(worker, Unrestricted).await;
+        on.sends(agent_in(stranger), worker).await;
+        on.finishes(worker, 1).await;
+        assert_eq!(on.acted_in(worker), 0);
+        assert_eq!(on.held(worker, starter).await, {
+            if dispatching.is_some() {
+                Unrestricted
+            } else {
+                Workspace
+            }
+        });
+    }
+}
+
+/// Two helpers of one conversation: the person freed one and tightened the
+/// other, which gains nothing by handing work to the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switched_helper_is_still_held_for_its_siblings_work() {
+    let on = Gateway::new(acting_turns(2)).await;
+    let starter = on.conversation(Workspace).await;
+    let turn = on.turn_runs(starter).await;
+    on.delegates(turn, "helper", None).await;
+    on.delegates(turn, "deeper", None).await;
+    let freed = on.only_session_of("helper").await;
+    let tightened = on.only_session_of("deeper").await;
+    on.person_switches(freed, Unrestricted).await;
+    assert_eq!(on.held(freed, starter).await, Unrestricted);
+    assert_eq!(on.held(freed, tightened).await, Workspace);
+    on.person_switches(tightened, ReadOnly).await;
+    assert_eq!(on.held(freed, tightened).await, ReadOnly);
+}
+
+/// What a worker starts while it does another agent's work is held to that
+/// agent, whoever started the worker's run and whether or not the person has
+/// switched the worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_hands_on_the_limit_of_the_turn_it_is_running() {
+    let on = Gateway::new(acting_turns(4)).await;
+    let starter = on.conversation(Workspace).await;
+    let stranger = on.conversation(ReadOnly).await;
+    let work = crate::work_behind::of_session(&on.state, stranger)
+        .await
+        .unwrap();
+    for dispatching in [None, Some(starter)] {
+        for switched in [false, true] {
+            let worker = on.worker(dispatching).await;
+            if switched {
+                on.person_switches(worker, Unrestricted).await;
+            }
+            let turn = on.turn_runs(worker).await;
+            crate::work_behind::keep(
+                &on.state,
+                Some(worker),
+                crate::work_behind::TURN,
+                turn,
+                &work,
+            )
+            .await
+            .unwrap();
+            on.delegates(turn, "helper", None).await;
+            let helper = on.only_session_of("helper").await;
+            assert_eq!(on.acted_in(helper), 0, "{dispatching:?} {switched}");
+            assert_eq!(on.stored(helper).await, Some(ReadOnly));
+            on.storage.delete_session(helper).await.unwrap();
+        }
+    }
+}
