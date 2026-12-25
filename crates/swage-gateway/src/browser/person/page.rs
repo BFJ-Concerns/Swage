@@ -525,7 +525,7 @@ impl PersonPage {
                 self.key(&page, &key, Modifiers::new(shift, control, alt, meta))
                     .await?;
             }
-            BrowserPageInput::Text { text } => self.type_text(&page, &text).await,
+            BrowserPageInput::Text { text } => self.type_text(&page, &text).await?,
             BrowserPageInput::Press { reference } => {
                 self.use_part(&page, &reference, Act::Press).await?;
             }
@@ -626,8 +626,7 @@ impl PersonPage {
         modifiers: Modifiers,
     ) -> Result<(), PersonPageError> {
         if name.chars().count() == 1 && !modifiers.command() {
-            self.type_text(page, name).await;
-            return Ok(());
+            return self.type_text(page, name).await;
         }
         let key = typing::key(name).ok_or_else(|| {
             PersonPageError::Refused("That key can't be sent to the page.".into())
@@ -645,11 +644,20 @@ impl PersonPage {
         Ok(())
     }
 
-    async fn type_text(&self, page: &Page, text: &str) {
+    /// Type `text` where the page's cursor is. An error is one of the page
+    /// not having taken all of it.
+    async fn type_text(&self, page: &Page, text: &str) -> Result<(), PersonPageError> {
         let before = self.cursor_field(page).await;
         self.now().typed.add(text, &before);
-        self.answer(page, typing::type_on(page, Typing::of(text)))
-            .await;
+        let taken = tokio::select! {
+            biased;
+            typed = typing::type_on(page, Typing::of(text)) => typed
+                .inspect_err(|error| debug!(%error, "a page did not take what was typed"))
+                .is_ok(),
+            // The page took it, and answered with a message.
+            () = self.dialog_opens(page) => true,
+            () = tokio::time::sleep(ANSWER_WAIT) => false,
+        };
         // The page may have moved the cursor on part-way.
         if before.kind == FieldKind::Open {
             let after = self.cursor_field(page).await;
@@ -657,6 +665,24 @@ impl PersonPage {
                 self.now().typed.add(text, &after);
             }
         }
+        // A window can close on the last character of a code.
+        if taken || self.has_closed(page).await {
+            return Ok(());
+        }
+        Err(PersonPageError::Refused(
+            "The page did not take all of what you typed. Check the page and try again.".into(),
+        ))
+    }
+
+    /// Whether `page` is no longer among those the browser has open.
+    async fn has_closed(&self, page: &Page) -> bool {
+        self.process
+            .browser
+            .read()
+            .await
+            .pages()
+            .await
+            .is_ok_and(|open| open.iter().all(|one| one.target_id() != page.target_id()))
     }
 
     async fn cursor_field(&self, page: &Page) -> CursorField {
@@ -711,8 +737,7 @@ impl PersonPage {
                 ));
             }
             Next::Type if !text.is_empty() => {
-                self.type_text(page, text).await;
-                return Ok(());
+                return self.type_text(page, text).await;
             }
             // Nothing replaces what is selected.
             Next::Type => "Delete",

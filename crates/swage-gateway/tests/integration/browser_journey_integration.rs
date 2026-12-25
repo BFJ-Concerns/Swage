@@ -3404,6 +3404,46 @@ async fn an_agent_reads_what_the_page_itself_goes_on_showing() {
     pages.host.shutdown().await;
 }
 
+/// What a page did not take is told as such, so that it is kept to send again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_is_told_when_a_page_does_not_take_what_they_typed() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let (status, page) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"address": pages.site.url("/busy")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let page = page["id"].as_str().expect("page id").to_owned();
+    let view = view_until(&pages.router, &page, |view| {
+        part(view, "field", "Name").is_some()
+    })
+    .await;
+    let typed = json!({"inputs": fill("Name", "Ada Lovelace")(&view)});
+    let uri = format!("/api/browser-pages/{page}/input");
+    let (status, body) = send_json(&pages.router, &uri, typed.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.to_string().contains("did not take all"), "{body}");
+
+    // Sent again, it takes the place of what did arrive.
+    view_until(&pages.router, &page, |view| {
+        part(view, "field", "Name").is_some()
+    })
+    .await;
+    let (status, body) = send_json(&pages.router, &uri, typed).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    view_until(&pages.router, &page, |view| {
+        part(view, "field", "Name").is_some_and(|field| field["value"] == "Ada Lovelace")
+    })
+    .await;
+    pages.host.shutdown().await;
+}
+
 /// A field is replaced as a whole, so the person is given all of what is in it
 /// to correct, however long.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5467,6 +5507,7 @@ impl SignInSite {
             .route("/repeats", get(repeats_page))
             .route("/swaps-fields", get(swaps_fields_page))
             .route("/long-field", get(long_field_page))
+            .route("/busy", get(busy_page))
             .route("/around-boxes", get(|| around_own_frame("/framed-boxes")))
             .route("/framed-boxes", get(framed_boxes_page))
             .route(
@@ -5741,6 +5782,21 @@ async fn long_field_page() -> Html<&'static str> {
         letter.addEventListener("input", () => {
             told.textContent = `${letter.value.length} long, from ${letter.value.slice(0, 8)} to ${letter.value.slice(-9)}`;
         });
+        </script>"#,
+    )
+}
+
+/// Takes no more typing for a while after the first character.
+async fn busy_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Busy</title>
+        <label>Name <input id="name"></label>
+        <script>
+        addEventListener("input", () => {
+            const until = Date.now() + 7000;
+            while (Date.now() < until);
+        }, { once: true });
         </script>"#,
     )
 }
