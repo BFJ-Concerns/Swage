@@ -118,10 +118,11 @@ pub trait ToolExecutionStrategy: Send + Sync {
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError>;
 
-    /// Take note that a summary is about to take the place of the
-    /// conversation the turn's model reads, results of earlier calls
-    /// included.
-    fn conversation_summarised(&self) {}
+    /// Take note that the conversation the turn's model reads, results of
+    /// earlier calls included, has been cut or summarised to `messages`.
+    fn conversation_compacted(&self, messages: &[swage_core::ChatMessage]) {
+        let _ = messages;
+    }
 
     /// Take in the images the call hook's after-dispatch step added to a
     /// result (`crate::result_images`), with the same file access as the call.
@@ -512,11 +513,11 @@ impl ToolDispatcher {
         self
     }
 
-    /// Tell the tools that a summary takes the place of the conversation the
-    /// turn's model reads, before the model can call one of them again.
-    pub fn conversation_summarised(&self) {
+    /// Tell the tools that the conversation the turn's model reads has been
+    /// cut or summarised to `messages`, before the model can call one again.
+    pub fn conversation_compacted(&self, messages: &[swage_core::ChatMessage]) {
         if let Some(strategy) = &self.execution_strategy {
-            strategy.conversation_summarised();
+            strategy.conversation_compacted(messages);
         }
     }
 

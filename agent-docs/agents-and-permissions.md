@@ -1714,9 +1714,14 @@ settles it for ordinary and delegated turns alike.
 - `skill_activate` results since the opening's turn replay whole. While the
   instructions are in what the model is sent
   (`TurnSkillFiles::set_carried`), a further call returns `name`, `directory`
-  and `status`, without `instructions`. A summary made as the turn starts ends
-  that for instructions the conversation held
-  (`ToolExecutionStrategy::conversation_summarised`).
+  and `status`, without `instructions`. That ends for instructions a compacted
+  conversation no longer holds
+  (`ToolExecutionStrategy::conversation_compacted`).
+- The agent's own compaction runs after the opening is settled and leaves it as
+  it was sent. Before the first tier, `StandingChanges::restate` takes every note
+  out of the conversation and tells all that differs from the opening, loaded
+  skills included, in one note on the message every tier keeps. The thread's
+  records are unchanged, so the next turn replays the notes where they were told.
 
 ## Succession compaction
 

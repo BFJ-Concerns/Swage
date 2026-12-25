@@ -197,7 +197,7 @@ mod tests {
         assert_eq!(again["directory"], json!(notes));
         // A summary takes the instructions with the conversation it replaces,
         // and a skill rewritten since is not the one the model has.
-        strategy.conversation_summarised();
+        strategy.conversation_compacted(&[]);
         assert_eq!(load().await.unwrap(), first);
         std::fs::write(
             notes.join("SKILL.md"),

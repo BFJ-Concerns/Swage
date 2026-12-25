@@ -833,6 +833,7 @@ impl GatewayDelegatedContextAssembler {
             messages: output.messages,
             report,
             compaction_summariser,
+            standing_changes: opened.standing_changes,
             model_call_steps,
             required_step_failure: Some(step_failures.stop_reason()),
             observe_end: observe_end.take(),

@@ -107,27 +107,7 @@ impl ActiveSkill {
     /// Where `messages` carry this skill's instructions whole and as they
     /// now stand; `None` where they do not.
     pub fn carried_by(&self, messages: &[ChatMessage]) -> Option<CarriedBy> {
-        let rendered = self.render();
-        if messages.iter().any(|message| {
-            message.role() == Role::System && gives_whole(&message.text_content(), &rendered)
-        }) {
-            return Some(CarriedBy::Opening);
-        }
-        let loaded = self.activation_result();
-        messages
-            .iter()
-            .any(|message| {
-                message.content().iter().any(|part| {
-                    matches!(part, ContentPart::Text { text }
-                        if crate::opening::is_change_note(text) && gives_whole(text, &rendered))
-                }) || message.tool_replay().is_some_and(|replay| {
-                    replay.iter().any(|part| {
-                        matches!(part, ToolReplayPart::ToolResult { content, .. }
-                            if activation_result_in(content).as_ref() == Some(&loaded))
-                    })
-                })
-            })
-            .then_some(CarriedBy::Conversation)
+        carried_by(&self.activation_result(), messages)
     }
 
     fn render(&self) -> String {
@@ -156,6 +136,31 @@ pub fn part_text_in(result: &serde_json::Value) -> Option<String> {
         result["directory"].as_str()?,
         result["instructions"].as_str()?,
     ))
+}
+
+/// Where `messages` carry whole the instructions `loaded` gives, an
+/// [`ActiveSkill::activation_result`]; `None` where they do not.
+pub fn carried_by(loaded: &serde_json::Value, messages: &[ChatMessage]) -> Option<CarriedBy> {
+    let part = part_text_in(loaded)?;
+    if messages.iter().any(|message| {
+        message.role() == Role::System && gives_whole(&message.text_content(), &part)
+    }) {
+        return Some(CarriedBy::Opening);
+    }
+    messages
+        .iter()
+        .any(|message| {
+            message.content().iter().any(|content| {
+                matches!(content, ContentPart::Text { text }
+                    if crate::opening::is_change_note(text) && gives_whole(text, &part))
+            }) || message.tool_replay().is_some_and(|replay| {
+                replay.iter().any(|replayed| {
+                    matches!(replayed, ToolReplayPart::ToolResult { content, .. }
+                        if activation_result_in(content).as_ref() == Some(loaded))
+                })
+            })
+        })
+        .then_some(CarriedBy::Conversation)
 }
 
 /// Whether `text` gives a skill's part as `rendered` has it, and not a longer

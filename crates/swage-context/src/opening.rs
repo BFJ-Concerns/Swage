@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use swage_core::{ChatMessage, Role};
+use swage_core::{ChatMessage, ContentPart, Role};
 
 use crate::briefing::substitute_variables;
 use crate::element::ContextElement;
@@ -348,6 +348,20 @@ pub fn noted(message: ChatMessage, note: &str) -> ChatMessage {
             began,
         ),
         None => message.with_text_part(note),
+    }
+}
+
+/// Tell `note` on `messages[on]`, in place of every note `messages` carry.
+pub fn restated(messages: &mut [ChatMessage], on: usize, note: Option<&str>) {
+    for (index, message) in messages.iter_mut().enumerate() {
+        let told =
+            |part: &ContentPart| matches!(part, ContentPart::Text { text } if is_change_note(text));
+        if message.role() == Role::User && message.content().iter().any(told) {
+            *message = message.clone().without_parts(told);
+        }
+        if let Some(note) = note.filter(|_| index == on) {
+            *message = noted(message.clone(), note);
+        }
     }
 }
 

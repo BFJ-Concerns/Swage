@@ -358,12 +358,12 @@ async fn a_description_speaks_of_another_tool_only_where_it_is_listed() {
             .unwrap()
             .to_owned()
     };
-    let without_echo = |config: &mut swage_config::ResolvedConfig| {
+    let deny = |config: &mut swage_config::ResolvedConfig| {
         config.runtime.tools.permissions.deny = vec!["echo".into()];
     };
 
     let never_had_it = Conversation::new(vec![says("One.")]).await;
-    never_had_it.configure(without_echo);
+    never_had_it.configure(deny);
     never_had_it.turn("First").await;
     assert_eq!(
         description(&never_had_it.requests()[0]),
@@ -372,7 +372,7 @@ async fn a_description_speaks_of_another_tool_only_where_it_is_listed() {
 
     let lost_it = Conversation::new(vec![says("One."), says("Two.")]).await;
     lost_it.turn("First").await;
-    lost_it.configure(without_echo);
+    lost_it.configure(deny);
     lost_it.turn("Second").await;
     let requests = lost_it.requests();
     assert!(description(&requests[0]).ends_with("use `echo`."));
@@ -550,6 +550,62 @@ async fn a_skill_whose_instructions_are_cut_from_the_conversation_is_in_its_new_
     let requests = conversation.requests();
     assert_eq!(opening(&requests[2]), opening(&requests[0]));
     assert!(system_text(&requests[3]).contains("File it under F."));
+}
+
+#[tokio::test]
+async fn what_was_told_still_holds_where_the_runtime_cuts_the_conversation() {
+    let load = |call: &str| {
+        calls(
+            call,
+            "skill_activate",
+            serde_json::json!({"name": "filing"}),
+        )
+    };
+    let conversation = Conversation::new(vec![
+        load("first"),
+        says("One."),
+        says("Two."),
+        load("again"),
+        says("Three."),
+        says("Four."),
+    ])
+    .await;
+    conversation.write_skill("filing", "File it under F.");
+    conversation.turn("First").await;
+    std::fs::write(conversation.root().join("AGENTS.md"), "Answer at length.").unwrap();
+    conversation.turn("Second").await;
+    // The provider writes no summary, so the runtime's own cut is what fits
+    // the conversation to a limit with room for one message beside the
+    // opening.
+    let ahead = opening(&conversation.requests()[0]).1.len();
+    conversation.configure(|config| {
+        config.runtime.context.compaction_threshold = Some(
+            swage_protocol::client::settings::CompactionThresholdConfig::Messages(ahead as u32 + 1),
+        );
+    });
+    conversation.turn("Third").await;
+    conversation.configure(|_| {});
+    conversation.turn("Fourth").await;
+
+    let requests = conversation.requests();
+    let cut = &requests[3];
+    assert_eq!(opening(cut), opening(&requests[0]));
+    assert_eq!(cut.messages.len(), ahead + 1);
+    let said = last_words(cut);
+    assert!(said.contains("Third"));
+    assert!(said.contains("Answer at length."));
+    assert!(said.contains("File it under F."));
+    assert!(
+        !result_of(&requests[4], "again").contains("instructions\""),
+        "the skill came with what was told again"
+    );
+
+    assert_eq!(opening(&requests[5]), opening(&requests[0]));
+    assert_eq!(
+        as_sent(&requests[5].messages[ahead..][4]),
+        as_sent(&requests[2].messages[ahead..][4]),
+        "a later turn reads the change where it was first told"
+    );
 }
 
 #[tokio::test]

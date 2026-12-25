@@ -24,10 +24,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use swage_agent::compaction::StandingChanges;
 use swage_context::element::ContextElement;
 use swage_context::history::HistoryElement;
 use swage_context::opening::{
-    KeptElement, OpeningChange, TOOLS, Told, change_note, changes, noted,
+    KeptElement, OpeningChange, TOOLS, Told, change_note, changes, noted, restated,
 };
 use swage_context::report::{AssemblyOutput, AssemblyReport};
 use swage_context::skills::{SKILLS_ELEMENT, activation_result_in, part_text_in};
@@ -180,11 +181,24 @@ struct RestsOn {
     notes: Vec<String>,
     /// The skills whose instructions are the result of a call.
     skill_results: Vec<OpeningChange>,
+    /// What to tell in place of all of these, should the runtime cut the
+    /// conversation that carries them.
+    standing_note: StandingNote,
     /// Whether an element was told of that the opening did not have, so that
     /// the assembly has had no chance to leave it out.
     told_of_another_element: bool,
     /// Whether what the turn would open with afresh is what it sends.
     as_it_stands: bool,
+}
+
+/// All that differs from the opening a conversation stands on, in the words
+/// that tell of it; `None` where nothing does any more.
+struct StandingNote(Option<String>);
+
+impl StandingChanges for StandingNote {
+    fn restate(&self, messages: &mut [ChatMessage], on: usize) {
+        restated(messages, on, self.0.as_deref());
+    }
 }
 
 /// Each part of `elements` with every registered secret masked, as a record
@@ -254,17 +268,37 @@ impl StandingOpening {
         whole
     }
 
-    /// What the model has been told, the skills loaded in the conversation
-    /// included: their instructions were a call's result.
-    fn known(&self, history: &[ChatMessage]) -> Told {
-        let carried: Vec<KeptElement> = self
-            .sent
-            .elements
+    /// Those of `elements` the opening's assembly did not leave out.
+    fn not_left_out(&self, elements: &[KeptElement]) -> Vec<KeptElement> {
+        elements
             .iter()
             .filter(|element| !self.sent.left_out.contains(&element.name))
             .cloned()
-            .collect();
-        let mut told = Told::by_opening(&carried);
+            .collect()
+    }
+
+    /// All that differs from the opening where the turn says `now` and offers
+    /// `tools`, as one note; whatever the conversation told on the way to it.
+    fn restated(
+        &self,
+        now: &[KeptElement],
+        tools: &BTreeMap<String, (String, serde_json::Value)>,
+    ) -> StandingNote {
+        let opening = Told::by_opening(&self.not_left_out(&self.sent.elements));
+        let mut changed = changes(&opening, &self.not_left_out(now));
+        let withdrawn = self
+            .sent
+            .tools
+            .keys()
+            .filter(|name| !tools.contains_key(*name));
+        changed.extend(withdrawn.map(|name| tool_change(name, false)));
+        StandingNote(change_note(&changed))
+    }
+
+    /// What the model has been told, the skills loaded in the conversation
+    /// included: their instructions were a call's result.
+    fn known(&self, history: &[ChatMessage]) -> Told {
+        let mut told = Told::by_opening(&self.not_left_out(&self.sent.elements));
         for change in &self.told {
             told.change(change.clone());
         }
@@ -328,17 +362,22 @@ async fn tools_as_sent(
         let offered = now.get(name).map(|(_, definition)| definition);
         let was_offered = told.part(TOOLS, name) != Some(None);
         if offered.is_some() != was_offered {
-            changes.push(OpeningChange {
-                element: TOOLS.into(),
-                key: name.clone(),
-                label: name.clone(),
-                text: offered.map(|_| String::new()),
-                earlier: None,
-            });
+            changes.push(tool_change(name, offered.is_some()));
         }
         definitions.extend(offered.or_else(|| held.get(digest)).cloned());
     }
     Ok(Some((definitions, changes)))
+}
+
+/// That the tool `name` can be called again, or no longer.
+fn tool_change(name: &str, offered: bool) -> OpeningChange {
+    OpeningChange {
+        element: TOOLS.into(),
+        key: name.to_owned(),
+        label: name.to_owned(),
+        text: offered.then(String::new),
+        earlier: None,
+    }
 }
 
 /// Each tool the turn offers, by name, with its definition and that one's
@@ -428,11 +467,7 @@ pub(super) async fn settle(
                 let beside = offered_tools(&turn, |name| standing.sent.tools.contains_key(name));
                 match tools_as_sent(state, &standing, &told, &beside).await? {
                     Some((definitions, tool_changes)) => {
-                        let carried_now: Vec<KeptElement> = now
-                            .iter()
-                            .filter(|element| !standing.sent.left_out.contains(&element.name))
-                            .cloned()
-                            .collect();
+                        let carried_now = standing.not_left_out(&now);
                         // A skill loaded in the conversation is told again
                         // only where its call's answer is not what it says.
                         let (skill_results, mut changed): (Vec<_>, Vec<_>) =
@@ -484,6 +519,7 @@ pub(super) async fn settle(
                 conversation[index] = noted(conversation[index].clone(), note);
             }
             let withdrawn = definitions.len() > tools.len();
+            let standing_note = standing.restated(&now, &tools);
             let StandingOpening {
                 opened_by,
                 opened_for,
@@ -503,6 +539,7 @@ pub(super) async fn settle(
                     .chain(note.clone())
                     .collect(),
                 skill_results,
+                standing_note,
                 left_out: sent
                     .elements
                     .iter()
@@ -590,6 +627,9 @@ pub(super) struct SentTurnOpening {
     /// The definitions to send where they are not the offered tools' own.
     pub definitions: Option<Vec<serde_json::Value>>,
     pub account: Option<OpeningAccount>,
+    /// What the runtime restates should it compact the conversation, where
+    /// the turn opens as an earlier one did.
+    pub standing_changes: Option<Arc<dyn StandingChanges>>,
 }
 
 impl SettledOpening {
@@ -672,6 +712,10 @@ impl SettledOpening {
         Ok(SentTurnOpening {
             definitions: self.definitions,
             account: self.account,
+            standing_changes: self
+                .rests_on
+                .filter(|_| !succeeded)
+                .map(|rests_on| Arc::new(rests_on.standing_note) as Arc<dyn StandingChanges>),
         })
     }
 }

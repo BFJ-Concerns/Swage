@@ -2029,6 +2029,7 @@ async fn coordinate_turn(
                 user_message: before_inbound.canonical_content.clone(),
                 assembled_messages,
                 compaction_summariser,
+                standing_changes: opened.standing_changes,
                 model_call_steps,
                 step_failures,
                 agent_config,

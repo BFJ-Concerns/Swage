@@ -555,8 +555,8 @@ impl GatewayExecutionStrategy {
 
 #[async_trait]
 impl ToolExecutionStrategy for GatewayExecutionStrategy {
-    fn conversation_summarised(&self) {
-        self.skill_files.conversation_summarised();
+    fn conversation_compacted(&self, messages: &[swage_core::ChatMessage]) {
+        self.skill_files.conversation_compacted(messages);
     }
 
     /// A call that would hand a secret to a site is asked about as that,

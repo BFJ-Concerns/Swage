@@ -67,13 +67,17 @@ impl TurnSkillFiles {
         None
     }
 
-    /// A summary took the place of the conversation, and of whatever
-    /// instructions stood in it.
-    pub(crate) fn conversation_summarised(&self) {
+    /// The conversation was cut or summarised to `messages`, which may no
+    /// longer hold the instructions that stood in it.
+    pub(crate) fn conversation_compacted(&self, messages: &[ChatMessage]) {
         self.carried
             .write()
             .expect("carried skills lock poisoned")
-            .retain(|_, (_, place)| *place == CarriedBy::Opening);
+            .retain(|_, (result, place)| {
+                let now = swage_context::skills::carried_by(result, messages);
+                *place = now.unwrap_or(*place);
+                now.is_some()
+            });
     }
 
     pub(crate) fn activate(&self, state: &AppState, skill: &SkillDefinition) {
