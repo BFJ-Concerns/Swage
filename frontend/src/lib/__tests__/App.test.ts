@@ -122,6 +122,7 @@ const wsClient = {
 vi.mock("../protocol/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../protocol/client")>()),
   hostSandbox: vi.fn(async () => ({ sandbox_enabled: true })),
+  getSetup: vi.fn(async () => ({ waiting: false, offered_first: "workspace" })),
   getPermissionPreset: vi.fn(async () => ({ status: "current", preset: "workspace" })),
   listReplyControls: vi.fn(async () => ({ controls: [] })),
 }));
@@ -1285,7 +1286,7 @@ describe("ambient channel control path", () => {
     await vi.waitFor(() => {
       expect(window.location.pathname).toBe("/conversations/conv-new");
     });
-    expect(createConversation).toHaveBeenCalledWith(topic.id, choice, null, null);
+    expect(createConversation).toHaveBeenCalledWith(topic.id, choice, null, null, null);
     expect(wsClient.connect).toHaveBeenLastCalledWith("conv-new");
     expect(document.querySelector(surfacesPane)).not.toBeNull();
     expect(document.body.textContent).not.toContain("History of conv-1");
@@ -1350,8 +1351,51 @@ describe("ambient channel control path", () => {
       expect(window.location.pathname).toBe("/conversations/conv-research");
       expect(button("Research", sessionRegion)).toBeDefined();
     });
-    expect(createConversation).toHaveBeenCalledExactlyOnceWith(research.id, null, null, null);
+    expect(createConversation).toHaveBeenCalledExactlyOnceWith(research.id, null, null, null, null);
     expect(wsClient.connect).toHaveBeenLastCalledWith("conv-research");
+  });
+
+  it("starts a session under the topic's permissions until the person picks one, which a change of topic keeps", async () => {
+    const research = { ...topic, id: "topic-research", name: "Research", slug: "research" };
+    vi.mocked(listTopics).mockResolvedValue([topic, research]);
+    vi.mocked(listEffectiveAgentDefinitions).mockImplementation(async (topicId) => [
+      makeAgentDefinition("assistant", "built_in", {
+        is_default: true,
+        session_start: {
+          permission_preset: topicId === research.id ? "takes_what_it_needs" : "workspace",
+          sandbox_enabled: true,
+        },
+      }),
+    ]);
+    await mountAppOnConversation();
+    button("New session", sessionIndex)!.click();
+
+    const draftTopic = () => document.querySelector<HTMLSelectElement>("select#draft-topic")!;
+    const permissions = () => document.querySelector<HTMLSelectElement>(`${sessionRegion} select[aria-label="Permissions"]`)!;
+    await vi.waitFor(() => expect(permissions().value).toBe("workspace"));
+    changeSelection(draftTopic(), research.id);
+    await vi.waitFor(() => expect(permissions().value).toBe("takes_what_it_needs"));
+
+    changeSelection(permissions(), "unrestricted_but_asks");
+    await vi.waitFor(() => expect(permissions().value).toBe("unrestricted_but_asks"));
+    changeSelection(draftTopic(), topic.id);
+    await vi.waitFor(() => expect(draftTopic().value).toBe(topic.id));
+    expect(permissions().value).toBe("unrestricted_but_asks");
+
+    vi.mocked(createConversation).mockResolvedValueOnce({
+      ...detail("conv-picked"),
+      topic_id: topic.id,
+      permission_preset: "unrestricted_but_asks",
+    });
+    await sendDraft();
+    await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-picked"));
+    expect(createConversation).toHaveBeenCalledExactlyOnceWith(
+      topic.id, null, null, null, { preset: "unrestricted_but_asks", confirmed: false },
+    );
+
+    // The next session starts from its topic again.
+    button("New session", sessionIndex)!.click();
+    await vi.waitFor(() => expect(permissions().value).toBe("workspace"));
   });
 
   it("does not install a delayed creation after selecting a session in another topic", async () => {

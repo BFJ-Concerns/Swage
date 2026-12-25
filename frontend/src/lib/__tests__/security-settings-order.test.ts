@@ -30,7 +30,7 @@ function reading(enabled: boolean): SecuritySettingsResponse {
   return {
     available_tools: ["shell"],
     scope: { kind: "install" },
-    effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], sandbox_enabled: enabled, sandbox_network: "open", access_gate: "token", require_approval: [], permission_preset: "workspace", questions_skipped: false },
+    effective: { local_sockets: [], egress_hosts: [], browser_hosts: [], environment_passthrough: [], sandbox_enabled: enabled, sandbox_network: "open", access_gate: "token", require_approval: [], permission_preset: "workspace", questions_skipped: false },
     overrides: enabled ? {} : { sandbox_enabled: false },
     relaxed: [],
   };

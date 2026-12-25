@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount, type ComponentProps } from "svelte";
 
 import ConversationChannel from "../components/ConversationChannel.svelte";
+import { listRememberedAnswers } from "../protocol/client";
+import type { PermissionPreset } from "../protocol/PermissionPreset";
 import { conversationPath } from "../router";
 import type { ConnectionStore } from "../stores/connection";
 import type { ConversationStore } from "../stores/conversations";
@@ -25,6 +27,8 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("../protocol/client")>(),
   getPermissionPreset: async () => ({ status: "current", preset: "workspace" }),
   listReplyControls: async () => ({ controls: [] }),
+  listRememberedAnswers: vi.fn(async () => ({ answers: [] })),
+  hostSandbox: async () => ({ sandbox_enabled: true, allow_degraded_execution: false }),
 }));
 
 beforeEach(() => {
@@ -559,5 +563,81 @@ describe("ConversationChannel session agent identity", () => {
     );
 
     expect(document.querySelector('[aria-label="Session agent"]')?.textContent).toBe(expected);
+  });
+});
+
+describe("ConversationChannel draft permissions", () => {
+  let component: MountedComponent | undefined;
+
+  afterEach(() => {
+    if (component) unmount(component);
+    component = undefined;
+    document.body.replaceChildren();
+  });
+
+  function mountDraft(given: PermissionPreset, options: ChannelOptions = {}) {
+    const onChooseDraftPermissions = vi.fn();
+    const store = makeConversationStore([], null);
+    Object.defineProperty(store, "activeConversation", { get: () => null });
+    component = mountChannel(store, undefined, {
+      agentDefinitions: [makeAgentDefinition("assistant", "built_in", {
+        is_default: true,
+        session_start: { permission_preset: given, sandbox_enabled: true },
+      })],
+      onChooseDraftPermissions,
+      ...options,
+    });
+    return onChooseDraftPermissions;
+  }
+
+  const menu = () => document.querySelector<HTMLSelectElement>('select[aria-label="Permissions"]')!;
+  const confirmation = () => document.querySelector('[role="alertdialog"]');
+  function choose(preset: PermissionPreset): void {
+    menu().value = preset;
+    flushSync(() => menu().dispatchEvent(new Event("change", { bubbles: true })));
+  }
+
+  it("shows what the topic gives, and then what the person chose", () => {
+    mountDraft("takes_what_it_needs");
+    expect(menu().value).toBe("takes_what_it_needs");
+    unmount(component!);
+    mountDraft("takes_what_it_needs", { draftPermissions: { preset: "workspace", confirmed: false } });
+    expect(menu().value).toBe("workspace");
+  });
+
+  it("hands on a way that needs no confirming at once", async () => {
+    const chosen = mountDraft("workspace");
+    choose("unrestricted_but_asks");
+    await vi.waitFor(() => expect(chosen).toHaveBeenCalledExactlyOnceWith({ preset: "unrestricted_but_asks", confirmed: false }));
+    expect(confirmation()).toBeNull();
+  });
+
+  it("confirms no limits before the session takes it", async () => {
+    const chosen = mountDraft("workspace");
+    choose("unrestricted");
+    await vi.waitFor(() => expect(confirmation()).not.toBeNull());
+    expect(chosen).not.toHaveBeenCalled();
+    expect(menu().value).toBe("workspace");
+
+    flushSync(() => buttonWithText("Cancel")!.click());
+    expect(confirmation()).toBeNull();
+    expect(chosen).not.toHaveBeenCalled();
+    // Someone at a keyboard goes on from the menu they chose in.
+    expect(document.activeElement).toBe(menu());
+
+    choose("unrestricted");
+    await vi.waitFor(() => expect(confirmation()).not.toBeNull());
+    flushSync(() => buttonWithText("Start with no limits")!.click());
+    expect(chosen).toHaveBeenCalledExactlyOnceWith({ preset: "unrestricted", confirmed: true });
+  });
+
+  it("does not confirm no limits again once told never to ask, and leaves the gateway to agree", async () => {
+    vi.mocked(listRememberedAnswers).mockResolvedValueOnce({ answers: [{
+      id: "a1", subject: { kind: "unrestricted" }, remembered_for: { scope: "everywhere" }, remembered_at: "2026-01-01T00:00:00Z",
+    }] });
+    const chosen = mountDraft("workspace");
+    choose("unrestricted");
+    await vi.waitFor(() => expect(chosen).toHaveBeenCalledExactlyOnceWith({ preset: "unrestricted", confirmed: false }));
+    expect(confirmation()).toBeNull();
   });
 });
