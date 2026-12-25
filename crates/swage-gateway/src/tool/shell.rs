@@ -109,7 +109,9 @@ impl Tool for ShellTool {
          machine Swage runs on, until your turn ends, and not on \
          another device. A login kept for one website is given to no program: the browser types \
          it from its reference. The fetch asks nobody, so name a login that waits for the \
-         person's yes in `needs`, and they are asked before the command starts.\n\n\
+         person's yes in the `needs` of the command that fetches it, and they are asked before \
+         that command starts. A program the command leaves running may be refused that login \
+         once the command has ended.\n\n\
          `refused` in a result says that Swage, and not the machine, kept something from the \
          command. `lacks` names each thing, with your `standing` towards it, and is empty where \
          the command's own output does not say what it was. Where the standing is `can_take` or \

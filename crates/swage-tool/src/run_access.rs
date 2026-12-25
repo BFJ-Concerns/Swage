@@ -296,8 +296,10 @@ pub const REFUSED: &str = "refused";
 const NEEDS_DESCRIPTION: &str = "What this call uses that you do not have yet, each by its name. \
      Swage settles all of them before anything runs. One you can take is yours once named. One \
      that waits for the person's yes is put to them, and the call waits for the answer. If any is \
-     refused, nothing runs, and `refused` in the error says which and why. What you are given \
-     stays yours until your turn ends.\n\n\
+     refused, nothing runs, and `refused` in the error says which and why. A folder, or a login you \
+     can take, stays yours until your turn ends. A login that waits for the person's yes may be \
+     yours for this call alone, so name it in every call that uses it. The person is asked \
+     again only where you no longer have it.\n\n\
      `folder:PATH` is an existing folder and what is in it, to read and change, and \
      `folder.read:PATH` is the same to read only. `login:NAME` is a stored login that a program in \
      this call fetches. Name only what the call uses, and the narrowest folder that serves. \
