@@ -12,6 +12,7 @@
 //! agent, and the question is answered with the words it was put with:
 //! "allow" or "don't allow".
 
+use chrono::{DateTime, Utc};
 use swage_core::GatewayError;
 use swage_protocol::client::approval::{ApprovalDecision, ApprovalDecisionValue};
 use swage_protocol::client::error::ErrorCode;
@@ -29,7 +30,7 @@ pub(crate) struct Said {
     /// Whom the yes is for, where the person said.
     scope: Option<AnswerScope>,
     /// Whether it could as well be said to the agent.
-    bare: bool,
+    pub(super) bare: bool,
     /// Whether it speaks of a change that was made, and so answers only a
     /// question whether to keep one.
     of_a_change: bool,
@@ -246,7 +247,7 @@ pub(crate) struct Answered {
 
 /// An answer the person gave in words, and the open question that takes it.
 pub(crate) struct Answer {
-    question: ApprovalRequest,
+    pub(super) question: ApprovalRequest,
     decision: ApprovalDecision,
 }
 
@@ -317,8 +318,14 @@ pub(crate) async fn answer_to(
     open: Vec<ApprovalRequest>,
 ) -> Result<Option<Answer>, GatewayError> {
     for question in open {
-        if said.bare && the_agent_has_asked_since(state, &question).await? {
-            continue;
+        if said.bare
+            && let QuestionOwner::Session(session_id) = question.owner
+        {
+            let thread = super::waiting::thread_of(state, session_id, &question).await?;
+            let agent_asked = when_the_agent_asked(state, thread.id).await?;
+            if agent_asked.is_some_and(|at| at > question.created_at) {
+                continue;
+            }
         }
         if let Some(decision) = said.to(&question) {
             return Ok(Some(Answer { question, decision }));
@@ -327,33 +334,26 @@ pub(crate) async fn answer_to(
     Ok(None)
 }
 
-/// Whether the agent's latest reply in the question's conversation came
-/// after it and ends by asking something of its own.
-async fn the_agent_has_asked_since(
+/// When the agent asked something of its own in `thread_id`, where its latest
+/// reply there ends by doing so. A bare "yes" to a question put before then
+/// is the agent's.
+pub(super) async fn when_the_agent_asked(
     state: &AppState,
-    question: &ApprovalRequest,
-) -> Result<bool, GatewayError> {
-    let QuestionOwner::Session(session_id) = question.owner else {
-        return Ok(false);
-    };
-    let thread = super::waiting::thread_of(state, session_id, question).await?;
-    Ok(state
-        .storage
-        .list_messages_by_thread(thread.id)
-        .await?
-        .iter()
-        .rev()
-        .find(|message| {
-            message.role == swage_core::Role::Assistant && !message.content.trim().is_empty()
+    thread_id: Uuid,
+) -> Result<Option<DateTime<Utc>>, GatewayError> {
+    let messages = state.storage.list_messages_by_thread(thread_id).await?;
+    let latest = messages.iter().rev().find(|message| {
+        message.role == swage_core::Role::Assistant && !message.content.trim().is_empty()
+    });
+    Ok(latest
+        .filter(|reply| {
+            reply
+                .content
+                .trim_end()
+                .trim_end_matches(['*', '_', ')', '"', '”'])
+                .ends_with('?')
         })
-        .is_some_and(|reply| {
-            reply.created_at > question.created_at
-                && reply
-                    .content
-                    .trim_end()
-                    .trim_end_matches(['*', '_', ')', '"', '”'])
-                    .ends_with('?')
-        }))
+        .map(|reply| reply.created_at))
 }
 
 #[cfg(test)]

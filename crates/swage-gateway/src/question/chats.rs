@@ -162,7 +162,8 @@ pub(crate) fn reaches(scope: AnswerScope) -> &'static str {
 
 /// Read a chat's message, which would go to `session_id`, as the answer to a
 /// question put in that chat. The conversation's own questions come before
-/// those of work that is nobody's conversation.
+/// those of work that is nobody's conversation, and a bare "yes" answers none
+/// of either that was put before its agent asked something itself.
 pub(crate) async fn answer(
     state: &AppState,
     chat: &ChannelOrigin,
@@ -188,6 +189,14 @@ pub(crate) async fn answer(
     let mut elsewhere = super::deadline::pending_questions(state, elsewhere)
         .await
         .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
+    if said.bare && !elsewhere.is_empty() {
+        let storage = state.storage.as_ref();
+        let thread =
+            crate::thread_selection::resolve_thread_for_session(storage, session_id, None).await?;
+        if let Some(asked) = in_words::when_the_agent_asked(state, thread.id).await? {
+            elsewhere.retain(|question| question.created_at >= asked);
+        }
+    }
     elsewhere.sort_by_key(|question| question.created_at);
     in_words::answer_to(state, said, elsewhere).await
 }

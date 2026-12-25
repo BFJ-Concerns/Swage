@@ -1,7 +1,7 @@
 use serde_json::json;
 use swage_protocol::client::question::QuestionSubject;
 use swage_protocol::client::resource::{Resource, ResourceItem};
-use swage_storage::store::{ChannelLinkStore, TopicStore};
+use swage_storage::store::{ChannelLinkStore, SessionStore, TopicStore};
 use swage_storage::{NewApprovalRequest, NewChannelLink};
 
 use super::*;
@@ -26,15 +26,19 @@ async fn linked(gateway: &Fixture, chat: &str, session_id: Option<Uuid>) -> Chan
 }
 
 async fn put(gateway: &Fixture) -> ApprovalRequest {
+    put_for(gateway, gateway.session_id).await
+}
+
+async fn put_for(gateway: &Fixture, session_id: Uuid) -> ApprovalRequest {
     let subject = QuestionSubject::for_resource(&Resource::here(ResourceItem::Administrator));
-    let place = crate::question::question_place(&gateway.state, gateway.session_id)
+    let place = crate::question::question_place(&gateway.state, session_id)
         .await
         .unwrap();
     let question = gateway
         .state
         .storage
         .create_approval(NewApprovalRequest {
-            owner: QuestionOwner::Session(gateway.session_id),
+            owner: QuestionOwner::Session(session_id),
             agent_id: gateway.agent_id.clone(),
             offered: subject.offered_scopes(&place),
             subject,
@@ -160,4 +164,72 @@ async fn a_question_goes_to_the_conversations_own_chat_and_is_answered_there() {
     assert!(answered.allowed);
     assert_eq!(answered.scope, AnswerScope::Everywhere);
     assert!(taken(&answered).starts_with("Allowed, everywhere"));
+}
+
+/// A schedule's question is put in every linked chat, so a reply that is the
+/// agent's in the conversation the chat talks to is not taken for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_yes_to_the_chats_own_agent_allows_no_schedule_anything() {
+    let gateway = started().await;
+    let general = gateway.storage.general_scope().await.unwrap();
+    let runs = gateway
+        .storage
+        .create_session(swage_storage::NewSession {
+            origin: swage_storage::SessionOrigin::ScheduleRun {
+                schedule_id: Uuid::new_v4(),
+            },
+            ..swage_storage::fixtures::new_session(general.id)
+        })
+        .await
+        .unwrap();
+    swage_storage::ThreadStore::create(
+        gateway.storage.as_ref(),
+        swage_storage::model::NewThread {
+            session_id: runs.id,
+            agent_id: runs.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let own = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let schedules = put_for(&gateway, runs.id).await;
+    let bare = async || {
+        answer(&gateway.state, &own, gateway.session_id, "yes")
+            .await
+            .unwrap()
+            .map(|given| given.question.id)
+    };
+    assert_eq!(bare().await, Some(schedules.id), "nothing else was asked");
+
+    let thread = crate::thread_selection::resolve_thread_for_session(
+        gateway.state.storage.as_ref(),
+        gateway.session_id,
+        None,
+    )
+    .await
+    .unwrap();
+    gateway
+        .state
+        .storage
+        .append_message(swage_storage::fixtures::append_message(
+            thread.id,
+            swage_core::Role::Assistant,
+            "The report is ready. Shall I continue?",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bare().await, None, "the agent asked since");
+    let own_question = put(&gateway).await;
+    assert_eq!(
+        bare().await,
+        Some(own_question.id),
+        "put after the agent asked"
+    );
+    gateway.say("don't allow").await;
+    assert_eq!(bare().await, None);
+    let named = answer(&gateway.state, &own, gateway.session_id, "allow")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(named.question.id, schedules.id, "said in its own words");
 }
