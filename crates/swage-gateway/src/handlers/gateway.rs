@@ -36,8 +36,8 @@ pub async fn workflow_capabilities(
 
 pub async fn restart_status(
     State(state): State<AppState>,
-) -> Json<crate::settings::RestartStatusResponse> {
-    Json(crate::settings::restart_status(&state))
+) -> Result<Json<crate::settings::RestartStatusResponse>, ApiError> {
+    Ok(Json(crate::settings::restart_status(&state).await?))
 }
 
 pub async fn restart_gateway(

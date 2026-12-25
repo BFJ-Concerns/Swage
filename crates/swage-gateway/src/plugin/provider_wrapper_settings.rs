@@ -4,8 +4,8 @@
 //! The list is `provider-calls.toml` in the data root
 //! ([`swage_config::ProviderCallPlacement`]). The gateway takes it up only
 //! as it starts, so a save leaves every call passing the wrappers in force
-//! ([`super::provider_wrapper`]) and marks the gateway as awaiting a restart
-//! while the two differ. A save is recorded as the configuration change it
+//! ([`super::provider_wrapper`]), and the gateway awaits a restart while the
+//! two differ, whether a save or an edit to the file made them. A save is recorded as the configuration change it
 //! is, by whoever made it.
 //!
 //! A wrapper that cannot be met stops every provider call, so one is refused
@@ -29,8 +29,22 @@ pub async fn read(state: &AppState) -> Result<ProviderWrapperSettings, ApiError>
     Ok(settings(state, load(state).await?))
 }
 
+/// Whether the saved list differs from the one in force, which a restart
+/// settles. A list no start could read is none it would take up.
+pub async fn restart_required(state: &AppState) -> Result<bool, ApiError> {
+    Ok(awaits_restart(state, &load(state).await?))
+}
+
+fn awaits_restart(state: &AppState, saved: &Result<ProviderCallPlacement, String>) -> bool {
+    saved
+        .as_ref()
+        .is_ok_and(|saved| saved.wrappers != in_force(state))
+}
+
 /// Replace the saved list with `request`'s, to be taken up at the next
-/// start, and record the change.
+/// start, and record the change. Refused where the request says which list
+/// it was made from and another has been saved since: it would undo that
+/// change without its author knowing.
 pub async fn save(
     state: &AppState,
     request: SaveProviderWrappersRequest,
@@ -38,15 +52,7 @@ pub async fn save(
 ) -> Result<ProviderWrapperSettings, ApiError> {
     let _config_update = state.config_updates.lock().await;
     let placement = ProviderCallPlacement {
-        wrappers: request
-            .wrappers
-            .into_iter()
-            .map(|chosen| PlacedWrapper {
-                plugin: chosen.plugin,
-                wrapper: chosen.wrapper,
-                revision: chosen.revision,
-            })
-            .collect(),
+        wrappers: placed(request.wrappers),
     };
     placement
         .check_each_placed_once()
@@ -56,6 +62,14 @@ pub async fn save(
         .as_ref()
         .map(|prior| prior.wrappers.as_slice())
         .unwrap_or_default();
+    if let Some(replaces) = request.replaces
+        && placed(replaces) != kept
+    {
+        return Err(ApiError::new(
+            swage_protocol::client::error::ErrorCode::Conflict,
+            "Nothing was saved: the saved list has changed since it was read here. Check it as it is now, then make your change again.",
+        ));
+    }
     if let Some(problem) = placement
         .wrappers
         .iter()
@@ -84,9 +98,22 @@ pub async fn save(
             },
         )
         .await?;
+        let _ = state
+            .broadcast
+            .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
     }
-    state.set_restart_required(placement.wrappers != in_force(state));
     Ok(settings(state, Ok(placement)))
+}
+
+fn placed(chosen: Vec<ProviderWrapperChoice>) -> Vec<PlacedWrapper> {
+    chosen
+        .into_iter()
+        .map(|chosen| PlacedWrapper {
+            plugin: chosen.plugin,
+            wrapper: chosen.wrapper,
+            revision: chosen.revision,
+        })
+        .collect()
 }
 
 fn snapshot(placement: &ProviderCallPlacement) -> serde_json::Value {
@@ -124,6 +151,7 @@ fn settings(
     state: &AppState,
     saved: Result<ProviderCallPlacement, String>,
 ) -> ProviderWrapperSettings {
+    let restart_required = awaits_restart(state, &saved);
     let (saved, problem) = match saved {
         Ok(placement) => (placement.wrappers, None),
         Err(problem) => (Vec::new(), Some(problem)),
@@ -132,7 +160,7 @@ fn settings(
         file: ProviderCallPlacement::path(&state.config_root)
             .display()
             .to_string(),
-        restart_required: problem.is_none() && saved != in_force(state),
+        restart_required,
         saved: saved
             .iter()
             .map(|placed| described(state, placed))

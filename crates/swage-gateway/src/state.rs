@@ -506,10 +506,7 @@ pub struct GatewayState {
     /// so this catalogue is intentionally process-local until the product has
     /// an explicit encrypted archive retention model.
     pub recovery_exports: Arc<AsyncMutex<Vec<RecoveryExportSnapshot>>>,
-    /// Whether something saved waits for the gateway to start again: the
-    /// wrappers around its provider calls, which it reads only then.
-    restart_required: Arc<AtomicBool>,
-    /// The program a restart runs, where this process is a gateway that can
+    /// What a restart goes by, where this process is a gateway that can
     /// start itself again ([`crate::self_restart`]).
     pub(crate) fresh_start: Option<Arc<crate::startup::FreshStart>>,
     /// Whether the stop under way is to be followed by a fresh start.
@@ -760,7 +757,6 @@ impl AppState {
             secret_manager: Arc::new(SecretManager::new(storage.clone())),
             telegram: None,
             recovery_exports: Arc::new(AsyncMutex::new(Vec::new())),
-            restart_required: Arc::new(AtomicBool::new(false)),
             fresh_start: None,
             restart_asked: Arc::new(AtomicBool::new(false)),
             access_gate: Arc::new(crate::access_gate::AccessGate::open()),
@@ -821,13 +817,10 @@ impl AppState {
             .is_ok()
     }
 
-    /// Say whether anything saved waits for the gateway to start again.
-    pub(crate) fn set_restart_required(&self, required: bool) {
-        self.restart_required.store(required, Ordering::SeqCst);
-    }
-
-    pub fn restart_required(&self) -> bool {
-        self.restart_required.load(Ordering::SeqCst)
+    /// Whether anything saved waits for the gateway to start again: the
+    /// wrappers around its provider calls, which it reads only then.
+    pub async fn restart_required(&self) -> Result<bool, crate::error::ApiError> {
+        crate::plugin::provider_wrapper_settings::restart_required(self).await
     }
 
     /// Whether this gateway can start itself again.
