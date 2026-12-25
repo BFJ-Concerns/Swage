@@ -360,7 +360,7 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
         .expect("list nested tool calls");
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].tool, "file_write");
-    assert_eq!(calls[0].status.as_deref(), Some("error"));
+    assert_eq!(calls[0].status.as_deref(), Some("refused"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

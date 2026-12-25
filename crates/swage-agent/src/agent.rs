@@ -3466,12 +3466,35 @@ fn tool_dispatch_result(
             let mut result: ToolDispatchResult = (
                 format_tool_error_for_model(&error),
                 true,
-                "error".to_string(),
+                failed_status(&error).to_string(),
             )
                 .into();
             result.execution = error.execution();
             Ok(result)
         }
+    }
+}
+
+/// The status of a call that failed with `error`. One refused for what it
+/// lacked reads as a call refused by its own question does.
+fn failed_status(error: &swage_core::ToolError) -> &'static str {
+    use swage_protocol::client::resource::RefusedBecause;
+
+    let swage_core::ToolError::ResourceRefused { refusal, .. } = error else {
+        return "error";
+    };
+    let because = |reason| {
+        refusal
+            .lacks
+            .iter()
+            .any(|lacked| lacked.because == Some(reason))
+    };
+    if because(RefusedBecause::Declined) {
+        "rejected"
+    } else if because(RefusedBecause::Unanswered) {
+        "expired"
+    } else {
+        "refused"
     }
 }
 

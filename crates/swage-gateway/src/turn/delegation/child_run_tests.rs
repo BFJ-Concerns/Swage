@@ -796,7 +796,7 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         .expect("list delegated tool calls");
     assert_eq!(child_tool_calls.len(), 1);
     assert_eq!(child_tool_calls[0].tool, "shell");
-    assert_eq!(child_tool_calls[0].status.as_deref(), Some("error"));
+    assert_eq!(child_tool_calls[0].status.as_deref(), Some("refused"));
     assert!(
         child_tool_calls[0]
             .result

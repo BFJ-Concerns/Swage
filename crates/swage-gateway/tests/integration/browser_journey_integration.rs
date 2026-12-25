@@ -614,10 +614,8 @@ async fn a_page_going_on_to_another_site_waits_for_its_decision() {
     assert_eq!(fixture.landed(), 0, "no request reached the site");
     drop(hold);
 
-    // A form's submission is held the same way when a click starts it. An
-    // allowed site still meets the address checks, which refuse a loopback
-    // host that is not configured, so nothing lands here either.
-    let (asker, asked) = answer_sites(Ok(()));
+    // A form's submission is held the same way when a click starts it.
+    let (asker, asked) = answer_sites(Err("refused here".into()));
     let _hold = host.hold_sites("cross-site", asker, true, unrestricted());
     let form = host
         .turn("cross-site")
@@ -629,13 +627,13 @@ async fn a_page_going_on_to_another_site_waits_for_its_decision() {
         .turn("cross-site")
         .click(&send)
         .await
-        .expect_err("a blocked submission fails the click");
+        .expect_err("a refused submission fails the click");
     assert_eq!(
         asked.lock().unwrap().len(),
         1,
         "the submission was asked about"
     );
-    assert!(error.to_string().contains("localhost"), "{error}");
+    assert!(error.to_string().contains("refused here"), "{error}");
     assert_eq!(fixture.landed(), 0);
 
     // A submission into a child frame meets the same checks while the
@@ -667,11 +665,9 @@ async fn a_page_going_on_to_another_site_waits_for_its_decision() {
     host.shutdown().await;
 
     // A request let go on is the page's own: a form's POST arrives with its
-    // body.
+    // body, and a site on this machine needs no more than that decision.
     let temp = TempDir::new().expect("temporary browser root");
-    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
-    config.allow_hosts.push("localhost".into());
-    let host = FixtureBrowser::new(config);
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
     let (asker, _) = answer_sites(Ok(()));
     let _hold = host.hold_sites("cross-site", asker, true, unrestricted());
     let form = host
@@ -1794,12 +1790,6 @@ async fn browser_survives_settings_save_and_grant_update() {
             })
             .collect()
     }
-    let (status, initially_blocked, _) = navigate(&state, session_id, fixture.url("/whoami")).await;
-    assert_eq!(status, "error", "{initially_blocked}");
-    assert!(
-        initially_blocked.to_string().contains("Blocked private"),
-        "{initially_blocked}"
-    );
     let mut tools = serde_json::to_value(&state.active_config().runtime.tools).unwrap();
     tools.as_object_mut().unwrap().remove("require_approval");
     tools["browser"]["allow_hosts"] = json!([fixture.host()]);
@@ -1826,8 +1816,9 @@ async fn browser_survives_settings_save_and_grant_update() {
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert!(!response.restart_required);
 
-    let (status, initial, _) = navigate(&state, session_id, fixture.url("/set-cookie")).await;
+    let (status, initial, asked) = navigate(&state, session_id, fixture.url("/set-cookie")).await;
     assert_eq!(status, "success", "{initial}");
+    assert_eq!(asked, None, "a listed site is opened with nobody asked");
     let pids = profile_pids(temp.path());
     struct ProfileOwnerCleanup<'a>(&'a Path);
     impl Drop for ProfileOwnerCleanup<'_> {
@@ -1872,24 +1863,22 @@ async fn browser_survives_settings_save_and_grant_update() {
     let mut tools = serde_json::to_value(&state.active_config().runtime.tools).unwrap();
     tools.as_object_mut().unwrap().remove("require_approval");
     tools["allow"] = json!(["browser_snapshot"]);
-    tools["deny"] = json!([]);
+    tools["deny"] = json!(["browser_navigate"]);
     tools["bundles"] = json!({});
     request.runtime.tools = Some(serde_json::from_value(tools).unwrap());
     swage_gateway::settings::save_settings(&state, request.clone())
         .await
         .expect("remove navigation grant");
     let (status, denied, _) = navigate(&state, session_id, fixture.url("/whoami")).await;
-    assert_eq!(status, "error", "{denied}");
-    assert!(denied.to_string().contains("not permitted"), "{denied}");
+    assert_eq!(status, "refused", "{denied}");
+    assert!(
+        denied.to_string().contains("tool:browser_navigate"),
+        "{denied}"
+    );
 
-    request
-        .runtime
-        .tools
-        .as_mut()
-        .unwrap()
-        .permissions
-        .allow
-        .push("browser_navigate".into());
+    let permissions = &mut request.runtime.tools.as_mut().unwrap().permissions;
+    permissions.deny.clear();
+    permissions.allow.push("browser_navigate".into());
     swage_gateway::settings::save_settings(&state, request.clone())
         .await
         .expect("restore navigation grant");
