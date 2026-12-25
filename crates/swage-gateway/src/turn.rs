@@ -1768,6 +1768,7 @@ async fn coordinate_turn(
     let operator_guidance = operator_guidance_rules(Some(swage_root), &workspace_policy);
     let hierarchy = configuration_hierarchy(swage_root, &scope, Some(&session.agent_id));
 
+    let lent = opening::lent(&workspace_policy, reference_materials.as_ref());
     let elements = build_assembly_elements(
         &config.instructions,
         &config.instruction_sources,
@@ -1787,11 +1788,13 @@ async fn coordinate_turn(
     let settled = opening::settle(
         state,
         opening::OpeningTurn {
+            thread_id,
             turn_id: prepared_turn_id,
             policy: context_choices.opening,
             config: &config,
             variables: &session_variables,
             dispatcher: Some(&dispatcher_build.dispatcher),
+            lent,
         },
         standing_opening,
         elements,

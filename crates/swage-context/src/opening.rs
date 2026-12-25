@@ -381,11 +381,15 @@ pub fn noted(message: ChatMessage, note: &str) -> ChatMessage {
     }
 }
 
-/// Tell `note` on `messages[on]`, in place of every note `messages` carry.
-pub fn restated(messages: &mut [ChatMessage], on: usize, note: Option<&str>) {
+/// Tell `note` on `messages[on]`, in place of the notes in `told` wherever
+/// `messages` carry them. A person's own words that read as a note does are
+/// theirs, and stay.
+pub fn restated(messages: &mut [ChatMessage], on: usize, told: &[String], note: Option<&str>) {
     for (index, message) in messages.iter_mut().enumerate() {
-        let told =
-            |part: &ContentPart| matches!(part, ContentPart::Text { text } if is_change_note(text));
+        let told = |part: &ContentPart| {
+            matches!(part, ContentPart::Text { text }
+                if told.iter().any(|note| note.trim() == text.trim()))
+        };
         if message.role() == Role::User && message.content().iter().any(told) {
             *message = message.clone().without_parts(told);
         }
@@ -479,6 +483,26 @@ mod tests {
             Some("# Guidance\n\nUse tabs.".into())
         );
         assert_eq!(placed(heading, &[heading]), Some("# Guidance".into()));
+    }
+
+    #[test]
+    fn a_persons_words_that_open_as_a_note_does_are_kept() {
+        let note = change_note(&[OpeningChange {
+            element: "skills".into(),
+            key: "filing".into(),
+            label: "The skill filing".into(),
+            text: None,
+            earlier: None,
+        }])
+        .unwrap();
+        let pasted = format!("{CHANGED}\n\nWhat does this mean?");
+        let mut messages = [
+            noted(ChatMessage::new(Role::User, "Hello"), &note),
+            ChatMessage::new(Role::User, pasted.as_str()),
+        ];
+        restated(&mut messages, 1, &[note], None);
+        assert_eq!(messages[0].text_content(), "Hello");
+        assert_eq!(messages[1].text_content(), pasted);
     }
 
     #[test]

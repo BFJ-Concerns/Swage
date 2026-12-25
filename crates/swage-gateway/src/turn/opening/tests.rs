@@ -5,7 +5,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use swage_core::{ChatMessage, CompletionRequest, FinishReason, Role, StreamChunk, ToolReplayPart};
-use swage_storage::store::{ThreadStore, TurnStore};
+use swage_storage::store::{
+    MaterialStore, SkillActivationStore, ThreadStore, TopicStore, TurnStore,
+    WorkspaceAttachmentStore,
+};
+use swage_storage::{AttachmentScopeKind, MaterialSourceKind, NewMaterial, NewWorkspaceAttachment};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
@@ -155,6 +159,68 @@ impl Conversation {
         .unwrap();
     }
 
+    async fn store_secret(&self, value: &str) {
+        self.state
+            .secret_manager
+            .create_secret(crate::secret::CreateSecretRequest {
+                name: "Release token".into(),
+                material_kind: "plugin_secret".into(),
+                owner_kind: "service".into(),
+                backend_kind: "managed".into(),
+                scope_kind: "plugin".into(),
+                scope_id: Some("release".into()),
+                metadata: None,
+                value: Some(value.into()),
+                external_reference: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Attach a folder to the conversation's topic as one the person trusts,
+    /// with `guidance` as its `AGENTS.md`.
+    async fn attach_folder(&self, guidance: &str) -> (tempfile::TempDir, Uuid) {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("AGENTS.md"), guidance).unwrap();
+        let topic = TopicStore::general_scope(&*self.storage).await.unwrap();
+        let attachment = self
+            .storage
+            .create_workspace_attachment(NewWorkspaceAttachment {
+                topic_id: topic.id,
+                label: "Project".into(),
+                path: folder
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                permissions: vec!["read".into(), "write".into()],
+                is_trusted: true,
+            })
+            .await
+            .unwrap();
+        (folder, attachment.id)
+    }
+
+    async fn attach_reference(&self, title: &str, text: &str) -> Uuid {
+        self.storage
+            .create_material(NewMaterial {
+                id: Uuid::new_v4(),
+                scope_kind: AttachmentScopeKind::Session,
+                session_id: Some(self.session_id),
+                topic_id: None,
+                source_kind: MaterialSourceKind::Manual,
+                source_attachment_id: None,
+                title: title.into(),
+                relative_path: format!("{title}.md"),
+                mime_type: "text/markdown".into(),
+                content_text: text.into(),
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
     async fn turn(&self, words: &str) {
         process_turn(
             &self.state,
@@ -227,6 +293,13 @@ fn goes_on_from(later: &CompletionRequest, earlier: &CompletionRequest) -> bool 
             .iter()
             .zip(&earlier.messages)
             .all(|(later, earlier)| as_sent(later) == as_sent(earlier))
+}
+
+/// Whether a model is given `text` anywhere in `request`.
+fn holds(request: &CompletionRequest, text: &str) -> bool {
+    serde_json::to_string(&(&request.messages, &request.tool_definitions))
+        .unwrap()
+        .contains(text)
 }
 
 fn last_words(request: &CompletionRequest) -> String {
@@ -739,4 +812,397 @@ async fn a_conversation_set_to_build_its_opening_each_turn_does() {
     assert!(system_text(&requests[1]).contains("Answer at length."));
     assert!(!last_words(&requests[1]).contains("Answer at length."));
     assert!(conversation.accounts().await[1].is_null());
+}
+
+const TOKEN: &str = "tok-5f1e0c9a77";
+
+#[tokio::test]
+async fn a_value_stored_as_a_secret_is_out_of_the_next_request() {
+    let conversation = Conversation::new(vec![says("One."), says("Two."), says("Three.")]).await;
+    let guidance = conversation.root().join("AGENTS.md");
+    std::fs::write(&guidance, format!("Release with {TOKEN}.")).unwrap();
+    conversation.turn("First").await;
+    conversation.store_secret(TOKEN).await;
+    std::fs::write(&guidance, "Release with the stored token.").unwrap();
+    conversation.turn("Second").await;
+    conversation.turn("Third").await;
+
+    let requests = conversation.requests();
+    assert!(holds(&requests[0], TOKEN));
+    for request in &requests[1..] {
+        assert!(!holds(request, TOKEN));
+        assert!(system_text(request).contains("Release with the stored token."));
+    }
+    assert!(goes_on_from(&requests[2], &requests[1]));
+    let accounts = conversation.accounts().await;
+    assert_eq!(accounts[1]["opened_for"], "secret");
+    assert_eq!(accounts[2]["first_sent_by"], accounts[1]["first_sent_by"]);
+}
+
+#[tokio::test]
+async fn a_folder_no_longer_trusted_is_out_of_the_next_request() {
+    let conversation = Conversation::new(vec![says("One."), says("Two."), says("Three.")]).await;
+    let (folder, id) = conversation.attach_folder("Follow the project.").await;
+    let path = folder.path().canonicalize().unwrap();
+    conversation.turn("First").await;
+    conversation
+        .storage
+        .set_workspace_trust(id, false)
+        .await
+        .unwrap();
+    conversation.turn("Second").await;
+    conversation.turn("Third").await;
+
+    let requests = conversation.requests();
+    assert!(system_text(&requests[0]).contains("Follow the project."));
+    for request in &requests[1..] {
+        assert!(!holds(request, "Follow the project."));
+        assert!(!holds(request, path.to_str().unwrap()));
+    }
+    assert!(goes_on_from(&requests[2], &requests[1]));
+    let accounts = conversation.accounts().await;
+    assert_eq!(accounts[1]["opened_for"], "taken_away");
+    assert_eq!(accounts[2]["first_sent_by"], accounts[1]["first_sent_by"]);
+}
+
+#[tokio::test]
+async fn a_reference_archived_is_out_of_the_next_request() {
+    let conversation = Conversation::new(vec![says("One."), says("Two.")]).await;
+    let id = conversation
+        .attach_reference("Launch plan", "Launch on Tuesday.")
+        .await;
+    conversation.turn("First").await;
+    conversation.storage.archive_material(id).await.unwrap();
+    conversation.turn("Second").await;
+
+    let requests = conversation.requests();
+    assert!(holds(&requests[0], "Launch on Tuesday."));
+    assert!(!holds(&requests[1], "Launch on Tuesday."));
+    assert!(!holds(&requests[1], "Launch plan"));
+}
+
+#[tokio::test]
+async fn a_value_stored_as_a_secret_is_quoted_by_no_note_since() {
+    let conversation =
+        Conversation::new(["One.", "Two.", "Three.", "Four."].map(says).to_vec()).await;
+    let guidance = conversation.root().join("AGENTS.md");
+    conversation.turn("First").await;
+    std::fs::write(&guidance, format!("Release with {TOKEN}.")).unwrap();
+    conversation.turn("Second").await;
+    conversation.store_secret(TOKEN).await;
+    std::fs::write(&guidance, "Release with the stored token.").unwrap();
+    conversation.turn("Third").await;
+    // Put back in the file, it is the file's to say and still no note's.
+    std::fs::write(&guidance, format!("Release with {TOKEN}, please.")).unwrap();
+    conversation.turn("Fourth").await;
+
+    let requests = conversation.requests();
+    assert!(last_words(&requests[1]).contains(TOKEN));
+    assert!(!holds(&requests[2], TOKEN));
+    assert!(!last_words(&requests[3]).contains(TOKEN));
+    let accounts = conversation.accounts().await;
+    assert_eq!(accounts[2]["opened_for"], "secret");
+    assert_eq!(accounts[3]["opened_for"], "secret");
+}
+
+/// A store masks a secret in the record of an opening that held one, so the
+/// record itself has to say that it did.
+#[tokio::test]
+async fn an_opening_that_held_a_secret_from_the_first_is_not_gone_on_from() {
+    let conversation = Conversation::new(vec![says("One."), says("Two.")]).await;
+    let guidance = conversation.root().join("AGENTS.md");
+    conversation.store_secret(TOKEN).await;
+    std::fs::write(&guidance, format!("Release with {TOKEN}.")).unwrap();
+    conversation.turn("First").await;
+    for record in conversation
+        .storage
+        .db
+        .lock()
+        .await
+        .turn_openings
+        .values_mut()
+    {
+        let mut opening = record.opening.take().unwrap().to_string();
+        swage_core::secret_masking::mask_record_text(&mut opening, &[TOKEN.to_owned()]);
+        assert!(!opening.contains(TOKEN));
+        record.opening = serde_json::from_str(&opening).unwrap();
+    }
+    std::fs::write(&guidance, "Release with the stored token.").unwrap();
+    conversation.turn("Second").await;
+
+    let request = &conversation.requests()[1];
+    assert!(!holds(request, "Release with ["));
+    assert!(system_text(request).contains("Release with the stored token."));
+    assert_eq!(conversation.accounts().await[1]["opened_for"], "secret");
+}
+
+#[tokio::test]
+async fn a_folder_attached_and_then_detached_is_out_of_the_notes_that_told_of_it() {
+    let conversation =
+        Conversation::new(["One.", "Two.", "Three.", "Four."].map(says).to_vec()).await;
+    conversation.turn("First").await;
+    let (folder, id) = conversation.attach_folder("Follow the project.").await;
+    conversation.turn("Second").await;
+    // What is edited or deleted in a folder the agent still has is told.
+    std::fs::remove_file(folder.path().join("AGENTS.md")).unwrap();
+    conversation.turn("Third").await;
+    conversation
+        .storage
+        .delete_workspace_attachment(id)
+        .await
+        .unwrap();
+    conversation.turn("Fourth").await;
+
+    let requests = conversation.requests();
+    assert!(last_words(&requests[1]).contains("Follow the project."));
+    assert!(goes_on_from(&requests[2], &requests[1]));
+    assert!(!holds(&requests[3], "Follow the project."));
+    assert!(!holds(
+        &requests[3],
+        folder.path().canonicalize().unwrap().to_str().unwrap()
+    ));
+    assert_eq!(conversation.accounts().await[3]["opened_for"], "taken_away");
+}
+
+/// A program that keeps the conversation itself holds what it was sent, so
+/// what was taken away is out of its reach only once it starts another.
+#[tokio::test]
+async fn a_program_keeps_no_conversation_that_held_what_was_taken_away() {
+    let conversation = Conversation::new(vec![says("One."), says("Two."), says("Three.")]).await;
+    let (_folder, id) = conversation.attach_folder("Follow the project.").await;
+    conversation.turn("First").await;
+    let storage = &conversation.storage;
+    let thread = storage
+        .list_by_session(conversation.session_id)
+        .await
+        .unwrap()
+        .remove(0)
+        .id;
+    let kept = swage_storage::model::ProgramConversation {
+        id: "kept".into(),
+        setup: "setup".into(),
+        last_turn_id: Uuid::new_v4(),
+        said_before: String::new(),
+    };
+    storage
+        .set_program_conversation(thread, Some(&kept))
+        .await
+        .unwrap();
+    storage
+        .set_codex_thread_setup_json(thread, Some("{}"))
+        .await
+        .unwrap();
+    std::fs::write(conversation.root().join("AGENTS.md"), "Answer at length.").unwrap();
+    conversation.turn("Second").await;
+    assert!(
+        storage
+            .get_program_conversation(thread)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    storage.set_workspace_trust(id, false).await.unwrap();
+    conversation.turn("Third").await;
+    assert_eq!(
+        storage.get_program_conversation(thread).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        storage.get_codex_thread_setup_json(thread).await.unwrap(),
+        None
+    );
+}
+
+fn loads_filing(call: &str) -> Vec<StreamChunk> {
+    calls(
+        call,
+        "skill_activate",
+        serde_json::json!({"name": "filing"}),
+    )
+}
+
+#[tokio::test]
+async fn a_skill_switched_off_is_told_again_each_time_it_was_loaded_since() {
+    let conversation = Conversation::new(vec![
+        loads_filing("first"),
+        says("One."),
+        says("Two."),
+        loads_filing("second"),
+        says("Three."),
+        says("Four."),
+        says("Five."),
+    ])
+    .await;
+    conversation.write_skill("filing", "File it under F.");
+    let switch_off = || {
+        conversation
+            .storage
+            .deactivate_skill(conversation.session_id, "filing")
+    };
+    conversation.turn("First").await;
+    switch_off().await.unwrap();
+    conversation.turn("Second").await;
+    conversation.turn("Third").await;
+    switch_off().await.unwrap();
+    conversation.turn("Fourth").await;
+    conversation.turn("Fifth").await;
+
+    let requests = conversation.requests();
+    let gone = "set aside what you were told about them: The skill filing";
+    assert!(last_words(&requests[2]).contains(gone));
+    assert!(result_of(&requests[4], "second").contains("File it under F."));
+    assert!(last_words(&requests[5]).contains(gone));
+    assert!(!last_words(&requests[6]).contains(gone));
+    assert!(goes_on_from(&requests[6], &requests[5]));
+}
+
+#[tokio::test]
+async fn a_skill_switched_off_stays_off_where_the_conversation_opens_afresh() {
+    let conversation = Conversation::new(vec![
+        loads_filing("load"),
+        says("One."),
+        says("Two."),
+        says("Three."),
+        says("Four."),
+    ])
+    .await;
+    conversation.configure(|config| {
+        config.runtime.tools.permissions.deny = vec!["echo".into()];
+    });
+    conversation.write_skill("filing", "File it under F.");
+    let gone = "set aside what you were told about them: The skill filing";
+    conversation.turn("First").await;
+    conversation
+        .storage
+        .deactivate_skill(conversation.session_id, "filing")
+        .await
+        .unwrap();
+    conversation.turn("Second").await;
+    conversation.configure(|_| {});
+    conversation.turn("Third").await;
+    conversation.turn("Fourth").await;
+
+    let requests = conversation.requests();
+    assert!(
+        last_words(&requests[3]).contains(gone),
+        "{}",
+        last_words(&requests[3])
+    );
+    assert!(!last_words(&requests[4]).contains(gone));
+    assert!(goes_on_from(&requests[4], &requests[3]));
+    let accounts = conversation.accounts().await;
+    assert_eq!(accounts[2]["opened_for"], "tools");
+    assert_eq!(accounts[2]["told"], serde_json::json!(["The skill filing"]));
+    assert_eq!(accounts[3]["first_sent_by"], accounts[2]["first_sent_by"]);
+}
+
+#[tokio::test]
+async fn a_skill_switched_off_stays_off_where_the_runtime_cuts_the_conversation() {
+    let conversation = Conversation::new(vec![
+        loads_filing("load"),
+        says("One."),
+        says("Two."),
+        says("Three."),
+    ])
+    .await;
+    conversation.write_skill("filing", "File it under F.");
+    conversation.turn("First").await;
+    conversation
+        .storage
+        .deactivate_skill(conversation.session_id, "filing")
+        .await
+        .unwrap();
+    conversation.turn("Second").await;
+    let ahead = opening(&conversation.requests()[0]).1.len();
+    conversation.configure(|config| {
+        config.runtime.context.compaction_threshold = Some(
+            swage_protocol::client::settings::CompactionThresholdConfig::Messages(ahead as u32 + 1),
+        );
+    });
+    conversation.turn("Third").await;
+
+    let requests = conversation.requests();
+    let cut = requests.last().unwrap();
+    assert_eq!(cut.messages.len(), ahead + 1);
+    assert!(last_words(cut).contains("set aside what you were told about them: The skill filing"));
+}
+
+/// A conversation told of a folder and of a value in the operator's guidance,
+/// before the folder's trust is withdrawn and the value stored as a secret.
+async fn told_then_taken_away() -> (Conversation, tempfile::TempDir) {
+    let conversation = Conversation::new(vec![says("One."), says("Two.")]).await;
+    let guidance = conversation.root().join("AGENTS.md");
+    std::fs::write(&guidance, "Release with tok-5f1e0c9a77.").unwrap();
+    let (folder, id) = conversation.attach_folder("Follow the project.").await;
+    conversation.turn("First").await;
+    let requests = conversation.requests();
+    assert!(holds(&requests[0], "Follow the project."));
+    assert!(holds(&requests[0], "tok-5f1e0c9a77"));
+
+    std::fs::write(&guidance, "Release with the stored token.").unwrap();
+    conversation.store_secret("tok-5f1e0c9a77").await;
+    conversation
+        .storage
+        .set_workspace_trust(id, false)
+        .await
+        .unwrap();
+    (conversation, folder)
+}
+
+fn assert_taken_away(conversation: &Conversation) {
+    let requests = conversation.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(holds(&requests[1], "Release with the stored token."));
+    assert!(!holds(&requests[1], "Follow the project."));
+    assert!(!holds(&requests[1], "tok-5f1e0c9a77"));
+}
+
+#[tokio::test]
+async fn a_schedules_run_is_not_sent_what_was_taken_away() {
+    let (conversation, _folder) = told_then_taken_away().await;
+    let turn_id = crate::automated_turn::create_placeholder_turn(
+        &conversation.state,
+        conversation.session_id,
+        "gateway",
+        "Second",
+    )
+    .await
+    .unwrap();
+    crate::automated_turn::run_placeholder_turn(
+        &conversation.state,
+        conversation.session_id,
+        "Second",
+        turn_id,
+    )
+    .await
+    .unwrap();
+    assert_taken_away(&conversation);
+}
+
+#[tokio::test]
+async fn a_workflows_worker_is_not_sent_what_was_taken_away() {
+    let (conversation, _folder) = told_then_taken_away().await;
+    crate::turn::process_turn_with_composition_and_model(
+        &conversation.state,
+        conversation.session_id,
+        None,
+        TurnInput::from("Second").with_origin(swage_storage::MessageOrigin::Workflow),
+        mpsc::unbounded_channel().0,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+        None,
+        None,
+        crate::turn::TurnAuthority::New(None),
+        crate::turn::TurnAttendance::Unattended,
+        crate::turn::DispatchContextComposition::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_taken_away(&conversation);
 }

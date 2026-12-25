@@ -1642,15 +1642,34 @@ requests repeat that note where it stands. A tool the session may no longer
 use stays in the list, the model is told it is not to be called, and a call
 to it is refused.
 
-A conversation opens afresh, with everything as it now stands, when:
+What you take away from the agent is not kept. A note asking the model to
+set something aside would send it again, so the conversation opens afresh,
+once, and later requests hold neither the text nor any note that told of it.
+That happens when:
+
+- you take away your trust in a folder, detach it or point the topic at
+  another place for it. Its path and its `AGENTS.md` are out of the next
+  request;
+- you archive or remove reference material the conversation was shown;
+- something it was sent, or a note since, holds a value you have stored as a
+  secret. While the file itself still holds the value, the model reads it
+  there and the conversation opens afresh at every turn, so take the value
+  out of the file too.
+
+What was said in the conversation stays in it: a file the agent read, or a
+token you typed in a message, is part of what happened. A program such as
+Codex that keeps the conversation itself starts another, and is handed this
+one as it now stands.
+
+A conversation also opens afresh when:
 
 - another model, or another provider, answers it;
 - a tool is added, or its definition changes;
 - a [summary](#succession-compaction) takes the place of its earlier messages,
   or a token budget cuts a message that told of a change;
 - an assembly or a plugin leaves out other parts of the context than it did;
-- a part of what was first sent held a stored secret, and that part has since
-  changed.
+- the record of what was sent cannot be read, or cannot be checked for stored
+  secrets.
 
 A part an assembly leaves out is never sent, and neither is news of a change
 to it.
@@ -1661,7 +1680,9 @@ the context a plugin or an assembly builds for the turn.
 A skill an agent loads during a conversation stays where it was loaded, whole,
 until a summary takes that part's place. Loading it again while its
 instructions are still there answers only that it is active and where they
-are.
+are. Once you switch the skill off, the model is told that it no longer
+applies, and is told so again where the conversation opens afresh or is cut
+short with the skill's instructions still in it.
 
 The [turn context inspector](interfaces-and-tooling.md#turn-context-inspector)
 says which turn's opening a turn kept and what it told the model had changed.

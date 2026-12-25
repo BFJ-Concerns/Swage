@@ -215,8 +215,12 @@
         return "The instructions and tools ahead of the conversation were sent afresh, because a summary took the place of its earlier messages, or some of those were left out.";
       case "assembly":
         return "The instructions and tools ahead of the conversation were sent afresh, because what composes the context leaves out different parts than before.";
+      case "taken_away":
+        return "The instructions and tools ahead of the conversation were sent afresh, because a folder or reference material they drew on is no longer the agent's to use.";
+      case "secret":
+        return "The instructions and tools ahead of the conversation were sent afresh, because the ones sent before, or a change to them, held a value you have stored as a secret.";
       case "unrecoverable":
-        return "The instructions and tools ahead of the conversation were sent afresh, because the ones sent before could not be read back whole.";
+        return "The instructions and tools ahead of the conversation were sent afresh, because the ones sent before could not be read back.";
     }
   }
 

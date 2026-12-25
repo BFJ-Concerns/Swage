@@ -2269,6 +2269,9 @@ pub struct TurnOpeningRecord {
     pub changes: serde_json::Value,
     /// The words they were told in.
     pub told_text: Option<String>,
+    /// What the turn's instructions drew on that the person can take away
+    /// again: their folders by path, and their reference material by id.
+    pub lent: Vec<String>,
 }
 
 /// A skill that is currently active for a session.
