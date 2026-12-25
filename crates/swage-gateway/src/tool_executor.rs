@@ -445,6 +445,9 @@ pub struct GatewayExecutionStrategy {
     session_dispatcher: Option<Arc<ToolDispatcher>>,
     /// Where this turn places processes started on the session's behalf.
     process_placement: Option<Arc<crate::plugin::process::ProcessPlacement>>,
+    /// The sandbox the turn's commands run in, for a result to say what of
+    /// this machine it kept from the command.
+    turn_sandbox: Option<Arc<crate::turn::TurnSandbox>>,
     /// The policy the dispatcher this strategy serves decides its calls
     /// under, handed to each call's context.
     call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
@@ -477,6 +480,7 @@ impl GatewayExecutionStrategy {
             app_state,
             session_dispatcher: None,
             process_placement: None,
+            turn_sandbox: None,
             call_policy: None,
             admission: None,
             plugin_completion_config: None,
@@ -495,6 +499,11 @@ impl GatewayExecutionStrategy {
         placement: Arc<crate::plugin::process::ProcessPlacement>,
     ) -> Self {
         self.process_placement = Some(placement);
+        self
+    }
+
+    pub(crate) fn with_turn_sandbox(mut self, sandbox: Arc<crate::turn::TurnSandbox>) -> Self {
+        self.turn_sandbox = Some(sandbox);
         self
     }
 
@@ -631,6 +640,12 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let mut result = self
             .run_call(tool, tool_name, params, ctx, &mut gateway_ctx)
             .await?;
+        if let Some(sandbox) = &self.turn_sandbox
+            && self.remote_device().is_none()
+            && tool.effect(params) == swage_tool::session_policy::CallEffect::Run
+        {
+            crate::tool::sandbox_refusal::explain(params, &mut result, sandbox).await;
+        }
         crate::tool::result_images::save_result_images(
             &mut result,
             &gateway_ctx,

@@ -22,6 +22,11 @@
   let approvals = $state<RequireApprovalEntry[]>([]);
   let access = $state("inherit");
   let presetDefault = $state("inherit");
+  // Each list names what a sandboxed command may reach, one entry to a line;
+  // its scope either follows the one beneath or keeps a list of its own.
+  type ReachList = "local_sockets" | "egress_hosts";
+  let reachMode = $state<Record<ReachList, string>>({ local_sockets: "inherit", egress_hosts: "inherit" });
+  let reachLines = $state<Record<ReachList, string>>({ local_sockets: "", egress_hosts: "" });
   let busy = $state(false);
   let loadError = $state<string | null>(null);
   let saveError = $state<string | null>(null);
@@ -37,6 +42,8 @@
     read_only: "Read-only — reads and browses, never acts",
     unrestricted: "Unrestricted — asks nothing, no sandbox",
   };
+  // The list of hosts does nothing under any other network.
+  const proxied = $derived(security?.effective.sandbox_network === "proxy");
   const scopeLabel = $derived(topicId ? "this topic" : "the install");
   // The place, in the page's order of security requests, of the reading
   // shown now: an answer is shown only when it was asked for later, so an
@@ -65,6 +72,11 @@
     if (!edited.has("require_approval")) {
       approvalMode = own.require_approval == null ? "inherit" : "own";
       approvals = own.require_approval ?? value.effective.require_approval;
+    }
+    for (const field of ["local_sockets", "egress_hosts"] as const) {
+      if (edited.has(field)) continue;
+      reachMode[field] = own[field] == null ? "inherit" : "own";
+      reachLines[field] = (own[field] ?? value.effective[field]).join("\n");
     }
     if (!edited.has("access_gate")) access = own.access_gate ?? "inherit";
     if (!edited.has("permission_preset")) presetDefault = own.permission_preset ?? "inherit";
@@ -105,6 +117,9 @@
     if (edited.has("sandbox_enabled")) overrides.sandbox_enabled = sandbox === "inherit" ? null : sandbox === "on";
     if (edited.has("sandbox_network")) overrides.sandbox_network = network === "inherit" ? null : network as SandboxNetwork;
     if (edited.has("require_approval")) overrides.require_approval = approvalMode === "inherit" ? null : approvals;
+    for (const field of ["local_sockets", "egress_hosts"] as const) {
+      if (edited.has(field)) overrides[field] = reachMode[field] === "inherit" ? null : reachLines[field].split("\n").map((line) => line.trim()).filter(Boolean);
+    }
     if (edited.has("permission_preset")) overrides.permission_preset = presetDefault === "inherit" ? null : presetDefault as PermissionPreset;
     if (!topicId && edited.has("access_gate")) overrides.access_gate = access === "inherit" ? null : access as AccessGateMode;
     try {
@@ -129,6 +144,21 @@
   }
 </script>
 
+{#snippet reachList(field: ReachList, hint: string, example: string)}
+  <div class="setting" class:stacked={reachMode[field] === "own"}>
+    <div class="setting-text"><label for={`security-${field}`}>{labels[field]}</label><small id={`security-${field}-hint`}>{hint}</small></div>
+    <div class="setting-control stack">
+      <select id={`security-${field}`} class="input" aria-label={`${labels[field]} for ${scopeLabel}`} aria-describedby={`security-${field}-hint`} bind:value={reachMode[field]} onchange={() => edited.add(field)}>
+        <option value="inherit">{topicId ? "Follow the install" : "Use shipped default (none)"}</option>
+        <option value="own">{topicId ? "This topic's own list" : "The install's own list"}</option>
+      </select>
+      {#if reachMode[field] === "own"}
+        <textarea class="input mono" rows="3" spellcheck="false" aria-label={`${labels[field]}, one to a line`} aria-describedby={`security-${field}-hint`} placeholder={example} bind:value={reachLines[field]} oninput={() => edited.add(field)}></textarea>
+      {/if}
+    </div>
+  </div>
+{/snippet}
+
 <section class="settings-group" aria-label="Security settings">
   <div class="settings-group-head"><h2>In force now</h2></div>
   <p class="settings-group-lead">Every check Swage ships with is on unless it is relaxed here. A saved change applies from the next turn, with no restart, and relaxing a check is recorded in the audit trail.</p>
@@ -139,6 +169,9 @@
       <p>New sessions start: {PRESET_LABELS[security.effective.permission_preset]}</p>
       <p>{labels.sandbox_enabled}{security.effective.sandbox_enabled && security.effective.permission_preset === "unrestricted" ? " for new sessions" : ""}: {security.effective.sandbox_enabled && security.effective.permission_preset !== "unrestricted" ? "On" : "Off"}</p>
       <p>Sandbox network: {NETWORK_LABELS[security.effective.sandbox_network]}</p>
+      <p>{labels.local_sockets}: {security.effective.local_sockets.join(", ") || "none"}</p>
+      {#if proxied}<p>{labels.egress_hosts}: {security.effective.egress_hosts.join(", ") || "none"}</p>{/if}
+      {#if security.effective.environment_passthrough.length}<p>{labels.environment_passthrough}: {security.effective.environment_passthrough.join(", ")}</p>{/if}
       {#if security.effective.permission_preset === "workspace" && !security.effective.questions_skipped}
         <p>Configured approval rules: {security.effective.require_approval.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"}</p>
       {:else}
@@ -185,6 +218,10 @@
             </select>
           </div>
         </div>
+        {@render reachList("local_sockets", "Services on this machine a sandboxed command may connect to, such as Docker or a database: the path of a socket, or of a folder of them, one to a line. Whatever listens on one runs outside the sandbox and can act as you.", "/run/docker.sock")}
+        {#if proxied}
+          {@render reachList("egress_hosts", "Hosts a command reaches through the recording proxy without the request being judged first, one to a line. *.example.org covers example.org and every name under it.", "*.example.org")}
+        {/if}
         <div class="setting" class:stacked={approvalMode === "own"}>
           <label class="setting-text" for="security-approvals">{labels.require_approval}</label>
           <div class="setting-control stack">
@@ -236,6 +273,10 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     border: 0;
+  }
+
+  textarea.input {
+    resize: vertical;
   }
 
   fieldset > .btn {

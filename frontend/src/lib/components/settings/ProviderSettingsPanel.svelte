@@ -24,6 +24,9 @@
     error: string | null;
     // Base URL text each provider's field refuses, held by the page.
     baseUrlDrafts?: Record<string, string>;
+    /** Whether the gateway is on its way through a restart. */
+    restarting?: boolean;
+    onrestart?: () => void;
   }
 
   let {
@@ -35,6 +38,8 @@
     isPersisting,
     error = $bindable(),
     baseUrlDrafts = $bindable({}),
+    restarting = false,
+    onrestart = () => {},
   }: Props = $props();
   let selectedProvider = $state("");
   let modelQuery = $state("");
@@ -110,8 +115,8 @@
   // configured adapter missing from the list may yet be installed.
   let adapterListing = $state<"loading" | "failed" | "loaded">("loading");
 
-  // What stands around every provider call: shown, never edited here, and
-  // unknown until the listing is read.
+  // What stands around every provider call now, unknown until the listing is
+  // read.
   let providerCalls = $state<ProviderCallPlacement | null>(null);
   // The adapters and what stands around every provider call come from one
   // reading of the installed plugins; where it fails, both are unknown and
@@ -554,6 +559,6 @@
   </section>
 
   {#if providerCalls}
-    <ProviderCallWrappers placement={providerCalls} />
+    <ProviderCallWrappers placement={providerCalls} canRestart={settings.can_restart} {restarting} {onrestart} />
   {/if}
 </div>

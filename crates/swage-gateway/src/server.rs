@@ -478,6 +478,10 @@ fn api_routes() -> Router<AppState> {
             get(handlers::operator::operator_audit_events),
         )
         .route(
+            "/api/operator/model-calls",
+            get(handlers::operator::operator_model_calls),
+        )
+        .route(
             "/api/topics/{topic_id}/agent-definitions",
             get(handlers::agent_definitions::list_effective_agent_definitions),
         )
@@ -767,6 +771,11 @@ fn api_routes() -> Router<AppState> {
             get(handlers::providers::provider_sign_in_state)
                 .post(handlers::providers::start_provider_sign_in)
                 .delete(handlers::providers::provider_sign_out),
+        )
+        .route(
+            "/api/settings/provider-wrappers",
+            get(handlers::plugins::get_provider_wrappers)
+                .put(handlers::plugins::save_provider_wrappers),
         )
         .route(
             "/api/settings/restart-required",

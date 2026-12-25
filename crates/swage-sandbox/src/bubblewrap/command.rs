@@ -155,12 +155,16 @@ pub(crate) fn build_bwrap_command_with_path(
 /// re-executes inside as the governor ([`crate::SANDBOX_EXEC_FLAG`]),
 /// applies the rules and runs the program. The socket at `socket_path` is
 /// bound in and named as `socket_env`; `env` is set inside; the program's
-/// own directory is its working directory. For a process that is not the
+/// own directory is its working directory. With `egress_socket`, the host
+/// proxy's socket, the governor bridges the sandbox's loopback to it and
+/// gives the program the proxy's variables. For a process that is not the
 /// agent, such as a plugin's brokered process.
+#[allow(clippy::too_many_arguments)]
 pub fn build_bwrap_command_for(
     config: &SandboxConfig,
     socket_path: &Path,
     socket_env: &str,
+    egress_socket: Option<&Path>,
     program: &Path,
     args: &[String],
     env: &[(String, String)],
@@ -173,6 +177,7 @@ pub fn build_bwrap_command_for(
         config,
         socket_path,
         socket_env,
+        egress_socket,
         program,
         args,
         env,
@@ -186,11 +191,18 @@ pub(crate) fn build_bwrap_command_for_with_path(
     config: &SandboxConfig,
     socket_path: &Path,
     socket_env: &str,
+    egress_socket: Option<&Path>,
     program: &Path,
     args: &[String],
     env: &[(String, String)],
 ) -> Result<Command, SandboxError> {
-    let mut cmd = policy_command(bwrap_path, config, &[socket_path], &[governor], None)?;
+    let mut cmd = policy_command(
+        bwrap_path,
+        config,
+        &[socket_path],
+        &[governor],
+        egress_socket,
+    )?;
     cmd.arg("--setenv").arg(socket_env).arg(socket_path);
     for (name, value) in env {
         cmd.arg("--setenv").arg(name).arg(value);
@@ -326,6 +338,8 @@ fn policy_command_covering(
     }
 
     let mut inside = config.clone();
+    // The `--dev` above, whose terminals are the sandbox's alone.
+    inside.own_devices = true;
     inside.reachable_sockets.extend(
         sockets
             .iter()
@@ -590,6 +604,12 @@ mod tests {
         ]
         .map(|name| std::os::unix::net::UnixListener::bind(root.join(name)).unwrap());
         std::os::unix::fs::symlink(root.join("named.sock"), root.join("link.sock")).unwrap();
+        // A folder the sandbox hides, reached by a link it hides too.
+        let engines = private.join("engines");
+        std::fs::create_dir(&engines).unwrap();
+        std::os::unix::fs::symlink(&engines, root.join("linked")).unwrap();
+        let _linked =
+            std::os::unix::net::UnixListener::bind(root.join("linked/engine.sock")).unwrap();
         let config = SandboxConfig::builder()
             .working_directory("/")
             .masked_path(&private)
@@ -597,6 +617,7 @@ mod tests {
             .reachable_socket(root.join("link.sock"))
             .reachable_socket(root.join("folder"))
             .reachable_socket(private.join("masked.sock"))
+            .reachable_socket(root.join("linked/engine.sock"))
             .reachable_socket(root.join("absent.sock"))
             .build()
             .unwrap();
@@ -621,6 +642,7 @@ mod tests {
                 root.join("link.sock"),
                 root.join("folder/within.sock"),
                 private.join("masked.sock"),
+                root.join("linked/engine.sock"),
                 root.join("other.sock"),
             ])
             .output()
@@ -629,7 +651,7 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             "named.sock connected\nlink.sock connected\nwithin.sock connected\n\
-             masked.sock connected\nother.sock hidden\n",
+             masked.sock connected\nengine.sock connected\nother.sock hidden\n",
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -705,6 +727,7 @@ mod tests {
                 .unwrap();
             serde_json::from_str::<SandboxConfig>(args[at + 1].to_str().unwrap()).unwrap()
         };
+        assert!(told(true).own_devices);
         assert_eq!(told(true).refused_ports, [3000]);
         assert!(told(false).refused_ports.is_empty());
         assert_eq!(
@@ -1613,6 +1636,7 @@ mod tests {
             &config,
             Path::new("/run/swage/plugin.sock"),
             "SWAGE_PLUGIN_SOCKET",
+            Some(Path::new("/run/swage/egress.sock")),
             Path::new("/data/plugins/driver/1/driver"),
             &["--serve".to_owned()],
             &[("HTTP_PROXY".to_owned(), "http://proxy".to_owned())],
@@ -1623,6 +1647,8 @@ mod tests {
         assert!(position("--unshare-all").is_some());
         let socket = position("SWAGE_PLUGIN_SOCKET").expect("the socket is named");
         assert_eq!(args[socket + 1], OsStr::new("/run/swage/plugin.sock"));
+        let egress = position(crate::egress::EGRESS_SOCKET_ENV).expect("the proxy is named");
+        assert_eq!(args[egress + 1], OsStr::new("/run/swage/egress.sock"));
         let rules = position(crate::SANDBOX_CONFIG_ENV).expect("the rules travel");
         assert!(
             args[rules + 1]

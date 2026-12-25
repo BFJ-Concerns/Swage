@@ -98,8 +98,9 @@
   let aboutDraft = $state("");
   let aboutNotice = $state<string | null>(null);
   let readTopic: { id: string; name: string; description: string } | null = null;
-  // Replacement paths typed for workspaces whose folder is missing.
-  let relinkDrafts = $state<Record<string, string>>({});
+  // Replacement paths the person typed or browsed to, for workspaces whose
+  // folder is missing. One they have not touched has no entry.
+  let typedPlaces = $state<Record<string, string>>({});
   let relinkingWorkspaceId = $state<string | null>(null);
   let pendingDelete = $state(false);
 
@@ -123,7 +124,7 @@
       workspaces = [];
       workspacesLoaded = false;
       sessionCount = 0;
-      relinkDrafts = {};
+      typedPlaces = {};
       isLoading = false;
       firstLoad = selected ? loadTopicSettings() : Promise.resolve();
     });
@@ -160,9 +161,6 @@
       if (generation !== workspaceLoad || topic?.id !== selected) return;
       workspaces = workspaceList;
       workspacesLoaded = true;
-      relinkDrafts = Object.fromEntries(
-        workspaceList.map((workspace) => [workspace.id, relinkDrafts[workspace.id] ?? ""]),
-      );
     } catch {
       // A failed read leaves the folders as they were shown.
     }
@@ -330,11 +328,6 @@
       if (sessionList) sessionCount = sessionList.length;
       workspaces = workspaceList;
       workspacesLoaded = true;
-      relinkDrafts = Object.fromEntries(
-        // The place a folder leads to now is filled in, so accepting it is one
-        // choice; a place already typed is left as it is.
-        workspaceList.map((workspace) => [workspace.id, relinkDrafts[workspace.id] || workspace.leads_to || ""]),
-      );
       error = null;
     } catch (err) {
       if (generation === workspaceLoad && topic?.id === topicId) {
@@ -380,21 +373,23 @@
     }
   }
 
-  function setRelinkDraft(workspaceId: string, value: string): void {
-    relinkDrafts = { ...relinkDrafts, [workspaceId]: value };
+  // The place "Use this path" gives agents: the one typed, or else the one the
+  // notice above the button names, so that accepting that is one choice.
+  function replacementPlace(workspace: WorkspaceAttachment): string {
+    return typedPlaces[workspace.id] ?? workspace.leads_to ?? "";
   }
 
   // Keep the attachment's identity and settings when its folder moves.
   async function relinkWorkspace(workspace: WorkspaceAttachment): Promise<void> {
     if (!topic) return;
-    const replacementPath = relinkDrafts[workspace.id]?.trim();
+    const replacementPath = replacementPlace(workspace).trim();
     if (!replacementPath) return;
     relinkingWorkspaceId = workspace.id;
     isMutating = true;
     error = null;
     try {
       await relinkTopicWorkspace(topic.id, workspace.id, replacementPath);
-      setRelinkDraft(workspace.id, "");
+      delete typedPlaces[workspace.id];
       await loadTopicSettings();
     } catch (err) {
       error = err instanceof Error ? err.message : "The folder could not be pointed at the new place.";
@@ -558,14 +553,14 @@
                 {#if workspace.is_missing}
                   <div class="missing-workspace">
                     {#if workspace.leads_to}
-                      <p class="notice warning"><span>This path now leads to <span class="path">{workspace.leads_to}</span>, which is not the folder you attached. Agents have no access until you use that path or give another.</span></p>
+                      <p class="notice warning"><span>This path now leads to <span class="path">{workspace.leads_to}</span>, which is not the folder you attached. It gives agents no access there until its path is changed, by you here or by an agent you allow to change it.{workspace.permissions.includes("write") ? "" : " Files there stay read-only."}</span></p>
                     {:else}
                       <p class="notice warning"><span>This folder is no longer at that path. If it has moved, say where to.</span></p>
                     {/if}
                     <div class="relink-row">
                       <DirectoryPicker
                         id={`relink-${workspace.id}`}
-                        bind:value={() => relinkDrafts[workspace.id] ?? "", (path) => setRelinkDraft(workspace.id, path)}
+                        bind:value={() => replacementPlace(workspace), (path) => { typedPlaces[workspace.id] = path; }}
                         startAt={workspace.path}
                         placeholder="/new/path/to/folder"
                         label={`Replacement path for ${workspace.label}, last at ${workspace.path}`}
@@ -575,7 +570,7 @@
                         type="button"
                         class="btn small"
                         onclick={() => void relinkWorkspace(workspace)}
-                        disabled={relinkingWorkspaceId === workspace.id || !(relinkDrafts[workspace.id] ?? "").trim()}
+                        disabled={relinkingWorkspaceId === workspace.id || !replacementPlace(workspace).trim()}
                       >
                         {relinkingWorkspaceId === workspace.id ? "Pointing it there…" : "Use this path"}
                       </button>

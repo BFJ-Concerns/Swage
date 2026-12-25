@@ -187,7 +187,7 @@ out](#tools-a-wildcard-leaves-out).
 | `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. Attaching, trusting or relinking a folder, and choosing the starting agent, widen what later sessions can reach, and listing the machine's folders reads outside the session's own, so a session that reviews actions asks you before any of these, even in a sandboxed turn. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
 | `security_settings` | The installation or topic security settings, including the preset for new sessions. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. It reads the permission preset of the session it runs in and cannot change it. The gateway token check is installation-wide. |
-| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search and when a session is archived, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
+| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway where Settings offers to. In a Workspace session it asks you before it changes which plugins stand around provider calls, since their code runs outside the sandbox. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
 | `channel` | The messaging services an agent can be reached through, the chats already linked, and which link codes are not yet used, without the codes themselves. It can issue a link code for Telegram, which sends the linked chat's replies back to that chat and nowhere else. A wildcard grant excludes it, because a code lets a messaging account talk to an agent as you do. |
 | `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service. A wildcard grant excludes it, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
@@ -982,8 +982,14 @@ script or plugin process is refused both, whatever `sandbox.network` says:
 Everything outside the sandbox works as before: the `swage` command, the web
 UI, pairing, your own scripts, reverse proxies and tunnels.
 
-To let commands use a service through its local socket, name the socket, or a
-folder of them, in the install's `config.toml` or a topic's:
+Where a command's output shows that it was refused one of these and names the
+socket or the port, its result tells the agent that the sandbox refused it and
+what you could change.
+
+To let commands use a service through its local socket, add the socket, or a
+folder of them, to **Local sockets** under **Settings → Security**, for the
+install or a topic. An agent granted `security_settings` can add it too. The
+list is `local_sockets` in that scope's `config.toml`:
 
 ```toml
 [sandbox]
@@ -1058,7 +1064,7 @@ config options govern sandbox behaviour:
 | `sandbox.enabled` | `true` | Whether to set up sandbox isolation for each turn |
 | `sandbox.allow_degraded_execution` | `false` | Whether to allow unsandboxed execution after sandbox setup fails |
 | `sandbox.network` | `open` | What a sandboxed command reaches on the network (see *Network*) |
-| `sandbox.egress_hosts` | `[]` | Under `network = "proxy"`, the hosts reached without the judge |
+| `sandbox.egress_hosts` | `[]` | Under `network = "proxy"`, the hosts reached without the judge: **Hosts reached without asking** under **Settings → Security**, shown there only with that network |
 | `sandbox.local_sockets` | `[]` | Local sockets, or folders of them, a command may also connect to (see *What a command cannot do as you*) |
 | `sandbox.environment_passthrough` | `[]` | Names of the gateway's environment variables a command is also given |
 
@@ -1098,7 +1104,8 @@ sandbox failed to start. `allow_degraded_execution` is not required for
 this configuration choice.
 
 The audit trail records each change to the security checks — the sandbox,
-its network, the approval list and the access gate — once, as a
+its network, the hosts and local sockets it lets commands reach, the
+variables it passes them, the approval list and the access gate — once, as a
 `configuration_change` event holding the settings before and after and
 saying which way each check moved (relaxed, restored, and so on). A change
 saved under **Settings → Security** is recorded when it is saved.

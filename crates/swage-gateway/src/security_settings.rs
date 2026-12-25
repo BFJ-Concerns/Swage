@@ -226,10 +226,23 @@ async fn last_record(
         .map_err(storage_error)?
         .into_iter()
         .next()
-        .map(|event| {
-            serde_json::from_value(event.metadata["new_state"].clone()).map_err(snapshot_error)
-        })
+        .map(|event| read_record(event.metadata["new_state"].clone()))
         .transpose()
+}
+
+/// A reading as a record holds it. Records are never rewritten, and those
+/// release 0.1.0 made say nothing of what commands may reach or are given:
+/// each such list reads as empty, so one the configuration already sets is
+/// recorded as the gateway first starts with it.
+fn read_record(mut recorded: serde_json::Value) -> Result<RecordedReading, ApiError> {
+    if let Some(effective) = recorded["effective"].as_object_mut() {
+        for list in ["local_sockets", "egress_hosts", "environment_passthrough"] {
+            effective
+                .entry(list)
+                .or_insert_with(|| serde_json::json!([]));
+        }
+    }
+    serde_json::from_value(recorded).map_err(snapshot_error)
 }
 
 fn recorded_settings(reading: &Reading) -> Result<serde_json::Value, ApiError> {
@@ -487,6 +500,9 @@ impl ResolvedScope {
             permission_preset: config.permission_preset,
             questions_skipped: config.dangerously_skip_permissions
                 || state.config.dangerously_skip_permissions,
+            local_sockets: config.sandbox.local_sockets.clone(),
+            egress_hosts: config.sandbox.egress_hosts.clone(),
+            environment_passthrough: config.sandbox.environment_passthrough.clone(),
         };
         let gated_tools = gated_tools(&config, &effective, &registered_tools(state));
         let relaxed = relaxations(
@@ -635,6 +651,16 @@ impl ResolvedScope {
                 .unwrap_or(base.permission_preset),
             questions_skipped: state.config.dangerously_skip_permissions
                 || skip_questions.unwrap_or(base.questions_skipped),
+            local_sockets: overrides
+                .local_sockets
+                .clone()
+                .unwrap_or_else(|| base.local_sockets.clone()),
+            egress_hosts: overrides
+                .egress_hosts
+                .clone()
+                .unwrap_or_else(|| base.egress_hosts.clone()),
+            // The install's alone, as the access gate is.
+            environment_passthrough: base.environment_passthrough.clone(),
         };
         let gated_tools = gated_tools_for(&config, &effective, &registered_tools(state))?;
         let mut layers = enclosing.layers;
@@ -680,6 +706,9 @@ fn shipped_defaults() -> EffectiveSecurityChecks {
         access_gate: swage_config::ServerConfig::default().access,
         permission_preset: Default::default(),
         questions_skipped: false,
+        local_sockets: sandbox.local_sockets,
+        egress_hosts: sandbox.egress_hosts,
+        environment_passthrough: sandbox.environment_passthrough,
     }
 }
 
@@ -777,11 +806,13 @@ fn relaxations(
 /// What a save did to the checks, each named with the way it moved. The
 /// approval prompts move by the tools a turn asks about (`*_gated`, bundles
 /// expanded), so a tool outside the shipped list counts, and a bundle in
-/// place of the tools it holds is no move at all.
+/// place of the tools it holds is no move at all. The sandbox's network is
+/// named with what it was and is, and a list of what commands may reach or
+/// are given with what joined and left it.
 fn describe_change(prior: &Reading, current: &Reading) -> String {
     let (prior_gated, current_gated) = (&prior.gated_tools, &current.gated_tools);
     let (prior, current) = (&prior.response, &current.response);
-    let changes: Vec<String> = [
+    let mut changes: Vec<String> = [
         SecurityCheck::Sandbox,
         SecurityCheck::ApprovalPrompts,
         SecurityCheck::AccessGate,
@@ -867,10 +898,66 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
         Some(format!("{} {movement}", check_name(check)))
     })
     .collect();
+    let (before, after) = (&prior.effective, &current.effective);
+    if before.sandbox_network != after.sandbox_network {
+        changes.push(format!(
+            "sandbox network changed from {} to {}",
+            network_name(before.sandbox_network),
+            network_name(after.sandbox_network)
+        ));
+    }
+    changes.extend(
+        [
+            ("local sockets", &before.local_sockets, &after.local_sockets),
+            (
+                "hosts reached without asking",
+                &before.egress_hosts,
+                &after.egress_hosts,
+            ),
+            (
+                "variables passed to commands",
+                &before.environment_passthrough,
+                &after.environment_passthrough,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, before, after)| describe_list_change(name, before, after)),
+    );
     if changes.is_empty() {
         return "no check relaxed or restored".to_owned();
     }
     changes.join(", ")
+}
+
+/// What joined and left the list called `name`, or nothing where it holds
+/// the same entries.
+fn describe_list_change(name: &str, before: &[String], after: &[String]) -> Option<String> {
+    let missing_from = |other: &[String], list: &[String]| {
+        list.iter()
+            .filter(|entry| !other.contains(entry))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" and ")
+    };
+    let moves: Vec<_> = [
+        ("added", missing_from(before, after)),
+        ("removed", missing_from(after, before)),
+    ]
+    .into_iter()
+    .filter(|(_, entries)| !entries.is_empty())
+    .map(|(verb, entries)| format!("{verb} {entries}"))
+    .collect();
+    (!moves.is_empty()).then(|| format!("{name} {}", moves.join(" and ")))
+}
+
+/// The sandbox's network as a record's summary names it: the word its
+/// setting takes.
+fn network_name(network: swage_config::SandboxNetwork) -> &'static str {
+    match network {
+        swage_config::SandboxNetwork::Open => "open",
+        swage_config::SandboxNetwork::None => "none",
+        swage_config::SandboxNetwork::Proxy => "proxy",
+    }
 }
 
 /// A check as a record's summary names it.
@@ -918,6 +1005,14 @@ fn overrides_from_partial(partial: &swage_config::PartialConfig) -> SecurityOver
             .and_then(|tools| tools.permissions.require_approval.clone()),
         access_gate: partial.server.as_ref().and_then(|server| server.access),
         permission_preset: partial.permission_preset,
+        local_sockets: partial
+            .sandbox
+            .as_ref()
+            .and_then(|sandbox| sandbox.local_sockets.clone()),
+        egress_hosts: partial
+            .sandbox
+            .as_ref()
+            .and_then(|sandbox| sandbox.egress_hosts.clone()),
     }
 }
 
@@ -932,6 +1027,18 @@ fn apply_overrides(
     }
     if let Some(network) = overrides.sandbox_network {
         partial.sandbox.get_or_insert_with(Default::default).network = network;
+    }
+    if let Some(sockets) = &overrides.local_sockets {
+        partial
+            .sandbox
+            .get_or_insert_with(Default::default)
+            .local_sockets = sockets.clone();
+    }
+    if let Some(hosts) = &overrides.egress_hosts {
+        partial
+            .sandbox
+            .get_or_insert_with(Default::default)
+            .egress_hosts = hosts.clone();
     }
     if partial.sandbox.as_ref().is_some_and(|sandbox| {
         sandbox.enabled.is_none()
@@ -976,6 +1083,8 @@ fn apply_to_active_config(state: &AppState, partial: &swage_config::PartialConfi
     let sandbox = partial.sandbox.clone().unwrap_or_default();
     config.sandbox.enabled = sandbox.enabled.unwrap_or(defaults.enabled);
     config.sandbox.network = sandbox.network.unwrap_or(defaults.network);
+    config.sandbox.local_sockets = sandbox.local_sockets.unwrap_or(defaults.local_sockets);
+    config.sandbox.egress_hosts = sandbox.egress_hosts.unwrap_or(defaults.egress_hosts);
     config.runtime.tools.permissions.require_approval = partial
         .runtime
         .tools
@@ -1011,6 +1120,38 @@ fn validate_overrides(
     {
         return Err(ApiError::validation(format!(
             "an approval entry names no tool: {blank:?}"
+        )));
+    }
+    for socket in overrides.local_sockets.iter().flatten().flatten() {
+        check_local_socket(socket)?;
+    }
+    for host in overrides.egress_hosts.iter().flatten().flatten() {
+        check_egress_host(host)?;
+    }
+    Ok(())
+}
+
+/// A socket entry that could never name one is refused rather than kept to
+/// do nothing.
+fn check_local_socket(entry: &str) -> Result<(), ApiError> {
+    if entry.trim() != entry || !(entry.starts_with('/') || entry.starts_with("~/")) {
+        return Err(ApiError::validation(format!(
+            "a local socket is named by its absolute path, or from ~/, not {entry:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// A host entry is matched against a destination's host alone, so one with
+/// anything else in it would match nothing.
+fn check_egress_host(entry: &str) -> Result<(), ApiError> {
+    let name = entry.strip_prefix("*.").unwrap_or(entry);
+    let address = name.parse::<std::net::Ipv6Addr>().is_ok();
+    if name.is_empty()
+        || (!address && name.contains(|c: char| c.is_whitespace() || "/:*@".contains(c)))
+    {
+        return Err(ApiError::validation(format!(
+            "a reachable host is a host name such as github.com, or *.github.com for it and every name beneath it, with no scheme, port or path, not {entry:?}"
         )));
     }
     Ok(())
@@ -1105,6 +1246,7 @@ mod tests {
                     RequireApprovalEntry::Simple("shell".into()),
                     RequireApprovalEntry::Simple("file_write".into()),
                 ]),
+                ..Default::default()
             }),
         )
         .await
@@ -1145,6 +1287,7 @@ mod tests {
                 sandbox_network: None,
                 require_approval: Some(vec![]),
                 access_gate: Some(AccessGateMode::Warn),
+                ..Default::default()
             }),
         )
         .await
@@ -1373,6 +1516,185 @@ mod tests {
             && overrides.require_approval.is_none()
             && overrides.access_gate.is_none()
             && overrides.permission_preset.is_none()
+            && overrides.local_sockets.is_none()
+            && overrides.egress_hosts.is_none()
+    }
+
+    /// The lists of what a command may reach are saved, applied and recorded
+    /// as the checks are, and a topic's own list stands in place of the
+    /// install's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_saved_socket_or_host_list_applies_at_once_and_is_recorded_by_what_moved() {
+        let (state, storage, root) = fixture().await;
+        let topic = TopicStore::create(
+            storage.as_ref(),
+            NewTopic {
+                name: "Orchard".into(),
+                slug: "orchard".into(),
+            },
+        )
+        .await
+        .expect("topic");
+        let request = |body| serde_json::from_value::<SaveSecuritySettingsRequest>(body).unwrap();
+        let saved = save_security_settings(
+            &state,
+            SettingsScope::Install,
+            request(serde_json::json!({
+                "local_sockets": ["/run/docker.sock", "~/.docker/run"],
+                "egress_hosts": ["*.crates.io"]
+            })),
+        )
+        .await
+        .expect("install save");
+        assert_eq!(
+            saved.effective.local_sockets,
+            ["/run/docker.sock", "~/.docker/run"]
+        );
+        let active = state.active_config().sandbox;
+        assert_eq!(active.local_sockets, saved.effective.local_sockets);
+        assert_eq!(active.egress_hosts, ["*.crates.io"]);
+
+        let scope = SettingsScope::Topic { topic_id: topic.id };
+        let narrowed = save_security_settings(
+            &state,
+            scope.clone(),
+            request(serde_json::json!({ "local_sockets": [] })),
+        )
+        .await
+        .expect("topic save");
+        assert!(narrowed.effective.local_sockets.is_empty());
+        assert_eq!(narrowed.effective.egress_hosts, ["*.crates.io"]);
+        let cleared = save_security_settings(
+            &state,
+            scope,
+            request(serde_json::json!({ "local_sockets": null })),
+        )
+        .await
+        .expect("topic clears its list");
+        assert_eq!(cleared.effective.local_sockets.len(), 2);
+
+        save_security_settings(
+            &state,
+            SettingsScope::Install,
+            request(serde_json::json!({ "local_sockets": null, "egress_hosts": null })),
+        )
+        .await
+        .expect("install clears both");
+        let written = std::fs::read_to_string(root.path().join("config.toml")).unwrap();
+        assert!(!written.contains("sandbox"), "{written}");
+
+        assert_eq!(
+            security_summaries(&storage).await,
+            [
+                "security settings saved for the install: local sockets added /run/docker.sock and ~/.docker/run, hosts reached without asking added *.crates.io",
+                "security settings saved for topic Orchard: local sockets removed /run/docker.sock and ~/.docker/run",
+                "security settings saved for topic Orchard: local sockets added /run/docker.sock and ~/.docker/run",
+                "security settings saved for the install: local sockets removed /run/docker.sock and ~/.docker/run, hosts reached without asking removed *.crates.io",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_entry_that_could_name_no_socket_or_host_is_refused() {
+        let (state, _, root) = fixture().await;
+        for body in [
+            serde_json::json!({ "local_sockets": ["docker.sock"] }),
+            serde_json::json!({ "local_sockets": [""] }),
+            serde_json::json!({ "egress_hosts": ["https://github.com"] }),
+            serde_json::json!({ "egress_hosts": ["github.com:443"] }),
+            serde_json::json!({ "egress_hosts": ["*"] }),
+            serde_json::json!({ "egress_hosts": ["*."] }),
+        ] {
+            save_security_settings(
+                &state,
+                SettingsScope::Install,
+                serde_json::from_value(body.clone()).unwrap(),
+            )
+            .await
+            .expect_err(&body.to_string());
+        }
+        assert!(!root.path().join("config.toml").exists());
+        for host in ["github.com", "*.github.com", "10.0.0.7", "::1"] {
+            check_egress_host(host).expect(host);
+        }
+    }
+
+    /// Set in the file and read at start, a variable passed to commands is
+    /// recorded as the gateway starts with it, and a record that says
+    /// nothing of the lists still reads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn passed_variables_are_recorded_beside_a_record_without_the_lists() {
+        let (state, storage, _root) = fixture().await;
+        save_security_settings(
+            &state,
+            SettingsScope::Install,
+            save(SecurityOverrides {
+                sandbox_enabled: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("install save");
+        let mut recorded = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .pop()
+            .expect("the save's record")
+            .metadata["new_state"]
+            .clone();
+        let effective = recorded["effective"].as_object_mut().unwrap();
+        for list in ["local_sockets", "egress_hosts", "environment_passthrough"] {
+            effective.remove(list).expect("a list of its own");
+        }
+        let earlier = read_record(recorded).expect("still reads");
+        assert!(earlier.response.effective.local_sockets.is_empty());
+
+        state
+            .runtime_config
+            .write()
+            .unwrap()
+            .sandbox
+            .environment_passthrough = vec!["GH_TOKEN".into()];
+        for _ in 0..2 {
+            record_install_settings_in_force(&state)
+                .await
+                .expect("audit at startup");
+        }
+        assert_eq!(
+            security_summaries(&storage).await,
+            [
+                "security settings saved for the install: sandbox relaxed",
+                "security settings found in the configuration file for the install: variables passed to commands added GH_TOKEN",
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_changed_sandbox_network_is_recorded_by_what_it_was_and_is() {
+        let (state, storage, _root) = fixture().await;
+        for network in [
+            swage_config::SandboxNetwork::None,
+            swage_config::SandboxNetwork::Open,
+        ] {
+            save_security_settings(
+                &state,
+                SettingsScope::Install,
+                save(SecurityOverrides {
+                    sandbox_network: Some(network),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("save");
+        }
+        assert_eq!(
+            security_summaries(&storage).await,
+            [
+                "security settings saved for the install: sandbox network changed from open to none",
+                "security settings saved for the install: sandbox network changed from none to open",
+            ]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1956,6 +2278,7 @@ mod tests {
             sandbox_network: None,
             access_gate: None,
             require_approval: Some(require_approval),
+            ..Default::default()
         };
         save_security_settings(&state, SettingsScope::Install, save(overrides(vec![])))
             .await

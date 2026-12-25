@@ -137,6 +137,9 @@ pub(super) struct CallUsage {
     pub(super) output: u32,
     pub(super) cache_read: Option<u32>,
     pub(super) cache_write: Option<u32>,
+    /// Of `cache_write`, what is kept for the longer of the maker's two
+    /// lifetimes, where the program tells the two apart.
+    pub(super) cache_write_long: Option<u32>,
 }
 
 /// Why a program did not finish the work, in words for the person.

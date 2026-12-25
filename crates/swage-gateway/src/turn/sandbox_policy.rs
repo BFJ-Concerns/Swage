@@ -140,7 +140,7 @@ impl PolicySource {
     /// What the turn's commands may reach as the record stands: the one
     /// derivation, made when the turn's dispatcher is built and again after
     /// every change.
-    async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
+    async fn derive(&self) -> Result<Derived, swage_core::SandboxError> {
         let roots = PolicyRoots::from_environment(&self.state.config_root)?;
         let placement = self.state.provider_call_placement_file.as_deref();
         let workspace_policy = self.workspace_policy().await;
@@ -158,7 +158,10 @@ impl PolicySource {
         }
         // The gateway takes a request from its own machine as the person's.
         policy.refused_ports.extend(self.state.gateway_port);
-        Ok(policy)
+        Ok(Derived {
+            places: places_told_by(&policy, &workspace_policy.read_only_limits),
+            reach: policy,
+        })
     }
 
     /// `reach` as a command is started under it: with the host's git
@@ -200,6 +203,18 @@ impl PolicySource {
     }
 }
 
+/// One derivation from the record.
+struct Derived {
+    reach: swage_sandbox::SandboxConfig,
+    places: Vec<Place>,
+}
+
+/// A path the record names, and where it led when the policy was derived.
+struct Place {
+    path: std::path::PathBuf,
+    led_to: Option<std::path::PathBuf>,
+}
+
 /// The policy a turn's commands run under at one moment. Whoever starts a
 /// command under it holds it until the command ends: the host signer it
 /// points git at stops when the policy is dropped.
@@ -237,7 +252,7 @@ impl GrantedReach for TurnSandbox {
     /// confines itself is told where that sandbox is switched off too, and
     /// without waiting for a call that is running in it.
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
-        self.source.reach().await
+        Ok(self.source.derive().await?.reach)
     }
 }
 
@@ -253,24 +268,31 @@ fn same_reach(left: &swage_sandbox::SandboxConfig, right: &swage_sandbox::Sandbo
     }
 }
 
-/// The paths `reach` opens that hold no link, so that one put into them later
-/// is told by looking. A path that already holds one, such as a file of the
-/// operator's ssh configuration, is theirs as it stands.
-fn places_opened(reach: &swage_sandbox::SandboxConfig) -> Vec<std::path::PathBuf> {
+/// The paths whose leading somewhere else makes the policy another one: those
+/// `reach` opens, and those of the folders kept read-only wherever they lead.
+/// A folder kept read-only outside all the turn may write is in no mount of
+/// `reach`, and a link can bring it into one.
+fn places_told_by(
+    reach: &swage_sandbox::SandboxConfig,
+    read_only_limits: &[std::path::PathBuf],
+) -> Vec<Place> {
     reach
         .write_paths
         .iter()
         .chain(&reach.read_only_paths)
-        .filter(|path| led_elsewhere(path).is_none())
-        .cloned()
+        .chain(read_only_limits)
+        .map(|path| Place {
+            path: path.clone(),
+            led_to: led_elsewhere(path),
+        })
         .collect()
 }
 
 /// The policy and the sandbox a turn's calls run in, as last derived.
 struct Live {
-    /// What the policy opens, by paths that named it when this was derived
-    /// ([`places_opened`]).
-    places: Vec<std::path::PathBuf>,
+    /// The paths the policy rests on, as they led when it was derived
+    /// ([`places_told_by`]).
+    places: Vec<Place>,
     /// The count of changes this was derived at.
     revision: u64,
     policy: Arc<TurnPolicy>,
@@ -280,11 +302,13 @@ struct Live {
 }
 
 impl Live {
-    /// Whether every path the policy opens still names the place it did.
+    /// Whether every path the policy rests on still leads where it did.
     /// Nothing tells of a folder replaced by a link, and a process started
     /// under the policy would be given wherever the link leads.
     fn is_where_it_was(&self) -> bool {
-        self.places.iter().all(|path| led_elsewhere(path).is_none())
+        self.places
+            .iter()
+            .all(|place| led_elsewhere(&place.path) == place.led_to)
     }
 }
 
@@ -340,7 +364,7 @@ impl TurnSandbox {
         // Read before the record is, so a change made while this derivation
         // reads leaves the turn behind the count and it derives again.
         let revision = grants.revision();
-        let reach = source.reach().await?;
+        let Derived { reach, places } = source.derive().await?;
         let policy = Arc::new(source.policy(reach).await?);
         let build = build_turn_sandbox(
             &source.state,
@@ -357,7 +381,7 @@ impl TurnSandbox {
             isolation: build.isolation,
             runs_tools: build.sandbox.is_some(),
             live: Some(RwLock::new(Live {
-                places: places_opened(policy.reach()),
+                places,
                 revision,
                 policy,
                 sandbox: build.sandbox,
@@ -374,6 +398,14 @@ impl TurnSandbox {
 
     pub(super) fn backend(&self) -> SandboxBackend {
         self.backend
+    }
+
+    /// Whether a command is kept from the local sockets the policy does not
+    /// name: by the kernel, or by the mounts of a sandbox that has them.
+    pub(crate) fn refuses_sockets(&self) -> bool {
+        self.live.is_some()
+            && (self.backend == SandboxBackend::Bubblewrap
+                || swage_sandbox::KernelRefusals::here().socket_paths)
     }
 
     /// Whether the turn's tool calls run in a sandbox process, and so
@@ -424,9 +456,9 @@ impl TurnSandbox {
                 message: "the turn's sandbox has shut down".into(),
             });
         }
-        let reach = self.source.reach().await?;
+        let Derived { reach, places } = self.source.derive().await?;
         if same_reach(&reach, current.policy.reach()) {
-            current.places = places_opened(&reach);
+            current.places = places;
             current.revision = revision;
             return Ok(());
         }
@@ -464,7 +496,7 @@ impl TurnSandbox {
             return Err(swage_core::SandboxError::Unavailable { message });
         }
         let replaced = std::mem::replace(&mut current.sandbox, build.sandbox);
-        current.places = places_opened(policy.reach());
+        current.places = places;
         current.policy = policy;
         current.revision = revision;
         if let Some(replaced) = replaced
@@ -677,13 +709,13 @@ mod tests {
         let alias = root.path().join("alias.toml");
         std::fs::hard_link(&previous, &alias).unwrap();
         source.config.permission_preset = PermissionPreset::Workspace;
-        let error = source.reach().await.expect_err("a second name");
+        let error = source.derive().await.err().expect("a second name");
         assert!(error.to_string().contains("has another name"), "{error}");
         std::fs::remove_file(alias).unwrap();
 
         for preset in [PermissionPreset::ReadOnly, PermissionPreset::Workspace] {
             source.config.permission_preset = preset;
-            let policy = source.reach().await.unwrap();
+            let policy = source.derive().await.unwrap().reach;
             assert!(policy.read_only_paths.contains(&path), "{preset:?}");
             assert_eq!(
                 policy.working_directory_is_writable(),
@@ -755,6 +787,76 @@ mod tests {
         std::fs::rename(&aside, &folder).unwrap();
         let policy = sandbox.policy().await.unwrap().unwrap();
         assert!(policy.reach().write_paths.contains(&folder));
+    }
+
+    /// A read-only folder the turn may not write near is moved into its
+    /// writable one while it runs, with a link left behind: the turn's next
+    /// command holds the folder read-only where it is now, and wherever the
+    /// link is then made to lead.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_only_folder_moved_while_a_turn_runs_stays_read_only_for_it() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let (project, reference) = (root.join("project"), root.join("reference"));
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&reference).unwrap();
+        let config = sandboxed_turn_config();
+        let (state, topic_id) = sandboxed_gateway(&root, config.clone(), vec![]).await;
+        attach_working_folder(&state, topic_id, &project, &["read", "write"]).await;
+        let attachments = WorkspaceAttachmentService::from_state(state.clone());
+        let attached = attachments
+            .attach_workspace(
+                topic_id,
+                CreateWorkspaceAttachmentRequest {
+                    path: reference.to_string_lossy().into_owned(),
+                    label: None,
+                    set_as_default: false,
+                    active_session_id: None,
+                    permissions: vec!["read".into()],
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .storage
+            .set_workspace_trust(attached.id, false)
+            .await
+            .unwrap();
+        let source = PolicySource {
+            credentials: crate::git_credential::CredentialServer::start(
+                state.storage.clone(),
+                None,
+                None,
+                Some(state.config_root.clone()),
+            )
+            .unwrap(),
+            state,
+            config,
+            agent_config: AgentConfig::new("gateway")
+                .with_workspace(&project, vec![project.clone()]),
+            skill_files: Default::default(),
+            session_metadata: None,
+            topic_id: Some(topic_id),
+            active_workspace_attachment_id: None,
+            session_id: None,
+            turn_id: None,
+        };
+        let sandbox = TurnSandbox::start(source, None).await.unwrap();
+        sandbox.policy().await.unwrap().unwrap();
+
+        let (inside, again) = (project.join("reference"), project.join("again"));
+        std::fs::rename(&reference, &inside).unwrap();
+        std::os::unix::fs::symlink(&inside, &reference).unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().write_paths.contains(&project));
+        assert!(policy.reach().read_only_paths.contains(&inside));
+
+        std::fs::rename(&inside, &again).unwrap();
+        std::fs::remove_file(&reference).unwrap();
+        std::os::unix::fs::symlink(&again, &reference).unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().read_only_paths.contains(&again));
     }
 
     /// A worker's worktree hangs off the data root as that is configured,

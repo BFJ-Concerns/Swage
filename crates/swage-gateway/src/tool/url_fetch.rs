@@ -680,13 +680,17 @@ fn ensure_public_ip(ip: IpAddr, tool_name: &str) -> Result<(), ToolError> {
             message: format!("Blocked private or metadata destination: {ip}"),
         });
     }
-    if swage_provider::own_addresses::leads_here(ip) {
-        return Err(ToolError::ExecutionFailed {
-            name: tool_name.to_owned(),
-            message: format!("Blocked destination on this machine: {ip}"),
-        });
-    }
-    Ok(())
+    let message = match swage_provider::own_addresses::leads_here(ip) {
+        Ok(false) => return Ok(()),
+        Ok(true) => format!("Blocked destination on this machine: {ip}"),
+        Err(error) => format!(
+            "Blocked destination {ip}: Swage could not read the network addresses of the machine it runs on, so it cannot tell whether this is one of them: {error}"
+        ),
+    };
+    Err(ToolError::ExecutionFailed {
+        name: tool_name.to_owned(),
+        message,
+    })
 }
 
 fn ensure_connected_peer_is_safe(
