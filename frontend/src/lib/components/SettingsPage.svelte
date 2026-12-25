@@ -7,7 +7,8 @@
 <script lang="ts">
   import "./settings/controls.css";
   import { onDestroy, onMount, untrack } from "svelte";
-  import { fetchSettings, restartGateway, saveSettings } from "../api/settings";
+  import { fetchSettings, saveSettings } from "../api/settings";
+  import { restartAndWait } from "../gateway-restart";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
   import { runtimeFieldRefusals, runtimeSections, runtimeSettingsForSave } from "../runtime-settings";
@@ -96,7 +97,36 @@
   // what was saved while the field shows an edit that has not been.
   const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || bundlesDraft !== null || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0);
 
+  // A number field gives its figure when the person leaves it or presses
+  // Enter. Until then the figure typed is an edit the page has not been
+  // given: it counts as unsaved, and is taken when the page or this
+  // browser tab is left with the field still in focus, since closing,
+  // reloading and Back leave no field.
+  let untakenNumber = $state<HTMLInputElement | null>(null);
+  function noteNumberTyped(event: Event): void {
+    const field = event.target;
+    if (field instanceof HTMLInputElement && field.type === "number") untakenNumber = field;
+  }
+  function noteNumberTaken(event: Event): void {
+    if (event.target === untakenNumber) untakenNumber = null;
+  }
+  function takeTypedNumber(): void {
+    const field = untakenNumber;
+    if (!field) return;
+    untakenNumber = null;
+    // What leaving the field would have raised.
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  // Another Settings page, or another place, takes the field off the
+  // screen: its figure is taken first, while the field is still there.
+  $effect.pre(() => {
+    void tab;
+    void active;
+    untrack(takeTypedNumber);
+  });
+
   function warnBeforeUnload(event: BeforeUnloadEvent): void {
+    takeTypedNumber();
     if (!editsPending && !isPersisting && !refusedEditsShown) return;
     event.preventDefault();
     event.returnValue = "";
@@ -342,6 +372,7 @@
   }
 
   let readSettingsRevision = 0;
+  let readings = $state(0);
   let refreshRetry: ReturnType<typeof window.setTimeout> | undefined;
   let refreshAttempts = $state(0);
   $effect(() => {
@@ -361,6 +392,7 @@
       settings.listed_model_counts = live.listed_model_counts;
       settings.agent_set_addresses = live.agent_set_addresses;
       saved = live;
+      readings += 1;
       const previous = JSON.parse(savedRequest) as SettingsPayload;
       adoptCatalogue(previous, baseline, live);
       previous.providers = providersForSave(live, live);
@@ -458,13 +490,31 @@
     await onSettingsSaved?.();
   }
 
+  let restarting = $state(false);
+  // Counts the restarts made here, so what a page read from the run before
+  // is read again.
+  let restarts = $state(0);
   async function restart(): Promise<void> {
+    if (restarting) return;
+    // An edit still waiting for its save would be lost with the run.
+    if (editsPending && !(await persist())) return;
+    restarting = true;
+    error = null;
+    saveSucceeded = false;
+    status = "Restarting Swage…";
     try {
-      const response = await restartGateway();
-      saveSucceeded = false;
-      status = response.guidance;
+      const live = await restartAndWait();
+      if (settings) settings.restart_required = live.restart_required;
+      restarts += 1;
+      readSettingsRevision = settingsRevision - 1;
+      refreshAttempts += 1;
+      saveSucceeded = true;
+      status = "Swage restarted. Every saved setting is in force.";
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to restart gateway.";
+      status = "";
+      error = err instanceof Error ? err.message : "Swage could not be restarted.";
+    } finally {
+      restarting = false;
     }
   }
 
@@ -518,7 +568,7 @@
 <svelte:window onbeforeunload={warnBeforeUnload} />
 
 {#snippet saveStatus()}
-  {@const unsaved = editsPending || refusedEditsShown}
+  {@const unsaved = editsPending || refusedEditsShown || untakenNumber !== null}
   <span class="save-state" class:saving={isPersisting} class:failed={saveFailed} class:unsaved={!isPersisting && !saveFailed && unsaved} role="status">
     {isPersisting ? "Saving…" : saveFailed ? "Not saved" : unsaved ? "Changes not saved yet" : "All changes saved"}
   </span>
@@ -548,7 +598,7 @@
         {#if failedSave}{@render errorNotice()}{/if}
       </div>
     {/if}
-    <div class="settings-scroll">
+    <div class="settings-scroll" oninput={noteNumberTyped} onchange={noteNumberTaken} onfocusout={noteNumberTaken}>
       {@render settingsForm()}
     </div>
   </div>
@@ -582,15 +632,13 @@
     {#if status}
       <div class="notice" class:success={saveSucceeded} role={saveSucceeded ? "status" : undefined}>
         <span>{status}</span>
-        {#if settings.can_restart && !saveSucceeded}
-          <button type="button" class="btn small" onclick={restart}>Restart the gateway</button>
-        {/if}
       </div>
-    {:else if settings.restart_required}
+    {:else if settings.restart_required && tab !== "providers"}
+      <!-- The Providers page says this beside the list it is about. -->
       <div class="notice warning">
-        <span>The saved provider and model changes take effect when the gateway restarts.</span>
+        <span>The saved change to what stands around provider calls takes effect when Swage restarts, which ends every running turn.</span>
         {#if settings.can_restart}
-          <button type="button" class="btn small" onclick={restart}>Restart the gateway</button>
+          <button type="button" class="btn small" disabled={restarting} onclick={restart}>Restart Swage</button>
         {/if}
       </div>
     {/if}
@@ -602,16 +650,22 @@
     {#if editsGatewaySettings && !settings}
       <p class="settings-empty">{error ? "" : "Loading settings…"}</p>
     {:else if tab === "providers" && settings}
+      {#key restarts}
       <ProviderSettingsPanel
         bind:settings
         savedProviders={saved?.providers ?? {}}
         modelEffortChoices={saved?.model_effort_choices ?? {}}
         {providerCredentialRevisions}
         focusProvider={provider}
+        gatewayRun={saved?.revision.gateway_run}
+        {readings}
         {isPersisting}
         bind:error
         bind:baseUrlDrafts
+        {restarting}
+        onrestart={() => void restart()}
       />
+      {/key}
     {:else if tab === "generation" && settings}
       <GenerationSettingsPanel bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
     {:else if tab === "voice" && settings}

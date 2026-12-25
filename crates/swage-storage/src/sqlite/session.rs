@@ -449,6 +449,52 @@ impl SessionStore for SqliteStorage {
         .await
     }
 
+    async fn list_sessions_set_going_by(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<Session>, StorageError> {
+        self.with_conn(|conn| {
+            // The work is followed down through sessions and workflow runs
+            // alike. A run composed from another records no dispatching
+            // session of its own and belongs to its parent's chain; one
+            // that records its own is reached through that session.
+            let mut stmt = conn.prepare(&format!(
+                "WITH RECURSIVE work(kind, id) AS (
+                     SELECT 'session', ?1
+                     UNION
+                     SELECT 'session', below.id
+                       FROM work JOIN sessions AS below
+                         ON work.kind = 'session'
+                        AND below.origin_source_id = work.id
+                        AND below.origin_kind IN ('delegation', 'memory_curation')
+                     UNION
+                     SELECT 'run', run.id
+                       FROM work JOIN workflow_runs AS run
+                         ON work.kind = 'session'
+                        AND run.dispatching_session_id = work.id
+                     UNION
+                     SELECT 'run', run.id
+                       FROM work JOIN workflow_runs AS run
+                         ON work.kind = 'run'
+                        AND run.parent_run_id = work.id
+                        AND run.dispatching_session_id IS NULL
+                     UNION
+                     SELECT 'session', worker.id
+                       FROM work JOIN sessions AS worker
+                         ON work.kind = 'run'
+                        AND worker.origin_kind = 'workflow_worker'
+                        AND worker.origin_source_id = work.id
+                 )
+                 SELECT {SESSION_COLUMNS} FROM sessions
+                 WHERE sessions.id IN (SELECT id FROM work WHERE kind = 'session')
+                 ORDER BY (sessions.id = ?1) DESC, sessions.created_at, sessions.id"
+            ))?;
+            let rows = stmt.query_map(params![session_id.to_string()], row_to_session)?;
+            rows.collect()
+        })
+        .await
+    }
+
     async fn delete_session(&self, id: Uuid) -> Result<bool, StorageError> {
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -457,7 +503,14 @@ impl SessionStore for SqliteStorage {
                 crate::sqlite::turn_queue::QueueRemoval::Conversation,
                 id,
             )?;
-            tx.execute("UPDATE schedule_runs SET state = 'failed', error_message = 'target session deleted', completed_at = ?2 WHERE session_id = ?1 AND state IN ('pending', 'running')", params![id.to_string(), Utc::now().to_rfc3339()])?;
+            // A schedule outlives the session its run is in where it has
+            // since been pointed elsewhere.
+            crate::sqlite::schedule::end_open_runs(
+                &tx,
+                "session_id = ?1",
+                params![id.to_string()],
+                crate::sqlite::schedule::CONVERSATION_DELETED,
+            )?;
             let affected = tx.execute(
                 "DELETE FROM sessions WHERE id = ?1",
                 params![id.to_string()],
@@ -1776,5 +1829,115 @@ mod tests {
         storage.delete_session(session.id).await.unwrap();
 
         assert!(storage.get_session(session.id).await.unwrap().is_none());
+    }
+
+    /// The work a session set going is followed down through delegation,
+    /// memory passes and workflow runs, the runs composed from them
+    /// included, and stops at what other sessions set going.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_is_listed_with_every_session_its_work_set_going() {
+        use crate::store::WorkflowStore;
+
+        let (storage, topic_id) = make_storage_with_topic().await;
+        let open = |origin: SessionOrigin| {
+            let storage = &storage;
+            async move {
+                storage
+                    .create_session(NewSession {
+                        origin,
+                        ..new_session(topic_id)
+                    })
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        let conversation = open(SessionOrigin::Direct).await;
+        let delegated = open(SessionOrigin::Delegation {
+            parent_session_id: conversation,
+        })
+        .await;
+        let delegated_again = open(SessionOrigin::Delegation {
+            parent_session_id: delegated,
+        })
+        .await;
+        let memory_pass = open(SessionOrigin::MemoryCuration {
+            attended_session_id: Some(conversation),
+        })
+        .await;
+        let run = storage
+            .create_workflow_run(crate::model::NewWorkflowRun {
+                dispatching_session_id: Some(delegated),
+                ..crate::fixtures::new_workflow_run(topic_id)
+            })
+            .await
+            .unwrap()
+            .id;
+        let composed = storage
+            .create_workflow_run(crate::model::NewWorkflowRun {
+                parent_run_id: Some(run),
+                parent_seq: Some(1),
+                ..crate::fixtures::new_workflow_run(topic_id)
+            })
+            .await
+            .unwrap()
+            .id;
+        let worker = open(SessionOrigin::WorkflowWorker { run_id: run }).await;
+        let composed_worker = open(SessionOrigin::WorkflowWorker { run_id: composed }).await;
+        // Someone else's work, and a run nobody's session dispatched.
+        let stranger = open(SessionOrigin::Direct).await;
+        let strangers_child = open(SessionOrigin::Delegation {
+            parent_session_id: stranger,
+        })
+        .await;
+        let operator_run = storage
+            .create_workflow_run(crate::fixtures::new_workflow_run(topic_id))
+            .await
+            .unwrap()
+            .id;
+        let operator_worker = open(SessionOrigin::WorkflowWorker {
+            run_id: operator_run,
+        })
+        .await;
+
+        let ids = |sessions: Vec<Session>| -> Vec<Uuid> {
+            sessions.into_iter().map(|session| session.id).collect()
+        };
+        let below = ids(storage
+            .list_sessions_set_going_by(conversation)
+            .await
+            .unwrap());
+        assert_eq!(below[0], conversation, "the session itself comes first");
+        let mut rest = below[1..].to_vec();
+        rest.sort();
+        let mut expected = vec![
+            delegated,
+            delegated_again,
+            memory_pass,
+            worker,
+            composed_worker,
+        ];
+        expected.sort();
+        assert_eq!(rest, expected);
+        for other in [stranger, strangers_child, operator_worker] {
+            assert!(!below.contains(&other));
+        }
+
+        // Part of the way down, only what lies below is listed.
+        let mut below_delegated = ids(storage.list_sessions_set_going_by(delegated).await.unwrap());
+        assert_eq!(below_delegated.remove(0), delegated);
+        below_delegated.sort();
+        let mut expected = vec![delegated_again, worker, composed_worker];
+        expected.sort();
+        assert_eq!(below_delegated, expected);
+
+        assert!(
+            storage
+                .list_sessions_set_going_by(Uuid::new_v4())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a session that is not stored has nothing listed"
+        );
     }
 }

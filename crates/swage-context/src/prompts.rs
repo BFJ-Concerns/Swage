@@ -11,7 +11,12 @@ use swage_config::prompt_rule::PromptRule;
 use swage_core::{ChatMessage, Role};
 
 use crate::element::ContextElement;
+use crate::opening::{OpeningPart, OpeningText};
 use crate::tokeniser::Tokeniser;
+
+/// Stands for a file path on the instructions the configuration resolved,
+/// which come from several files.
+const RESOLVED_INSTRUCTIONS: &str = "resolved-instructions";
 
 /// A context element that assembles prompt rules into a system instruction message.
 ///
@@ -56,7 +61,7 @@ impl PromptsElement {
                 priority: 0,
                 content: instructions.to_string(),
                 source_level: HierarchyLevel::Global,
-                file_path: "resolved-instructions".into(),
+                file_path: RESOLVED_INSTRUCTIONS.into(),
             });
             if instruction_sources.is_empty() {
                 source_levels.push(HierarchyLevel::Global);
@@ -110,6 +115,26 @@ impl ContextElement for PromptsElement {
             return 0;
         }
         tokeniser.count_messages(&self.content())
+    }
+
+    /// Each rule is a part, known by the file it was read from.
+    fn opening_text(&self) -> Option<OpeningText> {
+        Some(OpeningText {
+            parts: self
+                .rules
+                .iter()
+                .map(|rule| {
+                    let file = rule.file_path.display().to_string();
+                    let label = if file == RESOLVED_INSTRUCTIONS {
+                        "The operator's instructions".to_owned()
+                    } else {
+                        format!("The guidance in {file}")
+                    };
+                    OpeningPart::new(file, label, &rule.content)
+                })
+                .collect(),
+            separator: "\n\n",
+        })
     }
 
     fn source(&self) -> String {

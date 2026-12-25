@@ -53,6 +53,11 @@ impl ContextElement for HistoryElement {
     fn source(&self) -> String {
         "thread history".to_string()
     }
+
+    /// The conversation itself: it grows with each turn.
+    fn opening_text(&self) -> Option<crate::opening::OpeningText> {
+        None
+    }
 }
 
 #[cfg(test)]

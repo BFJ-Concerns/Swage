@@ -1,10 +1,19 @@
-//! Which session and turn a completion is made for, and which recorded
-//! attempt a request to a provider's endpoint is sent for.
+//! Which session and turn a completion is made for, what it is for, and
+//! which recorded attempt a request to a provider's endpoint is sent for.
 //!
 //! A provider call carries no session of its own, so whoever runs a turn
 //! sets [`COMPLETION_ATTRIBUTION`] around it, and a provider that records
 //! its completions reads it when a call starts. A completion made outside
 //! any such scope has no attribution.
+//!
+//! What a call is for is named the same way, by whoever asks for it
+//! ([`made_for`]): a turn names its rounds around the whole of its
+//! execution, and anything else the turn asks a model for on the way, a
+//! summary or a judgement, names itself around its own call, the nearer
+//! name standing. A call nobody named is recorded as for nothing known
+//! ([`current_purpose`]). A call made outside any session can still be
+//! work a session set going, a workflow run's wake check for one, and
+//! names that session beside its purpose ([`MadeFor::caused_by`]).
 //!
 //! An attempt is named the same way, one layer down. Whoever opens the
 //! record of an attempt names it ([`opening_attempt`], [`during_attempt`])
@@ -18,6 +27,7 @@
 
 use std::future::Future;
 
+pub use swage_protocol::hosting::ModelCallPurpose;
 use uuid::Uuid;
 
 /// The session a completion serves and, where one is known, its turn.
@@ -39,6 +49,56 @@ pub fn current_attribution() -> Option<CompletionAttribution> {
     COMPLETION_ATTRIBUTION
         .try_with(|attribution| *attribution)
         .ok()
+}
+
+/// What a completion is for and, where it is made outside any session,
+/// the session whose work asked for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MadeFor {
+    pub purpose: ModelCallPurpose,
+    /// The session whose work set going a call made outside any session's
+    /// own scope. A call made inside a session is that session's
+    /// ([`CompletionAttribution`]) and names none here.
+    pub caused_by: Option<Uuid>,
+}
+
+impl MadeFor {
+    /// A call made for `purpose` in whatever session it is attributed to.
+    #[must_use]
+    pub fn purpose(purpose: ModelCallPurpose) -> Self {
+        Self {
+            purpose,
+            caused_by: None,
+        }
+    }
+
+    /// A call made for `purpose` outside any session, as the work of
+    /// `session` where a session set it going.
+    #[must_use]
+    pub fn outside_a_session(purpose: ModelCallPurpose, session: Option<Uuid>) -> Self {
+        Self {
+            purpose,
+            caused_by: session,
+        }
+    }
+}
+
+tokio::task_local! {
+    /// Set around the calls made for one purpose. Private, so that
+    /// [`made_for`] is the only way in.
+    static MADE_FOR: MadeFor;
+}
+
+/// What the call being made on this task is for, if whoever asked for it
+/// said.
+pub fn current_purpose() -> Option<MadeFor> {
+    MADE_FOR.try_with(|made_for| *made_for).ok()
+}
+
+/// Run `future` with every completion it makes named as made for
+/// `made_for`, but for those a nearer scope names otherwise.
+pub async fn made_for<F: Future>(made_for: MadeFor, future: F) -> F::Output {
+    MADE_FOR.scope(made_for, future).await
 }
 
 /// The key a provider that routes requests to its prompt cache by one is
@@ -103,6 +163,7 @@ pub async fn during_attempt<F: Future>(attempt: AttemptId, future: F) -> F::Outp
 pub(crate) struct CallPurpose {
     attribution: Option<CompletionAttribution>,
     attempt: Option<AttemptId>,
+    made_for: Option<MadeFor>,
 }
 
 impl CallPurpose {
@@ -111,6 +172,7 @@ impl CallPurpose {
         Self {
             attribution: current_attribution(),
             attempt: current_attempt(),
+            made_for: current_purpose(),
         }
     }
 
@@ -119,6 +181,7 @@ impl CallPurpose {
         let Self {
             attribution,
             attempt,
+            made_for: purpose,
         } = self;
         let named = async move {
             match attempt {
@@ -126,9 +189,49 @@ impl CallPurpose {
                 None => future.await,
             }
         };
+        let purposed = async move {
+            match purpose {
+                Some(purpose) => made_for(purpose, named).await,
+                None => named.await,
+            }
+        };
         match attribution {
-            Some(attribution) => COMPLETION_ATTRIBUTION.scope(attribution, named).await,
-            None => named.await,
+            Some(attribution) => COMPLETION_ATTRIBUTION.scope(attribution, purposed).await,
+            None => purposed.await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_call_names_the_nearest_purpose_around_it_and_none_outside_any() {
+        assert_eq!(current_purpose(), None);
+        let reply = MadeFor::purpose(ModelCallPurpose::Reply);
+        let summary = MadeFor::purpose(ModelCallPurpose::ConversationSummary);
+        made_for(reply, async {
+            assert_eq!(current_purpose(), Some(reply));
+            made_for(summary, async {
+                assert_eq!(current_purpose(), Some(summary));
+            })
+            .await;
+            assert_eq!(current_purpose(), Some(reply));
+        })
+        .await;
+        assert_eq!(current_purpose(), None);
+    }
+
+    #[tokio::test]
+    async fn what_is_spawned_to_serve_a_call_keeps_what_the_call_is_for() {
+        let session = Uuid::new_v4();
+        let wake_check =
+            MadeFor::outside_a_session(ModelCallPurpose::WorkflowWakeCheck, Some(session));
+        let carried = made_for(wake_check, async { CallPurpose::current() }).await;
+        let seen = tokio::spawn(carried.carried(async { current_purpose() }))
+            .await
+            .expect("the spawned task ends");
+        assert_eq!(seen, Some(wake_check));
     }
 }

@@ -15,6 +15,7 @@
   import type { StepFiller } from "../protocol/StepFiller";
   import type { EffortControl } from "../protocol/EffortControl";
   import type { RequireApprovalEntry } from "../protocol/RequireApprovalEntry";
+  import type { OpeningAccount } from "../protocol/OpeningAccount";
   import type { ProviderAttemptOutcome } from "../protocol/ProviderAttemptOutcome";
   import type { TurnIsolationView } from "../protocol/TurnIsolationView";
   import {
@@ -24,6 +25,7 @@
   import Icon from "./Icon.svelte";
   import ToolsWithoutEffect from "./ToolsWithoutEffect.svelte";
   import { formatElapsed } from "../run-times";
+  import { cachedInputWords } from "../model-call-words";
 
   interface Props {
     turnId: string;
@@ -190,6 +192,33 @@
   const fullRequests = $derived(Array.from(new Map(requests.map(request => [request.round, request])).values()));
   const totalTokens = $derived(report?.total_tokens ?? 0);
   const turnGraph = $derived(report?.turn_graph);
+  // The definitions of the tools go with every request beside the context,
+  // the dearest first here, since a reader comes to see what costs most.
+  const toolDefinitions = $derived(
+    [...(report?.tool_definitions ?? [])].sort((a, b) => b.token_count - a.token_count),
+  );
+  const toolTokens = $derived(toolDefinitions.reduce((sum, tool) => sum + tool.token_count, 0));
+  const opening = $derived(report?.opening ?? null);
+
+  function openingStatement(opening: OpeningAccount): string {
+    if (opening.first_sent_by !== turnId) {
+      return "The instructions and tools sent ahead of the conversation are the ones an earlier turn sent, so the provider can reuse what it has already read.";
+    }
+    switch (opening.opened_for) {
+      case "first":
+        return "This turn was the first to send the instructions and tools ahead of the conversation.";
+      case "model":
+        return "The instructions and tools ahead of the conversation were sent afresh, because another model answered this turn.";
+      case "tools":
+        return "The instructions and tools ahead of the conversation were sent afresh, because a tool was added or changed.";
+      case "compaction":
+        return "The instructions and tools ahead of the conversation were sent afresh, because a summary took the place of its earlier messages, or some of those were left out.";
+      case "assembly":
+        return "The instructions and tools ahead of the conversation were sent afresh, because what composes the context leaves out different parts than before.";
+      case "unrecoverable":
+        return "The instructions and tools ahead of the conversation were sent afresh, because the ones sent before could not be read back whole.";
+    }
+  }
 
   function fillerLabel(filler: StepFiller): string {
     switch (filler.kind) {
@@ -230,7 +259,9 @@
   {:else if report}
     <p class="summary">
       Assembled by <strong>{report.assembly_name}</strong> — request total:
-      {totalTokens} tokens in {durationMs}&nbsp;ms. The
+      {totalTokens} tokens in {durationMs}&nbsp;ms{toolDefinitions.length > 0
+        ? `, and about ${toolTokens} more for the definitions of ${toolDefinitions.length} ${toolDefinitions.length === 1 ? "tool" : "tools"}`
+        : ""}. The
       {report.elements.length} per-element estimates below are non-additive and
       do not sum to the request total.
     </p>
@@ -262,8 +293,45 @@
             <td class="numeric">{element.token_count}</td>
           </tr>
         {/each}
+        {#if toolDefinitions.length > 0}
+          <tr>
+            <td>tool definitions</td>
+            <td>
+              <details>
+                <summary>{toolDefinitions.length} {toolDefinitions.length === 1 ? "tool" : "tools"} sent with each request</summary>
+                <table class="tool-definitions">
+                  <thead>
+                    <tr>
+                      <th scope="col">Tool</th>
+                      <th scope="col" class="numeric">Estimated tokens</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {#each toolDefinitions as tool (tool.name)}
+                      <tr>
+                        <td>{tool.name}</td>
+                        <td class="numeric">{tool.token_count}</td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </details>
+            </td>
+            <td class="numeric">{toolTokens}</td>
+          </tr>
+        {/if}
       </tbody>
     </table>
+
+    {#if opening}
+      <section aria-label="Opening">
+        <h3>Opening</h3>
+        <p>{openingStatement(opening)}</p>
+        {#if opening.told?.length}
+          <p>Changes this turn told the model of: {opening.told.join(", ")}</p>
+        {/if}
+      </section>
+    {/if}
 
     {#if model || effort || attempts.length > 0 || report.budget != null || report.budget_remaining != null}
       <section aria-label="Effective request">
@@ -330,7 +398,11 @@
               <div>{attempt.provider} · {attempt.model_id} · route {attempt.route_id}</div>
               <div>Started: {new Date(attempt.started_at_ms).toISOString()}</div>
               <div>Ended: {attempt.ended_at_ms == null ? "Outstanding" : new Date(attempt.ended_at_ms).toISOString()}</div>
-              {#if attempt.usage}<div>Usage: {attempt.usage.input_tokens} in, {attempt.usage.output_tokens} out</div>{/if}
+              {#if attempt.usage}
+                {@const cached = cachedInputWords(attempt.usage.cache_read_input_tokens, attempt.usage.cache_write_input_tokens)}
+                <div>Usage: {attempt.usage.input_tokens} in, {attempt.usage.output_tokens} out</div>
+                {#if cached}<div>Prompt cache: {cached}</div>{/if}
+              {/if}
               {#if attempt.error}<pre>{attempt.error}</pre>{/if}
               {#if attempt.destination?.url}<div>Endpoint: {attempt.destination.url}</div>{/if}
               {#if attempt.request}

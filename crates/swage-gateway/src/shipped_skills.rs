@@ -148,7 +148,7 @@ pub(crate) const SHIPPED_SKILLS: &[ShippedSkill] = &[
         name: "project-docs",
         source: include_str!("../../../shipped/skills/project-docs/SKILL.md"),
         files: PROJECT_DOCS_FILES,
-        on_by_default: true,
+        on_by_default: false,
     },
     ShippedSkill {
         name: "research",

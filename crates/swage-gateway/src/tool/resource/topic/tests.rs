@@ -2,14 +2,14 @@
 //! the sidebar and the topic's settings page do it.
 
 use serde_json::{Value, json};
-use swage_core::{PermissionDeniedReason, ToolError};
+use swage_core::ToolError;
 use swage_protocol::client::permission::PermissionPreset;
-use swage_tool::{
-    permission::{PermissionCheckResult, PermissionConfig},
-    session_policy::{CallEffect, SessionPolicy, TurnAttendance, TurnCallPolicy},
-};
+use swage_tool::session_policy::{CallEffect, SessionPolicy, TurnAttendance, TurnCallPolicy};
 
-use super::super::tests::{context, resource_tool, sqlite_state_with_session};
+use super::super::tests::{
+    asked_about_and_refused_when_read_only, context, resource_tool, sqlite_state_with_session,
+    told_to_read_settings_again,
+};
 
 #[test]
 fn an_operation_that_goes_past_the_sandbox_admits() {
@@ -46,46 +46,7 @@ fn an_operation_that_goes_past_the_sandbox_admits() {
 
 #[test]
 fn listing_folders_is_asked_about_and_refused_in_a_read_only_session() {
-    let tool = resource_tool("topic");
-    let grants = PermissionConfig {
-        allow: vec!["topic".into()],
-        ..PermissionConfig::default()
-    };
-    let check = |preset, call: Value| {
-        SessionPolicy {
-            preset,
-            sandbox_enabled: true,
-            skip_questions: false,
-            allow_unanswered_unattended: false,
-        }
-        .check_call(
-            &grants,
-            tool.as_ref(),
-            &call,
-            TurnAttendance::Attended,
-            true,
-            |_| false,
-        )
-    };
-    let listing = json!({"operation": "list_directories"});
-    assert!(matches!(
-        check(PermissionPreset::Workspace, listing.clone()),
-        Ok(PermissionCheckResult::RequiresApproval { .. })
-    ));
-    assert!(matches!(
-        check(PermissionPreset::ReadOnly, listing),
-        Err(ToolError::PermissionDenied {
-            reason: PermissionDeniedReason::ReadOnlySession,
-            ..
-        })
-    ));
-    assert!(matches!(
-        check(
-            PermissionPreset::ReadOnly,
-            json!({"operation": "list_directories", "explain": true}),
-        ),
-        Ok(PermissionCheckResult::Allowed)
-    ));
+    asked_about_and_refused_when_read_only("topic", "list_directories");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -357,6 +318,70 @@ async fn an_agent_chooses_another_topics_own_agent_by_its_name() {
             .iter()
             .any(|agent| agent["id"] == id && agent["is_default"] == true),
         "{read}"
+    );
+}
+
+/// The Settings index and the Sessions list's topic filter read the topics
+/// again on the gateway's settings signal, and a topic's own page its
+/// folders, so each change an agent makes there has to send it.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_change_an_agent_makes_to_the_topics_is_told_to_the_views_open_on_them() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let tool = resource_tool("topic");
+    let context = context(&state, session_id);
+    let call = |call: Value| {
+        let tool = tool.clone();
+        let context = context.clone();
+        async move { tool.execute(call, &context).await }
+    };
+    let mut events = state.broadcast.subscribe();
+
+    let created = call(json!({"operation": "create_topic", "body": {"name": "Atlas"}}))
+        .await
+        .expect("a topic is created");
+    let topic_id = created["id"].as_str().expect("an id").to_owned();
+    assert!(
+        told_to_read_settings_again(&mut events),
+        "a view listing the topics is told of the new one"
+    );
+
+    let folder = tempfile::TempDir::new().unwrap();
+    let attached = call(json!({
+        "operation": "attach_topic_workspace",
+        "path": {"id": topic_id},
+        "body": {"path": folder.path(), "permissions": ["read"]},
+    }))
+    .await
+    .expect("the folder is attached");
+    assert!(
+        told_to_read_settings_again(&mut events),
+        "the topic's page is told of its new folder"
+    );
+    call(json!({
+        "operation": "detach_topic_workspace",
+        "path": {"topic_id": topic_id, "workspace_id": attached["id"]},
+    }))
+    .await
+    .expect("the folder is detached");
+    assert!(
+        told_to_read_settings_again(&mut events),
+        "the topic's page is told its folder has gone"
+    );
+
+    call(json!({"operation": "list_topics"}))
+        .await
+        .expect("the topics");
+    assert!(
+        !told_to_read_settings_again(&mut events),
+        "a reading changes nothing, and tells no view to read again"
+    );
+
+    call(json!({"operation": "delete_topic", "path": {"id": topic_id}}))
+        .await
+        .expect("the topic is deleted");
+    assert!(
+        told_to_read_settings_again(&mut events),
+        "a view listing the topics is told one has gone"
     );
 }
 

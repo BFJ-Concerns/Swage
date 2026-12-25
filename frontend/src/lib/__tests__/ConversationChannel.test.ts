@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount, type ComponentProps } from "svelte";
 
 import ConversationChannel from "../components/ConversationChannel.svelte";
-import { conversationPath } from "../router";
+import { conversationPath, modelCallsPath } from "../router";
 import type { ConnectionStore } from "../stores/connection";
 import type { ConversationStore } from "../stores/conversations";
 import { createStreamingStore, type StreamingStore } from "../stores/streaming";
@@ -439,6 +439,19 @@ describe("ConversationChannel session header controls", () => {
     flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
     flushSync(() => buttonWithText("Use its browser yourself")!.click());
     await vi.waitFor(() => expect(onNavigate).toHaveBeenCalledWith(`/browser/page-of-${store.activeConversation!.id}`));
+  });
+
+  it("opens the record of the session's model calls from the session actions", () => {
+    const navigate = vi.fn();
+    const store = makeConversationStore([], null);
+    component = mountChannel(store, undefined, { onNavigate: navigate });
+    const actions = document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!;
+
+    flushSync(() => actions.click());
+    flushSync(() => buttonWithText("Model calls")!.click());
+
+    expect(navigate).toHaveBeenCalledExactlyOnceWith(modelCallsPath(store.activeConversation!.id));
+    expect(actions.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("lets a person keep the session or confirm deletion after seeing the warning", async () => {

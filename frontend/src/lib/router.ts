@@ -51,6 +51,9 @@ export interface Route {
   library: boolean;
   // Set when the URL names a place that spans every session.
   place: Place | null;
+  // Set with the activity place when the URL's `?calls=` asks for model
+  // calls: those a session caused, or those that belong to no session.
+  modelCalls: ModelCallsAddress | null;
   // Set when the URL names a workflow run, so the run's recorded journal
   // and terminal account can be read back on its own surface.
   workflowRunId: string | null;
@@ -80,6 +83,7 @@ function rootRoute(pathname = "/", notFound = false): Route {
     surfaceId: null,
     library: false,
     place: null,
+    modelCalls: null,
     workflowRunId: null,
     browser: null,
     settingsTab: null,
@@ -131,6 +135,20 @@ function memoryPageAddress(query: URLSearchParams): MemoryPageAddress | null {
   return reference ? { scope: query.get("scope"), reference } : null;
 }
 
+/** Whose model calls an address asks for; a null session asks for the calls of no session. */
+export interface ModelCallsAddress {
+  sessionId: string | null;
+}
+
+// The `?calls=` value that asks for the calls of no session.
+const CALLS_OF_NO_SESSION = "none";
+
+function modelCallsAddress(query: URLSearchParams): ModelCallsAddress | null {
+  const calls = query.get("calls");
+  if (!calls) return null;
+  return { sessionId: calls === CALLS_OF_NO_SESSION ? null : calls };
+}
+
 /**
  * A page of the gateway's browser the person has open, or, with no `pageId`,
  * the form that opens one: for a session and with a website filled in, where
@@ -153,6 +171,7 @@ export interface BrowserAddress {
  *                                         (also accepts ?branch=:thread)
  *   /library                            → the shared surface library's catalogue
  *   /activity                           → what is running and waiting across every session
+ *   /activity?calls=:id                 → the model calls that session caused (`none`: those of no session)
  *   /schedules                          → the schedules, and their runs
  *   /workflow-runs/:id                  → read back that run's record and terminal account
  *   /browser                            → open a website in the gateway's browser yourself
@@ -179,8 +198,11 @@ export function parseRoute(location: string): Route {
   if (pathname === "/library") {
     return { ...rootRoute(pathname), library: true };
   }
-  if (pathname === "/activity" || pathname === "/schedules") {
-    return { ...rootRoute(pathname), place: pathname === "/activity" ? "activity" : "schedules" };
+  if (pathname === "/activity") {
+    return { ...rootRoute(pathname), place: "activity", modelCalls: modelCallsAddress(query) };
+  }
+  if (pathname === "/schedules") {
+    return { ...rootRoute(pathname), place: "schedules" };
   }
   const workflowRunMatch = pathname.match(/^\/workflow-runs\/([^/]+)$/);
   if (workflowRunMatch) {
@@ -255,6 +277,11 @@ export function conversationThreadPath(
 export function conversationPath(conversationId: string, surfaceId?: string | null): string {
   const base = `/conversations/${encodeURIComponent(conversationId)}`;
   return surfaceId ? `${base}/surfaces/${encodeURIComponent(surfaceId)}` : base;
+}
+
+/** The address of the model calls a session caused, or of those that belong to no session. */
+export function modelCallsPath(sessionId: string | null): string {
+  return `/activity?calls=${encodeURIComponent(sessionId ?? CALLS_OF_NO_SESSION)}`;
 }
 
 // ---------------------------------------------------------------------------

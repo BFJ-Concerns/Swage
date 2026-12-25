@@ -24,6 +24,7 @@
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
   import { takeSessionPage } from "../browser-page";
   import { momentWords } from "../schedule-words";
+  import { modelCallsPath } from "../router";
   import { messagePreview } from "../message-preview";
   import { isPersonsMessage } from "../message-authorship";
 
@@ -154,6 +155,13 @@
     menuOpen = false;
     confirmingDelete = false;
     browserError = null;
+  }
+
+  // The record of every model call the session in view caused.
+  function openModelCalls(): void {
+    const id = activeConversation?.id;
+    closeMenu();
+    if (id) onNavigate?.(modelCallsPath(id));
   }
 
   $effect(() => {
@@ -342,6 +350,14 @@
                 {/if}
                 <button type="button" class="menu-item" onclick={() => void useBrowser()}><Icon name="external" /><span>Use its browser yourself</span></button>
                 {#if browserError}<p class="menu-error" role="alert">{browserError}</p>{/if}
+                {#if onNavigate}
+                  <button
+                    type="button"
+                    class="menu-item"
+                    title="Every call to a model this session caused, and what each was for"
+                    onclick={openModelCalls}
+                  ><Icon name="activity" /><span>Model calls</span></button>
+                {/if}
                 <button type="button" class="menu-item danger" onclick={() => (confirmingDelete = true)}><Icon name="trash" /><span>Delete session…</span></button>
               {/if}
             </div>

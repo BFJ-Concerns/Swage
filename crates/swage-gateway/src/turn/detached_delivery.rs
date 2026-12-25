@@ -246,7 +246,8 @@ async fn child_ended_at(
 /// Render a completed delegation's Result message as thread content.
 ///
 /// Reads the payload the delegation path writes — `response` with optional
-/// `structured_output`, or `error` for a failed child — and falls back to
+/// `structured_output`, or `error` for a failed child, marked `refused` or
+/// `stopped` where it did not fail of itself — and falls back to
 /// the raw JSON for any other shape, so an unrecognised payload is still
 /// delivered rather than dropped.
 pub(super) fn render_delegation_result(result: &swage_storage::model::AgentMessage) -> String {
@@ -257,14 +258,18 @@ pub(super) fn render_delegation_result(result: &swage_storage::model::AgentMessa
     // not make it a completion.
     let mut text = match (text_of("error"), text_of("response")) {
         (Some(error), response) => {
-            let refused = result.payload.get("refused").and_then(|v| v.as_bool()) == Some(true);
-            let heading = if refused {
+            let marked =
+                |fate: &str| result.payload.get(fate).and_then(|v| v.as_bool()) == Some(true);
+            let heading = if marked("stopped") {
+                format!("Delegated agent {sender} was stopped")
+            } else if marked("refused") {
                 format!("Delegated agent {sender} refused the task")
             } else {
                 format!("Delegated agent {sender} failed: {error}")
             };
             match response.filter(|text| !text.is_empty()) {
                 Some(response) => format!("{heading}:\n{response}"),
+                None if marked("stopped") => format!("{heading}."),
                 None => heading,
             }
         }

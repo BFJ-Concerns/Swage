@@ -307,12 +307,11 @@ fn delete_topic_rows(tx: &rusqlite::Transaction<'_>, id: Uuid) -> rusqlite::Resu
     )?;
     // A schedule outlives the session its run is in where it has since been
     // pointed elsewhere. A run left open would hold it for good.
-    tx.execute(
-        "UPDATE schedule_runs
-         SET state = 'failed', error_message = 'target session deleted', completed_at = ?2
-         WHERE state IN ('pending', 'running')
-           AND session_id IN (SELECT id FROM sessions WHERE topic_id = ?1)",
-        params![id.to_string(), Utc::now().to_rfc3339()],
+    super::schedule::end_open_runs(
+        tx,
+        "session_id IN (SELECT id FROM sessions WHERE topic_id = ?1)",
+        params![id.to_string()],
+        super::schedule::CONVERSATION_DELETED,
     )?;
     // Sessions cascade via the FK ON DELETE CASCADE defined in the schema.
     if tx.execute("DELETE FROM topics WHERE id = ?1", params![id.to_string()])? == 0 {
@@ -850,6 +849,13 @@ mod tests {
         let ended = storage.get_schedule_run(run.id).await.unwrap().unwrap();
         assert_eq!(ended.state, ScheduleRunState::Failed);
         assert!(ended.completed_at.is_some());
+        let deliveries = crate::store::DeliveryStore::list_delivery_records(&storage)
+            .await
+            .unwrap();
+        assert_eq!(deliveries.len(), 1, "{deliveries:?}");
+        assert_eq!(deliveries[0].run_id, Some(run.id));
+        assert_eq!(deliveries[0].status, "not_delivered");
+        assert_eq!(deliveries[0].error, ended.error_message);
         storage.create_schedule_run(pending()).await.unwrap();
     }
 }

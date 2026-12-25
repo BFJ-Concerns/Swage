@@ -244,7 +244,7 @@ impl From<ScheduleChangeError> for GatewayError {
     }
 }
 
-fn notify_schedules_changed(state: &AppState) {
+pub(crate) fn notify_schedules_changed(state: &AppState) {
     let _ = state
         .broadcast
         .send(swage_protocol::client::websocket::ServerEvent::SchedulesChanged);
@@ -1214,7 +1214,11 @@ struct RunFailure {
 impl From<GatewayError> for RunFailure {
     fn from(error: GatewayError) -> Self {
         Self {
-            message: error.to_string(),
+            message: match error {
+                // Its words answer a refused request; here nobody made one.
+                GatewayError::ValidationError(reason) => reason,
+                error => error.to_string(),
+            },
             output: None,
             delivery_attempted: false,
         }
@@ -1413,7 +1417,7 @@ async fn carry_run(
         }
     };
     if let (Err(failure), Some(turn)) = (&outcome, opened.get()) {
-        end_abandoned_turn(state, *turn, &failure.message).await;
+        end_abandoned_turn(state, turn, &failure.message).await;
     }
     match outcome {
         Err(RunFailure {
@@ -1441,22 +1445,21 @@ async fn carry_run(
     }
 }
 
-/// The turn a run opened in its session.
-#[derive(Clone, Copy)]
+/// The turn a run opened in its session, and the brief it opened it with.
 struct OpenedTurn {
     session_id: Uuid,
     turn_id: Uuid,
+    brief: String,
 }
 
 /// End the turn of a run that failed without ending it, as any failed turn
-/// ends, so that its session takes another. A turn that started ends itself.
+/// ends: the conversation keeps the brief and why it was not answered, open
+/// views are shown both, and the session takes another turn. A turn that
+/// started ends itself.
 /// The turn is known by what the run opened and not by the run's record,
 /// which goes with a schedule deleted meanwhile.
-async fn end_abandoned_turn(state: &AppState, opened: OpenedTurn, reason: &str) {
-    let OpenedTurn {
-        session_id,
-        turn_id,
-    } = opened;
+async fn end_abandoned_turn(state: &AppState, opened: &OpenedTurn, reason: &str) {
+    let (session_id, turn_id) = (opened.session_id, opened.turn_id);
     if let Ok(Some(turn)) = state.storage.get_turn(turn_id).await
         && turn.state.is_terminal()
     {
@@ -1468,10 +1471,25 @@ async fn end_abandoned_turn(state: &AppState, opened: OpenedTurn, reason: &str) 
     };
     let owner = claim.start(turn_id, CancellationToken::new());
     let error = GatewayError::RuntimeError(reason.to_owned());
+    crate::turn::turn_release::settle_failed_turn(
+        state,
+        session_id,
+        turn_id,
+        &error,
+        Some(&scheduled_input(&opened.brief)),
+    )
+    .await;
+    crate::turn::turn_release::publish_recorded_ending(state, session_id, turn_id, true).await;
     if let Some(permission) = crate::turn::turn_release::hand_off(state, owner, Some(&error)).await
     {
         crate::turn_queue::spawn_drain_after(state.clone(), permission);
     }
+}
+
+/// A run's brief as the conversation takes it: the platform's words, not the
+/// person's, and recorded as the schedule's.
+fn scheduled_input(brief: &str) -> crate::turn::TurnInput {
+    crate::turn::TurnInput::text(brief).with_origin(swage_storage::MessageOrigin::Schedule)
 }
 
 /// Everything between a fresh pending run and its terminal outcome: gate
@@ -1607,8 +1625,7 @@ async fn run_body(
                 state,
                 session_id,
                 thread.id,
-                crate::turn::TurnInput::text(&input)
-                    .with_origin(swage_storage::MessageOrigin::Schedule),
+                scheduled_input(&input),
                 None,
                 None,
                 Some(run.id),
@@ -1625,6 +1642,7 @@ async fn run_body(
     let _ = opened.set(OpenedTurn {
         session_id,
         turn_id,
+        brief: input.clone(),
     });
     state
         .storage
@@ -1652,7 +1670,7 @@ async fn run_body(
     let output = crate::automated_turn::run_placeholder_turn(
         state,
         session_id,
-        crate::turn::TurnInput::text(&input).with_origin(swage_storage::MessageOrigin::Schedule),
+        scheduled_input(&input),
         turn_id,
     )
     .await;
@@ -1822,6 +1840,12 @@ async fn fail_run(
     output: Option<String>,
     delivery_attempted: bool,
 ) -> Result<ScheduleRun, GatewayError> {
+    // Deleting the run's conversation ends the run with its own account,
+    // which the ending of the turn it stopped does not replace.
+    let recorded = fetch_run(state, run_id).await?;
+    if recorded.state == ScheduleRunState::Failed {
+        return Ok(recorded);
+    }
     state
         .storage
         .update_schedule_run(
@@ -1945,7 +1969,7 @@ async fn fetch_run(state: &AppState, run_id: Uuid) -> Result<ScheduleRun, Gatewa
         .await?
         .ok_or_else(|| {
             GatewayError::ValidationError(
-                "the schedule was deleted while its run was under way".into(),
+                "The schedule was deleted while its run was under way.".into(),
             )
         })
 }
@@ -2489,9 +2513,23 @@ async fn run_gate_check(
 
     let digest = read_gate_state_digest(&state.storage, schedule).await?;
     let prompt = build_gate_prompt(schedule, gate, &digest);
-    let response = crate::startup::catalogue_entry_provider(state, &config, &entry_key)
-        .await
-        .complete(CompletionRequest {
+    // The check runs before any turn of the schedule's, so in no session:
+    // a schedule that keeps returning to one conversation has its checks
+    // recorded as that conversation's.
+    let returns_to = match &schedule.session_policy {
+        SessionPolicy::Continuation { session_id } => Some(*session_id),
+        SessionPolicy::Fresh { .. } => None,
+    };
+    let made_for = crate::model_calls::outside_a_session(
+        state,
+        swage_provider::attribution::ModelCallPurpose::ScheduleCheck,
+        returns_to,
+    )
+    .await;
+    let provider = crate::startup::catalogue_entry_provider(state, &config, &entry_key).await;
+    let response = swage_provider::attribution::made_for(
+        made_for,
+        provider.complete(CompletionRequest {
             effort: None,
             messages: vec![ChatMessage::new(Role::User, prompt)],
             model: Some(model_id),
@@ -2500,11 +2538,10 @@ async fn run_gate_check(
             stop_sequences: None,
             metadata: None,
             tool_definitions: Vec::new(),
-        })
-        .await
-        .map_err(|error| {
-            GatewayError::ValidationError(format!("gate model call failed: {error}"))
-        })?;
+        }),
+    )
+    .await
+    .map_err(|error| GatewayError::ValidationError(format!("gate model call failed: {error}")))?;
 
     Ok(parse_gate_reply(&gate.model, &response.content))
 }
@@ -3702,20 +3739,26 @@ mod tests {
         assert!(!open.more_pending_events);
     }
 
-    /// A message sent while a run's turn was open but not started waits in
-    /// the queue behind it, and runs once the turn is ended for the run.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_message_behind_an_abandoned_turn_runs_once_it_is_ended() {
-        let (mut state, _) = crate::test_support::make_state_with_session(vec![
+    /// A gateway that answers one message, over a store that keeps the queue
+    /// waiting behind an open turn, as only the real one does. Returns it
+    /// with a session and the session's thread.
+    async fn state_over_the_real_store(
+        config_root: Option<std::path::PathBuf>,
+    ) -> (AppState, Uuid, Uuid) {
+        let answer = vec![
             swage_core::StreamChunk::Delta {
                 content: "Here is the answer".into(),
             },
             swage_core::StreamChunk::Done {
                 finish_reason: Some(swage_core::FinishReason::Stop),
             },
-        ])
+        ];
+        let (mut state, _) = crate::test_support::make_state_with_storage_and_root(
+            answer,
+            Arc::new(crate::test_support::MockStorage::new()),
+            config_root,
+        )
         .await;
-        // Only the real store keeps the queue waiting behind an open turn.
         let storage = Arc::new(swage_storage::sqlite::SqliteStorage::in_memory().unwrap());
         let topic = swage_storage::store::TopicStore::general_scope(storage.as_ref())
             .await
@@ -3739,6 +3782,31 @@ mod tests {
         .id;
         state.storage = storage.clone();
         state.topic_store = storage;
+        (state, session_id, thread)
+    }
+
+    async fn the_waiting_message_is_answered(state: &AppState, thread: Uuid) {
+        tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+            loop {
+                let turns = state.storage.list_turns_by_thread(thread).await.unwrap();
+                if turns
+                    .iter()
+                    .any(|turn| turn.assistant_response.as_deref() == Some("Here is the answer"))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the waiting message is answered");
+    }
+
+    /// A message sent while a run's turn was open but not started waits in
+    /// the queue behind it, and runs once the turn is ended for the run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_behind_an_abandoned_turn_runs_once_it_is_ended() {
+        let (state, session_id, thread) = state_over_the_real_store(None).await;
         let turn_id =
             crate::automated_turn::create_placeholder_turn(&state, session_id, "gateway", "Water")
                 .await
@@ -3755,9 +3823,10 @@ mod tests {
 
         end_abandoned_turn(
             &state,
-            OpenedTurn {
+            &OpenedTurn {
                 session_id,
                 turn_id,
+                brief: "Water".into(),
             },
             "the store could not be written",
         )
@@ -3765,19 +3834,113 @@ mod tests {
 
         let ended = state.storage.get_turn(turn_id).await.unwrap().unwrap();
         assert_eq!(ended.state, swage_storage::TurnState::Failed);
+        the_waiting_message_is_answered(&state, thread).await;
+    }
+
+    /// A run refused as its turn is admitted, here by an agent configuration
+    /// that cannot be read, held nothing while it was refused. The message
+    /// waiting behind its turn runs all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_behind_a_run_refused_at_admission_is_taken_up() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, session_id, thread) =
+            state_over_the_real_store(Some(root.path().to_path_buf())).await;
+        let agent_dir = swage_core::ScopeLocation::General.agent_dir(root.path(), "gateway");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(agent_dir.join("config.toml"), "not valid toml =").unwrap();
+        let turn_id =
+            crate::automated_turn::create_placeholder_turn(&state, session_id, "gateway", "Water")
+                .await
+                .unwrap();
+        // Stored directly: a message that arrives by the gateway also tries
+        // to run the queue, which could hide a run that never does.
+        state
+            .storage
+            .enqueue_turn_inputs(vec![swage_storage::model::NewQueuedTurnInput {
+                delivery_targets: Vec::new(),
+                client_id: None,
+                attended: true,
+                own_turn: false,
+                session_id,
+                thread_id: thread,
+                requested_model: None,
+                turn_options: None,
+                skill_names: Vec::new(),
+                origin: swage_storage::MessageOrigin::User,
+                content: "Is it dry?".into(),
+                attachments: Vec::new(),
+                schedule_run_id: None,
+                channel_message_ids: Vec::new(),
+            }])
+            .await
+            .unwrap();
+
+        crate::automated_turn::run_placeholder_turn(
+            &state,
+            session_id,
+            crate::turn::TurnInput::text("Water")
+                .with_origin(swage_storage::MessageOrigin::Schedule),
+            turn_id,
+        )
+        .await
+        .expect_err("an unreadable agent configuration refuses the turn");
+
+        let refused = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+        assert_eq!(refused.state, swage_storage::TurnState::Failed);
         tokio::time::timeout(crate::test_support::HANG_BOUND, async {
-            loop {
-                let turns = state.storage.list_turns_by_thread(thread).await.unwrap();
-                if turns
-                    .iter()
-                    .any(|turn| turn.assistant_response.as_deref() == Some("Here is the answer"))
-                {
-                    break;
-                }
+            while !state
+                .storage
+                .list_queued_turn_inputs(session_id)
+                .await
+                .unwrap()
+                .is_empty()
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("the waiting message is answered");
+        .expect("the waiting message is taken up");
+    }
+
+    /// A view open on the conversation is shown the brief and why it was not
+    /// answered, without a reload.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_abandoned_turn_shows_its_brief_and_failure_to_an_open_view() {
+        let (state, session_id, _) = state_over_the_real_store(None).await;
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        state.listen_to_session(session_id, sender).await;
+        let turn_id =
+            crate::automated_turn::create_placeholder_turn(&state, session_id, "gateway", "Water")
+                .await
+                .unwrap();
+
+        end_abandoned_turn(
+            &state,
+            &OpenedTurn {
+                session_id,
+                turn_id,
+                brief: "Water".into(),
+            },
+            "the store could not be written",
+        )
+        .await;
+
+        let mut shown = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let crate::websocket::ServerEvent::MessageAppended { message, .. } = event {
+                shown.push(message);
+            }
+        }
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].content, "Water");
+        assert_eq!(shown[0].origin, swage_storage::MessageOrigin::Schedule);
+        assert!(
+            shown[0]
+                .failure_message
+                .as_deref()
+                .is_some_and(|reason| reason.contains("the store could not be written")),
+            "{:?}",
+            shown[0].failure_message
+        );
     }
 }

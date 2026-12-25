@@ -48,12 +48,15 @@
     </div>
     <div class="setting-control">
       {#if isIntegerField(schema)}
+        <!-- A number is taken once it has been typed, when the person
+             leaves the field or presses Enter: the page saves by itself,
+             and the digits typed so far are not a value anyone chose. -->
         <input id={fieldId} {disabled} type="number" class="input small-number"
           aria-label={schema["x-input-label"] ?? schema.title}
           aria-invalid={problem ? "true" : undefined} aria-describedby={describedBy}
           value={typeof value === "number" ? value : undefined}
           min={schema.minimum} max={schema.maximum} step="1" placeholder={schema.default == null ? undefined : String(schema.default)}
-          oninput={({ currentTarget }) => change(control, scalarInputValue(schema, currentTarget))}
+          onchange={({ currentTarget }) => change(control, scalarInputValue(schema, currentTarget))}
         />
       {:else if schema.type === "boolean"}
         <input id={fieldId} {disabled} type="checkbox"

@@ -96,7 +96,10 @@ A path access was granted at is recorded with every link resolved, so one that
 resolves to anything else has had a link put into it since, and grants nothing
 (`led_elsewhere` in `tool/workspace.rs`). An attachment so found counts as
 missing, with the place in `leads_to` (`workspace_place`), until it is relinked
-to it. The same is asked of a location the person allowed
+to it. An attachment without write access still limits writes at that place:
+for the file tools in `require_attachment_write_access`, and for commands
+through `TrustedWorkspacePolicy::read_only_limits`, which a running turn's
+sandbox watches for a path that comes to lead elsewhere. The same is asked of a location the person allowed
 (`SessionAnswers::locations`), of a placed worker's directory each time the
 worker runs or hands work on (`reauthorise_recorded_placement`), and at each call
 of a running turn, of the file tools' roots and of what its sandbox opens
@@ -133,7 +136,8 @@ and contributes no `AGENTS.md`. Revoking trust applies from the next turn: a
 turn already running keeps the folder for its file tools until it ends,
 while its sandboxed commands lose it at once. A read-only attachment still
 blocks writes where it governs the path. A deeper trusted writable attachment can grant writes inside
-its own root. Revocation keeps the access mode and attachment. Detach
+its own root. The nearest attachment decides for a delegated worker's `cwd` too, at every further
+hand-over (`TrustedWorkspacePolicy::nearest_attachment_allows_write`). Revocation keeps the access mode and attachment. Detach
 clears active references to it. Later turns use the remaining default
 attachment if eligible, or session scratch
 if none is eligible. A running turn whose working attachment is revoked or

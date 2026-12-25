@@ -48,6 +48,22 @@ pub(crate) fn watch_startup_signals(
     }))
 }
 
+/// Whether a stop signal has reached the process, asked once it has settled
+/// its work and is about to run afresh. From here the signals end the
+/// process themselves, as they do before a gateway watches for them, so one
+/// that comes while the process is replaced is a stop too.
+pub(crate) async fn stop_signalled_by_now(stop: &tokio_util::sync::CancellationToken) -> bool {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: restores the default disposition, which runs no code of
+        // this process.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+    // One already caught reaches the token through the watching task.
+    time::timeout(Duration::from_millis(100), stop.cancelled())
+        .await
+        .is_ok()
+}
+
 /// Cancel all active turn tokens and wait briefly for their tasks to save state.
 ///
 /// Called when a process signal or the HTTP shutdown request ends serving.
@@ -414,9 +430,10 @@ async fn resume_delegating_parent(
             TurnState::Failed => serde_json::json!({
                 "error": child.failure_message.as_deref().unwrap_or("the delegated turn failed"),
             }),
-            TurnState::Cancelled => {
-                serde_json::json!({ "error": "the delegated turn was cancelled" })
-            }
+            TurnState::Cancelled => serde_json::json!({
+                "error": swage_agent::STOPPED_DELEGATE,
+                "stopped": true,
+            }),
             _ => serde_json::json!({
                 "error": "cut off by a gateway restart before completing; its work so far is on its thread",
             }),
@@ -1472,7 +1489,8 @@ mod tests {
                     assert!(result.payload["error"].is_string());
                 }
                 "stopped" => {
-                    assert_eq!(result.payload["error"], "the delegated turn was cancelled");
+                    assert_eq!(result.payload["error"], swage_agent::STOPPED_DELEGATE);
+                    assert_eq!(result.payload["stopped"], true);
                 }
                 "builder" => {
                     assert_eq!(result.payload["error"], "the build tool crashed");

@@ -6,7 +6,7 @@ use uuid::Uuid;
 use swage_core::StorageError;
 
 use crate::model::{
-    AttachmentScopeKind, Material, MaterialSourceKind, MaterialStatus, NewMaterial,
+    AttachmentScopeKind, Material, MaterialSourceKind, MaterialStatus, MaterialTitle, NewMaterial,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::MaterialStore;
@@ -178,6 +178,27 @@ impl MaterialStore for SqliteStorage {
         .await
     }
 
+    async fn list_attached_material_titles(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<MaterialTitle>, StorageError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, title FROM materials
+                 WHERE session_id = ?1 AND status = 'active'
+                 ORDER BY created_at ASC, id ASC",
+            )?;
+            stmt.query_map(params![session_id.to_string()], |row| {
+                Ok(MaterialTitle {
+                    id: parse_uuid(&row.get::<_, String>(0)?)?,
+                    title: row.get(1)?,
+                })
+            })?
+            .collect()
+        })
+        .await
+    }
+
     async fn list_materials_by_topic(&self, topic_id: Uuid) -> Result<Vec<Material>, StorageError> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&format!(
@@ -325,14 +346,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(created.status, MaterialStatus::Active);
+        // What is attached to the session now, by title alone.
+        let attached = || async {
+            storage
+                .list_attached_material_titles(session_id)
+                .await
+                .unwrap()
+        };
+        let draft = MaterialTitle {
+            id: material_id,
+            title: "Draft".into(),
+        };
+        assert_eq!(attached().await, std::slice::from_ref(&draft));
 
         let archived = storage.archive_material(material_id).await.unwrap();
         assert_eq!(archived.status, MaterialStatus::Archived);
         assert!(archived.archived_at.is_some());
+        assert_eq!(attached().await, []);
 
         let restored = storage.restore_material(material_id).await.unwrap();
         assert_eq!(restored.status, MaterialStatus::Active);
         assert!(restored.archived_at.is_none());
+        assert_eq!(attached().await, [draft]);
 
         let promoted = storage
             .promote_material(
@@ -348,6 +383,11 @@ mod tests {
         assert_eq!(promoted.session_id, None);
         assert_eq!(promoted.topic_id, Some(topic_id));
         assert_eq!(promoted.relative_path, "shared/draft.md");
+        assert_eq!(
+            attached().await,
+            [],
+            "moved to the topic, it is attached to the session no longer"
+        );
 
         let updated = storage
             .update_material_content(material_id, "updated", "text/plain")

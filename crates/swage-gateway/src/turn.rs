@@ -23,7 +23,6 @@ use swage_storage::model::{
 
 use swage_config::{HierarchyLevel, prompt_rule::PromptRule};
 use swage_context::element::ContextElement;
-use swage_context::history::HistoryElement;
 use swage_context::memory::MemoryIndexElement;
 use swage_context::prompts::PromptsElement;
 use swage_context::skills::{ActiveSkill, SkillsElement};
@@ -62,6 +61,7 @@ mod entry_points;
 mod history;
 mod inbound_hooks;
 mod missing_workspaces;
+mod opening;
 mod operator_guidance;
 pub(crate) mod ownership;
 mod projection;
@@ -78,7 +78,7 @@ pub(crate) use workspace::expand_require_approval_entries;
 
 pub(crate) use configuration::*;
 pub(crate) use context::*;
-use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};
+use context_selection::{AssemblySettings, ContextProgram, select_context_assembly};
 pub(crate) use delegated_model::ModelStanding;
 pub(crate) use delegated_model::{
     ChildModelRequest, MODEL_CATALOGUE_SCOPE_METADATA_KEY, WORKER_MODEL_METADATA_KEY,
@@ -89,6 +89,7 @@ pub(crate) use delegated_model::{
 pub(crate) use delegation::*;
 pub(crate) use detached_delivery::ThreadDeliveries;
 use detached_delivery::{DeliveryPoint, deliver_detached_results};
+pub(crate) use dispatcher::session_runtime_directory;
 pub(crate) use dispatcher::*;
 use dispatcher_settlement::{DispatcherSettlement, SettledDispatcher, settle_turn_dispatcher};
 pub use entry_points::process_turn;
@@ -143,8 +144,8 @@ pub(crate) enum TurnAuthority {
     /// The coordinator records a new turn and claims the session for it.
     /// Stop and shutdown cancel `cancellation`, a fresh token when none.
     New(Option<CancellationToken>),
-    /// A recorded turn nobody has claimed yet; the coordinator claims the
-    /// session for it.
+    /// A recorded turn nobody has claimed yet; the session is claimed for it
+    /// before it is admitted.
     Recorded(Uuid),
     /// The caller claimed the session and started this turn.
     Owned(ownership::OwnedTurn),
@@ -204,7 +205,19 @@ pub(super) async fn process_turn_with_composition_and_focus(
             held = Some(owner);
             None
         }
-        other => Some(other),
+        // Held before admission, so that a turn refused there hands its
+        // session on to the messages waiting behind it, as any other does.
+        TurnAuthority::Recorded(turn_id) => {
+            let claim = state
+                .turn_ownership
+                .session(session_id)
+                .claim()
+                .await
+                .ok_or(GatewayError::TurnInProgress { session_id })?;
+            held = Some(claim.start(turn_id, CancellationToken::new()));
+            None
+        }
+        new @ TurnAuthority::New(_) => Some(new),
     };
     let mut unrecorded_input = (!reuse_persisted_input).then(|| input.clone());
     let announce_request_with_reply = unrecorded_input.is_some();
@@ -880,26 +893,20 @@ async fn coordinate_turn(
     // input is recorded durably even when inbound processing blocks the turn.
     // The turn holds the session from here: Stop reaches it during
     // admission, and only it can hand the session on.
-    let claim_session = || async {
-        state
-            .turn_ownership
-            .session(session_id)
-            .claim()
-            .await
-            .ok_or(GatewayError::TurnInProgress { session_id })
-    };
     let prepared_turn_id = match authority {
         None => held.as_ref().map(ownership::OwnedTurn::id).ok_or_else(|| {
             GatewayError::RuntimeError("a turn ran without a holder for its session".into())
         })?,
-        Some(TurnAuthority::Owned(_)) => unreachable!("the caller's own turn is held"),
-        Some(TurnAuthority::Recorded(turn_id)) => {
-            let claim = claim_session().await?;
-            *held = Some(claim.start(turn_id, cancel_token.clone()));
-            turn_id
+        Some(TurnAuthority::Owned(_) | TurnAuthority::Recorded(_)) => {
+            unreachable!("a turn already recorded is held")
         }
         Some(TurnAuthority::New(_)) => {
-            let claim = claim_session().await?;
+            let claim = state
+                .turn_ownership
+                .session(session_id)
+                .claim()
+                .await
+                .ok_or(GatewayError::TurnInProgress { session_id })?;
             let turn_id = state
                 .storage
                 .create_attributed_turn(
@@ -1651,6 +1658,7 @@ async fn coordinate_turn(
     })
     .await;
     tool_surface.skill_files.set_active(&active_skills);
+    let skill_files = tool_surface.skill_files.clone();
     let offered_tools = dispatcher::turn_offered_tools(
         state,
         &config,
@@ -1659,27 +1667,41 @@ async fn coordinate_turn(
         tool_surface.device.as_ref(),
         &remembered_answers,
     );
-    let sent_tools = offered_tools.clone();
     let replay_retrieval = swage_core::ReplayRetrieval::with_read_tool(
         offered_tools.is_offered(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL),
     );
-    let history_messages = record_failed_turn_on_error(
+    let standing_opening = match context_choices.opening {
+        opening::OpeningPolicy::KeptAsFirstSent => {
+            record_failed_turn_on_error(
+                state,
+                session_id,
+                prepared_turn_id,
+                opening::standing_opening(state, thread_id)
+                    .await
+                    .map_err(GatewayError::from),
+            )
+            .await?
+        }
+        opening::OpeningPolicy::BuiltEachTurn => None,
+    };
+    let history = record_failed_turn_on_error(
         state,
         session_id,
         prepared_turn_id,
         heap_future::build(|| {
-            history::rebuild_thread_history_messages_with_retrieval(
+            history::rebuild_history_under_opening(
                 state,
                 thread_id,
                 replay_retrieval,
                 &delivered_material_frame,
+                prepared_turn_id,
+                standing_opening.as_ref(),
             )
         })
         .await,
     )
-    .await?;
-    let history_messages =
-        history::keep_reasoning_sent_back(history_messages, &config, agent_config.reasoning_replay);
+    .await?
+    .keep_reasoning_sent_back(&config, agent_config.reasoning_replay);
     let memory_index = if session_carries_memory(&session) {
         Some(
             crate::memory::load_memory_index(swage_root, &scope)
@@ -1750,8 +1772,7 @@ async fn coordinate_turn(
         &config.instructions,
         &config.instruction_sources,
         operator_guidance,
-        active_skills,
-        history_messages,
+        active_skills.clone(),
         memory_index,
         reference_materials,
         environment,
@@ -1763,6 +1784,28 @@ async fn coordinate_turn(
         &hierarchy,
         composition.elements.as_deref(),
     );
+    let settled = opening::settle(
+        state,
+        opening::OpeningTurn {
+            turn_id: prepared_turn_id,
+            policy: context_choices.opening,
+            config: &config,
+            variables: &session_variables,
+            dispatcher: Some(&dispatcher_build.dispatcher),
+        },
+        standing_opening,
+        elements,
+        history,
+    )
+    .await;
+    let mut opening = match settled {
+        Ok(settled) => settled,
+        Err(error) => {
+            shutdown_sandbox_guard(&sandbox_guard, "context preparation failed").await;
+            record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
+            return Err(error.into());
+        }
+    };
     let tokeniser = assembly_tokeniser(&config);
 
     let mut context_program = heap_future::build(|| {
@@ -1788,7 +1831,7 @@ async fn coordinate_turn(
     })
     .await
     .serving(state, &active_graph, &step_turn);
-    let output = match context_program.assemble(&elements).await {
+    let output = match opening.assemble(&mut context_program).await {
         Ok(output) => output,
         Err(reason) => {
             shutdown_sandbox_guard(&sandbox_guard, "context preparation failed").await;
@@ -1824,7 +1867,7 @@ async fn coordinate_turn(
             stop: Some(&plugin_stop),
             failures: step_failures.as_ref(),
         },
-        elements,
+        std::mem::take(&mut opening.successor),
         output,
         &mut context_program,
     );
@@ -1858,6 +1901,26 @@ async fn coordinate_turn(
         }
     };
     let (assembled_messages, mut assembly_report) = (output.messages, output.report);
+    let opened = match opening
+        .record(
+            state,
+            summary_took_over(&assembly_report.compaction_applied),
+            &assembly_report,
+        )
+        .await
+    {
+        Ok(opened) => opened,
+        Err(error) => {
+            shutdown_sandbox_guard(&sandbox_guard, "context preparation failed").await;
+            record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
+            return Err(error.into());
+        }
+    };
+    skill_files.set_carried(&active_skills, &assembled_messages);
+    // A context program or a step can leave a skill out of the context.
+    assembly_report.loaded_skills =
+        swage_context::skills::loaded_skills(&active_skills, &assembled_messages);
+    assembly_report.opening = opened.account;
     heap_future::build(|| redact_report_texts(state, &mut assembly_report)).await;
     assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {
         effective_root: tool_root.path.clone(),
@@ -1904,20 +1967,28 @@ async fn coordinate_turn(
     }
 
     let is_codex_turn = config.default_provider_protocol() == swage_config::Protocol::Codex;
-    let dispatcher = dispatcher_build.dispatcher;
+    let mut dispatcher = dispatcher_build.dispatcher;
+    if let Some(definitions) = opened.definitions {
+        dispatcher = dispatcher.with_sent_definitions(definitions);
+    }
     // What the turn's tools may do, as its dispatcher decides their calls,
     // in both the stored report and the one the live event carries.
-    let effective_tool_permissions = effective_tool_permissions_record(
+    let mut effective_tool_permissions = effective_tool_permissions_record(
         dispatcher.permissions(),
         &dispatcher.enforced_approvals(),
-        &sent_tools,
+        &dispatcher.offered(),
         &config.tools_without_effect,
         dispatcher.registry(),
     );
+    assembly_report.tool_definitions =
+        tool_definition_sizes(&dispatcher.tool_definitions(), &tokeniser);
+    effective_tool_permissions.sent = Some(sent_names(&assembly_report.tool_definitions));
     report_json["effective_tool_permissions"] =
         serde_json::to_value(&effective_tool_permissions)
             .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
     assembly_report.effective_tool_permissions = Some(effective_tool_permissions);
+    report_json["tool_definitions"] = serde_json::to_value(&assembly_report.tool_definitions)
+        .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
 
     // Step 10: Both runtimes emit AgentEvents into the same projection loop.
     let (event_tx, event_rx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -1965,6 +2036,7 @@ async fn coordinate_turn(
                 user_message: before_inbound.canonical_content.clone(),
                 assembled_messages,
                 compaction_summariser,
+                standing_changes: opened.standing_changes,
                 model_call_steps,
                 step_failures,
                 agent_config,
@@ -2491,6 +2563,39 @@ fn succession_ran(records: &[swage_protocol::client::context::CompactionRecord])
         record.requested_strategy == THRESHOLD_STRATEGY
             && record.actual_strategy == THRESHOLD_STRATEGY
     })
+}
+
+/// Whether a summary took the place of the earlier conversation in the
+/// context, whatever the successor was made for.
+fn summary_took_over(records: &[swage_protocol::client::context::CompactionRecord]) -> bool {
+    use swage_context::succession::THRESHOLD_STRATEGY;
+    records
+        .iter()
+        .any(|record| record.actual_strategy == THRESHOLD_STRATEGY)
+}
+
+/// What each of `definitions` adds to a request, as the elements' tokens are
+/// estimated.
+fn tool_definition_sizes(
+    definitions: &[serde_json::Value],
+    tokeniser: &TiktokenTokeniser,
+) -> Vec<swage_protocol::client::context::ToolDefinitionReport> {
+    use swage_context::tokeniser::Tokeniser as _;
+    definitions
+        .iter()
+        .map(
+            |definition| swage_protocol::client::context::ToolDefinitionReport {
+                name: definition["name"].as_str().unwrap_or_default().to_owned(),
+                token_count: tokeniser.count_text(&definition.to_string()),
+            },
+        )
+        .collect()
+}
+
+fn sent_names(
+    definitions: &[swage_protocol::client::context::ToolDefinitionReport],
+) -> Vec<String> {
+    definitions.iter().map(|tool| tool.name.clone()).collect()
 }
 
 /// A reason a slot is not served as chosen, after an earlier one where

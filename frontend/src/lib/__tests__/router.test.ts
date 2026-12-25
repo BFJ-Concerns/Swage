@@ -8,7 +8,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 import { ApiError } from "../api/error";
 import { browserPagePath, newBrowserPagePath } from "../browser-page";
-import { conversationThreadPath, createRouter, parseRoute } from "../router";
+import { conversationThreadPath, createRouter, modelCallsPath, parseRoute } from "../router";
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -34,6 +34,7 @@ describe("parseRoute", () => {
       surfaceId: null,
       library: false,
       place: null,
+      modelCalls: null,
       workflowRunId: null,
       browser: null,
       settingsTab: null,
@@ -53,6 +54,7 @@ describe("parseRoute", () => {
       surfaceId: null,
       library: false,
       place: null,
+      modelCalls: null,
       workflowRunId: null,
       browser: null,
       settingsTab: null,
@@ -80,6 +82,7 @@ describe("parseRoute", () => {
       surfaceId: null,
       library: false,
       place: null,
+      modelCalls: null,
       workflowRunId: "run-42",
       browser: null,
       settingsTab: null,
@@ -111,6 +114,7 @@ describe("parseRoute", () => {
       surfaceId: null,
       library: false,
       place: null,
+      modelCalls: null,
       workflowRunId: null,
       browser: null,
       settingsTab: null,
@@ -130,6 +134,7 @@ describe("parseRoute", () => {
       surfaceId: null,
       library: false,
       place: null,
+      modelCalls: null,
       workflowRunId: null,
       browser: null,
       settingsTab: null,
@@ -149,6 +154,7 @@ describe("parseRoute", () => {
       surfaceId: null,
       library: false,
       place: null,
+      modelCalls: null,
       workflowRunId: "run-9",
       browser: null,
       settingsTab: null,
@@ -169,6 +175,7 @@ describe("parseRoute", () => {
       surfaceId: null,
       library: false,
       place,
+      modelCalls: null,
       workflowRunId: null,
       browser: null,
       settingsTab: null,
@@ -188,6 +195,7 @@ describe("parseRoute", () => {
       surfaceId: null,
       library: false,
       place: null,
+      modelCalls: null,
       workflowRunId: null,
       browser: null,
       settingsTab: "generation",
@@ -212,6 +220,19 @@ describe("parseRoute", () => {
 
   it("maps the agent definitions settings route", () => {
     expect(parseRoute("/settings/agents").settingsTab).toBe("agents");
+  });
+
+  it("maps the activity route's calls to the session whose model calls it asks for", () => {
+    expect(parseRoute("/activity?calls=0b0f6c0e-1111-4222-8333-444455556666")).toMatchObject({
+      path: "/activity",
+      place: "activity",
+      modelCalls: { sessionId: "0b0f6c0e-1111-4222-8333-444455556666" },
+    });
+    expect(parseRoute("/activity?calls=none")).toMatchObject({ place: "activity", modelCalls: { sessionId: null } });
+    expect(parseRoute("/activity?calls=").modelCalls).toBeNull();
+    expect(parseRoute("/schedules?calls=none").modelCalls).toBeNull();
+    expect(parseRoute(modelCallsPath("session 1"))).toMatchObject({ modelCalls: { sessionId: "session 1" } });
+    expect(modelCallsPath(null)).toBe("/activity?calls=none");
   });
 
   it("maps the memory settings route and the page its notice link names", () => {
@@ -243,6 +264,7 @@ describe("parseRoute", () => {
       surfaceId: null,
       library: false,
       place: null,
+      modelCalls: null,
       workflowRunId: null,
       browser: null,
       settingsTab: null,
@@ -260,6 +282,7 @@ describe("parseRoute", () => {
       surfaceId: null,
       library: false,
       place: null,
+      modelCalls: null,
       workflowRunId: null,
       browser: null,
       settingsTab: null,
@@ -567,6 +590,7 @@ describe("init with conversation store", () => {
       surfaceId: null,
       library: false,
       place: null,
+      modelCalls: null,
       workflowRunId: null,
       browser: null,
       settingsTab: null,
@@ -697,6 +721,7 @@ describe("init with conversation store", () => {
       surfaceId: null,
       library: false,
       place: null,
+      modelCalls: null,
       workflowRunId: null,
       browser: null,
       settingsTab: null,

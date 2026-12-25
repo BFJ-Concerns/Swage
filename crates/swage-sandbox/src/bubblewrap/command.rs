@@ -155,12 +155,16 @@ pub(crate) fn build_bwrap_command_with_path(
 /// re-executes inside as the governor ([`crate::SANDBOX_EXEC_FLAG`]),
 /// applies the rules and runs the program. The socket at `socket_path` is
 /// bound in and named as `socket_env`; `env` is set inside; the program's
-/// own directory is its working directory. For a process that is not the
+/// own directory is its working directory. With `egress_socket`, the host
+/// proxy's socket, the governor bridges the sandbox's loopback to it and
+/// gives the program the proxy's variables. For a process that is not the
 /// agent, such as a plugin's brokered process.
+#[allow(clippy::too_many_arguments)]
 pub fn build_bwrap_command_for(
     config: &SandboxConfig,
     socket_path: &Path,
     socket_env: &str,
+    egress_socket: Option<&Path>,
     program: &Path,
     args: &[String],
     env: &[(String, String)],
@@ -173,6 +177,7 @@ pub fn build_bwrap_command_for(
         config,
         socket_path,
         socket_env,
+        egress_socket,
         program,
         args,
         env,
@@ -186,11 +191,18 @@ pub(crate) fn build_bwrap_command_for_with_path(
     config: &SandboxConfig,
     socket_path: &Path,
     socket_env: &str,
+    egress_socket: Option<&Path>,
     program: &Path,
     args: &[String],
     env: &[(String, String)],
 ) -> Result<Command, SandboxError> {
-    let mut cmd = policy_command(bwrap_path, config, &[socket_path], &[governor], None)?;
+    let mut cmd = policy_command(
+        bwrap_path,
+        config,
+        &[socket_path],
+        &[governor],
+        egress_socket,
+    )?;
     cmd.arg("--setenv").arg(socket_env).arg(socket_path);
     for (name, value) in env {
         cmd.arg("--setenv").arg(name).arg(value);
@@ -300,13 +312,16 @@ fn policy_command_covering(
     // masked path absent on the host needs no mask. A read-only path this
     // process holds a checked file for shows that file, read from its
     // descriptor and not from the path (`crate::held_file`).
-    let reachable_sockets = crate::local_sockets::named(config);
+    let reopened = reopened_sockets_among(
+        &shown_and_masked(config, sockets, egress_socket),
+        &crate::local_sockets::named(config),
+    );
     for (path, kind) in policy_mounts(
         config,
         sockets,
         executables,
         egress_socket,
-        &reachable_sockets,
+        &reopened,
         covered_sockets,
     ) {
         let p = path.as_os_str();
@@ -319,6 +334,8 @@ fn policy_command_covering(
                 }
                 None => cmd.arg("--ro-bind").arg(p).arg(p),
             },
+            // One that has gone since it was found is no socket to show.
+            PolicyMount::Socket => cmd.arg("--ro-bind-try").arg(p).arg(p),
             PolicyMount::MaskDirectory => cmd.arg("--tmpfs").arg(p),
             PolicyMount::MaskFile => cmd.arg("--ro-bind").arg("/dev/null").arg(p),
             PolicyMount::Substitute(source) => cmd.arg("--ro-bind").arg(source).arg(p),
@@ -326,6 +343,8 @@ fn policy_command_covering(
     }
 
     let mut inside = config.clone();
+    // The `--dev` above, whose terminals are the sandbox's alone.
+    inside.own_devices = true;
     inside.reachable_sockets.extend(
         sockets
             .iter()
@@ -360,10 +379,70 @@ fn policy_command_covering(
 enum PolicyMount<'a> {
     Write,
     ReadOnly,
+    /// A socket hidden by a mask, shown for a command to connect to.
+    Socket,
     MaskDirectory,
     MaskFile,
     /// The file at this host path, shown read-only in place of the mount's.
     Substitute(&'a Path),
+}
+
+/// A socket a sandbox shows of a hidden place. The path alone does not tell
+/// it: a mount holds the socket it was made of, so one removed and made again
+/// at the path, as when its service restarts, is another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownSocket {
+    path: PathBuf,
+    /// The device and inode found there, or none where it has gone since.
+    /// The mount keeps the inode from being used again while it lasts.
+    file: Option<(u64, u64)>,
+}
+
+/// The local sockets `config` names that a mask, or a filesystem of the
+/// sandbox's own, would hide: what a sandbox started now shows a command of
+/// those places. A folder named for its sockets is shown by the sockets in
+/// it, never by its other files, so one made in it later is shown by the next
+/// sandbox to start.
+pub fn reopened_sockets(config: &SandboxConfig) -> Vec<ShownSocket> {
+    use std::os::unix::fs::MetadataExt as _;
+    reopened_sockets_among(
+        &shown_and_masked(config, &[], None),
+        &crate::local_sockets::named(config),
+    )
+    .into_iter()
+    .map(|path| ShownSocket {
+        file: std::fs::metadata(&path)
+            .ok()
+            .map(|found| (found.dev(), found.ino())),
+        path,
+    })
+    .collect()
+}
+
+/// The sockets that `named` holds, as themselves or in a folder, and `mounts`
+/// hide.
+fn reopened_sockets_among(mounts: &[(&Path, PolicyMount)], named: &[PathBuf]) -> Vec<PathBuf> {
+    let mut reopened = Vec::new();
+    for path in named {
+        let Some(overlay) = hidden_by(mounts, path) else {
+            // Already visible, and left as it is: a folder the turn may
+            // write to stays writable.
+            continue;
+        };
+        if path.is_dir() {
+            // A private place of its own within the folder stays closed.
+            reopened.extend(
+                crate::local_sockets::sockets_in(path)
+                    .into_iter()
+                    .filter(|socket| hidden_by(mounts, socket) == Some(overlay)),
+            );
+        } else {
+            reopened.push(path.clone());
+        }
+    }
+    reopened.sort();
+    reopened.dedup();
+    reopened
 }
 
 /// The policy's mounts in the order they bind, deepest last so it wins;
@@ -375,8 +454,43 @@ fn policy_mounts<'a>(
     sockets: &[&'a Path],
     executables: &[&'a Path],
     egress_socket: Option<&'a Path>,
-    reachable_sockets: &'a [PathBuf],
+    reopened_sockets: &'a [PathBuf],
     covered_sockets: &'a [PathBuf],
+) -> Vec<(&'a Path, PolicyMount<'a>)> {
+    let mut mounts = shown_and_masked(config, sockets, egress_socket);
+    // Permission to connect is no use to a command that cannot see the
+    // socket, so one hidden by an overlay is shown.
+    mounts.extend(
+        reopened_sockets
+            .iter()
+            .map(|path| (path.as_path(), PolicyMount::Socket)),
+    );
+    // A socket the sandbox does not show is not there to be covered.
+    let shown_sockets: Vec<_> = covered_sockets
+        .iter()
+        .filter(|socket| hidden_by(&mounts, socket).is_none())
+        .map(|socket| (socket.as_path(), PolicyMount::MaskFile))
+        .collect();
+    mounts.extend(shown_sockets);
+    // Only reopen executables hidden by an overlay. Binding an already
+    // visible executable is unnecessary and fails for symlink destinations
+    // such as /usr/bin/python3. An exact mask still wins over an executable.
+    let executable_mounts: Vec<_> = executables
+        .iter()
+        .filter(|path| hidden_by(&mounts, path).is_some_and(|overlay| overlay != **path))
+        .map(|path| (*path, PolicyMount::ReadOnly))
+        .collect();
+    mounts.extend(executable_mounts);
+    mounts.sort_by_key(|(path, kind)| bind_order(path, *kind));
+    mounts
+}
+
+/// What the policy shows and what it masks, in no order: the mounts that
+/// decide which of the host's files are hidden.
+fn shown_and_masked<'a>(
+    config: &'a SandboxConfig,
+    sockets: &[&'a Path],
+    egress_socket: Option<&'a Path>,
 ) -> Vec<(&'a Path, PolicyMount<'a>)> {
     // Service sockets can sit beneath a private data root or /tmp. They
     // reopen only their own file after the containing mask, just as a grant
@@ -412,32 +526,6 @@ fn policy_mounts<'a>(
             mounts.push((path.as_path(), PolicyMount::MaskFile));
         }
     }
-    // Permission to connect is no use to a command that cannot see the
-    // socket, so one hidden by an overlay is reopened. One already visible
-    // is left as it is: a folder the turn may write to stays writable.
-    let reopened: Vec<_> = reachable_sockets
-        .iter()
-        .filter(|path| hidden_by(&mounts, path).is_some())
-        .map(|path| (path.as_path(), PolicyMount::ReadOnly))
-        .collect();
-    mounts.extend(reopened);
-    // A socket the sandbox does not show is not there to be covered.
-    let shown_sockets: Vec<_> = covered_sockets
-        .iter()
-        .filter(|socket| hidden_by(&mounts, socket).is_none())
-        .map(|socket| (socket.as_path(), PolicyMount::MaskFile))
-        .collect();
-    mounts.extend(shown_sockets);
-    // Only reopen executables hidden by an overlay. Binding an already
-    // visible executable is unnecessary and fails for symlink destinations
-    // such as /usr/bin/python3. An exact mask still wins over an executable.
-    let executable_mounts: Vec<_> = executables
-        .iter()
-        .filter(|path| hidden_by(&mounts, path).is_some_and(|overlay| overlay != **path))
-        .map(|path| (*path, PolicyMount::ReadOnly))
-        .collect();
-    mounts.extend(executable_mounts);
-    mounts.sort_by_key(|(path, kind)| bind_order(path, *kind));
     mounts
 }
 
@@ -474,7 +562,7 @@ fn bind_order(path: &Path, kind: PolicyMount) -> (usize, u8) {
     let rank = match kind {
         PolicyMount::MaskDirectory | PolicyMount::MaskFile => 0,
         PolicyMount::Write => 1,
-        PolicyMount::ReadOnly | PolicyMount::Substitute(_) => 2,
+        PolicyMount::ReadOnly | PolicyMount::Socket | PolicyMount::Substitute(_) => 2,
     };
     (path.components().count(), rank)
 }
@@ -566,10 +654,39 @@ mod tests {
         );
     }
 
+    /// What a sandbox shows of a listed folder changes with a socket made
+    /// there and with one made again at the same path, and not otherwise.
+    #[test]
+    fn a_socket_made_again_is_another_to_show() {
+        let place = tempfile::tempdir().unwrap();
+        let root = place.path().canonicalize().unwrap();
+        let hidden = root.join("hidden");
+        std::fs::create_dir(&hidden).unwrap();
+        let config = SandboxConfig::builder()
+            .working_directory("/")
+            .masked_path(&hidden)
+            .reachable_socket(&hidden)
+            .build()
+            .unwrap();
+        let socket = hidden.join("agent.sock");
+        let _first = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let shown = reopened_sockets(&config);
+        assert_eq!(shown.len(), 1);
+        std::fs::write(hidden.join("note"), "").unwrap();
+        assert_eq!(reopened_sockets(&config), shown);
+
+        // Moved and not removed, as a sandbox's mount keeps hold of it.
+        std::fs::rename(&socket, root.join("first.sock")).unwrap();
+        let _second = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let again = reopened_sockets(&config);
+        assert_eq!(again.len(), 1);
+        assert_ne!(again, shown);
+    }
+
     /// A socket the policy names is there to connect to where the sandbox's
     /// own `/tmp` or a mask hides the host's, by its name, by a link's or in
     /// a named folder; its neighbours stay hidden, and `/tmp` is still the
-    /// sandbox's own.
+    /// sandbox's own. Of a folder named for its sockets nothing else shows.
     #[tokio::test]
     async fn a_named_socket_shows_through_what_would_hide_it() {
         if probe_host().is_err() {
@@ -582,14 +699,34 @@ mod tests {
         std::fs::create_dir(root.join("folder")).unwrap();
         // Bound through a short link, as a socket's path may be 107 bytes.
         std::os::unix::fs::symlink(&private, root.join("private")).unwrap();
+        // A folder of a person's keys, with their agent's socket, a link to
+        // it and a private place of its own.
+        let agent = private.join("agent");
+        std::fs::create_dir_all(agent.join("closed")).unwrap();
+        std::os::unix::fs::symlink("keys.sock", agent.join("alias.sock")).unwrap();
+        for secret in [
+            agent.join("private.key"),
+            agent.join("closed/other.key"),
+            root.join("folder/note"),
+        ] {
+            std::fs::write(secret, "a secret").unwrap();
+        }
+        std::os::unix::fs::symlink("private.key", agent.join("alias.key")).unwrap();
         let _listeners = [
             "named.sock",
             "other.sock",
             "folder/within.sock",
             "private/masked.sock",
+            "private/agent/keys.sock",
         ]
         .map(|name| std::os::unix::net::UnixListener::bind(root.join(name)).unwrap());
         std::os::unix::fs::symlink(root.join("named.sock"), root.join("link.sock")).unwrap();
+        // A folder the sandbox hides, reached by a link it hides too.
+        let engines = private.join("engines");
+        std::fs::create_dir(&engines).unwrap();
+        std::os::unix::fs::symlink(&engines, root.join("linked")).unwrap();
+        let _linked =
+            std::os::unix::net::UnixListener::bind(root.join("linked/engine.sock")).unwrap();
         let config = SandboxConfig::builder()
             .working_directory("/")
             .masked_path(&private)
@@ -597,6 +734,8 @@ mod tests {
             .reachable_socket(root.join("link.sock"))
             .reachable_socket(root.join("folder"))
             .reachable_socket(private.join("masked.sock"))
+            .reachable_socket(&agent)
+            .reachable_socket(root.join("linked/engine.sock"))
             .reachable_socket(root.join("absent.sock"))
             .build()
             .unwrap();
@@ -610,6 +749,9 @@ mod tests {
                  for path in sys.argv[1:]:\n\
                  \x20   os.chdir(os.path.dirname(path))\n\
                  \x20   name = os.path.basename(path)\n\
+                 \x20   if os.path.isdir(path):\n\
+                 \x20       print(name, sorted(sum((f for _, _, f in os.walk(name)), [])))\n\
+                 \x20       continue\n\
                  \x20   try:\n\
                  \x20       socket.socket(socket.AF_UNIX).connect(name)\n\
                  \x20       print(name, 'connected')\n\
@@ -621,7 +763,12 @@ mod tests {
                 root.join("link.sock"),
                 root.join("folder/within.sock"),
                 private.join("masked.sock"),
+                root.join("linked/engine.sock"),
+                agent.join("keys.sock"),
+                agent.join("alias.sock"),
                 root.join("other.sock"),
+                root.join("folder"),
+                agent.clone(),
             ])
             .output()
             .await
@@ -629,7 +776,9 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             "named.sock connected\nlink.sock connected\nwithin.sock connected\n\
-             masked.sock connected\nother.sock hidden\n",
+             masked.sock connected\nengine.sock connected\n\
+             keys.sock connected\nalias.sock connected\nother.sock hidden\n\
+             folder ['within.sock']\nagent ['alias.sock', 'keys.sock']\n",
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -646,9 +795,8 @@ mod tests {
             .build()
             .unwrap();
         let reachable = [workspace.to_path_buf(), workspace.join("engine")];
-        assert_eq!(
-            policy_mounts(&config, &[], &[], None, &reachable, &[]),
-            [(workspace, PolicyMount::Write)]
+        assert!(
+            reopened_sockets_among(&shown_and_masked(&config, &[], None), &reachable).is_empty()
         );
     }
 
@@ -705,6 +853,7 @@ mod tests {
                 .unwrap();
             serde_json::from_str::<SandboxConfig>(args[at + 1].to_str().unwrap()).unwrap()
         };
+        assert!(told(true).own_devices);
         assert_eq!(told(true).refused_ports, [3000]);
         assert!(told(false).refused_ports.is_empty());
         assert_eq!(
@@ -1613,6 +1762,7 @@ mod tests {
             &config,
             Path::new("/run/swage/plugin.sock"),
             "SWAGE_PLUGIN_SOCKET",
+            Some(Path::new("/run/swage/egress.sock")),
             Path::new("/data/plugins/driver/1/driver"),
             &["--serve".to_owned()],
             &[("HTTP_PROXY".to_owned(), "http://proxy".to_owned())],
@@ -1623,6 +1773,8 @@ mod tests {
         assert!(position("--unshare-all").is_some());
         let socket = position("SWAGE_PLUGIN_SOCKET").expect("the socket is named");
         assert_eq!(args[socket + 1], OsStr::new("/run/swage/plugin.sock"));
+        let egress = position(crate::egress::EGRESS_SOCKET_ENV).expect("the proxy is named");
+        assert_eq!(args[egress + 1], OsStr::new("/run/swage/egress.sock"));
         let rules = position(crate::SANDBOX_CONFIG_ENV).expect("the rules travel");
         assert!(
             args[rules + 1]

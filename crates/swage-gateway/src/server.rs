@@ -340,6 +340,10 @@ fn api_routes() -> Router<AppState> {
             "/api/sessions/{id}/materials",
             get(handlers::materials::list_session_materials),
         )
+        .route(
+            "/api/sessions/{id}/materials/attached",
+            get(handlers::materials::list_attached_materials),
+        )
         // Topic-scoped session routes. These supplement /api/conversations
         // and allow the frontend to fetch/create sessions per topic.
         .route(
@@ -472,6 +476,10 @@ fn api_routes() -> Router<AppState> {
         .route(
             "/api/operator/audit-events",
             get(handlers::operator::operator_audit_events),
+        )
+        .route(
+            "/api/operator/model-calls",
+            get(handlers::operator::operator_model_calls),
         )
         .route(
             "/api/topics/{topic_id}/agent-definitions",
@@ -763,6 +771,11 @@ fn api_routes() -> Router<AppState> {
             get(handlers::providers::provider_sign_in_state)
                 .post(handlers::providers::start_provider_sign_in)
                 .delete(handlers::providers::provider_sign_out),
+        )
+        .route(
+            "/api/settings/provider-wrappers",
+            get(handlers::plugins::get_provider_wrappers)
+                .put(handlers::plugins::save_provider_wrappers),
         )
         .route(
             "/api/settings/restart-required",

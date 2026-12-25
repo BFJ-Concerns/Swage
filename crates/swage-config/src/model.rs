@@ -299,13 +299,18 @@ impl ModelEndpointConfig {
     }
 
     /// What the model's effort control offers someone choosing its effort
-    /// on `protocol`, with the default its listing gives and whether a
-    /// change costs the provider's cache ([`swage_core::EffortChoices`]).
+    /// on `protocol`, with the default its listing gives, the default a
+    /// turn is served, and whether a change costs the provider's cache
+    /// ([`swage_core::EffortChoices`]).
     pub fn effort_choices(&self, protocol: &Protocol) -> swage_core::EffortChoices {
+        let served = self.served_effort(protocol);
         swage_core::EffortChoices {
             listed_default: self.listed_default_effort(protocol),
+            served_default: self
+                .default_effort_in_force(protocol)
+                .and_then(|default| swage_core::served_effort_level(default.value, &served)),
             change_costs_cache: self.effort_change_costs_cache(protocol).answer,
-            ..self.served_effort(protocol).choices()
+            ..served.choices()
         }
     }
 
@@ -2405,6 +2410,80 @@ mod tests {
     }
 
     #[test]
+    fn effort_choices_name_the_default_a_turn_is_served() {
+        use swage_core::{Effort, EffortCapability};
+        let levels = |levels: &[Effort]| EffortCapability::Levels {
+            levels: levels.to_vec(),
+            can_disable: false,
+        };
+        let model = |own: Option<Effort>, listed: Option<Effort>| ModelEndpointConfig {
+            default_effort: own,
+            capabilities: ModelCapabilitiesConfig {
+                effort: Some(levels(&[Effort::Low, Effort::Medium, Effort::High])),
+                ..Default::default()
+            },
+            listed: crate::ListedCapabilities {
+                effort: Some(levels(&[Effort::Low, Effort::Medium, Effort::High])),
+                default_effort: listed,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let served =
+            |model: &ModelEndpointConfig| model.effort_choices(&Protocol::OpenAi).served_default;
+
+        assert_eq!(
+            served(&model(None, Some(Effort::Medium))),
+            Some(Effort::Medium),
+            "the listing's default where the model's row names none"
+        );
+        assert_eq!(
+            served(&model(Some(Effort::High), Some(Effort::Medium))),
+            Some(Effort::High),
+            "the model's own default over its listing's"
+        );
+        assert_eq!(
+            served(&model(Some(Effort::Max), None)),
+            Some(Effort::High),
+            "a default the model lacks, as the level it is clamped to"
+        );
+        assert_eq!(
+            served(&model(None, None)),
+            None,
+            "no default named anywhere: the provider decides"
+        );
+
+        let switched = ModelEndpointConfig {
+            default_effort: Some(Effort::Low),
+            capabilities: ModelCapabilitiesConfig {
+                effort: Some(EffortCapability::Switch),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            switched
+                .effort_choices(&Protocol::OpenRouter)
+                .served_default,
+            Some(Effort::Low),
+            "a switch's default is the level asked, which reads as on"
+        );
+        let takes_none = ModelEndpointConfig {
+            default_effort: Some(Effort::High),
+            capabilities: ModelCapabilitiesConfig {
+                effort: Some(EffortCapability::None),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            served(&takes_none),
+            None,
+            "a model that takes no effort setting is sent none"
+        );
+    }
+
+    #[test]
     fn server_config_defaults() {
         let cfg = ServerConfig::default();
         assert_eq!(cfg.host, "127.0.0.1");
@@ -2536,6 +2615,7 @@ mod tests {
             ModelPricing {
                 input_price_per_mtok: 300,
                 output_price_per_mtok: 1500,
+                ..Default::default()
             },
         );
         // input:  1_000_000 * 300  / 1_000_000 = 300
@@ -2555,9 +2635,114 @@ mod tests {
             ModelPricing {
                 input_price_per_mtok: 300,
                 output_price_per_mtok: 1500,
+                ..Default::default()
             },
         );
         assert_eq!(cfg.compute_cost("m", 0, 0), Some(0));
+    }
+
+    #[test]
+    fn cached_input_is_priced_at_the_models_cache_prices() {
+        use swage_protocol::client::runtime_settings::CachedInput;
+
+        let mut cfg = PricingConfig::default();
+        cfg.models.insert(
+            "cached".to_string(),
+            ModelPricing {
+                input_price_per_mtok: 300,
+                output_price_per_mtok: 1500,
+                cache_read_price_per_mtok: Some(30),
+                cache_write_price_per_mtok: Some(375),
+                cache_write_long_price_per_mtok: Some(600),
+            },
+        );
+        // Of a million input tokens: 700_000 read, 200_000 written of which
+        // 100_000 for the longer lifetime, and 100_000 neither.
+        // uncached: 100_000 * 300 = 30_000_000
+        // read:     700_000 * 30  = 21_000_000
+        // written:  100_000 * 375 = 37_500_000
+        // longer:   100_000 * 600 = 60_000_000
+        // input: 148_500_000 / 1_000_000 = 148; output: 750
+        let cached = CachedInput {
+            read: 700_000,
+            written: 200_000,
+            written_for_longer: 100_000,
+        };
+        assert_eq!(
+            cfg.compute_cost_with_cache("cached", 1_000_000, 500_000, cached),
+            Some(898)
+        );
+        // Nothing cached costs what the call cost before caches were counted.
+        assert_eq!(
+            cfg.compute_cost_with_cache("cached", 1_000_000, 500_000, CachedInput::default()),
+            cfg.compute_cost("cached", 1_000_000, 500_000)
+        );
+    }
+
+    #[test]
+    fn cached_input_without_a_cache_price_is_priced_as_input() {
+        use swage_protocol::client::runtime_settings::CachedInput;
+
+        let mut cfg = PricingConfig::default();
+        cfg.models.insert(
+            "plain".to_string(),
+            ModelPricing {
+                input_price_per_mtok: 300,
+                output_price_per_mtok: 1500,
+                ..Default::default()
+            },
+        );
+        cfg.models.insert(
+            "writes-priced".to_string(),
+            ModelPricing {
+                input_price_per_mtok: 300,
+                output_price_per_mtok: 1500,
+                cache_write_price_per_mtok: Some(375),
+                ..Default::default()
+            },
+        );
+        let cached = CachedInput {
+            read: 600_000,
+            written: 400_000,
+            written_for_longer: 400_000,
+        };
+        assert_eq!(
+            cfg.compute_cost_with_cache("plain", 1_000_000, 0, cached),
+            cfg.compute_cost("plain", 1_000_000, 0)
+        );
+        // A longer write with no price of its own is priced as any write:
+        // 600_000 * 300 + 400_000 * 375 = 330_000_000.
+        assert_eq!(
+            cfg.compute_cost_with_cache("writes-priced", 1_000_000, 0, cached),
+            Some(330)
+        );
+    }
+
+    #[test]
+    fn cache_counts_beyond_the_input_are_counted_no_further_than_it() {
+        use swage_protocol::client::runtime_settings::CachedInput;
+
+        let mut cfg = PricingConfig::default();
+        cfg.models.insert(
+            "cached".to_string(),
+            ModelPricing {
+                input_price_per_mtok: 300,
+                output_price_per_mtok: 0,
+                cache_read_price_per_mtok: Some(30),
+                cache_write_price_per_mtok: Some(375),
+                ..Default::default()
+            },
+        );
+        let overstated = CachedInput {
+            read: 2_000_000,
+            written: 500_000,
+            written_for_longer: 900_000,
+        };
+        // All of the million tokens read from the cache, none left to write.
+        assert_eq!(
+            cfg.compute_cost_with_cache("cached", 1_000_000, 0, overstated),
+            Some(30)
+        );
     }
 
     #[test]
@@ -3164,6 +3349,7 @@ timeout_policy = "reject"
             ModelPricing {
                 input_price_per_mtok: 100,
                 output_price_per_mtok: 200,
+                ..Default::default()
             },
         );
         let original = PricingConfig { models };

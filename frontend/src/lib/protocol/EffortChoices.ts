@@ -35,6 +35,16 @@ switch_on?: Effort | null,
  */
 listed_default?: Effort | null,
 /**
+ * The effort a turn on the model is served where neither its caller
+ * nor its session names one: the model's own default, else its
+ * listing's, as the model takes it. A level the model lacks is given
+ * as the level it is clamped to, and a reasoning switch's as the level
+ * asked, which reads as on unless it is `off`. Unset where no source
+ * gives a default or no request carries one, and the model then
+ * reasons as its provider has it reason.
+ */
+served_default?: Effort | null,
+/**
  * Whether a request at another effort than the conversation's last
  * one loses the provider's prompt cache, so that the next request
  * pays for the whole context again

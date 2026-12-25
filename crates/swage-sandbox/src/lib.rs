@@ -79,13 +79,16 @@ pub fn governed_command(
     Ok(command)
 }
 pub use bubblewrap::BubblewrapSandbox;
-pub use bubblewrap::{build_bwrap_command_for, find_bwrap, policy_command, probe_host};
+pub use bubblewrap::{
+    ShownSocket, build_bwrap_command_for, find_bwrap, policy_command, probe_host, reopened_sockets,
+};
 pub use config::{
     DISCOVERY_TIMEOUT, MAX_SHELL_TIMEOUT_SECS, MAX_TOOL_TIMEOUT_SECS, SandboxConfig,
     SandboxConfigError, SubstitutedFile, shell_timeout, tool_timeout,
 };
 pub use egress::{
     EgressConnection, EgressPolicy, EgressRecorder, EgressRequest, EgressSetup, EgressVerdict,
+    TurnEgress, refused_destination,
 };
 pub use environment::{
     CommandPlacement, PROXY_VARIABLES, configure_environment_passthrough, construct_environment,
@@ -94,6 +97,7 @@ pub use environment::{
 pub use fallback::FallbackSandbox;
 pub use held_file::HeldFile;
 pub use landlock::KernelRefusals;
+pub use local_sockets::{refuses_socket, sockets_named_in};
 pub use process::{ChildProcessManager, cleanup_failed_startup_process};
 pub use sandbox::{Sandbox, ToolCallResult};
 pub use socket::SocketManager;

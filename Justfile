@@ -113,6 +113,14 @@ assert-release-checked revision:
 check-upgrade release="": fetch-v8
     cargo run -p xtask -- check-upgrade {{ quote(release) }}
 
+# Measure what a brand-new session is sent before anything is said, from a
+# build of this tree on a data root made for it. scripts/session-opening-sizes.md
+# holds the last figures, and says how each was taken.
+[positional-arguments]
+measure-opening *args: fetch-v8
+    cargo build -p swage-gateway --bin swage
+    python3 scripts/measure-opening.py "${CARGO_TARGET_DIR:-target}/debug/swage" "$@"
+
 # Name the algorithm of each hash and key Swage keeps in a data root, and
 # fail on one its lines on cryptography do not allow.
 data-root-algorithms root:

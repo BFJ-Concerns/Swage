@@ -403,6 +403,22 @@ it("names the serving model of a turn that recorded neither its model nor its ef
   expect(document.querySelector('[aria-label="Effective request"]')!.textContent).toContain("Served by: openai · serving-model · route direct");
 });
 
+it("shows how much of an attempt's input the provider's prompt cache served and wrote", async () => {
+  const report = recordedRequest();
+  const usage = { input_tokens: 2000, output_tokens: 40, cache_read_input_tokens: 1800, cache_write_input_tokens: 150 };
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...report, provider_attempts: [
+    { ...report.provider_attempts[0], id: "cached", outcome: "succeeded" as const, error: null, usage },
+    { ...report.provider_attempts[0], id: "uncached", attempt: 2 },
+  ] }, running: false, isolation: null });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "cached", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelectorAll('[aria-label="Provider attempts"] li')).toHaveLength(2));
+  const [cached, uncached] = Array.from(document.querySelectorAll('[aria-label="Provider attempts"] li'));
+  expect(cached.textContent).toContain("Usage: 2000 in, 40 out");
+  expect(cached.textContent).toContain("Prompt cache: 1,800 read from cache, 150 written to cache");
+  expect(uncached.textContent).toContain("Usage: 21 in, 0 out");
+  expect(uncached.textContent).not.toContain("Prompt cache");
+});
+
 it("labels a request whose attempt sent nothing as not sent", async () => {
   const report = recordedRequest();
   vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...report,
@@ -554,4 +570,30 @@ it("reads a divergence recorded as a pair, and shows any other shape as recorded
   expect(items[0].querySelector("code")?.textContent).toBe("vendor_tool_material");
   expect(items[0].textContent).toContain("Swage sends its own tools");
   expect(items[1].querySelector("pre")?.textContent).toContain('"unexpected": 7');
+});
+
+it("shows what each tool's definition adds to a request, the dearest first", async () => {
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
+    tool_definitions: [{ name: "file_read", token_count: 300 }, { name: "browser", token_count: 1200 }],
+  }, running: false, isolation: null });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "tools", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector("table.tool-definitions")).not.toBeNull());
+  const rows = [...document.querySelectorAll("table.tool-definitions tbody tr")]
+    .map(row => [...row.querySelectorAll("td")].map(cell => cell.textContent));
+  expect(rows).toEqual([["browser", "1200"], ["file_read", "300"]]);
+  expect(document.querySelector(".summary")?.textContent).toContain("1500 more for the definitions of 2 tools");
+});
+
+it.each([
+  ["this-turn", "tools" as const, [], "sent afresh, because a tool was added or changed"],
+  ["this-turn", "assembly" as const, [], "what composes the context leaves out different parts than before"],
+  ["earlier-turn", "first" as const, ["Where you are"], "Changes this turn told the model of: Where you are"],
+  ["earlier-turn", "first" as const, [], "are the ones an earlier turn sent, so the provider can reuse"],
+])("says whether the turn opened as %s did", async (first_sent_by, opened_for, told, expected) => {
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
+    opening: { first_sent_by, opened_for, told },
+  }, running: false, isolation: null });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "this-turn", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Opening"]')).not.toBeNull());
+  expect(document.querySelector('[aria-label="Opening"]')!.textContent).toContain(expected);
 });

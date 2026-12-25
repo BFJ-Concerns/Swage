@@ -12,9 +12,9 @@ use std::time::Instant;
 use swage_config::model::ContextConfig;
 use swage_core::ChatMessage;
 
-use crate::briefing::substitute_variables;
 use crate::compaction::TruncationCompactor;
 use crate::element::ContextElement;
+use crate::js_assembly::rendered_content;
 use crate::report::{
     AssemblyOutput, AssemblyReport, CompactionRecord, ElementReport, element_full_text,
 };
@@ -95,18 +95,9 @@ fn default_assembly_inner(
 
     for element in &active {
         let renders_session_values = variables.is_some() && element.renders_session_values();
-        let content = match (variables, renders_session_values) {
-            (Some(variables), true) => element
-                .content()
-                .into_iter()
-                .map(|message| {
-                    ChatMessage::new(
-                        message.role(),
-                        substitute_variables(&message.text_content(), variables),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            _ => element.content(),
+        let content = match variables {
+            Some(variables) => rendered_content(&**element, variables),
+            None => element.content(),
         };
         let token_count = if renders_session_values {
             tokeniser.count_messages(&content)
@@ -202,6 +193,8 @@ fn default_assembly_inner(
         provider_attempts: Vec::new(),
         budget: config.budget,
         budget_remaining,
+        tool_definitions: Vec::new(),
+        opening: None,
         compaction_applied,
         warnings: Vec::new(),
         errors: Vec::new(),

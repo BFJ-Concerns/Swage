@@ -31,6 +31,13 @@ pub struct ChannelLinkCodeResponse {
     pub integration: String,
     pub link_code: String,
     pub expires_at: DateTime<Utc>,
+    /// The topic the chat will be linked to; absent for the general scope.
+    pub topic_id: Option<Uuid>,
+    /// The agent the chat will talk to; absent for `gateway`, the default.
+    pub agent_id: Option<String>,
+    /// Where else the chat's replies will be sent; absent for the chat alone.
+    #[ts(optional, type = "unknown")]
+    pub home_target: Option<serde_json::Value>,
 }
 
 /// A channel conversation linked to a topic and agent.

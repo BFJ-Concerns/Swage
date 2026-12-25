@@ -285,3 +285,102 @@ async fn a_placement_under_a_linked_data_root_stands_until_it_is_replaced_itself
         }
     }
 }
+
+/// A worker may write where the attached folder nearest to its directory lets
+/// agents write, whether a conversation or another worker places it there, and
+/// each time its placement is authorised again.
+#[tokio::test]
+async fn the_nearest_attached_folder_says_whether_a_worker_may_write() {
+    let root = tempfile::tempdir().expect("root");
+    let project = root.path().canonicalize().unwrap().join("project");
+    let reference = project.join("reference");
+    let output = reference.join("output");
+    for folder in [&output, &reference.join("part"), &project.join("part")] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    // Trust decides what an attachment gives; a read-only one limits whether
+    // it is trusted or not.
+    for trusted in [true, false] {
+        let (state, session_id) = make_state_with_session(vec![]).await;
+        let topic_id = state
+            .storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .topic_id;
+        for (folder, write, trusted) in [
+            (&project, true, true),
+            (&reference, false, trusted),
+            (&output, true, true),
+        ] {
+            let mut permissions = vec!["read".to_owned()];
+            permissions.extend(write.then(|| "write".to_owned()));
+            state
+                .storage
+                .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+                    topic_id,
+                    label: folder.display().to_string(),
+                    path: folder.display().to_string(),
+                    permissions,
+                    is_trusted: trusted,
+                })
+                .await
+                .expect("attach");
+        }
+        // A remembered answer opens no write in a folder kept read-only.
+        remember_for_test(
+            &state,
+            location_question(&project, LocationAccess::Write),
+            RememberedFor::Session { session_id },
+        )
+        .await;
+        let resolve = async |inherited: Option<&ResolvedWorkerDirectory>, folder: &Path| {
+            resolve_authorised_worker_directory(
+                &state,
+                topic_id,
+                Uuid::new_v4(),
+                Some(session_id),
+                None,
+                inherited,
+                &folder.to_string_lossy(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{}: {error}", folder.display()))
+        };
+        let from_project = resolve(None, &project).await;
+        let from_reference = resolve(None, &reference).await;
+        for (sender, folder, can_write) in [
+            (None, project.clone(), true),
+            (None, project.join("part"), true),
+            (None, reference.clone(), false),
+            (None, reference.join("part"), false),
+            (None, output.clone(), true),
+            (Some(&from_project), project.join("part"), true),
+            (Some(&from_project), reference.join("part"), false),
+            (Some(&from_project), output.clone(), true),
+            (Some(&from_reference), reference.join("part"), false),
+            (Some(&from_reference), output.clone(), true),
+        ] {
+            let case = format!(
+                "reference trusted: {trusted}, from {:?} to {}",
+                sender.map(|sender| &sender.path),
+                folder.display()
+            );
+            let placed = resolve(sender, &folder).await;
+            assert_eq!(placed.can_write, can_write, "{case}");
+            let again = reauthorise_recorded_placement(
+                &state,
+                topic_id,
+                placed.authority_context_id,
+                Some(session_id),
+                None,
+                None,
+                placed,
+            )
+            .await
+            .expect(&case);
+            assert_eq!(again.can_write, can_write, "again, {case}");
+        }
+    }
+}

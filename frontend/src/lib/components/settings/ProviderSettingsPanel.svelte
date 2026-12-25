@@ -24,6 +24,13 @@
     error: string | null;
     // Base URL text each provider's field refuses, held by the page.
     baseUrlDrafts?: Record<string, string>;
+    /** The run of the gateway the page last read its settings from. */
+    gatewayRun?: string;
+    /** Counts the page's readings of the settings. */
+    readings?: number;
+    /** Whether the gateway is on its way through a restart. */
+    restarting?: boolean;
+    onrestart?: () => void;
   }
 
   let {
@@ -35,6 +42,10 @@
     isPersisting,
     error = $bindable(),
     baseUrlDrafts = $bindable({}),
+    gatewayRun,
+    readings = 0,
+    restarting = false,
+    onrestart = () => {},
   }: Props = $props();
   let selectedProvider = $state("");
   let modelQuery = $state("");
@@ -110,8 +121,8 @@
   // configured adapter missing from the list may yet be installed.
   let adapterListing = $state<"loading" | "failed" | "loaded">("loading");
 
-  // What stands around every provider call: shown, never edited here, and
-  // unknown until the listing is read.
+  // What stands around every provider call now, unknown until the listing is
+  // read.
   let providerCalls = $state<ProviderCallPlacement | null>(null);
   // The adapters and what stands around every provider call come from one
   // reading of the installed plugins; where it fails, both are unknown and
@@ -144,8 +155,13 @@
   const providerIds = $derived(Object.keys(settings.providers).sort());
   const modelIds = $derived(offeredModelKeys(settings.models));
   const defaultModel = $derived(settings.models[settings.default_model] ?? null);
+  // What stands around provider calls is a run's own, so another run of the
+  // gateway, whoever restarted it, is asked again.
+  $effect(() => {
+    void gatewayRun;
+    untrack(() => void loadPluginListing());
+  });
   onMount(() => {
-    void loadPluginListing();
     const focused = focusProvider && settings.providers[focusProvider] ? focusProvider : null;
     selectedProvider = focused || settings.default_provider || providerIds[0] || "";
     if (selectedProvider) void loadModels();
@@ -554,6 +570,6 @@
   </section>
 
   {#if providerCalls}
-    <ProviderCallWrappers placement={providerCalls} />
+    <ProviderCallWrappers placement={providerCalls} canRestart={settings.can_restart} {restarting} {readings} {onrestart} />
   {/if}
 </div>

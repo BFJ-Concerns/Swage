@@ -105,7 +105,13 @@ export function createTopicStore(): TopicStore {
 
       topicsRequest++;
       isLoadingStore.set(false);
-      topicsStore.update((topics) => [...topics, created]);
+      // The gateway announces the topic before it answers its maker, so a
+      // list read on that announcement may already hold it.
+      topicsStore.update((topics) =>
+        topics.some((topic) => topic.id === created.id)
+          ? topics.map((topic) => (topic.id === created.id ? created : topic))
+          : [...topics, created],
+      );
       currentTopicStore.set(created);
     },
 
