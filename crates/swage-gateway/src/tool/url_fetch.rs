@@ -738,11 +738,14 @@ fn is_blocked_hostname(host: &str) -> bool {
 
 fn private_address(ip: IpAddr) -> Option<String> {
     if swage_provider::endpoint_reach::is_private_or_metadata_address(ip) {
-        Some(format!("Blocked private or metadata destination: {ip}"))
-    } else if swage_provider::own_addresses::leads_here(ip) {
-        Some(format!("Blocked destination on this machine: {ip}"))
-    } else {
-        None
+        return Some(format!("Blocked private or metadata destination: {ip}"));
+    }
+    match swage_provider::own_addresses::leads_here(ip) {
+        Ok(false) => None,
+        Ok(true) => Some(format!("Blocked destination on this machine: {ip}")),
+        Err(error) => Some(format!(
+            "Blocked destination {ip}: Swage could not read the network addresses of the machine it runs on, so it cannot tell whether this is one of them: {error}"
+        )),
     }
 }
 

@@ -2489,9 +2489,23 @@ async fn run_gate_check(
 
     let digest = read_gate_state_digest(&state.storage, schedule).await?;
     let prompt = build_gate_prompt(schedule, gate, &digest);
-    let response = crate::startup::catalogue_entry_provider(state, &config, &entry_key)
-        .await
-        .complete(CompletionRequest {
+    // The check runs before any turn of the schedule's, so in no session:
+    // a schedule that keeps returning to one conversation has its checks
+    // recorded as that conversation's.
+    let returns_to = match &schedule.session_policy {
+        SessionPolicy::Continuation { session_id } => Some(*session_id),
+        SessionPolicy::Fresh { .. } => None,
+    };
+    let made_for = crate::model_calls::outside_a_session(
+        state,
+        swage_provider::attribution::ModelCallPurpose::ScheduleCheck,
+        returns_to,
+    )
+    .await;
+    let provider = crate::startup::catalogue_entry_provider(state, &config, &entry_key).await;
+    let response = swage_provider::attribution::made_for(
+        made_for,
+        provider.complete(CompletionRequest {
             effort: None,
             messages: vec![ChatMessage::new(Role::User, prompt)],
             model: Some(model_id),
@@ -2500,11 +2514,10 @@ async fn run_gate_check(
             stop_sequences: None,
             metadata: None,
             tool_definitions: Vec::new(),
-        })
-        .await
-        .map_err(|error| {
-            GatewayError::ValidationError(format!("gate model call failed: {error}"))
-        })?;
+        }),
+    )
+    .await
+    .map_err(|error| GatewayError::ValidationError(format!("gate model call failed: {error}")))?;
 
     Ok(parse_gate_reply(&gate.model, &response.content))
 }

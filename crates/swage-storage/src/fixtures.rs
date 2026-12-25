@@ -30,8 +30,8 @@ use uuid::Uuid;
 use swage_core::Role;
 
 use crate::model::{
-    AppendMessage, Message, MessageHistory, MessageOrigin, NewMessage, NewSession, NewWorkflowRun,
-    Session, SessionOrigin,
+    AppendMessage, Message, MessageHistory, MessageOrigin, NewMessage, NewModelCall, NewSession,
+    NewWorkflowRun, Session, SessionOrigin,
 };
 
 /// The agent id a fixture session runs under when the test does not say.
@@ -46,6 +46,26 @@ pub fn new_session(topic_id: Uuid) -> NewSession {
         origin: SessionOrigin::Direct,
         metadata: None,
         active_workspace_attachment_id: None,
+    }
+}
+
+/// What is kept of a model call on `model` that ended as `outcome`, with
+/// nothing else known of it: no turn, no purpose named, and a provider
+/// that reported neither usage, nor its cache, nor a cost.
+pub fn new_model_call(model: &str, outcome: &str) -> NewModelCall {
+    NewModelCall {
+        turn_id: None,
+        purpose: None,
+        model: model.to_owned(),
+        outcome: outcome.to_owned(),
+        input_tokens: None,
+        output_tokens: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        cache_write_long_tokens: None,
+        cache_verdict: None,
+        cost_usd: None,
+        duration_ms: None,
     }
 }
 

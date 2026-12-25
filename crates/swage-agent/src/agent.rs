@@ -1900,7 +1900,9 @@ impl Agent {
         event_tx: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<OutboundMessage, AgentError> {
         // Every completion the turn makes on this task is attributed to its
-        // session and turn in the gateway's record of completions.
+        // session and turn in the gateway's record of completions, as a
+        // round of the turn: whatever else the turn asks a model for on the
+        // way names its own purpose around its call.
         let attribution = swage_provider::attribution::CompletionAttribution {
             session_id: request.execution.session_id,
             turn_id: request.existing_turn_id,
@@ -1911,9 +1913,14 @@ impl Agent {
             .unwrap_or_else(|| request.cancellation_token.clone());
         Box::pin(swage_provider::attribution::COMPLETION_ATTRIBUTION.scope(
             attribution,
-            swage_provider::withdrawal::within(
-                withdrawal,
-                self.run_turn_streaming(request, event_tx),
+            swage_provider::attribution::made_for(
+                swage_provider::attribution::MadeFor::purpose(
+                    swage_provider::attribution::ModelCallPurpose::Reply,
+                ),
+                swage_provider::withdrawal::within(
+                    withdrawal,
+                    self.run_turn_streaming(request, event_tx),
+                ),
             ),
         ))
         .await
@@ -2096,6 +2103,9 @@ impl Agent {
         let mut accumulated = String::new();
         let mut total_input_tokens: u32 = 0;
         let mut total_output_tokens: u32 = 0;
+        // Of the input, what the provider's prompt cache served and wrote,
+        // which the turn's cost prices at the cache's rates.
+        let mut cached_input = swage_protocol::client::runtime_settings::CachedInput::default();
         // Whether any provider round reported usage at all. A provider that
         // reports none leaves the turn's token columns unset rather than at
         // zero, so a reader can tell "spent nothing" from "cannot say".
@@ -2138,6 +2148,7 @@ impl Agent {
                     &accumulated,
                     &mut total_input_tokens,
                     &mut total_output_tokens,
+                    &mut cached_input,
                     &mut usage_reported,
                     true,
                     round,
@@ -2456,6 +2467,7 @@ impl Agent {
                         &prior_attempts,
                         &mut total_input_tokens,
                         &mut total_output_tokens,
+                        &mut cached_input,
                         &mut usage_reported,
                         false,
                         round + attempt as usize,
@@ -2600,6 +2612,7 @@ impl Agent {
             turn_id: turn.id,
             input_tokens: usage_reported.then_some(total_input_tokens),
             output_tokens: usage_reported.then_some(total_output_tokens),
+            cached_input,
             tool_calls_count: total_tool_calls,
             structured_output: structured_output.clone(),
         });
@@ -2627,6 +2640,7 @@ impl Agent {
         accumulated_prefix: &str,
         total_input_tokens: &mut u32,
         total_output_tokens: &mut u32,
+        cached_input: &mut swage_protocol::client::runtime_settings::CachedInput,
         usage_reported: &mut bool,
         collect_tool_calls: bool,
         round: usize,
@@ -2873,6 +2887,9 @@ impl Agent {
                             *usage_reported = true;
                             *total_input_tokens += usage.input_tokens;
                             *total_output_tokens += usage.output_tokens;
+                            cached_input.add(
+                                swage_protocol::client::runtime_settings::CachedInput::of(&usage),
+                            );
                             // Persist the first report immediately and coalesce
                             // rapid per-chunk updates from streaming-usage
                             // providers (flushing any remainder on round exit).

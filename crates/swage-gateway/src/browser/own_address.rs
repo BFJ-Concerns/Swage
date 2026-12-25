@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use chromiumoxide::cdp::browser_protocol::fetch::{RequestPattern, RequestStage};
 use reqwest::Url;
-use swage_provider::own_addresses::leads_here;
+use swage_provider::own_addresses::may_lead_here;
 
 /// The port the gateway serves, known once it listens. Clones share it, so a
 /// browser host made before the gateway listens learns it too. Until it is
@@ -37,11 +37,13 @@ impl OwnPort {
         }
         let host = url.host()?;
         let is_own = match &host {
-            url::Host::Ipv4(ip) => leads_here(IpAddr::V4(*ip)),
-            url::Host::Ipv6(ip) => leads_here(IpAddr::V6(*ip)),
+            url::Host::Ipv4(ip) => may_lead_here(IpAddr::V4(*ip)),
+            url::Host::Ipv6(ip) => may_lead_here(IpAddr::V6(*ip)),
             url::Host::Domain(name) if is_loopback_name(name) => true,
             url::Host::Domain(name) => match tokio::net::lookup_host((*name, port)).await {
-                Ok(mut addresses) => addresses.any(|address: SocketAddr| leads_here(address.ip())),
+                Ok(mut addresses) => {
+                    addresses.any(|address: SocketAddr| may_lead_here(address.ip()))
+                }
                 Err(error) => {
                     return Some(format!(
                         "Blocked destination: {host}:{port} uses Swage's own port, and where it leads could not be checked: {error}"

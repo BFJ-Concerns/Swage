@@ -143,6 +143,10 @@ pub enum AgentEvent {
         input_tokens: Option<u32>,
         /// None when the provider reported no token usage for the turn.
         output_tokens: Option<u32>,
+        /// Of the turn's input, how much its provider's prompt cache served
+        /// and wrote, summed over its rounds; nothing where the provider
+        /// said nothing of its cache.
+        cached_input: swage_protocol::client::runtime_settings::CachedInput,
         tool_calls_count: u32,
         /// Parsed, validated JSON when the agent has an output schema and
         /// validation passes. None when no schema is configured or when
@@ -377,6 +381,7 @@ mod tests {
             turn_id,
             input_tokens: Some(100),
             output_tokens: Some(200),
+            cached_input: Default::default(),
             tool_calls_count: 3,
             structured_output: None,
         };
@@ -451,6 +456,7 @@ mod tests {
             turn_id,
             input_tokens: Some(1),
             output_tokens: Some(2),
+            cached_input: Default::default(),
             tool_calls_count: 0,
             structured_output: None,
         })
@@ -522,6 +528,7 @@ mod tests {
             turn_id,
             input_tokens: Some(10),
             output_tokens: Some(20),
+            cached_input: Default::default(),
             tool_calls_count: 0,
             structured_output: Some(payload.clone()),
         })
