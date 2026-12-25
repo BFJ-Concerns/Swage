@@ -111,11 +111,27 @@ pub trait ToolExecutionStrategy: Send + Sync {
 
     /// Take up a yes the person gave to `subject`, raised by `call` (a tool's
     /// name and its arguments), while nothing was waiting on it. Each such
-    /// yes is taken up once.
+    /// yes is taken up once, and named so that it can be given back.
     async fn use_answer(
         &self,
         _subject: &QuestionSubject,
         _call: Option<(String, Value)>,
+        _ctx: &dyn ToolContext,
+    ) -> Option<uuid::Uuid> {
+        None
+    }
+
+    /// Give back answers taken with [`Self::use_answer`] for a call that then
+    /// did not run, for when it does.
+    async fn give_back_answers(&self, _answers: Vec<uuid::Uuid>, _ctx: &dyn ToolContext) {}
+
+    /// Whether the person has a question about `subject`, raised by `call`,
+    /// that they have not answered and nothing waits on. Asking again would
+    /// only put it twice.
+    async fn question_waits(
+        &self,
+        _subject: &QuestionSubject,
+        _call: Option<&(String, Value)>,
         _ctx: &dyn ToolContext,
     ) -> bool {
         false
@@ -477,9 +493,31 @@ impl ToolDispatcher {
         subject: &swage_protocol::client::question::QuestionSubject,
         call: Option<(String, Value)>,
         ctx: &dyn ToolContext,
-    ) -> bool {
+    ) -> Option<uuid::Uuid> {
         match &self.execution_strategy {
             Some(strategy) => strategy.use_answer(subject, call, ctx).await,
+            None => None,
+        }
+    }
+
+    /// Give back answers taken for a call that did not run
+    /// (`ToolExecutionStrategy::give_back_answers`).
+    pub async fn give_back_answers(&self, answers: Vec<uuid::Uuid>, ctx: &dyn ToolContext) {
+        if let Some(strategy) = &self.execution_strategy {
+            strategy.give_back_answers(answers, ctx).await;
+        }
+    }
+
+    /// Whether the person has this question already
+    /// (`ToolExecutionStrategy::question_waits`).
+    pub async fn question_waits(
+        &self,
+        subject: &swage_protocol::client::question::QuestionSubject,
+        call: Option<&(String, Value)>,
+        ctx: &dyn ToolContext,
+    ) -> bool {
+        match &self.execution_strategy {
+            Some(strategy) => strategy.question_waits(subject, call, ctx).await,
             None => false,
         }
     }

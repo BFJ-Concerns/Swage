@@ -2599,6 +2599,8 @@ pub enum SessionQuestionDecision {
     /// the answer once when it is taken up again
     /// (`ApprovalStore::use_answer`), and each of `remember` beyond that.
     Allow {
+        /// How far the yes reaches, kept with the question.
+        scope: AnswerScope,
         remember: Vec<swage_protocol::client::question::RememberedAnswer>,
         reason: Option<String>,
     },
@@ -2652,6 +2654,8 @@ pub struct ApprovalRequest {
     /// When the work used a yes that nothing was waiting on as it was given
     /// (`ApprovalStore::use_answer`).
     pub used_at: Option<DateTime<Utc>>,
+    /// How far the yes to a question that belongs to its session reaches.
+    pub allowed_for: Option<AnswerScope>,
     /// Where it was asked, kept where the session alone does not say it.
     pub place: Option<QuestionPlace>,
 }

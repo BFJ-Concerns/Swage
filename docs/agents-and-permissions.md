@@ -1355,7 +1355,8 @@ sends them with it.
 Work nobody attends, such as a schedule's run, leaves its question with you and
 carries on with what does not need it. A question stays open when the gateway
 restarts. When you answer, the agent is told and takes the work up again, in
-the branch of the conversation it was doing it in.
+the branch of the conversation it was doing it in. A question with a
+[timer](#timeout-behaviour) keeps it.
 
 A denial is not remembered. If you change your mind, open the call that was
 refused and choose **Allow after all**: the agent is told, as if you had

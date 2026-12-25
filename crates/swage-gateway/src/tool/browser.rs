@@ -213,6 +213,7 @@ async fn reach_site(
                 context: None,
                 timeout_secs: None,
                 timeout_policy: None,
+                hook_name: None,
             },
         ))),
         Reach::Refuse(reason) => Err(ToolError::ExecutionFailed {

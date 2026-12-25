@@ -11,13 +11,20 @@
 //! In each the call comes back unrun, told that the question is open. An
 //! answer ([`decide`]) then does what the wait would have done: a yes for more
 //! than one time is remembered as any is, and a yes for this time is kept on
-//! the question for the work to use once ([`use_answer`]). Either starts the
-//! work again with a message in the conversation, which says what was allowed
-//! and which call to repeat. A no starts nothing.
+//! the question for the work to use once ([`use_answer`]).
+//!
+//! What follows from the answer is done apart from storing it ([`follow_up`]):
+//! a yes starts the work again with a message in the conversation, which says
+//! what was allowed and which call to repeat, and a no is told there and
+//! starts nothing. Storing an answer leaves that due, so it is done once,
+//! whoever settled the question and wherever the gateway stopped.
 //!
 //! A question refused, or ended with no answer, can be allowed later: that is
 //! the same yes, given while nothing waits.
 
+use std::time::Duration;
+
+use futures::future::BoxFuture;
 use swage_core::GatewayError;
 use swage_protocol::client::approval::ApprovalDecision;
 use swage_protocol::client::question::{
@@ -130,6 +137,7 @@ pub(crate) async fn thread_of(
 ///
 /// A schedule is asked about once: a run that needs what an earlier one asked
 /// for finds that question still open, or already refused, and puts no other.
+/// A tool refused to a schedule by name is refused to it whatever the action.
 pub(crate) async fn leave(
     state: &AppState,
     session_id: Uuid,
@@ -145,10 +153,12 @@ pub(crate) async fn leave(
     };
     let call = (question.tool_name, question.arguments);
     let same = |asked: &ApprovalRequest| match &asked.subject {
-        together @ QuestionSubject::ScheduleNeeds { .. } => together
-            .allows()
-            .iter()
-            .any(|part| part.covers(&question.subject)),
+        together @ QuestionSubject::ScheduleNeeds { .. } => {
+            let refused = asked.state == ApprovalState::Rejected;
+            together.allows().iter().any(|part| {
+                part.covers(&question.subject) || refused && takes_in(part, &question.subject)
+            })
+        }
         subject => {
             *subject == question.subject && asked.allows_once(&question.subject, Some(&call))
         }
@@ -194,16 +204,31 @@ pub(crate) async fn leave(
             offered,
             tool_name: Some(call.0),
             tool_arguments: Some(call.1),
-            hook_name: None,
+            hook_name: question.hook_name,
             prompt: question.prompt,
             context: question.context,
-            timeout_at: None,
-            timeout_policy: Default::default(),
+            timeout_at: question
+                .timeout_secs
+                .and_then(|after| chrono::Duration::try_seconds(after.try_into().ok()?))
+                .and_then(|after| chrono::Utc::now().checked_add_signed(after)),
+            timeout_policy: question.timeout_policy.unwrap_or_default(),
             place: Some(place),
         })
         .await?;
     put(state, &left).await;
     Ok(QuestionError::Waiting)
+}
+
+/// Whether `asked` is about an action of the tool `named` names whole. A yes
+/// to the tool leaves its actions to be asked about, and a no covers them.
+fn takes_in(named: &QuestionSubject, asked: &QuestionSubject) -> bool {
+    matches!(
+        (named, asked),
+        (
+            QuestionSubject::ToolCall { tool: named, action: None },
+            QuestionSubject::ToolCall { tool: asked, .. },
+        ) if named == asked
+    )
 }
 
 /// Whether a question can go on waiting once its turn does not. What a hook
@@ -264,24 +289,56 @@ pub(crate) async fn keep_through_restart(
         .is_some())
 }
 
-/// Use, once, a yes the person gave to `asked` in this work's conversation
-/// while nothing was waiting on it.
-pub(crate) async fn use_answer(
-    state: &AppState,
-    session_id: Uuid,
-    asked: &QuestionSubject,
-    call: Option<(String, serde_json::Value)>,
-) -> Result<bool, GatewayError> {
+/// The sessions whose questions are those of the work in `session_id`: its
+/// own, and the conversation's it was handed on from.
+async fn asked_from(state: &AppState, session_id: Uuid) -> Result<Vec<Uuid>, GatewayError> {
     let mut sessions = vec![session_id];
     let conversation = conversation_of(state, session_id).await?;
     if conversation != session_id {
         sessions.push(conversation);
     }
+    Ok(sessions)
+}
+
+/// Use, once, a yes the person gave to `asked` in this work's conversation
+/// while nothing was waiting on it, and return the question it was given to.
+pub(crate) async fn use_answer(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Option<Uuid>,
+    asked: &QuestionSubject,
+    call: Option<(String, serde_json::Value)>,
+) -> Result<Option<Uuid>, GatewayError> {
+    let sessions = asked_from(state, session_id).await?;
     Ok(state
         .storage
-        .use_answer(sessions, asked.clone(), call)
+        .use_answer(sessions, turn_id, asked.clone(), call)
         .await?
-        .is_some())
+        .map(|answered| answered.id))
+}
+
+/// Whether the person has `asked`, raised by `call` in this work's
+/// conversation, before them with nothing waiting on it.
+pub(crate) async fn is_open(
+    state: &AppState,
+    session_id: Uuid,
+    asked: &QuestionSubject,
+    call: Option<&(String, serde_json::Value)>,
+) -> Result<bool, GatewayError> {
+    for session_id in asked_from(state, session_id).await? {
+        let pending = state.storage.list_pending_by_session(session_id).await?;
+        let pending = deadline::pending_questions(state, pending)
+            .await
+            .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
+        if pending.iter().any(|question| {
+            matches!(question.owner, QuestionOwner::Session(_))
+                && question.subject == *asked
+                && question.allows_once(asked, call)
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a question already settled may still be allowed.
@@ -289,7 +346,8 @@ pub(crate) fn allowable_after_all(question: &ApprovalRequest) -> bool {
     matches!(
         question.state,
         ApprovalState::Rejected | ApprovalState::Expired
-    ) && question.hook_name.is_none()
+    ) && !question.offered.is_empty()
+        && (question.hook_name.is_none() || question.owner.turn_id().is_none())
         && !matches!(question.owner, QuestionOwner::ReplyAction(_))
         && !matches!(
             question.subject,
@@ -327,6 +385,7 @@ pub(crate) async fn decide(
     if question.state == ApprovalState::Pending {
         let decided = if approved {
             SessionQuestionDecision::Allow {
+                scope: decision.scope,
                 remember,
                 reason: decision.reason.clone(),
             }
@@ -353,7 +412,7 @@ pub(crate) async fn decide(
             && allowable_after_all(question)
             && state
                 .storage
-                .allow_after_all(question.id, conversation, remember)
+                .allow_after_all(question.id, conversation, decision.scope, remember)
                 .await
                 .map_err(storage)?;
         if !allowed {
@@ -373,17 +432,125 @@ pub(crate) async fn decide(
         )
         .await;
     crate::service::announce_session_updated(&state.broadcast, conversation);
-    match (&question.subject, approved) {
-        (QuestionSubject::KeepChange { .. }, true) => {}
-        (QuestionSubject::KeepChange { .. }, false) => {
-            super::keep_change::undo(state, question).await;
-        }
-        // What a schedule asked as it was made stopped no work.
-        (QuestionSubject::ScheduleNeeds { .. }, true) => {}
-        (_, true) => take_up_again(state, conversation, question, decision.scope).await?,
-        (_, false) => tell_refused(state, conversation, question).await?,
-    }
+    follow_up(state, question.id).await;
     Ok(())
+}
+
+/// How long to wait before each further try at what follows from an answer.
+const TRIED_AGAIN_AFTER: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+];
+
+/// Do what follows from the settled question `id`, unless it has been done.
+/// The answer itself stands: where what follows cannot be done now it is
+/// tried again, and at last as the gateway next starts.
+pub(crate) fn follow_up(state: &AppState, id: Uuid) -> BoxFuture<'_, ()> {
+    // Boxed, since undoing a change may itself settle questions.
+    Box::pin(async move {
+        let Err(error) = follow(state, id).await else {
+            return;
+        };
+        tracing::warn!(approval_id = %id, %error, "could not do what an answer calls for; trying again");
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut last = error;
+            for wait in TRIED_AGAIN_AFTER {
+                tokio::select! {
+                    () = state.shutdown_signal.cancelled() => return,
+                    () = tokio::time::sleep(wait) => {}
+                }
+                match follow(&state, id).await {
+                    Ok(()) => return,
+                    Err(error) => last = error,
+                }
+            }
+            tracing::error!(approval_id = %id, error = %last, "what an answer calls for was not done");
+        });
+    })
+}
+
+/// A settled question whose answer is being followed, for as long as this
+/// lives. An answer can be given while the timers find its question settled.
+struct Following<'a> {
+    state: &'a AppState,
+    id: Uuid,
+}
+
+impl<'a> Following<'a> {
+    fn start(state: &'a AppState, id: Uuid) -> Option<Self> {
+        state
+            .questions_being_followed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id)
+            .then(|| Self { state, id })
+    }
+}
+
+impl Drop for Following<'_> {
+    fn drop(&mut self) {
+        self.state
+            .questions_being_followed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+async fn follow(state: &AppState, id: Uuid) -> Result<(), GatewayError> {
+    let Some(_following) = Following::start(state, id) else {
+        return Ok(());
+    };
+    let due = state.storage.questions_to_follow_up().await?;
+    let Some(question) = due.into_iter().find(|question| question.id == id) else {
+        return Ok(());
+    };
+    if let Some(asked_in) = question.session_id {
+        let conversation = conversation_of(state, asked_in).await?;
+        match (&question.subject, question.state.clone()) {
+            (QuestionSubject::KeepChange { .. }, ApprovalState::Approved)
+            // What a schedule asked as it was made stopped no work.
+            | (QuestionSubject::ScheduleNeeds { .. }, ApprovalState::Approved)
+            | (QuestionSubject::Unrestricted, _) => {}
+            (QuestionSubject::KeepChange { .. }, _) => {
+                super::keep_change::undo(state, &question).await;
+            }
+            (_, ApprovalState::Approved) => take_up_again(state, conversation, &question).await?,
+            (_, ApprovalState::Rejected) => tell_refused(state, conversation, &question).await?,
+            // Nobody has decided anything, and the work went on without it.
+            (_, ApprovalState::Expired | ApprovalState::Pending) => {}
+        }
+    }
+    state.storage.followed_up(id).await?;
+    Ok(())
+}
+
+/// Whether the work has been handed `content` since `question` was settled:
+/// said in its thread, or waiting for the thread's next turn. A gateway may
+/// stop between saying it and noting that it was said.
+async fn told_already(
+    state: &AppState,
+    conversation: Uuid,
+    thread: &Thread,
+    question: &ApprovalRequest,
+    content: &str,
+) -> Result<bool, GatewayError> {
+    let waiting = state.storage.list_queued_turn_inputs(conversation).await?;
+    if waiting
+        .iter()
+        .any(|input| input.thread_id == thread.id && input.content == content)
+    {
+        return Ok(true);
+    }
+    let said = state.storage.list_messages_by_thread(thread.id).await?;
+    Ok(said.iter().any(|message| {
+        question
+            .decided_at
+            .is_none_or(|settled| message.created_at >= settled)
+            && message.content == content
+    }))
 }
 
 /// Start the work again where the question was left, now that it is allowed.
@@ -392,9 +559,12 @@ async fn take_up_again(
     state: &AppState,
     conversation: Uuid,
     question: &ApprovalRequest,
-    scope: AnswerScope,
 ) -> Result<(), GatewayError> {
     let thread = thread_of(state, conversation, question).await?;
+    let message = allowed_message(question, question.allowed_for.unwrap_or_default());
+    if told_already(state, conversation, &thread, question, &message).await? {
+        return Ok(());
+    }
     let attendance = match state.storage.get_session(conversation).await? {
         Some(session) if crate::turn::is_person_conversation(&session.origin) => {
             crate::turn_queue::QueueAttendance::Attended
@@ -407,8 +577,7 @@ async fn take_up_again(
         state,
         conversation,
         thread.id,
-        crate::turn::TurnInput::text(allowed_message(question, scope))
-            .with_origin(MessageOrigin::Platform),
+        crate::turn::TurnInput::text(message).with_origin(MessageOrigin::Platform),
         None,
         None,
         None,
@@ -451,6 +620,10 @@ async fn tell_refused(
     question: &ApprovalRequest,
 ) -> Result<(), GatewayError> {
     let thread = thread_of(state, conversation, question).await?;
+    let content = refused_message(question);
+    if told_already(state, conversation, &thread, question, &content).await? {
+        return Ok(());
+    }
     crate::service::append_platform_message(
         state,
         crate::service::PlatformMessage {
@@ -459,7 +632,7 @@ async fn tell_refused(
             turn_id: None,
             agent_id: question.agent_id.clone(),
             origin: MessageOrigin::Platform,
-            content: refused_message(question),
+            content,
         },
     )
     .await?;

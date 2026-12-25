@@ -27,7 +27,7 @@ use swage_protocol::client::question::{
     AnswerScope, QuestionOwner, QuestionSubject, RememberedAnswer,
 };
 use swage_storage::model::{Session, SessionQuestionDecision, SessionQuestionResult};
-use swage_storage::{ApprovalRequest, ApprovalState, NewApprovalRequest, Storage};
+use swage_storage::{ApprovalRequest, NewApprovalRequest, Storage};
 use uuid::Uuid;
 
 use crate::config_change::{ConfigChange, RouteCaller, record_config_change};
@@ -164,6 +164,9 @@ pub(crate) async fn holding(
     Ok(holders)
 }
 
+/// Whether the person has settled the session's preset for themselves. A
+/// switch an agent made counts: each one, wider or narrower, was put to them
+/// and had their yes first (`Tool::changes_limits`).
 async fn switched_by_the_person(state: &AppState, session_id: Uuid) -> Result<bool, GatewayError> {
     Ok(!state
         .storage
@@ -267,7 +270,7 @@ pub(crate) async fn switch(
 
     // Any other switch settles the matter the open question asked about.
     if let Some(question) = pending {
-        withdraw(state, &question).await?;
+        withdraw(state, session_id, &question).await?;
     }
     if prior != next {
         if next.is_narrower_than(prior) && !caller.is_session(session_id) {
@@ -360,6 +363,10 @@ pub(crate) async fn decide(
         }
         SessionQuestionResult::Closed => return Err(closed_confirmation()),
         SessionQuestionResult::InTime(()) => {}
+    }
+    if prior.is_none() {
+        // A no changes nothing, so nothing follows it.
+        crate::question::waiting::follow_up(state, question.id).await;
     }
     if let Some(prior) = prior.filter(|prior| *prior != PermissionPreset::Unrestricted) {
         publish_switch(
@@ -456,13 +463,17 @@ async fn ask_confirmation(
 }
 
 /// Close an open confirmation the person has answered by switching elsewhere.
-async fn withdraw(state: &AppState, question: &ApprovalRequest) -> Result<(), ApiError> {
+async fn withdraw(
+    state: &AppState,
+    session_id: Uuid,
+    question: &ApprovalRequest,
+) -> Result<(), ApiError> {
     state
         .storage
-        .update_approval_state(
+        .withdraw_session_question(
+            session_id,
             question.id,
-            ApprovalState::Expired,
-            Some("the person switched the session to another preset"),
+            "the person switched the session to another preset",
         )
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
@@ -534,7 +545,9 @@ mod tests {
     use std::sync::Arc;
 
     use swage_protocol::client::approval::ApprovalDecisionValue;
-    use swage_storage::{ApprovalStore, AuditStore, SessionStore, SqliteStorage, TopicStore};
+    use swage_storage::{
+        ApprovalState, ApprovalStore, AuditStore, SessionStore, SqliteStorage, TopicStore,
+    };
 
     use super::*;
 

@@ -223,6 +223,8 @@ async fn taking_over(state: &AppState, changed: Changed) -> Result<Option<Change
         if matches!(closed, SessionQuestionResult::Closed) {
             continue;
         }
+        // This change takes its place, so nothing of it is left to undo.
+        state.storage.followed_up(question.id).await?;
         super::deadline::announce_closed(state, session_id, &question).await;
         let Some(both) = changed.since(earlier, &ways_in(state)) else {
             return Ok(None);

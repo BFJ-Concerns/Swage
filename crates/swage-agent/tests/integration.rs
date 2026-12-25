@@ -4384,6 +4384,7 @@ async fn turn_whose_wait_ends_with_its_question_allowed(left_to_the_session: boo
                             .expect("store write")
                             .expect("the question is still open");
                         let allow = SessionQuestionDecision::Allow {
+                            scope: swage_protocol::client::question::AnswerScope::Once,
                             remember: Vec::new(),
                             reason: None,
                         };
@@ -4470,6 +4471,7 @@ impl Tool for LimitChangingTool {
             context: None,
             timeout_secs: None,
             timeout_policy: None,
+            hook_name: None,
         })
         .await?;
         Ok(json!("changed"))

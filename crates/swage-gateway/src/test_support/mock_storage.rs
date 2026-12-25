@@ -4550,6 +4550,35 @@ impl ApprovalStore for MockStorage {
         unimplemented!("session decisions require SQLite in these tests")
     }
 
+    async fn replace_session_questions(
+        &self,
+        replaced: Vec<(Uuid, Uuid)>,
+        reason: &str,
+        question: NewApprovalRequest,
+    ) -> Result<Option<ApprovalRequest>, StorageError> {
+        {
+            let mut db = self.db.lock().await;
+            let open = replaced.iter().all(|(_, id)| {
+                db.approvals
+                    .get(id)
+                    .is_some_and(|earlier| earlier.state == ApprovalState::Pending)
+            });
+            if !open {
+                return Ok(None);
+            }
+            for (_, id) in replaced {
+                if let Some(earlier) = db.approvals.get_mut(&id) {
+                    earlier.state = ApprovalState::Expired;
+                    earlier.decision_reason = Some(reason.to_owned());
+                    earlier.decided_at = Some(chrono::Utc::now());
+                }
+            }
+        }
+        self.create_approval_as(Uuid::new_v4(), question)
+            .await
+            .map(Some)
+    }
+
     async fn refresh_session_question(
         &self,
         session_id: Uuid,
@@ -4614,6 +4643,7 @@ impl ApprovalStore for MockStorage {
             decision_reason: None,
             decided_at: None,
             used_at: None,
+            allowed_for: None,
             place: approval.place,
             created_at: chrono::Utc::now(),
         };
@@ -4751,6 +4781,7 @@ impl ApprovalStore for MockStorage {
         &self,
         id: Uuid,
         session_id: Uuid,
+        scope: swage_protocol::client::question::AnswerScope,
         remember: Vec<swage_protocol::client::question::RememberedAnswer>,
     ) -> Result<bool, StorageError> {
         use swage_protocol::client::question::QuestionOwner;
@@ -4767,6 +4798,7 @@ impl ApprovalStore for MockStorage {
             question.owner = QuestionOwner::Session(session_id);
             question.session_id = Some(session_id);
             question.state = ApprovalState::Approved;
+            question.allowed_for = Some(scope);
             question.decided_at = Some(chrono::Utc::now());
         }
         for answer in remember {
@@ -4778,6 +4810,7 @@ impl ApprovalStore for MockStorage {
     async fn use_answer(
         &self,
         sessions: Vec<Uuid>,
+        _turn_id: Option<Uuid>,
         asked: swage_protocol::client::question::QuestionSubject,
         call: Option<(String, serde_json::Value)>,
     ) -> Result<Option<ApprovalRequest>, StorageError> {

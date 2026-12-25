@@ -264,6 +264,7 @@ impl dyn ToolContext + '_ {
     ///     context: None,
     ///     timeout_secs: None,
     ///     timeout_policy: None,
+    ///     hook_name: None,
     /// }).await?;
     /// # Ok(())
     /// # }

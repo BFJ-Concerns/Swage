@@ -24,6 +24,7 @@ async fn ask_from(gateway: &Fixture, turn_id: Option<Uuid>) -> QuestionError {
         context: None,
         timeout_secs: None,
         timeout_policy: None,
+        hook_name: None,
     };
     leave(
         &gateway.state,
@@ -53,9 +54,10 @@ async fn refused(gateway: &Fixture) -> Vec<Uuid> {
 }
 
 async fn uses_a_yes(gateway: &Fixture) -> bool {
-    use_answer(&gateway.state, gateway.session_id, &folder(), None)
+    use_answer(&gateway.state, gateway.session_id, None, &folder(), None)
         .await
         .unwrap()
+        .is_some()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -226,4 +228,179 @@ async fn an_answer_goes_to_the_branch_the_work_is_in() {
     ask_from(&gateway, Some(in_branch)).await;
     gateway.say("don't allow").await;
     assert_eq!(told_in(&gateway, main.id).await, before[0] + 1);
+}
+
+/// A question about a command, which is allowed for that command.
+async fn asks_to_run(gateway: &Fixture, command: &str) -> QuestionError {
+    let question = ToolQuestion {
+        subject: shell(),
+        prompt: format!("Let the assistant run `{command}`?"),
+        tool_name: "shell".into(),
+        arguments: json!({ "command": command }),
+        context: None,
+        timeout_secs: Some(3600),
+        timeout_policy: None,
+        hook_name: None,
+    };
+    leave(
+        &gateway.state,
+        gateway.session_id,
+        &gateway.agent_id,
+        None,
+        question,
+    )
+    .await
+    .unwrap()
+}
+
+fn shell() -> QuestionSubject {
+    QuestionSubject::ToolCall {
+        tool: "shell".into(),
+        action: None,
+    }
+}
+
+async fn runs(gateway: &Fixture, command: &str) -> bool {
+    let call = ("shell".to_owned(), json!({ "command": command }));
+    use_answer(
+        &gateway.state,
+        gateway.session_id,
+        None,
+        &shell(),
+        Some(call),
+    )
+    .await
+    .unwrap()
+    .is_some()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_left_waiting_keeps_the_time_it_was_given() {
+    let gateway = started().await;
+    asks_to_run(&gateway, "date").await;
+    let [question] = gateway.waiting().await.try_into().unwrap();
+    let left = question.timeout_at.expect("it runs out") - chrono::Utc::now();
+    assert!((3500..=3600).contains(&left.num_seconds()), "{left}");
+}
+
+/// The answer is kept before the work is handed back, so a gateway stopped
+/// between the two hands it back as it starts, and once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_stored_as_the_gateway_stopped_is_still_followed() {
+    for (decided, words) in [
+        (
+            SessionQuestionDecision::Allow {
+                scope: AnswerScope::Once,
+                remember: vec![],
+                reason: None,
+            },
+            "The user said yes",
+        ),
+        (
+            SessionQuestionDecision::Reject { reason: None },
+            "The user said no",
+        ),
+    ] {
+        let gateway = started().await;
+        asks_to_run(&gateway, "date").await;
+        let [question] = gateway.waiting().await.try_into().unwrap();
+        gateway
+            .state
+            .storage
+            .decide_session_question(gateway.session_id, question.id, decided)
+            .await
+            .unwrap();
+        assert_eq!(gateway.work_told(words).await, 0);
+        gateway.started_again().await;
+        let told = async || gateway.work_told(words).await == 1;
+        assert!(gateway.comes_to(told).await, "nothing followed: {words}");
+        gateway.started_again().await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(gateway.work_told(words).await, 1);
+    }
+}
+
+/// An answer on its way as the turn lets its question go is the
+/// conversation's: the turn that let go does not run the call as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_as_a_turn_lets_go_is_followed_once() {
+    let gateway = started().await;
+    let (id, heard) = gateway.waits_in_a_turn(folder()).await;
+    let read = gateway
+        .state
+        .storage
+        .get_approval(id)
+        .await
+        .unwrap()
+        .unwrap();
+    let_go(&gateway.state, gateway.session_id).await.unwrap();
+    let decision =
+        serde_json::from_value(json!({"decision": "approved", "scope": "once"})).unwrap();
+    crate::approval_scope::decide_approval(&gateway.state, &read, decision)
+        .await
+        .unwrap();
+    assert!(heard.await.is_err(), "the turn had gone on");
+    assert_eq!(gateway.work_told("The user said yes").await, 1);
+    assert!(uses_a_yes(&gateway).await);
+}
+
+/// Two that come to one answer at once leave it to the first, and neither
+/// waits on the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_being_followed_is_left_to_whoever_began() {
+    let gateway = started().await;
+    let id = Uuid::new_v4();
+    let first = Following::start(&gateway.state, id);
+    assert!(first.is_some());
+    for _ in 0..2 {
+        assert!(Following::start(&gateway.state, id).is_none());
+    }
+    drop(first);
+    assert!(Following::start(&gateway.state, id).is_some());
+}
+
+/// Forgetting an answer leaves nothing of it: neither the question it was
+/// given to, nor another given the same answer while it was open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_answer_allows_nothing_more() {
+    let gateway = started().await;
+    for command in ["date", "uptime"] {
+        asks_to_run(&gateway, command).await;
+    }
+    for question in gateway.waiting().await {
+        let decision =
+            serde_json::from_value(json!({"decision": "approved", "scope": "session"})).unwrap();
+        crate::approval_scope::decide_approval(&gateway.state, &question, decision)
+            .await
+            .unwrap();
+    }
+    for stored in gateway
+        .state
+        .storage
+        .every_remembered_answer()
+        .await
+        .unwrap()
+    {
+        crate::question::forget_remembered_answer(
+            axum::extract::State(gateway.state.clone()),
+            crate::config_change::RouteCaller::PERSON,
+            axum::extract::Path(stored.id),
+        )
+        .await
+        .unwrap();
+    }
+    for command in ["date", "uptime"] {
+        assert!(!runs(&gateway, command).await, "{command} runs once more");
+    }
+}
+
+/// Trying the call again while its question is open puts no second one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_tried_again_while_its_question_is_open_asks_nothing_more() {
+    let gateway = started().await;
+    let (id, _heard) = gateway.waits_in_a_turn(folder()).await;
+    let_go(&gateway.state, gateway.session_id).await.unwrap();
+    assert!(matches!(ask(&gateway).await, QuestionError::Waiting));
+    let waiting: Vec<_> = gateway.waiting().await.iter().map(|one| one.id).collect();
+    assert_eq!(waiting, [id]);
 }

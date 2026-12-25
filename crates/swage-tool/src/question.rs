@@ -18,6 +18,8 @@ pub struct ToolQuestion {
     pub timeout_secs: Option<u64>,
     /// What happens when it expires, where that configuration sets it.
     pub timeout_policy: Option<swage_core::ApprovalTimeoutPolicy>,
+    /// The hook that asks, where one does.
+    pub hook_name: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]

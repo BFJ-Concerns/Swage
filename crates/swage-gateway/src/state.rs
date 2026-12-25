@@ -465,6 +465,9 @@ pub struct GatewayState {
     /// The sender is claimed under the map lock; an empty slot means another
     /// request owns the decision, rather than that the gate was abandoned.
     pub approval_channels: Arc<Mutex<HashMap<Uuid, ApprovalWaiter>>>,
+    /// The settled questions whose answers are being followed now
+    /// (`crate::question::waiting::follow_up`), so that each is once.
+    pub(crate) questions_being_followed: Arc<Mutex<HashSet<Uuid>>>,
     /// Optional lifecycle hooks honoured by gateway-owned execution paths.
     pub hook_registry: Option<Arc<HookRegistry>>,
     pub(crate) plugin_invocations: crate::plugin::invocation::PluginInvocations,
@@ -746,6 +749,7 @@ impl AppState {
             record_writes: tokio_util::task::TaskTracker::new(),
             workspace_changes: tokio_util::task::TaskTracker::new(),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
+            questions_being_followed: Default::default(),
             hook_registry,
             plugin_invocations: Default::default(),
             plugins,

@@ -51,8 +51,7 @@ pub(crate) async fn announce_expiry(
         )
         .await;
     crate::service::announce_session_updated(&state.broadcast, session_id);
-    // Boxed, since undoing a change may itself settle questions.
-    Box::pin(super::keep_change::undo(state, question)).await;
+    super::waiting::follow_up(state, question.id).await;
 }
 
 /// Take `question` off every view: it was closed with no answer because
@@ -115,7 +114,16 @@ pub(crate) fn arm(state: &AppState, question: &ApprovalRequest) {
     });
 }
 
+/// Start the timers of the open questions as the gateway starts, and do what
+/// the answers to settled ones still call for.
 pub(crate) async fn restore_timers(state: &AppState) -> Result<(), swage_core::StorageError> {
+    let due = state.storage.questions_to_follow_up().await?;
+    let following = state.clone();
+    tokio::spawn(async move {
+        for question in due {
+            super::waiting::follow_up(&following, question.id).await;
+        }
+    });
     for question in state.storage.list_all_pending().await? {
         arm(state, &question);
     }

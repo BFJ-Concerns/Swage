@@ -168,7 +168,15 @@ impl TurnAccess {
         if !lacks.is_empty() {
             return Err(refused(call, lacks, &access));
         }
+        // A folder comes before those inside it, which it then covers.
+        wanted.sort_by_key(|(resource, _)| match &resource.item {
+            ResourceItem::Folder { path, .. } => Path::new(path).components().count(),
+            _ => 0,
+        });
         for (resource, standing) in wanted {
+            if self.now().await.standing(&resource) == Standing::Has {
+                continue;
+            }
             let decision = match standing {
                 Standing::MustAsk => {
                     let subject = QuestionSubject::for_resource(&resource);
@@ -312,6 +320,7 @@ impl TurnAccess {
                 context: None,
                 timeout_secs: None,
                 timeout_policy: None,
+                hook_name: None,
             })
             .await;
         match answer {

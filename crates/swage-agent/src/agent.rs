@@ -1760,6 +1760,33 @@ pub(crate) struct TurnApprovalScope {
     refuses_reach: bool,
     unattended: bool,
     allowed: Vec<QuestionSubject>,
+    /// The answers given for one time that the call being judged has taken
+    /// so far.
+    taken: TakenAnswers,
+}
+
+/// Answers given for one time, taken for a call that has not run yet: it may
+/// need more than one, and they are given back where it is then left unrun.
+#[derive(Debug, Default)]
+struct TakenAnswers {
+    /// The call they were taken for, by tool and arguments.
+    call: Option<(String, Value)>,
+    answers: Vec<(Uuid, QuestionSubject)>,
+}
+
+impl TakenAnswers {
+    /// Note that `call` asks about `subject`. Answers taken for another call
+    /// were used by it, and so were this call's where it asks for one of them
+    /// again: it is being made a second time.
+    fn asked(&mut self, call: Option<&(String, Value)>, subject: &QuestionSubject) {
+        let again = self.answers.iter().any(|(_, taken)| taken == subject);
+        if again || self.call.as_ref() != call {
+            *self = Self {
+                call: call.cloned(),
+                answers: Vec::new(),
+            };
+        }
+    }
 }
 
 impl TurnApprovalScope {
@@ -5078,9 +5105,61 @@ impl Agent {
     ///
     /// A yes the person gave earlier, while nothing was waiting on it,
     /// answers at once. A turn nobody attends does not wait: its question is
-    /// left with the person and the turn goes on without the answer.
+    /// left with the person and the turn goes on without the answer. Neither
+    /// does one whose question the person has already.
+    ///
+    /// Where the answer is anything but yes, the call does not run, and
+    /// answers taken for it at an earlier gate are given back.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_approval_gate(
+        &self,
+        execution: &TurnExecutionContext,
+        subject: QuestionSubject,
+        tool_name: Option<String>,
+        tool_arguments: Option<serde_json::Value>,
+        hook_name: Option<String>,
+        prompt: String,
+        context: Option<serde_json::Value>,
+        timer: Option<swage_core::QuestionTimer>,
+        event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+        cancel_token: &tokio_util::sync::CancellationToken,
+        approval_scope: &mut TurnApprovalScope,
+    ) -> Result<crate::approval::ApprovalGateOutcome, AgentError> {
+        let raised = tool_name.clone().zip(tool_arguments.clone());
+        approval_scope.taken.asked(raised.as_ref(), &subject);
+        let outcome = self
+            .ask_at_gate(
+                execution,
+                subject,
+                tool_name,
+                tool_arguments,
+                hook_name,
+                prompt,
+                context,
+                timer,
+                event_tx,
+                cancel_token,
+                approval_scope,
+            )
+            .await;
+        let allowed = matches!(
+            outcome,
+            Ok(crate::approval::ApprovalGateOutcome::Approved { .. })
+        );
+        if !allowed && let Some(dispatcher) = &self.tool_dispatcher {
+            let taken = std::mem::take(&mut approval_scope.taken).answers;
+            if !taken.is_empty() {
+                let ids = taken.into_iter().map(|(id, _)| id).collect();
+                dispatcher
+                    .give_back_answers(ids, &self.question_context(execution))
+                    .await;
+            }
+        }
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_at_gate(
         &self,
         execution: &TurnExecutionContext,
         subject: QuestionSubject,
@@ -5101,9 +5180,19 @@ impl Agent {
         if let Some(dispatcher) = &self.tool_dispatcher {
             let ctx = self.question_context(execution);
             let raised = tool_name.clone().zip(tool_arguments.clone());
-            if dispatcher.use_answer(&subject, raised.clone(), &ctx).await {
+            if let Some(id) = dispatcher.use_answer(&subject, raised.clone(), &ctx).await {
+                approval_scope.taken.answers.push((id, subject));
                 return Ok(ApprovalGateOutcome::Approved {
                     scope: crate::approval::AnswerScope::Once,
+                });
+            }
+            if self.config.approval_prompts_enabled
+                && dispatcher
+                    .question_waits(&subject, raised.as_ref(), &ctx)
+                    .await
+            {
+                return Ok(ApprovalGateOutcome::Waiting {
+                    feedback: crate::approval::still_waiting_feedback(),
                 });
             }
             // A hook words its own question.
@@ -5121,8 +5210,9 @@ impl Agent {
                             arguments: tool_arguments.unwrap_or_default(),
                             prompt,
                             context,
-                            timeout_secs: None,
-                            timeout_policy: None,
+                            timeout_secs: timer.as_ref().map(|timer| timer.after.as_secs()),
+                            timeout_policy: timer.map(|timer| timer.policy),
+                            hook_name,
                         },
                         &ctx,
                     )
@@ -5326,6 +5416,15 @@ impl Agent {
                             GateResult::Decision(recorded)
                         }
                     }
+                }
+                // Left to the session as its time ran out here.
+                Some(record) if record.owner.turn_id().is_none() => {
+                    self.storage
+                        .update_turn_state(execution.turn_id, TurnState::Processing)
+                        .await?;
+                    return Ok(ApprovalGateOutcome::Waiting {
+                        feedback: crate::approval::still_waiting_feedback(),
+                    });
                 }
                 _ => GateResult::Timeout,
             }

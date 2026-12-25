@@ -1543,10 +1543,11 @@ closed `<details>`.
 
 | When | What happens |
 |---|---|
-| An unattended turn needs a yes | `waiting::leave` stores the question owned by the conversation the work belongs to, sends it to every open view and linked chat, and the call returns with status `waiting`. A schedule's second run finds the first question and puts no other |
+| An unattended turn needs a yes | `waiting::leave` stores the question owned by the conversation the work belongs to, sends it to every open view and linked chat, and the call returns with status `waiting`. The question keeps its timer. The same call tried again, or a schedule's second run, finds the first question and puts no other |
 | The person sends another message while a turn waits | `waiting::let_go` hands the question to the session and the turn goes on |
-| The gateway stops | `waiting::keep_through_restart` does the same; `unsandboxed` and hook questions expire instead |
-| The answer comes | `waiting::decide` remembers it, or keeps it on the row for `use_answer` to spend once, and queues a platform message that starts the work again, in the thread of the turn that asked (`QuestionPlace::turn_id`, `waiting::thread_of`) |
+| The gateway stops | `waiting::keep_through_restart` does the same; `unsandboxed` and a turn's hook questions expire instead |
+| The answer comes | `waiting::decide` remembers it, or keeps it on the row for `use_answer` to spend once. `use_answer` records which turn spent it (`answer_used`), and a call that did not run after all gives it back |
+| The answer is stored | `follow_up_due` is set in the same write, and `waiting::follow_up` does what follows: it queues a platform message that starts the work again, in the thread of the turn that asked (`QuestionPlace::turn_id`, `waiting::thread_of`), says a no in the conversation, or undoes a change nobody kept. A failure is tried again, and `deadline::restore_timers` does what a stopped gateway had not |
 
 Several questions can be open at once. An answer in words goes to one a turn
 waits on before any the conversation keeps, and to the first asked of either

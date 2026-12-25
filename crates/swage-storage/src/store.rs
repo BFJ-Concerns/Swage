@@ -1848,6 +1848,47 @@ pub trait ApprovalStore: Send + Sync {
         reason: Option<&str>,
     ) -> Result<bool, StorageError>;
 
+    /// The settled questions of sessions whose answer nothing has followed
+    /// yet, the oldest first: the work is still to be told, or a change to be
+    /// put back. Settling a question leaves it here until
+    /// [`Self::followed_up`] says that it is done.
+    async fn questions_to_follow_up(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Note that what follows from the question's answer has been done.
+    async fn followed_up(&self, _id: Uuid) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Put `question` in the place of `replaced`, open questions named with
+    /// the session each belongs to, which end unanswered for `reason`. `None`
+    /// changes nothing: one of the earlier ones had been settled.
+    async fn replace_session_questions(
+        &self,
+        _replaced: Vec<(Uuid, Uuid)>,
+        _reason: &str,
+        _question: NewApprovalRequest,
+    ) -> Result<Option<ApprovalRequest>, StorageError> {
+        Err(StorageError::QueryFailed(
+            "replacing a question is unsupported".into(),
+        ))
+    }
+
+    /// Close an open question of `session_id`'s that asks for nothing any
+    /// more, for `reason`. Nothing follows from it. Returns whether it was
+    /// open.
+    async fn withdraw_session_question(
+        &self,
+        _session_id: Uuid,
+        _id: Uuid,
+        _reason: &str,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::QueryFailed(
+            "withdrawing a question is unsupported".into(),
+        ))
+    }
+
     /// Leave a pending question that a turn asked to the session: the turn no
     /// longer waits on it, and an answer allows the work once it is taken up
     /// again. Returns the question as it now stands, or `None` where it is
@@ -1866,19 +1907,28 @@ pub trait ApprovalStore: Send + Sync {
         &self,
         id: Uuid,
         session_id: Uuid,
+        scope: swage_protocol::client::question::AnswerScope,
         remember: Vec<RememberedAnswer>,
     ) -> Result<bool, StorageError>;
 
     /// Take up the oldest yes the person gave to `asked` in one of
     /// `sessions` while nothing was waiting on it, so that it allows this one
     /// time and no other. `call` is the call that asks, by tool and
-    /// arguments ([`ApprovalRequest::allows_once`]).
+    /// arguments ([`ApprovalRequest::allows_once`]). The audit trail keeps
+    /// which work took it, the first of `sessions` in `turn_id`.
     async fn use_answer(
         &self,
         sessions: Vec<Uuid>,
+        turn_id: Option<Uuid>,
         asked: swage_protocol::client::question::QuestionSubject,
         call: Option<(String, serde_json::Value)>,
     ) -> Result<Option<ApprovalRequest>, StorageError>;
+
+    /// Give back answers taken with [`Self::use_answer`] for a call that then
+    /// did not run, to be used when it does.
+    async fn give_back_answers(&self, _ids: Vec<Uuid>) -> Result<(), StorageError> {
+        Ok(())
+    }
 
     /// Record each question `turn_id` asked that is still pending as expired
     /// for `reason`. A question already answered or expired keeps its
@@ -4284,6 +4334,7 @@ mod tests {
             &self,
             _: Uuid,
             _: Uuid,
+            _: swage_protocol::client::question::AnswerScope,
             _: Vec<RememberedAnswer>,
         ) -> Result<bool, StorageError> {
             unimplemented!()
@@ -4291,6 +4342,7 @@ mod tests {
         async fn use_answer(
             &self,
             _: Vec<Uuid>,
+            _: Option<Uuid>,
             _: swage_protocol::client::question::QuestionSubject,
             _: Option<(String, serde_json::Value)>,
         ) -> Result<Option<ApprovalRequest>, StorageError> {

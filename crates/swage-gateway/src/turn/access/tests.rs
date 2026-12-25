@@ -509,3 +509,27 @@ fn a_complaint_is_read_for_the_path_it_names() {
     assert!(nameless.paths.is_empty() && nameless.of_a_read_only_mount);
     assert!(Complaint::in_output("all well\n/srv/a").is_none());
 }
+
+/// A folder covers what is inside it, so a call that names both asks for the
+/// one, whichever it names first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_and_one_inside_it_are_asked_about_once() {
+    for inner_first in [false, true] {
+        let once: fn() -> _ = || Ok(AnswerScope::Once);
+        let Some(turn) = turn(PermissionPreset::Workspace, Some(once)).await else {
+            return;
+        };
+        let inner = turn.notes.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        let mut needs = vec![turn.notes_name(), format!("folder:{}", inner.display())];
+        if inner_first {
+            needs.reverse();
+        }
+        let result = turn.write("a", Some(&needs)).await.unwrap();
+        assert_eq!(result["success"], true, "{result}");
+        let person = turn.ctx.person.clone().unwrap();
+        let asked = person.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        turn.end().await;
+    }
+}

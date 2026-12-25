@@ -78,7 +78,7 @@ impl Agent {
                 question.subject,
                 Some(question.tool_name),
                 Some(question.arguments),
-                None,
+                question.hook_name,
                 question.prompt,
                 question.context,
                 timer,

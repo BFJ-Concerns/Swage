@@ -634,14 +634,37 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         subject: &QuestionSubject,
         call: Option<(String, Value)>,
         ctx: &dyn ToolContext,
+    ) -> Option<uuid::Uuid> {
+        let (Some(state), Ok(session_id)) = (&self.app_state, ctx.session_id().parse()) else {
+            return None;
+        };
+        crate::question::waiting::use_answer(state, session_id, ctx.turn_id(), subject, call)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%session_id, %error, "cannot read the answers given earlier; the person is asked");
+                None
+            })
+    }
+
+    async fn give_back_answers(&self, answers: Vec<uuid::Uuid>, ctx: &dyn ToolContext) {
+        if let Err(error) = self.storage.give_back_answers(answers).await {
+            tracing::warn!(session_id = %ctx.session_id(), %error, "an answer taken for a call that did not run could not be given back; the person is asked again");
+        }
+    }
+
+    async fn question_waits(
+        &self,
+        subject: &QuestionSubject,
+        call: Option<&(String, Value)>,
+        ctx: &dyn ToolContext,
     ) -> bool {
         let (Some(state), Ok(session_id)) = (&self.app_state, ctx.session_id().parse()) else {
             return false;
         };
-        crate::question::waiting::use_answer(state, session_id, subject, call)
+        crate::question::waiting::is_open(state, session_id, subject, call)
             .await
             .unwrap_or_else(|error| {
-                tracing::warn!(%session_id, %error, "cannot read the answers given earlier; the person is asked");
+                tracing::warn!(%session_id, %error, "cannot read the questions the person has; they are asked again");
                 false
             })
     }

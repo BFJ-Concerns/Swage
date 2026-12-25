@@ -582,7 +582,8 @@ CREATE TABLE approval_requests (
     agent_id        TEXT NOT NULL,
     -- What the person is asked to allow, and the scopes an allowing answer
     -- may be given: a QuestionSubject and a list of AnswerScope, as JSON
-    -- (swage-protocol, client/question.rs).
+    -- (swage-protocol, client/question.rs). A question withdrawn because it
+    -- asks for nothing any more offers none, so it cannot be allowed later.
     subject         TEXT NOT NULL,
     offered         TEXT NOT NULL,
     tool_name       TEXT,
@@ -604,6 +605,16 @@ CREATE TABLE approval_requests (
     -- given: a question that belongs to its session is answered for one
     -- time, and the work it was asked for uses that once.
     used_at         TEXT,
+    -- How far the yes to a question that belongs to its session reaches, an
+    -- AnswerScope as the wire names it.
+    allowed_for     TEXT,
+    -- Set in the write that settles such a question: its work is still to be
+    -- told and taken up, or the change it asked about to be put back.
+    -- Cleared once that is done, so a gateway that starts does what the one
+    -- before it had not.
+    follow_up_due   INTEGER NOT NULL DEFAULT 0 CHECK (follow_up_due IN (0, 1)),
+    CHECK (allowed_for IS NULL OR state = 'approved'),
+    CHECK (follow_up_due = 0 OR (state <> 'pending' AND owner_session_id IS NOT NULL)),
     CHECK (used_at IS NULL OR (state = 'approved' AND owner_session_id IS NOT NULL)),
     CHECK ((turn_id IS NOT NULL) + (reply_message_id IS NOT NULL) + (owner_session_id IS NOT NULL) = 1),
     CHECK ((reply_message_id IS NOT NULL) = (json_extract(owner, '$.reply_action.invocation_id') IS NOT NULL))
