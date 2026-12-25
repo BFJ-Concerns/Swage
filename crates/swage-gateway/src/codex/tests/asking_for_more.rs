@@ -222,6 +222,69 @@ async fn a_command_names_the_session_s_own_folder_and_the_person_is_asked_about_
     assert_eq!(ran.questions().len(), 2, "one for each command");
 }
 
+/// A folder with something in it that stays shut is given for the turn with
+/// that said, since Codex opens a folder whole otherwise. One command's
+/// folders are given as its model named them, so such a one is not, until
+/// Codex knows from the turn's what stays shut.
+#[tokio::test]
+async fn what_stays_shut_inside_a_folder_is_said_as_the_folder_is_given() {
+    let (_folder, notes) = notes();
+    let mut whole = to_write(&notes);
+    whole["fileSystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":{"type":"path","path":format!("{notes}/kept")},"access":"read"}));
+    let ran = Scripted {
+        shut_inside: vec![format!("{notes}/kept").into()],
+        ..turn(
+            PermissionPreset::TakesWhatItNeeds,
+            vec![
+                opening(),
+                turn_sending(command_naming("first", to_write(&notes))),
+                told(),
+                answered("first", "decline", wants("more", &to_write(&notes))),
+                given("more", whole, command_naming("second", to_write(&notes))),
+                answered("second", "accept", successful_turn_notifications()),
+            ],
+        )
+    }
+    .run()
+    .await;
+    ran.done();
+    let told = ran.lacks_told();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0]["name_in"], "request_permissions");
+    assert_eq!(told[0]["lacks"][0]["name"], format!("folder:{notes}"));
+}
+
+/// The person is not asked about the home folder for one command, which could
+/// not be kept out of the folders they keep their own things in.
+#[tokio::test]
+async fn the_home_folder_is_not_asked_for_by_one_command() {
+    let home = crate::turn::home_folder().unwrap();
+    let home = home.to_str().unwrap();
+    let ran = turn(
+        PermissionPreset::Workspace,
+        vec![
+            opening(),
+            turn_sending(command_naming("first", to_write(home))),
+            told(),
+            answered("first", "decline", successful_turn_notifications()),
+        ],
+    )
+    .run()
+    .await;
+    ran.done();
+    assert!(ran.questions().is_empty());
+    assert_eq!(
+        ran.decided().await,
+        [(format!("folder:{home}"), "refused".to_owned(), Value::Null)]
+    );
+    let told = ran.lacks_told();
+    assert_eq!(told[0]["name_in"], "request_permissions");
+    assert_eq!(told[0]["lacks"][0]["standing"], "must_ask");
+}
+
 /// A folder closed while the person considers the command that names it is
 /// not given to the command.
 #[tokio::test]

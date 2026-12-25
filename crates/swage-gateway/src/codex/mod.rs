@@ -1252,6 +1252,8 @@ mod tests {
         reach: swage_sandbox::SandboxConfig,
         once_asked: Option<swage_sandbox::SandboxConfig>,
         asked: Arc<std::sync::atomic::AtomicBool>,
+        /// What stays shut once a folder around it is open.
+        shut_inside: Vec<std::path::PathBuf>,
         /// What the turn takes is added to either.
         access: crate::turn::TurnAccess,
     }
@@ -1264,6 +1266,12 @@ mod tests {
             let mut reach = once_asked.unwrap_or(&self.reach).clone();
             let taken = self.access.taken_folders().into_iter();
             reach.write_paths.extend(taken.map(|(folder, _)| folder));
+            let opened = reach.write_paths.clone();
+            let shut = self.shut_inside.iter();
+            reach.read_only_paths.extend(
+                shut.filter(|place| opened.iter().any(|folder| place.starts_with(folder)))
+                    .cloned(),
+            );
             Ok(reach)
         }
 
@@ -1279,6 +1287,7 @@ mod tests {
         config: AgentConfig,
         reach: swage_sandbox::SandboxConfig,
         reach_once_asked: Option<swage_sandbox::SandboxConfig>,
+        shut_inside: Vec<std::path::PathBuf>,
         effort: Option<ResolvedEffort>,
         fail_audit_writes: bool,
         cancellation: CancellationToken,
@@ -1351,6 +1360,7 @@ mod tests {
                 config: workspace_config(),
                 reach: workspace_reach(),
                 reach_once_asked: None,
+                shut_inside: Vec::new(),
                 effort: None,
                 fail_audit_writes: false,
                 cancellation: CancellationToken::new(),
@@ -1461,6 +1471,7 @@ mod tests {
                 reach: Some(Arc::new(Granted {
                     reach: self.reach,
                     once_asked: self.reach_once_asked,
+                    shut_inside: self.shut_inside,
                     asked: Arc::clone(&asked),
                     access,
                 })),

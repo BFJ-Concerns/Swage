@@ -25,7 +25,10 @@ use crate::turn::{GrantedReach, ProgramAction};
 /// Codex's tools that run a command, as its model calls them.
 const COMMAND_CALLS: [&str; 2] = ["exec_command", "shell_command"];
 /// The parameter in which a call of one names a folder it needs.
-const NAMES_FOLDERS_IN: &str = "additional_permissions";
+pub(super) const NAMES_FOLDERS_IN: &str = "additional_permissions";
+/// The tool in which its model names a folder it needs for the rest of the
+/// turn.
+pub(super) const NAMES_FOR_THE_TURN_IN: &str = "request_permissions";
 
 /// What its model reads before the refusal's data. Codex's tools take a
 /// folder's path and not its name here, and its own sandbox may be shut to a
@@ -175,20 +178,20 @@ pub(super) async fn explain(
     };
     let open = |folder: &Path| limits.confinement.may_write(folder);
     if let Some(refusal) = action.stopped(&ended.output, open).await {
-        tell(client, &ended.thread_id, refusal, true).await;
+        tell(client, &ended.thread_id, refusal, Some(NAMES_FOLDERS_IN)).await;
     }
 }
 
-/// Tell the model on `thread_id` what it lacked. `can_be_given` says whether
-/// its own commands could have it in this turn by naming it.
+/// Tell the model on `thread_id` what it lacked, and where to name it for its
+/// own commands to have it in this turn, if they could.
 pub(super) async fn tell(
     client: &AppServerClient,
     thread_id: &str,
     mut refusal: ResourceRefusal,
-    can_be_given: bool,
+    name_in: Option<&str>,
 ) {
-    let says = if can_be_given {
-        refusal.name_in = Some(NAMES_FOLDERS_IN.to_owned());
+    let says = if let Some(name_in) = name_in {
+        refusal.name_in = Some(name_in.to_owned());
         LACKED
     } else {
         LACKED_BY_OWN_COMMANDS

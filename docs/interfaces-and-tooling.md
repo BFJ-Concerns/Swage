@@ -1355,7 +1355,10 @@ conversation and the session's tools. The session's permissions cover both:
   network unless the session runs with **No limits**.
 - When Codex needs a folder outside the session's own, it names that folder
   and has it for the rest of the turn, or you are asked, just as for the
-  session's own `shell`. It gets the one folder and nothing more.
+  session's own `shell`. It gets the one folder and nothing more. A folder
+  with something in it that stays closed, such as your home folder with the
+  folders you keep your own things in, it can have for the rest of the turn
+  and not for one command alone, for which you are not asked.
 - When it asks to run a command outside its sandbox, or with the network, an
   approval card is raised for that command, even if you have allowed `shell`
   for the whole session. A session that asks nothing raises none: it runs with

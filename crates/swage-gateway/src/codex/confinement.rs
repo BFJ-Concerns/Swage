@@ -203,6 +203,30 @@ impl Confinement {
         self.given().extend(more);
     }
 
+    /// The places in `folder` that `reach` opens less far than writing, of
+    /// which Codex knows nothing: given the folder alone, it would write there.
+    pub(super) fn untold_in(&self, folder: &Path, reach: &SandboxConfig) -> Vec<(PathBuf, Access)> {
+        // Of two things Codex is told of one place, hiding it stands before
+        // writing there, and that before reading alone.
+        let mut told = self.places.clone();
+        let given = self.given().clone();
+        for (place, access) in given.into_iter().chain([(folder.into(), Access::Write)]) {
+            let said = told.entry(place).or_insert(access);
+            if *said != Access::Hidden {
+                *said = if access == Access::Hidden {
+                    access
+                } else {
+                    access.max(*said)
+                };
+            }
+        }
+        places_of(reach)
+            .into_iter()
+            .filter(|(place, _)| place != folder && place.starts_with(folder))
+            .filter(|(place, open)| access(&told, place) > *open)
+            .collect()
+    }
+
     /// Whether `reach` closes any place that Codex was given since it started.
     pub(super) fn gave_more_than_opens(&self, reach: &SandboxConfig) -> bool {
         self.gave_more_than(&places_of(reach))
@@ -242,7 +266,7 @@ pub(super) enum Access {
 
 impl Access {
     /// As a profile says it.
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Hidden => "deny",
             Self::Read => "read",
@@ -401,9 +425,25 @@ mod tests {
         };
         let started = under(&reach(&["/work"], &[]));
         let notes = [PathBuf::from("/notes")];
+        let untold = |reach: &SandboxConfig| {
+            let untold = started.untold_in(&notes[0], reach);
+            assert!(untold.iter().all(|(_, access)| *access == Access::Read));
+            untold
+                .into_iter()
+                .map(|(place, _)| place)
+                .collect::<Vec<_>>()
+        };
+        let whole = reach(&["/work", "/notes"], &["/work/kept"]);
+        assert!(untold(&whole).is_empty());
+        let but_one = reach(&["/work", "/notes"], &["/notes/kept"]);
+        assert_eq!(untold(&but_one), [PathBuf::from("/notes/kept")]);
         started.give(&notes, &reach(&["/work"], &["/notes"]));
         assert!(!started.gave_more_than_opens(&reach(&["/work"], &["/notes"])));
-        started.give(&notes, &reach(&["/work", "/notes"], &["/notes/kept"]));
+        started.give(&notes, &but_one);
+        assert!(
+            untold(&but_one).is_empty(),
+            "it was told as it was given it"
+        );
         for (writes, reads, closes) in [
             (&["/work", "/notes"][..], &["/notes/kept"][..], false),
             (

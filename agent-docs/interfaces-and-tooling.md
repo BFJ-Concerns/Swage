@@ -1183,6 +1183,13 @@ take the paths of a native turn:
     has commands. A folder had either way is the run's from then on, and Codex
     adds it alone to its sandbox: a command needs to name it again unless it
     was had for the turn, and is then not asked about.
+  - Codex opens a folder whole, but goes by the deepest place it was told of.
+    So the answer for the turn also names what in the folder is open less far
+    (`Confinement::untold_in`): the person's own folders in the home folder,
+    one attached for reading alone. The answer to a command is a yes or a no
+    with no place to say that, so a command is refused such a folder, before
+    anybody is asked where that can be told, and `name_in` points its model to
+    `request_permissions`.
   - A change names the folder of every path, move target and `grantRoot` it
     touches. The session has to be able to write each
     (`confinement::may_write`, over the reach derived at that moment, and

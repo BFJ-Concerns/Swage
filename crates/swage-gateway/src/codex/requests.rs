@@ -13,6 +13,9 @@
 //! one a call names in `needs`, and Codex adds that
 //! folder and nothing else to its sandbox. What its sandbox started with
 //! stays as it was: a place hidden from it stays hidden until its next turn.
+//! The answer for the turn can say what in the folder stays shut. The one for
+//! a command cannot, so a folder of which Codex would have to be told that is
+//! given for the turn alone.
 
 use std::path::{Path, PathBuf};
 
@@ -24,7 +27,7 @@ use swage_protocol::client::question::LocationAccess;
 use swage_protocol::client::resource::{Resource, ResourceRefusal};
 use tokio::sync::mpsc;
 
-use super::confinement::may_write;
+use super::confinement::{Access, may_write};
 use super::limits::{self, Limits};
 use super::record_audit;
 use crate::state::AppState;
@@ -110,8 +113,9 @@ struct Refused {
     reason: String,
     /// What the session lacked, for Codex's model.
     lacked: Option<ResourceRefusal>,
-    /// Whether naming it could give it to Codex's own commands in this turn.
-    can_be_given: bool,
+    /// Where its model could name it for Codex's own commands to have it in
+    /// this turn, if anywhere.
+    name_in: Option<&'static str>,
 }
 
 impl From<&str> for Refused {
@@ -119,7 +123,7 @@ impl From<&str> for Refused {
         Self {
             reason: reason.to_owned(),
             lacked: None,
-            can_be_given: true,
+            name_in: Some(limits::NAMES_FOLDERS_IN),
         }
     }
 }
@@ -132,9 +136,18 @@ impl From<ToolError> for Refused {
                 ToolError::ResourceRefused { refusal, .. } => Some(*refusal),
                 _ => None,
             },
-            can_be_given: true,
+            name_in: Some(limits::NAMES_FOLDERS_IN),
         }
     }
+}
+
+/// How long Codex is to have the folders it names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lasts {
+    /// For the one command, on the terms its model wrote.
+    ForTheCommand,
+    /// For the rest of the turn, on the terms it is answered with.
+    ForTheTurn,
 }
 
 /// How a request was judged.
@@ -220,12 +233,12 @@ async fn answer_approval(
     // Before the answer, on which Codex goes back to its model.
     if let Some(Refused {
         lacked: Some(lacked),
-        can_be_given,
+        name_in,
         ..
     }) = outcome.err().or(withheld)
         && let Some(thread_id) = request.params["threadId"].as_str()
     {
-        limits::tell(client, thread_id, lacked, can_be_given).await;
+        limits::tell(client, thread_id, lacked, name_in).await;
     }
     if turn.is_stopped() {
         return Err(AgentError::Cancelled);
@@ -262,7 +275,7 @@ impl<'a> Judging<'a> {
             Err(refused) => return refuse(refused),
         };
         let named = Named::in_permissions(&params["additionalPermissions"]);
-        if let Err(refused) = self.have(&action, &named, Reviewed::Next).await? {
+        if let Err(refused) = self.have(&action, &named, Lasts::ForTheCommand).await? {
             return refuse(refused);
         }
         let review = self
@@ -287,7 +300,7 @@ impl<'a> Judging<'a> {
         {
             return refuse(error.into());
         }
-        if let Err(refused) = self.give(&action, &named).await? {
+        if let Err(refused) = self.give(&action, &named, Lasts::ForTheCommand).await? {
             return refuse(refused);
         }
         Ok(Judged::new(Some(reviewed), Ok(reason)))
@@ -313,10 +326,11 @@ impl<'a> Judging<'a> {
             }
             withheld = Some(network);
         }
-        let outcome = match self.have(&action, &named, Reviewed::No).await? {
-            Ok(()) => self.give(&action, &named).await?,
-            refused => refused,
+        let outcome = match self.have(&action, &named, Lasts::ForTheTurn).await? {
+            Ok(()) => self.give(&action, &named, Lasts::ForTheTurn).await?,
+            Err(refused) => Err(refused),
         };
+        let outcome = outcome.map(|shut| named.answer_with(shut, &mut given));
         Ok(Judged {
             given,
             withheld,
@@ -332,7 +346,7 @@ impl<'a> Judging<'a> {
         self,
         action: &ProgramAction<'_>,
         named: &Named,
-        reviewed: Reviewed,
+        lasts: Lasts,
     ) -> Result<Result<(), Refused>, AgentError> {
         // A pattern, or a place Codex has a word for, is no one thing.
         if named.unreadable {
@@ -350,29 +364,50 @@ impl<'a> Judging<'a> {
             };
             if confinement.hides(&resolved) {
                 return Ok(Err(Refused {
-                    can_be_given: false,
+                    name_in: None,
                     ..action.not_offered(&resource).await.into()
                 }));
             }
             // Its sandbox shows a command whatever it does not hide.
             if *access == LocationAccess::Write && !confinement.may_write(&resolved) {
+                // Nobody is asked for what a yes would not give.
+                if lasts == Lasts::ForTheCommand && self.opens_in_part(action, &resolved).await {
+                    return Ok(Err(only_for_the_turn(action, &resource).await));
+                }
                 wanted.push((resolved, resource));
             }
         }
+        let reviewed = match lasts {
+            Lasts::ForTheCommand => Reviewed::Next,
+            Lasts::ForTheTurn => Reviewed::No,
+        };
         Ok(action
             .have(&wanted, reviewed, may_write)
             .await?
             .map_err(Refused::from))
     }
 
+    /// Whether something in `folder` stays shut once the session has the
+    /// folder, which Codex has not been told.
+    async fn opens_in_part(self, action: &ProgramAction<'_>, folder: &Path) -> bool {
+        match action.reach_now().await {
+            Ok(now) if may_write(&now, folder) => {
+                !self.limits.confinement.untold_in(folder, &now).is_empty()
+            }
+            _ => action.opens_only_part_of(folder).await,
+        }
+    }
+
     /// Give Codex the folders it named, once nothing more is asked about
     /// them. It keeps what it is given, so the turn ends should one that the
-    /// session has be closed again (`Confinement::opens_more_than`).
+    /// session has be closed again (`Confinement::opens_more_than`). Gives
+    /// back what in them stays shut and Codex has yet to be told of.
     async fn give(
         self,
         action: &ProgramAction<'_>,
         named: &Named,
-    ) -> Result<Result<(), Refused>, AgentError> {
+        lasts: Lasts,
+    ) -> Result<Result<Vec<Value>, Refused>, AgentError> {
         let confinement = self.limits.confinement;
         let folders: Vec<PathBuf> = named
             .folders
@@ -382,7 +417,7 @@ impl<'a> Judging<'a> {
             .filter(|folder| !confinement.may_write(folder))
             .collect();
         if folders.is_empty() {
-            return Ok(Ok(()));
+            return Ok(Ok(Vec::new()));
         }
         // The person may have taken their time over a question.
         if !action
@@ -393,15 +428,33 @@ impl<'a> Judging<'a> {
         }
         // They are noted and then looked at once more: a change before the
         // note is found here, and one after it by whoever watches for changes.
-        match action.reach_now().await {
-            Ok(now) => confinement.give(&folders, &now),
+        let now = match action.reach_now().await {
+            Ok(now) => now,
             Err(error) => return Ok(Err(error.into())),
+        };
+        let mut shut = Vec::new();
+        for folder in &folders {
+            let untold = confinement.untold_in(folder, &now);
+            if lasts == Lasts::ForTheCommand && !untold.is_empty() {
+                let Some(folder) = folder.to_str() else {
+                    return Ok(Err("a folder it names cannot be named".into()));
+                };
+                let resource = Resource::folder(folder, LocationAccess::Write);
+                return Ok(Err(only_for_the_turn(action, &resource).await));
+            }
+            for (place, access) in untold {
+                match place.to_str() {
+                    Some(place) => shut.push(entry(place, access)),
+                    None => return Ok(Err("what stays shut in a folder cannot be named".into())),
+                }
+            }
         }
+        confinement.give(&folders, &now);
         let open = action
             .still_open(&folders, LocationAccess::Write, may_write)
             .await;
         match action.reach_now().await {
-            Ok(now) if open && !confinement.gave_more_than_opens(&now) => Ok(Ok(())),
+            Ok(now) if open && !confinement.gave_more_than_opens(&now) => Ok(Ok(shut)),
             Ok(_) => Err(AgentError::AccessWithdrawn),
             Err(error) => Ok(Err(error.into())),
         }
@@ -449,6 +502,19 @@ impl<'a> Judging<'a> {
         }
         Ok(Judged::new(Some(reviewed), Ok(reason)))
     }
+}
+
+/// Refuse `resource` to one command, which its model can have for the turn.
+async fn only_for_the_turn(action: &ProgramAction<'_>, resource: &Resource) -> Refused {
+    Refused {
+        name_in: Some(limits::NAMES_FOR_THE_TURN_IN),
+        ..action.not_had(resource).await.into()
+    }
+}
+
+/// How far the place at `path` is open, as Codex's permissions say it.
+fn entry(path: &str, access: Access) -> Value {
+    json!({ "path": { "type": "path", "path": path }, "access": access.name() })
 }
 
 /// The item of Codex's work that `params` asks about, by its id.
@@ -522,6 +588,33 @@ impl Named {
             }
         }
         named
+    }
+
+    /// Have `given`, the permissions these were named in, say that the places
+    /// `shut` stay so. Of a folder and a place inside it, Codex goes by what
+    /// is said of the place.
+    fn answer_with(&self, shut: Vec<Value>, given: &mut Value) {
+        if shut.is_empty() {
+            return;
+        }
+        let entries = &mut given["fileSystem"]["entries"];
+        // It reads no list but this one where there is one.
+        if !entries.is_array() {
+            *entries = self
+                .folders
+                .iter()
+                .filter_map(|(path, access)| {
+                    let access = match access {
+                        LocationAccess::Read => Access::Read,
+                        LocationAccess::Write => Access::Write,
+                    };
+                    Some(entry(path.to_str()?, access))
+                })
+                .collect();
+        }
+        if let Some(entries) = entries.as_array_mut() {
+            entries.extend(shut);
+        }
     }
 }
 

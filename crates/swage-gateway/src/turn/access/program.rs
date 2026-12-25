@@ -255,8 +255,28 @@ impl<'a> ProgramAction<'a> {
         let ctx = self.turn.action_context(&self.id);
         self.reach
             .access()
-            .not_offered(resource, self.call(&ctx))
+            .refuse_one(
+                resource,
+                Standing::CannotHave,
+                Some(RefusedBecause::NotOffered),
+                self.call(&ctx),
+            )
             .await
+    }
+
+    /// Refuse and record `resource` as something the action does not have.
+    pub(crate) async fn not_had(&self, resource: &Resource) -> ToolError {
+        let ctx = self.turn.action_context(&self.id);
+        let access = self.reach.access();
+        let standing = access.now().await.standing(resource);
+        access
+            .refuse_one(resource, standing, None, self.call(&ctx))
+            .await
+    }
+
+    /// Whether being given `folder` to write in would open only part of it.
+    pub(crate) async fn opens_only_part_of(&self, folder: &Path) -> bool {
+        self.reach.access().now().await.opens_only_part_of(folder)
     }
 
     /// [`TurnAccess::stopped`] for this command, which said `output`.
@@ -320,11 +340,15 @@ fn kept_read_only(reach: &SandboxConfig, account: &RunAccess, path: &Path) -> bo
 }
 
 impl TurnAccess {
-    /// Refuse `resource` to `call` because the program could not be given it
-    /// by asking so, whatever the person would say.
-    async fn not_offered(&self, resource: &Resource, call: NamingCall<'_>) -> ToolError {
-        let because = Some(RefusedBecause::NotOffered);
-        let standing = Standing::CannotHave;
+    /// Refuse `resource`, towards which the run stands as `standing` says, to
+    /// `call`, and record it. Nobody is asked.
+    async fn refuse_one(
+        &self,
+        resource: &Resource,
+        standing: Standing,
+        because: Option<RefusedBecause>,
+        call: NamingCall<'_>,
+    ) -> ToolError {
         if let Err(unrecorded) = self
             .record(
                 resource,
