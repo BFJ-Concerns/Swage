@@ -75,7 +75,7 @@ pub async fn load_settings(state: &AppState) -> Result<SettingsResponse, ApiErro
         state.active_config(),
         state.gateway_run,
         state.restart_required(),
-        state.managed_gateway,
+        state.can_restart(),
     )
 }
 
@@ -1799,8 +1799,8 @@ pub(super) async fn change_catalogue_on_publish(
     let response = settings_from_config(
         runtime_config.clone(),
         state.gateway_run,
-        false,
-        state.managed_gateway,
+        state.restart_required(),
+        state.can_restart(),
     )?;
     let state = state.clone();
     let keys = keys.clone();
@@ -2583,7 +2583,7 @@ fn settings_response_from_saved_config(
         sandbox: wire_from_config(sandbox),
         runtime: active_config.runtime,
         restart_required: true,
-        can_restart: state.managed_gateway,
+        can_restart: state.can_restart(),
         agent_set_addresses: Vec::new(),
     }
 }
@@ -2613,25 +2613,49 @@ async fn provider_for_discovery(
 pub fn restart_status(state: &AppState) -> RestartStatusResponse {
     RestartStatusResponse {
         restart_required: state.restart_required(),
-        can_restart: state.managed_gateway,
-        guidance: if !state.restart_required() {
-            "Settings are saved and active for new turns.".to_string()
-        } else if state.managed_gateway {
-            "Settings are saved, but the running gateway is still using the provider/model runtime from startup. Restart the managed gateway to apply them.".to_string()
-        } else {
-            "Settings are saved, but the running gateway is still using the provider/model runtime from startup. Restart the gateway process manually to apply them.".to_string()
-        },
+        can_restart: state.can_restart(),
+        guidance: match (state.restart_required(), state.can_restart()) {
+            (false, _) => "Every saved setting is in force.",
+            (true, true) => {
+                "The wrappers around provider calls were changed, and the gateway goes on using the ones it started with. Restart it to use the saved ones. A restart ends every running turn."
+            }
+            (true, false) => {
+                "The wrappers around provider calls were changed, and the gateway goes on using the ones it started with. Stop it and start it again to use the saved ones."
+            }
+        }
+        .to_owned(),
     }
 }
 
+/// Stop the gateway and start it again. What a start reads is checked
+/// first, so that a restart is refused, and the gateway goes on, where the
+/// fresh start would fail on it.
 pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, ApiError> {
-    if !state.managed_gateway {
+    let Some(program) = state.restart_program.clone() else {
         return Err(ApiError::validation(
-            "this gateway is not managed by the desktop runtime".to_string(),
+            "this gateway cannot start itself again; stop it and start it where it was started"
+                .to_owned(),
+        ));
+    };
+    // A save under way finishes, and none begins before the stop.
+    let _config_update = state.config_updates.lock().await;
+    let root = state.config_root.clone();
+    tokio::task::spawn_blocking(move || crate::startup::check_fresh_start(&program, &root))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(|reason| {
+            ApiError::validation(format!(
+                "the gateway was not restarted, since it could not start again: {reason}"
+            ))
+        })?;
+    if state.shutdown_signal.is_cancelled() {
+        return Err(ApiError::conflict(
+            "the gateway is already stopping".to_owned(),
         ));
     }
-    state.shutdown_signal.cancel();
-    Ok(restart_status(state))
+    let answer = restart_status(state);
+    state.end_run("the gateway is restarting".to_owned(), true);
+    Ok(answer)
 }
 
 fn validate_settings_request(
@@ -6031,7 +6055,7 @@ mod tests {
         assert!(
             error
                 .message()
-                .contains("tools.shell_timeout_secs: shell_timeout_secs must be at least 1")
+                .contains("tools.shell_timeout_secs: must be at least 1")
         );
 
         tools.shell_timeout_secs = 30;

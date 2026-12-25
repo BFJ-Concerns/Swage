@@ -704,14 +704,19 @@ runtime_settings! {
     /// `search` and `browser` overlay field by field. Settings edits
     /// `search`, `allow`, `deny` and `bundles` with editors of their own, as
     /// tables and rule lists the shared renderer has no control for; the
-    /// other fields have no Settings control, and a general save carries them
-    /// unchanged.
+    /// fields without a label have no Settings control, and a general save
+    /// carries them unchanged.
     section tools in "automation" as ToolConfig / PartialToolConfig {
         /// Times one call, with the same arguments, may fail before its turn ends: a call refused without running counts in every turn, and one that ran and failed only in an unattended turn.
         max_identical_failures: u32 = 3,
-        /// Default time limit in seconds for shell commands. A call can override it with timeout_secs.
+        /// Seconds a shell command may run before it is stopped, unless the agent's call asks for a limit of its own.
         #[ts(type = "number")]
-        shell_timeout_secs: u64 = 300,
+        shell_timeout_secs: u64 = 300 => {
+            label: "Shell command time limit",
+            levels: [Global, Topic, Agent],
+            at_least: 1,
+            input_label: "Shell command time limit in seconds",
+        },
         /// Python execution, shared by python-backed features.
         python_execute: PythonExecuteToolConfig = PythonExecuteToolConfig::default(),
         /// Bytes of a tool's result kept before the rest is cut.
@@ -738,16 +743,11 @@ runtime_settings! {
                 ),
             });
         }
-        for (field, value) in [
-            ("shell_timeout_secs", section.shell_timeout_secs),
-            ("max_output_bytes", section.max_output_bytes as u64),
-        ] {
-            if value == 0 {
-                problems.push(SettingsProblem {
-                    field: field.into(),
-                    message: format!("{field} must be at least 1, got 0"),
-                });
-            }
+        if section.max_output_bytes == 0 {
+            problems.push(SettingsProblem {
+                field: "max_output_bytes".into(),
+                message: "max_output_bytes must be at least 1, got 0".into(),
+            });
         }
         problems
     }

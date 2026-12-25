@@ -49,8 +49,9 @@ use super::{
     plugin::{
         InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
         PluginEnablementRequest, PluginListResponse, PluginSettingsQuery,
-        PluginSettingsSectionValues, PluginSummary, ReplyControlOffers, ReplyControlOutcome,
-        SavePluginSettingsSection, SetPluginSecretBinding,
+        PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings, ReplyControlOffers,
+        ReplyControlOutcome, SavePluginSettingsSection, SaveProviderWrappersRequest,
+        SetPluginSecretBinding,
     },
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
@@ -2526,6 +2527,36 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<ProviderSignInState>(),
+            },
+        },
+        Route {
+            operation_id: "get_provider_wrappers",
+            method: Method::Get,
+            path: "/api/settings/provider-wrappers",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Read the saved wrappers around the install's provider calls, and those that can be added.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<ProviderWrapperSettings>(),
+            },
+        },
+        Route {
+            operation_id: "save_provider_wrappers",
+            method: Method::Put,
+            path: "/api/settings/provider-wrappers",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Replace the wrappers around the install's provider calls, from the next start.",
+            request_optional: false,
+
+            request: schema::<SaveProviderWrappersRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<ProviderWrapperSettings>(),
             },
         },
         Route {

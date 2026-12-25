@@ -748,7 +748,7 @@ pub enum FileContent {
 
 /// File tools operate on finite files. Opening a FIFO normally would wait
 /// for a peer before the caller could even inspect the descriptor.
-pub(super) fn open_for_read(path: &Path) -> io::Result<std::fs::File> {
+pub(crate) fn open_for_read(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -996,8 +996,8 @@ fn shipped_skill_read_root(ctx: &dyn ToolContext) -> Option<PathBuf> {
 /// The file that places what stands around provider calls
 /// (`swage_config::ProviderCallPlacement`), at its path under the resolved
 /// data root, whether or not it exists. No grant opens it to a write, the
-/// data root's included, so a tool can neither place a wrapper nor take one
-/// off: a write target is compared once resolved, so the path is refused by
+/// data root's included, so a file tool can neither place a wrapper nor take
+/// one off, which the settings save does under its own approval: a write target is compared once resolved, so the path is refused by
 /// any name that resolves to it, and a target that is the same file under
 /// another name is refused by [`is_provider_call_placement`].
 fn provider_call_placement_file(ctx: &dyn ToolContext) -> Option<PathBuf> {
@@ -1200,7 +1200,7 @@ pub(super) fn require_open_file_not_placement(
     if held.is_some_and(same_file) || at_path.is_some_and(same_file) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "what stands around provider calls is set only by the person at the machine",
+            "what stands around provider calls is changed in Settings, not through its file",
         ));
     }
     Ok(())
@@ -1248,7 +1248,7 @@ fn require_runtime_read_only(
         return Err(ToolError::ExecutionFailed {
             name: tool_name.to_owned(),
             message: format!(
-                "Permission denied: what stands around provider calls is set only by the person at the machine, editing {}",
+                "Permission denied: what stands around provider calls is changed in Settings, under Providers, not by writing {}",
                 path.display()
             ),
         });

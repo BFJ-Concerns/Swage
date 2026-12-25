@@ -7,10 +7,10 @@ import type { SandboxNetwork } from "./SandboxNetwork";
 /**
  * Changes to a scope's security overrides. Absent fields leave stored
  * overrides unchanged; explicit null clears an override so the scope
- * beneath decides again. A supplied approval list replaces that list.
+ * beneath decides again. A supplied list replaces the scope's stored one.
  */
 export type SaveSecuritySettingsRequest = { sandbox_enabled?: boolean | null | null, sandbox_network?: SandboxNetwork | null | null, require_approval?: Array<RequireApprovalEntry> | null | null,
 /**
  * Install scope only; a topic's request carrying it is refused.
  */
-access_gate?: AccessGateMode | null | null, permission_preset?: PermissionPreset | null | null, };
+access_gate?: AccessGateMode | null | null, permission_preset?: PermissionPreset | null | null, local_sockets?: Array<string> | null | null, egress_hosts?: Array<string> | null | null, };
