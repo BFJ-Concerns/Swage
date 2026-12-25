@@ -8,7 +8,7 @@
 <script module lang="ts">
   import { marked, Tokenizer } from "marked";
   import DOMPurify from "dompurify";
-  import { conversationPath, messageAnchor, parseRoute } from "../router";
+  import { addressedThread, conversationPath, messageAnchor, parseRoute, type Route } from "../router";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
 
   import { markedHighlight } from "marked-highlight";
@@ -139,6 +139,8 @@
     threadAbandoned?: boolean;
     /** The session's surfaces, so a card that opens one can name it. */
     surfaces?: SurfaceSummary[];
+    /** The address the page has now, which says whether it names the thread shown. */
+    route?: Route;
     onNavigate?: (path: string) => void;
     sendBlockedReason?: () => string | null | undefined;
     refreshSendModels?: () => Promise<void>;
@@ -151,6 +153,7 @@
     displayPreferences = DEFAULT_DISPLAY_PREFERENCES,
     threadAbandoned = false,
     surfaces = [],
+    route,
   }: Props = $props();
 
   // ---- What a call left to open ---------------------------------------------
@@ -161,17 +164,19 @@
     page: "Result",
   };
 
-  // Put the branch in the actual address so copying a link or opening
-  // it in a new tab keeps the same view as an ordinary click.
+  // Put the thread in the actual address, as the page does in its own, so
+  // copying a link or opening it in a new tab keeps the same view as an
+  // ordinary click.
   function replyHref(href: string, parsed?: URL): string {
-    const branch = store?.activeThreadId;
-    if (!branch || !conversationInView || !href || href.startsWith("#")) return href;
+    if (!conversationInView || !href || href.startsWith("#")) return href;
+    const thread = addressedThread(route, conversationInView, store?.activeThreadId ?? null);
+    if (thread === null) return href;
     try {
       const url = parsed ?? new URL(href, window.location.href);
       if (url.origin !== window.location.origin || url.protocol !== window.location.protocol) return href;
-      const route = parseRoute(url.pathname + url.search);
-      if (!route.surfaceId || route.conversationId !== conversationInView || route.namesThread) return href;
-      url.searchParams.set("branch", branch);
+      const link = parseRoute(url.pathname + url.search);
+      if (!link.surfaceId || link.conversationId !== conversationInView || link.namesThread) return href;
+      url.searchParams.set("branch", thread);
       return url.pathname + url.search + url.hash;
     } catch {
       // Leave malformed addresses to the normal URI checks.

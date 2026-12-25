@@ -778,6 +778,28 @@ describe("init with conversation store", () => {
     expect(router.currentRoute.branchId).toBe("branch");
   });
 
+  it.each([
+    ["goes on naming a main thread chosen by hand", "", "?branch=main", "?branch=main"],
+    ["goes on naming a main thread chosen by hand", "/surfaces/chart", "?branch=main", "?branch=main"],
+    ["leaves the address plain on a main thread nobody chose", "/surfaces/chart", "", ""],
+  ])("%s when asked for the conversation in view%s with no thread named", async (_, surface, shown, expected) => {
+    window.history.replaceState(null, "", "/conversations/conv" + shown);
+    const store = {
+      activeConversationId: "conv",
+      activeThreadId: null,
+      checkConversationExists: vi.fn(),
+      clearActiveConversation: vi.fn(),
+      selectConversation: vi.fn(),
+    };
+    const router = createRouter({ conversationStore: store });
+
+    await router.navigate("/conversations/conv" + surface);
+
+    expect(store.selectConversation).not.toHaveBeenCalled();
+    expect(window.location.pathname + window.location.search).toBe("/conversations/conv" + surface + expected);
+    expect(router.currentRoute.namesThread).toBe(expected !== "");
+  });
+
   it("names the branch in view when history returns to its conversation's plain address", async () => {
     window.history.replaceState(null, "", "/conversations/conv");
     const store = {

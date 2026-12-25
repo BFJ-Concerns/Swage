@@ -306,19 +306,31 @@ export function conversationThreadPath(
 }
 
 /**
- * The address a page showing `branchId` of a conversation gives itself. A
- * branch is always named. The main thread is named only where `route`, the
- * address the page has now, already says which thread is shown: a person
- * who chose the main thread comes back to it on a reload, and a
- * conversation nobody switched threads in keeps its plain address.
+ * What `?branch=` says in the addresses of a page showing `branchId` of a
+ * conversation, or null where they name no thread. A branch is always
+ * named. The main thread is named only where `route`, the address the page
+ * has now, already says which thread is shown: a person who chose the main
+ * thread comes back to it on a reload, and a conversation nobody switched
+ * threads in keeps its plain address.
+ */
+export function addressedThread(
+  route: Route | undefined, conversationId: string, branchId: string | null,
+): string | null {
+  if (branchId !== null) return branchId;
+  return route?.conversationId === conversationId && route.namesThread ? MAIN_THREAD : null;
+}
+
+/**
+ * The address a page showing `branchId` of a conversation gives itself,
+ * optionally beside an open surface, naming the thread as `addressedThread`
+ * says.
  */
 export function shownThreadPath(
   route: Route | undefined, conversationId: string, branchId: string | null, surfaceId?: string | null,
 ): string {
-  const named = branchId !== null || (route?.conversationId === conversationId && route.namesThread);
-  return named
-    ? conversationThreadPath(conversationId, branchId, surfaceId)
-    : conversationPath(conversationId, surfaceId);
+  return addressedThread(route, conversationId, branchId) === null
+    ? conversationPath(conversationId, surfaceId)
+    : conversationThreadPath(conversationId, branchId, surfaceId);
 }
 
 /**
@@ -399,13 +411,16 @@ export function createRouter(options?: RouterOptions): Router {
 
   // An address that names no thread, for the conversation in view, is the
   // address of the thread shown there: going to it leaves the person where
-  // they are, and the address goes on saying where that is.
+  // they are, and the address goes on saying where that is, the main
+  // thread included once the address has named it.
   function addressInView(path: string): string {
     const route = parseRoute(path);
-    const branch = store?.activeThreadId ?? null;
-    if (!route.conversationId || route.conversationId !== store?.activeConversationId) return path;
-    if (branch === null || threadNamedBy(route, path) !== undefined) return path;
-    return conversationThreadPath(route.conversationId, branch, route.surfaceId);
+    const id = route.conversationId;
+    if (!id || id !== store?.activeConversationId || threadNamedBy(route, path) !== undefined) return path;
+    const branch = store.activeThreadId ?? null;
+    return addressedThread(currentRoute, id, branch) === null
+      ? path
+      : conversationThreadPath(id, branch, route.surfaceId);
   }
 
   // Called on every URL change (pushState + popstate).

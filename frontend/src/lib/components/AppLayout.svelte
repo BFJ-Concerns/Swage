@@ -480,6 +480,7 @@
             {agentDefinitions}
             bind:selectedAgentId
             {onNavigate}
+            {route}
             {topics}
             {currentTopic}
             {general}

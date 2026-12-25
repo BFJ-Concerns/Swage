@@ -204,7 +204,9 @@ for a branch. The conversation view opens the thread `?branch=` names
 thread `most_recent_thread_id` names, or the root thread for an address
 that carries a `#message-<n>` fragment (`threadNamedBy` in `router.ts`). It
 writes the thread into its own address once a branch is shown or a thread
-is chosen (`shownThreadPath`). It gives
+is chosen (`shownThreadPath`), and by the same rule (`addressedThread`)
+into the surface links its replies carry and into an address it is sent to
+that names no thread. It gives
 each message of the active thread the id `message-<position>` on the root
 thread and `branch-<thread-uuid>-message-<position>` on a branch, scrolls a
 fragment's message into view on load and outlines it. An instruction pass

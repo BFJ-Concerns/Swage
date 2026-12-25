@@ -28,6 +28,7 @@ import MessageDisplay from "../components/MessageDisplay.svelte";
 import { componentStyles, renderedStyles } from "./rendered-styles";
 import messageDisplaySource from "../components/MessageDisplay.svelte?raw";
 import { DEFAULT_DISPLAY_PREFERENCES } from "../display-preferences";
+import { parseRoute } from "../router";
 import type { ConversationStore } from "../stores/conversations";
 import {
   createStreamingStore,
@@ -2159,6 +2160,23 @@ describe("message link navigation", () => {
     document.addEventListener("click", event => event.preventDefault(), { once: true });
     links[0].dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true }));
     expect(onNavigate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["names a main thread chosen by hand", "/conversations/conv-1?branch=main", "?branch=main"],
+    ["names no thread on a main thread nobody chose", "/conversations/conv-1", ""],
+    ["names no thread from another conversation's address", "/conversations/conv-2?branch=main", ""],
+  ])("%s on surface links", (_, address, expected) => {
+    const store = makeConversationStore([makeAssistantMessage(`[Chart](${surface})`, [
+      makeToolCall({ result: { view_url: surface } }),
+    ])]);
+    const component = mount(MessageDisplay, {
+      target: document.body, props: { store, route: parseRoute(address) },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+    expect(Array.from(document.querySelectorAll(".markdown-body a, a.plate"), a => a.getAttribute("href")))
+      .toEqual([surface + expected, surface + expected]);
   });
 
   it("leaves explicit destinations, other sessions, external sites and malformed links alone", () => {
