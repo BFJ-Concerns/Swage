@@ -3096,16 +3096,22 @@ mod tests {
         )
         .await;
 
+        // In no promised order, so read by thread.
         let latest = || async {
             storage
                 .latest_activity_by_session(session_id)
                 .await
                 .unwrap()
+                .into_iter()
+                .collect::<HashMap<_, _>>()
         };
         // A message counts on the thread it was said on, and a branch's
         // copy of it does not outlast the branch's own making. Another
         // session's thread is none of this one's.
-        assert_eq!(latest().await, [(root.id, hour(2)), (branch, hour(3))]);
+        assert_eq!(
+            latest().await,
+            HashMap::from([(root.id, hour(2)), (branch, hour(3))])
+        );
 
         // A turn counts from its start, and again when it ends.
         set(
@@ -3115,14 +3121,20 @@ mod tests {
             hour(4),
         )
         .await;
-        assert_eq!(latest().await, [(root.id, hour(4)), (branch, hour(3))]);
+        assert_eq!(
+            latest().await,
+            HashMap::from([(root.id, hour(4)), (branch, hour(3))])
+        );
         set(
             "UPDATE turns SET completed_at = ?2 WHERE thread_id = ?1",
             root.id,
             hour(5),
         )
         .await;
-        assert_eq!(latest().await, [(root.id, hour(5)), (branch, hour(3))]);
+        assert_eq!(
+            latest().await,
+            HashMap::from([(root.id, hour(5)), (branch, hour(3))])
+        );
     }
 
     // --- Cascade delete ---
