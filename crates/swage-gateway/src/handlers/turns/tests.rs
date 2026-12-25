@@ -1025,6 +1025,7 @@ async fn redacted_context_stays_readable_after_a_provider_capture_is_appended() 
     use swage_core::{Effort, EffortControl, ResolvedEffort};
     use swage_protocol::client::{
         context::{AssemblyReport, TurnContextResponse},
+        context::{OpeningAccount, OpeningReason},
         provider_account::ProviderVisibleSummary,
     };
     use swage_storage::{
@@ -1076,6 +1077,11 @@ async fn redacted_context_stays_readable_after_a_provider_capture_is_appended() 
             }),
             ..Default::default()
         }),
+        opening: Some(OpeningAccount {
+            first_sent_by: turn.id,
+            opened_for: OpeningReason::First,
+            told: vec!["The folder /work/tok-5f1e0c9a77".into()],
+        }),
         ..Default::default()
     })
     .unwrap();
@@ -1119,6 +1125,20 @@ async fn redacted_context_stays_readable_after_a_provider_capture_is_appended() 
         .await
         .unwrap();
 
+    // The turn told of a folder before the value in its path was stored.
+    let recorded = storage.get_snapshot(turn.id).await.unwrap().unwrap();
+    assert!(recorded.contains("tok-5f1e0c9a77"));
+    let stored_since = vec!["medium".to_owned(), "tok-5f1e0c9a77".to_owned()];
+    storage.registered_secret_values().replace(stored_since);
+    let event = swage_protocol::client::websocket::ServerEvent::ContextAssembled {
+        turn_id: turn.id,
+        report: serde_json::from_str(&recorded).unwrap(),
+    };
+    let frame = crate::answer_masking::server_event_text(storage.as_ref(), event)
+        .await
+        .unwrap();
+    assert!(!frame.contains("tok-5f1e0c9a77"), "{frame}");
+
     let router = build_router(AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
@@ -1138,6 +1158,10 @@ async fn redacted_context_stays_readable_after_a_provider_capture_is_appended() 
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let context: TurnContextResponse = serde_json::from_value(body_json(response).await).unwrap();
+    assert_eq!(
+        context.report.opening.unwrap().told,
+        ["The folder /work/[REDACTED_SECRET]"]
+    );
     let provider = context.report.provider_visible.unwrap();
     let effort = provider.effort.unwrap();
     assert_eq!(effort.requested, Effort::Medium);
