@@ -1407,9 +1407,11 @@ export function withConversationAutoCreate(
     reconcileAfterReconnect: (turnGeneration, conversationId, recoveredMessages, queued, reportMissingRequest) =>
       base.reconcileAfterReconnect(turnGeneration, conversationId, recoveredMessages, queued, reportMissingRequest),
     async cancelTurn() {
-      // A message whose conversation is still being created is sent the
-      // moment there is one, ahead of this, and is taken back from there.
-      if (creating) {
+      // Stop acts on the conversation in front of the person, whatever is
+      // being created elsewhere. With none in front of them, the message
+      // whose conversation is still being created is sent the moment there
+      // is one, ahead of this, and is taken back from there.
+      if (creating && options.activeConversationId() === null) {
         const creation = await creating;
         if (creation.status !== "created" || options.activeConversationId() !== creation.id) return;
       }

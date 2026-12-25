@@ -6,7 +6,7 @@
 // Tools are named as they are registered. Nothing here knows one tool from
 // another: a tool that is new tomorrow is counted and named like any other.
 
-import { childLeftIncomplete, displayedTool, toolCallOutcome } from "./tool-call-outcome";
+import { childLeftIncomplete, childWasStopped, displayedTool, toolCallOutcome } from "./tool-call-outcome";
 import type { ToolCallView } from "./types";
 
 export interface ToolRunSummary {
@@ -18,6 +18,8 @@ export interface ToolRunSummary {
   running: ToolCallView | null;
   /** The tools of the calls that went wrong, one entry a call. */
   problems: string[];
+  /** How many delegated agents somebody stopped. */
+  stopped: number;
   /** Calls stopped before execution, including nested calls. */
   didNotRun: string[];
   /** The settled calls' time added up, or null where none reported any. */
@@ -36,6 +38,7 @@ export function summariseToolRun(calls: readonly ToolCallView[], live: boolean):
   const didNotRun: string[] = [];
   const running = live ? runningTool(calls) : null;
   let settled = 0;
+  let stopped = 0;
   let durationMs: number | null = null;
   // Only top-level calls contribute to totals. Nested failures still
   // matter even when the enclosing tool returned successfully.
@@ -47,6 +50,7 @@ export function summariseToolRun(calls: readonly ToolCallView[], live: boolean):
       const outcome = toolCallOutcome(call);
       if (outcome.didNotRun) didNotRun.push(tool);
       else if (outcome.problem !== null || childLeftIncomplete(call)) problems.push(tool);
+      else if (childWasStopped(call)) stopped += 1;
       if (topLevel) {
         settled += 1;
         if (!outcome.didNotRun) ran.set(tool, (ran.get(tool) ?? 0) + 1);
@@ -61,6 +65,7 @@ export function summariseToolRun(calls: readonly ToolCallView[], live: boolean):
     settled,
     running,
     problems,
+    stopped,
     didNotRun,
     durationMs,
   };
@@ -75,6 +80,10 @@ export function didNotRunWords(summary: ToolRunSummary): string {
   return `${summary.didNotRun.length} did not run: ${[...new Set(summary.didNotRun)].join(", ")}`;
 }
 
+export function stoppedWords(summary: ToolRunSummary): string {
+  return summary.stopped === 1 ? "The agent was stopped" : `${summary.stopped} agents were stopped`;
+}
+
 /** The summary as one sentence, for a label a screen reader speaks. */
 export function toolRunWords(summary: ToolRunSummary): string {
   const parts: string[] = [];
@@ -83,6 +92,7 @@ export function toolRunWords(summary: ToolRunSummary): string {
   }
   if (summary.running) parts.unshift(`Running ${displayedTool(summary.running)}`);
   if (summary.didNotRun.length) parts.push(didNotRunWords(summary));
+  if (summary.stopped > 0) parts.push(stoppedWords(summary));
   if (summary.problems.length > 0) {
     parts.push(`${summary.problems.length} went wrong: ${[...new Set(summary.problems)].join(", ")}`);
   }

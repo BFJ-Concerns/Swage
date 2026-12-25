@@ -66,7 +66,13 @@ async function composer(open: string | null) {
   });
   cleanups.push(() => input.$destroy(), () => connection.disconnect());
   flushSync();
-  return { store, stopTurn, finishCreation: () => finishCreation() };
+  const show = async (id: string): Promise<void> => {
+    await conversations.selectConversation(id);
+    connection.connectTo(id);
+    input.$set({ sessionId: id });
+    flushSync();
+  };
+  return { store, stopTurn, show, finishCreation: () => finishCreation() };
 }
 
 function field(): HTMLTextAreaElement {
@@ -145,4 +151,16 @@ it("stops the running turn as well as taking back what waits behind it", async (
 
   expect(stopTurn).toHaveBeenCalledWith("conv-1");
   expect(sentMessages()).toHaveLength(1);
+});
+
+it("stops the conversation in view while another is still being created", async () => {
+  const { store, stopTurn, show } = await composer(null);
+  send("Plan the beds");
+  await show("conv-1");
+  conversationSocket().simulateAttached();
+  flushSync(() => { void store.startTurn("And the paths"); });
+
+  pressStop();
+
+  await vi.waitFor(() => expect(stopTurn).toHaveBeenCalledWith("conv-1"));
 });

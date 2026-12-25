@@ -228,7 +228,11 @@ impl LlmProvider for CapturingMultiRoundProvider {
         &self,
         _request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        unimplemented!("not used in multi-round tests")
+        // Its rounds are the turns' own, so it writes no summary of them.
+        Err(ProviderError::Network {
+            provider: "mock-multi-round".into(),
+            message: "no summary is written".into(),
+        })
     }
 
     async fn complete_with_tools(
