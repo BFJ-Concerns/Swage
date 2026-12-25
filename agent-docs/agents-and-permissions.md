@@ -1814,9 +1814,10 @@ settles it for ordinary and delegated turns alike.
   context program or an authored assembly makes of the elements is its own.
 - `skill_activate` results since the opening's turn replay whole. While the
   instructions are in what the model is sent
-  (`TurnSkillFiles::set_carried`), a further call returns `name`, `directory`
-  and `status`, without `instructions`. That ends for instructions a compacted
-  conversation no longer holds
+  (`TurnSkillFiles::set_carried`), or once a call of the model's own has been
+  answered with them (`ToolExecutionStrategy::model_answered`), a further call
+  returns `name`, `directory` and `status`, without `instructions`. That ends
+  for instructions a compacted conversation no longer holds
   (`ToolExecutionStrategy::conversation_compacted`).
 - The agent's own compaction runs after the opening is settled and leaves it as
   it was sent. Before the first tier, `StandingChanges::restate` takes every note
