@@ -368,6 +368,7 @@ impl Work<'_> {
         let asked = self.task.asks.send(Asked::Action {
             action: OwnAction {
                 kind: self.action(call),
+                id: call["toolCallId"].as_str().unwrap_or_default().to_owned(),
                 request: call.clone(),
             },
             answer: sender,
