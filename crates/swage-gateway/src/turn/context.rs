@@ -216,7 +216,9 @@ pub(crate) fn build_session_environment(
                         // is resolved independently of the topic attachment.
                         (&tool_root.path, placement_can_write)
                     } else if workspace.path.starts_with(&tool_root.path) {
-                        (&workspace.path, workspace.can_write && placement_can_write)
+                        // A folder attached inside the placement keeps the
+                        // access it was attached with.
+                        (&workspace.path, workspace.can_write)
                     } else {
                         continue;
                     }

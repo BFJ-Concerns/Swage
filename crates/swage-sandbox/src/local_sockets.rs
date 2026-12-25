@@ -55,7 +55,7 @@ pub(crate) fn reachable(config: &SandboxConfig) -> Vec<PathBuf> {
 }
 
 /// The sockets, and folders of them, that `config` names and this machine
-/// has, for the mount layer to show where an overlay hides them: each by the
+/// has, for the mount layer to show the sockets an overlay hides: each by the
 /// name it was given, by that name in the folder a linked folder leads to,
 /// and by the one a link leads to, since a program may open any of them. A
 /// name that climbs with `..` is shown by the others alone, which name the
@@ -87,6 +87,46 @@ pub(crate) fn named(config: &SandboxConfig) -> Vec<PathBuf> {
         path != Path::new("/dev/shm") && !OWN_FILESYSTEMS.iter().any(|own| path == Path::new(own))
     });
     named.into_iter().collect()
+}
+
+/// The sockets in `folder`, each by its path through it, a link to another
+/// of them included. A socket is permission to connect and nothing more, so
+/// this is all that a folder named for its sockets shows of a hidden place.
+/// Swage's own are left out: a sandbox is given those it needs by name, and
+/// they come and go with every sandbox, whatever a person's services do.
+pub(crate) fn sockets_in(folder: &Path) -> Vec<PathBuf> {
+    let mut found = BTreeSet::new();
+    let mut links = BTreeSet::new();
+    let mut entries_left = SEARCH_LIMIT;
+    sockets_under(
+        folder,
+        SEARCH_DEPTH,
+        &mut entries_left,
+        &mut found,
+        &mut links,
+    );
+    if entries_left == 0 {
+        tracing::warn!(
+            folder = %folder.display(),
+            "too many files to find every local socket in a listed folder; some may stay out of the sandbox"
+        );
+    }
+    if let Ok(place) = folder.canonicalize() {
+        found.extend(links.into_iter().filter(|link| {
+            link.canonicalize()
+                .is_ok_and(|target| target.starts_with(&place) && is_socket(&target))
+        }));
+    }
+    let own: Vec<PathBuf> = crate::socket::own_socket_roots()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect();
+    found.retain(|socket| {
+        !socket
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .is_some_and(|parent| own.contains(&parent))
+    });
+    found.into_iter().collect()
 }
 
 /// The sockets on this machine a command under `config` could connect to
@@ -159,7 +199,14 @@ fn listening() -> BTreeSet<PathBuf> {
         SEARCH_DEPTH,
         &mut entries_left,
         &mut found,
+        &mut BTreeSet::new(),
     );
+    if entries_left == 0 {
+        tracing::warn!(
+            directory = SERVICE_SOCKETS,
+            "too many files to find every local socket; some may stay reachable from the sandbox"
+        );
+    }
     if let Ok(table) = std::fs::read_to_string("/proc/net/unix") {
         found.extend(bound_paths(&table).filter_map(|path| path.canonicalize().ok()));
     }
@@ -167,21 +214,20 @@ fn listening() -> BTreeSet<PathBuf> {
     found
 }
 
+/// Search `directory` for sockets, and for links, which are not followed,
+/// until `entries_left` runs out.
 fn sockets_under(
     directory: &Path,
     depth: usize,
     entries_left: &mut usize,
     found: &mut BTreeSet<PathBuf>,
+    links: &mut BTreeSet<PathBuf>,
 ) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
     for entry in entries.filter_map(Result::ok) {
         if *entries_left == 0 {
-            tracing::warn!(
-                directory = %directory.display(),
-                "too many files to find every local socket; some may stay reachable from the sandbox"
-            );
             return;
         }
         *entries_left -= 1;
@@ -191,8 +237,10 @@ fn sockets_under(
         };
         if kind.is_socket() {
             found.insert(entry.path());
+        } else if kind.is_symlink() {
+            links.insert(entry.path());
         } else if kind.is_dir() && depth > 0 {
-            sockets_under(&entry.path(), depth - 1, entries_left, found);
+            sockets_under(&entry.path(), depth - 1, entries_left, found, links);
         }
     }
 }
@@ -254,6 +302,16 @@ mod tests {
             );
         }
         assert!(refused(&config(&[&root.join("other")])).contains(&socket));
+    }
+
+    /// Else a sandbox whose own sockets lie in a listed folder would differ
+    /// from what it was started with at every look.
+    #[tokio::test]
+    async fn a_listed_folder_holds_none_of_the_sockets_swage_makes() {
+        let (own, _listener) = crate::SocketManager::create("swage-listed-test").unwrap();
+        let root = own.path().parent().unwrap();
+        assert!(own.path().exists());
+        assert_eq!(sockets_in(root), Vec::<PathBuf>::new());
     }
 
     #[test]

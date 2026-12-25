@@ -17,7 +17,7 @@ pub(super) const SECRET: ResourceRoutes = ResourceRoutes {
         returns a secret's `id`, its `reference`, its `status`, where its value is kept \
         (`backend_kind`: `managed`, held by the gateway, or `env` or `file`, read from the \
         gateway's environment or from a file on its host, which `external_reference` names), \
-        whose it is (`owner_kind`) and what may use it (`scope_kind` and `scope_id`).\n\n\
+        whose it is (`owner_kind`) and what it is for (`scope_kind` and `scope_id`).\n\n\
         A secret you store is a managed one owned by \"agent\", so give `owner_kind` \"agent\", \
         which only an agent's own call can write. `create_secret` stores the `value` you give, \
         with `backend_kind` \"managed\". `material_kind` says what the credential is, such as \

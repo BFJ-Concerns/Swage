@@ -4,7 +4,7 @@
   them, which the gateway takes up when it starts.
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { untrack } from "svelte";
   import { fetchProviderWrappers, saveProviderWrappers } from "../../api/settings";
   import type { ProviderCallPlacement } from "../../protocol/ProviderCallPlacement";
   import type { ProviderWrapperChoice } from "../../protocol/ProviderWrapperChoice";
@@ -15,11 +15,14 @@
     placement: ProviderCallPlacement;
     canRestart: boolean;
     restarting: boolean;
+    /** Counts the page's readings of the settings: the list is read with each. */
+    readings: number;
     onrestart: () => void;
   }
 
-  let { placement, canRestart, restarting, onrestart }: Props = $props();
+  let { placement, canRestart, restarting, readings, onrestart }: Props = $props();
 
+  // The list as it was last read here, which `draft` is a change to.
   let held = $state<ProviderWrapperSettings | null>(null);
   let draft = $state<ProviderWrapperChoice[]>([]);
   let adding = $state("");
@@ -30,13 +33,15 @@
   const keyOf = (choice: ProviderWrapperChoice) => JSON.stringify([choice.plugin, choice.wrapper, choice.revision]);
   const keysOf = (choices: ProviderWrapperChoice[]) => JSON.stringify(choices.map(keyOf));
   const edited = $derived(held !== null && keysOf(draft) !== keysOf(held.saved));
+  const choicesIn = (choices: ProviderWrapperChoice[]): ProviderWrapperChoice[] =>
+    choices.map(({ plugin, wrapper, revision }) => ({ plugin, wrapper, revision }));
   const addable = $derived((held?.offered ?? []).filter((offer) => !draft.some((choice) => keyOf(choice) === keyOf(offer))));
   const placedElsewhere = (offer: ProviderWrapperChoice) =>
     draft.find((choice) => choice.plugin === offer.plugin && choice.wrapper === offer.wrapper);
 
   function show(settings: ProviderWrapperSettings): void {
     held = settings;
-    draft = settings.saved.map(({ plugin, wrapper, revision }) => ({ plugin, wrapper, revision }));
+    draft = choicesIn(settings.saved);
     adding = "";
   }
 
@@ -48,7 +53,27 @@
       problem = err instanceof Error ? err.message : "The saved list could not be read.";
     }
   }
-  onMount(load);
+
+  // Read the list again, for a save made elsewhere or another run of the
+  // gateway. A change being made here stays, and with it the list it is a
+  // change to: saving it is refused where that is no longer the saved one.
+  async function reread(): Promise<void> {
+    const before = held;
+    try {
+      const live = await fetchProviderWrappers();
+      if (held !== before || busy) return;
+      if (edited && before) held = { ...before, restart_required: live.restart_required };
+      else if (before && keysOf(live.saved) === keysOf(before.saved)) held = live;
+      else show(live);
+    } catch (err) {
+      console.error("Failed to read the wrappers around provider calls again:", err);
+    }
+  }
+
+  $effect(() => {
+    void readings;
+    untrack(() => void (held ? reread() : load()));
+  });
 
   // A wrapper is listed once, so another revision of one takes its place.
   function add(): void {
@@ -64,12 +89,18 @@
   }
 
   async function save(): Promise<void> {
+    if (!held) return;
     busy = true;
     problem = "";
+    const from = keysOf(held.saved);
     try {
-      show(await saveProviderWrappers($state.snapshot(draft)));
+      show(await saveProviderWrappers($state.snapshot(draft), choicesIn(held.saved)));
     } catch (err) {
       problem = err instanceof Error ? err.message : "The list could not be saved.";
+      // Refused because the list has moved on, the change is made again from
+      // the list as it is; refused for any other reason, it is still here.
+      const live = await fetchProviderWrappers().catch(() => null);
+      if (live && keysOf(live.saved) !== from) show(live);
     } finally {
       busy = false;
     }

@@ -67,6 +67,14 @@ pub async fn run_gateway(
     }
     let held = hold.as_ref().expect("gateway has its startup hold");
     let root = held.path().to_path_buf();
+    let fresh_start = FreshStart {
+        program: started_as.program().to_path_buf(),
+        port,
+        host: host.clone(),
+        root_identity: directory_identity(&root),
+        named_root: swage_config::discovery::effective_root_path(),
+        key_from_environment: std::env::var_os(swage_storage::MANAGED_SECRET_KEY_ENV).is_some(),
+    };
     let check_root = || {
         if held.names_held_directory() {
             Ok(())
@@ -187,7 +195,7 @@ pub async fn run_gateway(
                 listener,
                 Arc::new(storage),
                 &mut admitted,
-                started_as,
+                fresh_start,
                 stop.clone(),
             )
         })
@@ -229,17 +237,7 @@ async fn read_launch_config(
         .name("gateway-config".into())
         .spawn(move || {
             let result = (|| {
-                let (port, host) = crate::cli::install::with_saved_defaults(&root, port, host)
-                    .map_err(|error| error.to_string())?;
-                let (mut config, listing_problem) =
-                    swage_config::load_running_config_with_listing_problem(&root)
-                        .map_err(|error| error.to_string())?;
-                if let Some(port) = port {
-                    config.server.port = port;
-                }
-                if let Some(host) = host {
-                    config.server.host = host;
-                }
+                let (config, listing_problem) = configured_to_serve(&root, port, host)?;
                 Ok((config, read_managed_secret_key(&root)?, listing_problem))
             })();
             let _ = send.send(result);
@@ -281,11 +279,20 @@ async fn run_admitted(
     listener: tokio::net::TcpListener,
     raw_storage: Arc<swage_storage::SqliteStorage>,
     admitted: &mut crate::launch::Admitted,
-    started_as: &StartedAs,
+    fresh_start: FreshStart,
     stop: CancellationToken,
 ) -> Result<RunEnd, String> {
     let root = held.path().to_path_buf();
     let io_root = held.io_root();
+    // Every record written from here on is masked against the registered
+    // values, so they are read before the start records anything.
+    let startup_secret_manager = crate::secret::SecretManager::new(
+        Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>
+    );
+    startup_secret_manager
+        .read_registered_values_at_start()
+        .await
+        .map_err(|error| format!("Failed to read the stored secrets: {error}"))?;
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok().map(PathBuf::from);
     let metadata_path = RuntimeMetadata::metadata_path_for(
         std::env::var("SWAGE_HOME")
@@ -314,9 +321,6 @@ async fn run_admitted(
         .map(|wrapper| wrapper as Arc<dyn swage_provider::CallWrapper>);
 
     // Step 5: Create provider clients from governed credential resolution.
-    let startup_secret_manager = crate::secret::SecretManager::new(
-        Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>
-    );
     // Every part of the start that sends a provider's key shares one read
     // of it: the adapters, the voice provider, a rebuild once plugins load,
     // and the first read of the providers' listings.
@@ -357,7 +361,7 @@ async fn run_admitted(
     );
     state.replace_voice_provider(voice_provider);
     state.telegram = telegram;
-    state.restart_program = Some(started_as.program().into());
+    state.fresh_start = Some(Arc::new(fresh_start));
     // The wrappers are served from the plugins this state holds, loaded
     // below; a call made before they load is stopped, never sent unwrapped.
     if let Some(wrapper) = provider_calls {
@@ -549,9 +553,6 @@ async fn run_admitted(
             "Failed to register the Codex auth store as governed secrets: {error}"
         ));
     }
-    // Every record written from here on is masked against the registered
-    // values, so they are read before the gateway takes any work.
-    state.secret_manager.refresh_registered_values().await;
     if let Err(error) = recover_worktrees_after_crash(&state).await {
         return Err(format!("Worktree startup recovery failed: {error}"));
     }
@@ -1392,24 +1393,86 @@ pub(crate) fn check_restart_files(
         .map_err(|problem| describe(problem.to_string()))
 }
 
-/// Check what a fresh start of `program` on `root` reads, while this gateway
-/// holds the root: the program, the store's schema, the saved bind defaults,
-/// the configuration and the wrappers around provider calls.
-pub(crate) fn check_fresh_start(
-    program: &std::path::Path,
-    root: &std::path::Path,
-) -> Result<(), String> {
-    if !program.is_file() {
-        return Err(format!("{} is no longer there", program.display()));
+/// What a restart of this gateway goes by beside the files in its data root:
+/// what it was itself started with.
+#[derive(Debug)]
+pub(crate) struct FreshStart {
+    pub(crate) program: PathBuf,
+    /// The bind its command line names, which the saved one gives way to.
+    pub(crate) port: Option<u16>,
+    pub(crate) host: Option<String>,
+    /// The data root as the environment names it, with any link in it, and
+    /// the directory it named then.
+    pub(crate) named_root: PathBuf,
+    pub(crate) root_identity: Option<(u64, u64)>,
+    /// Whether the environment holds the key secrets are sealed under, so
+    /// that no start reads it from the data root.
+    pub(crate) key_from_environment: bool,
+}
+
+impl FreshStart {
+    /// Check what the start reads, while this gateway holds `root`: the
+    /// program, the data root's path, the store's schema, the address to
+    /// serve on, the configuration, the key secrets are sealed under and the
+    /// wrappers around provider calls.
+    pub(crate) fn check(&self, root: &std::path::Path) -> Result<(), String> {
+        if !self.program.is_file() {
+            return Err(format!("{} is no longer there", self.program.display()));
+        }
+        let named = directory_identity(&self.named_root);
+        if named.is_none() || named != self.root_identity {
+            return Err(format!(
+                "{} no longer leads to {}, the data root this gateway is running on",
+                self.named_root.display(),
+                root.display()
+            ));
+        }
+        check_data_root_store(root)?;
+        let (config, _) = configured_to_serve(root, self.port, self.host.clone())?;
+        gateway_bind_address(&config.server.host, config.server.port)
+            .map_err(|error| error.to_string())?;
+        if !self.key_from_environment {
+            read_local_managed_secret_key(root)?;
+        }
+        swage_config::ProviderCallPlacement::load(root)
+            .map(|_| ())
+            .map_err(|problem| problem.to_string())
     }
-    check_data_root_store(root)?;
-    crate::cli::install::with_saved_defaults(root, None, None)
+}
+
+/// What tells one directory from another, or none where nothing can be read
+/// there.
+fn directory_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+/// The configuration a start on `root` runs under, serving where its command
+/// line says, else the saved lifecycle defaults, else the configuration.
+fn configured_to_serve(
+    root: &std::path::Path,
+    port: Option<u16>,
+    host: Option<String>,
+) -> Result<
+    (
+        swage_config::ResolvedConfig,
+        Option<swage_config::ConfigProblem>,
+    ),
+    String,
+> {
+    let (port, host) = crate::cli::install::with_saved_defaults(root, port, host)
         .map_err(|error| error.to_string())?;
-    swage_config::load_running_config_with_listing_problem(root)
-        .map_err(|error| error.to_string())?;
-    swage_config::ProviderCallPlacement::load(root)
-        .map(|_| ())
-        .map_err(|problem| problem.to_string())
+    let (mut config, listing_problem) =
+        swage_config::load_running_config_with_listing_problem(root)
+            .map_err(|error| error.to_string())?;
+    if let Some(port) = port {
+        config.server.port = port;
+    }
+    if let Some(host) = host {
+        config.server.host = host;
+    }
+    Ok((config, listing_problem))
 }
 
 /// Classify the store's schema without writing to the database. If it
@@ -1673,7 +1736,10 @@ fn read_managed_secret_key(root: &std::path::Path) -> Result<ManagedSecretKey, S
         validate_managed_secret_key(encoded, env)?;
         return Ok(ManagedSecretKey::Environment(encoded.to_owned()));
     }
+    read_local_managed_secret_key(root)
+}
 
+fn read_local_managed_secret_key(root: &std::path::Path) -> Result<ManagedSecretKey, String> {
     let path = root.join("secrets").join("managed-secret.key");
     let source = format!("managed secret key at {}", path.display());
     match std::fs::read_to_string(&path) {
@@ -2508,6 +2574,61 @@ mod tests {
     use tokio::net::TcpListener;
 
     use swage_agent::fixtures::TraceRecorder;
+
+    /// A restart is refused with the reason wherever the next start would
+    /// fail on what it reads, and not for what its command line overrides.
+    #[test]
+    fn a_restart_is_refused_where_the_next_start_would_fail() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("data");
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        let named = directory.path().join("named");
+        std::os::unix::fs::symlink(&root, &named).unwrap();
+        let start = |host: Option<&str>| FreshStart {
+            program: std::env::current_exe().unwrap(),
+            port: None,
+            host: host.map(str::to_owned),
+            named_root: named.clone(),
+            root_identity: directory_identity(&root),
+            key_from_environment: false,
+        };
+        let refused = |because: &str| {
+            let reason = start(None).check(&root).unwrap_err();
+            assert!(reason.contains(because), "{reason}");
+        };
+        start(None).check(&root).unwrap();
+
+        for (file, text, because) in [
+            ("service.json", r#"{"host":"my machine"}"#, "my machine"),
+            (
+                "config.toml",
+                "[server]\nhost = \"localhost\"\n",
+                "localhost",
+            ),
+        ] {
+            std::fs::write(root.join(file), text).unwrap();
+            refused(because);
+            start(Some("127.0.0.1")).check(&root).unwrap();
+            std::fs::remove_file(root.join(file)).unwrap();
+        }
+
+        let key = root.join("secrets/managed-secret.key");
+        std::fs::write(&key, "short").unwrap();
+        refused("managed secret key");
+        FreshStart {
+            key_from_environment: true,
+            ..start(None)
+        }
+        .check(&root)
+        .unwrap();
+        std::fs::remove_file(key).unwrap();
+
+        let elsewhere = directory.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::remove_file(&named).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &named).unwrap();
+        refused("no longer leads to");
+    }
 
     /// A 0.0.7 store names a skill's directory beneath the data root as
     /// its path read; start reaches the root through the directory it

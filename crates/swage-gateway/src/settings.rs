@@ -74,7 +74,7 @@ pub async fn load_settings(state: &AppState) -> Result<SettingsResponse, ApiErro
     settings_from_config(
         state.active_config(),
         state.gateway_run,
-        state.restart_required(),
+        state.restart_required().await?,
         state.can_restart(),
     )
 }
@@ -1799,7 +1799,7 @@ pub(super) async fn change_catalogue_on_publish(
     let response = settings_from_config(
         runtime_config.clone(),
         state.gateway_run,
-        state.restart_required(),
+        state.restart_required().await?,
         state.can_restart(),
     )?;
     let state = state.clone();
@@ -2610,11 +2610,12 @@ async fn provider_for_discovery(
     Err(ApiError::not_found_str("provider", provider_id))
 }
 
-pub fn restart_status(state: &AppState) -> RestartStatusResponse {
-    RestartStatusResponse {
-        restart_required: state.restart_required(),
+pub async fn restart_status(state: &AppState) -> Result<RestartStatusResponse, ApiError> {
+    let restart_required = state.restart_required().await?;
+    Ok(RestartStatusResponse {
+        restart_required,
         can_restart: state.can_restart(),
-        guidance: match (state.restart_required(), state.can_restart()) {
+        guidance: match (restart_required, state.can_restart()) {
             (false, _) => "Every saved setting is in force.",
             (true, true) => {
                 "The wrappers around provider calls were changed, and the gateway goes on using the ones it started with. Restart it to use the saved ones. A restart ends every running turn."
@@ -2624,14 +2625,14 @@ pub fn restart_status(state: &AppState) -> RestartStatusResponse {
             }
         }
         .to_owned(),
-    }
+    })
 }
 
 /// Stop the gateway and start it again. What a start reads is checked
 /// first, so that a restart is refused, and the gateway goes on, where the
 /// fresh start would fail on it.
 pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, ApiError> {
-    let Some(program) = state.restart_program.clone() else {
+    let Some(fresh_start) = state.fresh_start.clone() else {
         return Err(ApiError::validation(
             "this gateway cannot start itself again; stop it and start it where it was started"
                 .to_owned(),
@@ -2640,7 +2641,7 @@ pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, 
     // A save under way finishes, and none begins before the stop.
     let _config_update = state.config_updates.lock().await;
     let root = state.config_root.clone();
-    tokio::task::spawn_blocking(move || crate::startup::check_fresh_start(&program, &root))
+    tokio::task::spawn_blocking(move || fresh_start.check(&root))
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
         .map_err(|reason| {
@@ -2648,12 +2649,14 @@ pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, 
                 "the gateway was not restarted, since it could not start again: {reason}"
             ))
         })?;
+    let answer = restart_status(state).await?;
+    // Nothing is waited for from here on, or a stop asked for meanwhile
+    // would be turned into a restart.
     if state.shutdown_signal.is_cancelled() {
         return Err(ApiError::conflict(
             "the gateway is already stopping".to_owned(),
         ));
     }
-    let answer = restart_status(state);
     state.end_run("the gateway is restarting".to_owned(), true);
     Ok(answer)
 }
@@ -5161,7 +5164,7 @@ mod tests {
             state.active_config().runtime.tools.permissions.deny,
             vec!["shell"]
         );
-        assert!(!state.restart_required());
+        assert!(!state.restart_required().await.unwrap());
         let events = state.storage.list_audit_events().await.unwrap();
         let changes: Vec<_> = events
             .iter()
@@ -5434,7 +5437,7 @@ mod tests {
             45,
             "the running gateway reads the new value without a restart"
         );
-        assert!(!state.restart_required());
+        assert!(!state.restart_required().await.unwrap());
 
         let reloaded = swage_config::load_resolved_config_from(
             swage_home.path(),
@@ -5583,7 +5586,7 @@ mod tests {
                 .unwrap()
                 .contains("has not been checked")
         );
-        assert!(!state.restart_required());
+        assert!(!state.restart_required().await.unwrap());
 
         let reloaded = swage_config::load_resolved_config_from(
             swage_home.path(),
@@ -5813,7 +5816,7 @@ mod tests {
         assert_eq!(response.runtime.tools.shell_timeout_secs, 2);
         assert_eq!(state.active_config().runtime.tools.shell_timeout_secs, 2);
         assert_eq!(state.active_config().runtime.tools.max_output_bytes, 12_345);
-        assert!(!state.restart_required());
+        assert!(!state.restart_required().await.unwrap());
         let dispatcher = state.active_tool_dispatcher();
         let search = dispatcher
             .registry()
@@ -5991,7 +5994,7 @@ mod tests {
             state.active_agent_message_expiry_communication(),
             Some(communication)
         );
-        assert!(!state.restart_required());
+        assert!(!state.restart_required().await.unwrap());
         state.stop_agent_message_expiry();
     }
 
@@ -6234,7 +6237,7 @@ mod tests {
             state.active_config().runtime.attachments.accepted_schemes,
             ["http"]
         );
-        assert!(!state.restart_required());
+        assert!(!state.restart_required().await.unwrap());
         let reloaded = swage_config::load_resolved_config_from(
             &state.config_root,
             &ScopeLocation::General,

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use swage_plugin::{PlainLauncher, PluginError, ProcessLauncher, ProcessObserver, ProcessSpec};
 use swage_protocol::plugin::{PLUGIN_SOCKET_ENV, PluginProcessStopReason};
-use swage_sandbox::{EgressSetup, SandboxConfig};
+use swage_sandbox::{SandboxConfig, TurnEgress};
 use swage_storage::model::NewAuditEvent;
 use swage_storage::store::Storage;
 use uuid::Uuid;
@@ -40,7 +40,7 @@ pub enum ProcessPlacement {
 #[derive(Clone)]
 pub struct SandboxedPlacement {
     config: SandboxConfig,
-    egress: Option<EgressSetup>,
+    egress: Option<TurnEgress>,
 }
 
 impl ProcessPlacement {
@@ -48,11 +48,11 @@ impl ProcessPlacement {
         Self::Plain
     }
 
-    pub fn sandboxed(config: SandboxConfig, egress: Option<EgressSetup>) -> Self {
+    pub fn sandboxed(config: SandboxConfig, egress: Option<TurnEgress>) -> Self {
         Self::Sandboxed(SandboxedPlacement { config, egress })
     }
 
-    pub fn fallback(config: SandboxConfig, egress: Option<EgressSetup>) -> Self {
+    pub fn fallback(config: SandboxConfig, egress: Option<TurnEgress>) -> Self {
         Self::Fallback(SandboxedPlacement { config, egress })
     }
 }
@@ -126,7 +126,7 @@ impl ProcessLauncher for GatewayProcessLauncher {
         }
     }
 
-    fn egress(&self) -> Option<EgressSetup> {
+    fn egress(&self) -> Option<TurnEgress> {
         match &*self.placement {
             ProcessPlacement::Sandboxed(placement) | ProcessPlacement::Fallback(placement) => {
                 placement.egress.clone()
@@ -299,10 +299,13 @@ mod tests {
     #[test]
     fn a_proxied_turns_process_is_given_the_proxy() {
         let proxy = Path::new("/run/swage/egress.sock");
-        let setup = EgressSetup {
-            policy: Arc::new(Unused),
-            recorder: Arc::new(Unused),
-            gateway_port: None,
+        let setup = TurnEgress {
+            setup: swage_sandbox::EgressSetup {
+                policy: Arc::new(Unused),
+                recorder: Arc::new(Unused),
+                gateway_port: None,
+            },
+            ended: Default::default(),
         };
         let launcher = |egress| {
             GatewayProcessLauncher::new(Arc::new(ProcessPlacement::fallback(config(), egress)))

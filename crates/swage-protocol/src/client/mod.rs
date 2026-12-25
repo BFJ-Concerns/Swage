@@ -186,6 +186,7 @@ pub struct ClientSurface {
     create_material: material::CreateMaterialRequest,
     promote_material: material::PromoteMaterialRequest,
     material_list: material::MaterialListResponse,
+    attached_materials: material::AttachedMaterialsResponse,
     recovery_exports: recovery::RecoveryExportListResponse,
     knowledge_search: knowledge::KnowledgeSearchResponse,
     orientation_find: knowledge::OrientationFindResponse,
