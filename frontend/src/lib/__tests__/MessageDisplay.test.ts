@@ -1098,7 +1098,10 @@ describe("turns that ended without a reply, as loaded", () => {
       },
     });
 
-    expect(document.querySelector("article.message")?.textContent).toContain(words);
+    const note = [...document.querySelectorAll("article.message .turn-note")].find((line) => line.textContent?.includes(words));
+    expect(note).toBeDefined();
+    // A Stop is somebody's choice, so it is not drawn as an error.
+    expect(note?.classList.contains("stopped")).toBe(turnState === "cancelled");
   });
 
   it("leaves a request whose turn replied without a failure account", () => {
@@ -1964,9 +1967,9 @@ describe("branching from a message", () => {
   });
 
   it.each([
-    [["and one more thing"], "Nothing is running, so this message is still held. Your next message sends it too."],
-    [["one", "two"], "Nothing is running, so these 2 messages are still held. Your next message sends them too."],
-  ])("says what sends the messages %j left held with nothing running", (contents, words) => {
+    [["and one more thing"], "This message has not been sent. Your next message sends it too."],
+    [["one", "two"], "These 2 messages have not been sent. Your next message sends them too."],
+  ])("says what sends the messages %j that a Stop left held", (contents, words) => {
     vi.useFakeTimers();
     onTestFinished(() => { vi.useRealTimers(); });
     const store = makeConversationStore([makeAssistantMessage("so far")]);
@@ -1977,14 +1980,14 @@ describe("branching from a message", () => {
     });
     flushSync();
     // A turn that hands on to its queue leaves the same picture for a moment.
-    expect(document.body.textContent).not.toContain("Nothing is running");
+    expect(document.body.textContent).not.toContain("not been sent");
 
     vi.advanceTimersByTime(1000);
     flushSync();
     expect(document.querySelector(".waiting-note")?.textContent?.trim()).toBe(words);
   });
 
-  it("does not say that nothing is running while a turn runs ahead of the held messages", () => {
+  it("leaves the held messages without that note while a turn runs ahead of them", () => {
     vi.useFakeTimers();
     onTestFinished(() => { vi.useRealTimers(); });
     const store = makeConversationStore([makeAssistantMessage("so far")]);
@@ -1997,7 +2000,7 @@ describe("branching from a message", () => {
     vi.advanceTimersByTime(5000);
     flushSync();
     expect(document.body.textContent).toContain("and one more thing");
-    expect(document.body.textContent).not.toContain("Nothing is running");
+    expect(document.body.textContent).not.toContain("not been sent");
   });
 
   it("offers no branch action when the store cannot branch", () => {

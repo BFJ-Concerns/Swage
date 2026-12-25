@@ -827,7 +827,7 @@
                    A platform account of the same turn says it in its own
                    words. -->
               {#if index === drawn.length - 1 && turnEnding(message)}
-                <p class="turn-note">{turnEnding(message)}</p>
+                <p class="turn-note" class:stopped={message.turn_state === "cancelled"}>{turnEnding(message)}</p>
               {/if}
             {/if}
           {/each}
@@ -848,7 +848,7 @@
             </div>
           {/if}
           {#if message.turn_state !== "failed" || !message.failure_message}
-            <p class="turn-note">
+            <p class="turn-note" class:stopped={message.turn_state === "cancelled"}>
               {message.turn_state === "cancelled" ? "Stopped before a reply." : message.turn_state === "interrupted" ? "Interrupted before a reply." : "The turn failed before a reply."}
             </p>
           {/if}
@@ -991,7 +991,7 @@
     {/if}
 
     <!-- ---- Messages held for the next turn ---- -->
-    {#each queued as held (held.id)}
+    {#each queued as held, index (held.id)}
       <article class="message queued" class:user={held.origin === "user"} aria-label="Queued message">
         <header class="margin">
           <span class="role-label">{authorLabel({ role: "user", origin: held.origin })}</span>
@@ -999,16 +999,16 @@
         </header>
         <div class="body">
           <div class="message-content user-content slip queued-content">{held.content}{@render attachedImages(held.attachments)}</div>
+          {#if queueStands && index === queued.length - 1}
+            <p class="waiting-note" role="status">
+              {queued.length === 1
+                ? "This message has not been sent. Your next message sends it too."
+                : `These ${queued.length} messages have not been sent. Your next message sends them too.`}
+            </p>
+          {/if}
         </div>
       </article>
     {/each}
-    {#if queueStands}
-      <p class="waiting-note" role="status">
-        {queued.length === 1
-          ? "Nothing is running, so this message is still held. Your next message sends it too."
-          : `Nothing is running, so these ${queued.length} messages are still held. Your next message sends them too.`}
-      </p>
-    {/if}
     <!-- Sent while the turn runs, and not yet held or run by the gateway. -->
     {#each waiting as send (send.client_id)}
       <article class="message queued user" aria-label="Waiting message">
@@ -1336,6 +1336,11 @@
   .turn-note {
     color: var(--error);
     font-size: var(--font-body-sm);
+  }
+
+  /* A Stop is somebody's choice, not a failure. */
+  .turn-note.stopped {
+    color: var(--ink-mute);
   }
 
   /* ---- What a run left to open ----------------------------------------- */
