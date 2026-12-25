@@ -1,5 +1,5 @@
 use serde_json::json;
-use swage_storage::store::{AgentDefinitionStore, SessionStore, TopicStore};
+use swage_storage::store::{AgentDefinitionStore, SessionStore, TaskDefinitionStore, TopicStore};
 use swage_storage::{NewTopic, fixtures};
 
 use super::*;
@@ -123,6 +123,30 @@ async fn an_agent_is_named_as_the_definition_the_call_is_about_names_it() {
         assert!(question.contains(name), "{question}");
         assert!(question.contains("changes the tools"), "{question}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_whose_tools_would_change_is_asked_about_with_the_tools_it_would_have() {
+    let gateway = started().await;
+    let review = |tools| swage_storage::NewTaskDefinition {
+        id: "review".into(),
+        instructions: "Review the change.".into(),
+        model_id: None,
+        tool_permissions: tools,
+        output_schema: None,
+        output_max_retries: None,
+    };
+    let narrowed = json!({"allow": ["file_read"], "deny": [], "bundles": {}});
+    gateway
+        .storage
+        .upsert_task_definition(review(Some(narrowed)))
+        .await
+        .unwrap();
+    let limits = QuestionSubject::for_resource(&Resource::the_limits());
+    let edit = json!({"action": "upsert", "id": "review", "instructions": "Review it all."});
+    let question = asked(&gateway, limits, ("task_definition", edit)).await;
+    assert!(question.contains("change the task “review”"), "{question}");
+    assert!(question.contains("- Allow: every tool"), "{question}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

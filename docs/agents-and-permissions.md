@@ -711,8 +711,9 @@ starts as:
   give them;
 - private keys, stored logins and Swage's own stored data;
 - running something outside Swage's limits;
-- a change to how freely an agent runs, or to this list. This one always
-  waits and cannot be taken off.
+- a change to how freely an agent runs, to the tools that an agent or a task
+  you already have may use, or to this list. This one always waits and cannot
+  be taken off.
 
 Move anything on or off by asking an agent, as in "ask me before you use the
 Bank login" or "you need not ask about administrator rights any more". Swage

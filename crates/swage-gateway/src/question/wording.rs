@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use super::keep_change::Changed;
 use crate::state::AppState;
-use crate::tool::agent_definition::changed_tools;
+use crate::tool::{agent_definition::changed_tools, tools_question::DefinedTools};
 
 /// How much of a name or a message a question quotes.
 const QUOTED: usize = 80;
@@ -278,6 +278,11 @@ async fn call_words(state: &AppState, session_id: Uuid, tool: &str, arguments: &
         "security_settings" => return security_words(state, session_id, arguments).await,
         "agent_definition" => {
             if let Some(words) = agent_words(state, session_id, arguments).await {
+                return words;
+            }
+        }
+        "task_definition" => {
+            if let Some(words) = task_words(state, arguments).await {
                 return words;
             }
         }
@@ -582,15 +587,33 @@ async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> O
             match changed_tools(state, session_id, arguments).await {
                 Ok(Some(tools)) => format!(
                     "{act}, which changes the tools its conversations have\n\n{}",
-                    match tools.0 {
-                        Some(tools) => setting_lines(&settings_labels::FIELD_NAMES, &tools),
-                        None => "- Allow: every tool your settings allow".to_owned(),
-                    }
+                    tool_lines(tools, "every tool your settings allow")
                 ),
                 _ => act,
             }
         }
     })
+}
+
+/// A task by its id, which is the only name it has.
+async fn task_words(state: &AppState, arguments: &Value) -> Option<String> {
+    let task = quoted(arguments["id"].as_str()?);
+    let tools = crate::tool::task_definition::changed_tools(state, arguments)
+        .await
+        .ok()
+        .flatten()?;
+    Some(format!(
+        "change the task {task}, which changes the tools whoever does it has\n\n{}",
+        tool_lines(tools, "every tool the agent that hands it on has")
+    ))
+}
+
+/// The tools a definition would allow, or `without`, for one with no list.
+fn tool_lines(tools: DefinedTools, without: &str) -> String {
+    match tools.0 {
+        Some(tools) => setting_lines(&settings_labels::FIELD_NAMES, &tools),
+        None => format!("- Allow: {without}"),
+    }
 }
 
 async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {

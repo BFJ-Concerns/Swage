@@ -12,8 +12,6 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use swage_core::{GatewayError, ToolError};
 use swage_protocol::client::context::ToolWithoutEffect;
-use swage_protocol::client::question::QuestionSubject;
-use swage_protocol::client::resource::Resource;
 use swage_protocol::client::settings_labels::SETTINGS_DOCUMENT;
 use swage_storage::{AgentDefinition, NewAgentDefinition};
 use swage_tool::context::ToolContext;
@@ -23,6 +21,7 @@ use uuid::Uuid;
 
 use crate::service;
 use crate::state::AppState;
+use crate::tool::tools_question::{self, DefinedTools};
 use crate::tool::{Given, Tool};
 
 pub struct AgentDefinitionTool;
@@ -204,11 +203,6 @@ fn scope_phrase(topic_id: Option<Uuid>) -> &'static str {
     }
 }
 
-/// Which tools a definition lets its agent call: its own list, or whatever
-/// the settings grant.
-#[derive(Debug, PartialEq)]
-pub(crate) struct AgentTools(pub(crate) Option<Value>);
-
 /// What an agent that exists may call once a call with `params`, made in
 /// `session_id`, has added or removed a definition of it, where that is not
 /// what it may call now. A topic's definition stands in front of the general
@@ -219,7 +213,7 @@ pub(crate) async fn changed_tools(
     state: &AppState,
     session_id: Uuid,
     params: &Value,
-) -> Result<Option<AgentTools>, ToolError> {
+) -> Result<Option<DefinedTools>, ToolError> {
     let Some(id) = params["id"].as_str() else {
         return Ok(None);
     };
@@ -252,61 +246,20 @@ pub(crate) async fn changed_tools(
         _ => return Ok(None),
     };
     let then = then.filter(|tools| !tools.is_null());
-    Ok((now != then).then_some(AgentTools(then)))
+    Ok((now != then).then_some(DefinedTools(then)))
 }
 
-/// Have the person's yes where the call changes what an agent that exists may
-/// call ([`changed_tools`]), as an `update` that does has it before it gets
-/// here. The answer is what they were asked about, for the write to be held
-/// to ([`still_as_asked`]).
-async fn yes_to_changed_tools(
+/// What the call made in `ctx` changes of what an agent that exists may call
+/// ([`changed_tools`]).
+async fn changed_tools_in(
     gateway: &AppState,
     params: &Value,
     ctx: &dyn ToolContext,
-) -> Result<Option<AgentTools>, ToolError> {
-    let changed = match session_id(ctx) {
-        Some(session_id) => changed_tools(gateway, session_id, params).await?,
-        None => None,
-    };
-    let asks_nobody = ctx
-        .as_any()
-        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
-        .and_then(|context| context.call_policy())
-        .is_some_and(|policy| policy.session.skip_questions);
-    if changed.is_some() && !asks_nobody {
-        ctx.ask(swage_tool::question::ToolQuestion {
-            subject: QuestionSubject::for_resource(&Resource::the_limits()),
-            tool_name: NAME.into(),
-            arguments: params.clone(),
-            prompt: format!("Approval required to execute tool: {NAME}"),
-            context: None,
-            timeout_secs: None,
-            timeout_policy: None,
-        })
-        .await
-        .map_err(ToolError::before_execution)?;
+) -> Result<Option<DefinedTools>, ToolError> {
+    match session_id(ctx) {
+        Some(session_id) => changed_tools(gateway, session_id, params).await,
+        None => Ok(None),
     }
-    Ok(changed)
-}
-
-/// Refuse a write whose effect on an agent's tools is no longer the one the
-/// person was asked about.
-async fn still_as_asked(
-    gateway: &AppState,
-    params: &Value,
-    ctx: &dyn ToolContext,
-    asked: &Option<AgentTools>,
-) -> Result<(), ToolError> {
-    let changed = match session_id(ctx) {
-        Some(session_id) => changed_tools(gateway, session_id, params).await?,
-        None => None,
-    };
-    if changed.is_some() && changed != *asked {
-        return Err(invalid(
-            "another change to this agent's definitions was saved meanwhile, so nothing was done",
-        ));
-    }
-    Ok(())
 }
 
 /// The definition stored at exactly this scope, if any — no shadowing: a
@@ -438,7 +391,7 @@ impl Tool for AgentDefinitionTool {
 
     /// What an agent that exists may call is part of how limited it is.
     /// Whether adding or removing a definition changes that depends on what
-    /// is stored, so those ask as they run ([`yes_to_changed_tools`]).
+    /// is stored, so those ask as they run ([`changed_tools`]).
     fn changes_limits(&self, params: &Value) -> bool {
         params["action"] == "update" && params.get("tool_permissions").is_some()
     }
@@ -704,9 +657,11 @@ impl Tool for AgentDefinitionTool {
                 Ok(json!({"status": "saved"}))
             }
             "create" => {
-                let asked = yes_to_changed_tools(gateway, &params, ctx).await?;
+                let asked = changed_tools_in(gateway, &params, ctx).await?;
+                tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let _write = gateway.agent_definition_writes.lock().await;
-                still_as_asked(gateway, &params, ctx, &asked).await?;
+                let now = changed_tools_in(gateway, &params, ctx).await?;
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref())?;
                 let id = agent_id(&params)?;
                 let topic_id = scope(&params, gateway, ctx).await?;
                 if stored(gateway, &id, topic_id).await?.is_some() {
@@ -788,9 +743,11 @@ impl Tool for AgentDefinitionTool {
                 changed(gateway, change).await
             }
             "delete" => {
-                let asked = yes_to_changed_tools(gateway, &params, ctx).await?;
+                let asked = changed_tools_in(gateway, &params, ctx).await?;
+                tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let _write = gateway.agent_definition_writes.lock().await;
-                still_as_asked(gateway, &params, ctx, &asked).await?;
+                let now = changed_tools_in(gateway, &params, ctx).await?;
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref())?;
                 let id = agent_id(&params)?;
                 let topic_id = scope(&params, gateway, ctx).await?;
                 let change =
@@ -1330,50 +1287,21 @@ mod tests {
         ));
     }
 
-    /// A person who gives every question one answer.
-    struct Person {
-        says: fn() -> Result<
-            swage_protocol::client::question::AnswerScope,
-            swage_tool::question::QuestionError,
-        >,
-        asked: std::sync::Mutex<Vec<QuestionSubject>>,
-    }
-
-    #[async_trait]
-    impl swage_tool::question::AskQuestion for Person {
-        async fn ask(
-            &self,
-            question: swage_tool::question::ToolQuestion,
-        ) -> Result<
-            swage_protocol::client::question::AnswerScope,
-            swage_tool::question::QuestionError,
-        > {
-            self.asked.lock().unwrap().push(question.subject);
-            (self.says)()
-        }
-    }
-
     /// Adding or removing a topic's definition changes what the agent of that
     /// name may call there, and so waits for the person's yes as an `update`
     /// of its tools does; one that leaves its tools alone asks nobody.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_definition_put_before_or_taken_from_an_agent_asks_where_its_tools_change() {
-        use swage_protocol::client::question::AnswerScope;
-        use swage_tool::question::QuestionError;
+        use crate::tool::tools_question::fixture::Person;
+        use swage_protocol::client::{question::QuestionSubject, resource::Resource};
 
         let (ctx, _state, storage, topic_id) = session_ctx().await;
         let tool = AgentDefinitionTool;
-        let person = |says| {
-            Arc::new(Person {
-                says,
-                asked: Default::default(),
-            })
-        };
-        let refusing = person(|| Err(QuestionError::Rejected));
-        let allowing = person(|| Ok(AnswerScope::Once));
+        let refusing = Person::who(false);
+        let allowing = Person::who(true);
         let refused_by = ctx.clone().with_questions(Some(refusing.clone()));
         let allowed_by = ctx.with_questions(Some(allowing.clone()));
-        let asked = |person: &Person| person.asked.lock().unwrap().len();
+        let asked = |person: &Person| person.asked().len();
         let in_topic = async || {
             storage
                 .list_agent_definitions(Some(topic_id))
@@ -1401,7 +1329,7 @@ mod tests {
             .unwrap();
         assert_eq!((asked(&allowing), in_topic().await), (1, 1));
         assert_eq!(
-            *allowing.asked.lock().unwrap(),
+            allowing.asked(),
             [QuestionSubject::for_resource(&Resource::the_limits())]
         );
 
