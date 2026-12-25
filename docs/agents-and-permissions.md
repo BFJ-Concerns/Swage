@@ -683,7 +683,7 @@ working in, as that preset stands when the work starts:
   whichever allows less. The conversation keeps its own preset for what you
   send it.
 - **A schedule an agent made or changed** follows the session it did that in
-  each time it runs.
+  each time it runs, and so does the script it runs first.
 
 Switch a helper's own session yourself and your choice stands for that
 helper. Work already under way when you switch the session that started it

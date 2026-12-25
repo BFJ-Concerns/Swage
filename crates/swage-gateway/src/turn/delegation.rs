@@ -338,8 +338,7 @@ impl GatewayDelegatedContextAssembler {
         {
             crate::permission_preset::record_held(
                 &self.state,
-                session.id,
-                turn_id,
+                BuildAuditOwner::turn(Some(session.id), turn_id),
                 own,
                 self.config.permission_preset,
             )

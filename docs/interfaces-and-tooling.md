@@ -1864,7 +1864,9 @@ the script read the value as it runs, for instance from a file its agent can
 read.
 
 The script runs with `sh` as a command of the schedule's own agent: in the
-same workspace, under the same permissions and in the same sandbox. Nobody is
+same workspace, under the same permissions and in the same sandbox. Where an
+agent made the schedule, its script is held to that agent's permission preset
+as the rest of the run is. Nobody is
 there to answer a question, so an agent that has to ask before it runs a
 command cannot run a script, and the run fails saying so. A schedule that
 starts a new session each time and has no workspace gives its script a

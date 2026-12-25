@@ -1609,7 +1609,7 @@ async fn run_body(
     // what it wrote is something for the gate to go by.
     let script_output = match &schedule.script {
         None => None,
-        Some(script) => match script::run_script(state, schedule, script, run.id).await? {
+        Some(script) => match script::run_script(state, schedule, script, run.id, &behind).await? {
             ScriptOutcome::Wake { output } => Some(output),
             ScriptOutcome::NothingToDo => {
                 return Ok(RunOutcome::Skipped {

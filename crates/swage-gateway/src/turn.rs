@@ -969,8 +969,7 @@ async fn coordinate_turn(
         heap_future::build(|| {
             crate::permission_preset::record_held(
                 state,
-                session_id,
-                prepared_turn_id,
+                BuildAuditOwner::turn(Some(session_id), prepared_turn_id),
                 own,
                 config.permission_preset,
             )

@@ -36,6 +36,7 @@ use crate::error::ApiError;
 use crate::plugin::process::{LimitsChangedFor, limits_changed};
 use crate::question::{SessionAnswers, deadline, question_place};
 use crate::state::AppState;
+use crate::turn::BuildAuditOwner;
 use crate::work_behind::{Behind, HeldBy};
 
 /// The entity a switch of a session's preset is recorded against. Only the
@@ -178,25 +179,25 @@ async fn switched_by_the_person(state: &AppState, session_id: Uuid) -> Result<bo
         .is_empty())
 }
 
-/// Record that a turn of `session` runs under a narrower preset than the
-/// session's own.
+/// Record that a turn, or a command run outside one, has a narrower preset
+/// than the session or scope it runs in.
 pub(crate) async fn record_held(
     state: &AppState,
-    session_id: Uuid,
-    turn_id: Uuid,
+    owner: BuildAuditOwner,
     own: PermissionPreset,
     held: PermissionPreset,
 ) -> Result<(), GatewayError> {
+    let (entity_kind, entity_id) = owner.entity();
     state
         .storage
         .create_audit_event(swage_storage::NewAuditEvent {
             id: Uuid::new_v4().to_string(),
-            session_id: Some(session_id),
-            entity_kind: "turn".into(),
-            entity_id: turn_id.to_string(),
+            session_id: owner.session_id,
+            entity_kind: entity_kind.into(),
+            entity_id,
             event_kind: "permission_preset_held".into(),
             summary: format!(
-                "ran under the {} preset of the work that started it, not the session's {}",
+                "ran under the {} preset of the work that started it, not its own {}",
                 held.describe(),
                 own.describe()
             ),

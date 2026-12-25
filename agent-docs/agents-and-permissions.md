@@ -830,6 +830,7 @@ while it exists).
 | Work | Preset |
 |---|---|
 | A new delegated child, a conversation an agent opens, a schedule's fresh session | Scope default narrowed to the limit, and stored (`for_session_opened_by`) |
+| A schedule's script | As the session its schedule would open or continue (`turn::run_unattended_command`), and not stored |
 | A continued named child, a message to another conversation, a schedule's continuation, a reply control an agent runs | The session's own narrowed to the limit for that turn or call, and not stored (`held_to`) |
 | A workflow worker | The limit itself, set again at every call |
 
@@ -839,7 +840,7 @@ does what it sets going. Work any other session hands it is still held to
 that session's preset. A turn that runs
 under less than its session's own preset is recorded as
 `permission_preset_held` against the turn, with `session_preset` and
-`preset`. A turn already running keeps the preset it was admitted under.
+`preset`; a schedule's script so held is recorded against its `schedule_run`. A turn already running keeps the preset it was admitted under.
 
 ### Skipping questions
 

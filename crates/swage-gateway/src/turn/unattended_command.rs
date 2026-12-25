@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use swage_core::{PermissionDeniedReason, ToolError};
+use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::question::QuestionKind;
 use swage_protocol::device::{SerializableToolContext, ToolOutputLocation};
 use swage_tool::call_stop::CallStop;
@@ -25,6 +26,7 @@ use super::{
     shutdown_sandbox_guard,
 };
 use crate::tool_executor::GatewayToolContext;
+use crate::work_behind::Behind;
 
 /// Where a command runs, and whose it is.
 pub(crate) enum CommandPlace {
@@ -48,6 +50,8 @@ pub(crate) struct UnattendedCommand<'a> {
     pub(crate) timeout_secs: Option<u64>,
     /// What the audit trail names as having asked for it.
     pub(crate) asked_for_by: BuildAuditSubject,
+    /// The work it is part of, whose permission presets hold it.
+    pub(crate) behind: &'a Behind,
     /// What it is, as the audit trail says it.
     pub(crate) called: &'static str,
 }
@@ -99,7 +103,7 @@ pub(crate) async fn run_unattended_command(
         folder,
         config,
         mut agent_config,
-    } = resolve(state, place).await?;
+    } = resolve(state, place, &command).await?;
     let session_id = session.as_ref().map(|session| session.id);
     // An unattended turn lets through the calls its agent would otherwise ask
     // about. A command does not run on that leave: it is reviewed as an
@@ -214,7 +218,11 @@ pub(crate) async fn run_unattended_command(
     ending
 }
 
-async fn resolve(state: &AppState, place: CommandPlace) -> Result<Resolved, GatewayError> {
+async fn resolve(
+    state: &AppState,
+    place: CommandPlace,
+    command: &UnattendedCommand<'_>,
+) -> Result<Resolved, GatewayError> {
     match place {
         CommandPlace::Session(session_id) => {
             let mut session = state
@@ -229,9 +237,13 @@ async fn resolve(state: &AppState, place: CommandPlace) -> Result<Resolved, Gate
                 &topic.location(),
                 &session,
                 None,
-                &crate::work_behind::Behind::NOTHING,
+                command.behind,
             )
             .await?;
+            // As for a turn, the first use of a session settles its preset.
+            if let Some(own) = session.permission_preset {
+                record_if_held(state, Some(session.id), command, own, &config).await?;
+            }
             let (mut agent_config, _) = build_agent_config_for_topic_workspace(
                 state,
                 session.agent_id.clone(),
@@ -265,8 +277,12 @@ async fn resolve(state: &AppState, place: CommandPlace) -> Result<Resolved, Gate
             folder,
         } => {
             let topic = topic(state, topic_id).await?;
-            let config =
+            let mut config =
                 load_agent_config(state, &topic.location(), &agent_id, topic_id, None).await?;
+            let own = config.permission_preset;
+            config.permission_preset =
+                crate::permission_preset::for_session_opened_by(state, own, command.behind).await?;
+            record_if_held(state, None, command, own, &config).await?;
             let (agent_config, _) = build_agent_config_for_topic_workspace(
                 state, agent_id, &config, None, &topic, folder, None,
             )
@@ -280,6 +296,24 @@ async fn resolve(state: &AppState, place: CommandPlace) -> Result<Resolved, Gate
             })
         }
     }
+}
+
+/// Record that `command` runs under a narrower preset than its place's own.
+async fn record_if_held(
+    state: &AppState,
+    session_id: Option<Uuid>,
+    command: &UnattendedCommand<'_>,
+    own: PermissionPreset,
+    config: &swage_config::ResolvedConfig,
+) -> Result<(), GatewayError> {
+    if own == config.permission_preset {
+        return Ok(());
+    }
+    let owner = BuildAuditOwner {
+        session_id,
+        subject: command.asked_for_by,
+    };
+    crate::permission_preset::record_held(state, owner, own, config.permission_preset).await
 }
 
 async fn topic(

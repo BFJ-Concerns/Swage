@@ -2141,7 +2141,7 @@ impl BuildAuditOwner {
         }
     }
 
-    fn entity(self) -> (&'static str, String) {
+    pub(crate) fn entity(self) -> (&'static str, String) {
         match self.subject {
             BuildAuditSubject::Turn(id) => ("turn", id.to_string()),
             BuildAuditSubject::AgentMessage(id) => ("agent_message", id.to_string()),
