@@ -708,3 +708,34 @@ fn work_whose_limits_cannot_be_read_is_not_done_without_them() {
     assert!(Limits::from_stored(Some(&json!({"preset": "whatever"}))).is_err());
     assert_eq!(Limits::from_stored(None).unwrap(), Limits::NONE);
 }
+
+/// What a conversation lists as open with nothing asked stays listed for work
+/// handed to it only where the handing run could have had it that way.
+#[test]
+fn a_site_the_handing_run_had_to_ask_for_is_not_open_as_listed() {
+    let site = |host: &str| Resource::here(ResourceItem::Site { host: host.into() });
+    let listing = || {
+        let mut config = swage_config::ResolvedConfig::default();
+        config.runtime.tools.browser.allow_hosts =
+            vec!["Both.example".into(), "own.example".into()];
+        config.sandbox.egress_hosts = config.runtime.tools.browser.allow_hosts.clone();
+        config
+    };
+    for (preset, open) in [
+        (PermissionPreset::Workspace, vec!["Both.example"]),
+        (
+            PermissionPreset::TakesWhatItNeeds,
+            vec!["Both.example", "own.example"],
+        ),
+    ] {
+        let mut config = listing();
+        Limits::of(RunAccess {
+            preset,
+            held: vec![site("both.example")],
+            ..RunAccess::default()
+        })
+        .hold(&mut config);
+        assert_eq!(config.runtime.tools.browser.allow_hosts, open);
+        assert_eq!(config.sandbox.egress_hosts, open);
+    }
+}

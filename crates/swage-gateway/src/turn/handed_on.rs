@@ -159,6 +159,17 @@ impl Limits {
         if access.asks_a_person() {
             config.dangerously_skip_permissions = false;
         }
+        // What the conversation lists is open to the browser, to commands and
+        // to the proxy between them with nothing asked, so only what the
+        // handing run could have had that way stays listed.
+        let open = |item| access.standing(&Resource::here(item)) <= Standing::CanTake;
+        let site = |host: &String| {
+            open(ResourceItem::Site {
+                host: host.trim().to_ascii_lowercase(),
+            })
+        };
+        config.runtime.tools.browser.allow_hosts.retain(&site);
+        config.sandbox.egress_hosts.retain(&site);
         Some(HandedOn { access, own_preset })
     }
 }

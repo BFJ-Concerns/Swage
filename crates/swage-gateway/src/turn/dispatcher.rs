@@ -1373,6 +1373,15 @@ pub(crate) fn apply_worker_placement_permission(
     });
 }
 
+/// Have the browser decide afresh the sites it opens in `session_id`: those
+/// of the conversation's earlier turns were not decided for work another
+/// agent hands it.
+async fn forget_sites(state: &AppState, session_id: Uuid) {
+    if let Some(browser) = state.browser_runtime.host().await {
+        browser.forget_sites(&session_id.to_string());
+    }
+}
+
 /// Start a sandbox under `policy` for a turn whose configuration has the
 /// sandbox on. The policy is the turn's own derivation
 /// (turn/sandbox_policy.rs), which calls this when the turn starts and
@@ -1796,6 +1805,9 @@ pub(crate) async fn build_gateway_dispatcher(
     if let (Some(session_id), Some(_)) = (session_id, turn_id) {
         let placement = Arc::new(turn_sandbox.process_placement().await?);
         state.plugins.hold_to(session_id, &placement).await;
+        if access.handed_on().is_some() {
+            forget_sites(state, session_id).await;
+        }
     }
     let sandbox: Option<Arc<dyn Sandbox>> = turn_sandbox
         .runs_tools()
@@ -1933,6 +1945,9 @@ impl DelegatedTools {
             .plugins
             .hold_to(session.id, &placement)
             .await;
+        if self.environment.access.handed_on().is_some() {
+            forget_sites(&self.environment.state, session.id).await;
+        }
         let mut registry = self.base_registry.for_agent(
             &session.agent_id,
             crate::turn::is_person_conversation(&session.origin),
