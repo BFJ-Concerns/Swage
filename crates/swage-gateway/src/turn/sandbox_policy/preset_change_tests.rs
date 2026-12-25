@@ -17,6 +17,148 @@ use crate::subscription::SubscriptionState;
 use crate::test_support::{MultiRoundMockProvider, SwageHomeGuard};
 use crate::turn::process_turn;
 
+/// The person says yes, once, to each change of what limits agents. Returns
+/// the questions they allowed.
+async fn says_yes_until_the_turn_ends(
+    state: &AppState,
+    storage: &swage_storage::SqliteStorage,
+    thread_id: Uuid,
+) -> Vec<String> {
+    let mut allowed = Vec::new();
+    loop {
+        for question in storage.list_all_pending().await.unwrap() {
+            let decision =
+                serde_json::from_value(json!({"decision": "approved", "scope": "once"})).unwrap();
+            if crate::approval_scope::decide_approval(state, &question, decision)
+                .await
+                .is_ok()
+            {
+                allowed.push(question.prompt);
+            }
+        }
+        if storage.list_turns_by_thread(thread_id).await.unwrap()[..]
+            .iter()
+            .any(|turn| turn.state == TurnState::Completed)
+        {
+            return allowed;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Someone who can only speak to a read-only conversation gets it out of
+/// read-only by asking its agent and saying yes; everything else that would
+/// change something is refused as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_conversation_is_let_out_by_the_persons_yes() {
+    use swage_protocol::client::permission::PermissionPreset;
+
+    let home = SwageHomeGuard::new();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let general = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(new_session(general.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let call = |id: &str, tool: &str, arguments| StreamChunk::ToolUse {
+        call_id: id.into(),
+        name: tool.into(),
+        arguments,
+    };
+    let done = || StreamChunk::Done {
+        finish_reason: None,
+    };
+    let provider = Arc::new(MultiRoundMockProvider::new(vec![
+        vec![
+            call(
+                "another",
+                "conversation",
+                json!({"operation": "create_conversation"}),
+            ),
+            call(
+                "loosen",
+                "conversation",
+                json!({
+                    "operation": "switch_permission_preset",
+                    "path": {"id": session.id},
+                    "body": {"preset": "workspace"},
+                }),
+            ),
+            done(),
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "This conversation can change things now.".into(),
+            },
+            done(),
+        ],
+    ]));
+    let config = swage_config::ResolvedConfig {
+        permission_preset: PermissionPreset::ReadOnly,
+        ..Default::default()
+    };
+    let dispatcher =
+        crate::startup::build_tool_dispatcher_with_browser(&config, storage.clone(), false);
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        provider,
+        config,
+        dispatcher,
+        None,
+        home.path().to_path_buf(),
+    )
+    .with_test_sandbox();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (turn, allowed) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            Box::pin(process_turn(
+                &state,
+                session.id,
+                None,
+                "Let yourself change things here.",
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            )),
+            Box::pin(says_yes_until_the_turn_ends(&state, &storage, thread.id)),
+        )
+    })
+    .await
+    .expect("the turn ends");
+    turn.unwrap();
+
+    let [question] = allowed.as_slice() else {
+        panic!("only the switch is asked about: {allowed:?}");
+    };
+    assert!(question.contains("this conversation"), "{question}");
+    let turn = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+    let calls = storage.list_tool_calls_by_turn(turn).await.unwrap();
+    let status = |id: &str| {
+        let call = calls.iter().find(|call| call.call_id == id).unwrap();
+        (call.status.clone(), call.result.clone())
+    };
+    let (_, refused) = status("another");
+    assert!(refused.unwrap().contains("read-only"));
+    assert_eq!(status("loosen").0.as_deref(), Some("success"));
+    let now = crate::permission_preset::read(&state, session.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(now).unwrap(),
+        json!({"status": "current", "preset": "workspace"})
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn configuration_bundle_changes_a_topic_and_leaves_the_sessions_preset_to_the_person() {
     let home = SwageHomeGuard::new();
@@ -174,30 +316,6 @@ async fn configuration_bundle_changes_a_topic_and_leaves_the_sessions_preset_to_
     .with_test_sandbox();
 
     let (tx, _rx) = mpsc::unbounded_channel();
-    // The person says yes, once, to each change of what limits agents.
-    let person = async {
-        let mut allowed = Vec::new();
-        loop {
-            for question in storage.list_all_pending().await.unwrap() {
-                let decision =
-                    serde_json::from_value(json!({"decision": "approved", "scope": "once"}))
-                        .unwrap();
-                if crate::approval_scope::decide_approval(&state, &question, decision)
-                    .await
-                    .is_ok()
-                {
-                    allowed.push(question.prompt);
-                }
-            }
-            if storage.list_turns_by_thread(thread.id).await.unwrap()[..]
-                .iter()
-                .any(|turn| turn.state == TurnState::Completed)
-            {
-                return allowed;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
             Box::pin(process_turn(
@@ -209,7 +327,7 @@ async fn configuration_bundle_changes_a_topic_and_leaves_the_sessions_preset_to_
                 Arc::new(Mutex::new(SubscriptionState::new(true))),
                 None,
             )),
-            Box::pin(person),
+            Box::pin(says_yes_until_the_turn_ends(&state, &storage, thread.id)),
         )
     })
     .await;

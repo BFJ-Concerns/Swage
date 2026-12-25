@@ -5845,7 +5845,7 @@
         },
         {
           "const": "read_only",
-          "description": "Reads, searches and browses; refuses to act, and asks nothing.",
+          "description": "Reads, searches and browses, and refuses to act. It asks only before\na change to how freely an agent works, its own included.",
           "type": "string"
         },
         {

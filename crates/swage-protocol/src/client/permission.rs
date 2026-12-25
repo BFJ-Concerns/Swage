@@ -25,7 +25,8 @@ pub enum PermissionPreset {
     /// Only what the person gave it. It cannot take more; it can ask.
     #[default]
     Workspace,
-    /// Reads, searches and browses; refuses to act, and asks nothing.
+    /// Reads, searches and browses, and refuses to act. It asks only before
+    /// a change to how freely an agent works, its own included.
     ReadOnly,
     /// What the person gave it, and whatever else it names, with nobody
     /// asked but for what waits for a yes.

@@ -109,16 +109,17 @@ impl SessionPolicy {
         use PermissionCheckResult::{Allowed, RequiresApproval};
         let review = check_permission(grants, tool.name())?;
         let effect = tool.effect(args);
-        if effect != CallEffect::Observe && !self.preset.allows_changes() {
+        // What holds agents is changed on the person's yes in every session,
+        // the read-only one and the unrestricted one too: a person who can
+        // only speak to an agent must be able to change it from either. Where
+        // questions are skipped there is no yes, so read-only stays as it is.
+        let limits = tool.changes_limits(args) && !self.skip_questions;
+        if effect != CallEffect::Observe && !self.preset.allows_changes() && !limits {
             return Err(ToolError::PermissionDenied {
                 name: tool.name().into(),
                 reason: PermissionDeniedReason::ReadOnlySession,
             });
         }
-        // What holds agents is changed on the person's yes in every session,
-        // the unrestricted one too: that one is held by nothing, and says
-        // nothing about what holds the others.
-        let limits = tool.changes_limits(args) && !self.skip_questions;
         if !(limits || self.reviews_calls())
             || (attendance == TurnAttendance::Unattended && !needs_yes(tool, args))
         {
@@ -246,6 +247,9 @@ mod tests {
         fn effect(&self, _params: &Value) -> CallEffect {
             self.effect
         }
+        fn changes_limits(&self, _params: &Value) -> bool {
+            self.name == LIMITS.name
+        }
         fn parameters(&self) -> Value {
             json!({"type": "object"})
         }
@@ -269,6 +273,10 @@ mod tests {
     const SHELL: Probe = Probe {
         name: "shell",
         effect: CallEffect::Run,
+    };
+    const LIMITS: Probe = Probe {
+        name: "security_settings",
+        effect: CallEffect::Act,
     };
     const INSTALL: Probe = Probe {
         name: "plugin_package",
@@ -337,6 +345,31 @@ mod tests {
                 })
             ));
         }
+    }
+
+    /// Someone who can only speak to an agent gets out of read-only by a yes,
+    /// and where questions are skipped there is none to give.
+    #[test]
+    fn a_read_only_session_asks_before_what_holds_agents_is_changed() {
+        let all = grants(&["*"], &[], &[]);
+        assert!(asks(check(
+            policy(PermissionPreset::ReadOnly, false),
+            &all,
+            &LIMITS,
+            true
+        )));
+        assert!(matches!(
+            check(
+                policy(PermissionPreset::ReadOnly, true),
+                &all,
+                &LIMITS,
+                true
+            ),
+            Err(ToolError::PermissionDenied {
+                reason: PermissionDeniedReason::ReadOnlySession,
+                ..
+            })
+        ));
     }
 
     #[test]

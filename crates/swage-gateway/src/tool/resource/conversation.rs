@@ -39,8 +39,7 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         `switch_permission_preset` changes it when the person asks for that, and only then: \
         do not suggest a freer one as a way past a question or a refusal. The call puts the \
         change to the person, so you need not ask first, and nothing has changed until they \
-        say yes. That holds under every preset, but an agent under `read_only` is refused the \
-        call, and the person then changes it from the Permissions menu in the conversation. A \
+        say yes. That holds under every preset, `read_only` among them. A \
         change applies from the conversation's next turn, and moving another conversation to a \
         stricter preset stops the turn it is running. The list, and the preset new \
         conversations start under, are changed with `security_settings`.\n\n\

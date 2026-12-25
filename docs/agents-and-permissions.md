@@ -640,7 +640,10 @@ reviewed and confined.
   asks before each call that can change something.
 - **Read-only** refuses every call that would change something — file edits,
   commands, browser actions — and any location outside the workspace or new
-  site. Calls that only read, browsing allowed sites included, still run.
+  site. Calls that only read, browsing allowed sites included, still run. It
+  asks you about one thing: a change to how freely agents run or to the list
+  of [what waits for your yes](#what-waits-for-your-yes). So you can tell its
+  agent to let itself do more, and say yes.
 - **Gets what it needs** runs commands inside the sandbox and lets the agent
   have any folder, site or tool it names, without asking, except what is on
   the list of [what waits for your yes](#what-waits-for-your-yes).
@@ -670,8 +673,8 @@ Setting `dangerously_skip_permissions = true` in the session or gateway
 startup configuration answers every question — approvals, locations, sites
 and hooks — without asking. The grants still apply: the dispatcher keeps the
 agent's allow list, bundles and explicit denies, and a read-only session
-still refuses changes. A change an agent makes to a model or a voice then
-stays without your saying so.
+still refuses changes, that one included. A change an agent makes to a model
+or a voice then stays without your saying so.
 
 ### Default grants
 

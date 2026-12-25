@@ -640,7 +640,10 @@ plugin and nested Python dispatchers:
 - A tool's `CallEffect` is `Observe`, `Act`, `Run` (shell,
   `python_execute`) or `Admit` (admitting code that runs outside the
   turn's sandbox in later turns, such as installing or enabling a
-  plugin). Read-only refuses anything but `Observe`. An attended `Admit`
+  plugin). Read-only refuses anything but `Observe` and, where
+  questions are not skipped, a call that `changes_limits`, which it asks
+  about: someone who can only speak to an agent must be able to get out of
+  read-only by it. An attended `Admit`
   call in a session that reviews calls is always treated as unconfined
   and asks, whatever the sandbox, unless a remembered answer covers it.
 - Workspace asks per call for every `Act` and `Run` tool — anything that
