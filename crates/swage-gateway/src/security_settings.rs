@@ -232,9 +232,10 @@ async fn last_record(
 }
 
 /// A reading as a record holds it. Records are never rewritten, and those
-/// release 0.1.0 made say nothing of what commands may reach or are given:
-/// each such list reads as empty, so one the configuration already sets is
-/// recorded as the gateway first starts with it.
+/// release 0.1.0 made say nothing of what commands may reach or are given,
+/// nor of what waits for the person's yes: the first read as empty and the
+/// last as the list Swage ships with, so what the configuration already sets
+/// is recorded as the gateway first starts with it.
 fn read_record(mut recorded: serde_json::Value) -> Result<RecordedReading, ApiError> {
     if let Some(effective) = recorded["effective"].as_object_mut() {
         for list in ["local_sockets", "egress_hosts", "environment_passthrough"] {
@@ -242,6 +243,9 @@ fn read_record(mut recorded: serde_json::Value) -> Result<RecordedReading, ApiEr
                 .entry(list)
                 .or_insert_with(|| serde_json::json!([]));
         }
+        effective
+            .entry("waits_for_yes")
+            .or_insert_with(|| serde_json::json!(WaitsForYes::shipped()));
     }
     serde_json::from_value(recorded).map_err(snapshot_error)
 }
@@ -1701,11 +1705,32 @@ mod tests {
             .metadata["new_state"]
             .clone();
         let effective = recorded["effective"].as_object_mut().unwrap();
-        for list in ["local_sockets", "egress_hosts", "environment_passthrough"] {
+        for list in [
+            "local_sockets",
+            "egress_hosts",
+            "environment_passthrough",
+            "waits_for_yes",
+        ] {
             effective.remove(list).expect("a list of its own");
         }
-        let earlier = read_record(recorded).expect("still reads");
+        // The start then meets the record as release 0.1.0 wrote it.
+        let earlier = read_record(recorded.clone()).expect("still reads");
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE audit_events
+                     SET metadata_json = json_set(metadata_json, '$.new_state', json(?1))",
+                    [recorded.to_string()],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
         assert!(earlier.response.effective.local_sockets.is_empty());
+        assert_eq!(
+            earlier.response.effective.waits_for_yes,
+            WaitsForYes::shipped()
+        );
 
         state
             .runtime_config
