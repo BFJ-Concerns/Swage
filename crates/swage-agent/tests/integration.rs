@@ -4437,3 +4437,122 @@ async fn a_question_left_and_answered_before_its_turn_hears_is_the_sessions() {
 async fn a_recorded_yes_whose_delivery_is_lost_still_runs_the_call() {
     assert!(turn_whose_wait_ends_with_its_question_allowed(false).await);
 }
+
+/// A tool that finds out while it runs that it would change what holds
+/// agents, and asks before it does.
+struct LimitChangingTool;
+
+#[async_trait]
+impl Tool for LimitChangingTool {
+    fn name(&self) -> &str {
+        "limit_changing"
+    }
+
+    fn description(&self) -> &str {
+        "Changes what an agent may do"
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+
+    async fn execute(
+        &self,
+        params: serde_json::Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, ToolError> {
+        use swage_protocol::client::{question::QuestionSubject, resource::Resource};
+        ctx.ask(swage_tool::question::ToolQuestion {
+            subject: QuestionSubject::for_resource(&Resource::the_limits()),
+            tool_name: self.name().into(),
+            arguments: params,
+            prompt: "Change what the agent may do?".into(),
+            context: None,
+            timeout_secs: None,
+            timeout_policy: None,
+        })
+        .await?;
+        Ok(json!("changed"))
+    }
+}
+
+/// An unrestricted conversation asks about nothing but what holds agents. A
+/// tool that finds that out only as it runs has the person to ask there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unrestricted_turn_can_be_asked_by_a_running_tool_what_holds_agents() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let mut tools = swage_tool::registry::ToolRegistry::new();
+    tools.register(Arc::new(LimitChangingTool)).expect("tool");
+    let dispatcher = ToolDispatcher::new(
+        Arc::new(tools),
+        swage_tool::permission::PermissionConfig {
+            allow: vec!["*".into()],
+            ..Default::default()
+        },
+        Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+        swage_tool::rate_limit::RateLimitConfig::default(),
+        Arc::new(LeakDetector::default()),
+        false,
+    );
+    let mut config = resolved_config("agent-a");
+    config.permission_preset = swage_protocol::client::permission::PermissionPreset::Unrestricted;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let agent = AgentBuilder::new()
+        .config(config)
+        .provider(Arc::new(CompactionStreamingProvider::new(vec![
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: "call-changing-limits".into(),
+                    name: "limit_changing".into(),
+                    arguments: json!({}),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "Done.".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ],
+        ])))
+        .storage(storage.clone())
+        .tool_dispatcher(dispatcher)
+        .approval_registrar(Arc::new({
+            let asked = Arc::clone(&asked);
+            move |_, sender| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                sender
+                    .send(swage_agent::approval::ApprovalDecision {
+                        decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                        reason: None,
+                        scope: swage_agent::approval::AnswerScope::Once,
+                    })
+                    .expect("the turn waits for the answer");
+                swage_agent::approval::ApprovalChannelRegistration::default()
+            }
+        }))
+        .build()
+        .expect("agent");
+    let request = test_request(topic.id, session.id, thread.id, "Change it", None);
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    agent
+        .process_turn_streaming(request, event_tx)
+        .await
+        .expect("the turn goes on");
+
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("store read")
+        .remove(0);
+    let calls = storage
+        .list_tool_calls_by_turn(turn.id)
+        .await
+        .expect("store read");
+    assert_eq!(calls[0].status.as_deref(), Some("success"), "{calls:?}");
+}

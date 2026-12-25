@@ -3743,8 +3743,11 @@ impl Agent {
     ) -> Result<Result<ToolOutput, swage_core::ToolError>, AgentError> {
         let (questions, mut requests) = crate::tool_questions::channel();
         let mut ctx = ctx.clone();
-        // A turn nobody attends leaves its question with the person.
-        ctx.questions = (!approval_scope.bypasses_permissions).then_some(questions);
+        // Whether a call has to ask is settled before it does, by what the
+        // session's preset lets through. So a session that asks about nothing
+        // else can still be asked about what holds agents, and a turn nobody
+        // attends leaves its question with the person.
+        ctx.questions = Some(questions);
         let stopped = {
             let dispatch = async {
                 if reviewed {
