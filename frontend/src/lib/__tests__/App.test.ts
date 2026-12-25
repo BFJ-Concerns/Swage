@@ -177,6 +177,7 @@ vi.mock("../api/sessions", () => ({
 
 vi.mock("../api/settings", () => ({
   fetchSettings: vi.fn(),
+  fetchSettingsChoices: vi.fn(async () => ({ catalogues: [] })),
 }));
 
 vi.mock("../api/agent-definitions", () => ({

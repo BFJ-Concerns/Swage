@@ -7,7 +7,7 @@ export const settingsControls = [
           "https",
           "data"
         ],
-        "description": "Allowed URI schemes, one per line without a colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.",
+        "description": "The URI schemes an image reference may arrive under, each without its colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.",
         "items": {
           "pattern": "^[A-Za-z][A-Za-z0-9+.-]*$",
           "type": "string"
@@ -21,7 +21,8 @@ export const settingsControls = [
           "Global",
           "Topic",
           "Agent"
-        ]
+        ],
+        "x-settings-offers": "image_reference_scheme"
       }
     },
     "panel": "automation",
@@ -182,7 +183,8 @@ export const settingsControls = [
           "Global",
           "Topic",
           "Agent"
-        ]
+        ],
+        "x-settings-offers": "context_assembly"
       },
       "budget": {
         "default": null,
@@ -682,13 +684,14 @@ export const settingsControls = [
     "fields": {
       "model": {
         "default": "",
-        "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Name a model from the catalogue; leave empty for no judge, and such requests are refused.",
+        "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Choose a model from the catalogue; leave empty for no judge, and such requests are refused.",
         "title": "Judge model",
         "type": "string",
         "x-input-label": "Judge model",
         "x-settings-levels": [
           "Global"
-        ]
+        ],
+        "x-settings-offers": "offered_model"
       }
     },
     "panel": "automation",
@@ -1147,7 +1150,8 @@ export const settingsControls = [
         "x-input-label": "Voice provider",
         "x-settings-levels": [
           "Global"
-        ]
+        ],
+        "x-settings-offers": "voice_provider"
       },
       "speech_model": {
         "default": null,
@@ -1160,7 +1164,8 @@ export const settingsControls = [
         "x-input-label": "Speech model",
         "x-settings-levels": [
           "Global"
-        ]
+        ],
+        "x-settings-offers": "voice_model"
       },
       "transcription_model": {
         "default": null,
@@ -1173,7 +1178,8 @@ export const settingsControls = [
         "x-input-label": "Transcription model",
         "x-settings-levels": [
           "Global"
-        ]
+        ],
+        "x-settings-offers": "voice_model"
       }
     },
     "panel": "voice",

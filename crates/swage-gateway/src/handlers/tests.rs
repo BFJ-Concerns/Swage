@@ -123,6 +123,28 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         .await
         .expect("restart status response matches protocol");
     assert!(!restart.restart_required);
+    let offered = http
+        .get(format!("{base_url}/api/settings/choices"))
+        .send()
+        .await
+        .expect("fetch what the installation offers through live gateway")
+        .error_for_status()
+        .expect("the choices are read")
+        .json::<swage_protocol::client::settings_choices::SettingsChoicesResponse>()
+        .await
+        .expect("choices response matches protocol");
+    assert_eq!(
+        offered
+            .catalogues
+            .iter()
+            .map(|entry| entry.catalogue)
+            .collect::<Vec<_>>(),
+        swage_protocol::client::settings_choices::SettingsCatalogue::ALL
+    );
+    assert!(offered.offers(
+        swage_protocol::client::settings_choices::SettingsCatalogue::ContextAssembly,
+        "default"
+    ));
     let conversation = client
         .create_conversation()
         .await

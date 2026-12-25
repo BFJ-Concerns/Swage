@@ -3711,14 +3711,29 @@ Each settings field gets its type and initial value from its manifest
 `default`. Settings draws a text box, checkbox or whole-number box for text,
 booleans and signed 32-bit integers respectively.
 
-To let someone choose the model for a plugin completion, give the field
-`selector = "completion_model"` and `default = ""`. The picker lists offered
-catalogue keys that can serve completions. **Conversation model** saves an
-empty string. In the script, omit `model` from `swage.complete` for that
-choice and pass the selected key otherwise. If you switch off a saved model,
-the picker marks it as unavailable. Saving other settings in the
-section keeps that choice. You can switch the model back on, choose
-another one or select **Conversation model**.
+To have someone choose a field's value from what the installation holds, in
+place of typing its exact name, give the field a `selector` and
+`default = ""`. Settings then draws a field that finds a choice by its name
+or by what it does, and takes nothing the installation does not offer:
+
+| `selector` | The field holds |
+|---|---|
+| `completion_model` | The key of a switched-on model that can serve a plugin completion |
+| `offered_model` | The key of any switched-on model |
+| `tool` | The name of a tool: one of Swage's own, or of a serving plugin |
+| `context_assembly` | The name of a context assembly |
+| `voice_provider` | The id of a provider that serves voice |
+| `voice_model` | A model id from the voice provider's listing |
+| `image_reference_scheme` | A URI scheme, without its colon |
+
+An empty string means nothing is chosen, and what that means is the plugin's
+to say. For `completion_model` Settings calls it **Conversation model**: in
+the script, omit `model` from `swage.complete` for that choice and pass the
+selected key otherwise.
+
+If a saved choice stops being offered, for example because you switch its
+model off, the field says so. Saving other settings in the section keeps that
+choice. You can bring it back, choose another one or clear the field.
 
 A section has shared values unless it declares `varies_by`. Set
 `varies_by = "model"` in `[[provides.settings_sections]]` to give each model

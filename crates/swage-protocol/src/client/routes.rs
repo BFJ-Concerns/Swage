@@ -70,6 +70,7 @@ use super::{
         ProviderCapabilitiesResponse, RestartStatusResponse, SaveProviderSettings,
         SaveSettingsRequest, SettingsChangeRequest, SettingsResponse,
     },
+    settings_choices::SettingsChoicesResponse,
     skill::{SkillListQuery, SkillListResponse, SkillSwitchRequest, SkillSwitchResponse},
     surface::{
         CreateSurfaceAnnotationRequest, CreateSurfaceRequest, DeleteSurfaceAnnotationResponse,
@@ -2173,6 +2174,20 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<SettingsResponse>(),
+            },
+        },
+        Route {
+            operation_id: "get_settings_choices",
+            method: Method::Get,
+            path: "/api/settings/choices",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Read what the installation offers for each setting that names one of its own things: its tools, models, context assemblies, voice providers and their models, and image reference schemes, each with what it is or does.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SettingsChoicesResponse>(),
             },
         },
         Route {

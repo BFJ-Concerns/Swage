@@ -8,18 +8,19 @@
 <script lang="ts">
   import RuntimeSettingsFields from "./RuntimeSettingsFields.svelte";
   import AgentSetAddressNote from "./AgentSetAddressNote.svelte";
+  import ToolBundles from "./ToolBundles.svelte";
+  import ChoiceList from "../choices/ChoiceList.svelte";
+  import { choicesOf, type SettingsChoice, type SettingsChoicesResponse } from "../../settings-choices";
   import { trustServiceAddress } from "../../api/settings";
   import { searchProviders } from "../../runtime-settings";
   import { settingsLabels } from "../../protocol/settings-labels";
   import type { SettingsResponse } from "../../types";
-  // bundlesDraft is Tool bundles text that does not parse: the page holds it
-  // so its save state counts it, and the editor shows it until it parses.
   // savedSearch is the web search the gateway holds, apart from the draft.
-  interface Props { refusals?: Partial<Record<RefusedField, string>>; settings: SettingsResponse; savedSearch?: SettingsResponse["tools"]["search"]; bundlesDraft?: string | null; onNavigate?: (path: string) => void; }
-  let { refusals = {}, settings = $bindable(), savedSearch = null, bundlesDraft = $bindable(null), onNavigate }: Props = $props();
-  const BUNDLES_SHAPE_MESSAGE = "Tool bundles must be a JSON object of string arrays.";
+  // choices is what the installation offers for the settings that name one
+  // of its own things, and null until that has been read.
+  interface Props { refusals?: Partial<Record<RefusedField, string>>; settings: SettingsResponse; savedSearch?: SettingsResponse["tools"]["search"]; choices?: SettingsChoicesResponse | null; onNavigate?: (path: string) => void; }
+  let { refusals = {}, settings = $bindable(), savedSearch = null, choices = null, onNavigate }: Props = $props();
   const id = $props.id();
-  const bundlesError = $derived(bundlesDraft == null ? null : describeBundlesError(bundlesDraft));
   function changed(): void { settings = { ...settings }; }
 
   // An address an agent set, still saved as the agent left it.
@@ -42,48 +43,21 @@
     { timer: settings.hitl.site, name: "an unfamiliar site" },
     { timer: settings.hitl.unsandboxed, name: "running without the sandbox" },
   ].filter(({ timer }) => timer?.timeout != null).map(({ name }) => name));
-  function lines(values: string[]): string { return values.join("\n"); }
-  function parseLines(value: string): string[] { return value.split("\n").map((line) => line.trim()).filter(Boolean); }
-  function parseBundles(value: string): Record<string, string[]> {
-    const parsed = JSON.parse(value) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(BUNDLES_SHAPE_MESSAGE);
-    const bundles: Record<string, string[]> = {};
-    for (const [name, tools] of Object.entries(parsed)) { if (!Array.isArray(tools) || tools.some((tool) => typeof tool !== "string")) throw new Error(BUNDLES_SHAPE_MESSAGE); bundles[name] = tools; }
-    // The declaration refuses a blank bundle name or entry and with it the
-    // whole save, so the editor holds such a draft.
-    if (Object.keys(bundles).some((name) => !name.trim())) throw new Error("Tool bundle names must not be empty.");
-    if (Object.values(bundles).some((tools) => tools.some((tool) => !tool.trim()))) throw new Error("Tool bundle entries must not be empty.");
-    return bundles;
-  }
-  // A bundles draft reaches the settings only once it parses; until then the
-  // editor keeps it and says where it fails.
-  function updateBundles(value: string): void {
-    try {
-      settings.tools.bundles = parseBundles(value); bundlesDraft = null; changed();
-    } catch {
-      bundlesDraft = value;
-    }
-  }
-  function describeBundlesError(value: string): string | null {
-    try {
-      parseBundles(value);
-      return null;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "";
-      const location = message.match(/line (\d+) column (\d+)/);
-      const position = message.match(/position (\d+)/);
-      let suffix = "";
-      if (location) {
-        suffix = ` at line ${location[1]}, column ${location[2]}`;
-      } else if (position || !value.trim()) {
-        const prefix = value.slice(0, position ? Number(position[1]) : value.length);
-        const lines = prefix.split("\n");
-        suffix = ` at line ${lines.length}, column ${lines.at(-1)!.length + 1}`;
-      }
-      return error instanceof SyntaxError
-        ? `Tool bundles: invalid JSON${suffix}. Use an object mapping bundle names to arrays of tool names.`
-        : `Tool bundles: ${message || "Use an object mapping bundle names to arrays of tool names."}`;
-    }
+  const tools = $derived(choicesOf(choices, "tool"));
+  // What the allow list can hold beside a tool: everything, or a bundle.
+  const allowChoices = $derived<SettingsChoice[]>([
+    { value: "*", description: "Every tool, but the few that are offered only where named.", group: "Everything" },
+    ...Object.entries(settings.tools.bundles).sort(([a], [b]) => a.localeCompare(b)).map(([name, held]) => ({
+      value: name,
+      description: held.length > 0 ? `Stands for ${held.join(", ")}.` : "Stands for no tool yet.",
+      group: "Bundles",
+    })),
+    ...tools,
+  ]);
+  // A deny entry that is no tool's name is a pattern where it holds one of
+  // the characters a pattern is written with.
+  function denyPattern(entry: string): string | null {
+    return /[*?[]/.test(entry) ? "A pattern: every tool whose name it matches is withheld." : null;
   }
 </script>
 
@@ -122,23 +96,39 @@
     <a href="/settings/security" onclick={(event) => { if (!onNavigate || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); onNavigate("/settings/security"); }}>Security</a>.
   </p>
   <div class="setting">
-    <div class="setting-text"><label for={`${id}-allow`}>{settingsLabels["tools.allow"]}</label><small>One tool or bundle name to a line. A * offers every tool but the few that change what Swage allows or act in your place, such as settings and channel. An agent gets one of those only where it is named here and, if the agent lists its own tools, there too.</small></div>
-    <div class="setting-control"><textarea class="input mono" rows="4" id={`${id}-allow`} value={lines(settings.tools.allow)} oninput={(event)=>{settings.tools.allow=parseLines(event.currentTarget.value);changed();}}></textarea></div>
+    <div class="setting-text"><label for={`${id}-allow`}>{settingsLabels["tools.allow"]}</label><small id={`${id}-allow-hint`}>The tools and bundles agents are offered. A * offers every tool but the few that change what Swage allows or act in your place, such as settings and channel. An agent gets one of those only where it is named here and, if the agent lists its own tools, there too.</small></div>
+    <div class="setting-control">
+      <ChoiceList id={`${id}-allow`} label={settingsLabels["tools.allow"]} values={settings.tools.allow} choices={allowChoices} known={choices !== null}
+        allowOther emptyWords="Agents are offered no tool." addWords="Find a tool or bundle to offer…" describedBy={`${id}-allow-hint`}
+        onchange={(values) => { settings.tools.allow = values; changed(); }} />
+    </div>
   </div>
   <div class="setting">
-    <div class="setting-text"><label for={`${id}-deny`}>{settingsLabels["tools.deny"]}</label><small>One tool name or pattern to a line. A tool named here is never offered, whatever is allowed above.</small></div>
-    <div class="setting-control"><textarea class="input mono" rows="4" id={`${id}-deny`} value={lines(settings.tools.deny)} oninput={(event)=>{settings.tools.deny=parseLines(event.currentTarget.value);changed();}}></textarea></div>
+    <div class="setting-text"><label for={`${id}-deny`}>{settingsLabels["tools.deny"]}</label><small id={`${id}-deny-hint`}>A tool listed here is never offered, whatever is allowed above. A pattern, such as browser_*, withholds every tool whose name it matches.</small></div>
+    <div class="setting-control">
+      <ChoiceList id={`${id}-deny`} label={settingsLabels["tools.deny"]} values={settings.tools.deny} choices={tools} known={choices !== null}
+        allowOther describeOther={denyPattern} emptyWords="No tool is withheld." addWords="Find a tool to withhold, or type a pattern…" describedBy={`${id}-deny-hint`}
+        onchange={(values) => { settings.tools.deny = values; changed(); }} />
+    </div>
   </div>
   <div class="setting">
-    <div class="setting-text"><label for={`${id}-bundles`}>{settingsLabels["tools.bundles"]}</label><small>Named sets of tools, written as JSON: each name with the list of tools it stands for.</small></div>
-    <div class="setting-control stack"><textarea class="input mono code" rows="7" id={`${id}-bundles`} value={bundlesDraft ?? JSON.stringify(settings.tools.bundles,null,2)} spellcheck="false" aria-label={settingsLabels["tools.bundles"]} aria-invalid={bundlesError ? "true" : undefined} aria-describedby={bundlesError ? "tool-bundles-error" : undefined} oninput={(event)=>updateBundles(event.currentTarget.value)}></textarea>{#if bundlesError}<small class="setting-error" id="tool-bundles-error" role="alert">{bundlesError}</small>{/if}</div>
+    <div class="setting-text"><span id={`${id}-bundles-label`}>{settingsLabels["tools.bundles"]}</span><small>Named sets of tools. A bundle's name in the rules above stands for every tool in it.</small></div>
+    <div class="setting-control">
+      <ToolBundles id={`${id}-bundles`} labelledBy={`${id}-bundles-label`} bundles={settings.tools.bundles} {tools} known={choices !== null}
+        onchange={(bundles, renamed) => {
+          settings.tools.bundles = bundles;
+          // A renamed bundle is still what the allow rules named.
+          if (renamed) settings.tools.allow = settings.tools.allow.map((entry) => entry === renamed.from ? renamed.to : entry);
+          changed();
+        }} />
+    </div>
   </div>
   <RuntimeSettingsFields panel="automation" sections={["tools"]} bind:settings {refusals} />
 </section>
 
 <section class="settings-group">
   <h2>Questions an agent asks you</h2>
-  <RuntimeSettingsFields panel="automation" sections={["hitl", "judge"]} bind:settings {refusals} fieldNote={kindTimersNote} />
+  <RuntimeSettingsFields panel="automation" sections={["hitl", "judge"]} bind:settings {refusals} {choices} fieldNote={kindTimersNote} />
 </section>
 
 <section class="settings-group">
@@ -148,17 +138,13 @@
 
 <section class="settings-group">
   <h2>What a turn is given</h2>
-  <RuntimeSettingsFields panel="automation" sections={["context", "attachments"]} bind:settings {refusals} />
+  <RuntimeSettingsFields panel="automation" sections={["context", "attachments"]} bind:settings {refusals} {choices} />
 </section>
 
 <style>
   .input {
     width: 100%;
     max-width: 30rem;
-  }
-
-  textarea.input {
-    resize: vertical;
   }
 
   .under {

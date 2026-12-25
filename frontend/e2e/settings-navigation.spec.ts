@@ -131,12 +131,16 @@ for (const journey of saveJourneys) {
       await tools.click();
     }
     await openTools();
-    const judge = page.getByRole("textbox", { name: "Judge model", exact: true });
+    // The field finds a model among the ones offered; a name no listing
+    // holds is taken as typed once Enter says it is finished.
+    const judge = page.getByRole("combobox", { name: "Judge model", exact: true });
     await judge.fill(firstModel);
+    await judge.press("Enter");
     try {
       await firstReached.promise;
       await expect(page.getByRole("status").filter({ hasText: /^Saving…$/ })).toBeVisible();
       await judge.fill(latestModel);
+      await judge.press("Enter");
       if (journey.departure === "leave") {
         await places.getByRole("button", { name: "Sessions", exact: true }).click();
         await expect(page).toHaveURL("/");
@@ -264,5 +268,60 @@ test("keeps a number typed into a Settings field when the page is left from insi
     await field.fill(before);
     await field.blur();
     await expect(saveState).toHaveText("All changes saved");
+  }
+});
+
+test("finds a tool by what it does, withholds it, and keeps a typed pattern beside it", async ({ page }, testInfo) => {
+  await page.goto("/settings/tools");
+  const withheld = page.getByRole("group", { name: "Tool deny rules", exact: true });
+  const finder = page.getByRole("combobox", { name: "Add to Tool deny rules", exact: true });
+  const entries = withheld.getByRole("listitem");
+  const offered = page.getByRole("listbox", { name: "Add to Tool deny rules", exact: true }).getByRole("option");
+  function savedWithholding(expected: string[]) {
+    return page.waitForResponse((response) => {
+      const request = response.request();
+      if (!response.ok() || new URL(response.url()).pathname !== "/api/settings" || request.method() !== "PUT") return false;
+      const deny = (request.postDataJSON() as SaveSettingsRequest).tools?.deny ?? [];
+      return deny.length === expected.length && expected.every((name) => deny.includes(name));
+    });
+  }
+  await expect(withheld).toContainText("No tool is withheld.");
+
+  try {
+    // Someone who has never seen the tool's name looks for what it does.
+    await finder.fill("non-interactive command");
+    const found = offered.first();
+    await expect(found.locator("strong")).toHaveText("shell");
+    await expect(found).toContainText("Run a non-interactive command");
+    await expect(page.getByRole("listbox", { name: "Add to Tool deny rules", exact: true })).toBeInViewport();
+    await page.screenshot({ path: testInfo.outputPath("finding-a-tool.png") });
+    let saved = savedWithholding(["shell"]);
+    await finder.press("Enter");
+    await saved;
+    await expect(entries).toHaveCount(1);
+    await expect(entries.first()).toContainText("Run a non-interactive command");
+
+    // A pattern is no tool's name, and is added as typed.
+    await finder.fill("browser_*");
+    await expect(offered).toHaveText(/^Add “browser_\*”/);
+    saved = savedWithholding(["shell", "browser_*"]);
+    await finder.press("Enter");
+    await saved;
+
+    await page.reload();
+    await expect(entries).toHaveCount(2);
+    await expect(entries.nth(0)).toContainText("Run a non-interactive command");
+    await expect(entries.nth(1)).toContainText("A pattern: every tool whose name it matches is withheld.");
+    await page.screenshot({ path: testInfo.outputPath("tools-withheld.png"), fullPage: true });
+    const persisted = await page.request.get("/api/settings");
+    expect(((await persisted.json()) as SettingsResponse).tools.deny).toEqual(["shell", "browser_*"]);
+  } finally {
+    // The journeys share one gateway: leave it withholding nothing.
+    while (await entries.count() > 0) {
+      const remaining = await entries.count();
+      await entries.first().getByRole("button", { name: /^Remove / }).click();
+      await expect(entries).toHaveCount(remaining - 1);
+    }
+    await expect(page.getByRole("status").filter({ hasText: /^All changes saved$/ })).toBeVisible();
   }
 });

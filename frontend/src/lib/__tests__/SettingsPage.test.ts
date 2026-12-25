@@ -55,6 +55,7 @@ vi.mock("../api/settings", () => ({
   fetchProviderSignIn: vi.fn(async () => ({ status: "signed_out", account: null })),
   startProviderSignIn: vi.fn(),
   fetchSettings: vi.fn(),
+  fetchSettingsChoices: vi.fn(),
   fetchProviderWrappers: vi.fn(async () => ({ file: "", saved: [], restart_required: false, offered: [] })),
   saveProviderWrappers: vi.fn(),
   restartGateway: vi.fn(),
@@ -149,11 +150,36 @@ function choose(select: HTMLSelectElement, value: string): void {
   select.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
-// Type a value into a field. A number field is then left, as by Tab, which
-// is when the page takes the number typed into it.
+// Type a value into a field. A number field, or one that finds a choice, is
+// then left, as by Tab, which is when the page takes what was typed into it.
 function type(input: HTMLInputElement, value: string): void {
   keyIn(input, value);
-  if (input.type === "number") input.dispatchEvent(new Event("change", { bubbles: true }));
+  if (input.type === "number" || input.role === "combobox") input.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+// The field that finds a choice for the setting named.
+function finder(label: string): HTMLInputElement {
+  const field = document.querySelector<HTMLInputElement>(`input[role="combobox"][aria-label="${label}"]`);
+  if (!field) throw new Error(`No field finds a choice for ${label}\n${document.body.textContent ?? ""}`);
+  return field;
+}
+
+// Type into a field that finds a choice and take what its list marks: the
+// best match, or what was typed where nothing offered matches.
+function pick(label: string, typed: string): void {
+  const field = finder(label);
+  keyIn(field, typed);
+  flushSync();
+  field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  flushSync();
+}
+
+// Start a tool bundle under the name given.
+function addBundle(name: string): void {
+  keyIn(document.querySelector<HTMLInputElement>('input[aria-label="Name for a new bundle"]')!, name);
+  flushSync();
+  buttonNamed("Add bundle").click();
+  flushSync();
 }
 
 // Type into a field and stay in it.
@@ -180,11 +206,16 @@ function offerSwitch(key: string): HTMLButtonElement | null {
   return document.querySelector<HTMLButtonElement>(`button[role="switch"][aria-label="Offer ${key}"]`);
 }
 
-// One of the two buttons that switch a provider's models together, by its full name.
-function switchTogether(name: string): HTMLButtonElement {
+// A button by its full accessible name, where the words it shows are not the whole of it.
+function buttonLabelled(name: string): HTMLButtonElement {
   const button = document.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`);
   if (!button) throw new Error(`Button not found: ${name}\n${document.body.textContent ?? ""}`);
   return button;
+}
+
+// One of the two buttons that switch a provider's models together, by its full name.
+function switchTogether(name: string): HTMLButtonElement {
+  return buttonLabelled(name);
 }
 
 // What the page says of whether its changes are saved.
@@ -220,6 +251,7 @@ describe("SettingsPage", () => {
     vi.mocked(pluginsApi.readPluginListing).mockReset().mockResolvedValue(listing([]));
     vi.mocked(settingsApi.fetchProviderSecrets).mockReset().mockResolvedValue({ secrets: [], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(emptySettings());
+    vi.mocked(settingsApi.fetchSettingsChoices).mockReset().mockResolvedValue({ catalogues: [] });
     vi.mocked(settingsApi.saveSettings).mockImplementation(async (payload: SettingsPayload) => {
       // As the gateway does, keep each section the save does not name.
       const held = [settingsApi.fetchSettings, settingsApi.saveSettings]
@@ -297,9 +329,7 @@ describe("SettingsPage", () => {
         } else if (tab === "tools") {
           type(document.querySelector<HTMLInputElement>('input[aria-label="Approval timeout"]')!, "301");
         } else if (tab === "voice") {
-          const input = document.querySelector<HTMLInputElement>('input[aria-label="Transcription model"]')!;
-          input.value = "transcribe";
-          input.dispatchEvent(new Event("input", { bubbles: true }));
+          type(document.querySelector<HTMLInputElement>('input[aria-label="Transcription model"]')!, "transcribe");
         }
       });
       if (tab === "providers") flushSync(() => buttonNamed("Add model").click());
@@ -1957,9 +1987,8 @@ describe("SettingsPage", () => {
       overrides: { sandbox_enabled: true, require_approval: ["shell"] }, relaxed: [] };
     vi.mocked(settingsApi.saveInstallSecuritySettings).mockResolvedValue(newer);
     await settingsApi.saveInstallSecuritySettings(newer.overrides);
-    const editor = document.querySelector<HTMLTextAreaElement>('[aria-label="Tool bundles"]')!;
-    editor.value = '{"inspect":["file_read"]}';
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    addBundle("inspect");
+    pick("Add to Tools in inspect", "file_read");
     await waitForSaveCall();
     const body = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
     expect(body).not.toHaveProperty("sandbox");
@@ -2084,35 +2113,50 @@ describe("SettingsPage", () => {
     expect(settingsApi.saveInstallSecuritySettings).not.toHaveBeenCalled();
   });
 
-  it("distinguishes Tool bundles parse errors from shape errors beside the editor", async () => {
-    component = mount(SettingsPage, {
-      target: document.body,
-      props: { tab: "tools", topicId: null },
-    });
+  it("builds a tool bundle from a name and the tools picked for it, and offers it to the allow rules", async () => {
+    vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue({ catalogues: [{ catalogue: "tool", choices: [
+      { value: "file_read", description: "Read a text file.", group: "Built in" },
+      { value: "url_fetch", description: "Fetch a web address.", group: "Built in" },
+    ] }] });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
     await flushUi();
-    const editor = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Tool bundles"]')!;
-    expect(editor.labels?.[0]?.textContent).toBe("Tool bundles");
-    editor.value = '{"reading":["file_read"]}';
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(document.body.textContent).toContain("There are no bundles.");
+    addBundle("reading");
+    // Found by what it does, by someone who does not know its name.
+    pick("Add to Tools in reading", "web address");
+    pick("Add to Tools in reading", "file_read");
     await waitForSaveCall();
     await flushUi();
-    vi.mocked(settingsApi.saveSettings).mockClear();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.bundles).toEqual({ reading: ["url_fetch", "file_read"] });
+    const bundle = document.querySelector('[role="group"][aria-label="Tools in reading"]')!;
+    expect(bundle.textContent).toContain("Fetch a web address.");
 
-    editor.value = "{";
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    // A second bundle of the same name is refused beside the field, and nothing is lost.
+    addBundle("reading");
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe("There is already a bundle called reading.");
+
+    // The bundle is offered to the allow rules, with what it stands for.
+    const allow = finder("Add to Tool allow rules");
+    keyIn(allow, "reading");
+    flushSync();
+    const offered = document.getElementById(allow.getAttribute("aria-activedescendant")!)!;
+    expect(offered.textContent).toContain("Stands for url_fetch, file_read.");
+  });
+
+  it("keeps a renamed bundle in the allow rules under its new name", async () => {
+    const settings = emptySettings();
+    settings.tools.allow = ["reading", "shell"];
+    settings.tools.bundles = { reading: ["file_read"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
     await flushUi();
-    expect(fieldError(editor)?.textContent ?? "").toContain("Tool bundles: invalid JSON at line 1, column 2");
-    expect(editor.getAttribute("aria-invalid")).toBe("true");
-    expect(editor.getAttribute("aria-describedby")).toBe(fieldError(editor)?.id);
-    for (const invalidShape of ['{"a":1}', "null"]) {
-      editor.value = invalidShape;
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
-      await flushUi();
-      expect(fieldError(editor)?.textContent ?? "").toBe("Tool bundles: Tool bundles must be a JSON object of string arrays.");
-      expect(editor.getAttribute("aria-invalid")).toBe("true");
-    }
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    const name = document.querySelector<HTMLInputElement>('input[aria-label="Name of the bundle reading"]')!;
+    name.value = "looking";
+    name.dispatchEvent(new Event("change", { bubbles: true }));
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
+    expect(sent.tools?.bundles).toEqual({ looking: ["file_read"] });
+    expect(sent.tools?.allow).toEqual(["looking", "shell"]);
   });
 
   it("sends a refused Automation value as saved so a save from another tab goes through", async () => {
@@ -2146,23 +2190,28 @@ describe("SettingsPage", () => {
     expect(document.querySelector(".notice.error")).toBeNull();
   });
 
-  it("saves other Automation edits while the Tool bundles editor holds an invalid draft", async () => {
+  it("withholds a tool found in the list and every tool a typed pattern matches, and says what each entry is", async () => {
+    vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue({ catalogues: [{ catalogue: "tool", choices: [
+      { value: "shell", description: "Run a command.", group: "Built in" },
+      { value: "browser_act", description: "Act on a page.", group: "Built in" },
+    ] }] });
+    const settings = emptySettings();
+    settings.tools.deny = ["gone_tool"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
     await flushUi();
-    const editor = document.querySelector<HTMLTextAreaElement>('[aria-label="Tool bundles"]')!;
-    editor.value = "{";
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
-    await flushUi();
-    expect(editor.getAttribute("aria-invalid")).toBe("true");
-    const deny = document.querySelector<HTMLTextAreaElement>('textarea[id$="-deny"]')!;
-    deny.value = "shell";
-    deny.dispatchEvent(new Event("input", { bubbles: true }));
+    const rules = () => document.querySelector('[role="group"][aria-label="Tool deny rules"]')!;
+    // An entry saved earlier that the installation no longer has says so, and can be taken off.
+    expect(rules().textContent).toContain("Not among what is offered here now.");
+    pick("Add to Tool deny rules", "run a command");
+    pick("Add to Tool deny rules", "browser_*");
+    buttonLabelled("Remove gone_tool from Tool deny rules").click();
     await waitForSaveCall();
     await flushUi();
-    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
-    expect(sent.tools?.deny).toEqual(["shell"]);
-    expect(sent.tools?.bundles).toEqual(emptySettings().tools.bundles);
-    expect(editor.value).toBe("{");
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.deny).toEqual(["shell", "browser_*"]);
+    expect(rules().textContent).toContain("Run a command.");
+    expect(rules().textContent).toContain("A pattern: every tool whose name it matches is withheld.");
+    expect(rules().textContent).not.toContain("Not among what is offered here now.");
   });
 
   it("sends an edit typed during a slow save once that save lands", async () => {
@@ -2782,9 +2831,8 @@ describe("SettingsPage", () => {
   it("refuses an image scheme beside its field and still saves another field", async () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
     await flushUi();
-    const schemes = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Accepted image reference schemes"]')!;
-    schemes.value = "https:\ndata";
-    schemes.dispatchEvent(new Event("input", { bubbles: true }));
+    pick("Add to Accepted image reference schemes", "https:");
+    const schemes = finder("Add to Accepted image reference schemes");
     const idle = document.querySelector<HTMLInputElement>('input[aria-label="Curate memory after idle minutes"]')!;
     type(idle, "27");
     await waitForSaveCall();
@@ -2793,18 +2841,6 @@ describe("SettingsPage", () => {
     expect(payload).not.toHaveProperty("attachments");
     expect(fieldError(schemes)?.textContent)
       .toContain("Image reference schemes cannot include “https:”");
-  });
-
-  it("holds a Tool bundles draft the gateway would refuse for a blank entry", async () => {
-    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
-    await flushUi();
-    const editor = document.querySelector<HTMLTextAreaElement>('[aria-label="Tool bundles"]')!;
-    editor.value = '{"example":[""]}';
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 850));
-    await flushUi();
-    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
-    expect(fieldError(editor)?.textContent).toContain("Tool bundle entries must not be empty.");
   });
 
   it("edits a generation preset's metadata as JSON and holds text that does not parse", async () => {
@@ -3062,8 +3098,7 @@ describe("SettingsPage", () => {
     const delay = document.querySelector<HTMLInputElement>('input[aria-label="Archive sessions after days"]')!;
     type(delay, "5000");
     const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
-    judge.value = "haiku";
-    judge.dispatchEvent(new Event("input", { bubbles: true }));
+    type(judge, "haiku");
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.judge).toEqual({ model: "haiku" });
@@ -3202,8 +3237,7 @@ describe("SettingsPage", () => {
     await flushUi();
     expect(saveState()).toBe("All changes saved");
     const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
-    judge.value = "haiku";
-    judge.dispatchEvent(new Event("input", { bubbles: true }));
+    type(judge, "haiku");
     await waitForSaveCall();
     await flushUi();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
@@ -3219,39 +3253,81 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
     await flushUi();
     const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
-    judge.value = "haiku";
-    judge.dispatchEvent(new Event("input", { bubbles: true }));
+    type(judge, "haiku");
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.models["proxy:MixedCase-Model"].generation_preset).toBe("missing-preset");
   });
 
-  it("says Changes not saved while Tool bundles holds text that does not parse, across pages", async () => {
+  it("counts text typed for a choice as not saved, and takes it when the page is left", async () => {
     const tab = writable<"tools" | "generation">("tools");
     const currentTab = fromStore(tab);
     component = mount(SettingsPage, { target: document.body, props: { get tab() { return currentTab.current; } } });
     await flushUi();
-    const editor = document.querySelector<HTMLTextAreaElement>('[aria-label="Tool bundles"]')!;
-    editor.value = "{";
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    keyIn(finder("Judge model"), "haiku");
     await flushUi();
+    // Nothing is taken, and so nothing saved, while the person is still typing.
     expect(saveState()).toBe("Changes not saved yet");
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
 
     tab.set("generation");
-    await flushUi();
-    tab.set("tools");
-    await flushUi();
-    const reopened = document.querySelector<HTMLTextAreaElement>('[aria-label="Tool bundles"]')!;
-    expect(reopened.value).toBe("{");
-    expect(document.querySelector("#tool-bundles-error")?.textContent).toContain("Tool bundles: invalid JSON");
-    expect(saveState()).toBe("Changes not saved yet");
-
-    reopened.value = '{"reading":["file_read"]}';
-    reopened.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForSaveCall();
     await flushUi();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tools?.bundles).toEqual({ reading: ["file_read"] });
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].judge).toEqual({ model: "haiku" });
     expect(saveState()).toBe("All changes saved");
+  });
+
+  it("reads what the installation offers, and reads it again once a change is saved", async () => {
+    const offer = (models: string[]) => ({ catalogues: [{
+      catalogue: "offered_model" as const,
+      choices: models.map((value) => ({ value, description: `${value} on local`, group: "local" })),
+    }] });
+    vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue(offer(["local/first"]));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    expect(settingsApi.fetchSettingsChoices).toHaveBeenCalledTimes(1);
+    const judge = finder("Judge model");
+    const offered = () => {
+      judge.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+      flushSync();
+      const names = [...document.querySelectorAll('[role="option"] strong')].map((name) => name.textContent);
+      judge.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      flushSync();
+      return names;
+    };
+    expect(offered()).toEqual(["local/first"]);
+
+    // What a save changes can change what is offered, so the offer is read again after it.
+    vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue(offer(["local/first", "local/second"]));
+    pick("Judge model", "first");
+    await waitForSaveCall();
+    await flushUi();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].judge).toEqual({ model: "local/first" });
+    expect(settingsApi.fetchSettingsChoices).toHaveBeenCalledTimes(2);
+    expect(offered()).toEqual(["local/first", "local/second"]);
+    expect(descriptionOf(judge)).toContain("local/first on local");
+  });
+
+  it("says when what the installation offers could not be read, still takes a typed name, and reads it when asked", async () => {
+    vi.mocked(settingsApi.fetchSettingsChoices).mockRejectedValue(new Error("The gateway is restarting."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    const notice = () => [...document.querySelectorAll(".notice.warning")].find((note) => note.textContent?.includes("could not be read"));
+    expect(notice()?.textContent).toContain("list nothing. A name can still be typed. The gateway is restarting.");
+
+    type(finder("Judge model"), "local/typed");
+    await waitForSaveCall();
+    await flushUi();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].judge).toEqual({ model: "local/typed" });
+    // Nothing is said against a name while the offer it would be checked against is unread.
+    expect(document.body.textContent).not.toContain("not among what is offered");
+
+    vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue({ catalogues: [{ catalogue: "offered_model", choices: [{ value: "local/first" }] }] });
+    notice()!.querySelector("button")!.click();
+    await flushUi();
+    expect(notice()).toBeUndefined();
+    expect(document.body.textContent).toContain("“local/typed” is not among what is offered here now.");
   });
 
   it.each(["0", "1.5"])("keeps the last saved values for approval timeout %s and invalid context controls", async (approvalTimeout) => {
@@ -3271,16 +3347,17 @@ describe("SettingsPage", () => {
     const said = Array.from(document.querySelectorAll('[role="alert"]')).map((alert) => alert.textContent);
     expect(said).toEqual([
       "Approval timeout must be a whole number of seconds, at least 1.",
-      "Context assembly needs a value.",
       "Context token budget must be a whole number of at least 1.",
       "Context assembly timeout must be a whole number of seconds, at least 1.",
     ]);
-    for (const input of [approval, assembly, timeout, budget]) expect(input.getAttribute("aria-invalid")).toBe("true");
+    for (const input of [approval, timeout, budget]) expect(input.getAttribute("aria-invalid")).toBe("true");
+    // A setting that must name something goes back to what it held when its field is emptied.
+    expect(assembly.value).toBe("default");
+    expect(assembly.getAttribute("aria-invalid")).toBeNull();
     expect(saveState()).toBe("Changes not saved yet");
 
     const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
-    judge.value = "haiku";
-    judge.dispatchEvent(new Event("input", { bubbles: true }));
+    type(judge, "haiku");
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.judge?.model).toBe("haiku");
@@ -3303,10 +3380,11 @@ describe("SettingsPage", () => {
   it("autosaves edited image reference schemes from Automation", async () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
     await flushUi();
-    const field = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Accepted image reference schemes"]');
-    expect(field?.value).toBe("https\ndata");
-    field!.value = "https\nhttp\ncustom+image";
-    field!.dispatchEvent(new Event("input", { bubbles: true }));
+    const schemes = document.querySelector('[role="group"][aria-label="Accepted image reference schemes"]')!;
+    expect([...schemes.querySelectorAll("li .name")].map((entry) => entry.textContent)).toEqual(["https", "data"]);
+    buttonLabelled("Remove data from Accepted image reference schemes").click();
+    pick("Add to Accepted image reference schemes", "http");
+    pick("Add to Accepted image reference schemes", "custom+image");
     await waitForSaveCall();
     expect(settingsApi.saveSettings).toHaveBeenCalledWith(expect.objectContaining({ attachments: { accepted_schemes: ["https", "http", "custom+image"] } }));
   });
@@ -3316,8 +3394,7 @@ describe("SettingsPage", () => {
     await flushUi();
     const field = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]');
     if (!field) throw new Error("Judge model input was not rendered");
-    field.value = "haiku";
-    field.dispatchEvent(new Event("input", { bubbles: true }));
+    type(field, "haiku");
     await waitForSaveCall();
     expect(settingsApi.saveSettings).toHaveBeenCalledWith(expect.objectContaining({ judge: { model: "haiku" } }));
   });
@@ -3455,8 +3532,7 @@ describe("SettingsPage", () => {
     const transcription = document.querySelector<HTMLInputElement>(
       'input[aria-label="Transcription model"]',
     )!;
-    transcription.value = "whisper-1";
-    transcription.dispatchEvent(new Event("input", { bubbles: true }));
+    type(transcription, "whisper-1");
     await vi.advanceTimersByTimeAsync(700);
 
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
@@ -3495,10 +3571,8 @@ describe("SettingsPage", () => {
     const speech = document.querySelector<HTMLInputElement>('input[aria-label="Speech model"]');
     if (!transcription || !speech) throw new Error("Voice model inputs were not rendered");
     expect(transcription.value).toBe("");
-    transcription.value = " whisper-1 ";
-    transcription.dispatchEvent(new Event("input", { bubbles: true }));
-    speech.value = "tts-1";
-    speech.dispatchEvent(new Event("input", { bubbles: true }));
+    type(transcription, " whisper-1 ");
+    type(speech, "tts-1");
     await waitForSaveCall();
 
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
@@ -3518,8 +3592,7 @@ describe("SettingsPage", () => {
     const check = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.trim() === "Check speech model");
     expect(check, "Voice settings must offer a speech check").toBeDefined();
     const speechDraft = document.querySelector<HTMLInputElement>('input[aria-label="Speech model"]')!;
-    speechDraft.value = "bad-model";
-    speechDraft.dispatchEvent(new Event("input", { bubbles: true }));
+    type(speechDraft, "bad-model");
     // Leave a dirty draft so the pending autosave must yield to the check's save.
     const saved = { ...initial, voice: { ...initial.voice, speech_model: "bad-model" } };
     check!.click();
@@ -3540,8 +3613,7 @@ describe("SettingsPage", () => {
     expect(check!.parentElement?.querySelector('[role="status"]')?.textContent).toBe("The speech model bad-model answered.");
     expect(document.querySelector('[role="alert"]')).toBeNull();
     const speech = document.querySelector<HTMLInputElement>('input[aria-label="Speech model"]')!;
-    speech.value = "other-model";
-    speech.dispatchEvent(new Event("input", { bubbles: true }));
+    type(speech, "other-model");
     await flushUi();
     expect(document.body.textContent).not.toContain("bad-model answered");
   });
