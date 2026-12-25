@@ -85,7 +85,7 @@
               {/if}
               <button
                 type="button" class="btn small" aria-label={`Revoke ${problem.name}`} disabled={busy}
-                onclick={() => change(() => generated.revokeSecret(problem.secret_id), `${problem.name} is revoked. Nothing can use it.`, "Failed to revoke the secret.")}
+                onclick={() => change(() => generated.revokeSecret(problem.secret_id), `${problem.name} is revoked. If it is your Telegram bot token, restart Swage to stop the bot using it.`, "Failed to revoke the secret.")}
               >Revoke</button>
             </div>
             {#if replacing === problem.secret_id}

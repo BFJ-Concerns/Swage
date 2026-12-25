@@ -1223,7 +1223,7 @@ pub struct SecretProblem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SecretProblemKind {
-    /// Its value cannot be read, so nothing can use it.
+    /// Its value cannot be read, so what needs it may not work.
     Unreadable,
     /// Its value is so short that it is left as it is wherever it appears.
     TooShortToHide,

@@ -9442,7 +9442,7 @@
       "oneOf": [
         {
           "const": "unreadable",
-          "description": "Its value cannot be read, so nothing can use it.",
+          "description": "Its value cannot be read, so what needs it may not work.",
           "type": "string"
         },
         {

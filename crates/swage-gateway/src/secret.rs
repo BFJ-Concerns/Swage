@@ -931,14 +931,14 @@ fn unreadable_detail(record: &SecretRecord) -> String {
     let from = record.external_reference.as_deref().unwrap_or_default();
     match record.backend_kind.as_str() {
         ENV_BACKEND => format!(
-            "Swage cannot read it, so nothing that uses it works: the environment variable \
+            "Swage cannot read it, so what uses it may not work: the environment variable \
              {from} is not set where Swage runs. Set it and restart Swage."
         ),
         FILE_BACKEND => format!(
-            "Swage cannot read it, so nothing that uses it works: the file {from} is missing, \
+            "Swage cannot read it, so what uses it may not work: the file {from} is missing, \
              cannot be opened, or does not hold the value where this secret looks for it."
         ),
-        _ => "Swage cannot read it, so nothing that uses it works: it was stored under another \
+        _ => "Swage cannot read it, so what uses it may not work: it was stored under another \
               encryption key, or what was stored is damaged. Give it its value again, or put the \
               earlier key back and restart Swage."
             .into(),
