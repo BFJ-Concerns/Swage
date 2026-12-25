@@ -1043,7 +1043,8 @@ takes out before the tool sees the call; `TurnAccess::obtain` takes each thing,
 asks for it, or refuses the call with none of it run. What a turn takes ends
 with the turn. A refusal is a `ResourceRefusal` in the field `refused`, whether
 it is a call's error or part of the result of a command that was stopped
-(`TurnAccess::explain`).
+(`TurnAccess::explain`). Beside it, `about_refused` says in words what the agent
+does next (`swage_tool::run_access::about_refused`).
 
 | Kind | How it is named | What opens it |
 |---|---|---|

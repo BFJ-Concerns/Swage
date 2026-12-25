@@ -41,7 +41,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::question::{
@@ -53,7 +53,9 @@ use swage_protocol::client::resource::{
 use swage_storage::{Decision, ResourceDecision};
 use swage_tool::context::ToolContext;
 use swage_tool::question::{QuestionError, ToolQuestion};
-use swage_tool::run_access::{NEEDS, REFUSED, RunAccess, names_needs};
+use swage_tool::run_access::{
+    ABOUT_REFUSED, NEEDS, REFUSED, RunAccess, about_refused, names_needs,
+};
 use swage_tool::tool::Tool;
 
 use super::dispatcher::{
@@ -643,9 +645,9 @@ impl TurnAccess {
             .map(|(resource, standing)| lacked(resource, *standing, None))
             .collect();
         let refusal = refusal(call.tool, lacks, &access);
-        if let (Some(result), Ok(refusal)) = (result.as_object_mut(), serde_json::to_value(refusal))
-        {
-            result.insert(REFUSED.into(), refusal);
+        if let Some(result) = result.as_object_mut() {
+            result.insert(ABOUT_REFUSED.into(), about_refused(&refusal, true).into());
+            result.insert(REFUSED.into(), json!(refusal));
         }
     }
 

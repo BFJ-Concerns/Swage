@@ -100,10 +100,11 @@ async fn turn_with(
         return None;
     }
     // The second is where no policy opens it as the person's temporary
-    // directory or a shared cache, which the build may be in.
+    // directory or a shared cache, which the build may be in. A socket's path
+    // has to be short, so it is no deeper in the checkout than it needs to be.
     let directories = [
         tempfile::tempdir().unwrap(),
-        tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap(),
+        tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).unwrap(),
     ];
     let data_root = directories[0].path().join("swage-home");
     let own = directories[0].path().join("own");
@@ -233,7 +234,10 @@ impl Turn {
     /// The refusal of a call that did not run, as the model reads it.
     fn refusal(error: ToolError) -> Value {
         let text = swage_agent::agent::format_tool_error_for_model(&error);
-        serde_json::from_str::<Value>(&text).unwrap()[REFUSED].take()
+        let mut read: Value = serde_json::from_str(&text).unwrap();
+        let words = read[ABOUT_REFUSED].as_str().unwrap();
+        assert!(words.starts_with("Swage did not run this call"), "{text}");
+        read[REFUSED].take()
     }
 
     /// What the record says was decided, in order.
@@ -273,6 +277,8 @@ async fn a_command_has_the_folder_it_names_with_nobody_asked() {
             "name_in": "needs",
         })
     );
+    let words = result[ABOUT_REFUSED].as_str().unwrap();
+    assert!(words.starts_with("Swage kept this command from"), "{words}");
     let decided = turn.decided().await;
     assert_eq!(decided.len(), 1, "{decided:?}");
     assert_eq!(decided[0]["resource"], json!(name));

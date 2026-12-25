@@ -3582,10 +3582,16 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
                 _ => format!("{refused} It gave no reason."),
             }
         }
-        // Data, whole, in the field a command's result carries the same
+        // Data, whole, in the fields a command's result carries the same
         // refusal in, so the model learns one form.
         ToolError::ResourceRefused { refusal, .. } => {
-            serde_json::json!({ swage_tool::run_access::REFUSED: refusal }).to_string()
+            use swage_tool::run_access::{ABOUT_REFUSED, REFUSED, about_refused};
+
+            serde_json::json!({
+                REFUSED: refusal,
+                ABOUT_REFUSED: about_refused(refusal, false),
+            })
+            .to_string()
         }
         ToolError::RequiresApproval { call } => format!(
             "Tool error: `{}` requires approval before it can run.",

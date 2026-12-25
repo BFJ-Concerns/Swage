@@ -3028,8 +3028,8 @@ use](agents-and-permissions.md#what-a-run-may-use)). `timeout_secs` overrides
 `[tools].shell_timeout_secs` (default 300) for one call, and is
 `tools.shell_timeout_secs` in Settings → Tools and `change_settings`. A
 command stopped at a folder, a local service or a site it did not name carries
-`refused` in its result. Python exposes `swage.shell(command, timeout_secs=None)`.
-Each call runs a fresh non-interactive `sh -c` in the working directory.
+`refused` in its result, and `about_refused` with what to do next. Python
+exposes `swage.shell(command, timeout_secs=None)`. Each call runs a fresh non-interactive `sh -c` in the working directory.
 
 `output` holds stdout followed by labelled stderr. On failure, check
 `diagnostic` and `working_directory`. A non-zero `exit_code` is a command
