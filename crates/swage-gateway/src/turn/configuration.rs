@@ -378,6 +378,23 @@ pub(crate) fn session_tool_output_directory(
         .unwrap_or_else(|| managed.join(session_id.to_string()))
 }
 
+/// The folders Swage made for one session alone, whether or not they are
+/// there: the one its agent works in while no folder is attached, and the
+/// one its tool output is saved in where that is another.
+pub(crate) fn session_own_folders(
+    config_root: &Path,
+    scope: &ScopeLocation,
+    session_id: Uuid,
+    session_metadata: Option<&serde_json::Value>,
+) -> Vec<PathBuf> {
+    let mut folders = vec![managed_scratch_workspace(config_root, scope, session_id)];
+    let output = session_tool_output_directory(config_root, scope, session_id, session_metadata);
+    if !folders.contains(&output) {
+        folders.push(output);
+    }
+    folders
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedToolRoot {
     pub(crate) path: PathBuf,

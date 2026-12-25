@@ -17,6 +17,8 @@ import { createStreamingStore, type StreamingStore } from "../stores/streaming";
 import type { ConversationBranch, Topic } from "../types";
 import { makeConversationDetail, makeConversationSummary } from "./fixtures/conversations";
 import { makeAgentDefinition } from "./fixtures/agent-definitions";
+import { makeSchedule } from "./fixtures/schedules";
+import { listSchedules } from "../api/operator";
 
 type MountedComponent = ReturnType<typeof mount>;
 type ChannelOptions = Partial<Omit<
@@ -32,7 +34,15 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   hostSandbox: async () => ({ sandbox_enabled: true, allow_degraded_execution: false }),
 }));
 
+// The delete question reads the schedules to name those that run in the
+// session; none does unless a test says so.
+vi.mock("../api/operator", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../api/operator")>(),
+  listSchedules: vi.fn(),
+}));
+
 beforeEach(() => {
+  vi.mocked(listSchedules).mockReset().mockResolvedValue({ schedules: [] });
   // The approval overlay measures its height via a Svelte dimension binding.
   vi.stubGlobal("ResizeObserver", class {
     observe() {}
@@ -498,17 +508,76 @@ describe("ConversationChannel session header controls", () => {
     };
 
     openConfirmation();
-    expect(document.body.textContent)
-      .toContain("Delete this session and everything in it? This cannot be undone.");
+    const question = document.querySelector(".menu-question")!;
+    // What a yes deletes, what it may leave, and what it never touches.
+    expect(question.textContent).toContain("Delete this session and its messages?");
+    expect(question.textContent).toContain("The folder Swage made for its agent’s files is deleted too, unless something else uses it.");
+    expect(question.textContent).toContain("Folders you attached are not touched.");
+    expect(question.textContent).toContain("This cannot be undone.");
+    // Nothing runs in it and no schedule does, so neither is spoken of.
+    expect(question.textContent).not.toContain("stopped");
+    expect(question.textContent).not.toContain("schedule");
     expect(deleteConversation).not.toHaveBeenCalled();
     flushSync(() => buttonWithText("Keep it")!.click());
     expect(deleteConversation).not.toHaveBeenCalled();
     expect(buttonWithText("Delete session")).toBeUndefined();
 
     openConfirmation();
+    await vi.waitFor(() => expect(buttonWithText("Delete session")!.disabled).toBe(false));
     flushSync(() => buttonWithText("Delete session")!.click());
     expect(deleteConversation).toHaveBeenCalledExactlyOnceWith(store.activeConversation!.id);
     await vi.waitFor(() => expect(actions.getAttribute("aria-expanded")).toBe("false"));
+  });
+
+  it("says in the delete question that work running in the session will be stopped", () => {
+    const streaming = createStreamingStore();
+    const store = makeConversationStore([], null);
+    streaming.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1" }, store.activeConversation!.id);
+    component = mountChannel(store, streaming);
+
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Delete session…")!.click());
+
+    expect(document.querySelector(".menu-question")!.textContent).toContain("The work running in it now will be stopped.");
+  });
+
+  it("names in the delete question the schedules that run in the session, and asks for no yes before it knows them", async () => {
+    const read = Promise.withResolvers<{ schedules: ReturnType<typeof makeSchedule>[] }>();
+    vi.mocked(listSchedules).mockReturnValue(read.promise);
+    const deleteConversation = vi.fn(async (_id: string) => {});
+    const store = { ...makeConversationStore([], null), deleteConversation };
+    const here = store.activeConversation!.id;
+    component = mountChannel(store);
+
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Delete session…")!.click());
+    expect(buttonWithText("Delete session")!.disabled).toBe(true);
+
+    read.resolve({ schedules: [
+      makeSchedule({ id: "here", message: "Read the **inbox** each morning", session: { policy: "continuation", session_id: here } }),
+      // A schedule that continues another session, and one that starts its own, stay.
+      makeSchedule({ id: "elsewhere", message: "Water the plants", session: { policy: "continuation", session_id: "another-session" } }),
+      makeSchedule({ id: "fresh", message: "Review the queue." }),
+    ] });
+    await vi.waitFor(() => expect(buttonWithText("Delete session")!.disabled).toBe(false));
+
+    const question = document.querySelector(".menu-question")!.textContent;
+    expect(question).toContain("The schedule “Read the inbox each morning” runs in this session and will be deleted with it.");
+    expect(question).not.toContain("Water the plants");
+    expect(question).not.toContain("Review the queue.");
+  });
+
+  it("still asks where the schedules could not be read", async () => {
+    vi.mocked(listSchedules).mockRejectedValue(new Error("the gateway did not answer"));
+    const deleteConversation = vi.fn(async (_id: string) => {});
+    component = mountChannel({ ...makeConversationStore([], null), deleteConversation });
+
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Delete session…")!.click());
+    await vi.waitFor(() => expect(buttonWithText("Delete session")!.disabled).toBe(false));
+    flushSync(() => buttonWithText("Delete session")!.click());
+
+    expect(deleteConversation).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -530,6 +599,7 @@ describe("ConversationChannel session header controls", () => {
     const actions = document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!;
     flushSync(() => actions.click());
     flushSync(() => buttonWithText("Delete session…")!.click());
+    await vi.waitFor(() => expect(buttonWithText("Delete session")!.disabled).toBe(false));
     flushSync(() => buttonWithText("Delete session")!.click());
     await vi.waitFor(() => expect(actions.getAttribute("aria-expanded")).toBe("false"));
 

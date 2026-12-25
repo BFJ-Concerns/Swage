@@ -522,6 +522,23 @@ Under the data root, general sessions use
 active or default workspace can run there while retaining its own scratch
 directory.
 
+Deleting a session removes its scratch directory with it, and deleting a
+topic removes the scratch directory of each session in it. A folder you
+attached is never touched. A scratch directory stays on the disk where
+something else uses it: a folder you attached is inside it, another session
+was given a place in it to work, you allowed other sessions to use a place in
+it, a link has been put in its place, or something is mounted inside it. The page then says that it was kept, where it is and why, and so does the
+answer an agent gets. A link inside a directory that is removed is removed as
+a link, and what it leads to stays. The folders a session's helpers worked in
+are those helpers' own, and stay with them.
+
+The answer to `DELETE /api/conversations/{id}` says whether work was stopped
+(`stopped_work`), which scratch directories were removed and kept
+(`folders_removed`, `folders_kept` with the reason), and which schedules that
+ran in the session were deleted with it (`schedules_deleted`). The answer to
+`DELETE /api/topics/{id}` says the same of the topic's sessions, with how many
+there were and which of them, and which workflow runs, were stopped.
+
 ## Conversation branching
 
 Any message in a conversation can be branched from, creating a sibling thread
@@ -2431,7 +2448,11 @@ run `V8_FROM_SOURCE=1 cargo build --locked --bin swage`. This asks the
 
 Going Back or Forward to the conversation that is already open keeps it as it
 is, even through a brief network failure. A link to a conversation that has
-been deleted opens a new session with a notice.
+been deleted opens a new session with a notice. A page left open on a
+conversation that is then deleted, by itself or with its topic, from another
+tab or by an agent, does the same, and says that it was deleted. A session
+not yet started in a topic that is deleted starts in no topic. A schedule's run whose session has been
+deleted says so in place of the link to it.
 
 ## Hosted documentation
 

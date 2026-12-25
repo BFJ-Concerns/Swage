@@ -16,6 +16,7 @@ import type { ChannelLinkListResponse } from "./ChannelLinkListResponse";
 import type { ChannelStatusListResponse } from "./ChannelStatusListResponse";
 import type { ConversationBranchListResponse } from "./ConversationBranchListResponse";
 import type { ConversationBranchResponse } from "./ConversationBranchResponse";
+import type { ConversationDeletionResponse } from "./ConversationDeletionResponse";
 import type { ConversationDetail } from "./ConversationDetail";
 import type { ConversationEffortResponse } from "./ConversationEffortResponse";
 import type { ConversationListResponse } from "./ConversationListResponse";
@@ -107,6 +108,7 @@ import type { SurfaceListResponse } from "./SurfaceListResponse";
 import type { SurfaceResponse } from "./SurfaceResponse";
 import type { SwitchPermissionPresetRequest } from "./SwitchPermissionPresetRequest";
 import type { TopicDefaultSurfaceRequest } from "./TopicDefaultSurfaceRequest";
+import type { TopicDeletionResponse } from "./TopicDeletionResponse";
 import type { TopicListResponse } from "./TopicListResponse";
 import type { TopicResponse } from "./TopicResponse";
 import type { TurnContextResponse } from "./TurnContextResponse";
@@ -241,9 +243,9 @@ export async function updateTopic(id: string, body: UpdateTopicRequest): Promise
   return request<TopicResponse>("PUT", `/api/topics/${encodeURIComponent(id)}`, body);
 }
 
-/** Delete a topic. */
-export async function deleteTopic(id: string): Promise<void> {
-  return request<void>("DELETE", `/api/topics/${encodeURIComponent(id)}`);
+/** Delete a topic with its conversations, and say what was stopped and what became of their folders. */
+export async function deleteTopic(id: string): Promise<TopicDeletionResponse> {
+  return request<TopicDeletionResponse>("DELETE", `/api/topics/${encodeURIComponent(id)}`);
 }
 
 /** Relink a topic workspace attachment to a moved folder. */
@@ -360,9 +362,9 @@ export async function abandonThread(id: string): Promise<ConversationThreadDetai
   return request<ConversationThreadDetail>("POST", `/api/threads/${encodeURIComponent(id)}/abandon`);
 }
 
-/** Delete a conversation. */
-export async function deleteConversation(id: string): Promise<void> {
-  return request<void>("DELETE", `/api/conversations/${encodeURIComponent(id)}`);
+/** Delete a conversation, and say what was stopped and what became of its folder. */
+export async function deleteConversation(id: string): Promise<ConversationDeletionResponse> {
+  return request<ConversationDeletionResponse>("DELETE", `/api/conversations/${encodeURIComponent(id)}`);
 }
 
 /** Stop the conversation's running turn, whichever client holds its connection. */

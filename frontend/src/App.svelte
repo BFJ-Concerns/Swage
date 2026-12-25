@@ -26,7 +26,7 @@
   import { getConversation, getThread, stopConversationTurn } from "./lib/api/conversations";
   import { accessStatus } from "./lib/protocol/client";
   import { openShelf, type Shelf } from "./lib/kept-in-browser";
-  import { discardDraft, keepDrafts } from "./lib/stores/drafts";
+  import { discardDraft, keepDrafts, moveDraft, UNSTARTED_SESSION } from "./lib/stores/drafts";
   import { fetchSettings } from "./lib/api/settings";
   import { openSharedWorkSurfaceChannel } from "./lib/api/work-surface";
   import { listEffectiveAgentDefinitions } from "./lib/api/agent-definitions";
@@ -48,6 +48,7 @@
   } from "./lib/stores/streaming";
   import { createTopicStore } from "./lib/stores/topics";
   import { watchOpenConversation } from "./lib/open-conversation-updates";
+  import { deletionOutcome, type DeletionAnswer } from "./lib/deletion-words";
   import { watchSessionList } from "./lib/gateway-signal-updates";
   import { followGatewayDisplayPreferences } from "./lib/gateway-display-preferences";
   import { conversationPath, conversationThreadPath, createRouter } from "./lib/router";
@@ -196,6 +197,8 @@
       recoveringTurns.set(conversationId, recovery);
       void refreshRecoveringTurn(conversationId, recovery);
     },
+    // A socket that can no longer be opened because its session is gone.
+    onDeleted: (conversationId) => sessionDeleted(conversationId),
   });
 
   // What this browser keeps for the person between visits to the page:
@@ -480,18 +483,115 @@
     void startSession({ topicId: topicStore.currentTopic?.id ?? null, agentId: null });
   }
 
+  // ---------------------------------------------------------------------------
+  // Deletion
+  // ---------------------------------------------------------------------------
+
+  // What this tab is itself deleting. A session that goes with it goes by
+  // the person's own doing here, and the deletion's own answer says what
+  // became of it: that is not news of a deletion made somewhere else.
+  const deletingSessions = new Set<string>();
+  const deletingTopics = new Set<string>();
+
+  // What a deletion made here kept on the disk or deleted besides, told
+  // once the deleted thing has gone from view. Each stays until dismissed.
+  let deletionNotices = $state<{ id: number; deleted: "session" | "topic"; lines: string[] }[]>([]);
+  let deletionNoticeCount = 0;
+
+  function tellDeletionOutcome(deleted: "session" | "topic", answer: DeletionAnswer): void {
+    const lines = deletionOutcome(deleted, answer);
+    if (lines.length > 0) deletionNotices.push({ id: ++deletionNoticeCount, deleted, lines });
+  }
+
+  // Nothing runs, waits for an answer or is followed here in a session that
+  // no longer exists, and nothing sent there waits to go or to be sent again.
+  function forgetSession(id: string): void {
+    recoveringTurns.delete(id);
+    streamingStore.endDeletedConversation(id);
+    streamingStore.forgetSends(id);
+  }
+
+  // A session open here, or one whose work is followed from here, was
+  // deleted somewhere else: by the person in another tab, or by an agent
+  // deleting it or its topic. This tab learns of it from a read the gateway
+  // answers with "not found" after its signal, or from a socket that can no
+  // longer be opened. The session leaves the view by the route a session
+  // that no longer exists takes, which says here that it was deleted.
+  function sessionDeleted(id: string): void {
+    const open = conversationStore.activeConversation;
+    if (deletingSessions.has(id)) return;
+    if (open?.id === id && open.topic_id && deletingTopics.has(open.topic_id)) return;
+    forgetSession(id);
+    if (open?.id !== id && currentRoute.conversationId !== id) return;
+    // The person did not delete it: what they were writing there is still
+    // theirs, and goes with them to the session about to start.
+    moveDraft(id, UNSTARTED_SESSION);
+    router.conversationDeleted(id);
+    void conversationStore.refreshConversations!();
+    // Its topic may have been deleted with it.
+    void leaveDeletedScope(true);
+  }
+
+  // The scope in view is a topic that has been deleted: the general scope
+  // takes its place, so that the session about to start has somewhere to be.
+  async function leaveDeletedScope(readTopics: boolean): Promise<void> {
+    const topicId = scopeLoadedFor;
+    if (!topicId) return;
+    try {
+      if (readTopics) await topicStore.loadTopics();
+      if (scopeLoadedFor !== topicId || topicStore.topics.some((topic) => topic.id === topicId)) return;
+      scopeGeneration += 1;
+      if (pendingStart?.topicId === topicId) pendingStart = { topicId: null, agentId: null };
+      await bringScopeIntoView(null);
+    } catch (error) {
+      console.error("Failed to leave a deleted topic's scope:", error);
+    }
+  }
+
+  // Deletes a topic from its settings page, and rejects where the gateway
+  // refuses, for that page to say. The topic's sessions go with it: the one
+  // open here leaves the view, work followed in any of them is followed no
+  // longer, and what the gateway kept or deleted besides is told wherever
+  // the person goes next.
+  async function deleteTopic(topicId: string): Promise<void> {
+    deletingTopics.add(topicId);
+    let answer;
+    try {
+      answer = await topicStore.deleteTopic(topicId);
+    } finally {
+      deletingTopics.delete(topicId);
+    }
+    for (const id of answer.conversations_stopped) forgetSession(id);
+    const open = conversationStore.activeConversation;
+    if (open?.topic_id === topicId) {
+      forgetSession(open.id);
+      discardDraft(open.id);
+      scopeGeneration += 1;
+      connectionStore.deselect?.();
+      conversationStore.clearActiveConversation();
+    }
+    tellDeletionOutcome("topic", answer);
+    await leaveDeletedScope(false);
+  }
+
   async function deleteAndNavigate(id: string): Promise<void> {
     actionError = null;
+    let answer;
+    deletingSessions.add(id);
     try {
-      await conversationStore.deleteConversation(id);
+      answer = await conversationStore.deleteConversation(id);
     } catch (error) {
-      actionError = describeActionError("Could not delete conversation", error);
+      deletingSessions.delete(id);
+      // Something else deleted it first: it is gone all the same.
+      if (error instanceof ApiError && error.status === 404) sessionDeleted(id);
+      else actionError = describeActionError("Could not delete conversation", error);
       return;
     }
-    // What was being written in a session, and what was sent there and
-    // did not go, goes with the session the person deleted.
+    deletingSessions.delete(id);
+    forgetSession(id);
+    // What was being written in a session the person deleted goes with it.
     discardDraft(id);
-    streamingStore.forgetSends(id);
+    tellDeletionOutcome("session", answer);
     if (currentRoute.conversationId !== id) return;
 
     connectionStore.deselect?.();
@@ -579,6 +679,7 @@
       currentRoute.conversationId === route.conversationId;
     currentRoute = route;
     notFound = route.notFound;
+    deletedElsewhere = route.deleted;
     // A URL that names a surface opens the surfaces pane beside the
     // conversation, and one that stops naming it closes the pane. A switch of
     // thread leaves the pane as the person had it, whatever the address names.
@@ -635,8 +736,12 @@
       : error instanceof Error ? error.message : String(error);
     return `${action}: ${detail}`;
   }
-  // Set to true when the router detects that the URL contained a stale ID.
+  // Set to true when the router detects that the URL contained a stale ID,
+  // or is told that the session open here is gone.
   let notFound = $state(false);
+  // With it, whether the session had been open here, so that the page knows
+  // it was deleted and need not guess.
+  let deletedElsewhere = $state(false);
   // Whether the session's surfaces are open beside its conversation.
   let surfacesOpen = $state(false);
   let currentRoute = $state<Route>(router.currentRoute);
@@ -688,7 +793,12 @@
       refreshModelCatalogue().catch((error) => {
         console.error("Failed to refresh model settings after saving:", error);
       }),
-      topicStore.loadTopics().catch((error) => {
+      topicStore.loadTopics().then(() => {
+        // A topic deleted somewhere else may be the scope of a session not
+        // yet started here. A session open in it is told of by its own
+        // signal, and takes the scope with it as it leaves.
+        if (!conversationStore.activeConversation) return leaveDeletedScope(false);
+      }, (error) => {
         console.error("Failed to refresh topics after saving:", error);
       }),
       refreshScopeModels(),
@@ -751,6 +861,7 @@
       },
       refresh: refreshObservedConversation,
       refreshBranches: () => conversationStore.refreshBranches!(),
+      deleted: sessionDeleted,
     }),
   );
 
@@ -933,6 +1044,7 @@
       void startSession(choice);
     }}
     onCreateTopic={createTopic}
+    onDeleteTopic={deleteTopic}
     onRetry={handleRetry}
     {surfacesOpen}
     onSetSurfacesOpen={setSurfacesOpen}
@@ -979,14 +1091,29 @@
 
     {#if notFound}
       <!--
-        The URL referenced a conversation that no longer exists. The router
-        has already redirected to "/"; this notice explains why.
+        The session the URL named, or the one open here, no longer exists.
+        The router has already taken it out of view; this notice explains
+        why, and says what became of it where the page knows.
       -->
       <div class="toast float" role="alert">
-        <span>That conversation no longer exists. It may have been deleted.</span>
+        <span>{deletedElsewhere ? "The session you had open was deleted." : "That conversation no longer exists. It may have been deleted."}</span>
         <button class="icon-btn" aria-label="Dismiss notice" onclick={() => (notFound = false)}><Icon name="close" /></button>
       </div>
     {/if}
+
+    {#each deletionNotices as notice (notice.id)}
+      <div class="toast float told" role="status">
+        <div class="toast-text">
+          <p>The {notice.deleted} was deleted.</p>
+          {#each notice.lines as line, index (index)}<p>{line}</p>{/each}
+        </div>
+        <button
+          class="icon-btn"
+          aria-label="Dismiss notice"
+          onclick={() => (deletionNotices = deletionNotices.filter((shown) => shown.id !== notice.id))}
+        ><Icon name="close" /></button>
+      </div>
+    {/each}
   </div>
 {/if}
 
@@ -1048,8 +1175,20 @@
     pointer-events: auto;
   }
 
-  .toast span {
+  .toast span,
+  .toast-text {
     flex: 1;
     min-width: 0;
+  }
+
+  /* Something to know about what was just done, where nothing failed. */
+  .toast.told {
+    border-left-color: var(--warning);
+  }
+
+  .toast-text {
+    display: grid;
+    gap: var(--space-1);
+    overflow-wrap: anywhere;
   }
 </style>

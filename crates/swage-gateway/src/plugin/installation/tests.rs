@@ -490,7 +490,7 @@ async fn deleting_a_topic_clears_its_plugin_decision_in_memory_and_after_reload(
         .unwrap();
 
     let (status, body) = fixture.request("DELETE", &deletion, Value::Null).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
     let summary = fixture.state.plugins.summary("greeter").unwrap();
     assert!(summary.disabled_topics.is_empty());
     let rows = fixture.storage.list_plugin_enablement().await.unwrap();

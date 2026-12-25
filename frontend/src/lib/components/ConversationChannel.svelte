@@ -27,6 +27,9 @@
   import { modelCallsPath } from "../router";
   import { messagePreview } from "../message-preview";
   import { isPersonsMessage } from "../message-authorship";
+  import { listSchedules } from "../api/operator";
+  import { scheduleName } from "../deletion-words";
+  import { listed } from "../utils/listed";
   import { fromStore } from "svelte/store";
   import { draftOf, drafts } from "../stores/drafts";
 
@@ -160,6 +163,31 @@
   function closeMenu(): void {
     menuOpen = false;
     confirmingDelete = false;
+  }
+
+  // The delete question says what a yes will do as things stand when it is
+  // asked: the work it stops, and the schedules it deletes. Those are the
+  // schedules that run in this session, each named by the message it sends,
+  // read as the question is put and undefined until that read has ended.
+  let schedulesHere = $state<string[] | undefined>(undefined);
+  let schedulesAsked = 0;
+
+  function askToDelete(): void {
+    const id = activeConversation?.id;
+    if (!id) return;
+    confirmingDelete = true;
+    schedulesHere = undefined;
+    const asked = ++schedulesAsked;
+    listSchedules().then(
+      ({ schedules }) => schedules
+        .filter(({ session }) => session.policy === "continuation" && session.session_id === id)
+        .map((schedule) => scheduleName(schedule.message)),
+      // Unread, the question cannot name them; whichever are deleted are
+      // named once the session is gone.
+      () => [],
+    ).then((names) => {
+      if (asked === schedulesAsked) schedulesHere = names;
+    });
   }
 
   // The record of every model call the session in view caused.
@@ -358,9 +386,20 @@
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div class="menu float" onkeydown={(event) => { if (event.key === "Escape") closeMenu(); }}>
               {#if confirmingDelete}
-                <p class="menu-question">Delete this session and everything in it? This cannot be undone.</p>
+                <div class="menu-question">
+                  <p>Delete this session and its messages? The folder Swage made for its agent’s files is deleted too, unless something else uses it. Folders you attached are not touched. This cannot be undone.</p>
+                  {#if activeStream?.isStreaming}
+                    <p>The work running in it now will be stopped.</p>
+                  {/if}
+                  {#if schedulesHere?.length === 1}
+                    <p>The schedule {schedulesHere[0]} runs in this session and will be deleted with it.</p>
+                  {:else if schedulesHere?.length}
+                    <p>The schedules {listed(schedulesHere)} run in this session and will be deleted with it.</p>
+                  {/if}
+                </div>
                 <div class="menu-actions">
-                  <button type="button" class="btn small danger" onclick={() => void deleteSession()}>Delete session</button>
+                  <!-- Waits for the schedules to be read, so that a yes is to the whole question. -->
+                  <button type="button" class="btn small danger" disabled={schedulesHere === undefined} onclick={() => void deleteSession()}>Delete session</button>
                   <button type="button" class="btn small quiet" onclick={closeMenu}>Keep it</button>
                 </div>
                 {#if deleteError}<p class="menu-error" role="alert">{deleteError}</p>{/if}
@@ -376,7 +415,7 @@
                     onclick={openModelCalls}
                   ><Icon name="activity" /><span>Model calls</span></button>
                 {/if}
-                <button type="button" class="menu-item danger" onclick={() => (confirmingDelete = true)}><Icon name="trash" /><span>Delete session…</span></button>
+                <button type="button" class="menu-item danger" onclick={askToDelete}><Icon name="trash" /><span>Delete session…</span></button>
               {/if}
             </div>
           {/if}
@@ -624,9 +663,13 @@
   }
 
   .menu-question {
+    display: grid;
+    gap: var(--space-2);
     padding: var(--space-2);
-    max-width: 17rem;
+    width: 19rem;
+    max-width: calc(100vw - 2rem);
     font-size: var(--font-body-sm);
+    overflow-wrap: anywhere;
   }
 
   .menu-actions {

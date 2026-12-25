@@ -61,6 +61,28 @@ pub struct UpdateTopicRequest {
     pub tags: Option<Vec<String>>,
 }
 
+/// What deleting a topic did besides removing it and its conversations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct TopicDeletionResponse {
+    /// How many conversations were deleted with the topic.
+    pub conversations_deleted: u32,
+    /// Those of them in which work was running, such as a reply being
+    /// written or a tool call, and was stopped.
+    pub conversations_stopped: Vec<Uuid>,
+    /// The workflow runs in the topic that had not ended and were stopped.
+    pub workflow_runs_stopped: Vec<Uuid>,
+    /// The folders Swage made for those conversations' agents to keep files
+    /// in that were removed with them, each by its path. A folder the person
+    /// attached to the topic is never one of them.
+    pub folders_removed: Vec<String>,
+    /// Those of the folders left on the disk, because something else uses
+    /// them.
+    pub folders_kept: Vec<super::conversation::KeptFolder>,
+    /// The schedules that ran in the topic and were deleted with it.
+    pub schedules_deleted: Vec<super::conversation::DeletedSchedule>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 /// Settings for one topic or the general scope.

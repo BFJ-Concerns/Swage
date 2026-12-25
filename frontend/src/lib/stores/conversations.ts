@@ -15,6 +15,7 @@ import type {
 } from "../types";
 import type { MessageView as WireMessageView } from "../protocol/MessageView";
 import type { QueuedMessageView as WireQueuedMessageView } from "../protocol/QueuedMessageView";
+import type { ConversationDeletionResponse } from "../protocol/ConversationDeletionResponse";
 import type { Effort } from "../protocol/Effort";
 import * as api from "../api/conversations";
 import { askSessionEffort, forgetSessionEffort } from "./session-effort";
@@ -65,7 +66,13 @@ export interface ConversationStore {
     shouldInstall?: () => boolean,
     permissions?: ChosenPermissions | null,
   ): Promise<void>;
-  deleteConversation(id: string): Promise<void>;
+  /**
+   * Deletes the conversation, resolving once it is gone. What the gateway
+   * says went with it or was kept is for whoever provides this store to
+   * tell the person; a component that asks for the deletion reads nothing
+   * from the answer.
+   */
+  deleteConversation(id: string): Promise<unknown>;
   // Drops the active conversation without touching the server — used when the
   // selected topic changes so a conversation from the old topic can't linger
   // as the target of the composer.
@@ -183,7 +190,9 @@ export function createConversationStore(
   onRecordRead?: (record: ConversationDetail, threadId: string | null, checkMissing?: ReadonlySet<string>) => void,
   waitingSendsToCheck?: (id: string, threadId: string | null) => ReadonlySet<string>,
   onThreadSwitch?: (conversationId: string, threadId: string | null) => void,
-): ConversationStore & {
+): Omit<ConversationStore, "deleteConversation"> & {
+  /** Deletes the conversation and gives the gateway's account of what went with it. */
+  deleteConversation(id: string): Promise<ConversationDeletionResponse>;
   refreshConversationRecord(id: string, threadId: string | null, options?: RecordRefresh): Promise<ConversationDetail | undefined>;
   branchIdFor(id: string, threadId: string | null): string | null;
   identifyRoot(id: string, threadId: string): void;
@@ -739,11 +748,12 @@ export function createConversationStore(
     },
 
     async deleteConversation(id) {
-      await api.deleteConversation(id);
+      const answer = await api.deleteConversation(id);
       forgetSessionEffort(id);
 
       conversationsStore.update((conversations) => conversations.filter((conversation) => conversation.id !== id));
       if (get(activeConversationStore)?.id === id) clearActiveConversation();
+      return answer;
     },
 
     clearActiveConversation,

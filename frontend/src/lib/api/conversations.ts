@@ -11,6 +11,7 @@ import type {
   ConversationBranch,
   ConversationThreadDetail,
 } from "../types";
+import type { ConversationDeletionResponse } from "../protocol/ConversationDeletionResponse";
 import type { CreateConversationRequest } from "../protocol/CreateConversationRequest";
 import type { Effort } from "../protocol/Effort";
 import * as generated from "../protocol/client";
@@ -68,13 +69,11 @@ export async function getConversation(id: string): Promise<ConversationDetail> {
 }
 
 /**
- * Delete a conversation by ID.
- *
- * The gateway returns 204 No Content on success — there is no response body
- * to parse.
+ * Delete a conversation by ID. The answer says what went with it and what
+ * stayed: work stopped, its folders removed or kept, schedules deleted.
  */
-export async function deleteConversation(id: string): Promise<void> {
-  await generated.deleteConversation(id);
+export async function deleteConversation(id: string): Promise<ConversationDeletionResponse> {
+  return generated.deleteConversation(id);
 }
 
 /**

@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mount, unmount } from "svelte";
 import SecuritySettingsPanel from "../components/settings/SecuritySettingsPanel.svelte";
 import * as api from "../api/settings";
+import * as topicsApi from "../api/topics";
+import type { Topic } from "../types";
 import type { SecuritySettingsResponse } from "../protocol/SecuritySettingsResponse";
 import type { SaveSecuritySettingsRequest } from "../protocol/SaveSecuritySettingsRequest";
 import { WAYS_OF_RUNNING } from "../ways-of-running";
@@ -21,6 +23,10 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("../protocol/client")>(),
   hostSandbox: async () => ({ sandbox_enabled: true, allow_degraded_execution: false }),
 }));
+// The install's page lists the topics to say which relax a check of their
+// own; none does unless a test says so.
+vi.mock("../api/topics", () => ({ listTopics: vi.fn() }));
+beforeEach(() => { vi.mocked(topicsApi.listTopics).mockResolvedValue([]); });
 let component: ReturnType<typeof mount>;
 afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.resetAllMocks(); savedInstallSecurity.set(null); });
 async function settle() {
@@ -423,4 +429,85 @@ it.each([false, true])("offers the ways an agent can run with what the chosen on
   expect(meaning()).toContain(WAYS_OF_RUNNING.takes_what_it_needs.meaning);
   // The limit is not claimed for the sandbox about to be turned off.
   expect(meaning()).toContain("The sandbox is off here");
+});
+
+// A reading with every check in force, for the scope given.
+function inForce(scope: SecuritySettingsResponse["scope"]): SecuritySettingsResponse {
+  return {
+    available_tools: [], scope,
+    effective: { local_sockets: [], egress_hosts: [], browser_hosts: [], environment_passthrough: [], permission_preset: "workspace", ask_before_changes: false, questions_skipped: false, sandbox_enabled: true, sandbox_network: "open", access_gate: "token", require_approval: [] },
+    overrides: {}, relaxed: [],
+  };
+}
+
+function topicWith(id: string, name: string, security: Partial<Pick<Topic, "security" | "security_error" | "isGeneral">>): Topic {
+  return { id, name, slug: name.toLowerCase(), description: "", created_at: "2026-12-01T00:00:00Z", ...security };
+}
+
+it.each([
+  ["local_sockets", "Local sockets", "Sandboxed commands may connect to /run/docker.sock."],
+  ["command_environment", "Command environment", "Commands are passed EDITOR from the gateway's environment."],
+] as const)("lists a relaxed %s check like the others, and does not say every check is in force", async (check, label, detail) => {
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue({
+    ...inForce({ kind: "install" }),
+    relaxed: [{ check, relaxed_by: { kind: "install" }, detail }],
+  });
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  const relaxed = document.querySelector('[aria-label="Relaxed checks"]')!;
+  expect(relaxed.textContent).toContain(`${label} — relaxed by the install`);
+  expect(relaxed.textContent).toContain(detail);
+  expect(document.body.textContent).not.toContain("Every shipped check is in force");
+});
+
+it("says beside the install's checks which topics relax one of their own, with the way to each", async () => {
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(inForce({ kind: "install" }));
+  const ownSocket = { check: "local_sockets", relaxed_by: { kind: "topic", topic_id: "topic-1" }, detail: "Sandboxed commands may connect to /run/docker.sock." } as const;
+  const ownSandbox = { check: "sandbox", relaxed_by: { kind: "topic", topic_id: "topic-1" }, detail: "The sandbox is off." } as const;
+  vi.mocked(topicsApi.listTopics).mockResolvedValue([
+    topicWith("general", "General", {
+      isGeneral: true,
+      security: { ...inForce({ kind: "topic", topic_id: "general" }), relaxed: [{ ...ownSocket, relaxed_by: { kind: "topic", topic_id: "general" } }] },
+    }),
+    topicWith("topic-1", "Research", { security: { ...inForce({ kind: "topic", topic_id: "topic-1" }), relaxed: [ownSandbox, ownSocket] } }),
+    // A check the install relaxed is the install's to list, and a topic with none of its own is not named.
+    topicWith("topic-2", "Garden", {
+      security: { ...inForce({ kind: "topic", topic_id: "topic-2" }), relaxed: [{ check: "sandbox", relaxed_by: { kind: "install" }, detail: "The sandbox is off." }] },
+    }),
+    topicWith("topic-3", "Ledger", { security_error: "its settings file could not be parsed" }),
+  ]);
+  const onNavigate = vi.fn();
+  component = mount(SecuritySettingsPanel, { target: document.body, props: { onNavigate } });
+  await settle();
+
+  const relaxed = document.querySelector('[aria-label="Relaxed checks"]')!;
+  const lines = [...relaxed.querySelectorAll("p")].map((line) => line.textContent?.replace(/\s+/g, " ").trim());
+  // The install's own sentence stays, about the install.
+  expect(lines[0]).toBe("Every shipped check is in force for the install.");
+  expect(lines.slice(1)).toEqual([
+    "The topic General relaxes a check of its own: Local sockets. Open General’s Security settings",
+    "The topic Research relaxes checks of its own: Sandbox and Local sockets. Open Research’s Security settings",
+    "Whether the topic Ledger relaxes a check of its own could not be read: its settings file could not be parsed Open Ledger’s Security settings",
+  ]);
+  const link = [...relaxed.querySelectorAll("a")].find((anchor) => anchor.textContent?.includes("Research"))!;
+  expect(link.getAttribute("href")).toBe("/settings/topic/research/security");
+  link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  expect(onNavigate).toHaveBeenCalledExactlyOnceWith("/settings/topic/research/security");
+});
+
+it("says so where the topics' own checks could not be read", async () => {
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(inForce({ kind: "install" }));
+  vi.mocked(topicsApi.listTopics).mockRejectedValue(new Error("the gateway did not answer"));
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  expect(document.querySelector('[aria-label="Relaxed checks"]')!.textContent)
+    .toContain("Whether a topic relaxes a check of its own could not be read: the gateway did not answer");
+});
+
+it("names no other topic on a topic's own page", async () => {
+  vi.mocked(api.fetchTopicSecuritySettings).mockResolvedValue(inForce({ kind: "topic", topic_id: "topic-1" }));
+  component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: "topic-1" } });
+  await settle();
+  expect(topicsApi.listTopics).not.toHaveBeenCalled();
+  expect(document.querySelector('[aria-label="Relaxed checks"]')!.textContent?.trim()).toBe("Every shipped check is in force for this topic.");
 });

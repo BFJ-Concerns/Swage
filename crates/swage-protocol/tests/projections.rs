@@ -111,6 +111,9 @@ fn typescript_bindings_are_regenerated() {
         .expect("export conversation effort request");
     client::conversation::ConversationEffortResponse::export_all(&cfg)
         .expect("export conversation effort");
+    client::conversation::ConversationDeletionResponse::export_all(&cfg)
+        .expect("export conversation deletion");
+    client::topic::TopicDeletionResponse::export_all(&cfg).expect("export topic deletion");
     client::conversation::SetConversationModelRequest::export_all(&cfg)
         .expect("export conversation model request");
     client::conversation::ConversationModelResponse::export_all(&cfg)

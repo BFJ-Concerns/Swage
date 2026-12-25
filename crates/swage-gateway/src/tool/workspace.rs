@@ -532,7 +532,21 @@ pub fn resolve_new_context_path(
 /// Device and nested-tool receivers use a serialised context after their
 /// gateway preflight. Devices also enforce their own workspace roots. Other
 /// contexts without authority fail closed.
+///
+/// A refusal here comes before anything is written, and says so
+/// ([`ToolError::before_execution`]): the call is recorded and shown as one
+/// that did not run, never as one that may have.
 pub async fn require_workspace_write_access(
+    ctx: &dyn ToolContext,
+    path: &Path,
+    tool_name: &str,
+) -> Result<(), ToolError> {
+    workspace_write_access(ctx, path, tool_name)
+        .await
+        .map_err(ToolError::before_execution)
+}
+
+async fn workspace_write_access(
     ctx: &dyn ToolContext,
     path: &Path,
     tool_name: &str,
@@ -696,7 +710,20 @@ pub(crate) fn require_open_for_writing(
 
 /// Checks attachment access before native file mutations leave the gateway.
 /// Device paths outside gateway attachments remain governed by the device.
+/// A refusal says that the call did not run, as
+/// [`require_workspace_write_access`]'s does.
 pub(crate) async fn require_native_file_write_access(
+    tool_name: &str,
+    params: &Value,
+    ctx: &dyn ToolContext,
+    device_owned: bool,
+) -> Result<(), ToolError> {
+    native_file_write_access(tool_name, params, ctx, device_owned)
+        .await
+        .map_err(ToolError::before_execution)
+}
+
+async fn native_file_write_access(
     tool_name: &str,
     params: &Value,
     ctx: &dyn ToolContext,
@@ -2656,9 +2683,16 @@ mod regression_tests {
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         if artifact_target {
+            let refused = result.expect_err("refused");
             assert!(
-                matches!(result, Err(ToolError::ExecutionFailed { ref message, .. }) if message.contains("read-only")),
-                "artefact must be refused before reading or editing: {result:?}"
+                refused.to_string().contains("read-only"),
+                "artefact must be refused before reading or editing: {refused:?}"
+            );
+            // The call is recorded and shown as one that did not run.
+            assert_eq!(
+                refused.execution(),
+                swage_protocol::client::conversation::ToolExecution::refused(),
+                "{refused:?}"
             );
         } else {
             assert!(

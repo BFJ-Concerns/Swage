@@ -1186,8 +1186,10 @@ UI, pairing, your own scripts, reverse proxies and tunnels.
 
 Where a command's output shows that it was refused one of these, its result
 tells the agent that the sandbox refused it. It is told of a host the recording
-proxy turned it away from, too. An agent can have a local service for the rest
-of its turn by naming its socket, and a host by naming the site: see
+proxy turned it away from, too, and so is a plugin's tool that fails after
+connecting to one, where the call or its failure names the host. An agent can
+have a local service for the rest of its turn by naming its socket, and a host
+by naming the site: see
 [When an agent lacks something](#when-an-agent-lacks-something).
 
 To let every command use a service through its local socket, add the socket, or
@@ -1319,6 +1321,11 @@ variables it passes them, the approval list and the access gate — once, as a
 `configuration_change` event holding the settings before and after and
 saying which way each check moved (relaxed, restored, and so on). A change
 saved under **Settings → Security** is recorded when it is saved.
+That page lists each check that stands below what Swage ships with, and says
+that every shipped check is in force only where none does. A local socket
+allowed to sandboxed commands counts as one, and so does a variable of the
+gateway's environment passed to every command. The installation's page also
+names each topic that has relaxed a check of its own.
 The gateway records an edit to the install's `config.toml` when it
 restarts with the changed settings. An edit to a topic's or agent's file
 is recorded on the first tool build that uses it. The turns store their

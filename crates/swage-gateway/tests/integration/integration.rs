@@ -1114,7 +1114,7 @@ async fn conversation_lifecycle_with_streaming() {
 
     // 7. Delete the conversation.
     let (status, _) = http(&router, "DELETE", &format!("/api/conversations/{conv_id}")).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(status, StatusCode::OK);
 
     // 8. Verify it's gone.
     let (status, _) = http(&router, "GET", &format!("/api/conversations/{conv_id}")).await;

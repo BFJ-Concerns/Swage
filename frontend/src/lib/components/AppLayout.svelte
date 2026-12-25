@@ -60,6 +60,8 @@
     onStartSession?: (choice: { topicId: string | null; agentId: string | null; permissions?: ChosenPermissions }) => void;
     // Creates a topic and returns its id.
     onCreateTopic?: (name: string) => Promise<string>;
+    // Deletes a topic, and tells the person what went with it or was kept.
+    onDeleteTopic?: (topicId: string) => Promise<void>;
     onRetry: () => void;
     // Whether the session's surfaces are open beside its conversation.
     surfacesOpen?: boolean;
@@ -97,6 +99,7 @@
     onChooseDraftPermissions,
     onStartSession,
     onCreateTopic,
+    onDeleteTopic,
     onRetry,
     surfacesOpen = false,
     onSetSurfacesOpen,
@@ -403,7 +406,7 @@
         {/if}
         {#if settingsTopicSlug}
           {#key settingsTopic?.id}
-            <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {onNavigate} onTopicsChanged={() => topicStore?.loadTopics()} />
+            <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {onNavigate} deleteTopic={onDeleteTopic} onTopicsChanged={() => topicStore?.loadTopics()} />
           {/key}
         {/if}
       </div>
