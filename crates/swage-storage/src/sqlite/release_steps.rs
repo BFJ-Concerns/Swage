@@ -285,6 +285,14 @@ pub(super) const CARRIED: &[Release] = &[
         definitions: include_str!("release_steps/0.1.0.sql"),
         step: &from_0_1_0::STEP,
     },
+    Release {
+        version: "0.2.0",
+        definitions: include_str!("release_steps/0.2.0.sql"),
+        // What the person had answered is carried as it was given. 0.2.0 asked
+        // about a skill again once a file of it changed, and the answer
+        // carried no longer does, which the changelog says.
+        step: &Step::BY_NAME,
+    },
 ];
 
 /// A release that shipped, unchanged, the schema of the release in
