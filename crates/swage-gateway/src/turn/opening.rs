@@ -30,7 +30,7 @@ use swage_context::opening::{
     KeptElement, OpeningChange, TOOLS, Told, change_note, changes, noted,
 };
 use swage_context::report::{AssemblyOutput, AssemblyReport};
-use swage_context::skills::{SKILLS_ELEMENT, activation_result_in};
+use swage_context::skills::{SKILLS_ELEMENT, activation_result_in, part_text_in};
 use swage_core::secret_masking::{REDACTED_SECRET, mask_record_text};
 use swage_core::{ChatMessage, ContentPart, ToolReplayPart};
 use swage_protocol::client::context::{OpeningAccount, OpeningReason};
@@ -566,12 +566,9 @@ fn carried(change: &OpeningChange, history: &[ChatMessage]) -> bool {
         .flatten()
         .any(|part| match part {
             ToolReplayPart::ToolResult { content, .. } => activation_result_in(content)
-                .is_some_and(|result| {
-                    result["name"].as_str() == Some(change.key.as_str())
-                        && result["instructions"]
-                            .as_str()
-                            .is_some_and(|instructions| text.ends_with(instructions.trim_end()))
-                }),
+                .filter(|result| result["name"].as_str() == Some(change.key.as_str()))
+                .and_then(|result| part_text_in(&result))
+                .is_some_and(|given| given.trim_end() == text.trim_end()),
             _ => false,
         })
 }

@@ -325,7 +325,7 @@ impl ChatMessage {
 
     /// This message with the content of each tool result for which `replace`,
     /// given the result's call id, returns another.
-    pub fn with_result_contents(mut self, replace: impl Fn(&str) -> Option<String>) -> Self {
+    pub fn with_result_contents(mut self, mut replace: impl FnMut(&str) -> Option<String>) -> Self {
         for part in self.0.tool_replay.iter_mut().flatten() {
             if let ToolReplayPart::ToolResult {
                 call_id, content, ..

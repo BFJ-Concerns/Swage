@@ -450,6 +450,46 @@ async fn a_skill_loaded_in_a_conversation_is_sent_once_and_leaves_its_opening_al
 }
 
 #[tokio::test]
+async fn skills_loaded_by_calls_of_one_id_are_each_repeated_as_given() {
+    let load = |skill: &str| {
+        calls(
+            "call_0",
+            "skill_activate",
+            serde_json::json!({ "name": skill }),
+        )
+    };
+    let conversation = Conversation::new(vec![
+        load("filing"),
+        load("binding"),
+        says("One."),
+        says("Two."),
+    ])
+    .await;
+    conversation.write_skill("filing", "File it under F.");
+    conversation.write_skill("binding", "Bind it in cloth.");
+    conversation.turn("First").await;
+    conversation.turn("Second").await;
+
+    let results = |request: &CompletionRequest| -> Vec<String> {
+        request
+            .messages
+            .iter()
+            .filter_map(ChatMessage::tool_replay)
+            .flatten()
+            .filter_map(|part| match part {
+                ToolReplayPart::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let requests = conversation.requests();
+    let given = results(&requests[2]);
+    assert!(given[0].contains("File it under F."));
+    assert!(given[1].contains("Bind it in cloth."));
+    assert_eq!(results(&requests[3]), given);
+}
+
+#[tokio::test]
 async fn a_change_whose_note_is_cut_from_the_conversation_opens_it_afresh() {
     let conversation = Conversation::new(
         ["One.", "Two.", "Three.", "Four.", "Five."]

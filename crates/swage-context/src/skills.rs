@@ -108,9 +108,8 @@ impl ActiveSkill {
     /// now stand; `None` where they do not.
     pub fn carried_by(&self, messages: &[ChatMessage]) -> Option<CarriedBy> {
         let rendered = self.render();
-        let rendered = rendered.trim_end();
         if messages.iter().any(|message| {
-            message.role() == Role::System && message.text_content().contains(rendered)
+            message.role() == Role::System && gives_whole(&message.text_content(), &rendered)
         }) {
             return Some(CarriedBy::Opening);
         }
@@ -120,7 +119,7 @@ impl ActiveSkill {
             .any(|message| {
                 message.content().iter().any(|part| {
                     matches!(part, ContentPart::Text { text }
-                        if crate::opening::is_change_note(text) && text.contains(rendered))
+                        if crate::opening::is_change_note(text) && gives_whole(text, &rendered))
                 }) || message.tool_replay().is_some_and(|replay| {
                     replay.iter().any(|part| {
                         matches!(part, ToolReplayPart::ToolResult { content, .. }
@@ -132,13 +131,45 @@ impl ActiveSkill {
     }
 
     fn render(&self) -> String {
-        format!(
-            "Active skill: {}. A relative path in its instructions names a file in the skill's own directory, {}; join the two to open it.\n\n{}",
-            self.name,
-            self.source_directory.display(),
-            self.instructions
+        part_text(
+            &self.name,
+            &self.source_directory.display().to_string(),
+            &self.instructions,
         )
     }
+}
+
+/// What a skill's part begins with.
+const PART_START: &str = "Active skill: ";
+
+fn part_text(name: &str, directory: &str, instructions: &str) -> String {
+    format!(
+        "{PART_START}{name}. A relative path in its instructions names a file in the skill's own directory, {directory}; join the two to open it.\n\n{instructions}"
+    )
+}
+
+/// A skill's part of the text ahead of a conversation, from the
+/// [`ActiveSkill::activation_result`] that gave its instructions.
+pub fn part_text_in(result: &serde_json::Value) -> Option<String> {
+    Some(part_text(
+        result["name"].as_str()?,
+        result["directory"].as_str()?,
+        result["instructions"].as_str()?,
+    ))
+}
+
+/// Whether `text` gives a skill's part as `rendered` has it, and not a longer
+/// version that begins the same.
+fn gives_whole(text: &str, rendered: &str) -> bool {
+    let rendered = rendered.trim_end();
+    text.match_indices(rendered).any(|(at, _)| {
+        let rest = text[at + rendered.len()..].trim_start();
+        rest.is_empty()
+            || rest
+                .strip_prefix(SKILL_BREAK.trim())
+                .is_some_and(|next| next.trim_start().starts_with(PART_START))
+            || rest.starts_with(&format!("</{}>", crate::opening::PART))
+    })
 }
 
 /// The [`ActiveSkill::activation_result`] a tool result holds whole. An
@@ -334,6 +365,12 @@ mod tests {
         assert_eq!(loaded_skills(&active, &[combined]), ["notes", "research"]);
         let retained = ChatMessage::new(Role::System, active[0].render());
         assert_eq!(loaded_skills(&active, &[retained]), ["research"]);
+        let shortened = [user_skill("research", "Find", 1), active[1].clone()];
+        assert_eq!(
+            loaded_skills(&shortened, &messages),
+            ["notes"],
+            "a longer version that begins the same is not what the skill says now"
+        );
     }
 
     #[test]

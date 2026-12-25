@@ -1074,7 +1074,8 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         .collect::<Vec<_>>()
         .join("\n\n");
     let first = next_child_request_text.rfind("Task-defined delegated instruction.");
-    let edited = next_child_request_text.find("Edited task-defined delegated instruction.");
+    // After the tag that gives the new text, not in the one naming the old.
+    let edited = next_child_request_text.find(">\nEdited task-defined delegated instruction.");
     assert!(
         first.is_some() && first < edited,
         "a subsequent child turn is told the edited task definition after what it was first sent: {next_child_request_text}"

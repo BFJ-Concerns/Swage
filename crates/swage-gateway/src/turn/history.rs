@@ -3,6 +3,7 @@ use super::{
     ToolCallRecord, ToolResult, Uuid, opening::StandingOpening,
     provider_record::known_secret_values,
 };
+use std::collections::VecDeque;
 use swage_core::secret_masking::{REDACTED_SECRET, mask_json_strings, mask_record_text};
 use swage_core::{NativeReasoning, build_tool_round_messages_with_reasoning};
 
@@ -517,14 +518,22 @@ async fn carry_skills_whole(
     turn_starts: &HashMap<Uuid, usize>,
     secret_values: Option<&[String]>,
 ) -> Result<bool, GatewayError> {
-    let loads_a_skill = |message: &ChatMessage| {
-        message.tool_replay().is_some_and(|replay| {
-            replay.iter().any(|part| {
-                matches!(part, swage_core::ToolReplayPart::ToolCall { name, .. }
-                    if name == crate::tool::skill_activate::SKILL_ACTIVATE_TOOL)
+    // Each call a message makes, by its id, with whether it loads a skill.
+    let calls_in = |message: &ChatMessage| -> HashMap<String, bool> {
+        message
+            .tool_replay()
+            .into_iter()
+            .flatten()
+            .filter_map(|part| match part {
+                swage_core::ToolReplayPart::ToolCall { name, call_id, .. } => Some((
+                    call_id.clone(),
+                    name == crate::tool::skill_activate::SKILL_ACTIVATE_TOOL,
+                )),
+                _ => None,
             })
-        })
+            .collect()
     };
+    let loads_a_skill = |message: &ChatMessage| calls_in(message).values().any(|&loads| loads);
     let Some(secret_values) = secret_values.filter(|_| messages.iter().any(loads_a_skill)) else {
         return Ok(false);
     };
@@ -542,22 +551,35 @@ async fn carry_skills_whole(
         if !messages[start..end].iter().any(loads_a_skill) {
             continue;
         }
-        let whole: HashMap<String, String> = storage
+        // Some providers number a turn's calls afresh in each round, so an id
+        // can be several calls', which are replayed in the order they ran.
+        let mut whole: HashMap<String, VecDeque<Option<String>>> = HashMap::new();
+        for record in storage
             .list_tool_calls_by_turn(turn_id)
             .await?
             .iter()
             .filter(|record| record.tool == crate::tool::skill_activate::SKILL_ACTIVATE_TOOL)
-            .filter_map(|record| {
-                let mut result = crate::tool::tool_result_read::whole_model_result(record)?;
-                mask_record_text(&mut result, secret_values);
-                Some((record.call_id.clone(), result))
-            })
-            .collect();
+        {
+            let mut result = crate::tool::tool_result_read::whole_model_result(record);
+            if let Some(result) = &mut result {
+                mask_record_text(result, secret_values);
+            }
+            whole
+                .entry(record.call_id.clone())
+                .or_default()
+                .push_back(result);
+        }
+        let mut loads: HashMap<String, bool> = HashMap::new();
         for message in &mut messages[start..end] {
-            carried |= !whole.is_empty();
-            *message = message
-                .clone()
-                .with_result_contents(|call_id| whole.get(call_id).cloned());
+            loads.extend(calls_in(message));
+            *message = message.clone().with_result_contents(|call_id| {
+                if loads.get(call_id) != Some(&true) {
+                    return None;
+                }
+                let result = whole.get_mut(call_id)?.pop_front()??;
+                carried = true;
+                Some(result)
+            });
         }
     }
     Ok(carried)

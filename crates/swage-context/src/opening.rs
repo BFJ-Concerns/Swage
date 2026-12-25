@@ -271,12 +271,12 @@ const TOOLS_RESTORED: &str = "These tools are yours to call again:";
 /// What a part's new text stands between. The text is often a whole guidance
 /// file with headings of its own, and says neither what it is about nor where
 /// it ends.
-const PART: &str = "platform_update";
+pub(crate) const PART: &str = "platform_update";
 
-/// The element name [`OpeningChange`]s about tools go under. A tool's
-/// definition is sent apart from the text elements, so a change to one says
-/// only whether the tool can be called.
-pub const TOOLS: &str = "tools";
+/// What [`OpeningChange`]s about tools go under, which has a space so that it
+/// is no element's name. A tool's definition is sent apart from the text
+/// elements, so a change to one says only whether the tool can be called.
+pub const TOOLS: &str = "offered tools";
 
 /// `changes` as the model is told of them; `None` where there are none.
 pub fn change_note(changes: &[OpeningChange]) -> Option<String> {
