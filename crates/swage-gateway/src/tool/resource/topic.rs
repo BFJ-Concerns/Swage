@@ -25,7 +25,8 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         changed or deleted with `agent_definition`.\n\n\
         A rename changes the name people see and nothing else: the topic's memory, files and \
         configuration stay in the directory named by its `slug`, which never changes. \
-        Deleting a topic deletes every session in it, and cannot be undone, so say so to the \
+        Deleting a topic deletes every session in it, with the folder Swage made for each \
+        session's files unless something else uses that folder, and cannot be undone, so say so to the \
         person before deleting one whose sessions they have not plainly asked to lose. The \
         topic this session is in cannot be deleted from here.\n\n\
         `list_directories` finds the full path of a folder to attach or relink, so that the \

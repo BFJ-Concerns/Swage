@@ -15,4 +15,9 @@ export type ScheduleRun = { id: string, schedule_id: string, trigger: ScheduleRu
  * never reached a session (gated out, skipped for overlap, or settled
  * by the schedule's script).
  */
-session_id?: string | null, turn_id?: string | null, gate?: GateDecision | null, script?: ScriptRun | null, output_text?: string | null, error_message?: string | null, created_at: string, started_at?: string | null, completed_at?: string | null, };
+session_id?: string | null,
+/**
+ * Whether that session has since been deleted, so that `session_id`
+ * names nothing that can be opened.
+ */
+session_deleted: boolean, turn_id?: string | null, gate?: GateDecision | null, script?: ScriptRun | null, output_text?: string | null, error_message?: string | null, created_at: string, started_at?: string | null, completed_at?: string | null, };

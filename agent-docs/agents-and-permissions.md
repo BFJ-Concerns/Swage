@@ -436,6 +436,9 @@ dispatching one as `acted_on_session_id`.
 - `delete_topic` answers 409 to an agent whose own session is in the topic, and
   to anyone where the topic holds orientation cards, citations or curation
   assertions. A refusal stops nothing in the topic.
+- `delete_topic` and `delete_conversation` answer with the body of their
+  route, `TopicDeletionResponse` and `ConversationDeletionResponse`: the work
+  stopped, the folders removed and kept, and the schedules deleted with it.
 
 ### Secrets from an agent
 
@@ -1146,6 +1149,16 @@ under the turn that last called the process. When that turn ends, or another
 calls the process, its connections are cut, and it has no network until it is
 called again (`TurnEgress`, `EgressProxy::serve_under`). A process serves one
 conversation, so no other topic's `egress_hosts` decide its connections.
+A plugin tool call whose program throws is told of a host the proxy refused
+since the call began, where the call's arguments or the failure name that
+host, in the words `sandbox_refused` uses (`plugin/tool.rs`,
+`sandbox_refusal::of_hosts_named`). That failure is one after the call ran.
+A call that names no host it reached is not told, connections being recorded
+for the turn and not for the program that made them.
+
+A file tool refused before it writes, for a folder attached read-only or a
+path outside what the session was given, fails as a call that did not run
+(`ToolError::before_execution`, `tool/workspace.rs`).
 
 `swage_sandbox::confine_process` applies the filter and the ruleset to a
 sandbox child at the top of `main`, before the runtime starts a thread, since

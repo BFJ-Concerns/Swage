@@ -227,13 +227,15 @@ pub async fn create_topic_session(
 
 /// `DELETE /api/conversations/:id` — delete a conversation.
 ///
-/// Returns 204 No Content on success, 404 if not found, or 409 where an
-/// agent asks to delete the conversation it is running in.
+/// Answers with what the deletion did besides removing the conversation:
+/// whether work in it was stopped, which schedules went with it, and what
+/// became of the folders Swage made for it. 404 if not found, or 409 where
+/// an agent asks to delete the conversation it is running in.
 pub async fn delete_conversation(
     State(state): State<AppState>,
     caller: RouteCaller,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Json<swage_protocol::client::conversation::ConversationDeletionResponse>, ApiError> {
     if caller.is_session(id) {
         return Err(ApiError::conflict(
             "This is the conversation you are running in, and it cannot be deleted while it \
@@ -242,8 +244,9 @@ pub async fn delete_conversation(
         ));
     }
     crate::stand_in::to_its_end(async move {
-        crate::removal::delete_conversation(&state, id, &caller).await?;
-        Ok(StatusCode::NO_CONTENT)
+        Ok(Json(
+            crate::removal::delete_conversation(&state, id, &caller).await?,
+        ))
     })
     .await
 }

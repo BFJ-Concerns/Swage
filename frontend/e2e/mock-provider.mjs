@@ -215,6 +215,7 @@ async function handle(request, response) {
       `${JSON.stringify({
         prompt: asSaid(body.messages.at(-1)?.content) ?? null,
         system: body.system ?? null,
+        messages: body.messages,
         effort: body.output_config?.effort ?? null,
         model: body.model,
       })}\n`,

@@ -821,6 +821,34 @@ fn relaxations(
                 .into(),
         });
     }
+    // A list that says what commands have beyond the shipped default is a
+    // check relaxed, though the page also shows the list: a reader told that
+    // every shipped check is in force takes it that commands reach nothing
+    // of the kind. The sockets do nothing while the sandbox is off, which is
+    // then the relaxation that is told.
+    if effective.sandbox_enabled && !effective.local_sockets.is_empty() {
+        relaxed.push(RelaxedCheck {
+            check: SecurityCheck::LocalSockets,
+            relaxed_by: relaxed_by(|overrides| overrides.local_sockets.is_some()),
+            detail: format!(
+                "Sandboxed commands may connect to these local sockets, and what listens on \
+                 one runs outside the sandbox: {}.",
+                effective.local_sockets.join(", ")
+            ),
+        });
+    }
+    if !effective.environment_passthrough.is_empty() {
+        relaxed.push(RelaxedCheck {
+            check: SecurityCheck::CommandEnvironment,
+            // The install's alone, set in its configuration file.
+            relaxed_by: SettingsScope::Install,
+            detail: format!(
+                "Every command started for an agent is given these variables of the gateway's \
+                 environment: {}.",
+                effective.environment_passthrough.join(", ")
+            ),
+        });
+    }
     if defaults.access_gate == AccessGateMode::Token
         && effective.access_gate != AccessGateMode::Token
     {
@@ -866,6 +894,8 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
         };
         let (before, after) = (find(prior), find(current));
         let movement = match check {
+            // Told below with what joined and left the list.
+            SecurityCheck::LocalSockets | SecurityCheck::CommandEnvironment => return None,
             SecurityCheck::SessionPreset => {
                 if let Some(movement) = relaxation_movement(before, after, || None) {
                     movement
@@ -1004,6 +1034,8 @@ fn check_name(check: SecurityCheck) -> &'static str {
         SecurityCheck::ApprovalPrompts => "approval prompts",
         SecurityCheck::AccessGate => "access gate",
         SecurityCheck::SessionPreset => "session preset",
+        SecurityCheck::LocalSockets => "local sockets",
+        SecurityCheck::CommandEnvironment => "command environment",
     }
 }
 
@@ -1555,6 +1587,79 @@ mod tests {
             && overrides.permission_preset.is_none()
             && overrides.local_sockets.is_none()
             && overrides.egress_hosts.is_none()
+    }
+
+    /// A socket allowed to sandboxed commands is a check relaxed, by the
+    /// scope whose own list allows it, so that no page says every shipped
+    /// check is in force while one is; and so is a variable of the
+    /// gateway's environment handed to every command.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_allowed_socket_and_a_passed_variable_are_relaxed_checks() {
+        let (state, storage, _root) = fixture().await;
+        let topic = TopicStore::create(
+            storage.as_ref(),
+            NewTopic {
+                name: "Orchard".into(),
+                slug: "orchard".into(),
+            },
+        )
+        .await
+        .expect("topic");
+        let scope = SettingsScope::Topic { topic_id: topic.id };
+        let request = |body| serde_json::from_value::<SaveSecuritySettingsRequest>(body).unwrap();
+        let relaxes = |reading: &SecuritySettingsResponse, check| {
+            reading
+                .relaxed
+                .iter()
+                .find(|entry| entry.check == check)
+                .cloned()
+        };
+
+        let untouched = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .expect("read");
+        assert!(untouched.relaxed.is_empty(), "{:?}", untouched.relaxed);
+
+        let in_topic = save_security_settings(
+            &state,
+            scope.clone(),
+            request(serde_json::json!({ "local_sockets": ["/run/docker.sock"] })),
+        )
+        .await
+        .expect("topic save");
+        let relaxed = relaxes(&in_topic, SecurityCheck::LocalSockets).expect("relaxed");
+        assert_eq!(relaxed.relaxed_by, scope);
+        assert!(relaxed.detail.contains("/run/docker.sock"), "{relaxed:?}");
+        // The install has relaxed nothing itself.
+        let install = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .expect("read");
+        assert!(relaxes(&install, SecurityCheck::LocalSockets).is_none());
+
+        // With the sandbox off nothing is kept from a command, and that is
+        // the relaxation told.
+        let unsandboxed = save_security_settings(
+            &state,
+            scope,
+            request(serde_json::json!({ "sandbox_enabled": false })),
+        )
+        .await
+        .expect("topic save");
+        assert!(relaxes(&unsandboxed, SecurityCheck::LocalSockets).is_none());
+        assert!(relaxes(&unsandboxed, SecurityCheck::Sandbox).is_some());
+
+        state
+            .runtime_config
+            .write()
+            .unwrap()
+            .sandbox
+            .environment_passthrough = vec!["GH_TOKEN".into()];
+        let install = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .expect("read");
+        let relaxed = relaxes(&install, SecurityCheck::CommandEnvironment).expect("relaxed");
+        assert_eq!(relaxed.relaxed_by, SettingsScope::Install);
+        assert!(relaxed.detail.contains("GH_TOKEN"), "{relaxed:?}");
     }
 
     /// The lists of what a command may reach are saved, applied and recorded

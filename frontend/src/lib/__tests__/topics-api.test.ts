@@ -294,10 +294,17 @@ describe("topic workspaces", () => {
 // ---------------------------------------------------------------------------
 
 describe("deleteTopic", () => {
-  it("sends DELETE /api/topics/:id and returns undefined", async () => {
+  it("sends DELETE /api/topics/:id and returns what the gateway says went with it", async () => {
     const fetchMock = vi.mocked(fetch);
-    // Gateway returns 204 No Content on successful delete.
-    fetchMock.mockResolvedValueOnce(mockResponse(null, 204));
+    const answer = {
+      conversations_deleted: 2,
+      conversations_stopped: ["conv-1"],
+      workflow_runs_stopped: [],
+      folders_removed: ["/data/workspaces/conv-1"],
+      folders_kept: [{ path: "/data/workspaces/shared", because: "another session was given it to work in" }],
+      schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }],
+    };
+    fetchMock.mockResolvedValueOnce(mockResponse(answer));
 
     const result = await deleteTopic("proj-1");
 
@@ -305,7 +312,7 @@ describe("deleteTopic", () => {
       method: "DELETE",
       headers: { "x-swage-page-request": "1" },
     });
-    expect(result).toBeUndefined();
+    expect(result).toEqual(answer);
   });
 
   it("throws on non-2xx response", async () => {
