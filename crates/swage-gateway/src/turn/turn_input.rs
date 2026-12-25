@@ -291,6 +291,7 @@ pub(crate) async fn resolve_turn_admission_config(
     scope: &swage_core::ScopeLocation,
     session: &swage_storage::Session,
     instructions: Option<&str>,
+    behind: &crate::work_behind::Behind,
 ) -> Result<(swage_config::ResolvedConfig, bool), GatewayError> {
     let topic_id = session.topic_id;
     let session_id = session.id;
@@ -349,11 +350,14 @@ pub(crate) async fn resolve_turn_admission_config(
     };
 
     // The turn runs under the session's own preset: the scope's default it
-    // started with, or the one the person switched it to.
+    // started with, or the one the person switched it to. A turn an agent
+    // started is held to that agent's as well.
     let mut config = config;
-    config.permission_preset =
+    let own =
         crate::permission_preset::settle(state.storage.as_ref(), session, config.permission_preset)
             .await?;
+    config.permission_preset =
+        crate::permission_preset::held_to(state, session, own, behind).await?;
     // The unrestricted preset relaxes the sandbox for this session.
     config.sandbox.enabled =
         super::workspace::session_policy(&config, &state.config).requests_sandbox();

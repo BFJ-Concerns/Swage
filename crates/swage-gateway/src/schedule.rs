@@ -1537,7 +1537,8 @@ async fn run_body(
         SessionPolicy::Fresh { topic_id, agent_id } => {
             let service =
                 ConversationService::new(state.storage.clone(), state.topic_store.clone())
-                    .with_config(state.active_config(), state.config_root.clone());
+                    .with_config(state.active_config(), state.config_root.clone())
+                    .held_to(crate::permission_preset::limit_of(state, &behind).await?);
             let conversation = service
                 .create_session_in_topic_for_agent(
                     topic_id.expect("stored fresh policy has a scope id"),

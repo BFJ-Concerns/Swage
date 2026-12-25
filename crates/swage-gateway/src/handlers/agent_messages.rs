@@ -202,7 +202,7 @@ async fn execute_external_delegate_message(
     )
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?;
-    let (target_resolved, browser, settled) = {
+    let (mut target_resolved, browser, settled) = {
         let _settings = state.config_updates.lock().await;
         let mut target_resolved = crate::turn::load_agent_config(
             &state,
@@ -241,6 +241,16 @@ async fn execute_external_delegate_message(
             .map_err(|error| ApiError::internal(error.to_string()))?;
         (target_resolved, browser, settled)
     };
+    let work = match &sender_session {
+        Some(sender) => crate::work_behind::of_session(&state, sender.id).await?,
+        None => crate::work_behind::Behind::NOTHING,
+    };
+    target_resolved.permission_preset = crate::permission_preset::for_session_opened_by(
+        &state,
+        target_resolved.permission_preset,
+        &work,
+    )
+    .await?;
     let bounds = match sender_turn_id {
         Some(turn_id) => crate::turn::dispatch_bounds_for_turn(&state, turn_id)
             .await
@@ -287,20 +297,10 @@ async fn execute_external_delegate_message(
     )
     .await;
     let mut session_metadata = serde_json::json!({});
-    let work = match &sender_session {
-        Some(sender) => {
-            let work = crate::work_behind::of_session(&state, sender.id).await?;
-            crate::session_lineage::keep_what_opens(
-                &state,
-                sender.id,
-                &work,
-                &mut session_metadata,
-            )
+    if let Some(sender) = &sender_session {
+        crate::session_lineage::keep_what_opens(&state, sender.id, &work, &mut session_metadata)
             .await?;
-            work
-        }
-        None => crate::work_behind::Behind::NOTHING,
-    };
+    }
     session_metadata[crate::turn::TOOL_OUTPUT_DIRECTORY_METADATA_KEY] =
         serde_json::Value::String(crate::turn::delegated_tool_output_name(delegate_msg.id));
     target_agent_config.tool_output_directory = Some(crate::turn::session_tool_output_directory(
@@ -379,7 +379,7 @@ async fn execute_external_delegate_message(
     );
 
     let executor = DelegationExecutor {
-        admission: Some(crate::turn::admit_delegation(state.clone())),
+        admission: Some(crate::turn::admit_delegation(state.clone(), work.clone())),
         execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
         storage: state.storage.clone(),
         provider,

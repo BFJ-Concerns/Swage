@@ -1751,6 +1751,9 @@ later. **When** takes one of three timings:
 
 Each run starts a new session, or continues one you choose, which lets every run
 see the ones before it. You cannot change that choice once the schedule is made.
+A schedule an agent made runs under that agent's
+[permission preset](agents-and-permissions.md#permission-presets) where it
+allows less than the session's own.
 With **Check first**, a model you name decides before each run whether there is
 anything to do.
 

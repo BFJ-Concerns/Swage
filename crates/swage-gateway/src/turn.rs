@@ -730,21 +730,23 @@ async fn coordinate_turn(
             .await?;
     }
 
-    // Every workflow call takes the dispatching conversation's current
-    // preset, including calls that continue a worker it already created.
+    // Every workflow call takes the preset the work that dispatched the run
+    // now runs under, including calls that continue a worker it already
+    // created, unless the person has switched that worker's session.
     if let Some(run_id) = workflow_run_id
         && let Some(run) = state.storage.get_workflow_run(run_id).await?
         && let Some(dispatching_id) = crate::workflow::dispatching_session(state, &run).await?
     {
-        let dispatching = state
-            .storage
-            .get_session(dispatching_id)
-            .await?
-            .ok_or(GatewayError::ConversationNotFound { id: dispatching_id })?;
+        if state.storage.get_session(dispatching_id).await?.is_none() {
+            return Err(GatewayError::ConversationNotFound { id: dispatching_id });
+        }
+        let work = crate::work_behind::of_workers_run(state, run_id).await?;
         let preset =
-            heap_future::build(|| crate::permission_preset::session_preset(state, &dispatching))
-                .await?;
-        if session.permission_preset != Some(preset) {
+            heap_future::build(|| crate::permission_preset::limit_of(state, &work)).await?;
+        if let Some(preset) = preset
+            && session.permission_preset != Some(preset)
+            && !crate::permission_preset::is_the_persons_choice(state, &session, &work).await?
+        {
             session = state
                 .storage
                 .set_session_permission_preset(session_id, preset)
@@ -763,6 +765,13 @@ async fn coordinate_turn(
         .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
     let scope = topic.location();
 
+    // What an agent set this turn going for, kept before the turn began.
+    let behind = match existing_turn_id {
+        Some(turn_id) => crate::work_behind::kept(state, crate::work_behind::TURN, turn_id).await?,
+        None => None,
+    }
+    .unwrap_or(crate::work_behind::Behind::NOTHING);
+
     // Placement identity is durable, but filesystem authority is not. Check
     // the recorded authority root against today's attachment/location grants
     // and replace the cached write bit before assembly or sandbox creation.
@@ -780,8 +789,14 @@ async fn coordinate_turn(
         if on_configured_model {
             without_own_model(&mut session);
         }
-        let (mut config, output_retries) =
-            resolve_turn_admission_config(state, &scope, &session, instructions.as_deref()).await?;
+        let (mut config, output_retries) = resolve_turn_admission_config(
+            state,
+            &scope,
+            &session,
+            instructions.as_deref(),
+            &behind,
+        )
+        .await?;
         // The person's choice of model, sent with this message, becomes the
         // conversation's own once the turn holds the session.
         if let Some(choice) = model_choice.as_deref() {
@@ -935,6 +950,23 @@ async fn coordinate_turn(
         || cancel_token.clone(),
         |owned| owned.provider_withdrawal().clone(),
     );
+
+    // A session settles its preset at its first turn, which this one is
+    // where the copy read above has none.
+    if let Some(own) = session.permission_preset
+        && own != config.permission_preset
+    {
+        heap_future::build(|| {
+            crate::permission_preset::record_held(
+                state,
+                session_id,
+                prepared_turn_id,
+                own,
+                config.permission_preset,
+            )
+        })
+        .await?;
+    }
 
     if session.dispatch_bounds.task_definition_id.is_some()
         && let Err(error) = crate::experimentation::select_session_variant(

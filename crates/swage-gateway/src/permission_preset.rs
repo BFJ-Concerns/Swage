@@ -8,6 +8,15 @@
 //! answer covers it, and an agent answering questions in the person's place
 //! may not allow that one ([`refuse_agents_switch`]). Applied switches are
 //! recorded with both preset values.
+//!
+//! What an agent sets going is held to the preset the agent runs under: a
+//! session it opens starts under the narrower of its scope's default and
+//! that ([`for_session_opened_by`]), and a turn it starts in a session that
+//! exists runs under the narrower of the session's own and that
+//! ([`held_to`]). Whose preset that is, is kept with the work
+//! ([`crate::work_behind`]), so the rule holds at every depth and is read
+//! afresh each time something starts. Work that is already running keeps
+//! what it started under.
 
 use swage_config::QuestionTimers;
 use swage_core::GatewayError;
@@ -26,6 +35,11 @@ use crate::config_change::{ConfigChange, ConfigChangeCaller, RouteCaller, record
 use crate::error::ApiError;
 use crate::question::{SessionAnswers, deadline, question_place};
 use crate::state::AppState;
+use crate::work_behind::Behind;
+
+/// The entity a switch of a session's preset is recorded against. Only the
+/// person's switches are.
+const SWITCHED_KIND: &str = "session_permission_preset";
 
 /// Resolve the session's preset. When the snapshot has no preset, initialise
 /// it only if storage still has none and use the value returned by storage.
@@ -62,6 +76,118 @@ pub(crate) async fn session_preset(
             })?;
     let config = crate::turn::load_session_config(state, &topic.location(), &session.agent_id)?;
     settle(state.storage.as_ref(), session, config.permission_preset).await
+}
+
+/// The narrowest preset of the sessions that hold `behind`, each as it
+/// stands now, or as it stood when the work was recorded where the session
+/// has been deleted. `None` for the person's own work, which nothing holds.
+pub(crate) async fn limit_of(
+    state: &AppState,
+    behind: &Behind,
+) -> Result<Option<PermissionPreset>, GatewayError> {
+    let mut limit = None::<PermissionPreset>;
+    for holder in behind.held_by() {
+        let preset = match state.storage.get_session(holder.session).await? {
+            Some(session) => Some(session_preset(state, &session).await?),
+            None => holder.preset,
+        };
+        if let Some(preset) = preset {
+            limit = Some(limit.map_or(preset, |limit| limit.narrower(preset)));
+        }
+    }
+    Ok(limit)
+}
+
+/// The preset a new session takes where the work `behind` opens it: its
+/// scope's default, or the preset that work runs under if that is narrower.
+pub(crate) async fn for_session_opened_by(
+    state: &AppState,
+    default: PermissionPreset,
+    behind: &Behind,
+) -> Result<PermissionPreset, GatewayError> {
+    Ok(limit_of(state, behind)
+        .await?
+        .map_or(default, |limit| default.narrower(limit)))
+}
+
+/// The preset `session` does the work `behind` under: its own, or the preset
+/// that work runs under if that is narrower. The session's own stands where
+/// the person chose it ([`is_the_persons_choice`]).
+pub(crate) async fn held_to(
+    state: &AppState,
+    session: &Session,
+    own: PermissionPreset,
+    behind: &Behind,
+) -> Result<PermissionPreset, GatewayError> {
+    let held = for_session_opened_by(state, own, behind).await?;
+    if held != own && is_the_persons_choice(state, session, behind).await? {
+        return Ok(own);
+    }
+    Ok(held)
+}
+
+/// Whether `session` is a helper of the work `behind`, whose preset the
+/// person has switched since that work started it. In a conversation that
+/// is no part of the work, the person's switch says nothing of what another
+/// agent may have done there.
+pub(crate) async fn is_the_persons_choice(
+    state: &AppState,
+    session: &Session,
+    behind: &Behind,
+) -> Result<bool, GatewayError> {
+    let started_it = |id: &Uuid| {
+        crate::work_behind::opened_in(session).is_some_and(|work| work.sessions.contains(id))
+            || session.origin
+                == swage_storage::SessionOrigin::Delegation {
+                    parent_session_id: *id,
+                }
+    };
+    let helper = matches!(
+        session.origin,
+        swage_storage::SessionOrigin::WorkflowWorker { .. }
+    ) || behind.sessions.iter().any(started_it);
+    if !helper {
+        return Ok(false);
+    }
+    Ok(!state
+        .storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            session_id: Some(session.id),
+            entity_kind: Some(SWITCHED_KIND.into()),
+            event_kind: Some("configuration_change".into()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await?
+        .is_empty())
+}
+
+/// Record that a turn of `session` runs under a narrower preset than the
+/// session's own.
+pub(crate) async fn record_held(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    own: PermissionPreset,
+    held: PermissionPreset,
+) -> Result<(), GatewayError> {
+    state
+        .storage
+        .create_audit_event(swage_storage::NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: Some(session_id),
+            entity_kind: "turn".into(),
+            entity_id: turn_id.to_string(),
+            event_kind: "permission_preset_held".into(),
+            summary: format!(
+                "ran under the {} preset of the work that started it, not the session's {}",
+                held.describe(),
+                own.describe()
+            ),
+            metadata: serde_json::json!({ "session_preset": own, "preset": held }),
+        })
+        .await?;
+    Ok(())
 }
 
 pub(crate) async fn read_session(state: &AppState, session_id: Uuid) -> Result<Session, ApiError> {
@@ -373,7 +499,7 @@ async fn publish_switch(
     record_config_change(
         state,
         ConfigChange {
-            entity_kind: "session_permission_preset",
+            entity_kind: SWITCHED_KIND,
             entity_id: &session_id.to_string(),
             action: "switch_permission_preset",
             source,
@@ -394,6 +520,9 @@ async fn publish_switch(
     .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod handed_on_tests;
 
 #[cfg(test)]
 mod tests {
