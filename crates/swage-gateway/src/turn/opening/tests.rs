@@ -964,53 +964,279 @@ async fn a_folder_attached_and_then_detached_is_out_of_the_notes_that_told_of_it
     assert_eq!(conversation.accounts().await[3]["opened_for"], "taken_away");
 }
 
-/// A program that keeps the conversation itself holds what it was sent, so
-/// what was taken away is out of its reach only once it starts another.
-#[tokio::test]
-async fn a_program_keeps_no_conversation_that_held_what_was_taken_away() {
-    let conversation = Conversation::new(vec![says("One."), says("Two."), says("Three.")]).await;
-    let (_folder, id) = conversation.attach_folder("Follow the project.").await;
-    conversation.turn("First").await;
-    let storage = &conversation.storage;
-    let thread = storage
-        .list_by_session(conversation.session_id)
-        .await
-        .unwrap()
-        .remove(0)
-        .id;
-    let kept = swage_storage::model::ProgramConversation {
-        id: "kept".into(),
-        setup: "setup".into(),
-        last_turn_id: Uuid::new_v4(),
-        said_before: String::new(),
+/// Plays Claude Code: keeps what each run is started with in a folder of the
+/// run's own beside itself, and answers in the conversation it is told to go
+/// on with, or in one it names for the run.
+const CLAUDE: &str = r#"#!/bin/sh
+case "$*" in
+*"auth status") echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'; exit ;;
+esac
+cd "$(dirname "$0")" || exit
+run=1
+while [ -e "run-$run" ]; do run=$((run + 1)); done
+mkdir "run-$run"
+conversation="conversation-$run"
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --model) printf %s "$2" > "run-$run/model"; shift ;;
+    --resume) printf %s "$2" > "run-$run/resumed"; conversation=$2; shift ;;
+    --append-system-prompt-file) cat "$2" > "run-$run/handed"; shift ;;
+    esac
+    shift
+done
+cat >> "run-$run/handed"
+cat <<SAID
+{"type":"system","subtype":"init","session_id":"$conversation","mcp_servers":[{"name":"session","status":"connected"}]}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"m$run","model":"a-model"}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}}
+{"type":"result","subtype":"success","is_error":false,"result":""}
+SAID
+"#;
+
+/// The installed Claude Code a conversation's turns run in.
+struct Claude {
+    folder: tempfile::TempDir,
+}
+
+impl Claude {
+    fn installed() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        swage_sandbox::fixtures::write_executable(&folder.path().join("claude"), CLAUDE);
+        Self { folder }
+    }
+
+    /// Run the turns under `config` in this program, on `model`.
+    fn serve(&self, config: &mut swage_config::ResolvedConfig, model: &str) {
+        config.providers.entries.insert(
+            "subscription".into(),
+            swage_config::ProviderEndpointConfig {
+                protocol: swage_config::Protocol::ClaudeSubscription,
+                command: Some(self.folder.path().join("claude").display().to_string()),
+                ..Default::default()
+            },
+        );
+        config.models.default = "claude".into();
+        config.models.entries.insert(
+            "claude".into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "subscription".into(),
+                model_id: model.into(),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn ran(&self, run: usize, what: &str) -> Option<String> {
+        let run = self.folder.path().join(format!("run-{run}"));
+        assert!(run.is_dir(), "the program was not run for this turn");
+        std::fs::read_to_string(run.join(what)).ok()
+    }
+
+    /// The conversation of its own the program was told to go on with.
+    fn resumed(&self, run: usize) -> Option<String> {
+        self.ran(run, "resumed")
+    }
+
+    /// The instructions and the message it was handed.
+    fn handed(&self, run: usize) -> String {
+        self.ran(run, "handed").unwrap()
+    }
+}
+
+/// A value quoted in a note is still in the program's own conversation once
+/// the opening the note belonged to has been replaced, whatever replaced it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_starts_another_conversation_once_a_note_it_holds_is_out_of_the_record() {
+    let conversation = Conversation::new(Vec::new()).await;
+    let claude = Claude::installed();
+    let guidance = conversation.root().join("AGENTS.md");
+    let without_shout = |config: &mut swage_config::ResolvedConfig| {
+        claude.serve(config, "a-model");
+        config.runtime.tools.permissions.deny = vec!["shout".into()];
     };
-    storage
-        .set_program_conversation(thread, Some(&kept))
-        .await
-        .unwrap();
-    storage
-        .set_codex_thread_setup_json(thread, Some("{}"))
-        .await
-        .unwrap();
-    std::fs::write(conversation.root().join("AGENTS.md"), "Answer at length.").unwrap();
+    conversation.configure(without_shout);
+    conversation.turn("First").await;
+    std::fs::write(&guidance, format!("Release with {TOKEN}.")).unwrap();
     conversation.turn("Second").await;
-    assert!(
-        storage
-            .get_program_conversation(thread)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    storage.set_workspace_trust(id, false).await.unwrap();
+    assert_eq!(claude.resumed(2).as_deref(), Some("conversation-1"));
+    assert!(claude.handed(2).contains(TOKEN));
+
+    std::fs::write(&guidance, "Release with the stored token.").unwrap();
+    conversation.configure(|config| claude.serve(config, "a-model"));
     conversation.turn("Third").await;
-    assert_eq!(
-        storage.get_program_conversation(thread).await.unwrap(),
-        None
+    conversation.store_secret(TOKEN).await;
+    conversation.turn("Fourth").await;
+
+    let accounts = conversation.accounts().await;
+    assert_eq!(accounts[2]["opened_for"], "tools");
+    assert_eq!(claude.resumed(3), None);
+    assert!(claude.handed(3).contains("[user] First"));
+    assert!(!claude.handed(3).contains(TOKEN));
+    assert_eq!(claude.resumed(4).as_deref(), Some("conversation-3"));
+    assert!(!claude.handed(4).contains(TOKEN));
+}
+
+/// Where the new opening says all that the program was sent, the program goes
+/// on, and still starts another once something of it is taken away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_goes_on_through_a_change_of_model_or_tools_while_its_opening_stands() {
+    let conversation = Conversation::new(Vec::new()).await;
+    let claude = Claude::installed();
+    let guidance = conversation.root().join("AGENTS.md");
+    std::fs::write(&guidance, format!("Release with {TOKEN}.")).unwrap();
+    conversation.configure(|config| {
+        claude.serve(config, "a-model");
+        config.runtime.tools.permissions.deny = vec!["shout".into()];
+    });
+    conversation.turn("First").await;
+    conversation.configure(|config| claude.serve(config, "a-model"));
+    conversation.turn("Second").await;
+    conversation.configure(|config| claude.serve(config, "another-model"));
+    conversation.turn("Third").await;
+    std::fs::write(&guidance, "Release with the stored token.").unwrap();
+    conversation.store_secret(TOKEN).await;
+    conversation.turn("Fourth").await;
+
+    let opened_for: Vec<_> = conversation
+        .accounts()
+        .await
+        .iter()
+        .map(|account| account["opened_for"].clone())
+        .collect();
+    assert_eq!(opened_for, ["first", "tools", "model", "secret"]);
+    assert_eq!(claude.resumed(2).as_deref(), Some("conversation-1"));
+    assert_eq!(claude.resumed(3).as_deref(), Some("conversation-1"));
+    assert_eq!(claude.ran(3, "model").as_deref(), Some("another-model"));
+    assert_eq!(claude.resumed(4), None);
+    assert!(!claude.handed(4).contains(TOKEN));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_starts_another_conversation_once_reference_material_is_archived() {
+    let conversation = Conversation::new(Vec::new()).await;
+    let claude = Claude::installed();
+    conversation.configure(|config| claude.serve(config, "a-model"));
+    let reference = conversation
+        .attach_reference("Rates", "The rate is nine.")
+        .await;
+    conversation.turn("First").await;
+    conversation.turn("Second").await;
+    conversation
+        .storage
+        .archive_material(reference)
+        .await
+        .unwrap();
+    conversation.turn("Third").await;
+
+    assert!(claude.handed(1).contains("The rate is nine."));
+    assert_eq!(claude.resumed(2).as_deref(), Some("conversation-1"));
+    assert_eq!(claude.resumed(3), None);
+    assert!(!claude.handed(3).contains("The rate is nine."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_starts_another_conversation_where_what_it_was_sent_cannot_be_read_back() {
+    let conversation = Conversation::new(Vec::new()).await;
+    let claude = Claude::installed();
+    conversation.configure(|config| claude.serve(config, "a-model"));
+    conversation.turn("First").await;
+    for record in conversation
+        .storage
+        .db
+        .lock()
+        .await
+        .turn_openings
+        .values_mut()
+    {
+        record.opening = Some(serde_json::json!({}));
+    }
+    conversation.turn("Second").await;
+    assert_eq!(claude.resumed(2), None);
+    assert!(claude.handed(2).contains("[user] First"));
+}
+
+/// Codex is asked for a thread to go on with, or for a new one, as the first
+/// thing in each turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_starts_another_thread_once_a_note_it_holds_is_out_of_the_record() {
+    let mut conversation = Conversation::new(Vec::new()).await;
+    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_side);
+    let (server_read, server_write) = tokio::io::split(server_side);
+    conversation.state.codex_supervisor = swage_codex::AppServerSupervisor::with_client(
+        swage_codex::AppServerConfig::codex(conversation.root().join("codex")),
+        swage_codex::AppServerClient::new(
+            client_write,
+            client_read,
+            std::time::Duration::from_secs(5),
+        ),
     );
-    assert_eq!(
-        storage.get_codex_thread_setup_json(thread).await.unwrap(),
-        None
-    );
+    let opens = |method: &str, thread: &str| {
+        serde_json::json!({
+            "receive": {"method": method},
+            "send": [{"jsonrpc": "2.0", "id": "$request_id", "result": {"thread": {"id": thread}}}],
+        })
+    };
+    let replies = |thread: &str, turn: &str| {
+        serde_json::json!({
+            "receive": {"method": "turn/start", "params": {"threadId": thread}},
+            "send": [
+                {"jsonrpc": "2.0", "id": "$request_id", "result": {"turn": {"id": turn}}},
+                {"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"delta": "Done."}},
+                {"jsonrpc": "2.0", "method": "turn/completed",
+                 "params": {"turn": {"id": turn, "status": "completed", "error": null}}},
+            ],
+        })
+    };
+    // Asked once the turn is over.
+    let tidies = |thread: &str| {
+        serde_json::json!({
+            "receive": {
+                "method": "thread/backgroundTerminals/clean",
+                "params": {"threadId": thread},
+            },
+            "send": [{"jsonrpc": "2.0", "id": "$request_id", "result": {}}],
+        })
+    };
+    let scenario = serde_json::json!({"steps": [
+        opens("thread/start", "one"),
+        replies("one", "first"),
+        tidies("one"),
+        opens("thread/resume", "one"),
+        replies("one", "second"),
+        tidies("one"),
+        opens("thread/start", "two"),
+        replies("two", "third"),
+        tidies("two"),
+    ]});
+    let server = tokio::spawn(async move {
+        swage_codex::fake::run_scenario(
+            &scenario,
+            tokio::io::BufReader::new(server_read),
+            server_write,
+        )
+        .await
+    });
+    let on = |model: &'static str| {
+        move |config: &mut swage_config::ResolvedConfig| {
+            *config = crate::test_support::codex_turn_config();
+            config.models.entries.get_mut("codex").unwrap().model_id = model.into();
+        }
+    };
+    let guidance = conversation.root().join("AGENTS.md");
+    conversation.configure(on("a-model"));
+    conversation.turn("First").await;
+    std::fs::write(&guidance, format!("Release with {TOKEN}.")).unwrap();
+    conversation.turn("Second").await;
+    std::fs::write(&guidance, "Release with the stored token.").unwrap();
+    conversation.configure(on("another-model"));
+    conversation.turn("Third").await;
+
+    let asked = server.await.unwrap().expect("Codex is asked as expected");
+    assert!(asked[3].to_string().contains(TOKEN));
+    assert!(!asked[6].to_string().contains(TOKEN));
+    assert_eq!(asked[6]["params"]["model"], "another-model");
+    assert_eq!(conversation.accounts().await[2]["opened_for"], "model");
 }
 
 fn loads_filing(call: &str) -> Vec<StreamChunk> {

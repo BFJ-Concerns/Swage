@@ -11,8 +11,12 @@
 //! a note asking the model to set a text aside sends the text again. So a
 //! conversation opens afresh, once, where a folder or a reference its opening
 //! or a note since drew on is no longer the agent's ([`lent`]), and where
-//! either holds a value that is now stored as a secret. A program that keeps
-//! the conversation itself then starts another ([`SettledOpening::record`]).
+//! either holds a value that is now stored as a secret.
+//!
+//! A program that keeps the conversation itself goes on in it only while the
+//! records here say everything it was sent ahead of what was said, since
+//! nothing else would tell that a part of it has to go
+//! ([`SettledOpening::record`]).
 //!
 //! Three more things open a conversation afresh, each where nothing would
 //! have been served anyway or no other place will do: another model
@@ -227,6 +231,10 @@ pub(super) struct SettledOpening {
     /// The turn's opening were it to open afresh, with the definitions of
     /// its tools.
     afresh: Option<(SentOpening, Vec<(String, serde_json::Value)>)>,
+    /// The parts of the opening this one takes the place of, where an opening
+    /// that says the same parts says all that has been sent
+    /// ([`StandingOpening::parts_alone`]).
+    replaced: Option<Vec<KeptElement>>,
     /// What the opening stands on, where an earlier turn first sent it.
     rests_on: Option<RestsOn>,
 }
@@ -349,6 +357,18 @@ impl StandingOpening {
                 .iter()
                 .filter(|element| !self.sent.left_out.contains(&element.name))
                 .any(|element| element_holds_a_secret(element, values))
+    }
+
+    /// The parts the opening sent, where they and `tools` are all that has
+    /// been sent: no note was told since, and each tool it listed is among
+    /// `tools`, defined as it was.
+    fn parts_alone(&self, tools: &BTreeMap<String, String>) -> Option<Vec<KeptElement>> {
+        let tools_stand = self
+            .sent
+            .tools
+            .iter()
+            .all(|(name, digest)| tools.get(name) == Some(digest));
+        (self.notes.is_empty() && tools_stand).then(|| self.not_left_out(&self.sent.elements))
     }
 
     /// Those of `elements` the opening's assembly did not leave out.
@@ -549,6 +569,7 @@ pub(super) async fn settle(
             tells_afresh: None,
             lent: turn.lent,
             afresh: None,
+            replaced: None,
             rests_on: None,
         });
     }
@@ -580,6 +601,9 @@ pub(super) async fn settle(
     let all_definitions = || tools.values().cloned().collect::<Vec<_>>();
 
     let secrets = super::provider_record::known_secret_values(state).await;
+    let replaced = standing
+        .as_ref()
+        .and_then(|standing| standing.parts_alone(&afresh.tools));
     let kept = match (standing, &secrets) {
         (None, _) => Err(OpeningReason::First),
         // Whether it holds one cannot be told.
@@ -675,6 +699,8 @@ pub(super) async fn settle(
             tells_afresh: None,
             lent: turn.lent,
             afresh: afresh_record,
+            replaced: replaced
+                .filter(|_| matches!(reason, OpeningReason::Model | OpeningReason::Tools)),
             rests_on: None,
         }),
         Ok((standing, definitions, changed, note, skill_results)) => {
@@ -744,6 +770,7 @@ pub(super) async fn settle(
                 tells_afresh,
                 lent: turn.lent,
                 afresh: afresh_record,
+                replaced: None,
                 rests_on: Some(rests_on),
             })
         }
@@ -857,21 +884,6 @@ impl SettledOpening {
             .as_ref()
             .filter(|account| account.first_sent_by == self.turn_id)
             .map(|account| account.opened_for);
-        if matches!(
-            opened_for,
-            Some(OpeningReason::Secret | OpeningReason::TakenAway | OpeningReason::Unrecoverable)
-        ) {
-            // A program that keeps the conversation holds what was sent
-            // before, so it is handed the conversation anew.
-            state
-                .storage
-                .set_codex_thread_setup_json(self.thread_id, None)
-                .await?;
-            state
-                .storage
-                .set_program_conversation(self.thread_id, None)
-                .await?;
-        }
         let mut record = TurnOpeningRecord {
             turn_id: self.turn_id,
             opening: None,
@@ -894,6 +906,7 @@ impl SettledOpening {
                 .map(|element| element.name.clone())
                 .filter(|name| is_left_out(name, report))
                 .collect();
+            let_go_of_kept_conversations(state, self.thread_id, self.replaced, &sent).await?;
             // One that cannot be checked is not gone on from.
             let secrets = super::provider_record::known_secret_values(state).await;
             sent.held_a_secret = secrets.map_or(true, |values| {
@@ -923,6 +936,38 @@ impl SettledOpening {
                 .map(|rests_on| Arc::new(rests_on.standing_note) as Arc<dyn StandingChanges>),
         })
     }
+}
+
+/// Have a program that keeps the conversation `thread_id` start another, as
+/// the turn opens afresh with `sent` in place of `replaced`. The records
+/// before it are not read again, so nothing would say what else the program
+/// holds: a value quoted there and stored as a secret later would be sent
+/// again.
+async fn let_go_of_kept_conversations(
+    state: &AppState,
+    thread_id: Uuid,
+    replaced: Option<Vec<KeptElement>>,
+    sent: &SentOpening,
+) -> Result<(), swage_core::StorageError> {
+    // A Codex thread keeps the tools and the model it was started with, so a
+    // change of either has to start another.
+    state
+        .storage
+        .set_codex_thread_setup_json(thread_id, None)
+        .await?;
+    let says_it_all = replaced.is_some_and(|replaced| {
+        replaced.iter().eq(sent
+            .elements
+            .iter()
+            .filter(|element| !sent.left_out.contains(&element.name)))
+    });
+    if !says_it_all {
+        state
+            .storage
+            .set_program_conversation(thread_id, None)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Whether the assembly `report` accounts for left the element out.
