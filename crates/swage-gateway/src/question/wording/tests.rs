@@ -81,6 +81,36 @@ async fn a_question_names_what_it_is_about_as_the_person_knows_it() {
         assert!(question.contains(file), "{question}");
     }
 
+    let folder = tempfile::tempdir().unwrap();
+    let attached = crate::service::WorkspaceAttachmentService::from_state(gateway.state.clone())
+        .attach_workspace(
+            topic.id,
+            serde_json::from_value(json!({"path": folder.path()})).unwrap(),
+        )
+        .await
+        .unwrap();
+    let there = folder.path().to_str().unwrap();
+    let path = json!({"topic_id": topic.id, "workspace_id": attached.id});
+    for (operation, body, new) in [
+        (
+            "update_topic_workspace_trust",
+            json!({"is_trusted": true}),
+            "follow",
+        ),
+        (
+            "relink_topic_workspace",
+            json!({"path": "/srv/beds"}),
+            "/srv/beds",
+        ),
+        ("detach_topic_workspace", json!({}), "“Garden notes”"),
+    ] {
+        let call = json!({"operation": operation, "path": path, "body": body});
+        let question = asked(&gateway, tool("topic"), ("topic", call)).await;
+        for part in ["“Garden notes”", there, new] {
+            assert!(question.contains(part), "{question}");
+        }
+    }
+
     // A tool with no words of its own still names what its ids point at.
     let unknown = json!({"action": "tidy_up", "topic_id": topic.id});
     let question = asked(&gateway, tool("broom"), ("broom", unknown)).await;
@@ -122,6 +152,43 @@ async fn an_agent_is_named_as_the_definition_the_call_is_about_names_it() {
         let question = asked(&gateway, limits.clone(), ("agent_definition", delete)).await;
         assert!(question.contains(name), "{question}");
         assert!(question.contains("changes the tools"), "{question}");
+
+        // A name that comes along renames an agent only as it is updated.
+        for (action, tools, renames) in [
+            ("update", Some(json!({"allow": ["shell"]})), true),
+            ("update", None, true),
+            ("delete", None, false),
+            ("set_default", None, false),
+        ] {
+            let mut call = json!({
+                "action": action, "id": "heron", "scope": scope, "display_name": "Egret",
+            });
+            if let Some(tools) = tools {
+                call["tool_permissions"] = tools;
+            }
+            let question = asked(
+                &gateway,
+                tool("agent_definition"),
+                ("agent_definition", call),
+            )
+            .await;
+            let name = name.trim_start_matches("agent ");
+            assert!(question.contains(name), "{question}");
+            assert_eq!(question.contains("Egret"), renames, "{question}");
+        }
+    }
+
+    for (topic, named, other) in [
+        (Value::Null, "with Heron", "Topic heron"),
+        (json!(topic_id), "with Topic heron", "with Heron"),
+    ] {
+        let call = json!({
+            "operation": "set_default_agent",
+            "body": {"agent_id": "heron", "topic_id": topic},
+        });
+        let question = asked(&gateway, tool("topic"), ("topic", call)).await;
+        assert!(question.contains(named), "{question}");
+        assert!(!question.contains(other), "{question}");
     }
 }
 

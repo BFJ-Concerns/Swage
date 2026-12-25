@@ -383,10 +383,16 @@ async fn operation_words(
         ),
         None => "a conversation".to_owned(),
     };
+    // The routes to one folder of a topic call the topic's id `topic_id`.
     let in_topic = async || {
-        topic(&path["id"])
+        let id = path.get("topic_id").unwrap_or(&path["id"]);
+        topic(id)
             .await
             .map_or_else(|| "a topic".to_owned(), |name| format!("the topic {name}"))
+    };
+    let attached = async || match id_of(&path["workspace_id"]) {
+        Some(id) => attached_folder(state, id).await,
+        None => None,
     };
     let folder = || {
         body["path"]
@@ -407,17 +413,24 @@ async fn operation_words(
             )
         }
         "relink_topic_workspace" => format!(
-            "point a folder of {} at {}, which its conversations then have",
+            "give every conversation in {} the folder {} in place of {}",
             in_topic().await,
-            folder()
+            folder(),
+            attached()
+                .await
+                .unwrap_or_else(|| "one it has now".to_owned())
         ),
         "update_topic_workspace_trust" => format!(
-            "{} the instructions in a folder of {}",
+            "{} the instructions in {} of {}",
             if body["is_trusted"] == false {
                 "stop following"
             } else {
                 "follow"
             },
+            attached().await.map_or_else(
+                || "a folder".to_owned(),
+                |path| format!("the folder {path}")
+            ),
             in_topic().await
         ),
         "set_default_agent" => {
@@ -425,10 +438,13 @@ async fn operation_words(
                 Some(name) => format!("new conversations in the topic {name}"),
                 None => "new conversations".to_owned(),
             };
+            // With no topic named, the choice is the installation's, which
+            // takes the definition every topic sees.
+            let chosen_for = id_of(&body["topic_id"]).unwrap_or_default();
             match body["agent_id"].as_str() {
                 Some(agent) => format!(
                     "start {place} with {}",
-                    agent_name(state, agent, session_id).await
+                    agent_name_in(state, agent, chosen_for).await
                 ),
                 None => format!("start {place} with the agent they would otherwise have"),
             }
@@ -619,19 +635,28 @@ async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> O
             "start {place} with the agent they would otherwise have"
         ));
     }
-    let agent = match arguments["display_name"].as_str() {
-        Some(name) => quoted(name),
+    let given = arguments["display_name"].as_str().map(quoted);
+    let agent = match &given {
+        // An agent that is not there yet has the name it is made with. Every
+        // other action takes the one that is there, whatever name comes along.
+        Some(name) if action == "create" => name.clone(),
         // The definition the call is about, which the topic may have one of
         // its own in front of.
-        None if arguments["scope"] != "topic" => {
+        _ if arguments["scope"] != "topic" => {
             agent_name_in(state, arguments["id"].as_str()?, Uuid::nil()).await
         }
-        None => agent_name(state, arguments["id"].as_str()?, session_id).await,
+        _ => agent_name(state, arguments["id"].as_str()?, session_id).await,
     };
+    let renamed = given.filter(|_| action == "update");
     Some(match action {
         "set_default" => format!("start {place} with {agent}"),
         "update" if arguments.get("tool_permissions").is_some() => format!(
-            "change which tools {agent} may use\n\n{}",
+            "{}\n\n{}",
+            match renamed {
+                Some(name) =>
+                    format!("call the agent {agent} {name} and change which tools it may use"),
+                None => format!("change which tools {agent} may use"),
+            },
             tool_lines(
                 DefinedTools(
                     Some(arguments["tool_permissions"].clone()).filter(|tools| !tools.is_null())
@@ -639,7 +664,10 @@ async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> O
                 "every tool your settings allow"
             )
         ),
-        "update" => format!("change the agent {agent}"),
+        "update" => match renamed {
+            Some(name) => format!("change the agent {agent}, and call it {name}"),
+            None => format!("change the agent {agent}"),
+        },
         action => {
             let act = format!("{} the agent {agent}", spaced(action));
             match changed_tools(state, session_id, arguments).await {
@@ -737,10 +765,19 @@ async fn name_of(state: &AppState, id: Uuid) -> Option<String> {
     if let Ok(Some(schedule)) = state.storage.get_schedule(id).await {
         return Some(format!("the schedule {}", quoted(&schedule.message)));
     }
+    if let Some(path) = attached_folder(state, id).await {
+        return Some(format!("the folder {path}"));
+    }
     if let Ok(Some(page)) = state.storage.get_page(id).await {
         return Some(quoted(&page.title));
     }
     None
+}
+
+/// Where the folder attached as `id` is.
+async fn attached_folder(state: &AppState, id: Uuid) -> Option<String> {
+    let attached = state.storage.get_workspace_attachment(id).await;
+    Some(home_as_tilde(&attached.ok().flatten()?.path))
 }
 
 async fn topic_name(state: &AppState, id: Uuid) -> Option<String> {
