@@ -22,9 +22,9 @@ pub(crate) async fn execute_tool(
 ) -> Result<ToolCallResult, SandboxError> {
     let deadline = Instant::now() + timeout;
     let mut guard = by_deadline(deadline, Arc::clone(transport).lock_owned()).await?;
-    let socket = guard.as_mut().ok_or_else(|| SandboxError::Unavailable {
-        message: "no active agent connection — call spawn_agent first".into(),
-    })?;
+    // A call that found the process gone, or could not finish its message,
+    // let go of the connection.
+    let socket = guard.as_mut().ok_or(SandboxError::Ended)?;
 
     // The child sends the previous reply before reading the next request.
     // Drain it first so two large frames cannot block each other.
@@ -332,8 +332,7 @@ mod tests {
                 drop(agent);
             },
         );
-        let error = reply.unwrap_err().to_string();
-        assert!(error.contains("connection closed"), "{error}");
+        assert!(matches!(reply, Err(SandboxError::Ended)), "{reply:?}");
         assert_eq!(stop.reported_cut_off(), Some(CutOff::Started));
     }
 
@@ -362,8 +361,9 @@ mod tests {
 
         assert_eq!(stop.reported_cut_off(), Some(CutOff::NotStarted));
         assert!(host.lock().await.is_none());
-        let error = agent.receive().await.unwrap_err().to_string();
-        assert!(error.contains("before the IPC frame delimiter"), "{error}");
+        // A finished frame would have been read as a request.
+        let read = agent.receive().await;
+        assert!(matches!(read, Err(SandboxError::Ended)), "{read:?}");
     }
 
     #[tokio::test]
@@ -547,7 +547,6 @@ mod tests {
         );
         // The cancellation attempt releases the transport after the failure.
         drop(host.lock().await);
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("connection closed"), "{error}");
+        assert!(matches!(result, Err(SandboxError::Ended)), "{result:?}");
     }
 }

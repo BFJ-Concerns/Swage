@@ -497,16 +497,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_tool_before_spawn_returns_unavailable() {
-        // No transport set — expect an Unavailable error.
+    async fn a_call_with_no_process_to_run_it_says_there_is_none() {
         let sandbox = FallbackSandbox::new(test_config());
 
         let result = sandbox.execute_tool("echo", json!({})).await;
-        assert!(result.is_err(), "expected error before spawn_agent");
-        match result.unwrap_err() {
-            SandboxError::Unavailable { .. } => {}
-            other => panic!("expected SandboxError::Unavailable, got {other:?}"),
-        }
+        assert!(matches!(result, Err(SandboxError::Ended)), "{result:?}");
     }
 
     #[tokio::test]

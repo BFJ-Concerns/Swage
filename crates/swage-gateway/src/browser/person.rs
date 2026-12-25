@@ -152,14 +152,10 @@ impl BrowserHost {
         if !start {
             return running
                 .filter(|process| !process.closed.is_cancelled())
-                .zip(state.sessions.existing(key))
+                .zip(state.sessions.running(key))
                 .ok_or(PersonPageError::NothingOpen);
         }
-        if running.is_some_and(|process| process.closed.is_cancelled()) {
-            // Clears away the browser that died, which a call of the agent's
-            // is told of; the person asked for a page and gets one.
-            let _ = state.ensure_process(&self.config, &self.own_port).await;
-        }
+        state.forget_ended().await;
         let process = state
             .ensure_process(&self.config, &self.own_port)
             .await
@@ -266,7 +262,7 @@ impl BrowserTurn {
             .lock()
             .await
             .sessions
-            .existing(&self.session_id)
+            .existing(&self.session_id)?
             .ok_or_else(|| refused(hand_over_definition::NO_PAGE).before_execution())?;
         let site = page
             .clone()
