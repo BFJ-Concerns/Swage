@@ -801,8 +801,8 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         child_tool_calls[0]
             .result
             .as_deref()
-            .is_some_and(|result| result.contains("not permitted")),
-        "the inherited-bound tool call should leave a denied audit record: {child_tool_calls:?}"
+            .is_some_and(|result| result.contains("tool:shell")),
+        "a tool its inherited bounds leave out is refused by name: {child_tool_calls:?}"
     );
 
     let (tx, _rx) = mpsc::unbounded_channel();
