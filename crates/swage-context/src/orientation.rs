@@ -401,7 +401,8 @@ const MISSING_WORKING_DIRECTORY_RELINK: &str = "\
 You can also put this right with the `topic` tool: `list_directories` lists \
 the folders inside any one folder on this machine, for finding where it \
 went, and `relink_topic_workspace` points the topic at the place it is in \
-now. The operator may be asked to approve either. A relinked folder keeps \
+now. A relink waits for the operator's yes, except in a session that runs \
+unrestricted, where nobody is asked. A relinked folder keeps \
 the trust and access it had at the old path, and the listing shows no files, \
 so relink when the name, or what you have been told, settles that it is the \
 same folder; where that is in doubt, put the likely folders to the operator, \
@@ -432,14 +433,16 @@ again from the next turn.";
 /// How an agent with the `topic` tool has the new place accepted. It stands
 /// in for [`MISSING_WORKING_DIRECTORY_RELINK`], under which a matching name
 /// is enough to relink. The operator's word is asked for because the call
-/// alone does not always ask them, as where they have questions skipped.
+/// alone does not ask them in an unrestricted session, or where they have
+/// questions skipped.
 const WORKSPACE_LEADS_ELSEWHERE_RELINK: &str = "\
 With the `topic` tool, a workspace whose path now leads somewhere else can be \
 relinked to that place: give the place to `relink_topic_workspace` as the \
-path. The trust and access the workspace had then apply there, and the \
-operator is not always asked to approve the call, so make it only when they \
-have said, to you or through whoever sent you this work, that the place is \
-the one they mean. A matching name does not settle it. Once it is relinked \
+path. The trust and access the workspace had then apply there. The call waits \
+for the operator's yes, except in a session that runs unrestricted, where \
+nobody is asked, so make it only when they have said, to you or through \
+whoever sent you this work, that the place is the one they mean. A matching \
+name does not settle it. Once it is relinked \
 you can work there straight away, giving full paths.";
 
 /// The paragraphs on missing workspaces, for a session that has any. They
