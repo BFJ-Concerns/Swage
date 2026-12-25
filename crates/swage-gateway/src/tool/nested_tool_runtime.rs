@@ -12,7 +12,9 @@ use swage_protocol::client::question::QuestionSubject;
 use swage_python::worker_protocol::WorkerToolError;
 use swage_storage::model::NewToolCall;
 use swage_storage::store::Storage;
-use swage_tool::context::{CallProgress, NestedCallProgress, SerializableToolContext, ToolContext};
+use swage_tool::context::{
+    CallProgress, NestedCallProgress, SerializableToolContext, ToolContext, serialise_tool_context,
+};
 use swage_tool::dispatch::ToolDispatcher;
 use swage_tool::question::{AskQuestion, ToolQuestion};
 
@@ -34,6 +36,9 @@ pub struct NestedToolRuntime {
     /// a nested call that needs an answer asks through it, as the model's
     /// own call would. Absent where nobody can be asked.
     questions: Option<Arc<dyn AskQuestion>>,
+    /// What the turn may use, the limits its work came with among it: a
+    /// nested call is held to them as the turn's own call is.
+    access: Option<Arc<crate::turn::TurnAccess>>,
     /// Where the call running the nested calls reports what it has done:
     /// each nested call registers under it, so the caller's settler waits
     /// for a cut-short nested call to settle with what it had done.
@@ -45,6 +50,31 @@ pub struct NestedToolRuntime {
 }
 
 impl NestedToolRuntime {
+    /// Run calls for the one `running` serves, which is `call_id` of
+    /// `turn_id`: each as that call's turn would run it, asking through it
+    /// and reporting under it.
+    pub(crate) fn for_call(
+        running: &GatewayToolContext,
+        dispatcher: Arc<ToolDispatcher>,
+        turn_id: Uuid,
+        call_id: String,
+    ) -> Self {
+        Self {
+            app_state: running.app_state().cloned(),
+            questions: running.questions(),
+            access: running.access().cloned(),
+            progress: running.call_progress().cloned(),
+            ..Self::new(
+                dispatcher,
+                running.ws_tx().clone(),
+                Arc::clone(running.storage()),
+                turn_id,
+                call_id,
+                serialise_tool_context(running),
+            )
+        }
+    }
+
     pub fn new(
         dispatcher: Arc<ToolDispatcher>,
         ws_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -62,6 +92,7 @@ impl NestedToolRuntime {
             base_context,
             app_state: None,
             questions: None,
+            access: None,
             progress: None,
             position_counter: AtomicI32::new(0),
             stops: NestedStops::default(),
@@ -69,18 +100,21 @@ impl NestedToolRuntime {
     }
 
     /// Ask the nested calls' questions through the running call's gate.
+    #[cfg(test)]
     pub fn with_questions(mut self, questions: Option<Arc<dyn AskQuestion>>) -> Self {
         self.questions = questions;
         self
     }
 
     /// Register each nested call under `progress`, the running call's.
+    #[cfg(test)]
     pub fn with_call_progress(mut self, progress: Option<CallProgress>) -> Self {
         self.progress = progress;
         self
     }
 
     /// Run the nested calls in this gateway.
+    #[cfg(test)]
     pub fn with_app_state(mut self, app_state: Option<crate::state::AppState>) -> Self {
         self.app_state = app_state;
         self
@@ -731,10 +765,12 @@ impl NestedToolRuntime {
         &self,
         ctx: &SerializableToolContext,
     ) -> crate::tool_executor::GatewayToolContext {
-        crate::tool_executor::GatewayToolContext::new(ctx, self.ws_tx.clone(), self.storage.clone())
+        let mut nested = GatewayToolContext::new(ctx, self.ws_tx.clone(), self.storage.clone())
             .with_app_state(self.app_state.clone())
             .with_questions(self.questions.clone())
-            .on_session_behalf()
+            .on_session_behalf();
+        nested.access = self.access.clone();
+        nested
     }
 
     /// Run a nested call through the turn's gates, settling each question it
@@ -2534,6 +2570,104 @@ mod tests {
             .map(|event| event.summary)
             .collect();
         assert_eq!(summaries, ["tool file_list cancelled"]);
+    }
+
+    /// A yes the person keeps for the session was not given to the run that
+    /// handed on the turn's work, so where that run has to ask about a tool a
+    /// nested call of it waits for a yes too. Here nobody can give one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_nested_call_keeps_to_the_limits_the_turn_s_work_came_with() {
+        use crate::turn::{Limits, TurnAccess};
+        use swage_protocol::client::permission::PermissionPreset;
+        use swage_protocol::client::question::{QuestionSubject, RememberedAnswer, RememberedFor};
+        use swage_storage::store::{ApprovalStore, AuditStore};
+        use swage_tool::dispatch::ToolDispatcher;
+        use swage_tool::permission::{PermissionConfig, RequireApprovalEntry};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = crate::state::AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(Vec::new()),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let turn_id = create_turn(storage.as_ref()).await;
+        let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+        let session_id = ThreadStore::get(storage.as_ref(), turn.thread_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .session_id;
+        let answer = RememberedAnswer {
+            subject: QuestionSubject::ToolCall {
+                tool: "file_list".into(),
+                action: None,
+            },
+            remembered_for: RememberedFor::Session { session_id },
+            leaves_out: Vec::new(),
+        };
+        storage.remember_answer(answer, None).await.unwrap();
+        let permissions = PermissionConfig {
+            allow: vec!["*".into()],
+            require_approval: vec![RequireApprovalEntry {
+                tool_name: "file_list".into(),
+                ..Default::default()
+            }],
+            ..PermissionConfig::default()
+        };
+        let tools = crate::tool::ToolDispatcher::allow_all(crate::startup::workspace_tools(
+            &swage_config::ResolvedConfig::default(),
+            crate::tool::shell::ShellEnvironment::Constructed,
+        ));
+        let dispatcher = Arc::new(ToolDispatcher::new(
+            Arc::clone(tools.registry()),
+            permissions,
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        ));
+
+        let asks = swage_tool::run_access::RunAccess {
+            preset: PermissionPreset::TakesWhatItNeeds,
+            asks: vec!["tool:file_list".parse().unwrap()],
+            ..Default::default()
+        };
+        for limits in [Limits::NONE, Limits::of(asks)] {
+            let limited = limits != Limits::NONE;
+            let mut context = parent_context(turn_id);
+            context.session_id = session_id.to_string();
+            context.working_directory = dir.path().to_path_buf();
+            let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut running = crate::tool_executor::GatewayToolContext::new(
+                &context,
+                ws_tx,
+                Arc::clone(&storage) as Arc<dyn Storage>,
+            )
+            .with_app_state(Some(state.clone()));
+            running.access = Some(Arc::new(
+                TurnAccess::for_tests(&state, session_id, PermissionPreset::TakesWhatItNeeds)
+                    .under(limits),
+            ));
+            let result =
+                NestedToolRuntime::for_call(&running, Arc::clone(&dispatcher), turn_id, "p".into())
+                    .dispatch_tool("file_list", json!({ "path": dir.path() }))
+                    .await;
+            assert_eq!(result.is_err(), limited, "{result:?}");
+        }
+        let decided: Vec<_> = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_kind == "resource_decided")
+            .map(|event| event.metadata["resource"].clone())
+            .collect();
+        assert_eq!(decided, ["tool:file_list", "tool:file_list"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

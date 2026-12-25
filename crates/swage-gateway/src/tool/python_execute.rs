@@ -12,7 +12,7 @@ use swage_python::{PythonWorkerError, PythonWorkerRuntime, WorkerBoundary, Worke
 
 use crate::tool_executor::PythonBoundary;
 use swage_storage::store::Storage;
-use swage_tool::context::{ToolContext, serialise_tool_context};
+use swage_tool::context::ToolContext;
 
 use super::Tool;
 use super::program_output::{Capture, Printout};
@@ -191,19 +191,12 @@ impl Tool for PythonExecuteTool {
                 parent_call_id: parent_call_id.to_string(),
                 storage: Arc::clone(&self.storage),
             }),
-            Some(ToolInvocation::Turn(turn_id)) => Box::new(
-                NestedToolRuntime::new(
-                    Arc::clone(&execution.dispatcher),
-                    gateway_ctx.ws_tx().clone(),
-                    Arc::clone(&self.storage),
-                    *turn_id,
-                    parent_call_id.to_string(),
-                    serialise_tool_context(ctx),
-                )
-                .with_app_state(gateway_ctx.app_state().cloned())
-                .with_questions(ctx.questions())
-                .with_call_progress(ctx.call_progress().cloned()),
-            ),
+            Some(ToolInvocation::Turn(turn_id)) => Box::new(NestedToolRuntime::for_call(
+                gateway_ctx,
+                Arc::clone(&execution.dispatcher),
+                *turn_id,
+                parent_call_id.to_string(),
+            )),
             None => {
                 return Err(ToolError::ExecutionFailed {
                     name: self.name().to_owned(),

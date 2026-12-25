@@ -174,6 +174,13 @@ impl TurnAccess {
         }
     }
 
+    /// The same turn, its work handed on with `limits`.
+    #[cfg(test)]
+    pub(crate) fn under(mut self, limits: Limits) -> Self {
+        self.handed_on = limits.hold(&mut self.config);
+        self
+    }
+
     /// What a turn under `agent_config` may use in a session with no topic.
     #[cfg(test)]
     pub(crate) fn of_test_turn(state: &AppState, agent_config: &AgentConfig) -> Self {
