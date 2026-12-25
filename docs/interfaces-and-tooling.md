@@ -1634,9 +1634,10 @@ gateway have restarted too. Swage shows you the page, so it does not matter
 that the gateway's machine has no screen or that you are on a phone. There
 are three ways to it:
 
-- An agent asks you to, in the conversation. **Open the page** on the
-  question takes you to the page as the agent left it, and **Not now** tells
-  the agent that you will not.
+- An agent asks you to, in the conversation, whatever the session's
+  permissions: one that needs your leave for nothing still cannot sign in for
+  you. **Open the page** on the question takes you to the page as the agent
+  left it, and **Not now** tells the agent that you will not.
 - **Use its browser yourself**, among a session's actions, takes the page its
   agent has open, whether or not the agent asked.
 - **Settings → Security → Signing in yourself** opens a website with no agent
@@ -1665,10 +1666,12 @@ It is masked in the field, and wherever the page repeats four characters or
 more of it, for as long as the page is open. The agent gets no picture of the
 page while it shows.
 
-Nothing you type goes into a record or a log. The audit trail records that
-you took a page and handed it back, with the website's address and nothing
-else of the page. Handing a page back also lets that session's agent read
-the website it is on.
+Swage does not record or log your typing. The audit trail records that you
+took a page and handed it back, with the website's address and nothing else
+of the page. Once you hand a page back, though, what its agent reads there is
+kept with the session, as with any page it reads: a name or an email address
+still showing is part of that, and a password or a code is masked in it too.
+Handing a page back also lets that session's agent read the website it is on.
 
 A page you leave open closes after thirty minutes without your looking at it.
 Its agent is not given it, and is told that the step was not taken. If you

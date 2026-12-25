@@ -2921,7 +2921,8 @@ an `option` by exact label or value. To scroll, pass `direction` (`up` or
 a `secret://` reference is typed as the secret's value, only where
 [its scope covers the page](#where-a-tool-may-use-a-secret).
 
-`browser_hand_over` raises a `sign_in` question on every preset and returns
+`browser_hand_over` raises a `sign_in` question on every preset, and where
+permissions are skipped (`TurnApprovalScope::asks_for_a_tool`), and returns
 a snapshot of the page once the person hands it back. It is refused, with
 nobody asked, in an unattended turn and where the session has no website
 open. While the person has a session's page, because of this or because they
@@ -2964,10 +2965,13 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
 - What is kept is held in memory only, as runs of four characters or more,
   and joins `SiteGate::typed_secrets` when the page is handed back. Fields of
   those kinds left filled are masked by element, and no screenshot is taken
-  while one is on the page (`PageSession::kept_fields`). The debug output of these requests names
-  their kind alone, and the log filter caps the browser's transport libraries
-  at `info`, below the level at which they write messages
-  (`startup.rs::build_log_filter`).
+  while one is on the page (`PageSession::kept_fields`).
+- The inputs themselves are neither recorded nor logged: the debug output of
+  these requests names their kind alone, and the log filter caps the
+  browser's transport libraries at `info`, below the level at which they
+  write messages (`startup.rs::build_log_filter`). What was typed and is not
+  kept from the agent is recorded where the agent then reads it, in the
+  tool's result and the full snapshot's file, as any page's text is.
 - `browser_page_taken` and `browser_page_returned` audit events (entity kind
   `browser_page`) record the site's origin, whether it was finished and handed
   back, and how long it was open.

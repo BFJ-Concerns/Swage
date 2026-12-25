@@ -63,8 +63,9 @@
   <p class="lead">
     Open a website in the browser your agents use, and sign in there yourself.
     It stays signed in, for every agent that may open the website. What you
-    type goes to the website: Swage keeps no record of it, and shows no agent a
-    password or a code.
+    type goes to the website, and no agent is shown a password or a code. If you
+    hand a page to an agent, it reads whatever else the page still shows, and
+    that is kept with its session.
   </p>
 
   <form onsubmit={start}>
