@@ -723,7 +723,7 @@ async fn a_service_the_person_allowed_for_the_session_is_open_to_its_later_turns
     let Some(turn) = turn(PermissionPreset::Workspace, None).await else {
         return;
     };
-    let (listener, name, mut connect) = turn.service();
+    let (listener, name, connect) = turn.service();
     let result = turn.call("shell", connect.clone()).await.unwrap();
     assert_eq!(result[REFUSED]["lacks"][0]["name"], name, "{result}");
 
@@ -731,9 +731,64 @@ async fn a_service_the_person_allowed_for_the_session_is_open_to_its_later_turns
     let result = turn.call("shell", connect.clone()).await.unwrap();
     assert_eq!(result["success"], true, "{result}");
     assert!(listener.accept().is_ok(), "the command connected");
-    connect[NEEDS] = json!([name]);
-    let result = turn.call("shell", connect).await.unwrap();
+    let mut named = connect.clone();
+    named[NEEDS] = json!([name]);
+    let result = turn.call("shell", named).await.unwrap();
     assert_eq!(result["success"], true, "{result}");
+
+    // Forgotten while the turn runs, it is shut to the turn's next command.
+    forget_what_is_remembered(&turn.state).await;
+    let result = turn.call("shell", connect).await.unwrap();
+    assert_eq!(result["success"], false, "{result}");
+    assert_eq!(result[REFUSED]["lacks"][0]["name"], name, "{result}");
+    turn.end().await;
+}
+
+/// Forget each answer the install remembers, as the person does in Settings.
+async fn forget_what_is_remembered(state: &AppState) {
+    for kept in state.storage.every_remembered_answer().await.unwrap() {
+        crate::question::forget_remembered_answer(
+            axum::extract::State(state.clone()),
+            crate::config_change::RouteCaller::default(),
+            axum::extract::Path(kept.id),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// A yes given while the turn runs and remembered for the session is the
+/// remembered one, and goes when that does. One given for the turn stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_remembered_during_a_turn_is_the_turns_until_it_is_forgotten() {
+    use swage_protocol::client::question::{RememberedAnswer, RememberedFor};
+    let Some(turn) = turn(PermissionPreset::Workspace, None).await else {
+        return;
+    };
+    let session_id = turn.ctx.base.session_id().parse().unwrap();
+    let access = TurnAccess::for_tests(&turn.state, session_id, PermissionPreset::Workspace);
+    let notes = turn.notes.to_str().unwrap();
+    for remembered in [
+        Resource::folder(notes, LocationAccess::Write),
+        "site:intranet.test".parse().unwrap(),
+        "service:/run/engine.sock".parse().unwrap(),
+    ] {
+        let answer = RememberedAnswer {
+            subject: QuestionSubject::for_resource(&remembered),
+            remembered_for: RememberedFor::Session { session_id },
+            leaves_out: Vec::new(),
+        };
+        let storage = &turn.state.storage;
+        storage.remember_answer(answer, None).await.unwrap();
+        access.keep(remembered.clone()).await;
+        assert_eq!(access.now().await.standing(&remembered), Standing::Has);
+        forget_what_is_remembered(&turn.state).await;
+        let standing = access.now().await.standing(&remembered);
+        assert_eq!(standing, Standing::MustAsk, "{remembered}");
+
+        access.keep(remembered.clone()).await;
+        assert_eq!(access.now().await.standing(&remembered), Standing::Has);
+    }
     turn.end().await;
 }
 

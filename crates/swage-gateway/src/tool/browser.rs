@@ -195,7 +195,7 @@ async fn reach_site(
             access
                 .record(&reported, standing, &Decision::Taken, &call)
                 .await?;
-            access.keep(site(&host));
+            access.keep(site(&host)).await;
             Ok(SiteReach::Decided)
         }
         Standing::CannotHave => {
@@ -239,7 +239,7 @@ async fn ask_for_site(
             return Err(QuestionError::Unavailable);
         }
         if answer.is_ok() {
-            access.keep(site);
+            access.keep(site).await;
         }
     }
     answer.map(drop)

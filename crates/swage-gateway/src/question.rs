@@ -91,7 +91,7 @@ pub(crate) async fn remember_answer(
         .remember_answer(answer.leaving_out(leaves_out.to_vec()), Some(approval.id))
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
-    // A remembered location is a grant the turn's sandbox is derived from.
+    // What is remembered is what the turn's sandbox is derived from.
     state.sandbox_grants.changed();
     Ok(())
 }
@@ -206,24 +206,20 @@ pub(crate) async fn forget_remembered_answer(
         .map_err(|error| ApiError::internal(error.to_string()))?
         .ok_or_else(|| ApiError::not_found("remembered answer", id))?;
 
-    match answer.subject {
-        QuestionSubject::Location { .. } => state.sandbox_grants.changed(),
-        QuestionSubject::Site { host } => {
-            if let Some(browser) = state.browser_runtime.host().await {
-                let session = match answer.remembered_for {
-                    RememberedFor::Session { session_id } => Some(session_id.to_string()),
-                    // Site questions offer session and install scopes.
-                    RememberedFor::Topic { .. } | RememberedFor::Everywhere => None,
-                };
-                browser.forget_site(&host, session.as_deref());
-            }
-        }
-        QuestionSubject::ToolCall { .. }
-        | QuestionSubject::Skill { .. }
-        | QuestionSubject::Secret { .. }
-        | QuestionSubject::Resource { .. }
-        | QuestionSubject::Unsandboxed
-        | QuestionSubject::Unrestricted => {}
+    // The running turns' sandboxes are derived from what is remembered, so
+    // each looks again before its next command, as it does when an answer is
+    // kept.
+    state.sandbox_grants.changed();
+    // The browser keeps the sites it has decided.
+    if let QuestionSubject::Site { host } = answer.subject
+        && let Some(browser) = state.browser_runtime.host().await
+    {
+        let session = match answer.remembered_for {
+            RememberedFor::Session { session_id } => Some(session_id.to_string()),
+            // Site questions offer session and install scopes.
+            RememberedFor::Topic { .. } | RememberedFor::Everywhere => None,
+        };
+        browser.forget_site(&host, session.as_deref());
     }
     Ok(axum::http::StatusCode::NO_CONTENT)
 }

@@ -1457,8 +1457,8 @@ every answer, and every remembered answer is in the audit trail.
 **Settings → Security** lists every answer the install remembers under
 **Allowed without asking**, with where each applies; a topic's own Security
 tab lists those given for that topic. **Forget** removes one: Swage asks
-again from the next turn, and a forgotten location also leaves a running
-turn's sandbox from its next command.
+again from the next turn, and a forgotten folder, site or local service is
+closed to a running turn too, from its next command or browser step.
 
 ### Timeout behaviour
 

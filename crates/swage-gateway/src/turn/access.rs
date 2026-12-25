@@ -440,7 +440,7 @@ impl TurnAccess {
                 _ => false,
             };
             if !for_the_call {
-                self.keep(resource);
+                self.keep(resource).await;
             }
         }
         Ok(())
@@ -448,13 +448,20 @@ impl TurnAccess {
 
     /// Have `resource` for the rest of the turn. The decision that gave it is
     /// recorded first.
-    pub(crate) fn keep(&self, resource: Resource) {
-        // Two calls made at once may each have named it.
-        let mut taken = self.taken();
-        if !taken.contains(&resource) {
-            taken.push(resource);
+    ///
+    /// Where the person's yes was remembered, the turn has it by that answer
+    /// and for as long as it stands, so forgetting it closes it to this turn
+    /// too. A tool is kept all the same: the model is offered it from here.
+    pub(crate) async fn keep(&self, resource: Resource) {
+        let by_an_answer = !matches!(resource.item, ResourceItem::Tool { .. })
+            && self.now().await.standing(&resource) == Standing::Has;
+        if !by_an_answer {
+            // Two calls made at once may each have named it.
+            let mut taken = self.taken();
+            if !taken.contains(&resource) {
+                taken.push(resource);
+            }
         }
-        drop(taken);
         self.state.sandbox_grants.changed();
     }
 

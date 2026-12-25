@@ -818,7 +818,8 @@ mod tests {
             let turn = Arc::get_mut(&mut source.access).unwrap();
             if access == LocationAccess::Read {
                 turn.agent_config.working_directory_source = None;
-                turn.keep(Resource::folder(root.path().to_str().unwrap(), access));
+                turn.keep(Resource::folder(root.path().to_str().unwrap(), access))
+                    .await;
             }
             let policy = source.derive().await.unwrap().reach;
             assert!(policy.read_only_paths.contains(&path), "{access}");
