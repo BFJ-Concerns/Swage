@@ -646,6 +646,51 @@ async fn a_schedule_follows_the_conversation_that_made_it() {
     }
 }
 
+/// A yes to what an agent's work asked in a freer conversation lets that one
+/// thing go ahead: the turn that goes on with the work is held as the one that
+/// asked was, and the person's own next turn there is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_taken_up_after_a_yes_is_still_held_to_who_started_it() {
+    let on = Gateway::new(acting_turns(3)).await;
+    let starter = on.conversation(ReadOnly).await;
+    let freer = on.conversation(Unrestricted).await;
+    on.sends(agent_in(starter), freer).await;
+    on.finishes(freer, 1).await;
+    let asked_in = on.turns(freer).await[0].id;
+
+    let subject = QuestionSubject::Site {
+        host: "example.org".into(),
+    };
+    crate::question::waiting::leave(
+        &on.state,
+        freer,
+        "gateway",
+        Some(asked_in),
+        swage_tool::question::ToolQuestion {
+            subject,
+            prompt: "Let the assistant use example.org in the browser?".into(),
+            tool_name: "browser_navigate".into(),
+            arguments: serde_json::json!({ "url": "https://example.org" }),
+            context: None,
+            timeout_secs: None,
+            timeout_policy: None,
+            hook_name: None,
+        },
+    )
+    .await
+    .unwrap();
+    crate::question::in_words::answer(&on.state, freer, None, "allow")
+        .await
+        .unwrap()
+        .expect("the question takes the answer");
+    on.finishes(freer, 2).await;
+    assert_eq!(on.acted_in(freer), 0, "held as the turn that asked was");
+
+    on.sends(RouteCaller::PERSON, freer).await;
+    on.finishes(freer, 3).await;
+    assert_eq!(on.acted_in(freer), 1, "the person's own");
+}
+
 /// Work outlives the conversation that started it: once that is deleted, the
 /// preset recorded with the work is the limit. Work 0.1.0 recorded says only
 /// whose it is, and is held to that conversation while there is one.

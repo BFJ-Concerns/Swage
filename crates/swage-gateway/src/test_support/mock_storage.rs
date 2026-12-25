@@ -5441,12 +5441,8 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         &self,
         input: swage_storage::NewQueuedTurnInput,
     ) -> Result<swage_storage::QueuedTurnInput, StorageError> {
-        let queued = enqueue_mock_turn_input(&mut *self.db.lock().await, input, Uuid::new_v4());
-        if self.pause_after_enqueue.swap(false, Ordering::SeqCst) {
-            self.enqueue_committed.notify_one();
-            self.enqueue_release.notified().await;
-        }
-        Ok(queued)
+        self.enqueue_reserved_turn_input(Uuid::new_v4(), input)
+            .await
     }
 
     async fn enqueue_reserved_turn_input(
@@ -5454,11 +5450,12 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         id: Uuid,
         input: swage_storage::NewQueuedTurnInput,
     ) -> Result<swage_storage::QueuedTurnInput, StorageError> {
-        Ok(enqueue_mock_turn_input(
-            &mut *self.db.lock().await,
-            input,
-            id,
-        ))
+        let queued = enqueue_mock_turn_input(&mut *self.db.lock().await, input, id);
+        if self.pause_after_enqueue.swap(false, Ordering::SeqCst) {
+            self.enqueue_committed.notify_one();
+            self.enqueue_release.notified().await;
+        }
+        Ok(queued)
     }
 
     async fn enqueue_delegation_continuation(

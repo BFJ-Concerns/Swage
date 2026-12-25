@@ -785,10 +785,9 @@ async fn coordinate_turn(
 
     // What an agent set this turn going for, kept before the turn began.
     let behind = match existing_turn_id {
-        Some(turn_id) => crate::work_behind::kept(state, crate::work_behind::TURN, turn_id).await?,
-        None => None,
-    }
-    .unwrap_or(crate::work_behind::Behind::NOTHING);
+        Some(turn_id) => crate::work_behind::of_turn(state, turn_id).await?,
+        None => crate::work_behind::Behind::NOTHING,
+    };
 
     // Placement identity is durable, but filesystem authority is not. Check
     // the recorded authority root against today's attachment/location grants

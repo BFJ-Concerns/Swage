@@ -122,6 +122,7 @@ pub(crate) async fn queue_input_with_options(
         attendance,
         Vec::new(),
         found_holding,
+        &crate::work_behind::Behind::NOTHING,
     )
     .await
 }
@@ -131,7 +132,8 @@ pub(crate) async fn queue_input_with_options(
 /// chose to queue, if any (`queue_arrival`). The row's commit and
 /// its announcement run on a task of their own, so a caller whose request
 /// is dropped once the row is committed still leaves it announced and its
-/// drain started.
+/// drain started. `behind` is the work the input goes on with, which holds
+/// the turn that runs it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn queue_input_with_attribution(
     state: &AppState,
@@ -145,7 +147,18 @@ pub(crate) async fn queue_input_with_attribution(
     attendance: QueueAttendance,
     delivery_targets: Vec<crate::channel_gateway::DeliveryTarget>,
     found_holding: Option<Uuid>,
+    behind: &crate::work_behind::Behind,
 ) -> Result<QueuedMessageView, GatewayError> {
+    // Kept before the input is there for a turn to take.
+    let id = Uuid::new_v4();
+    crate::work_behind::keep(
+        state,
+        Some(session_id),
+        crate::work_behind::QUEUED_INPUT,
+        id,
+        behind,
+    )
+    .await?;
     let input = NewQueuedTurnInput {
         requested_model,
         turn_options,
@@ -168,12 +181,10 @@ pub(crate) async fn queue_input_with_attribution(
     };
     let state = state.clone();
     tokio::spawn(async move {
-        queue_arrival(
-            &state,
-            session_id,
-            found_holding,
-            state.storage.enqueue_turn_inputs(vec![input]),
-        )
+        queue_arrival(&state, session_id, found_holding, async {
+            let queued = state.storage.enqueue_reserved_turn_input(id, input).await?;
+            Ok(vec![queued])
+        })
         .await?
         .pop()
         .ok_or_else(|| GatewayError::ValidationError("enqueue returned no input".into()))
@@ -430,11 +441,11 @@ async fn drain_claimed(
             }
         }
         for input in &drained.inputs {
-            if input.origin != MessageOrigin::Delegation {
-                continue;
-            }
-            let behind =
-                crate::work_behind::of_continued_turn(state, thread_id, input.created_at).await?;
+            let behind = if input.origin == MessageOrigin::Delegation {
+                crate::work_behind::of_continued_turn(state, thread_id, input.created_at).await?
+            } else {
+                crate::work_behind::of_queued(state, input.id).await?
+            };
             crate::work_behind::keep(
                 state,
                 Some(session_id),

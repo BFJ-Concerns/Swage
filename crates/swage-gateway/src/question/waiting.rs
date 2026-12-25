@@ -117,19 +117,35 @@ pub(crate) async fn thread_of(
     question: &ApprovalRequest,
 ) -> Result<Thread, GatewayError> {
     let storage = state.storage.as_ref();
+    if let Some((_, thread)) = asked_by(state, conversation, question).await?
+        && thread.state != ThreadState::Abandoned
+    {
+        return Ok(thread);
+    }
+    crate::thread_selection::resolve_thread_for_session(storage, conversation, None).await
+}
+
+/// The turn of `conversation` that the work `question` came from is part of,
+/// and its thread. `None` where the question names no turn, or a turn on the
+/// way up to it is gone.
+async fn asked_by(
+    state: &AppState,
+    conversation: Uuid,
+    question: &ApprovalRequest,
+) -> Result<Option<(Uuid, Thread)>, GatewayError> {
+    let storage = state.storage.as_ref();
     let threads = storage.list_by_session(conversation).await?;
     let mut asking = question.place.as_ref().and_then(|place| place.turn_id);
     while let Some(turn_id) = asking {
         let Some(turn) = storage.get_turn(turn_id).await? else {
-            break;
+            return Ok(None);
         };
-        match threads.iter().find(|thread| thread.id == turn.thread_id) {
-            Some(thread) if thread.state == ThreadState::Abandoned => break,
-            Some(thread) => return Ok(thread.clone()),
-            None => asking = turn.parent_turn_id,
+        if let Some(thread) = threads.iter().find(|thread| thread.id == turn.thread_id) {
+            return Ok(Some((turn_id, thread.clone())));
         }
+        asking = turn.parent_turn_id;
     }
-    crate::thread_selection::resolve_thread_for_session(storage, conversation, None).await
+    Ok(None)
 }
 
 /// Leave `question`, asked by `agent_id` in `turn_id`, at work in
@@ -576,6 +592,11 @@ async fn take_up_again(
         _ => crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
     };
     let delivery_targets = reply_targets(state, conversation, question).await?;
+    // A yes to one question frees the work from nothing else that held it.
+    let behind = match asked_by(state, conversation, question).await? {
+        Some((turn_id, _)) => crate::work_behind::of_turn(state, turn_id).await?,
+        None => crate::work_behind::Behind::NOTHING,
+    };
     let found_holding = state.turn_ownership.session(conversation).holder().await;
     crate::turn_queue::queue_input_with_attribution(
         state,
@@ -589,6 +610,7 @@ async fn take_up_again(
         attendance,
         delivery_targets,
         found_holding,
+        &behind,
     )
     .await?;
     Ok(())

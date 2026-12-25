@@ -254,6 +254,7 @@ async fn handle_inbound(
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
                 targets,
                 found_holding,
+                &crate::work_behind::Behind::NOTHING,
             )
             .await?;
             crate::question::waiting::let_go(state, session_id).await?;

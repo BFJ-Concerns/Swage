@@ -1786,6 +1786,8 @@ async fn run_body(
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
                 Vec::new(),
                 found_holding,
+                // Kept with the run above, which the turn that takes it reads.
+                &Behind::NOTHING,
             )
             .await?;
             return Ok(RunOutcome::Queued);
