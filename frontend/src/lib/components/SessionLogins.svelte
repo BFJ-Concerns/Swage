@@ -113,8 +113,9 @@
 
 {#snippet privacy()}
   <p class="lead">
-    What you type here goes straight to your logins, kept in Settings under Logins.
-    No model sees it, and it is not part of this conversation.
+    The password, key or code goes straight to your logins, kept in Settings under Logins.
+    No model sees it, and it is not part of this conversation. An agent you let use the
+    login sees its name, user name, website and what it is for.
   </p>
 {/snippet}
 

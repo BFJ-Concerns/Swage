@@ -1663,13 +1663,15 @@ restore it.
 
 #### When an agent asks for a login
 
-An agent that needs a login it lacks can ask you to store one. A box opens over
-the foot of the conversation, saying what the login is for. What you type there
-goes to your logins and is not part of the conversation: no model sees it, and
-it is not sent to a linked chat app. The agent is then told that the login is
-there, by its name, and goes on. Its next reply goes where the last one went, a
-linked chat app included. **Don't store it** tells the agent no. **Later** puts
-the box away, and the request waits under Settings → Logins too.
+An agent that needs a login it lacks can ask you to store one. A box opens
+over the foot of the conversation, saying what the login is for. The password,
+key or code you type there goes to your logins and is not part of the
+conversation: no model sees it, and it is not sent to a linked chat app. The
+agent is then told that the login is there, by its name, and goes on. It can
+also see the user name, the website and what the login is for. Its next reply
+goes where the last one went, a linked chat app included. **Don't store it**
+tells the agent no. **Later** puts the box away, and the request waits under
+Settings → Logins too.
 
 You may already have a login of the name the agent asked for that it may not
 use. The box then shows you that login. **Let … use it** opens it to the agent
