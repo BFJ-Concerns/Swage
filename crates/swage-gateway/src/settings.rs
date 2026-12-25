@@ -1131,7 +1131,13 @@ fn refuse_what_an_agent_may_not_reach(
                 if setting == "tools.browser.allow_hosts" {
                     // A security check, so the grant that changes it is the one
                     // that changes the others.
-                    format!("`{setting}` is changed with `security_settings`, as `browser_hosts`.")
+                    format!(
+                        "Nothing was saved, because this change would alter `{setting}`, the sites \
+                         the browser opens without asking. That list is changed with the \
+                         `security_settings` tool, as `browser_hosts`. If you do not have that \
+                         tool, tell the person which site they want added or removed: they can do \
+                         it in Settings, under Security, or give you the tool."
+                    )
                 } else {
                     format!(
                         "An agent cannot change `{setting}`: it lets the gateway act on its own host \

@@ -39,10 +39,11 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         `plaintext_credentials` policy unless they change them. A provider's program and \
         sign-in directory, and the Python interpreter and the browser executable the gateway \
         runs, are theirs to set in `config.toml`: no page sets them. The sites the browser opens \
-        without asking are `security_settings`'s, as `browser_hosts`. An address given to a provider or the search backend \
-        is public, or one the person has already given such a service. A change is checked as \
-        the Settings page checks a save, and one that is refused says which setting and \
-        why.\n\n\
+        without asking, which `get_settings` shows as `tools.browser.allow_hosts`, are \
+        `security_settings`'s to change, as `browser_hosts`. An address given to a provider or \
+        the search backend is public, or one the person has already given such a service. A \
+        change is checked as the Settings page checks a save, and one that is refused says \
+        which setting and why.\n\n\
         The wrappers around provider calls are a list of their own, outside `get_settings`. A \
         wrapper is a plugin's: every request the gateway sends a model provider passes through \
         each one in the list's order, the reply passes back in reverse, and a wrapper can \

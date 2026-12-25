@@ -4,7 +4,8 @@ use swage_tool::normalisation::IgnoredArguments;
 pub(super) const DESCRIPTION: &str = "Read or change the security settings of the installation or a topic, and read the permission preset this session runs under. \
      Installation and topic settings determine whether \
      commands run in the sandbox, whether sandboxed commands reach the network, which local \
-     sockets they may connect to, which granted tools wait for the person's approval, the \
+     sockets they may connect to, which sites an agent's browser opens without asking, which \
+     granted tools wait for the person's approval, the \
      preset new sessions start under and whether they ask before every change, and, for the installation, what is asked of a client on another machine. Each scope \
      holds only the settings it was given: a topic that sets nothing follows the \
      installation, and the installation follows the shipped defaults. `read` returns, for \
@@ -25,12 +26,15 @@ pub(super) const DESCRIPTION: &str = "Read or change the security settings of th
      and cannot be saved here.\n\n\
      It applies when the person asks what sessions may do without asking, or asks for a \
      check to be relaxed, tightened or restored for a topic or for the whole installation, \
-     which includes letting commands use a service on this machine through its local socket. \
+     which includes letting commands use a service on this machine through its local socket, \
+     and letting the browser open a site without asking. \
      A command kept from a socket or a host has it in `refused` in its result, as a `service:` or \
      a `site:`, and naming that in the command's `needs` gets it for that turn with nothing saved \
-     here. Add an entry to `local_sockets` or `egress_hosts` only when \
-     the person has asked for that access: each lets every sandboxed command in the scope \
-     through from then on, with nobody asked. \
+     here. A site to be opened once needs no entry either: the browser asks for the site as it \
+     opens the address. Add an entry to `local_sockets`, `egress_hosts` or `browser_hosts` only \
+     when the person has asked for that access to stand: from then on, with nobody asked, each \
+     of the first two lets every sandboxed command in the scope through, and `browser_hosts` \
+     opens the site to every agent's browser there. \
      A topic's checks are read here, one topic at a time; `topic` lists the topics with \
      their ids. With `scope: session`, `read` returns this session's `permission_preset` and `ask_before_changes`, and \
      `save` is refused: the preset of a session already open, this one or any other, is the \
@@ -131,7 +135,7 @@ pub(super) fn parameters() -> Value {
             "browser_hosts": {
                 "type": ["array", "null"],
                 "items": { "type": "string" },
-                "description": "For save: every site an agent's browser opens without asking, ones on this machine or the person's network included. Swage's own address is refused whatever is listed. Each entry is one whole host as an address gives it, such as `wiki.example.org`, `192.168.1.20` or `[::1]`, with no scheme, port, path or `*`."
+                "description": "For save: every site an agent's browser opens without asking. The list replaces the scope's stored one, so include every entry that should remain. Each entry is one whole host exactly as an address gives it, such as `wiki.example.org`, `192.168.1.20` or `[::1]`, with no scheme, port, path or `*`. It covers every port of that host, and neither the names beneath it nor another name or address for the same machine, which need entries of their own. Sites on this machine or the person's network may be listed; Swage's own address is refused whatever is listed. A listed site is also open, without asking, to `url_fetch` and, while `sandbox_network` reads `proxy`, to sandboxed commands."
             }
         },
         "required": ["action", "scope"],
