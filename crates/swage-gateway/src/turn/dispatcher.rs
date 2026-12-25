@@ -1751,17 +1751,22 @@ pub(crate) async fn build_gateway_dispatcher(
     } else {
         None
     };
+    // The process outlives the turn, and its connections do not.
+    let process_egress = egress.clone().map(|setup| swage_sandbox::TurnEgress {
+        setup,
+        ended: turn_sandbox.ended().clone(),
+    });
     let process_placement = Arc::new(match (turn_sandbox.backend(), policy) {
         (SandboxBackend::Bubblewrap, Some(policy)) => {
             crate::plugin::process::ProcessPlacement::sandboxed(
                 policy.reach().clone(),
-                egress.clone(),
+                process_egress,
             )
         }
         (SandboxBackend::Fallback, Some(policy)) => {
             crate::plugin::process::ProcessPlacement::fallback(
                 policy.reach().clone(),
-                egress.clone(),
+                process_egress,
             )
         }
         _ => crate::plugin::process::ProcessPlacement::plain(),

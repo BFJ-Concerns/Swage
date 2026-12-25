@@ -88,6 +88,7 @@ pub use config::{
 };
 pub use egress::{
     EgressConnection, EgressPolicy, EgressRecorder, EgressRequest, EgressSetup, EgressVerdict,
+    TurnEgress,
 };
 pub use environment::{
     CommandPlacement, PROXY_VARIABLES, configure_environment_passthrough, construct_environment,

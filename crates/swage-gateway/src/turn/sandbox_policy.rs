@@ -31,10 +31,9 @@
 //! fails: the call is refused, never run under a policy the record no longer
 //! gives.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use crate::tool::workspace::{led_elsewhere, led_elsewhere_under};
 use tokio::sync::{RwLock, RwLockReadGuard, watch};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::dispatcher::{
     PolicyRoots, SandboxBackend, apply_worker_placement_permission,
@@ -331,7 +330,10 @@ pub(crate) struct TurnSandbox {
     runs_tools: bool,
     /// None where the sandbox is switched off: the turn has no policy.
     live: Option<RwLock<Live>>,
-    shut_down: AtomicBool,
+    /// Cancelled when the turn's sandbox shuts down, or is dropped where a
+    /// turn ended without that: what outlives the turn hears of its end here.
+    ended: CancellationToken,
+    _ended_on_drop: DropGuard,
 }
 
 impl TurnSandbox {
@@ -352,6 +354,7 @@ impl TurnSandbox {
                 })?;
         }
         let grants = source.state.sandbox_grants.clone();
+        let ended = CancellationToken::new();
         // The session's preset decides with the configuration, for every
         // build a delegated one included: unrestricted runs unsandboxed.
         let requested = super::workspace::session_policy(&source.config, &source.state.config)
@@ -365,7 +368,8 @@ impl TurnSandbox {
                 isolation: ExecutionIsolation::SandboxDisabled,
                 runs_tools: false,
                 live: None,
-                shut_down: AtomicBool::new(false),
+                _ended_on_drop: ended.clone().drop_guard(),
+                ended,
             });
         }
         // Read before the record is, so a change made while this derivation
@@ -395,7 +399,8 @@ impl TurnSandbox {
                 policy,
                 sandbox: build.sandbox,
             })),
-            shut_down: AtomicBool::new(false),
+            _ended_on_drop: ended.clone().drop_guard(),
+            ended,
         })
     }
 
@@ -407,6 +412,11 @@ impl TurnSandbox {
 
     pub(super) fn backend(&self) -> SandboxBackend {
         self.backend
+    }
+
+    /// Cancelled when the turn ends.
+    pub(super) fn ended(&self) -> &CancellationToken {
+        &self.ended
     }
 
     /// Whether a command is kept from the local sockets the policy does not
@@ -460,7 +470,7 @@ impl TurnSandbox {
         current: &mut Live,
         revision: u64,
     ) -> Result<(), swage_core::SandboxError> {
-        if self.shut_down.load(Ordering::SeqCst) {
+        if self.ended.is_cancelled() {
             return Err(swage_core::SandboxError::Unavailable {
                 message: "the turn's sandbox has shut down".into(),
             });
@@ -570,7 +580,7 @@ impl Sandbox for TurnSandbox {
         params: serde_json::Value,
         stop: Option<&swage_tool::call_stop::CallStop>,
     ) -> Result<swage_sandbox::ToolCallResult, swage_core::SandboxError> {
-        if self.shut_down.load(Ordering::SeqCst) {
+        if self.ended.is_cancelled() {
             return Err(swage_core::SandboxError::Unavailable {
                 message: "the turn's sandbox has shut down".into(),
             });
@@ -590,7 +600,7 @@ impl Sandbox for TurnSandbox {
     }
 
     async fn shutdown(&self) -> Result<(), swage_core::SandboxError> {
-        self.shut_down.store(true, Ordering::SeqCst);
+        self.ended.cancel();
         let Some(live) = &self.live else {
             return Ok(());
         };
