@@ -204,47 +204,66 @@
     };
   });
 
-  // The surfaces tab loads its library and defaults when it is shown,
-  // whether the page mounted on it or the user moved to it.
-  $effect(() => {
-    if (tab === "surfaces" && !surfacesLoaded) void loadSurfaceSettings();
-  });
-
-  // A default surface added or taken off anywhere else, or a surface saved
-  // to the library or removed from it, reaches the open tab through the
-  // gateway's settings and library signals.
+  // The surfaces tab reads its library and defaults each time it is shown,
+  // whether the page mounted on it or the user moved to it, and again when
+  // the gateway says either may have changed: a default surface added or
+  // taken off anywhere else, or a surface saved to the library or removed
+  // from it. Nothing is read for the tab while another is showing, so a
+  // change made meanwhile is met by the read on the way back.
   const SURFACE_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set(["settings_changed", "library_updated", "lagged"]);
+  // The read that first fills the tab, and a count of the reads begun
+  // since, so that an older answer never replaces a newer one.
+  let firstSurfaceLoad: Promise<void> = Promise.resolve();
+  let surfaceReads = 0;
   $effect(() => {
     const selected = topicId;
-    if (!selected || tab !== "surfaces" || !surfacesLoaded) return;
-    let watching = true;
-    const stop = watchGatewaySignals(SURFACE_SIGNALS, async () => {
+    if (!selected || tab !== "surfaces") return;
+    let showing = true;
+    const readAgain = async (): Promise<void> => {
+      // A change made while the first read was on its way may not be in it.
+      await firstSurfaceLoad;
+      if (!showing) return;
+      // A first read that failed is tried again; its notice says so if it fails.
+      if (!surfacesLoaded) return loadSurfaceSettings();
+      const read = ++surfaceReads;
       try {
         const [catalogue, defaults] = await Promise.all([listLibrary(), listTopicDefaultSurfaces(selected)]);
-        if (!watching) return;
+        if (!showing || read !== surfaceReads) return;
         library = catalogue.entries;
         defaultSurfaces = defaults.entries;
       } catch {
         // A failed read leaves the surfaces as they were shown.
       }
-    });
+    };
+    untrack(() => void (surfacesLoaded ? readAgain() : loadSurfaceSettings()));
+    const stop = watchGatewaySignals(SURFACE_SIGNALS, readAgain);
     return () => {
-      watching = false;
+      showing = false;
       stop();
     };
   });
 
-  async function loadSurfaceSettings(): Promise<void> {
+  function loadSurfaceSettings(): Promise<void> {
+    firstSurfaceLoad = readSurfaceSettings();
+    return firstSurfaceLoad;
+  }
+
+  // Fill the tab: the library, the topic's defaults and its tags. Tags are
+  // set here alone, so a later read leaves tags being typed as typed.
+  async function readSurfaceSettings(): Promise<void> {
     if (!topic) return;
     isLoadingSurfaces = true;
     surfaceError = null;
+    const read = ++surfaceReads;
     try {
       const [catalogue, defaults] = await Promise.all([
         listLibrary(),
         listTopicDefaultSurfaces(topic.id),
       ]);
-      library = catalogue.entries;
-      defaultSurfaces = defaults.entries;
+      if (read === surfaceReads) {
+        library = catalogue.entries;
+        defaultSurfaces = defaults.entries;
+      }
       tagsDraft = (topic.tags ?? []).join(", ");
       surfacesLoaded = true;
     } catch (err) {

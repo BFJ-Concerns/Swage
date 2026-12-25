@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mount, tick, unmount } from "svelte";
+import { createClassComponent } from "svelte/legacy";
 import { fromStore, writable } from "svelte/store";
 
 import TopicSettingsPage from "../components/TopicSettingsPage.svelte";
@@ -720,6 +721,84 @@ describe("TopicSettingsPage", () => {
     onSessionSignal?.({ type: "session_updated", session_id: "session-1" });
     await flushUi();
     expect(surfacesApi.listLibrary).toHaveBeenCalledTimes(reads);
+  });
+
+  it("shows on the way back a default surface, and a library surface, added while another tab was showing", async () => {
+    const entry = (id: string, name: string) => ({
+      id, name, description: `${name} notes`, tags: [], origin_topic_deleted: false, updated_at: "2026-09-15T10:00:00Z",
+    });
+    const [standup, retro] = [entry("entry-1", "Standup"), entry("entry-2", "Retro")];
+    vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [standup] });
+    vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [] });
+    const page = createClassComponent({ component: TopicSettingsPage, target: document.body, props: { topic, tab: "surfaces" } });
+    try {
+      await flushUi();
+      const defaults = () => document.querySelector('[aria-label="Default surfaces"]')?.textContent ?? "";
+      const library = () => document.querySelector('ul[aria-label="Surface library"]')?.textContent ?? "";
+      expect(defaults()).toContain("New sessions in this topic start with no surfaces.");
+      const tags = document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]')!;
+      tags.value = "half typed";
+      tags.dispatchEvent(new Event("input", { bubbles: true }));
+
+      // The person turns to the topic's folders, and an agent makes Standup
+      // a default of the topic and saves Retro to the library.
+      page.$set({ tab: "workspaces" });
+      await flushUi();
+      const reads = vi.mocked(surfacesApi.listLibrary).mock.calls.length;
+      vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [standup] });
+      vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [standup, retro] });
+      onSessionSignal?.({ type: "settings_changed" });
+      onSessionSignal?.({ type: "library_updated", entry_id: "entry-2" });
+      await flushUi();
+      // Nothing is read for a tab that is not showing.
+      expect(surfacesApi.listLibrary).toHaveBeenCalledTimes(reads);
+
+      page.$set({ tab: "surfaces" });
+      await vi.waitFor(() => expect(defaults()).toContain("Standup"));
+      expect(library()).toContain("Retro");
+      expect(library()).not.toContain("Standup");
+      // What the person was typing stays as typed.
+      expect(document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]')!.value).toBe("half typed");
+    } finally {
+      page.$destroy();
+    }
+  });
+
+  it("shows a default surface added while the tab's first read was on its way", async () => {
+    const standup = {
+      id: "entry-1", name: "Standup", description: "Standup notes", tags: [], origin_topic_deleted: false,
+      updated_at: "2026-09-15T10:00:00Z",
+    };
+    vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [standup] });
+    let answer!: (value: Awaited<ReturnType<typeof surfacesApi.listTopicDefaultSurfaces>>) => void;
+    vi.mocked(surfacesApi.listTopicDefaultSurfaces)
+      .mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }))
+      .mockResolvedValue({ entries: [standup] });
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "surfaces" } });
+    await flushUi();
+    const defaults = () => document.querySelector('[aria-label="Default surfaces"]')?.textContent ?? "";
+
+    // The gateway answers the first read, then an agent makes Standup a
+    // default before that answer has arrived.
+    onSessionSignal?.({ type: "settings_changed" });
+    await flushUi();
+    expect(surfacesApi.listTopicDefaultSurfaces).toHaveBeenCalledOnce();
+    answer({ entries: [] });
+    await vi.waitFor(() => expect(defaults()).toContain("Standup"));
+    expect(surfacesApi.listTopicDefaultSurfaces).toHaveBeenCalledTimes(2);
+  });
+
+  it("tries the tab's first read again at the gateway's next signal when it failed", async () => {
+    vi.mocked(surfacesApi.listLibrary).mockRejectedValueOnce(new Error("Library unavailable"))
+      .mockResolvedValue({ entries: [] });
+    vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [] });
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "surfaces" } });
+    await flushUi();
+    expect(document.body.textContent).toContain("Library unavailable");
+
+    onSessionSignal?.({ type: "library_updated", entry_id: "entry-1" });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("New sessions in this topic start with no surfaces."));
+    expect(document.body.textContent).not.toContain("Library unavailable");
   });
 
   it("reads no folders for a page closed while its first read was on its way", async () => {
