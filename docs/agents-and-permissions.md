@@ -1278,8 +1278,9 @@ and a yes to one says nothing about the next. Running without the sandbox is
 answered for the conversation; running a topic or the whole install without it
 is a setting under Security.
 
-A remembered answer covers what you were asked and nothing more. Allowing
-one tool says nothing about another tool, or about a location. Trusting a
+A remembered answer covers what you were asked and nothing more. When you pick
+one that lasts longer than this once, the question says beneath the buttons
+what it will allow. Allowing one tool says nothing about another tool, or about a location. Trusting a
 skill covers loading it and running its scripts directly, also after its
 files change.
 Allowing a secret on a website covers that secret on that site alone, and

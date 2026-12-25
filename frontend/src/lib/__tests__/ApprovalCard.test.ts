@@ -103,6 +103,20 @@ describe("offered answers", () => {
     expect(reaches()).toEqual(["just this once", "for this conversation", "for every agent, everywhere"]);
   });
 
+  it("says what a yes for longer than this once allows, beyond the call shown", () => {
+    component = mount(ApprovalCard, {
+      target: document.body,
+      props: { approval: { ...approval, subject: { kind: "tool_call", tool: "shell" } } },
+    });
+    flushSync();
+    const allow = () => document.querySelector("button.primary")!.getAttribute("aria-describedby");
+    expect(allow()).toBeNull();
+    const reach = document.querySelector("select")!;
+    reach.value = "session";
+    flushSync(() => reach.dispatchEvent(new Event("change", { bubbles: true })));
+    expect(document.getElementById(allow()!)?.textContent).toBe("Allows, for this conversation: Run shell, whatever it is given");
+  });
+
   it("keeps the call the person is deciding about one step away", () => {
     component = mount(ApprovalCard, {
       target: document.body,

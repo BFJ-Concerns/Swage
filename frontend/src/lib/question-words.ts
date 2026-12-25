@@ -96,6 +96,14 @@ export function allowedWords(subject: QuestionSubject): string {
   }
 }
 
+/** What a yes for `scope` lets the agent do again, unasked: more than the call
+ *  the question shows, and nothing where the yes is for this once. */
+export function standingYesWords(subject: QuestionSubject, scope: AnswerScope): string | null {
+  if (scope === "once") return null;
+  const allows = subject.kind === "tool_call" ? `Run ${toolCallWords(subject)}, whatever it is given` : allowedWords(subject);
+  return `Allows, ${reachWords(scope)}: ${allows}`;
+}
+
 /** Where a remembered answer applies, in a line of the list. `topicName`,
  *  `sessionName` and `scheduleName` name a topic, a session or a schedule by
  *  its id where the list knows it. */

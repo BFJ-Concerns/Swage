@@ -2,13 +2,14 @@
   The answers to a question: one yes, whom the yes is for, and one no. The
   question arrives with the scopes a yes may have, the plain one first, so
   that one is chosen until the person picks another; where there is only one,
-  it is said beside the button unless it is this once. The conversation's card and Activity both answer
-  with these.
+  it is said beside the button unless it is this once. A yes for longer than
+  this once says beneath what it allows, which is more than the call shown.
+  The conversation's card and Activity both answer with these.
 -->
 <script lang="ts">
   import type { AnswerScope } from "../protocol/AnswerScope";
   import type { QuestionSubject } from "../protocol/QuestionSubject";
-  import { answerWords, reachWords } from "../question-words";
+  import { answerWords, reachWords, standingYesWords } from "../question-words";
 
   interface Props {
     subject: QuestionSubject;
@@ -27,6 +28,8 @@
   let chosen = $state<AnswerScope | null>(null);
   const scope = $derived(chosen !== null && offered.includes(chosen) ? chosen : offered[0]);
   const words = $derived(answerWords(subject));
+  const standing = $derived(scope ? standingYesWords(subject, scope) : null);
+  const id = $props.id();
   const held = $derived(disabled || busy !== null);
 </script>
 
@@ -35,6 +38,7 @@
     <button
       type="button"
       class={["btn", "primary", "reactive", small && "small"]}
+      aria-describedby={standing ? `${id}-standing` : undefined}
       onclick={() => onAllow(scope)}
       disabled={held}
     >{busy === "allow" ? words.allowing : words.allow}</button>
@@ -59,6 +63,7 @@
       disabled={held}
     >{busy === "deny" ? words.denying : words.deny}</button>
   {/if}
+  {#if standing}<p class="standing" id={`${id}-standing`} aria-live="polite">{standing}</p>{/if}
 </div>
 
 <style>
@@ -79,6 +84,14 @@
   .only {
     color: var(--ink-soft);
     font-size: var(--font-body-sm);
+  }
+
+  .standing {
+    flex-basis: 100%;
+    margin: 0;
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+    overflow-wrap: anywhere;
   }
 
   .deny {

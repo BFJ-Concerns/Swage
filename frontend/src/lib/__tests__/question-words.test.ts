@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allowedWords, answerWords, rememberedForWords } from "../question-words";
+import { allowedWords, answerWords, rememberedForWords, standingYesWords } from "../question-words";
 
 describe("the words for a question about a tool call", () => {
   it("names a trusted skill and where it is kept", () => {
@@ -48,6 +48,15 @@ describe("the words for an answer", () => {
     expect(words({ scope: "schedule", schedule_id: "s2" })).toBe("in the runs of one schedule");
     expect(words({ scope: "agent", agent_id: "steward" })).toBe("for the agent steward");
     expect(words({ scope: "everywhere" })).toBe("everywhere");
+  });
+
+  it("says what one for longer than this once allows", () => {
+    const shell = { kind: "tool_call" as const, tool: "shell" };
+    expect(standingYesWords(shell, "once")).toBeNull();
+    expect(standingYesWords(shell, "session")).toBe("Allows, for this conversation: Run shell, whatever it is given");
+    expect(standingYesWords({ kind: "location", path: "/srv/notes", access: "read" }, "everywhere")).toBe(
+      "Allows, for every agent, everywhere: Read /srv/notes",
+    );
   });
 
   it("lists everything a schedule was allowed at once", () => {
