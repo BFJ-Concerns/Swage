@@ -58,7 +58,10 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         since taking it out lets calls go without what it was there to do. A `problem` beside `saved` \
         instead means that the list's file could not be read, and a save then replaces \
         whatever the file held.\n\n\
-        Most changes apply to the next turn, and one to `display` at once. One that needs \
+        Most changes apply to the next turn, and one to `display` at once. A change to \
+        `default_model` or `voice` takes effect, but Swage asks the person to keep it and puts \
+        back what was there after ten minutes unless they do, so tell them it is on trial until \
+        they say \"keep it\", and do not report it as settled. One that needs \
         the gateway restarted, as a changed list of wrappers does, says so in \
         `restart_required`, and until the restart the gateway goes on as it was; restart it \
         only when the person agrees, since a restart ends every running turn, this one \

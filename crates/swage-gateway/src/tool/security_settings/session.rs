@@ -11,8 +11,10 @@ use crate::state::AppState;
 use crate::tool::{configuration_call_error, invalid_configuration_call};
 
 /// The refusal an agent reads when it would change a session's preset.
-const SWITCHED_ELSEWHERE: &str = "A conversation's permission preset is read here and changed \
-     with `switch_permission_preset` of `conversation`, which asks the person first.";
+const SWITCHED_ELSEWHERE: &str = "A conversation's permission preset is only read here. Where \
+     the person has asked for it to change, `switch_permission_preset` of `conversation` puts \
+     the change to them for their yes. Without that tool, tell them that the Permissions menu \
+     in the conversation changes it";
 
 pub(super) async fn read(
     state: &AppState,

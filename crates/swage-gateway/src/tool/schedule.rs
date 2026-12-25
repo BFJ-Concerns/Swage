@@ -227,7 +227,14 @@ impl Tool for ScheduleTool {
          self-continuation, not a standing schedule.\n\n\
          Creating a schedule writes a durable record attributed to you (the calling agent) and \
          starts the clock immediately; each run is recorded in the schedule's run history. \
-         Removing one is permanent. Cron expressions are evaluated in UTC."
+         Removing one is permanent. Cron expressions are evaluated in UTC.\n\n\
+         Nobody is there to answer while a run works. So before you create a schedule, think \
+         through what its runs will do and name in `runs_need` everything they will use that \
+         waits for the person's yes. Swage then asks the person about all of it once, for every \
+         run from then on. Tell them, as a statement beside Swage's own question, what they are \
+         being asked to allow and what the runs use it for. Something you leave out is asked \
+         about when a run comes to it, and that part of the run is left undone until they \
+         answer."
     }
 
     fn parameters(&self) -> Value {
@@ -321,13 +328,29 @@ impl Tool for ScheduleTool {
                 "runs_need": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "For create and update: what the runs will use that waits \
-                                    for the person's yes, each by its name, such as \
-                                    `administrator`, `login:Bank`, `folder:/srv/notes` or \
-                                    `tool:shell`. The person is asked once, now, for every run; \
-                                    the result's `asked_for` names what they were asked about, \
-                                    and the schedule's `allowed` what they have said yes to. A \
-                                    run that needs something not named here asks for it then."
+                    "description": "For create and update: everything the runs will use that may \
+                                    wait for the person's yes, each by its name. \
+                                    `administrator`: administrator rights, as `sudo` \
+                                    gives. `unconfined`: running something outside Swage's \
+                                    limits. `login:<name>`: a stored login, by the name the \
+                                    person gave it. `folder:<absolute path>`: a folder to \
+                                    change files in, or `folder.read:<absolute path>` to read \
+                                    alone; private keys go by the folder they are in. \
+                                    `site:<host>`: a site in the browser. \
+                                    `service:<socket path>`: a service on this machine, \
+                                    Docker's among them. \
+                                    `tool:<name>`: a tool the person is asked about. Name only \
+                                    what the runs will use. Where you cannot tell whether one \
+                                    of those waits, name it: what needs no yes, or already has \
+                                    one, is not asked about.\n\n\
+                                    The result's `asked_for` lists what the person has just \
+                                    been asked for, and is absent where nothing had to be \
+                                    asked. The schedule is already running on its clock then, \
+                                    and goes without those things until they say yes. The \
+                                    schedule's `allowed` is what they have said yes to. It \
+                                    stays when the instructions change, and Swage tells the \
+                                    person so. On update, name here whatever the new \
+                                    instructions need besides."
                 },
                 "gate_model": {
                     "type": "string",

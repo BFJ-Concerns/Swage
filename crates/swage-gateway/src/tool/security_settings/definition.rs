@@ -28,16 +28,26 @@ pub(super) const DESCRIPTION: &str = "Read or change the security settings of th
      check to be relaxed, tightened or restored for a topic or for the whole installation, \
      which includes letting commands use a service on this machine through its local socket. \
      Where the sandbox kept a command from a socket, `sandbox_refused` in that command's \
-     result can give the path. Add an entry to `local_sockets` or `egress_hosts` only when \
-     the person has asked for that access: each lets every sandboxed command in the scope \
-     through from then on, with nobody asked. \
+     result can give the path. It applies too when they want to be asked about something, or \
+     to stop being asked, however they put it, as in \"stop asking me about that site\" or \
+     \"always ask before you use my bank login\": work out which thing they mean and move its \
+     name on or off `waits_for_yes`, or `require_approval` where it is a tool.\n\n\
+     How much agents may do unasked is the person's to want. Save a change that gives agents \
+     more only when they have asked for it, and do not suggest one as a way past a question \
+     that is waiting or a call that was refused. An entry added to `local_sockets` or \
+     `egress_hosts`, or taken off `waits_for_yes`, holds for every agent in the scope from \
+     then on, with nobody asked again. Taking a name off stops only the questions its list \
+     raises. A session under the `workspace` preset also asks about whatever it was not given, \
+     so where what they name is on neither list, do not save anything: tell them they can make \
+     their next yes to it last, by saying \"allow for this topic\" or \"allow everywhere\".\n\n\
      A topic's checks are read here, one topic at a time; `topic` lists the topics with \
      their ids. With `scope: session`, `read` returns this session's `permission_preset`, and \
      `save` is refused: the preset of a session already open, this one or any other, is changed \
      with `conversation`. Which tools an agent may call is not a check and is not \
      set here: grants are narrowed per agent with `agent_definition`.\n\n\
-     An installation or topic `save` is made once the person has said yes to it: the question \
-     is put to them as the call is made. It applies to turns \
+     An installation or topic `save` is made only once the person has said yes to it. The call \
+     puts the question to them, saying in words what would change, so you need not ask first. \
+     Until they answer nothing has changed. It applies to turns \
      that start after it in every session of the scope, this one included, and stays until \
      it is saved again. It is recorded once in the audit trail against the calling session, \
      with the scope's settings before and after, and Settings shows the new state.";
@@ -116,12 +126,12 @@ pub(super) fn parameters() -> Value {
             "waits_for_yes": {
                 "type": ["array", "null"],
                 "items": { "type": "string" },
-                "description": "For save: what an agent in the scope has only once the person says yes, each by its name: `administrator`, for administrator rights; `unconfined`, for running something outside the sandbox; `private`, for private keys, stored logins and Swage's own data together; or one thing, such as `login:Bank`, `folder:/srv/diary` or `site:example.org`. The list replaces the scope's stored one, so include every entry that should remain. How freely a session runs and this list itself always wait and are not listed. A tool goes in `require_approval`."
+                "description": "For save: what an agent in the scope has only once the person says yes, each by its name. `administrator` is administrator rights, Docker's and Podman's sockets included; `unconfined` is running something outside Swage's limits; `private` is private keys, stored logins and Swage's own data, all together, so taking it off frees all of them. One thing is named by its kind and which one: `login:<name>`, with the name the person gave the login; `folder:<absolute path>`, for the folder and everything in it; `site:<host>`, for a site in the browser. The list replaces the scope's stored one, so read it first and include every entry that should remain; an empty list has nothing wait but what always does. A change to how freely an agent works, or to this list, always waits and is not listed. A tool goes in `require_approval`."
             },
             "local_sockets": {
                 "type": ["array", "null"],
                 "items": { "type": "string" },
-                "description": "For save: every local (Unix) socket a sandboxed command may connect to beyond those it can always reach, such as the ones it makes itself and the ones in its workspace. Each entry is the path of a socket, or of a folder to allow every socket in it, either absolute or starting with `~/`. What listens on a socket runs outside the sandbox and can act as the person, and Docker's gives a command control of the whole machine, so name the one socket that is needed in preference to its folder. An empty list allows none beyond those."
+                "description": "For save: every local (Unix) socket a sandboxed command may connect to beyond those it can always reach, such as the ones it makes itself and the ones in its workspace. Each entry is the path of a socket, or of a folder to allow every socket in it, either absolute or starting with `~/`. What listens on a socket runs outside the sandbox and can act as the person, so name the one socket that is needed in preference to its folder. Docker's or Podman's gives every command administrator rights over the machine, and the question put to the person says so. An empty list allows none beyond those."
             },
             "egress_hosts": {
                 "type": ["array", "null"],
