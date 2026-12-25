@@ -30,11 +30,6 @@
 //! person's creations and grants, so its secrets and grants are all carried
 //! as the person's.
 //!
-//! 0.1.0 shipped the `project-docs` skill switched on. The next form ships
-//! it off, with the other skills that serve people who keep a repository.
-//! An install that has it on keeps it, by a row a person can switch off
-//! again; one where a person has switched it keeps their choice.
-//!
 //! 0.1.0 kept everything about a model call in its `completion` audit
 //! event, beside everything the call was sent. The next form keeps what a
 //! list of model calls shows of each call in `model_calls`, so that a list
@@ -52,28 +47,11 @@
 //! is no `completion` event's: a carried turn with such a call gets its
 //! event, naming the provider the call was recorded under. A carried turn
 //! whose program reported no call is not known to have run in one.
-//!
-//! 0.1.0 also had a preset, `read_only`, that refused every change. In the
-//! next form asking before changes is a setting of its own beside the preset,
-//! so a `read_only` session is carried as a `workspace` one that asks: what
-//! was refused waits for the person's yes, or is refused where nobody is
-//! there to give it.
 
 use super::{ColumnValue, Step};
 
 pub(super) const STEP: Step = Step {
     values: &[
-        ColumnValue {
-            table: "sessions",
-            column: "permission_preset",
-            value: "CASE permission_preset WHEN 'read_only' THEN 'workspace'
-                ELSE permission_preset END",
-        },
-        ColumnValue {
-            table: "sessions",
-            column: "ask_before_changes",
-            value: "permission_preset IS 'read_only'",
-        },
         ColumnValue {
             table: "secrets",
             column: "owner_kind",
@@ -188,12 +166,6 @@ const AFTERWARDS: &str = concat!(
        AND NOT EXISTS (SELECT 1 FROM audit_events AS completion
                         WHERE completion.id = reported.call_id)
      GROUP BY reported.session_id, reported.turn_id;
-",
-    // Keep on the skill 0.1.0 had on that the next form ships off.
-    "
-    INSERT INTO skill_switches (skill_name, switched_on, changed_at)
-    SELECT 'project-docs', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    WHERE NOT EXISTS (SELECT 1 FROM skill_switches WHERE skill_name = 'project-docs');
 ",
 );
 
@@ -315,42 +287,6 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
-    }
-
-    #[test]
-    fn a_read_only_session_becomes_a_workspace_one_that_asks_before_changes() {
-        let session = |id: &str, preset: &str| {
-            format!(
-                "INSERT INTO sessions (id, topic_id, agent_id, created_at, updated_at,
-                                       permission_preset)
-                 VALUES ('{id}', 'topic', 'gateway', 'now', 'now', {preset});"
-            )
-        };
-        let rows = [
-            session("read-only", "'read_only'"),
-            session("workspace", "'workspace'"),
-            session("unrestricted", "'unrestricted'"),
-            session("unsettled", "NULL"),
-        ]
-        .concat();
-        for version in ["0.0.8", "0.1.0"] {
-            let (_directory, store) = carried(version, &rows);
-            for (id, expected) in [
-                ("read-only", (Some("workspace"), true)),
-                ("workspace", (Some("workspace"), false)),
-                ("unrestricted", (Some("unrestricted"), false)),
-                ("unsettled", (None, false)),
-            ] {
-                let kept: (Option<String>, bool) = store
-                    .query_row(
-                        "SELECT permission_preset, ask_before_changes FROM sessions WHERE id = ?1",
-                        [id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .unwrap();
-                assert_eq!((kept.0.as_deref(), kept.1), expected, "{version}: {id}");
-            }
-        }
     }
 
     #[test]
@@ -516,33 +452,6 @@ mod tests {
         assert_eq!(
             grants(&store),
             [("token".to_owned(), "labelled".to_owned(), false)]
-        );
-    }
-
-    /// Whether the carried store has a row for the skill, and what it says.
-    fn project_docs(store: &Connection) -> Option<bool> {
-        store
-            .query_row(
-                "SELECT switched_on FROM skill_switches WHERE skill_name = 'project-docs'",
-                [],
-                |row| row.get(0),
-            )
-            .ok()
-    }
-
-    #[test]
-    fn a_carried_install_keeps_project_docs_as_it_had_it() {
-        for version in ["0.0.8", "0.1.0"] {
-            let (_directory, store) = carried(version, "");
-            assert_eq!(project_docs(&store), Some(true), "{version} had it on");
-        }
-        let switched_off = "INSERT INTO skill_switches (skill_name, switched_on, changed_at)
-             VALUES ('project-docs', 0, 'then');";
-        let (_directory, store) = carried("0.1.0", switched_off);
-        assert_eq!(
-            project_docs(&store),
-            Some(false),
-            "a person's choice stands"
         );
     }
 }

@@ -64,8 +64,18 @@
 //! this build's schema and grows with each schema change until a release
 //! ships a distinct form. At that release cut, `just record-release-schema`
 //! saves the definitions and adds an entry to [`CARRIED`] with an empty
-//! step. The preceding step then carries stores into that release's form.
-//! A store more than one form behind takes each step in turn.
+//! step. The preceding step then carries stores into that release's form,
+//! and is closed: the recipe records its digest in `SHIPPED_STEPS`. A store
+//! more than one form behind takes each step in turn.
+//!
+//! A release can be cut from a revision behind main, and merged into main
+//! afterwards. Whatever main had already added to the step that release
+//! closed then sits in a step the release's own stores never take, and is
+//! lost to them without a word. So
+//! `a_closed_step_is_as_its_release_shipped_it` fails until each such
+//! addition has moved, with its tests and what its comments say, to the step
+//! from the new release, which leaves the closed step's code as it stands at
+//! the release's tag.
 //!
 //! A release that ships the latest form unchanged takes an entry in
 //! [`SCHEMA_UNCHANGED`]. Its stores take the step from the form they have,
@@ -82,6 +92,7 @@ mod from_0_0_2;
 mod from_0_0_7;
 mod from_0_0_8;
 mod from_0_1_0;
+mod from_0_2_0;
 
 use rusqlite::Connection;
 use swage_config::ResolvedConfig;
@@ -285,6 +296,11 @@ pub(super) const CARRIED: &[Release] = &[
         definitions: include_str!("release_steps/0.1.0.sql"),
         step: &from_0_1_0::STEP,
     },
+    Release {
+        version: "0.2.0",
+        definitions: include_str!("release_steps/0.2.0.sql"),
+        step: &from_0_2_0::STEP,
+    },
 ];
 
 /// A release that shipped, unchanged, the schema of the release in
@@ -308,6 +324,37 @@ pub(super) const SCHEMA_UNCHANGED: &[SchemaUnchanged] = &[
         version: "0.0.6",
         schema_of: "0.0.5",
     },
+];
+
+/// The digest of each closed step's code as the release that closed it
+/// shipped it, by the version the step carries from. A step changed since on
+/// purpose, to mend how it carries a store, has the digest of its mended code.
+#[cfg(test)]
+const SHIPPED_STEPS: &[(&str, &str)] = &[
+    (
+        "0.0.2",
+        "6a002d4ea6fe77573686fe050cdfab8406298e6c32516c21b1e2d084af83ef1d733acb52fad5c6f09399cdcc08cec6c7",
+    ),
+    (
+        "0.0.4",
+        "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",
+    ),
+    (
+        "0.0.5",
+        "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",
+    ),
+    (
+        "0.0.7",
+        "362d60125c2d3ceead81168df4ee46b58f3e38c3a6a7cf164b5e36543dd7e334aad5e7e1b62994e9a12094343162b46f",
+    ),
+    (
+        "0.0.8",
+        "c8cbf5dd81193e1f3938ed10b39cf055de28cc69686f1baf713b7d55b8b2873c83d3b1dc859aaa833009cc40f75b1d02",
+    ),
+    (
+        "0.1.0",
+        "1a78448ffb54ecafed163582ecd67dc98c3f6aeee05319411e4e71ee808064730a3222350bd3c58b7b3d1b1822cd2891",
+    ),
 ];
 
 /// A release whose stores this build knows by their schema and does not
@@ -377,7 +424,10 @@ mod tests {
     use rusqlite::Connection;
 
     use super::super::{carry, schema};
-    use super::{CARRIED, NOT_CARRIED, NoDataRoot, SCHEMA_UNCHANGED, made_by_release, not_carried};
+    use super::{
+        CARRIED, NOT_CARRIED, NoDataRoot, SCHEMA_UNCHANGED, SHIPPED_STEPS, made_by_release,
+        not_carried,
+    };
 
     fn fingerprints() -> Vec<Vec<u8>> {
         CARRIED
@@ -468,6 +518,70 @@ mod tests {
                  meaning changes, a constraint on it, or the column that holds what the new \
                  meaning cannot",
                 release.version
+            );
+        }
+    }
+
+    /// The digest of the code of the step from release `version`: the lines of
+    /// its module, and of the files in the module's own directory by name,
+    /// each file as far as its tests, without comments or indentation. A step
+    /// with no module has the digest of nothing. `record-release-schema.py`
+    /// takes the same.
+    fn step_digest(version: &str) -> String {
+        use sha2::{Digest, Sha384};
+
+        let steps =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sqlite/release_steps");
+        let module = steps.join(format!("from_{}", version.replace('.', "_")));
+        let mut parts: Vec<_> = std::fs::read_dir(&module)
+            .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
+            .unwrap_or_default();
+        parts.sort();
+        parts.insert(0, module.with_extension("rs"));
+        let mut code = Sha384::new();
+        for part in parts.iter().filter(|part| part.exists()) {
+            let source = std::fs::read_to_string(part).unwrap();
+            for line in source
+                .lines()
+                .take_while(|line| *line != "#[cfg(test)]")
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            {
+                code.update(line);
+                code.update("\n");
+            }
+        }
+        code.finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// What is added to a step once a release has closed it never reaches
+    /// that release's stores, which is how a release cut from behind main and
+    /// merged back would lose what main had written there.
+    #[test]
+    fn a_closed_step_is_as_its_release_shipped_it() {
+        let closed: Vec<&str> = CARRIED[..CARRIED.len() - 1]
+            .iter()
+            .map(|release| release.version)
+            .collect();
+        let recorded: Vec<&str> = SHIPPED_STEPS.iter().map(|(from, _)| *from).collect();
+        assert_eq!(
+            recorded, closed,
+            "SHIPPED_STEPS has one entry for each step but the latest, in CARRIED's order"
+        );
+        for ((from, digest), closed_by) in SHIPPED_STEPS.iter().zip(&CARRIED[1..]) {
+            let now = step_digest(from);
+            assert!(
+                now == *digest,
+                "the step from {from} is not as release {by} shipped it, and a store {by} made \
+                 never takes it: move what was added since to the step from {latest}, which every \
+                 older store takes too (`git diff v{by} -- \
+                 crates/swage-storage/src/sqlite/release_steps/` shows it). Where the step itself \
+                 was mended on purpose, record {now} for it in SHIPPED_STEPS",
+                by = closed_by.version,
+                latest = CARRIED[CARRIED.len() - 1].version,
             );
         }
     }

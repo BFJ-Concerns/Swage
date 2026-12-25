@@ -735,10 +735,10 @@ carries `session_start` (`permission_preset`, `ask_before_changes`,
 `sandbox_enabled`): what a session opened with it starts with, which a draft
 shows.
 
-`read_only`, a preset of 0.1.0, is `workspace` with `ask_before_changes`: a
+`read_only`, a preset of 0.2.0 and the releases before it, is `workspace` with `ask_before_changes`: a
 configuration file that names it loads so
 (`swage_config::validation::RETIRED_READ_ONLY_PRESET`), and the release step
-from 0.1.0 converts the sessions that ran under it.
+from 0.2.0 converts the sessions that ran under it.
 
 A creation request may name `permission_preset` and `ask_before_changes`
 (`permission_preset::{admit_start, finish_start}`). An agent caller is
@@ -874,9 +874,11 @@ the narrower. `work_behind::Behind::held_by` names the sessions whose choices
 hold a piece of work: the one that set it going, and those that held that
 one's own turn, so the limit carries to every depth.
 `permission_preset::limit_of` reads the narrowest of them as they stand now,
-or as recorded for a session since deleted (work 0.1.0 recorded names no
-holder; its nearest session holds it while it exists). Loosening a session
-gives nothing more to work it has already handed on.
+or as recorded for a session since deleted. Work that 0.2.0 or an earlier
+release recorded names no holder: its nearest session holds it, under the
+choice that session had at the upgrade once it is deleted
+(`release_steps/from_0_2_0.rs`). Loosening a session gives nothing more to
+work it has already handed on.
 
 | Work | Choice |
 |---|---|

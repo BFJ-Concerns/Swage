@@ -1840,7 +1840,7 @@ mod branch_tests {
             .unwrap();
         assert_eq!(general.permission_preset, PermissionPreset::Workspace);
         assert!(!general.ask_before_changes);
-        // What 0.1.0 wrote for a session that reads without acting.
+        // What releases to 0.2.0 wrote for a session that reads without acting.
         assert_eq!(scoped.permission_preset, PermissionPreset::Workspace);
         assert!(scoped.ask_before_changes);
         assert!(

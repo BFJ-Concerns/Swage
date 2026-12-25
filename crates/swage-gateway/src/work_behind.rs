@@ -59,8 +59,8 @@ const MAX_SESSIONS: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HeldBy {
     pub session: Uuid,
-    /// The preset it had as the work was recorded. `None` where 0.1.0
-    /// recorded the work.
+    /// The preset it had as the work was recorded. `None` where
+    /// 0.2.0 or an earlier release recorded the work.
     preset: Option<PermissionPreset>,
     /// Whether it asked before changes then.
     #[serde(default)]
@@ -120,8 +120,8 @@ impl Behind {
         }
     }
 
-    /// The sessions that hold this work. 0.1.0 recorded none, and what it
-    /// recorded is held by the session nearest to it.
+    /// The sessions that hold this work. 0.2.0 and the releases before it
+    /// recorded none, and what they recorded is held by the session nearest to it.
     pub(crate) fn held_by(&self) -> Vec<HeldBy> {
         match &self.held_by {
             Some(holders) => holders.clone(),

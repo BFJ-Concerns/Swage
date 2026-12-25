@@ -689,8 +689,9 @@ async fn a_schedule_follows_the_conversation_that_made_it() {
 }
 
 /// Work outlives the conversation that started it: once that is deleted, the
-/// preset recorded with the work is the limit. Work 0.1.0 recorded says only
-/// whose it is, and is held to that conversation while there is one.
+/// preset recorded with the work is the limit. A record from 0.2.0 or before
+/// says only whose the work is, and holds it to that conversation while there
+/// is one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_limit_outlives_the_conversation_it_came_from() {
     let on = Gateway::new(vec![]).await;
@@ -699,13 +700,13 @@ async fn a_limit_outlives_the_conversation_it_came_from() {
     let work = crate::work_behind::of_session(&on.state, starter)
         .await
         .unwrap();
-    let as_0_1_0_recorded: Behind = serde_json::from_value(serde_json::json!({
+    let as_0_2_0_recorded: Behind = serde_json::from_value(serde_json::json!({
         "sessions": [starter, before], "runs": [], "whole": true,
     }))
     .unwrap();
     let limit = async |work: &Behind| limit_of(&on.state, work).await.unwrap();
     assert_eq!(limit(&work).await, Some(ASKS_BEFORE_CHANGES));
-    assert_eq!(limit(&as_0_1_0_recorded).await, Some(ASKS_BEFORE_CHANGES));
+    assert_eq!(limit(&as_0_2_0_recorded).await, Some(ASKS_BEFORE_CHANGES));
 
     on.set(starter, Workspace).await;
     assert_eq!(
@@ -720,8 +721,114 @@ async fn a_limit_outlives_the_conversation_it_came_from() {
         Some(ASKS_BEFORE_CHANGES),
         "as it was recorded"
     );
-    assert_eq!(limit(&as_0_1_0_recorded).await, None);
+    assert_eq!(limit(&as_0_2_0_recorded).await, None);
     assert_eq!(limit(&Behind::NOTHING).await, None, "the person's own");
+}
+
+/// Work 0.2.0 recorded has its preset in an event of its own, which the
+/// upgrade adds beside it, and is held once the conversation is deleted too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_carried_from_0_2_0_is_held_once_its_conversation_is_deleted() {
+    let on = Gateway::new(vec![]).await;
+    let starter = on.conversation(ASKS_BEFORE_CHANGES).await;
+    let schedule = Uuid::new_v4();
+    let recorded = serde_json::json!({ "sessions": [starter], "runs": [], "whole": true });
+    let mut added = recorded.clone();
+    added["held_by"] = serde_json::json!([{ "session": starter, "preset": "workspace",
+                                              "ask_before_changes": true }]);
+    added["carried_from"] = "0.2.0".into();
+    for metadata in [recorded, added] {
+        on.state
+            .storage
+            .create_audit_event(swage_storage::NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: None,
+                entity_kind: "schedule".into(),
+                entity_id: schedule.to_string(),
+                event_kind: crate::work_behind::EVENT_KIND.into(),
+                summary: String::new(),
+                metadata,
+            })
+            .await
+            .unwrap();
+    }
+    on.storage.delete_session(starter).await.unwrap();
+    let work = crate::work_behind::kept(&on.state, "schedule", schedule)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        limit_of(&on.state, &work).await.unwrap(),
+        Some(ASKS_BEFORE_CHANGES)
+    );
+}
+
+/// A schedule an agent made on 0.0.8 has the record of that change and,
+/// from the upgrade, an event with the agent's preset. The first says whose
+/// work it is while the conversation is there; the second holds it afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_schedule_carried_from_0_0_8_is_held_once_its_conversation_is_deleted() {
+    let on = Gateway::new(vec![]).await;
+    let starter = on.conversation(ASKS_BEFORE_CHANGES).await;
+    let schedule = on
+        .schedule(
+            on.conversation(Workspace).await,
+            SessionPolicy::Fresh {
+                topic_id: Some(on.topic),
+                agent_id: "gateway".into(),
+            },
+        )
+        .await;
+    let record = |session_id, event_kind: &str, metadata| swage_storage::NewAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        session_id,
+        entity_kind: "schedule".into(),
+        entity_id: schedule.to_string(),
+        event_kind: event_kind.into(),
+        summary: String::new(),
+        metadata,
+    };
+    for event in [
+        record(
+            Some(starter),
+            "configuration_change",
+            serde_json::json!({ "action": "create_schedule" }),
+        ),
+        record(
+            None,
+            crate::work_behind::EVENT_KIND,
+            serde_json::json!({
+                "sessions": [], "runs": [], "whole": true, "carried_from": "0.2.0",
+                "held_by": [{ "session": starter, "preset": "workspace",
+                              "ask_before_changes": true }],
+            }),
+        ),
+    ] {
+        on.state.storage.create_audit_event(event).await.unwrap();
+    }
+    let work = async || {
+        let schedule = on
+            .state
+            .storage
+            .get_schedule(schedule)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::work_behind::of_schedule(&on.state, &schedule)
+            .await
+            .unwrap()
+    };
+    let standing = work().await;
+    assert!(standing.sessions.contains(&starter));
+    assert_eq!(
+        limit_of(&on.state, &standing).await.unwrap(),
+        Some(ASKS_BEFORE_CHANGES)
+    );
+    on.storage.delete_session(starter).await.unwrap();
+    assert_eq!(
+        limit_of(&on.state, &work().await).await.unwrap(),
+        Some(ASKS_BEFORE_CHANGES)
+    );
 }
 
 impl Gateway {

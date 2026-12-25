@@ -207,7 +207,7 @@ const KNOWN_SECTIONS: &[&str] = &[
     "channels",
 ];
 
-/// The preset that refused every change, which releases to 0.1.0 wrote as
+/// The preset that refused every change, which releases to 0.2.0 wrote as
 /// `permission_preset`. It is read as `workspace` with `ask_before_changes`
 /// on, for as long as a release that wrote it is carried, and never written.
 pub const RETIRED_READ_ONLY_PRESET: &str = "read_only";

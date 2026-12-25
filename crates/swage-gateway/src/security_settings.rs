@@ -280,11 +280,11 @@ async fn last_record(
 }
 
 /// A reading as a record holds it. Records are never rewritten, and those
-/// release 0.1.0 made say nothing of what commands may reach or are given,
-/// nor of the sites the browser opens without asking: each such list reads
+/// of 0.1.0 say nothing of what commands may reach or are given, nor those of
+/// 0.2.0 of the sites the browser opens without asking: each such list reads
 /// as empty, so one the configuration already sets is recorded as the
-/// gateway first starts with it. They say nothing of asking before changes
-/// either, but as the preset that read without acting, which is read as a
+/// gateway first starts with it. Neither says anything of asking before
+/// changes, but as the preset that read without acting, which is read as a
 /// configuration file's is.
 fn read_record(mut recorded: serde_json::Value) -> Result<RecordedReading, ApiError> {
     for settings in ["effective", "overrides"] {
@@ -2608,7 +2608,7 @@ mod tests {
         }
     }
 
-    /// The last record 0.1.0 made of an install that read without acting is
+    /// The last record 0.2.0 made of an install that read without acting is
     /// that install as it reads now, so nothing is recorded again.
     #[test]
     fn a_record_of_the_read_only_preset_reads_as_asking_before_changes() {

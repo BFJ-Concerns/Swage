@@ -276,7 +276,7 @@ async fn topic_list_reports_settings_and_isolates_attachment_failures() {
     let effective = &entry["security"]["effective"];
     assert_eq!(effective["sandbox_enabled"], false);
     assert_eq!(effective["sandbox_network"], "none");
-    // What 0.1.0 wrote for a session that reads without acting.
+    // What releases to 0.2.0 wrote for a session that reads without acting.
     assert_eq!(effective["permission_preset"], "workspace");
     assert_eq!(effective["ask_before_changes"], true);
     assert_eq!(effective["require_approval"].as_array().unwrap().len(), 1);

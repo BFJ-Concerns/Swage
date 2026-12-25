@@ -749,8 +749,8 @@ A topic that says nothing of its own about how its agents run asks as the
 install does. One that sets a `permission_preset` asks only where it says so
 itself.
 
-Release 0.1.0 had a **Read-only** preset, which refused changes without
-asking. A conversation, topic or install that used it now runs with **Only
+Releases up to 0.2.0 had a **Read-only** preset, which refused changes
+without asking. A conversation, topic or install that used it now runs with **Only
 what you gave it**, asking before changes, and `permission_preset = "read_only"` in a configuration file
 is read as those two lines.
 
