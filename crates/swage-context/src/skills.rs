@@ -108,8 +108,9 @@ impl ActiveSkill {
     /// now stand; `None` where they do not.
     pub fn carried_by(&self, messages: &[ChatMessage]) -> Option<CarriedBy> {
         let rendered = self.render();
+        let rendered = rendered.trim_end();
         if messages.iter().any(|message| {
-            message.role() == Role::System && message.text_content().contains(&rendered)
+            message.role() == Role::System && message.text_content().contains(rendered)
         }) {
             return Some(CarriedBy::Opening);
         }
@@ -119,7 +120,7 @@ impl ActiveSkill {
             .any(|message| {
                 message.content().iter().any(|part| {
                     matches!(part, ContentPart::Text { text }
-                        if crate::opening::is_change_note(text) && text.contains(&rendered))
+                        if crate::opening::is_change_note(text) && text.contains(rendered))
                 }) || message.tool_replay().is_some_and(|replay| {
                     replay.iter().any(|part| {
                         matches!(part, ToolReplayPart::ToolResult { content, .. }

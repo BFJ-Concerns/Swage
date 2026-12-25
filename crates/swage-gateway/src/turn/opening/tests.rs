@@ -271,13 +271,17 @@ async fn a_change_between_two_turns_is_told_after_the_conversation_and_not_over_
     assert!(told.contains("Answer at length."), "{told}");
     assert!(told.contains("About filing"), "{told}");
     assert!(
-        !told.contains("Answer briefly."),
-        "only what it says now is told: {told}"
+        told.contains("replaces_text_beginning=\"Answer briefly.\""),
+        "the text it takes the place of is pointed to: {told}"
     );
     let unchanged = last_words(&requests[2]);
     assert!(!unchanged.contains("Answer at length."), "{unchanged}");
     let gone = last_words(&requests[3]);
     assert!(gone.contains("AGENTS.md"), "{gone}");
+    assert!(
+        gone.contains("Answer at length."),
+        "the text it was sent as is pointed to: {gone}"
+    );
 
     let accounts = conversation.accounts().await;
     assert_eq!(accounts[0]["opened_for"], "first");

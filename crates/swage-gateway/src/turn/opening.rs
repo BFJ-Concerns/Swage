@@ -249,6 +249,7 @@ impl StandingOpening {
                     key: name.to_owned(),
                     label: format!("The skill {name}"),
                     text: Some(String::new()),
+                    earlier: None,
                 });
             }
         }
@@ -297,6 +298,7 @@ async fn tools_as_sent(
                 key: name.clone(),
                 label: name.clone(),
                 text: offered.map(|_| String::new()),
+                earlier: None,
             });
         }
         definitions.extend(offered.or_else(|| held.get(digest)).cloned());

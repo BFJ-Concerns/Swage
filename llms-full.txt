@@ -1674,7 +1674,9 @@ settles it for ordinary and delegated turns alike.
 - A later turn sends the recorded elements and compares what they would say
   now with what the model has been told, part by part
   (`swage_context::opening::changes`). What differs is told once, as a text
-  part on the turn's first user message ahead of its time, recorded in
+  part on the turn's first user message ahead of its time, each part between
+  tags that name it and, where its text does not hold that name, quote how the
+  text it replaces begins (`opening::change_note`). The note is recorded in
   `turn_openings.told_text` and replayed with that message.
 - A withdrawn tool keeps its definition in the request, is told as withdrawn,
   and is refused by the dispatcher as any tool not offered is.

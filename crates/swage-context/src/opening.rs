@@ -160,6 +160,19 @@ pub struct OpeningChange {
     pub label: String,
     /// What the part says now, or `None` where it no longer applies.
     pub text: Option<String>,
+    /// How the text it was last told as begins, where that does not hold the
+    /// label: a guidance file is sent without its path, so the path alone
+    /// would leave the model to guess which text the change is to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier: Option<String>,
+}
+
+/// The first line of `text`, by which a model finds it where `label` is not
+/// in that line. It is given whole and as it stands: a secret is masked in
+/// a record by its value, so a line cut short or escaped could leave one there.
+fn placed_by(text: &str, label: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    (!line.contains(label)).then(|| line.to_owned())
 }
 
 /// What the model has been told, by element and part: the kept elements,
@@ -179,6 +192,7 @@ impl Told {
                     key: part.key.clone(),
                     label: part.label.clone(),
                     text: Some(part.text.clone()),
+                    earlier: None,
                 });
             }
         }
@@ -212,6 +226,7 @@ pub fn changes(told: &Told, now: &[KeptElement]) -> Vec<OpeningChange> {
                     key: part.key.clone(),
                     label: part.label.clone(),
                     text: Some(part.text.trim_end().to_owned()),
+                    earlier: known.and_then(|known| placed_by(known, &part.label)),
                 });
             }
         }
@@ -228,6 +243,7 @@ pub fn changes(told: &Told, now: &[KeptElement]) -> Vec<OpeningChange> {
                 key: key.clone(),
                 label: label.clone(),
                 text: None,
+                earlier: text.as_deref().and_then(|text| placed_by(text, label)),
             });
         }
     }
@@ -272,8 +288,11 @@ pub fn change_note(changes: &[OpeningChange]) -> Option<String> {
         changes.iter().partition(|change| change.element == TOOLS);
     for change in &texts {
         if let Some(text) = &change.text {
+            let earlier = change.earlier.as_ref().map_or_else(String::new, |line| {
+                format!(" replaces_text_beginning=\"{line}\"")
+            });
             note.push_str(&format!(
-                "\n\n<{PART} about=\"{}\">\n{text}\n</{PART}>",
+                "\n\n<{PART} about=\"{}\"{earlier}>\n{text}\n</{PART}>",
                 change.label
             ));
         }
@@ -287,7 +306,10 @@ pub fn change_note(changes: &[OpeningChange]) -> Option<String> {
         changes
             .iter()
             .filter(|change| change.text.is_some() == said)
-            .map(|change| change.label.clone())
+            .map(|change| match &change.earlier {
+                Some(line) => format!("{} (the text beginning \"{line}\")", change.label),
+                None => change.label.clone(),
+            })
             .collect::<Vec<_>>()
     };
     list(
@@ -371,10 +393,13 @@ mod tests {
         );
         let note = change_note(&changed).unwrap();
         assert!(
-            note.contains("about=\"The folder\">\nIn /b\n</"),
-            "each part says what it is about and where it ends: {note}"
+            note.contains("about=\"The folder\" replaces_text_beginning=\"In /a\">\nIn /b\n</"),
+            "each part says what it is about, what it replaces and where it ends: {note}"
         );
-        assert!(note.contains("The AGENTS.md"), "{note}");
+        assert!(
+            note.contains("The AGENTS.md (the text beginning \"Be brief.\")"),
+            "a text sent without its name is placed by how it begins: {note}"
+        );
         assert!(!note.contains("One"), "what stands is not repeated: {note}");
 
         for change in changed {
@@ -389,6 +414,14 @@ mod tests {
             ["folder", "AGENTS.md"],
             "what returns is told as any change is"
         );
+    }
+
+    #[test]
+    fn a_text_is_placed_by_its_first_line_unless_that_names_it() {
+        let placed = |text: &str| placed_by(text, "Where you are");
+        assert_eq!(placed("\n Be brief. \nMore."), Some("Be brief.".into()));
+        assert_eq!(placed("## Where you are\nHere."), None);
+        assert_eq!(placed(""), None);
     }
 
     #[test]
