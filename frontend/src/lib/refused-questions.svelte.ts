@@ -51,10 +51,17 @@ export class RefusedQuestions {
     });
   }
 
-  /** The question `call` met, the newest where it was made more than once. */
-  of(call: ToolCallView): ApprovalSummary | undefined {
+  /** Read the list again where a call drawn here has needed it. */
+  readAgain(): void {
+    if (this.#readFor !== null) this.read();
+  }
+
+  /** The question `call` met in `turnId`. The same call refused in another
+   *  turn has a question of its own, which a yes here is not for. */
+  of(call: ToolCallView, turnId: string | undefined): ApprovalSummary | undefined {
     return this.#questions.find((question) =>
-      sameCall(question, call.tool, call.arguments) ||
-      (call.admitted_as != null && sameCall(question, call.admitted_as.tool, call.admitted_as.arguments)));
+      question.asked_in_turn === turnId && (
+        sameCall(question, call.tool, call.arguments) ||
+        (call.admitted_as != null && sameCall(question, call.admitted_as.tool, call.admitted_as.arguments))));
   }
 }

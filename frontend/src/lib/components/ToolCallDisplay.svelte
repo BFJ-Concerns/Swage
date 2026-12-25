@@ -34,6 +34,8 @@
 
   interface Props {
     toolCall: ToolCallView;
+    // The turn that made the call.
+    turnId?: string;
     // true for live calls in the current turn; false for persisted history.
     isLive: boolean;
     // The call is drawn from the turn's own frames, ahead of the record,
@@ -45,7 +47,7 @@
     stateKey?: string;
   }
 
-  let { toolCall, isLive, awaitsRecord = false, stateKey }: Props = $props();
+  let { toolCall, turnId, isLive, awaitsRecord = false, stateKey }: Props = $props();
 
   // ---- State ----------------------------------------------------------------
 
@@ -198,7 +200,7 @@
   $effect(() => {
     if (isFailed && !isCutShort) untrack(() => refused?.read());
   });
-  const refusedQuestion = $derived(isFailed ? refused?.of(toolCall) : undefined);
+  const refusedQuestion = $derived(isFailed ? refused?.of(toolCall, turnId) : undefined);
   const isLongResult = $derived(resultText.length >= 500);
 
   // Initialise expansion based on result length.
@@ -301,7 +303,7 @@
   {#if childIncomplete}
     <p class="outcome" role="status">The delegated agent's answer is incomplete.</p>
   {:else if outcomeText}
-    <p class="outcome" role="status">{outcomeText}</p>
+    <p class="outcome" role="status">{toolCall.status === "waiting" && refusedQuestion ? "Not allowed. The call did not run." : outcomeText}</p>
   {:else if childWasStopped(toolCall)}
     <p class="outcome stopped" role="status">The agent was stopped.</p>
   {/if}
@@ -400,7 +402,7 @@
   {#if toolCall.sub_calls && toolCall.sub_calls.length > 0}
     <div class="sub-calls">
       {#each toolCall.sub_calls as subCall, index (`${index}:${subCall.call_id}`)}
-        <ToolCallDisplay toolCall={subCall} {isLive} {awaitsRecord} stateKey={`${openKey}/${index}:${subCall.call_id}`} />
+        <ToolCallDisplay toolCall={subCall} {turnId} {isLive} {awaitsRecord} stateKey={`${openKey}/${index}:${subCall.call_id}`} />
       {/each}
     </div>
   {/if}

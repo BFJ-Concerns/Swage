@@ -8,6 +8,8 @@ import * as workflowApi from "../api/workflows";
 import * as operatorApi from "../api/operator";
 import * as agentDefinitionsApi from "../api/agent-definitions";
 import * as sessionsApi from "../api/sessions";
+import * as generated from "../protocol/client";
+import type { ApprovalSummary } from "../protocol/ApprovalSummary";
 import type { RecentSession } from "../protocol/RecentSession";
 import type { Schedule } from "../protocol/Schedule";
 import type { ScheduleRun } from "../protocol/ScheduleRun";
@@ -43,6 +45,8 @@ vi.mock("../api/operator", () => ({
   updateSchedule: vi.fn(),
   deleteSchedule: vi.fn(),
 }));
+
+vi.mock("../protocol/client", () => ({ listPendingQuestions: vi.fn() }));
 
 vi.mock("../api/agent-definitions", () => ({
   listEffectiveAgentDefinitions: vi.fn(),
@@ -154,6 +158,7 @@ describe("SchedulesPage", () => {
 
   beforeEach(() => {
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [SCHEDULE] });
+    vi.mocked(generated.listPendingQuestions).mockResolvedValue({ approvals: [] });
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [RUN] });
     vi.mocked(operatorApi.triggerSchedule).mockResolvedValue({
       run: { ...RUN, id: "run-2" },
@@ -184,6 +189,28 @@ describe("SchedulesPage", () => {
       props: { topicId: "topic-1", ...props },
     });
   }
+
+  it("offers what a schedule asked for and was refused, on that schedule", async () => {
+    const other = makeSchedule({ id: "schedule-2", message: "Water the plants" });
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [SCHEDULE, other] });
+    vi.mocked(generated.listPendingQuestions).mockResolvedValue({
+      approvals: [{
+        id: "q1", session_id: "session-1", agent_id: "gateway",
+        subject: { kind: "location", path: "/srv/photos", access: "write" },
+        offered: ["schedule", "once"], prompt: "Let the assistant read and change /srv/photos?",
+        schedule_id: SCHEDULE.id,
+      } as ApprovalSummary],
+    });
+    render();
+    await flushUi();
+    expect(generated.listPendingQuestions).toHaveBeenCalledWith(null, null, true);
+    const asked = scheduleItem(SCHEDULE.message);
+    expect(asked.textContent).toContain("Read and write /srv/photos");
+    expect(buttonIn(scheduleItem("Water the plants"), "Allow after all")).toBeUndefined();
+    buttonIn(asked, "Allow after all")!.click();
+    await flushUi();
+    expect(asked.textContent).toContain("Let the assistant read and change /srv/photos?");
+  });
 
   it.each([false, true])("hides a paused schedule's next run while retaining an active schedule's (gated: %s)", async (gated) => {
     const nextRun = "2026-01-01T01:00:00Z";

@@ -349,7 +349,7 @@ it("keeps a failed reading over an older reading that answers after it", async (
 function inForce(scope: SecuritySettingsResponse["scope"]): SecuritySettingsResponse {
   return {
     available_tools: [], scope,
-    effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open", access_gate: "token", require_approval: [] },
+    effective: { waits_for_yes: ["administrator", "unconfined", "private"], local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open", access_gate: "token", require_approval: [] },
     overrides: {}, relaxed: [],
   };
 }

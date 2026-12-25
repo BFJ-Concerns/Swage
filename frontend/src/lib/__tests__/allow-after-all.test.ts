@@ -30,13 +30,16 @@ const question = {
   // The record keeps an object's keys in its own order.
   tool_arguments: { timeout: 5, command: "sudo reboot" },
   prompt: "May the agent restart this machine?",
+  asked_in_turn: "t1",
 } as ApprovalSummary;
 
-function show(toolCall: ToolCallView): void {
+let refused: RefusedQuestions;
+function show(toolCall: ToolCallView, turnId = "t1"): void {
+  refused = new RefusedQuestions(() => "s1");
   component = mount(ToolCallDisplay, {
     target: document.body,
-    props: { toolCall, isLive: false },
-    context: new Map([[REFUSED_QUESTIONS_CONTEXT, new RefusedQuestions(() => "s1")]]),
+    props: { toolCall, turnId, isLive: false },
+    context: new Map([[REFUSED_QUESTIONS_CONTEXT, refused]]),
   });
 }
 async function settle(): Promise<void> {
@@ -72,4 +75,25 @@ it("asks for nothing where every call went well", async () => {
   show({ ...call, status: "success" });
   await settle();
   expect(generated.listPendingQuestions).not.toHaveBeenCalled();
+});
+
+it("offers nothing for the same call refused in another turn", async () => {
+  vi.mocked(generated.listPendingQuestions).mockResolvedValue({ approvals: [question] });
+  show(call, "t0");
+  await settle();
+  expect(button("Allow after all")).toBeUndefined();
+});
+
+it("says that a waiting call was refused once its question is", async () => {
+  vi.mocked(generated.listPendingQuestions).mockResolvedValue({ approvals: [] });
+  show({ ...call, status: "waiting" });
+  await settle();
+  expect(document.body.textContent).toContain("Left with you to answer.");
+
+  vi.mocked(generated.listPendingQuestions).mockResolvedValue({ approvals: [question] });
+  refused.readAgain();
+  await settle();
+  expect(document.body.textContent).not.toContain("Left with you");
+  expect(document.body.textContent).toContain("Not allowed. The call did not run.");
+  expect(button("Allow after all")).toBeDefined();
 });

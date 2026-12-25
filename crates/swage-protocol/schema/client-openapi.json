@@ -258,6 +258,14 @@
           "agent_id": {
             "type": "string"
           },
+          "asked_in_turn": {
+            "description": "The turn whose call met the question, which it keeps when the question\nis left to its conversation.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -271,6 +279,14 @@
           },
           "prompt": {
             "type": "string"
+          },
+          "schedule_id": {
+            "description": "The schedule whose work asks.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "subject": {
             "$ref": "#/components/schemas/QuestionSubject",
@@ -18906,6 +18922,14 @@
             "schema": {
               "format": "uuid",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "refused_to_schedules",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

@@ -435,6 +435,9 @@ fn project(event: ServerEvent) -> Option<TurnFollowEvent> {
         } => TurnFollowEvent::ApprovalRequired {
             approval: ApprovalSummary {
                 id: approval_id,
+                asked_in_turn: owner.turn_id(),
+                // Whoever follows a turn sent it, so no schedule asks here.
+                schedule_id: None,
                 owner,
                 agent_id,
                 subject,

@@ -38,6 +38,36 @@ pub(crate) async fn allowed(
         .collect())
 }
 
+/// What the person did not allow the schedules there are, each as the latest
+/// question about it: refused, or run out with no answer.
+pub(crate) async fn refused(state: &AppState) -> Result<Vec<ApprovalRequest>, GatewayError> {
+    let schedules = state.storage.list_schedules().await?;
+    let mut asked = state.storage.list_approvals().await?;
+    asked.sort_by_key(|question| std::cmp::Reverse(question.created_at));
+    let mut refused = Vec::new();
+    for schedule in schedules {
+        let allowed = allowed(state, schedule.id).await?;
+        let mut seen: Vec<QuestionSubject> = Vec::new();
+        for question in &asked {
+            let about = question.place.as_ref().and_then(|place| place.schedule_id);
+            // One that offers nothing was withdrawn, and says nothing of what
+            // the person decided.
+            if about != Some(schedule.id) || question.offered.is_empty() {
+                continue;
+            }
+            let wanted = question.subject.allows();
+            let settled_since = wanted
+                .iter()
+                .all(|one| seen.contains(one) || allowed.iter().any(|allowed| allowed.covers(one)));
+            seen.extend(wanted);
+            if !settled_since && waiting::allowable_after_all(question) {
+                refused.push(question.clone());
+            }
+        }
+    }
+    Ok(refused)
+}
+
 /// Who puts a question about a schedule, and where.
 #[derive(Clone)]
 struct Asker {

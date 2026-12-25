@@ -5,6 +5,7 @@ use axum::extract::{Query, State};
 use uuid::Uuid;
 
 use swage_agent::approval::ApprovalDecisionValue;
+use swage_storage::model::ApprovalRequest;
 
 use crate::{
     config_change::RouteCaller,
@@ -19,7 +20,8 @@ pub use swage_protocol::hosting::{
 };
 
 /// `GET /api/approvals` — list the questions that wait for an answer, or, for
-/// `refused_in`, the settled ones of a session that can still be allowed.
+/// `refused_in` and `refused_to_schedules`, the settled ones of a session or
+/// of every schedule that can still be allowed.
 ///
 /// Optionally filtered by agent_id.
 pub async fn list_approvals(
@@ -41,6 +43,10 @@ pub async fn list_approvals(
                 && crate::question::waiting::allowable_after_all(question)
         });
         refused
+    } else if query.refused_to_schedules == Some(true) {
+        crate::question::for_schedule::refused(&state)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
     } else {
         let pending = match query.agent_id {
             Some(ref agent_id) => state.storage.list_pending_by_agent(agent_id).await,
@@ -50,24 +56,32 @@ pub async fn list_approvals(
         crate::question::deadline::pending_questions(&state, pending).await?
     };
 
-    let summaries = approvals
-        .into_iter()
-        .map(|a| ApprovalSummary {
-            id: a.id,
-            owner: a.owner,
-            agent_id: a.agent_id,
-            subject: a.subject,
-            offered: a.offered,
-            tool_name: a.tool_name,
-            tool_arguments: a.tool_arguments,
-            prompt: a.prompt,
-            timeout_at: a.timeout_at.map(|at| at.to_rfc3339()),
-        })
-        .collect();
+    let summaries = approvals.into_iter().map(summary).collect();
 
     Ok(Json(ApprovalListResponse {
         approvals: summaries,
     }))
+}
+
+/// A stored question as the lists of questions give it.
+pub(crate) fn summary(question: ApprovalRequest) -> ApprovalSummary {
+    let place = question.place.as_ref();
+    ApprovalSummary {
+        id: question.id,
+        asked_in_turn: question
+            .owner
+            .turn_id()
+            .or_else(|| place.and_then(|place| place.turn_id)),
+        schedule_id: place.and_then(|place| place.schedule_id),
+        owner: question.owner,
+        agent_id: question.agent_id,
+        subject: question.subject,
+        offered: question.offered,
+        tool_name: question.tool_name,
+        tool_arguments: question.tool_arguments,
+        prompt: question.prompt,
+        timeout_at: question.timeout_at.map(|at| at.to_rfc3339()),
+    }
 }
 
 const ONLY_THE_PERSON_ALLOWS: &str = "Only the person can allow this, and it has not been \

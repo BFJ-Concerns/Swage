@@ -6,6 +6,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import "./settings/controls.css";
+  import AllowAfterAll from "./AllowAfterAll.svelte";
   import Icon from "./Icon.svelte";
   import StatusBadge from "./StatusBadge.svelte";
   import { createSchedule } from "../api/workflows";
@@ -48,6 +49,8 @@
     whenWords,
     type IntervalUnit,
   } from "../schedule-words";
+  import { listPendingQuestions } from "../protocol/client";
+  import type { ApprovalSummary } from "../protocol/ApprovalSummary";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { GateConfig } from "../protocol/GateConfig";
   import type { RecentSession } from "../protocol/RecentSession";
@@ -90,6 +93,22 @@
     return err instanceof Error ? err.message.replace(/^validation error: /, "") : fallback;
   }
 
+  // What each schedule asked for and was not allowed.
+  let refusedById = $state<Record<string, ApprovalSummary[]>>({});
+
+  async function readRefused(): Promise<void> {
+    try {
+      const { approvals } = await listPendingQuestions(null, null, true);
+      const byId: Record<string, ApprovalSummary[]> = {};
+      for (const question of approvals) {
+        if (question.schedule_id) (byId[question.schedule_id] ??= []).push(question);
+      }
+      refusedById = byId;
+    } catch (err) {
+      console.warn("Could not read what was refused to the schedules:", err);
+    }
+  }
+
   let listGeneration = 0;
   const runGenerations = new Map<string, number>();
   let runErrors = $state<Record<string, string | undefined>>({});
@@ -116,7 +135,7 @@
   async function loadSchedules(): Promise<void> {
     const generation = ++listGeneration;
     try {
-      const result = await listSchedules();
+      const [result] = await Promise.all([listSchedules(), readRefused()]);
       if (generation !== listGeneration) return;
       schedules = result.schedules;
       listError = null;
@@ -829,6 +848,19 @@
               </ul>
             </div>
           {/if}
+          {#if refusedById[schedule.id]?.length}
+            <div class="allowed">
+              <p>It asked to do this, and you have not allowed it:</p>
+              <ul class="refused">
+                {#each refusedById[schedule.id] as question (question.id)}
+                  <li>
+                    {allowedWords(question.subject)}
+                    <AllowAfterAll {question} onAllowed={() => void loadSchedules()} />
+                  </li>
+                {/each}
+              </ul>
+            </div>
+          {/if}
           {#if trouble}
             <p class="notice error" role="note"><span>The script failed. {trouble}</span></p>
           {/if}
@@ -951,6 +983,10 @@
     margin: var(--space-1) 0 0;
     padding-left: 1.2rem;
     overflow-wrap: anywhere;
+  }
+
+  .refused li + li {
+    margin-top: var(--space-2);
   }
 
   .schedule-form {

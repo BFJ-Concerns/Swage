@@ -1362,7 +1362,9 @@ the branch of the conversation it was doing it in. A question with a
 
 A denial is not remembered. If you change your mind, open the call that was
 refused and choose **Allow after all**: the agent is told, as if you had
-allowed it then.
+allowed it then. It allows that call and not the same one refused another time.
+What a schedule was refused is also listed with the schedule on the
+**Schedules** page.
 
 ### What a schedule is allowed
 

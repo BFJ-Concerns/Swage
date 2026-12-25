@@ -1467,7 +1467,11 @@ An allowing answer with a scope other than `once` is remembered
 everywhere). A refusal is never remembered, but a question refused or expired
 may be allowed later (`waiting::allowable_after_all`):
 `GET /api/approvals?refused_in={session_id}` lists those of a session and
-`POST /api/approvals/{id}` allows one. Remembered answers of every kind are rows of the
+`POST /api/approvals/{id}` allows one. `asked_in_turn` says which turn's call
+met it. `GET /api/approvals?refused_to_schedules=true` lists the latest one for
+each thing a schedule asked for and does not have (`for_schedule::refused`). A
+question withdrawn, since it asks for nothing any more, offers no scope and
+cannot be allowed. Remembered answers of every kind are rows of the
 `remembered_answers` table, written by `question::remember_answer` in the
 gateway and audited as `answer_remembered`; `forget_answer` removes one, with any single use left of the yes it came from, and
 audits `answer_forgotten`. `GET /api/remembered-answers` lists every one,
