@@ -1465,10 +1465,14 @@ Swage starts the program for each turn, hands it the conversation and serves
 it the session's tools while the turn runs. The program's own agent does the
 work from there and its reply becomes the turn's reply. The next turn goes on
 in the conversation the program keeps, as long as the program finished the
-turn before it and the provider, its command and the session's folders are the
-same. Otherwise the program is handed the whole conversation afresh, as it is
-at every turn of a session on a paired remote device. Text only: an image
-attached to a message is refused.
+turn before it, the provider, its command and the session's folders are the
+same, and the conversation has not [opened
+afresh](agents-and-permissions.md#what-a-conversation-opens-with). A change of
+model or an added tool opens it afresh too, but there the program still goes
+on where its instructions are the same and it was told of no change to them.
+Otherwise the program is handed the whole conversation afresh, as it is at
+every turn of a session on a paired remote device. Text only: an image attached
+to a message is refused.
 
 - Claude Code has no tools but the session's. Its commands, edits and reads
   are the session's own tool calls, with the same permissions, approval cards

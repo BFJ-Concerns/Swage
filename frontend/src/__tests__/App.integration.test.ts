@@ -3530,7 +3530,7 @@ describe("App", () => {
       });
       flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
       await vi.waitFor(() => expect(conversationsApi.createConversation).toHaveBeenCalled());
-      expect(conversationsApi.createConversation).toHaveBeenCalledExactlyOnceWith(null, null, null, null);
+      expect(conversationsApi.createConversation).toHaveBeenCalledExactlyOnceWith(null, null, null, null, null);
     });
   });
 

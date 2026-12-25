@@ -631,6 +631,7 @@ impl GatewayDelegatedContextAssembler {
             &self.topic.location(),
             Some(&self.agent_id),
         );
+        let lent = super::opening::lent(&workspace_policy, reference_materials.as_ref());
         let elements = build_assembly_elements(
             &self.config.instructions,
             &self.config.instruction_sources,
@@ -659,7 +660,7 @@ impl GatewayDelegatedContextAssembler {
             }
             super::opening::OpeningPolicy::BuiltEachTurn => None,
         };
-        let under_opening = match &standing {
+        let (under_opening, told_at) = match &standing {
             Some(standing) => {
                 let rebuilt = super::history::rebuild_history_under_opening(
                     &self.state,
@@ -680,13 +681,14 @@ impl GatewayDelegatedContextAssembler {
                             turn_reasoning_replay(&self.config, model, None)
                         }),
                 );
-                rebuilt.under_opening.map(|mut messages| {
+                let under_opening = rebuilt.under_opening.map(|mut messages| {
                     messages.truncate(messages.len().saturating_sub(brief_len));
                     messages.extend(delegated_history[opening..].iter().cloned());
                     messages
-                })
+                });
+                (under_opening, rebuilt.told_at)
             }
-            None => None,
+            None => (None, Vec::new()),
         };
         let sent_definitions = dispatcher
             .as_ref()
@@ -695,11 +697,13 @@ impl GatewayDelegatedContextAssembler {
         let mut settled = super::opening::settle(
             &self.state,
             super::opening::OpeningTurn {
+                thread_id: turn.thread_id,
                 turn_id,
                 policy: context_choices.opening,
                 config: &self.config,
                 variables: &session_variables,
                 dispatcher: dispatcher.as_ref(),
+                lent,
             },
             standing,
             elements,
@@ -707,6 +711,7 @@ impl GatewayDelegatedContextAssembler {
                 tell_on: (opening < delegated_history.len()).then_some(opening),
                 messages: delegated_history,
                 under_opening,
+                told_at,
             },
         )
         .await

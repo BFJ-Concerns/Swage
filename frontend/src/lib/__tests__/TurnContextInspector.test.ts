@@ -587,6 +587,8 @@ it("shows what each tool's definition adds to a request, the dearest first", asy
 it.each([
   ["this-turn", "tools" as const, [], "sent afresh, because a tool was added or changed"],
   ["this-turn", "assembly" as const, [], "what composes the context leaves out different parts than before"],
+  ["this-turn", "taken_away" as const, [], "a folder or reference material they drew on is no longer the agent's to use"],
+  ["this-turn", "secret" as const, ["The skill filing"], "Changes this turn told the model of: The skill filing"],
   ["earlier-turn", "first" as const, ["Where you are"], "Changes this turn told the model of: Where you are"],
   ["earlier-turn", "first" as const, [], "are the ones an earlier turn sent, so the provider can reuse"],
 ])("says whether the turn opened as %s did", async (first_sent_by, opened_for, told, expected) => {

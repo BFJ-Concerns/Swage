@@ -5922,7 +5922,7 @@
             "description": "Why that turn opened afresh."
           },
           "told": {
-            "description": "What had changed since, each by what it is about, that this turn told\nthe model after the conversation so far.",
+            "description": "What had changed, each by what it is about, that this turn told the\nmodel after the conversation so far. A turn that opened afresh tells\nonly of a skill loaded in the conversation and since switched off.",
             "items": {
               "type": "string"
             },
@@ -5964,8 +5964,18 @@
             "type": "string"
           },
           {
+            "const": "taken_away",
+            "description": "What was sent before drew on something the person has since taken from\nthe agent: a folder, the trust they gave one, or reference material.",
+            "type": "string"
+          },
+          {
+            "const": "secret",
+            "description": "What was sent before, or what this turn would have told, holds a value\nstored as a secret.",
+            "type": "string"
+          },
+          {
             "const": "unrecoverable",
-            "description": "The opening as it was sent could no longer be read back whole: it\nheld a value since registered as a secret, or its record was damaged.",
+            "description": "The opening as it was sent could no longer be read back, or could not\nbe checked for stored secrets.",
             "type": "string"
           }
         ]
