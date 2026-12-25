@@ -53,6 +53,77 @@ async fn put(gateway: &Fixture) -> ApprovalRequest {
     question
 }
 
+async fn sent(gateway: &Fixture, content: &str) {
+    gateway
+        .state
+        .storage
+        .ingest_channel_inbound(
+            vec![swage_storage::NewChannelInboundMessage {
+                integration: "dev_dm".into(),
+                account: "local".into(),
+                conversation: "own".into(),
+                external_id: content.into(),
+                sender: "person".into(),
+                content: content.into(),
+            }],
+            "dev_dm",
+            "local",
+            "1",
+        )
+        .await
+        .unwrap();
+}
+
+/// The poll that brings a message in and the regular look at the inbox can
+/// both find it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_reply_from_a_chat_answers_one_question_however_often_the_inbox_is_read() {
+    use crate::channel_gateway::drain_channel_queue_checked;
+
+    let gateway = started().await;
+    linked(&gateway, "own", Some(gateway.session_id)).await;
+    let first = put(&gateway).await;
+    let second = put(&gateway).await;
+    sent(&gateway, "Allow just this once").await;
+    let (one, other, third) = tokio::join!(
+        drain_channel_queue_checked(&gateway.state),
+        drain_channel_queue_checked(&gateway.state),
+        drain_channel_queue_checked(&gateway.state),
+    );
+    for drained in [one, other, third] {
+        drained.unwrap();
+    }
+    let waiting: Vec<_> = gateway.waiting().await.iter().map(|one| one.id).collect();
+    assert_eq!(waiting, [second.id], "{} was answered first", first.id);
+    assert!(
+        gateway
+            .state
+            .storage
+            .list_pending_channel_messages()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The reply leaves the inbox before its answer is given, so one that found
+/// its question closed is given to no other as the inbox is read again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_whose_question_closed_meanwhile_answers_no_other() {
+    let gateway = started().await;
+    let own = linked(&gateway, "own", Some(gateway.session_id)).await;
+    put(&gateway).await;
+    let given = answer(&gateway.state, &own, gateway.session_id, "allow")
+        .await
+        .unwrap()
+        .unwrap();
+    gateway.say("don't allow").await;
+    let next = put(&gateway).await;
+    assert!(given.give(&gateway.state).await.unwrap().is_none());
+    let waiting: Vec<_> = gateway.waiting().await.iter().map(|one| one.id).collect();
+    assert_eq!(waiting, [next.id]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_goes_to_the_conversations_own_chat_and_is_answered_there() {
     let gateway = started().await;
@@ -79,6 +150,10 @@ async fn a_question_goes_to_the_conversations_own_chat_and_is_answered_there() {
         "a chat the question did not go to answered it"
     );
     let answered = answer(&gateway.state, &own, gateway.session_id, "Allow everywhere")
+        .await
+        .unwrap()
+        .unwrap()
+        .give(&gateway.state)
         .await
         .unwrap()
         .unwrap();

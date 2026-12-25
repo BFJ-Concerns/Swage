@@ -238,6 +238,38 @@ pub(crate) struct Answered {
     pub(crate) scope: AnswerScope,
 }
 
+/// An answer the person gave in words, and the open question that takes it.
+pub(crate) struct Answer {
+    question: ApprovalRequest,
+    decision: ApprovalDecision,
+}
+
+impl Answer {
+    /// Give the question its answer. `None` where it was answered on the page
+    /// or ran out meanwhile: nothing else is answered in its place.
+    pub(crate) async fn give(self, state: &AppState) -> Result<Option<Answered>, GatewayError> {
+        let Self { question, decision } = self;
+        let (allowed, scope) = (
+            decision.decision == ApprovalDecisionValue::Approved,
+            decision.scope,
+        );
+        match crate::approval_scope::decide_approval(state, &question, decision).await {
+            Ok(()) => Ok(Some(Answered {
+                question,
+                allowed,
+                scope,
+            })),
+            Err(error) if error.code() == ErrorCode::Conflict => {
+                tracing::debug!(approval_id = %question.id, %error, "a spoken answer found its question closed");
+                Ok(None)
+            }
+            // The agent has no use for an answer that could not be taken, and
+            // the person is told.
+            Err(error) => Err(GatewayError::RuntimeError(error.to_string())),
+        }
+    }
+}
+
 /// Take the person's `message` in `session_id` as the answer to the question
 /// open there. `None` where it is no answer, or there is nothing for it to
 /// answer: it then goes to the agent.
@@ -250,7 +282,10 @@ pub(crate) async fn answer(
         return Ok(None);
     };
     let open = open_in(state, session_id).await?;
-    answer_one(state, said, open).await
+    match answer_to(state, said, open).await? {
+        Some(answer) => answer.give(state).await,
+        None => Ok(None),
+    }
 }
 
 /// The questions open in `session_id`, the first asked first.
@@ -269,36 +304,18 @@ pub(crate) async fn open_in(
     Ok(open)
 }
 
-/// Give what was `said` to the first of `open` that takes it.
-pub(crate) async fn answer_one(
+/// What was `said` as the answer to the first of `open` that takes it.
+pub(crate) async fn answer_to(
     state: &AppState,
     said: Said,
     open: Vec<ApprovalRequest>,
-) -> Result<Option<Answered>, GatewayError> {
+) -> Result<Option<Answer>, GatewayError> {
     for question in open {
         if said.bare && the_agent_has_asked_since(state, &question).await? {
             continue;
         }
-        let Some(decision) = said.to(&question) else {
-            continue;
-        };
-        let scope = decision.scope;
-        match crate::approval_scope::decide_approval(state, &question, decision).await {
-            Ok(()) => {
-                return Ok(Some(Answered {
-                    question,
-                    allowed: said.allows,
-                    scope,
-                }));
-            }
-            // Answered on the page or run out meanwhile: the message is then
-            // the agent's to read.
-            Err(error) if error.code() == ErrorCode::Conflict => {
-                tracing::debug!(approval_id = %question.id, %error, "a spoken answer found its question closed");
-            }
-            // The agent has no use for an answer that could not be taken, and
-            // the person is told.
-            Err(error) => return Err(GatewayError::RuntimeError(error.to_string())),
+        if let Some(decision) = said.to(&question) {
+            return Ok(Some(Answer { question, decision }));
         }
     }
     Ok(None)

@@ -12,7 +12,7 @@ use swage_protocol::client::question::{AnswerScope, QuestionOwner, QuestionSubje
 use swage_storage::ApprovalRequest;
 use uuid::Uuid;
 
-use super::in_words::{self, Answered};
+use super::in_words::{self, Answer, Answered};
 use crate::channel_gateway::{
     ChannelOrigin, DeliveryAttribution, DeliveryTarget, deliver_to_targets, origin_of_link,
 };
@@ -160,7 +160,7 @@ pub(crate) fn reaches(scope: AnswerScope) -> &'static str {
     }
 }
 
-/// Take a chat's message, which would go to `session_id`, as the answer to a
+/// Read a chat's message, which would go to `session_id`, as the answer to a
 /// question put in that chat. The conversation's own questions come before
 /// those of work that is nobody's conversation.
 pub(crate) async fn answer(
@@ -168,13 +168,14 @@ pub(crate) async fn answer(
     chat: &ChannelOrigin,
     session_id: Uuid,
     message: &str,
-) -> Result<Option<Answered>, GatewayError> {
-    if let Some(answered) = in_words::answer(state, session_id, message).await? {
-        return Ok(Some(answered));
-    }
+) -> Result<Option<Answer>, GatewayError> {
     let Some(said) = in_words::read(message) else {
         return Ok(None);
     };
+    let open = in_words::open_in(state, session_id).await?;
+    if let Some(answer) = in_words::answer_to(state, said, open).await? {
+        return Ok(Some(answer));
+    }
     let mut elsewhere = Vec::new();
     for question in state.storage.list_all_pending().await? {
         if question.session_id != Some(session_id)
@@ -188,7 +189,7 @@ pub(crate) async fn answer(
         .await
         .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
     elsewhere.sort_by_key(|question| question.created_at);
-    in_words::answer_one(state, said, elsewhere).await
+    in_words::answer_to(state, said, elsewhere).await
 }
 
 /// Say in the chat how its answer was taken.

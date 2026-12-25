@@ -494,6 +494,8 @@ pub struct GatewayState {
     pub devices: Arc<AsyncMutex<DeviceRuntime>>,
     /// Serialises agent definition snapshots, writes and their audit records.
     pub(crate) agent_definition_writes: Arc<AsyncMutex<()>>,
+    /// Held while the messages in the chats' inbox are taken out of it.
+    pub(crate) channel_drains: Arc<AsyncMutex<()>>,
     /// One-time device pairing codes awaiting redemption by a remote device.
     pub pairing_codes: Arc<AsyncMutex<HashMap<String, PairingCodeRecord>>>,
     /// Canonical secret-management and resolution surface.
@@ -753,6 +755,7 @@ impl AppState {
             presence: Arc::new(AsyncMutex::new(PresenceRuntime::default())),
             devices: Arc::new(AsyncMutex::new(DeviceRuntime::default())),
             agent_definition_writes: Arc::new(AsyncMutex::new(())),
+            channel_drains: Arc::new(AsyncMutex::new(())),
             pairing_codes: Arc::new(AsyncMutex::new(HashMap::new())),
             secret_manager: Arc::new(SecretManager::new(storage.clone())),
             telegram: None,

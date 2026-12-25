@@ -211,7 +211,7 @@ async fn handle_inbound(
     let session_id =
         ensure_session_for_origin(state, &origin, SessionResolutionPolicy::AllowDefaultTopic)
             .await?;
-    if let Some(response) = answer_question(state, &origin, session_id, &text).await? {
+    if let Some(response) = answer_question(state, &origin, session_id, &text, None).await? {
         return Ok(ChannelInboundResponse {
             session_id,
             queued: None,
@@ -487,6 +487,9 @@ pub async fn drain_channel_queue(state: AppState) {
 }
 
 pub async fn drain_channel_queue_checked(state: &AppState) -> Result<(), GatewayError> {
+    // One at a time: a message that two drains read could answer two
+    // questions, or answer one and go to the agent as well.
+    let _drain = state.channel_drains.lock().await;
     drain_channel_queue_resolving(state, |state, row| {
         Box::pin(resolve_channel_destination(state, row))
     })
@@ -555,18 +558,39 @@ pub(crate) fn origin_of_link(
 /// Take a message from `origin` as the person's answer to a question put in
 /// that chat, and say in the chat how it was taken. `None` is a message for
 /// the agent, which a turn waiting there for an answer is let go for.
+///
+/// `kept` is the message's place in the inbox. It leaves the inbox before the
+/// answer is given, so that a gateway stopped between the two gives it to no
+/// other question as it comes back: the question then still waits.
 async fn answer_question(
     state: &AppState,
     origin: &ChannelOrigin,
     session_id: Uuid,
     text: &str,
+    kept: Option<Uuid>,
 ) -> Result<Option<String>, GatewayError> {
-    let Some(answered) = crate::question::chats::answer(state, origin, session_id, text).await?
+    let Some(answer) = crate::question::chats::answer(state, origin, session_id, text).await?
     else {
         crate::question::waiting::let_go(state, session_id).await?;
         return Ok(None);
     };
-    let taken = crate::question::chats::taken(&answered);
+    if let Some(message_id) = kept {
+        state
+            .storage
+            .discard_channel_messages(vec![message_id], "answered_question")
+            .await?;
+    }
+    let taken = match answer.give(state).await {
+        Ok(Some(answered)) => crate::question::chats::taken(&answered),
+        Ok(None) => "That question is no longer open, so your answer changed nothing.".to_owned(),
+        Err(error) if kept.is_some() => {
+            tracing::warn!(%session_id, %error, "an answer from a chat could not be taken");
+            "Something went wrong while your answer was being taken. Open Swage to see whether \
+             the question is still waiting."
+                .to_owned()
+        }
+        Err(error) => return Err(error),
+    };
     // The answer stands whether or not the chat hears that it does.
     if let Err(error) = deliver_to_targets(
         state,
@@ -622,14 +646,10 @@ async fn resolve_channel_destination(
         }
         Err(error) => return Err(error),
     };
-    if answer_question(state, &origin, session_id, &row.content)
+    if answer_question(state, &origin, session_id, &row.content, Some(row.id))
         .await?
         .is_some()
     {
-        state
-            .storage
-            .discard_channel_messages(vec![row.id], "answered_question")
-            .await?;
         return Ok(None);
     }
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
