@@ -3,8 +3,8 @@ import type { PlacedProviderWrapper } from "./PlacedProviderWrapper";
 
 /**
  * The wrappers placed around every call the install makes to a provider,
- * as the gateway read them when it started. Nothing the gateway serves
- * changes them: the person at the machine edits `file` and restarts.
+ * as the gateway read them when it started. A change saved since is among
+ * them after the next start.
  */
 export type ProviderCallPlacement = {
 /**

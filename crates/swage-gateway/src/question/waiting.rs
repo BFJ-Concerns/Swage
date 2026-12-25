@@ -319,14 +319,17 @@ pub(crate) async fn decide(
             }
             SessionQuestionResult::Closed => return Err(closed()),
         }
-    } else if !(approved && allowable_after_all(question))
-        || !state
-            .storage
-            .allow_after_all(question.id, conversation, remember)
-            .await
-            .map_err(storage)?
-    {
-        return Err(closed());
+    } else {
+        let allowed = approved
+            && allowable_after_all(question)
+            && state
+                .storage
+                .allow_after_all(question.id, conversation, remember)
+                .await
+                .map_err(storage)?;
+        if !allowed {
+            return Err(closed());
+        }
     }
     // What was allowed may be a folder the sandbox is derived from.
     state.sandbox_grants.changed();

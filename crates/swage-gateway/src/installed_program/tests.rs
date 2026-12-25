@@ -220,6 +220,22 @@ impl Ran {
             .collect()
     }
 
+    /// What the completed turn says the program's cache served of what its
+    /// calls read, wrote, and of that wrote for the longer lifetime.
+    fn cached_input(&self) -> (u32, u32, u32) {
+        self.events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::TurnCompleted { cached_input, .. } => Some((
+                    cached_input.read,
+                    cached_input.written,
+                    cached_input.written_for_longer,
+                )),
+                _ => None,
+            })
+            .expect("the turn completes")
+    }
+
     fn questions(&self) -> Vec<&str> {
         self.events
             .iter()
@@ -511,6 +527,9 @@ async fn claude_says(stage: &mut Stage, message: &str, text: &str) {
             "usage": {
                 "input_tokens": 10, "cache_read_input_tokens": 200,
                 "cache_creation_input_tokens": 30, "output_tokens": 1,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 20,
+                },
             },
         }}),
         json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text" } }),
@@ -617,6 +636,19 @@ async fn claude_code_works_with_the_session_s_tools_and_nothing_of_its_own() {
     assert_eq!(ran.shown(), "One moment.\n\nNoted.");
     let sent = ran.result.as_ref().unwrap();
     assert_eq!((sent.input_tokens, sent.output_tokens), (480, 10));
+    // The turn's cost is given what the cache served and wrote of both
+    // calls, and how much of what it wrote is kept for the longer lifetime.
+    assert_eq!(ran.cached_input(), (400, 60, 40));
+    let written: Vec<_> = session
+        .storage
+        .db
+        .lock()
+        .await
+        .prompt_cache_observations
+        .iter()
+        .map(|call| (call.cache_write_tokens, call.cache_write_long_tokens))
+        .collect();
+    assert_eq!(written, [(Some(30), Some(20)), (Some(30), Some(20))]);
     assert_eq!(sent.tool_calls_count, 1);
     assert!(ran.events.iter().any(|event| matches!(
         event,
@@ -1134,6 +1166,7 @@ async fn antigravity_is_given_leave_for_a_session_tool_once_its_result_is_there(
     assert_eq!(ran.reply(), "Noted.");
     let sent = ran.result.as_ref().unwrap();
     assert_eq!((sent.input_tokens, sent.output_tokens), (100, 7));
+    assert_eq!(ran.cached_input(), (60, 0, 0));
     let calls = session
         .storage
         .list_tool_calls_by_turn(ran.turn_id)

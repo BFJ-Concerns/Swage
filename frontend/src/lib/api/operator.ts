@@ -2,6 +2,8 @@ import type { OperatorOverview } from "../types";
 import type { AnswerScope } from "../protocol/AnswerScope";
 import type { OperatorHistoryResponse } from "../protocol/OperatorHistoryResponse";
 import type { AuditEventListResponse } from "../protocol/AuditEventListResponse";
+import type { ModelCallCursor } from "../protocol/ModelCallCursor";
+import type { ModelCallListResponse } from "../protocol/ModelCallListResponse";
 import type { ScheduleListResponse } from "../protocol/ScheduleListResponse";
 import type { ScheduleRunListResponse } from "../protocol/ScheduleRunListResponse";
 import type { TriggerScheduleResponse } from "../protocol/TriggerScheduleResponse";
@@ -65,6 +67,28 @@ export async function fetchAuditEvents(filter: AuditEventFilter = {}): Promise<A
   const suffix = query.size > 0 ? `?${query.toString()}` : "";
   const response = await request(`/api/operator/audit-events${suffix}`, "GET");
   return response.json() as Promise<AuditEventListResponse>;
+}
+
+// The model calls a session caused, its own and those of the work it set
+// going; with no session, the calls that belong to none. Newest first,
+// paged by the cursor the previous page handed back.
+export interface ModelCallFilter {
+  sessionId?: string;
+  before?: ModelCallCursor;
+  limit?: number;
+}
+
+export async function fetchModelCalls(filter: ModelCallFilter = {}): Promise<ModelCallListResponse> {
+  const query = new URLSearchParams();
+  if (filter.sessionId) query.set("session_id", filter.sessionId);
+  if (filter.before) {
+    query.set("before", filter.before.ended_at);
+    query.set("before_id", filter.before.id);
+  }
+  if (filter.limit !== undefined) query.set("limit", String(filter.limit));
+  const suffix = query.size > 0 ? `?${query.toString()}` : "";
+  const response = await request(`/api/operator/model-calls${suffix}`, "GET");
+  return response.json() as Promise<ModelCallListResponse>;
 }
 
 export async function approvePendingAction(

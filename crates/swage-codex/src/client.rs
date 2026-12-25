@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use serde_json::{Value, json};
 use tokio::{
@@ -55,6 +59,8 @@ struct Routes {
     /// announces no such thread; it names the turn being worked for on each
     /// turn the thread starts.
     workers: HashMap<String, String>,
+    /// The threads started over this connection.
+    started: HashSet<String>,
     next_listener: u64,
     closed: bool,
 }
@@ -251,6 +257,18 @@ impl AppServerClient {
             events: receiver,
             client: self.clone(),
         }
+    }
+
+    /// Remember that `thread_id` was started over this connection, with what
+    /// only a start can ask for.
+    pub fn note_started(&self, thread_id: &str) {
+        lock(&self.routes).started.insert(thread_id.to_owned());
+    }
+
+    /// Whether `thread_id` was started over this connection, so by the app
+    /// server that is still running.
+    pub fn has_started(&self, thread_id: &str) -> bool {
+        lock(&self.routes).started.contains(thread_id)
     }
 
     pub async fn closed(&self) {

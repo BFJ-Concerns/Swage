@@ -92,6 +92,17 @@ pub struct EffectiveSecurityChecks {
     /// gateway: questions are skipped, while the grants still decide every
     /// call.
     pub questions_skipped: bool,
+    /// The local sockets a sandboxed command may connect to beyond its own,
+    /// each a socket or a folder of them, by absolute path or from `~/`.
+    pub local_sockets: Vec<String>,
+    /// The hosts a sandboxed command reaches without the request judge being
+    /// asked, each an exact host or `*.suffix`. Read only while
+    /// `sandbox_network` is `proxy`.
+    pub egress_hosts: Vec<String>,
+    /// The gateway's environment variables, by name, that every command
+    /// started for an agent is also given. The install's alone, set in its
+    /// configuration file and read when the gateway starts.
+    pub environment_passthrough: Vec<String>,
 }
 
 /// What one scope's own configuration says. Each field is absent where the
@@ -121,6 +132,14 @@ pub struct SecurityOverrides {
     #[schemars(with = "Option<Vec<String>>")]
     #[ts(optional = nullable, type = "Array<string> | null")]
     pub waits_for_yes: Option<Vec<WaitsForYes>>,
+    /// Replaces the list the scope beneath gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub local_sockets: Option<Vec<String>>,
+    /// Replaces the list the scope beneath gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub egress_hosts: Option<Vec<String>>,
 }
 
 /// A scope's security settings as the settings surface reads them.
@@ -137,7 +156,7 @@ pub struct SecuritySettingsResponse {
 
 /// Changes to a scope's security overrides. Absent fields leave stored
 /// overrides unchanged; explicit null clears an override so the scope
-/// beneath decides again. A supplied approval list replaces that list.
+/// beneath decides again. A supplied list replaces the scope's stored one.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
@@ -187,6 +206,20 @@ pub struct SaveSecuritySettingsRequest {
     #[schemars(with = "Option<Vec<String>>")]
     #[ts(optional = nullable, type = "Array<string> | null")]
     pub waits_for_yes: Option<Option<Vec<WaitsForYes>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_override"
+    )]
+    #[ts(optional = nullable)]
+    pub local_sockets: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_override"
+    )]
+    #[ts(optional = nullable)]
+    pub egress_hosts: Option<Option<Vec<String>>>,
 }
 
 // Serde calls this only for a present field, preserving explicit null as

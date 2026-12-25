@@ -111,10 +111,17 @@ found. Put the folder back and your next message uses it again, or
 
 Agents have the folder you attached and not wherever its path is later made
 to lead. If the folder, or one above it, is replaced by a link to somewhere
-else, the notice says where the path leads now, and agents have no access
-there until you accept that place in the topic's **Folders** tab, or approve
-an agent that asks to use it. An agent working on a schedule asks you too, and
-goes on without the folder until you answer.
+else, the notice says where the path leads now, and the attachment gives
+agents no access there until you accept that place in the topic's **Folders**
+tab, or approve an agent that asks to use it. An agent working on a schedule
+asks you too, and goes on without the folder until you answer.
+
+A folder that agents may only read stays read-only at the place its path leads
+to, before you accept that place and after. So if you move a project with such
+a folder inside it, leave a link and accept the project's new place, agents can
+change the project's files and still not that folder's. Without a link Swage
+cannot tell where the folder went: give the folder its new path under
+**Folders** as well.
 
 Attaching a folder trusts it. The attachment appears in the list, showing
 the directory path, a trust indicator and its configured read/write access.

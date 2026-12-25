@@ -2720,9 +2720,7 @@ async fn the_placement_around_provider_calls_is_never_written_by_a_file_tool() {
         let result = call.result.as_deref().unwrap();
         assert_eq!(call.status.as_deref(), Some("error"), "{result}");
         assert!(
-            result.contains(
-                "what stands around provider calls is set only by the person at the machine"
-            ),
+            result.contains("what stands around provider calls is changed in Settings"),
             "{result}"
         );
         match call_id {

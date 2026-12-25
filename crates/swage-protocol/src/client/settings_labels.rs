@@ -226,6 +226,9 @@ pub static SECURITY_SETTINGS: LazyLock<SettingLabels> = LazyLock::new(|| {
         ("waits_for_yes", "What waits for your yes"),
         ("questions_skipped", "Questions"),
         ("approval_bundles", "Tool bundles"),
+        ("local_sockets", "Local sockets"),
+        ("egress_hosts", "Hosts reached without asking"),
+        ("environment_passthrough", "Variables passed to commands"),
     ];
     let mut labels = BTreeMap::new();
     for (field, label) in fields {

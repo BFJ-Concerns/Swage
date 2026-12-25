@@ -36,4 +36,21 @@ waits_for_yes: Array<string>,
  * gateway: questions are skipped, while the grants still decide every
  * call.
  */
-questions_skipped: boolean, };
+questions_skipped: boolean,
+/**
+ * The local sockets a sandboxed command may connect to beyond its own,
+ * each a socket or a folder of them, by absolute path or from `~/`.
+ */
+local_sockets: Array<string>,
+/**
+ * The hosts a sandboxed command reaches without the request judge being
+ * asked, each an exact host or `*.suffix`. Read only while
+ * `sandbox_network` is `proxy`.
+ */
+egress_hosts: Array<string>,
+/**
+ * The gateway's environment variables, by name, that every command
+ * started for an agent is also given. The install's alone, set in its
+ * configuration file and read when the gateway starts.
+ */
+environment_passthrough: Array<string>, };

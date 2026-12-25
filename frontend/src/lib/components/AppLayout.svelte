@@ -403,7 +403,7 @@
     {/if}
 
     {#if place === "activity"}
-      <main class="scroll-page reading-band" use:fieldClearing><ActivityPage {onNavigate} /></main>
+      <main class="scroll-page reading-band" use:fieldClearing><ActivityPage {onNavigate} modelCalls={route?.modelCalls ?? null} /></main>
     {:else if place === "schedules"}
       <main class="scroll-page reading-band" use:fieldClearing><SchedulesPage topicId={currentTopic?.id ?? null} {topics} {generalName} {onNavigate} /></main>
     {:else if place === "sessions"}

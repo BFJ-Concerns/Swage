@@ -32,7 +32,10 @@ use crate::model::{
     WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
     WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };
-use crate::model::{NewQueuedTurnInput, PromptCacheObservation, QueuedTurnInput};
+use crate::model::{
+    ModelCallFilter, ModelCallPage, NewModelCall, NewQueuedTurnInput, ProgramTurnCalls,
+    PromptCacheObservation, QueuedTurnInput,
+};
 
 // ---------------------------------------------------------------------------
 // Store sub-traits
@@ -225,6 +228,15 @@ pub trait SessionStore: Send + Sync {
     /// List sessions belonging to an agent, ordered by updated_at DESC.
     async fn list_sessions_by_agent_id(&self, agent_id: &str)
     -> Result<Vec<Session>, StorageError>;
+    /// A session with every session its work set going, itself first and
+    /// the rest oldest first: the sessions a turn of it delegated to, the
+    /// memory passes attending it, the workers of each workflow run it
+    /// dispatched and of each run composed from one, and whatever those
+    /// sessions set going in turn. Empty where the session is not stored.
+    async fn list_sessions_set_going_by(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<Session>, StorageError>;
     /// Delete a session. Returns true if it existed and was removed.
     async fn delete_session(&self, id: Uuid) -> Result<bool, StorageError>;
     /// Bump the session's updated_at to now.
@@ -399,6 +411,32 @@ pub trait AuditStore: Send + Sync {
         &self,
         filter: AuditEventFilter,
     ) -> Result<Vec<AuditEvent>, StorageError>;
+    /// Record a model call the gateway made: its `completion` event,
+    /// `call` beside it for the lists that show the call without what it
+    /// was sent and returned, and the events of the same account in
+    /// `beside`. Every one of them is kept, or none is.
+    async fn record_model_call(
+        &self,
+        completion: NewAuditEvent,
+        call: NewModelCall,
+        beside: Vec<NewAuditEvent>,
+    ) -> Result<(), StorageError>;
+    /// One page of the model calls the record holds under a filter, newest
+    /// first, with the totals of every call the filter covers. It reads
+    /// what was recorded beside each call's `completion` event and nothing
+    /// of the event, however much the call was sent.
+    async fn list_model_calls(
+        &self,
+        filter: ModelCallFilter,
+    ) -> Result<ModelCallPage, StorageError>;
+    /// The turns of `sessions` that ran in an installed program
+    /// ([`INSTALLED_PROGRAM_TURN_EVENT`](crate::INSTALLED_PROGRAM_TURN_EVENT)),
+    /// by program, with what each program reported of the model calls it
+    /// made in them: calls no list of model calls holds.
+    async fn list_program_turn_calls(
+        &self,
+        sessions: Vec<Uuid>,
+    ) -> Result<Vec<ProgramTurnCalls>, StorageError>;
     /// Keep a provider call's use of its prompt cache.
     async fn record_prompt_cache_observation(
         &self,
@@ -2753,6 +2791,9 @@ mod tests {
         async fn list_sessions_by_agent_id(&self, _: &str) -> Result<Vec<Session>, StorageError> {
             unimplemented!()
         }
+        async fn list_sessions_set_going_by(&self, _: Uuid) -> Result<Vec<Session>, StorageError> {
+            unimplemented!()
+        }
         async fn delete_session(&self, _: Uuid) -> Result<bool, StorageError> {
             unimplemented!()
         }
@@ -3030,6 +3071,26 @@ mod tests {
             &self,
             _: AuditEventFilter,
         ) -> Result<Vec<AuditEvent>, StorageError> {
+            unimplemented!()
+        }
+        async fn record_model_call(
+            &self,
+            _: NewAuditEvent,
+            _: NewModelCall,
+            _: Vec<NewAuditEvent>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn list_model_calls(
+            &self,
+            _: ModelCallFilter,
+        ) -> Result<ModelCallPage, StorageError> {
+            unimplemented!()
+        }
+        async fn list_program_turn_calls(
+            &self,
+            _: Vec<Uuid>,
+        ) -> Result<Vec<ProgramTurnCalls>, StorageError> {
             unimplemented!()
         }
         async fn record_prompt_cache_observation(

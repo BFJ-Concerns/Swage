@@ -7,7 +7,8 @@
 <script lang="ts">
   import "./settings/controls.css";
   import { onDestroy, onMount, untrack } from "svelte";
-  import { fetchSettings, restartGateway, saveSettings } from "../api/settings";
+  import { fetchSettings, saveSettings } from "../api/settings";
+  import { restartAndWait } from "../gateway-restart";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
   import { runtimeFieldRefusals, runtimeSections, runtimeSettingsForSave } from "../runtime-settings";
@@ -458,13 +459,31 @@
     await onSettingsSaved?.();
   }
 
+  let restarting = $state(false);
+  // Counts the restarts made here, so what a page read from the run before
+  // is read again.
+  let restarts = $state(0);
   async function restart(): Promise<void> {
+    if (restarting) return;
+    // An edit still waiting for its save would be lost with the run.
+    if (editsPending && !(await persist())) return;
+    restarting = true;
+    error = null;
+    saveSucceeded = false;
+    status = "Restarting Swage…";
     try {
-      const response = await restartGateway();
-      saveSucceeded = false;
-      status = response.guidance;
+      const live = await restartAndWait();
+      if (settings) settings.restart_required = live.restart_required;
+      restarts += 1;
+      readSettingsRevision = settingsRevision - 1;
+      refreshAttempts += 1;
+      saveSucceeded = true;
+      status = "Swage restarted. Every saved setting is in force.";
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to restart gateway.";
+      status = "";
+      error = err instanceof Error ? err.message : "Swage could not be restarted.";
+    } finally {
+      restarting = false;
     }
   }
 
@@ -582,15 +601,13 @@
     {#if status}
       <div class="notice" class:success={saveSucceeded} role={saveSucceeded ? "status" : undefined}>
         <span>{status}</span>
-        {#if settings.can_restart && !saveSucceeded}
-          <button type="button" class="btn small" onclick={restart}>Restart the gateway</button>
-        {/if}
       </div>
-    {:else if settings.restart_required}
+    {:else if settings.restart_required && tab !== "providers"}
+      <!-- The Providers page says this beside the list it is about. -->
       <div class="notice warning">
-        <span>The saved provider and model changes take effect when the gateway restarts.</span>
+        <span>The saved change to what stands around provider calls takes effect when Swage restarts, which ends every running turn.</span>
         {#if settings.can_restart}
-          <button type="button" class="btn small" onclick={restart}>Restart the gateway</button>
+          <button type="button" class="btn small" disabled={restarting} onclick={restart}>Restart Swage</button>
         {/if}
       </div>
     {/if}
@@ -602,6 +619,7 @@
     {#if editsGatewaySettings && !settings}
       <p class="settings-empty">{error ? "" : "Loading settings…"}</p>
     {:else if tab === "providers" && settings}
+      {#key restarts}
       <ProviderSettingsPanel
         bind:settings
         savedProviders={saved?.providers ?? {}}
@@ -611,7 +629,10 @@
         {isPersisting}
         bind:error
         bind:baseUrlDrafts
+        {restarting}
+        onrestart={() => void restart()}
       />
+      {/key}
     {:else if tab === "generation" && settings}
       <GenerationSettingsPanel bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
     {:else if tab === "voice" && settings}

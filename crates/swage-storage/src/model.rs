@@ -1353,6 +1353,102 @@ pub struct PromptCacheObservation {
     pub stated_lifetime_seconds: Option<u64>,
 }
 
+/// A read of the model calls the record holds, newest first: those recorded
+/// under any of `sessions`, or with `sessions` absent those recorded under
+/// no session. `before` is the cursor the previous page handed back, and
+/// `limit` bounds the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCallFilter {
+    pub sessions: Option<Vec<Uuid>>,
+    pub before: Option<AuditCursor>,
+    pub limit: usize,
+}
+
+/// What a list of model calls shows of one call, recorded beside the call's
+/// `completion` event, which keeps what the call was sent and returned.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewModelCall {
+    pub turn_id: Option<Uuid>,
+    /// What the call was for, as whoever made it named it; absent where
+    /// nobody did.
+    pub purpose: Option<String>,
+    pub model: String,
+    pub outcome: String,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    /// Of the writes, those kept for the longer of the provider's two
+    /// lifetimes.
+    pub cache_write_long_tokens: Option<u64>,
+    /// How the call fared with the prompt cache it could expect.
+    pub cache_verdict: Option<swage_protocol::hosting::PromptCacheVerdict>,
+    /// The cost the provider reported, in US dollars.
+    pub cost_usd: Option<f64>,
+    pub duration_ms: Option<u64>,
+}
+
+/// One model call as a list shows it: what was recorded of it
+/// ([`NewModelCall`]), with its `completion` event, when it ended and the
+/// session it was recorded under.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelCallRecord {
+    /// The `completion` event's id.
+    pub id: String,
+    pub ended_at: DateTime<Utc>,
+    pub session_id: Option<Uuid>,
+    pub call: NewModelCall,
+}
+
+/// What every call a read covers came to, whichever page each is on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelCallTotals {
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+/// A page of model calls with the totals of every call the read covers.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelCallPage {
+    pub calls: Vec<ModelCallRecord>,
+    pub totals: ModelCallTotals,
+}
+
+/// The audit event kind recorded once for each turn that runs in a program
+/// installed on the gateway's machine. Such a program sends its own
+/// requests to its model, so the turn's model calls have no `completion`
+/// event and are in no list of model calls; the event's metadata names the
+/// program (`program`) and the provider it is configured as
+/// (`provider_id`).
+pub const INSTALLED_PROGRAM_TURN_EVENT: &str = "installed_program_turn";
+
+/// The turns among some sessions' that ran in one installed program, and
+/// what the program reported of the model calls it made in them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProgramTurnCalls {
+    /// What a person knows the program by, where the turns' record says.
+    pub program: Option<String>,
+    /// The provider the program is configured as.
+    pub provider_id: Option<String>,
+    pub turns: u64,
+    /// The model calls in those turns that the program reported the usage
+    /// of.
+    pub reported_calls: u64,
+    /// What those calls read in all; absent where it reported none.
+    pub input_tokens: Option<u64>,
+    /// What the model wrote in the `output_turns` of the turns that hold a
+    /// count of it for every call they reported; absent where none does.
+    pub output_tokens: Option<u64>,
+    pub output_turns: u64,
+    /// Of the input, what the program reported its prompt cache served
+    /// and wrote; absent where it said nothing of either.
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+}
+
 /// A manually appended audit event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewAuditEvent {

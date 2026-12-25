@@ -123,6 +123,38 @@ async fn a_change_to_the_list_says_what_moves_on_and_off_it() {
     assert!(!question.contains("outside Swage"), "{question}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_and_a_plugin_around_model_calls_say_what_they_give() {
+    let gateway = started().await;
+    let limits = QuestionSubject::for_resource(&Resource::the_limits());
+    let call = json!({
+        "action": "save",
+        "scope": "install",
+        "local_sockets": ["/run/docker.sock", "/run/postgresql"],
+    });
+    let question = asked(&gateway, limits.clone(), ("security_settings", call)).await;
+    assert!(
+        question.contains(
+            "the service at /run/docker.sock on this computer, which gives them administrator \
+             rights"
+        ),
+        "{question}"
+    );
+    assert!(
+        question
+            .lines()
+            .any(|line| line.ends_with("the service at /run/postgresql on this computer")),
+        "{question}"
+    );
+    let call = json!({
+        "operation": "save_provider_wrappers",
+        "body": {"wrappers": [{"plugin": "redactor", "wrapper": "mask", "revision": 1}]},
+    });
+    let question = asked(&gateway, limits, ("settings", call)).await;
+    assert!(question.contains("“redactor”"), "{question}");
+    assert!(question.contains("outside the sandbox"), "{question}");
+}
+
 #[test]
 fn a_long_name_is_cut_and_a_path_in_the_home_folder_is_short() {
     let long = "word ".repeat(60);

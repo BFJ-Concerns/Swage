@@ -68,8 +68,6 @@ pub async fn shutdown(
     State(state): State<AppState>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> impl IntoResponse {
-    use crate::websocket::ServerEvent;
-
     // Read interfaces for this request: DHCP and interface changes must not
     // leave a stale allow-list. Same-process calls without ConnectInfo retain
     // the router's existing test behaviour.
@@ -85,16 +83,10 @@ pub async fn shutdown(
 
     let reason = "admin shutdown request".to_string();
 
-    // Notify all connected WebSocket clients. Errors here are non-fatal:
-    // if no clients are subscribed the send returns Err(SendError), which we
-    // discard — the server is shutting down anyway.
-    let _ = state.broadcast.send(ServerEvent::Shutdown {
-        reason: reason.clone(),
-    });
-
-    // Signal the graceful-shutdown future so axum drains in-flight requests
-    // before the process exits.
-    state.shutdown_signal.cancel();
+    // Connected WebSocket clients are told, and the graceful-shutdown future
+    // is signalled so axum drains in-flight requests before the process
+    // exits.
+    state.end_run(reason.clone(), false);
 
     (
         StatusCode::OK,

@@ -2563,6 +2563,7 @@ mod tests {
             ModelPricing {
                 input_price_per_mtok: 300,
                 output_price_per_mtok: 1500,
+                ..Default::default()
             },
         );
         // input:  1_000_000 * 300  / 1_000_000 = 300
@@ -2582,9 +2583,114 @@ mod tests {
             ModelPricing {
                 input_price_per_mtok: 300,
                 output_price_per_mtok: 1500,
+                ..Default::default()
             },
         );
         assert_eq!(cfg.compute_cost("m", 0, 0), Some(0));
+    }
+
+    #[test]
+    fn cached_input_is_priced_at_the_models_cache_prices() {
+        use swage_protocol::client::runtime_settings::CachedInput;
+
+        let mut cfg = PricingConfig::default();
+        cfg.models.insert(
+            "cached".to_string(),
+            ModelPricing {
+                input_price_per_mtok: 300,
+                output_price_per_mtok: 1500,
+                cache_read_price_per_mtok: Some(30),
+                cache_write_price_per_mtok: Some(375),
+                cache_write_long_price_per_mtok: Some(600),
+            },
+        );
+        // Of a million input tokens: 700_000 read, 200_000 written of which
+        // 100_000 for the longer lifetime, and 100_000 neither.
+        // uncached: 100_000 * 300 = 30_000_000
+        // read:     700_000 * 30  = 21_000_000
+        // written:  100_000 * 375 = 37_500_000
+        // longer:   100_000 * 600 = 60_000_000
+        // input: 148_500_000 / 1_000_000 = 148; output: 750
+        let cached = CachedInput {
+            read: 700_000,
+            written: 200_000,
+            written_for_longer: 100_000,
+        };
+        assert_eq!(
+            cfg.compute_cost_with_cache("cached", 1_000_000, 500_000, cached),
+            Some(898)
+        );
+        // Nothing cached costs what the call cost before caches were counted.
+        assert_eq!(
+            cfg.compute_cost_with_cache("cached", 1_000_000, 500_000, CachedInput::default()),
+            cfg.compute_cost("cached", 1_000_000, 500_000)
+        );
+    }
+
+    #[test]
+    fn cached_input_without_a_cache_price_is_priced_as_input() {
+        use swage_protocol::client::runtime_settings::CachedInput;
+
+        let mut cfg = PricingConfig::default();
+        cfg.models.insert(
+            "plain".to_string(),
+            ModelPricing {
+                input_price_per_mtok: 300,
+                output_price_per_mtok: 1500,
+                ..Default::default()
+            },
+        );
+        cfg.models.insert(
+            "writes-priced".to_string(),
+            ModelPricing {
+                input_price_per_mtok: 300,
+                output_price_per_mtok: 1500,
+                cache_write_price_per_mtok: Some(375),
+                ..Default::default()
+            },
+        );
+        let cached = CachedInput {
+            read: 600_000,
+            written: 400_000,
+            written_for_longer: 400_000,
+        };
+        assert_eq!(
+            cfg.compute_cost_with_cache("plain", 1_000_000, 0, cached),
+            cfg.compute_cost("plain", 1_000_000, 0)
+        );
+        // A longer write with no price of its own is priced as any write:
+        // 600_000 * 300 + 400_000 * 375 = 330_000_000.
+        assert_eq!(
+            cfg.compute_cost_with_cache("writes-priced", 1_000_000, 0, cached),
+            Some(330)
+        );
+    }
+
+    #[test]
+    fn cache_counts_beyond_the_input_are_counted_no_further_than_it() {
+        use swage_protocol::client::runtime_settings::CachedInput;
+
+        let mut cfg = PricingConfig::default();
+        cfg.models.insert(
+            "cached".to_string(),
+            ModelPricing {
+                input_price_per_mtok: 300,
+                output_price_per_mtok: 0,
+                cache_read_price_per_mtok: Some(30),
+                cache_write_price_per_mtok: Some(375),
+                ..Default::default()
+            },
+        );
+        let overstated = CachedInput {
+            read: 2_000_000,
+            written: 500_000,
+            written_for_longer: 900_000,
+        };
+        // All of the million tokens read from the cache, none left to write.
+        assert_eq!(
+            cfg.compute_cost_with_cache("cached", 1_000_000, 0, overstated),
+            Some(30)
+        );
     }
 
     #[test]
@@ -3190,6 +3296,7 @@ timeout_policy = "reject"
             ModelPricing {
                 input_price_per_mtok: 100,
                 output_price_per_mtok: 200,
+                ..Default::default()
             },
         );
         let original = PricingConfig { models };

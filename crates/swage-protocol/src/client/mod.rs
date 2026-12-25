@@ -137,6 +137,8 @@ pub struct ClientSurface {
     skill_switch_request: skill::SkillSwitchRequest,
     skill_switch: skill::SkillSwitchResponse,
     plugin_list: plugin::PluginListResponse,
+    provider_wrapper_settings: plugin::ProviderWrapperSettings,
+    save_provider_wrappers: plugin::SaveProviderWrappersRequest,
     install_plugin_request: plugin::InstallPluginRequest,
     plugin_enablement_request: plugin::PluginEnablementRequest,
     set_plugin_secret_binding: plugin::SetPluginSecretBinding,

@@ -94,6 +94,7 @@ pub use environment::{
 pub use fallback::FallbackSandbox;
 pub use held_file::HeldFile;
 pub use landlock::KernelRefusals;
+pub use local_sockets::{refuses_socket, sockets_named_in};
 pub use process::{ChildProcessManager, cleanup_failed_startup_process};
 pub use sandbox::{Sandbox, ToolCallResult};
 pub use socket::SocketManager;

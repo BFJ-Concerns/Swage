@@ -375,6 +375,24 @@ async fn operation_words(
             "change these settings\n\n{}",
             setting_lines(&settings_labels::SETTINGS_DOCUMENT, &body["change"])
         ),
+        "save_provider_wrappers" => {
+            let plugins: Vec<_> = body["wrappers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|wrapper| wrapper["plugin"].as_str())
+                .map(quoted)
+                .collect();
+            if plugins.is_empty() {
+                "take every plugin away from around what Swage sends to a model".to_owned()
+            } else {
+                format!(
+                    "have these plugins, and no others, read and change everything Swage sends \
+                     to a model, outside the sandbox: {}",
+                    plugins.join(", ")
+                )
+            }
+        }
         _ => {
             let summary = summary.trim_end_matches('.');
             let act = match summary.chars().next() {
@@ -434,12 +452,31 @@ async fn security_words(state: &AppState, session_id: Uuid, arguments: &Value) -
                     .map_or_else(|_| "as they would otherwise be".to_owned(), preset_words);
                 lines.push(format!("- new conversations start {preset}"));
             }
+            "local_sockets" if value.as_array().is_some_and(|given| !given.is_empty()) => {
+                lines.extend(value.as_array().into_iter().flatten().map(socket_words));
+            }
             _ => lines.push(setting_lines(labels, &serde_json::json!({ key: value }))),
         }
     }
     format!(
         "change what limits agents in {place}\n\n{}",
         lines.join("\n")
+    )
+}
+
+/// What a command is let do by `socket` on the list of those it may reach.
+fn socket_words(socket: &Value) -> String {
+    let path = socket.as_str().unwrap_or_default();
+    // Whoever may talk to a container engine can have it do anything here.
+    let engine = ["docker", "podman"].iter().any(|name| path.contains(name));
+    format!(
+        "- commands may use the service at {} on this computer{}",
+        home_as_tilde(path),
+        if engine {
+            ", which gives them administrator rights"
+        } else {
+            ""
+        }
     )
 }
 

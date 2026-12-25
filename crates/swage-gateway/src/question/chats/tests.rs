@@ -61,7 +61,7 @@ async fn a_question_goes_to_the_conversations_own_chat_and_is_answered_there() {
     let question = put(&gateway).await;
     assert_eq!(
         chats_for(&gateway.state, &question).await.unwrap(),
-        [own.clone()]
+        std::slice::from_ref(&own)
     );
     let sent = gateway.state.storage.list_delivery_records().await.unwrap();
     assert_eq!(sent.len(), 1);

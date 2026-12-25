@@ -65,6 +65,7 @@ import type { ProposeTurnGraphRequest } from "./ProposeTurnGraphRequest";
 import type { ProviderCapabilitiesRequest } from "./ProviderCapabilitiesRequest";
 import type { ProviderCapabilitiesResponse } from "./ProviderCapabilitiesResponse";
 import type { ProviderSignInState } from "./ProviderSignInState";
+import type { ProviderWrapperSettings } from "./ProviderWrapperSettings";
 import type { RecentSessionsResponse } from "./RecentSessionsResponse";
 import type { RecoveryExportListResponse } from "./RecoveryExportListResponse";
 import type { RecoveryExportSummary } from "./RecoveryExportSummary";
@@ -77,6 +78,7 @@ import type { RestartStatusResponse } from "./RestartStatusResponse";
 import type { RotateSecretRequest } from "./RotateSecretRequest";
 import type { SavePluginSettingsSection } from "./SavePluginSettingsSection";
 import type { SaveProviderSettings } from "./SaveProviderSettings";
+import type { SaveProviderWrappersRequest } from "./SaveProviderWrappersRequest";
 import type { SaveSecuritySettingsRequest } from "./SaveSecuritySettingsRequest";
 import type { SaveSettingsRequest } from "./SaveSettingsRequest";
 import type { SaveSurfaceToLibraryRequest } from "./SaveSurfaceToLibraryRequest";
@@ -837,6 +839,16 @@ export async function startProviderSignIn(id: string, body: StartProviderSignInR
 /** Sign out a provider. */
 export async function signOutProvider(id: string): Promise<ProviderSignInState> {
   return request<ProviderSignInState>("DELETE", `/api/settings/providers/${encodeURIComponent(id)}/sign-in`);
+}
+
+/** Read the saved wrappers around the install's provider calls, and those that can be added. */
+export async function getProviderWrappers(): Promise<ProviderWrapperSettings> {
+  return request<ProviderWrapperSettings>("GET", `/api/settings/provider-wrappers`);
+}
+
+/** Replace the wrappers around the install's provider calls, from the next start. */
+export async function saveProviderWrappers(body: SaveProviderWrappersRequest): Promise<ProviderWrapperSettings> {
+  return request<ProviderWrapperSettings>("PUT", `/api/settings/provider-wrappers`, body);
 }
 
 /** Read restart status. */

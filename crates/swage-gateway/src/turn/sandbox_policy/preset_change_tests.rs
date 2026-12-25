@@ -200,7 +200,7 @@ async fn configuration_bundle_changes_a_topic_and_leaves_the_sessions_preset_to_
     };
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
-            process_turn(
+            Box::pin(process_turn(
                 &state,
                 session.id,
                 None,
@@ -208,8 +208,8 @@ async fn configuration_bundle_changes_a_topic_and_leaves_the_sessions_preset_to_
                 tx,
                 Arc::new(Mutex::new(SubscriptionState::new(true))),
                 None,
-            ),
-            person,
+            )),
+            Box::pin(person),
         )
     })
     .await;
