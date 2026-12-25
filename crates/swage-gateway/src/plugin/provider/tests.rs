@@ -415,18 +415,25 @@ async fn provider_model_discovery_can_read_its_declared_secret() {
         || crate::settings::discover_models(&state, "catalogue-endpoint".into(), None, None);
     assert!(discover().await.is_err());
 
+    // A line ending at its end is kept, as a key file has one.
+    let held = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        held.path(),
+        json!({ "key": format!("{KEY}\n") }).to_string(),
+    )
+    .unwrap();
     let secret = state
         .secret_manager
         .create_secret(crate::secret::CreateSecretRequest {
             name: "Globally held discovery credential".into(),
             material_kind: "plugin_secret".into(),
             owner_kind: "operator".into(),
-            backend_kind: "env".into(),
+            backend_kind: "file".into(),
             scope_kind: "global".into(),
             scope_id: None,
-            metadata: None,
+            metadata: Some(json!({ "json_pointer": "/key" })),
             value: None,
-            external_reference: Some(KEY_VARIABLE.into()),
+            external_reference: Some(held.path().to_string_lossy().into_owned()),
             details: Default::default(),
         })
         .await

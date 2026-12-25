@@ -272,6 +272,14 @@ impl RegisteredSecretValues {
         )
     }
 
+    /// Whether the set masks `value`, or `value` is too short to be masked.
+    pub fn covers(&self, value: &str) -> bool {
+        let current = self.current();
+        masked_values(vec![value.to_owned()])
+            .iter()
+            .all(|value| current.contains(value))
+    }
+
     /// Use the current set for a synchronous operation that must finish
     /// before a replacement can take effect. The operation must not re-enter
     /// the registry.
@@ -1426,6 +1434,7 @@ mod tests {
     #[test]
     fn a_key_file_is_masked_with_and_without_its_line_ending() {
         let values = RegisteredSecretValues::default();
+        assert!(!values.covers("a key of some lines\n"));
         values.replace(vec![
             "-----BEGIN KEY-----\nabcd\n-----END KEY-----\n".into(),
         ]);
