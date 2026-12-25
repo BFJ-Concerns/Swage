@@ -578,6 +578,59 @@ describe("SettingsPage", () => {
     expect(settingsApi.discoverModels).toHaveBeenCalledWith("codex", undefined, undefined);
   });
 
+  it("shows a sign-in, a newer attempt and a sign-out on every provider that shares it", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    vi.mocked(settingsApi.signOutProvider).mockResolvedValue({ status: "signed_out", account: null });
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label^="Provider Codex at work"]')!.click());
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label^="Provider Codex —"]')!.click());
+    await flushUi();
+    const status = (id: string) => providerSection(id).querySelector(".credential-status")?.textContent;
+
+    vi.mocked(settingsApi.startProviderSignIn).mockResolvedValue(deviceSignIn);
+    pressIn("codex", "Use device code");
+    await flushUi();
+    pressIn("codex-work", "Use device code");
+    await flushUi();
+    expect(providerSection("codex").querySelector(".device-code")).toBeNull();
+    expect(providerSection("codex-work").querySelector(".device-code")).not.toBeNull();
+
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: null });
+    pressIn("codex-work", "Check now");
+    await flushUi();
+    expect([status("codex"), status("codex-work")]).toEqual(["Signed in", "Signed in"]);
+
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    pressIn("codex", "Sign out");
+    await flushUi();
+    expect([status("codex"), status("codex-work")]).toEqual(["Signed out", "Signed out"]);
+    open.mockRestore();
+  });
+
+  it("has done with a device code once it can no longer be used", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    vi.mocked(settingsApi.startProviderSignIn).mockResolvedValue(deviceSignIn);
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    vi.useFakeTimers();
+    try {
+      pressIn("codex", "Use device code");
+      await vi.advanceTimersByTimeAsync(14 * 60 * 1_000);
+      expect(providerSection("codex").querySelector(".device-code")).not.toBeNull();
+      await vi.advanceTimersByTimeAsync(61 * 1_000);
+      expect(providerSection("codex").querySelector(".device-code")).toBeNull();
+      expect(providerSection("codex").querySelector(".setting-error")?.textContent).toContain("not finished in time");
+    } finally {
+      vi.useRealTimers();
+      open.mockRestore();
+    }
+  });
+
   it("stays signed out when a check from before the sign-out answers after it", async () => {
     const settings = codexProviders();
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);

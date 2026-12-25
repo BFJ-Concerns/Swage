@@ -353,6 +353,7 @@
       if (state.status !== "signed_in") return;
       const arrived = id in signInAttempts;
       endAttempt(id);
+      if (arrived) for (const other of sharingSignIn(id)) void loadSignInState(other);
       if (selectedProvider === id) void loadModels();
       // The person moved to another provider while this one was signed in to.
       else if (arrived) void discoverModels(id).catch((err) => { signInErrors[id] = wordsOf(err, "The provider's list of models could not be read."); });
@@ -381,6 +382,15 @@
   const SIGN_IN_LASTS_MS = 15 * 60 * 1_000;
   const SIGN_IN_POLL_MS = 2_000;
 
+  /**
+   * The other saved providers that stand on the sign-in `id` does: the page
+   * signs in to a program Swage keeps one of, whichever provider asks.
+   */
+  function sharingSignIn(id: string): string[] {
+    const protocol = settings.providers[id]?.protocol;
+    return Object.keys(savedProviders).filter((other) => other !== id && savedProviders[other]?.protocol === protocol);
+  }
+
   /** Have done with the sign-in in hand for a provider, and with any still being started. */
   function endAttempt(id: string): void {
     signInStarts.delete(id);
@@ -405,7 +415,8 @@
   }
 
   async function beginSignIn(id: string, method: SignInMethod): Promise<void> {
-    endAttempt(id);
+    // The program drops the sign-in it was waiting on for a newer one.
+    for (const each of [id, ...sharingSignIn(id)]) endAttempt(each);
     delete signInErrors[id];
     const start = Symbol(id);
     signInStarts.set(id, start);
@@ -429,12 +440,14 @@
   }
 
   async function endSignIn(id: string): Promise<void> {
-    endAttempt(id);
+    const sharing = sharingSignIn(id);
+    for (const each of [id, ...sharing]) endAttempt(each);
     // A check already on its way would answer from before the sign-out.
     const check = { run: signInChecks.get(id)?.run ?? "" };
     signInChecks.set(id, check);
     try {
       const state = await signOutProvider(id);
+      for (const other of sharing) void loadSignInState(other);
       if (signInChecks.get(id) !== check) return;
       signInByProvider[id] = state;
       delete signInErrors[id];
