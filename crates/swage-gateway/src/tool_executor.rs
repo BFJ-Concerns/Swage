@@ -606,10 +606,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         ctx: &dyn ToolContext,
     ) -> Option<String> {
         if let Ok(Some(secret)) = self.secret_use(tool, params, ctx).await {
-            return Some(format!(
-                "This enters the secret “{}” in the page at {}. The site {} then has its value.",
-                secret.record.name, secret.destination.address, secret.destination.site
-            ));
+            return Some(secret.note());
         }
         // A context the gateway already built — a nested call's — carries
         // what the note reads as it is.
@@ -826,6 +823,23 @@ impl GatewayExecutionStrategy {
             }
             .before_execution());
         }
+        // A review of this call that somebody was there to answer asked just
+        // this. Where nobody is, a review passes with nobody asked.
+        let answered = review.is_some()
+            && self.call_policy.is_some_and(|policy| {
+                policy.attendance == swage_tool::session_policy::TurnAttendance::Attended
+            });
+        if let (Some(secret), Some(access), false) = (&secret, &self.access, answered) {
+            let call = crate::turn::NamingCall {
+                tool,
+                arguments: params,
+                ctx: &*gateway_ctx,
+                here: self.remote_device().is_none(),
+            };
+            access
+                .obtain_login(&secret.record.name, secret.subject(), &secret.note(), call)
+                .await?;
+        }
         if let Some(secret) = secret {
             let value = self
                 .secret_manager
@@ -960,6 +974,14 @@ impl SecretUse {
             name: self.record.name.clone(),
             site: self.destination.site.clone(),
         }
+    }
+
+    /// What the person reads beneath that question.
+    fn note(&self) -> String {
+        format!(
+            "This enters the secret “{}” in the page at {}. The site {} then has its value.",
+            self.record.name, self.destination.address, self.destination.site
+        )
     }
 }
 

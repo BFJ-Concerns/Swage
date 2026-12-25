@@ -170,7 +170,11 @@ impl TurnAccess {
         }
         for (resource, standing) in wanted {
             let decision = match standing {
-                Standing::MustAsk => self.ask(&resource, call).await,
+                Standing::MustAsk => {
+                    let subject = QuestionSubject::for_resource(&resource);
+                    let prompt = prompt(&subject, call.ctx);
+                    self.ask(subject, prompt, call).await
+                }
                 _ => Decision::Taken,
             };
             // Constitutive (record_durability.rs): what the turn could use is
@@ -189,6 +193,37 @@ impl TurnAccess {
             self.state.sandbox_grants.changed();
         }
         Ok(())
+    }
+
+    /// Have the person's yes to `subject`, the use `call` makes of the stored
+    /// login `name`, where the login is on their list, or refuse the call
+    /// with none of it run. A login that is not listed goes to its own site
+    /// with nobody asked, since the person stored it for that. `note` is what
+    /// the person reads beneath the question.
+    pub(crate) async fn obtain_login(
+        &self,
+        name: &str,
+        subject: QuestionSubject,
+        note: &str,
+        call: NamingCall<'_>,
+    ) -> Result<(), ToolError> {
+        let login = Resource::here(ResourceItem::Login { name: name.into() });
+        let (policy, answers) = self.given().await;
+        let access = self.account(&policy, &answers);
+        if !access.waits_for_a_yes(&login) || answers.cover(&subject) {
+            return Ok(());
+        }
+        let prompt = format!("Approval required to use {login}\n\n{note}");
+        let decision = self.ask(subject, prompt, call).await;
+        self.record(&login, Standing::MustAsk, &decision, call)
+            .await?;
+        match decision {
+            Decision::Refused(because) => {
+                let lacks = vec![lacked(&login, Standing::MustAsk, because)];
+                Err(refused(call, lacks, &access))
+            }
+            Decision::Taken | Decision::Allowed(_) => Ok(()),
+        }
     }
 
     /// Say in `result` what limit of Swage's stopped the command that
@@ -249,19 +284,23 @@ impl TurnAccess {
         }
     }
 
-    /// Put the question whether the turn may have `resource`. The call waits
-    /// for the answer; a turn nobody attends has nobody to ask.
-    async fn ask(&self, resource: &Resource, call: NamingCall<'_>) -> Decision {
+    /// Put the question about `subject`, something `call` needs. The call
+    /// waits for the answer; a turn nobody attends has nobody to ask.
+    async fn ask(
+        &self,
+        subject: QuestionSubject,
+        prompt: String,
+        call: NamingCall<'_>,
+    ) -> Decision {
         if super::session_policy(&self.config, &self.state.config).skip_questions {
             return Decision::Taken;
         }
         let Some(questions) = call.ctx.questions() else {
             return Decision::Refused(Some(RefusedBecause::NobodyToAsk));
         };
-        let subject = QuestionSubject::for_resource(resource);
         let answer = questions
             .ask(ToolQuestion {
-                prompt: prompt(&subject, call.ctx),
+                prompt,
                 subject,
                 tool_name: call.tool.name().to_owned(),
                 arguments: call.arguments.clone(),

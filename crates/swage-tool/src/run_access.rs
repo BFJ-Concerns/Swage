@@ -102,6 +102,22 @@ impl RunAccess {
         }
     }
 
+    /// Whether `asked` is on the list of what waits for the person's yes,
+    /// here or in the limits handed to the run, and no yes it has opens it.
+    /// For a thing a run may use without it being given, as a stored login
+    /// is on its own site; whatever has to be given is [`Self::standing`]'s.
+    pub fn waits_for_a_yes(&self, asked: &Resource) -> bool {
+        let listed = self.preset != PermissionPreset::Unrestricted
+            && self.asks.iter().any(|listed| listed.covers(asked))
+            && !self.opened_by(&self.held, &[], asked)
+            && !self.opened_by(&self.own, &[], asked);
+        listed
+            || self
+                .handed_on
+                .as_ref()
+                .is_some_and(|other| other.waits_for_a_yes(asked))
+    }
+
     /// What to keep with work this run hands on, as one account however many
     /// hands the work has been through.
     pub fn hand_on(&self) -> Self {
@@ -435,6 +451,27 @@ mod tests {
                 assert_eq!(run.standing(&named(name)), Has, "{preset:?}: {name}");
             }
         }
+    }
+
+    #[test]
+    fn a_login_waits_where_it_is_listed_and_no_yes_opens_it() {
+        let mail = named("login:Mail");
+        let mut strict = run(PermissionPreset::Workspace);
+        assert!(!strict.waits_for_a_yes(&mail), "it is on no list");
+        strict.asks.push(mail.clone());
+        assert!(strict.waits_for_a_yes(&mail));
+
+        let handed_to = RunAccess {
+            handed_on: Some(Box::new(strict.hand_on())),
+            ..run(PermissionPreset::Workspace)
+        };
+        assert!(handed_to.waits_for_a_yes(&mail), "handed on with the work");
+
+        let mut free = strict.clone();
+        free.preset = PermissionPreset::Unrestricted;
+        assert!(!free.waits_for_a_yes(&mail));
+        strict.held.push(mail.clone());
+        assert!(!strict.waits_for_a_yes(&mail), "the person allowed it");
     }
 
     #[test]

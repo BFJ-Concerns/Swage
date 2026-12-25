@@ -1149,3 +1149,128 @@ async fn a_hooks_question_names_the_secret_and_none_is_asked_out_of_scope() {
     let statuses: Vec<_> = calls.iter().map(|call| call.status.as_deref()).collect();
     assert_eq!(statuses, [Some("error"), Some("success")], "{calls:?}");
 }
+
+/// A login on the list of what waits for the person's yes is asked about as
+/// it would be entered, though nothing else reviews the call, and the one
+/// beside it that is not listed goes to its own site as it did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_on_the_list_is_asked_about_before_it_is_entered() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = crate::test_support::make_state_with_session(vec![]).await;
+    let mut rounds = Vec::new();
+    for name in ["Bank", "Library card"] {
+        let secret = state
+            .secret_manager
+            .create_secret(crate::secret::CreateSecretRequest {
+                name: name.into(),
+                material_kind: "password".into(),
+                owner_kind: "operator".into(),
+                backend_kind: "managed".into(),
+                scope_kind: "global".into(),
+                scope_id: None,
+                metadata: None,
+                value: Some(format!("the value of {name}")),
+                external_reference: None,
+            })
+            .await
+            .unwrap();
+        rounds.push(vec![
+            StreamChunk::ToolUse {
+                call_id: name.into(),
+                name: "secret_echo".into(),
+                arguments: serde_json::json!({ "secret": secret.reference }),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]);
+    }
+    // Asked again in the same turn, it is asked about again: the no was for
+    // the one time.
+    rounds.insert(1, rounds[0].clone());
+    rounds.push(vec![
+        StreamChunk::Delta {
+            content: "done".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]);
+    let mut config = state.active_config();
+    config.waits_for_yes =
+        swage_config::model::WaitsForYesList(vec!["login:Bank".parse().unwrap()]);
+    state.replace_runtime(
+        config,
+        Arc::new(crate::test_support::MultiRoundMockProvider::new(rounds)),
+        crate::tool::ToolDispatcher::allow_all([
+            Arc::new(crate::turn::test_support::SecretEchoTool) as Arc<dyn crate::tool::Tool>,
+        ]),
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let task_state = state.clone();
+    let task = tokio::spawn(async move {
+        process_turn(
+            &task_state,
+            session_id,
+            None,
+            TurnInput::from("Sign in"),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+    });
+    let mut answers = [
+        swage_agent::approval::ApprovalDecisionValue::Rejected,
+        swage_agent::approval::ApprovalDecisionValue::Approved,
+    ]
+    .into_iter();
+    while let Some(event) = rx.recv().await {
+        let ServerEvent::ApprovalRequired {
+            approval_id,
+            subject,
+            prompt,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        assert!(
+            matches!(&subject, QuestionSubject::Secret { name, .. } if name == "Bank"),
+            "{subject:?}"
+        );
+        assert!(
+            prompt.starts_with("Let the assistant enter the secret “Bank” on https://example.org?")
+                && prompt.contains("This enters the secret"),
+            "{prompt}"
+        );
+        state
+            .approval_channels
+            .lock()
+            .unwrap()
+            .remove(&approval_id)
+            .expect("the question waits for an answer")
+            .send(swage_agent::ApprovalDecision {
+                decision: answers.next().expect("two questions are asked"),
+                scope: AnswerScope::Once,
+                reason: None,
+            })
+            .expect("the answer is delivered");
+    }
+    task.await.expect("turn task").expect("the turn ends");
+    assert!(answers.next().is_none(), "two questions are asked");
+    let thread = state.storage.list_by_session(session_id).await.unwrap()[0].clone();
+    let turn = state.storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+    let calls = state
+        .storage
+        .list_tool_calls_by_turn(turn.id)
+        .await
+        .unwrap();
+    let statuses: Vec<_> = calls.iter().map(|call| call.status.as_deref()).collect();
+    assert_eq!(
+        statuses,
+        [Some("error"), Some("success"), Some("success")],
+        "{calls:?}"
+    );
+}
