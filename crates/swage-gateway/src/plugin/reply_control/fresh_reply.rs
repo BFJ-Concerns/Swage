@@ -47,7 +47,8 @@ async fn request_answered(
 /// Refused while the conversation is answering, as "Ask again" is, and also
 /// while it holds queued messages, which "Ask again" does not check: this
 /// refusal is the control's own. `work` is the work of the agent that ran
-/// the control, kept with the turn before it begins.
+/// the control, kept with the turn before it begins, and `limits` are that
+/// agent's, which the turn is held to.
 pub(super) async fn start(
     state: &AppState,
     session: &swage_storage::Session,
@@ -55,6 +56,7 @@ pub(super) async fn start(
     request: ReplyControlRequest,
     asked: &FreshReply,
     work: &crate::work_behind::Behind,
+    limits: crate::turn::Limits,
 ) -> Result<StartedReply, String> {
     let (anchor, input) = request_answered(state, reply).await?;
     let plan = crate::turn_graph::steps::StepFailurePlan::validate(
@@ -89,7 +91,7 @@ pub(super) async fn start(
         .await
         .map_err(|error| error.to_string())?;
     let thread_id = branch.child_thread_id;
-    let turn = crate::turn::create_person_turn(state, session.id, Some(thread_id), &input)
+    let turn = crate::turn::create_person_turn(state, session.id, Some(thread_id), &input, limits)
         .await
         .map_err(|error| error.to_string())?;
     let turn_id = turn.id;

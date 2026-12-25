@@ -9,6 +9,7 @@ use swage_storage::NewTurn;
 use crate::state::AppState;
 use crate::subscription::SubscriptionState;
 use crate::thread_selection::resolve_thread_for_session;
+use crate::turn::Limits;
 
 /// Map a placeholder-turn insertion failure to a gateway error.
 ///
@@ -33,6 +34,17 @@ pub async fn create_placeholder_turn(
     agent_id: &str,
     message: &str,
 ) -> Result<Uuid, GatewayError> {
+    create_placeholder_turn_within(state, session_id, agent_id, message, &Limits::NONE).await
+}
+
+/// A placeholder turn for work that came with `limits`.
+pub(crate) async fn create_placeholder_turn_within(
+    state: &AppState,
+    session_id: Uuid,
+    agent_id: &str,
+    message: &str,
+    limits: &Limits,
+) -> Result<Uuid, GatewayError> {
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
     let existing_turns = state.storage.list_turns_by_thread(thread.id).await?;
     if existing_turns.iter().any(|turn| !turn.state.is_terminal())
@@ -53,6 +65,7 @@ pub async fn create_placeholder_turn(
             },
             swage_storage::model::TurnAttribution {
                 automation_owned: true,
+                limits_handed_on: limits.stored(),
                 ..Default::default()
             },
         )

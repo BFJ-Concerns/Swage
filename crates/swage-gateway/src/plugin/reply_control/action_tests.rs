@@ -1321,6 +1321,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
         "Save to notes",
         place,
         swage_config::model::HitlConfig::default(),
+        None,
     ));
     let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
     fixture
@@ -1587,6 +1588,7 @@ async fn a_control_call_that_fails_in_execution_keeps_what_it_ran_as() {
         "Save to notes",
         place,
         swage_config::model::HitlConfig::default(),
+        None,
     );
     let storage = Arc::clone(&fixture.state.storage);
     let ran_as = json!({ "tool": "file_read", "arguments": { "path": "b" } });
@@ -1866,6 +1868,7 @@ async fn a_failed_call_keeps_the_result_its_tool_returned() {
         "Save to notes",
         place,
         swage_config::model::HitlConfig::default(),
+        None,
     );
     let storage = Arc::clone(&fixture.state.storage);
     let command = json!({ "output": "half written", "exit_code": 1, "success": false });
@@ -1927,6 +1930,7 @@ async fn a_stopped_action_keeps_what_its_call_answered() {
         "Save to notes",
         place,
         swage_config::model::HitlConfig::default(),
+        None,
     ));
     let storage = Arc::clone(&fixture.state.storage);
     let stopper = Arc::clone(&action);
@@ -2023,6 +2027,7 @@ async fn a_handover_ready_with_the_actions_stop_runs_nothing() {
         "Save to notes",
         place,
         swage_config::model::HitlConfig::default(),
+        None,
     );
     let storage = Arc::clone(&fixture.state.storage);
     let (release, released) = tokio::sync::oneshot::channel::<()>();
@@ -2099,6 +2104,7 @@ async fn a_call_dropped_while_its_settlement_is_written_keeps_its_outcome() {
         "Save to notes",
         place,
         swage_config::model::HitlConfig::default(),
+        None,
     );
     let mock = Arc::new(crate::test_support::MockStorage::new());
     let storage: Arc<dyn swage_storage::Storage> = mock.clone();
@@ -2209,6 +2215,7 @@ async fn a_run_an_agents_control_starts_is_that_agents() {
         agent_id: "gateway".into(),
         policy: None,
         turn_id: None,
+        access: None,
     }
     .into();
     let person = RouteCaller::default();
@@ -2313,6 +2320,7 @@ async fn a_control_stops_with_the_agent_that_ran_it() {
         agent_id: "gateway".into(),
         policy: None,
         turn_id: None,
+        access: None,
     }
     .into();
     let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();

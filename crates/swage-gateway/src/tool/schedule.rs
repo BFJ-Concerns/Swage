@@ -27,6 +27,7 @@ use swage_tool::context::ToolContext;
 use crate::config_change::AgentCaller;
 use crate::state::AppState;
 use crate::tool::Tool;
+use crate::turn::Limits;
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -411,13 +412,20 @@ impl Tool for ScheduleTool {
         let session_id = parse_uuid(SCHEDULE_TOOL, "session", ctx.session_id())?;
         match action {
             "create" => {
-                self.create(state, &params, ctx.agent_id(), session_id)
+                let limits = limits_of(SCHEDULE_TOOL, ctx).await?;
+                self.create(state, &params, ctx.agent_id(), session_id, limits)
                     .await
             }
             "list" => self.list(state).await,
-            "update" => self.update(state, &params, session_id).await,
+            "update" => {
+                let limits = limits_of(SCHEDULE_TOOL, ctx).await?;
+                self.update(state, &params, session_id, limits).await
+            }
             "pause" => self.pause(state, &params, session_id).await,
-            "resume" => self.resume(state, &params, session_id).await,
+            "resume" => {
+                let limits = limits_of(SCHEDULE_TOOL, ctx).await?;
+                self.resume(state, &params, session_id, limits).await
+            }
             "remove" => self.remove(state, &params, session_id).await,
             "run_now" => {
                 let caller = AgentCaller::from_tool(SCHEDULE_TOOL, ctx)?;
@@ -435,6 +443,11 @@ impl Tool for ScheduleTool {
     }
 }
 
+/// The limits the calling agent hands on with a schedule's runs.
+async fn limits_of(tool: &'static str, ctx: &dyn ToolContext) -> Result<Limits, ToolError> {
+    Ok(AgentCaller::from_tool(tool, ctx)?.limits().await)
+}
+
 impl ScheduleTool {
     async fn create(
         &self,
@@ -442,6 +455,7 @@ impl ScheduleTool {
         params: &Value,
         agent_id: &str,
         session_id: Uuid,
+        limits: Limits,
     ) -> Result<Value, ToolError> {
         let message = required_str(SCHEDULE_TOOL, params, "message")?.to_owned();
         let spec = build_spec(params)?;
@@ -471,6 +485,7 @@ impl ScheduleTool {
             creator,
             SCHEDULE_TOOL,
             Some(session_id),
+            limits,
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -489,6 +504,7 @@ impl ScheduleTool {
         state: &AppState,
         params: &Value,
         session_id: Uuid,
+        limits: Limits,
     ) -> Result<Value, ToolError> {
         let schedule_id = parse_uuid(
             SCHEDULE_TOOL,
@@ -526,6 +542,7 @@ impl ScheduleTool {
             request,
             SCHEDULE_TOOL,
             Some(session_id),
+            limits,
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -579,6 +596,7 @@ impl ScheduleTool {
         state: &AppState,
         params: &Value,
         session_id: Uuid,
+        limits: Limits,
     ) -> Result<Value, ToolError> {
         let schedule_id = schedule_id(params)?;
         let schedule = crate::schedule::resume_schedule_change(
@@ -586,6 +604,7 @@ impl ScheduleTool {
             schedule_id,
             SCHEDULE_TOOL,
             Some(session_id),
+            limits,
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -912,6 +931,7 @@ impl Tool for WakeMeLaterTool {
         let delay = parse_delay(WAKE_TOOL, required_str(WAKE_TOOL, &params, "delay")?)?;
         let message = required_str(WAKE_TOOL, &params, "message")?.to_owned();
         let session_id = parse_uuid(WAKE_TOOL, "session", ctx.session_id())?;
+        let limits = limits_of(WAKE_TOOL, ctx).await?;
 
         let wake_at = Utc::now() + delay;
         // A self-wake is a one-shot that continues this very session — the one
@@ -934,6 +954,7 @@ impl Tool for WakeMeLaterTool {
             creator,
             WAKE_TOOL,
             Some(session_id),
+            limits,
         )
         .await
         .map_err(|error| map_change_error(WAKE_TOOL, error))?;
@@ -989,6 +1010,7 @@ mod tests {
                 gate: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -1025,6 +1047,7 @@ mod tests {
             agent_id: "gateway".into(),
             policy: None,
             turn_id: None,
+            access: None,
         }
     }
 
@@ -1069,6 +1092,7 @@ mod tests {
                 gate: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -1155,6 +1179,7 @@ mod tests {
                     gate,
                     next_run_at: None,
                     last_run_at: None,
+                    limits_handed_on: None,
                 })
                 .await
                 .unwrap();

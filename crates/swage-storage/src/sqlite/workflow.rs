@@ -54,6 +54,7 @@ fn script_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowScriptRecord>
         authoring_session_id: row.get::<_, Option<String>>(6)?.map(uuid).transpose()?,
         created_at: time(row.get(7)?)?,
         updated_at: time(row.get(8)?)?,
+        limits_handed_on: super::optional_json(row, 9)?,
     })
 }
 
@@ -176,6 +177,7 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRunRecord> {
                 )
             })?,
         dispatching_session_id: row.get::<_, Option<String>>(27)?.map(uuid).transpose()?,
+        limits_handed_on: super::optional_json(row, 31)?,
         interruptions: serde_json::from_str(&row.get::<_, String>(28)?).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
                 28,
@@ -239,13 +241,13 @@ fn write_call_attempts(
     Ok(())
 }
 
-const SCRIPT_COLUMNS: &str = "id, topic_id, name, description, delivery_grant_json, captured_sources_grant, authoring_session_id, created_at, updated_at";
+const SCRIPT_COLUMNS: &str = "id, topic_id, name, description, delivery_grant_json, captured_sources_grant, authoring_session_id, created_at, updated_at, limits_handed_on_json";
 const VERSION_COLUMNS: &str = "id, script_id, version, source, created_at";
 const RUN_COLUMNS: &str = "id, topic_id, parent_run_id, parent_seq, script_version_id, \
     COALESCE((SELECT script_id FROM workflow_script_versions WHERE id = workflow_runs.script_version_id), inline_workflow_id), \
     COALESCE((SELECT name FROM workflow_scripts WHERE id = (SELECT script_id FROM workflow_script_versions WHERE id = workflow_runs.script_version_id)), inline_workflow_name), \
     COALESCE((SELECT version FROM workflow_script_versions WHERE id = workflow_runs.script_version_id), inline_workflow_version), \
-    carrying_skill, task, source, source_hash, args_json, budget_json, state, final_output_json, handover_json, error_message, engine_version, created_at, completed_at, dispatch_bound_agent_ids_json, dispatch_bound_task_definition_ids_json, wake_at, inherited_worker_placement_json, workflow_call_tools_json, terminal_account_json, dispatching_session_id, interruptions_json, timer_wake_at, models_json";
+    carrying_skill, task, source, source_hash, args_json, budget_json, state, final_output_json, handover_json, error_message, engine_version, created_at, completed_at, dispatch_bound_agent_ids_json, dispatch_bound_task_definition_ids_json, wake_at, inherited_worker_placement_json, workflow_call_tools_json, terminal_account_json, dispatching_session_id, interruptions_json, timer_wake_at, models_json, limits_handed_on_json";
 const JOURNAL_COLUMNS: &str = "id, run_id, seq, completed_order, kind, status, args_hash, request_json, result_json, terminal_metadata_json, error_message, effect_kind, idempotency_key, target_kind, started_at, completed_at, dispatch_json, dispatch_attempts_json, termination_json";
 const RUN_EVENT_COLUMNS: &str = "id, run_id, journal_entry_id, seq, kind, payload_json, source_surface, source_agent_id, source_session_id, source_turn_id, posted_at, delivered_wake_seq, delivered_at";
 
@@ -448,7 +450,7 @@ impl WorkflowStore for SqliteStorage {
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         let created = self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            tx.execute("INSERT INTO workflow_scripts (id, topic_id, name, description, delivery_grant_json, captured_sources_grant, authoring_session_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)", params![id.to_string(), script.topic_id.to_string(), script.name, script.description, grant, script.captured_sources_grant, script.authoring_session_id.map(|id| id.to_string()), now.to_rfc3339()])?;
+            tx.execute("INSERT INTO workflow_scripts (id, topic_id, name, description, delivery_grant_json, captured_sources_grant, authoring_session_id, created_at, updated_at, limits_handed_on_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)", params![id.to_string(), script.topic_id.to_string(), script.name, script.description, grant, script.captured_sources_grant, script.authoring_session_id.map(|id| id.to_string()), now.to_rfc3339(), super::json_text(script.limits_handed_on.as_ref())])?;
             tx.execute("INSERT INTO workflow_script_versions (id, script_id, version, source, created_at) VALUES (?1, ?2, 1, ?3, ?4)", params![version_id.to_string(), id.to_string(), script.source, now.to_rfc3339()])?;
             tx.commit()?;
             Ok((id, version_id))
@@ -522,6 +524,7 @@ impl WorkflowStore for SqliteStorage {
         delivery_grant: Option<serde_json::Value>,
         captured_sources_grant: Option<bool>,
         authoring_session_id: Option<Uuid>,
+        limits_handed_on: Option<Option<serde_json::Value>>,
     ) -> Result<WorkflowScriptRecord, StorageError> {
         let description = description.map(str::to_string);
         let grant = delivery_grant
@@ -529,8 +532,10 @@ impl WorkflowStore for SqliteStorage {
             .transpose()
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         let authoring_session_id = authoring_session_id.map(|id| id.to_string());
+        let limits_set = limits_handed_on.is_some();
+        let limits = super::json_text(limits_handed_on.flatten().as_ref());
         let now = Utc::now().to_rfc3339();
-        self.with_conn(move |conn| { conn.execute("UPDATE workflow_scripts SET description=COALESCE(?2,description), delivery_grant_json=COALESCE(?3,delivery_grant_json), captured_sources_grant=COALESCE(?4,captured_sources_grant), authoring_session_id=COALESCE(?5,authoring_session_id), updated_at=?6 WHERE id=?1",params![id.to_string(),description,grant,captured_sources_grant,authoring_session_id,now])?; conn.query_row(&format!("SELECT {SCRIPT_COLUMNS} FROM workflow_scripts WHERE id=?1"),[id.to_string()],script_row) }).await
+        self.with_conn(move |conn| { conn.execute("UPDATE workflow_scripts SET description=COALESCE(?2,description), delivery_grant_json=COALESCE(?3,delivery_grant_json), captured_sources_grant=COALESCE(?4,captured_sources_grant), authoring_session_id=COALESCE(?5,authoring_session_id), updated_at=?6, limits_handed_on_json=CASE WHEN ?7 THEN ?8 ELSE limits_handed_on_json END WHERE id=?1",params![id.to_string(),description,grant,captured_sources_grant,authoring_session_id,now,limits_set,limits])?; conn.query_row(&format!("SELECT {SCRIPT_COLUMNS} FROM workflow_scripts WHERE id=?1"),[id.to_string()],script_row) }).await
     }
 
     async fn list_workflow_scripts(
@@ -574,7 +579,7 @@ impl WorkflowStore for SqliteStorage {
             .map_err(|e| StorageError::QueryFailed(e.to_string()))?;
         let models = serde_json::to_string(&run.models)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
-        self.with_conn(move |conn| { conn.execute("INSERT INTO workflow_runs (id, topic_id, parent_run_id, parent_seq, script_version_id, inline_workflow_id, inline_workflow_name, inline_workflow_version, carrying_skill, task, source, source_hash, args_json, budget_json, state, engine_version, dispatch_bound_agent_ids_json, dispatch_bound_task_definition_ids_json, inherited_worker_placement_json, workflow_call_tools_json, created_at, dispatching_session_id, models_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'running', ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)", params![id.to_string(), run.topic_id.to_string(), run.parent_run_id.map(|v| v.to_string()), run.parent_seq.map(|v| v as i64), run.script_version_id.map(|v| v.to_string()), run.inline_workflow_id.map(|v| v.to_string()), run.inline_workflow_name, run.inline_workflow_version, run.carrying_skill, run.task, run.source, run.source_hash, args, budget, run.engine_version, dispatch_bound_agent_ids, dispatch_bound_task_definition_ids, inherited_worker_placement, workflow_call_tools, now.to_rfc3339(), run.dispatching_session_id.map(|v| v.to_string()), models])?; conn.query_row(&format!("SELECT {RUN_COLUMNS} FROM workflow_runs WHERE id = ?1"), [id.to_string()], run_row) }).await
+        self.with_conn(move |conn| { conn.execute("INSERT INTO workflow_runs (id, topic_id, parent_run_id, parent_seq, script_version_id, inline_workflow_id, inline_workflow_name, inline_workflow_version, carrying_skill, task, source, source_hash, args_json, budget_json, state, engine_version, dispatch_bound_agent_ids_json, dispatch_bound_task_definition_ids_json, inherited_worker_placement_json, workflow_call_tools_json, created_at, dispatching_session_id, models_json, limits_handed_on_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'running', ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)", params![id.to_string(), run.topic_id.to_string(), run.parent_run_id.map(|v| v.to_string()), run.parent_seq.map(|v| v as i64), run.script_version_id.map(|v| v.to_string()), run.inline_workflow_id.map(|v| v.to_string()), run.inline_workflow_name, run.inline_workflow_version, run.carrying_skill, run.task, run.source, run.source_hash, args, budget, run.engine_version, dispatch_bound_agent_ids, dispatch_bound_task_definition_ids, inherited_worker_placement, workflow_call_tools, now.to_rfc3339(), run.dispatching_session_id.map(|v| v.to_string()), models, super::json_text(run.limits_handed_on.as_ref())])?; conn.query_row(&format!("SELECT {RUN_COLUMNS} FROM workflow_runs WHERE id = ?1"), [id.to_string()], run_row) }).await
     }
 
     async fn get_workflow_run(&self, id: Uuid) -> Result<Option<WorkflowRunRecord>, StorageError> {
@@ -2026,6 +2031,7 @@ mod tests {
                 delivery_grant: None,
                 captured_sources_grant: Default::default(),
                 authoring_session_id: None,
+                limits_handed_on: None,
             })
             .await
             .expect("script");

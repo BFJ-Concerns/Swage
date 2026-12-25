@@ -299,6 +299,7 @@ impl swage_storage::WorkflowStore for MockStorage {
         _: Option<serde_json::Value>,
         _: Option<bool>,
         _: Option<Uuid>,
+        _: Option<Option<serde_json::Value>>,
     ) -> Result<swage_storage::WorkflowScriptRecord, StorageError> {
         unimplemented!()
     }
@@ -2058,6 +2059,7 @@ impl ScheduleStore for MockStorage {
             last_run_at: schedule.last_run_at,
             created_at: now,
             updated_at: now,
+            limits_handed_on: schedule.limits_handed_on,
         };
         self.db
             .lock()
@@ -2134,6 +2136,9 @@ impl ScheduleStore for MockStorage {
         }
         if let Some(last_run_at) = update.last_run_at {
             schedule.last_run_at = last_run_at;
+        }
+        if let Some(limits) = update.limits_handed_on {
+            schedule.limits_handed_on = limits;
         }
         schedule.updated_at = chrono::Utc::now();
         Ok(schedule.clone())
@@ -3902,6 +3907,7 @@ impl MessageStore for MockStorage {
                     client_id: None,
                     automation_owned: draining.attribution.automation_owned,
                     delivery_targets: Vec::new(),
+                    limits_handed_on: draining.attribution.limits_handed_on.clone(),
                 },
             )
             .await?;
@@ -5004,6 +5010,7 @@ fn enqueue_mock_turn_input(
         schedule_run_id: input.schedule_run_id,
         channel_message_ids: input.channel_message_ids,
         created_at: chrono::Utc::now(),
+        limits_handed_on: input.limits_handed_on,
     };
     db.turn_queue.push(queued.clone());
     queued

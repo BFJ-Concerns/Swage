@@ -37,6 +37,7 @@ pub(super) struct DispatcherSettlement<'a> {
     pub(super) attendance: TurnAttendance,
     pub(super) cancel_token: &'a CancellationToken,
     pub(super) call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
+    pub(super) handed_on: Option<super::HandedOn>,
 }
 
 /// How the dispatcher settled: built at an isolation the turn may run at,
@@ -69,6 +70,7 @@ pub(super) async fn settle_turn_dispatcher(
         attendance,
         cancel_token,
         call_hook,
+        handed_on,
     } = settlement;
     let execution_context = match attendance {
         TurnAttendance::Attended => "interactive turn",
@@ -90,6 +92,7 @@ pub(super) async fn settle_turn_dispatcher(
             turn_id: Some(prepared_turn_id),
             call_hook: call_hook.clone(),
             conversation_position: None,
+            handed_on: handed_on.clone(),
         },
     )
     .await
@@ -136,6 +139,7 @@ pub(super) async fn settle_turn_dispatcher(
                             "error": error.to_string(),
                         }),
                         cancel_token,
+                        handed_on: handed_on.as_ref(),
                     },
                 )
                 .await,
@@ -257,6 +261,7 @@ pub(super) async fn settle_turn_dispatcher(
                         turn_id: Some(prepared_turn_id),
                         call_hook: call_hook.clone(),
                         conversation_position: None,
+                        handed_on,
                     },
                 )
                 .await

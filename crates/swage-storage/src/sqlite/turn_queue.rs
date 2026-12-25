@@ -17,7 +17,7 @@ use crate::sqlite::message::encode_attachments;
 use crate::store::TurnQueueStore;
 use swage_core::Role;
 
-const COLUMNS: &str = "id, session_id, thread_id, seq, origin, content, attachments, created_at, schedule_run_id, attended, client_id, delivery_targets, requested_model, own_turn, turn_options, skill_names";
+const COLUMNS: &str = "id, session_id, thread_id, seq, origin, content, attachments, created_at, schedule_run_id, attended, client_id, delivery_targets, requested_model, own_turn, turn_options, skill_names, limits_handed_on_json";
 
 /// The audit event recording an API request removed from its queue before
 /// it ran. It belongs to no conversation, so it outlives the one deleted.
@@ -182,6 +182,7 @@ fn row_to_queued(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedTurnInput> {
                 Box::new(error),
             )
         })?,
+        limits_handed_on: crate::sqlite::optional_json(row, 16)?,
     })
 }
 
@@ -228,7 +229,7 @@ fn enqueue_inputs(
         )?;
         tx.execute(
                 &format!(
-                    "INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+                    "INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
                 ),
                 params![
                     id.to_string(),
@@ -247,6 +248,7 @@ fn enqueue_inputs(
                     input.own_turn,
                     turn_options,
                     serde_json::to_string(&input.skill_names).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
+                    crate::sqlite::json_text(input.limits_handed_on.as_ref()),
                 ],
             )?;
         for message_id in &input.channel_message_ids {
@@ -277,6 +279,7 @@ fn enqueue_inputs(
             created_at,
             schedule_run_id: input.schedule_run_id,
             channel_message_ids: input.channel_message_ids,
+            limits_handed_on: input.limits_handed_on,
         });
     }
     Ok(queued)
@@ -491,8 +494,8 @@ impl TurnQueueStore for SqliteStorage {
             let delivery_targets_json = serde_json::to_string(&attribution.delivery_targets)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
             match tx.execute(
-                "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at, parent_turn_id, attended, delivery_targets, automation_owned)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9)",
+                "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at, parent_turn_id, attended, delivery_targets, automation_owned, limits_handed_on_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10)",
                 params![
                     turn_id.to_string(),
                     thread_id.to_string(),
@@ -503,6 +506,7 @@ impl TurnQueueStore for SqliteStorage {
                     attribution.attended,
                     &delivery_targets_json,
                     attribution.automation_owned,
+                    crate::sqlite::json_text(attribution.limits_handed_on.as_ref()),
                 ],
             ) {
                 Ok(_) => {}
@@ -670,7 +674,7 @@ impl TurnQueueStore for SqliteStorage {
                 let Some(queue) = source.queue else { continue };
                 let queued_id = source.queued_id.to_string();
                 tx.execute(
-                    &format!("INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"),
+                    &format!("INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
                     params![
                         queued_id, session_id.to_string(), thread, seq, source.origin.as_str(), content,
                         attachments, queue.created_at.to_rfc3339(), source.schedule_run_id.map(|id| id.to_string()),
@@ -679,6 +683,7 @@ impl TurnQueueStore for SqliteStorage {
                         queue.requested_model, queue.own_turn,
                         queue.turn_options.as_ref().map(serde_json::to_string).transpose().map_err(json_write_error)?,
                         serde_json::to_string(&source.skill_names).map_err(json_write_error)?,
+                        crate::sqlite::json_text(queue.limits_handed_on.as_ref()),
                     ],
                 )?;
                 if let Some(run_id) = source.schedule_run_id {
@@ -843,6 +848,7 @@ mod tests {
             attachments: Vec::new(),
             schedule_run_id: None,
             channel_message_ids: Vec::new(),
+            limits_handed_on: None,
         }
     }
 
@@ -1486,6 +1492,43 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn inputs_held_to_different_limits_never_share_a_turn() {
+        use crate::store::TurnStore;
+
+        let (storage, session, thread) = session_and_thread().await;
+        let limits = Some(serde_json::json!({"preset": "workspace"}));
+        for (text, limits) in [
+            ("agent's", limits.clone()),
+            ("agent's next", limits.clone()),
+            ("person's", None),
+        ] {
+            storage
+                .enqueue_turn_input(NewQueuedTurnInput {
+                    limits_handed_on: limits,
+                    ..queued(session, thread, text)
+                })
+                .await
+                .unwrap();
+        }
+
+        for (inputs, limits) in [(2, limits), (1, None)] {
+            let drained = storage
+                .drain_queued_turn_inputs(session, "gateway")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(drained.inputs.len(), inputs);
+            // The turn keeps what its messages waited with.
+            let turn = storage.get_turn(drained.turn.id).await.unwrap().unwrap();
+            assert_eq!(turn.attribution.limits_handed_on, limits);
+            storage
+                .update_turn_state(turn.id, TurnState::Completed)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_live_sibling_thread_prevents_a_session_drain() {
         use crate::model::NewTurn;
         use crate::store::TurnStore;
@@ -1675,6 +1718,7 @@ mod tests {
                 gate: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -1744,6 +1788,7 @@ mod tests {
                 gate: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();

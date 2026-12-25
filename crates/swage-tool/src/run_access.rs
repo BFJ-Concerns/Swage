@@ -84,16 +84,22 @@ impl RunAccess {
             return Standing::Has;
         }
         let given = self.standing_as_given(asked);
-        // The other run's limits only ever narrow, and a thing it could have
-        // taken by naming it is not one it was kept from.
-        match &self.handed_on {
-            Some(other) if !available(other.standing(asked)) => given.max(other.standing(asked)),
-            _ => given,
+        let Some(other) = &self.handed_on else {
+            return given;
+        };
+        // The other run's limits only ever narrow. What it had only to name
+        // it was not kept from: this run names it too, unless it was given it
+        // outright.
+        match other.standing(asked) {
+            Standing::CanTake if self.opened_by(&self.held, &self.workspaces, asked) => given,
+            theirs => given.max(theirs),
         }
     }
 
     /// What to keep with work this run hands on, as one account however many
-    /// hands the work has been through.
+    /// hands the work has been through. It can be written down: a folder
+    /// whose path is not text has no name to be asked for by, so it is left
+    /// out.
     pub fn hand_on(&self) -> Self {
         let mut account = Self {
             held: self.held.iter().chain(&self.own).cloned().collect(),
@@ -101,6 +107,9 @@ impl RunAccess {
             handed_on: None,
             ..self.clone()
         };
+        account
+            .workspaces
+            .retain(|workspace| workspace.path.to_str().is_some());
         if let Some(other) = &self.handed_on {
             account = account.within(&other.hand_on());
             // What this run was allowed past those limits, it had.
@@ -109,29 +118,48 @@ impl RunAccess {
         account
     }
 
-    /// The folders open to the run with the access given, in the order they
-    /// were given.
+    /// The folders open to the run with the access given: those it was given,
+    /// in that order, then those the run that handed on its work had.
     pub fn open_folders(&self, access: LocationAccess) -> Vec<Resource> {
-        let given =
-            self.workspaces
-                .iter()
-                .filter_map(|workspace| workspace.path.to_str())
-                .chain(self.held.iter().chain(&self.own).filter_map(
-                    |resource| match &resource.item {
+        let mut open = Vec::new();
+        for account in std::iter::once(self).chain(self.handed_on.as_deref()) {
+            for path in account.named_folders() {
+                let folder = Resource::folder(path, access);
+                if !open.contains(&folder) && self.standing(&folder) == Standing::Has {
+                    open.push(folder);
+                }
+            }
+        }
+        open
+    }
+
+    /// Whether anything the run may use waits for the person's yes.
+    pub fn asks_a_person(&self) -> bool {
+        match self.preset {
+            PermissionPreset::Workspace => true,
+            PermissionPreset::TakesWhatItNeeds | PermissionPreset::UnrestrictedButAsks => {
+                !self.asks.is_empty()
+            }
+            PermissionPreset::ReadOnly | PermissionPreset::Unrestricted => false,
+        }
+    }
+
+    /// Every folder of this machine the account names as given.
+    fn named_folders(&self) -> impl Iterator<Item = &str> {
+        self.workspaces
+            .iter()
+            .filter_map(|workspace| workspace.path.to_str())
+            .chain(
+                self.held
+                    .iter()
+                    .chain(&self.own)
+                    .filter_map(|resource| match &resource.item {
                         ResourceItem::Folder { path, .. } if resource.machine.is_none() => {
                             Some(path.as_str())
                         }
                         _ => None,
-                    },
-                ));
-        let mut open = Vec::new();
-        for path in given {
-            let folder = Resource::folder(path, access);
-            if !open.contains(&folder) && self.standing(&folder) == Standing::Has {
-                open.push(folder);
-            }
-        }
-        open
+                    }),
+            )
     }
 
     /// The standing the preset and the run's own grants give, before what it
@@ -207,9 +235,9 @@ impl RunAccess {
         }
     }
 
-    /// One account, with nothing handed on in either, that allows what both
-    /// `self` and `other` do and nothing more.
-    fn within(self, other: &Self) -> Self {
+    /// One account that allows what both `self` and `other` do and nothing
+    /// more. Each is an account as [`Self::hand_on`] makes it.
+    pub fn within(self, other: &Self) -> Self {
         let mut held = Vec::new();
         let mut workspaces = Vec::new();
         for (from, against) in [(&self, other), (other, &self)] {
@@ -464,7 +492,7 @@ mod tests {
         assert_eq!(child.standing(&named("login:Bank")), CannotHave);
         assert_eq!(
             child.open_folders(LocationAccess::Write),
-            all(&["folder:/child-scratch"])
+            all(&["folder:/child-scratch", "folder:/work", "folder:/scratch"])
         );
 
         // A yes given to the child itself is the child's.
@@ -489,6 +517,20 @@ mod tests {
             grandchild.standing(&named("folder:/work/reference")),
             CannotHave
         );
+    }
+
+    #[test]
+    fn what_the_handing_run_had_only_to_name_is_named_again() {
+        let child = RunAccess {
+            preset: PermissionPreset::Unrestricted,
+            workspaces: vec![attached("/project", true)],
+            handed_on: Some(Box::new(run(PermissionPreset::TakesWhatItNeeds).hand_on())),
+            ..RunAccess::default()
+        };
+        assert_eq!(child.standing(&named("folder:/srv/notes")), CanTake);
+        assert_eq!(child.standing(&named("folder:/project")), Has);
+        assert_eq!(child.standing(&named("folder:/work")), Has);
+        assert_eq!(child.standing(&named("administrator")), MustAsk);
     }
 
     #[test]

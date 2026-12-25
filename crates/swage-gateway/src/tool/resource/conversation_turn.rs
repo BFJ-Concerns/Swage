@@ -1,8 +1,9 @@
 //! Messages sent to a conversation and the controls run on its replies, as
 //! the person does them in the conversation view: sending, Edit and
 //! resend, Ask again, Retry and a plugin's reply control. Each starts a
-//! turn that runs with that conversation's own agent and grants, so an
-//! agent doing one stands in for the person ([`crate::stand_in`]).
+//! turn that runs with that conversation's own agent and grants, held to the
+//! limits of an agent that sent it, which stands in for the person
+//! ([`crate::stand_in`]).
 
 use swage_tool::configuration;
 
@@ -13,7 +14,8 @@ pub(super) const CONVERSATION_TURN: ResourceRoutes = ResourceRoutes {
     about: "Send a message to another conversation in the person's place, send one of its \
         earlier messages again, and run a control a plugin offers on one of its replies. Each \
         starts a turn in that conversation, or waits behind the one it is running, and the \
-        turn runs with that conversation's own agent, tools and permissions, not yours.\n\n\
+        turn runs with that conversation's own agent and tools. It can use nothing that you \
+        could not use yourself.\n\n\
         It applies when the person asks you to send something to another conversation, to \
         edit and resend or ask again there, to retry a reply that failed, or to run a reply's \
         control. Send what the person asked to be sent, in their words where they gave them; \

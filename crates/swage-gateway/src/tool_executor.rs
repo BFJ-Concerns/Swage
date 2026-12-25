@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use swage_config::ResolvedConfig;
 use swage_core::{SandboxError, ToolError};
-use swage_protocol::client::question::{LocationAccess, QuestionSubject};
+use swage_protocol::client::question::QuestionSubject;
 use swage_sandbox::Sandbox;
 use swage_storage::{SecretRecord, store::Storage};
 use swage_tool::context::{SerializableToolContext, ToolContext, serialise_tool_context};
@@ -76,6 +76,9 @@ pub struct GatewayToolContext {
     /// waits for this call to end.
     _admission: Option<Arc<crate::session_authority::Admission>>,
     invocation: Option<ToolInvocation>,
+    /// What the turn this call belongs to may use, for a tool that hands on
+    /// work.
+    access: Option<Arc<crate::turn::TurnAccess>>,
     base: SerializableToolContext,
     pub(crate) python_execution: Option<PythonExecution>,
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -148,6 +151,7 @@ impl GatewayToolContext {
                 .downcast_ref::<Self>()
                 .and_then(|host| host.invocation.clone())
                 .or_else(|| ctx.turn_id().map(ToolInvocation::Turn)),
+            access: None,
             base: serialise_tool_context(ctx),
             python_execution: None,
             ws_tx,
@@ -233,6 +237,16 @@ impl GatewayToolContext {
         self.invocation = Some(ToolInvocation::ReplyAction(action));
         self.base.turn_id = None;
         self
+    }
+
+    /// What the turn this call belongs to may use.
+    pub(crate) fn access(&self) -> Option<&Arc<crate::turn::TurnAccess>> {
+        self.access.as_ref()
+    }
+
+    /// The limits the call's work came with, where another run handed it on.
+    pub(crate) fn handed_on(&self) -> Option<&crate::turn::HandedOn> {
+        self.access.as_ref()?.handed_on()
     }
 
     pub(crate) fn invocation(&self) -> Option<&ToolInvocation> {
@@ -558,6 +572,7 @@ impl GatewayExecutionStrategy {
         gateway_ctx.call_stop = ctx.call_stop().cloned();
         gateway_ctx.python_execution = self.python_execution.clone();
         gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
+        gateway_ctx.access = self.access.clone();
         gateway_ctx
     }
 }
@@ -667,6 +682,19 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         }
         // What the call was given is among the places its context reaches.
         let mut gateway_ctx = self.file_access_context(ctx).await;
+        if let Some(access) = &self.access
+            && self.remote_device().is_none()
+            && let Some(held) = access.held().await
+        {
+            crate::tool::workspace::require_open_for_writing(
+                &held,
+                access.opened_since(ctx.allowed_paths()),
+                tool_name,
+                &params,
+                &gateway_ctx,
+            )
+            .map_err(ToolError::before_execution)?;
+        }
         let mut result = self
             .run_call(tool, tool_name, &params, ctx, &mut gateway_ctx)
             .await?;
@@ -724,23 +752,18 @@ impl GatewayExecutionStrategy {
     /// may read.
     async fn file_access_context(&self, ctx: &dyn ToolContext) -> GatewayToolContext {
         let mut gateway_ctx = self.gateway_context(ctx);
+        let known = gateway_ctx.base.allowed_paths.len();
         crate::turn::refresh_attachment_roots(
             &self.storage,
             ctx.session_id(),
             &mut gateway_ctx.base.allowed_paths,
         )
         .await;
-        // A context's places are open for writing, so a folder taken for
-        // reading alone is not one of them.
-        let taken = self
-            .access
-            .iter()
-            .flat_map(|access| access.taken_folders())
-            .filter(|(_, access)| *access == LocationAccess::Write);
-        gateway_ctx
-            .base
-            .allowed_paths
-            .extend(taken.map(|(path, _)| path));
+        if let Some(access) = &self.access {
+            access
+                .settle_places(&mut gateway_ctx.base.allowed_paths, known)
+                .await;
+        }
         gateway_ctx
     }
 

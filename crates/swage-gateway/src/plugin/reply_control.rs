@@ -45,6 +45,7 @@ use super::{
 use crate::config_change::RouteCaller;
 use crate::state::AppState;
 use crate::tool_executor::GatewayToolContext;
+use crate::turn::{HandedOn, Limits};
 
 /// The audit event that keeps a control's start, before its handler can act.
 const STARTED_EVENT_KIND: &str = "plugin_reply_control_started";
@@ -175,7 +176,7 @@ pub async fn list_offered(
     if candidates.is_empty() {
         return Ok(ReplyControlOffers { controls });
     }
-    let SessionConfig { config, .. } = session_config(state, &session).await?;
+    let SessionConfig { config, .. } = session_config(state, &session, Limits::NONE).await?;
     for function in &candidates {
         if let Ok(Some(binding)) = functions
             .select(
@@ -283,7 +284,10 @@ async fn invoke_control(
             "a reply control acts on an assistant reply".to_owned(),
         ));
     }
-    let (settled, browser) = session_config_with_browser(state, &session).await?;
+    // What an agent runs in another conversation is held to what the agent
+    // had, the fresh reply the control asks for included.
+    let limits = caller.limits().await;
+    let (settled, browser) = session_config_with_browser(state, &session, limits.clone()).await?;
     let scope = SessionScope::build(state, &session, settled, browser).await;
     let operation = admission.operation();
     let (plugin, target) = match admission {
@@ -360,6 +364,7 @@ async fn invoke_control(
         &target.declaration.label,
         crate::question::session_question_place(session.id, &scope.topic),
         scope.config.runtime.hitl.clone(),
+        scope.handed_on.clone(),
     ));
     let invocation_id = action.reference.invocation_id;
     let caller = caller.clone();
@@ -502,7 +507,10 @@ async fn invoke_control(
                         text: text.clone(),
                         data: asked.data.clone(),
                     };
-                    Some(fresh_reply::start(&state, &session, &reply, request, asked, &work).await)
+                    Some(
+                        fresh_reply::start(&state, &session, &reply, request, asked, &work, limits)
+                            .await,
+                    )
                 }
                 None => None,
             },
@@ -760,6 +768,7 @@ struct SessionScope {
     /// model has gone: a control that calls none still runs.
     model_refusal: Option<String>,
     agent_config: swage_agent::AgentConfig,
+    handed_on: Option<HandedOn>,
 }
 
 /// The configuration a turn of the session runs under, and why its model
@@ -768,6 +777,8 @@ struct SessionConfig {
     topic: swage_storage::Topic,
     config: swage_config::ResolvedConfig,
     model_refusal: Option<String>,
+    /// The limits of the agent that runs the control, where one does.
+    handed_on: Option<HandedOn>,
 }
 
 /// A failure to settle the session's configuration as the caller sees it:
@@ -784,6 +795,7 @@ fn configuration_error(error: GatewayError) -> ReplyControlError {
 async fn session_config(
     state: &AppState,
     session: &swage_storage::Session,
+    limits: Limits,
 ) -> Result<SessionConfig, ReplyControlError> {
     let topic = state
         .topic_store
@@ -795,8 +807,8 @@ async fn session_config(
     // layers, the session agent's stored definition, and every bound a
     // dispatching context placed on it, so a control's calls are held to
     // the grants and denials the session's own calls meet.
-    let (config, _) =
-        crate::turn::resolve_turn_admission_config(state, &topic.location(), session, None)
+    let (config, _, handed_on) =
+        crate::turn::resolve_turn_config_within(state, &topic.location(), session, None, limits)
             .await
             .map_err(configuration_error)?;
     // A conversation whose model has gone keeps that model as its default,
@@ -818,15 +830,17 @@ async fn session_config(
         topic,
         config,
         model_refusal,
+        handed_on,
     })
 }
 
 async fn session_config_with_browser(
     state: &AppState,
     session: &swage_storage::Session,
+    limits: Limits,
 ) -> Result<(SessionConfig, Arc<crate::browser::BrowserTurn>), ReplyControlError> {
     let _settings = state.config_updates.lock().await;
-    let settled = session_config(state, session).await?;
+    let settled = session_config(state, session, limits).await?;
     let browser = state
         .browser_runtime
         .for_turn(session.id.to_string(), &settled.config)
@@ -841,7 +855,7 @@ impl SessionScope {
         state: &AppState,
         session: &swage_storage::Session,
     ) -> Result<Self, ReplyControlError> {
-        let (settled, browser) = session_config_with_browser(state, session).await?;
+        let (settled, browser) = session_config_with_browser(state, session, Limits::NONE).await?;
         Ok(Self::build(state, session, settled, browser).await)
     }
 
@@ -855,6 +869,7 @@ impl SessionScope {
             topic,
             config,
             model_refusal,
+            handed_on,
         } = settled;
         let (mut agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
             state,
@@ -872,12 +887,18 @@ impl SessionScope {
             session.id,
             session.metadata.as_ref(),
         ));
+        if let Some(handed_on) = &handed_on {
+            agent_config
+                .remembered_answers
+                .retain(|subject| handed_on.leaves(subject));
+        }
         Self {
             browser,
             topic,
             config,
             model_refusal,
             agent_config,
+            handed_on,
         }
     }
 }
@@ -942,6 +963,7 @@ impl ReplyControlHost {
             topic,
             config,
             agent_config,
+            handed_on,
             ..
         } = &self.scope;
         // Model-turn tool events have no place in the reply's finished stream.
@@ -967,6 +989,7 @@ impl ReplyControlHost {
                 turn_id: None,
                 call_hook: None,
                 conversation_position: self.conversation_position,
+                handed_on: handed_on.clone(),
             },
         )
         .await

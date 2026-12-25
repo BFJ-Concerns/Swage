@@ -148,6 +148,7 @@ async fn reach_site(
             (Some(state), Some(session_id)) => {
                 crate::question::SessionAnswers::load(state, Some(session_id), None)
                     .await
+                    .within(gateway.handed_on())
                     .cover(&subject)
             }
             _ => false,

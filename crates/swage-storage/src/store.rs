@@ -2048,7 +2048,8 @@ pub trait WorkflowStore: Send + Sync {
     /// leaves its column alone. Setting `authoring_session_id` marks the row
     /// as a conversation's own work, which
     /// [`WorkflowScriptRecord::effective_delivery_grant`] reads as "this
-    /// script never delivers".
+    /// script never delivers". `Some(None)` for `limits_handed_on` lifts the
+    /// limits its runs are held to.
     async fn update_workflow_script(
         &self,
         id: Uuid,
@@ -2056,6 +2057,7 @@ pub trait WorkflowStore: Send + Sync {
         delivery_grant: Option<serde_json::Value>,
         captured_sources_grant: Option<bool>,
         authoring_session_id: Option<Uuid>,
+        limits_handed_on: Option<Option<serde_json::Value>>,
     ) -> Result<WorkflowScriptRecord, StorageError>;
     async fn list_workflow_scripts(
         &self,
@@ -4346,6 +4348,7 @@ mod tests {
             _: Option<serde_json::Value>,
             _: Option<bool>,
             _: Option<Uuid>,
+            _: Option<Option<serde_json::Value>>,
         ) -> Result<WorkflowScriptRecord, StorageError> {
             unimplemented!()
         }

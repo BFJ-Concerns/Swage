@@ -73,7 +73,7 @@ async fn delegated_child_effort_uses_selected_provider() {
         .await
         .unwrap();
     // The endpoint deliberately rejects after capturing the actual child request.
-    let result = GatewayDelegationHandler::new(state)
+    let result = GatewayDelegationHandler::unlimited_for_tests(state)
         .handle_delegation(
             "a",
             "first",
@@ -140,7 +140,7 @@ async fn delegated_prompt_audit_failure_still_runs_child() {
         })
         .await
         .unwrap();
-    let result = GatewayDelegationHandler::new(state)
+    let result = GatewayDelegationHandler::unlimited_for_tests(state)
         .handle_delegation(
             "a",
             "first",
@@ -227,7 +227,7 @@ async fn fresh_child_invalid_prompt_pin_returns_readable_tool_error() {
         parent_turn,
         captured,
     } = delegation_bounds_state(rounds, config).await;
-    GatewayDelegationHandler::new(state)
+    GatewayDelegationHandler::unlimited_for_tests(state)
         .handle_delegation(
             "a",
             "start",

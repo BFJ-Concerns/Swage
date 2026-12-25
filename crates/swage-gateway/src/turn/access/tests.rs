@@ -141,6 +141,7 @@ async fn turn(
             turn_id: Some(turn_id),
             call_hook: None,
             conversation_position: None,
+            handed_on: None,
         },
     )
     .await
@@ -371,7 +372,11 @@ async fn a_folder_the_handing_run_lacked_is_not_open_for_writing() {
         )
         .await
         .unwrap();
-    for (handed_on, writes) in [(None, true), (Some(RunAccess::default()), false)] {
+    let held = HandedOn {
+        access: RunAccess::default(),
+        own_preset: PermissionPreset::Unrestricted,
+    };
+    for (handed_on, writes) in [(None, true), (Some(held), false)] {
         let mut config = sandboxed_turn_config();
         config.permission_preset = PermissionPreset::Unrestricted;
         let access = TurnAccess {

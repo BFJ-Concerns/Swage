@@ -33,6 +33,7 @@ async fn workflow_composition_resolves_a_shipped_carried_child() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent");
@@ -116,6 +117,7 @@ async fn composed_shipped_workflow_retains_embedded_source_and_skill_attribution
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent");
@@ -170,6 +172,7 @@ async fn composed_run_executes_the_child_and_journals_its_output() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("child script");
@@ -182,6 +185,7 @@ async fn composed_run_executes_the_child_and_journals_its_output() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent script");
@@ -273,6 +277,7 @@ async fn a_child_run_cannot_compose_further() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("grandchild script");
@@ -286,6 +291,7 @@ async fn a_child_run_cannot_compose_further() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("child script");
@@ -298,6 +304,7 @@ async fn a_child_run_cannot_compose_further() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent script");
@@ -337,6 +344,7 @@ return { got: args.target };"#
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("child script");
@@ -357,6 +365,7 @@ return { got: args.target };"#
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent script");
@@ -480,6 +489,7 @@ return workerModel("reviewer");"#;
                 delivery_grant: None,
                 captured_sources_grant: Default::default(),
                 authoring_session_id: None,
+                limits_handed_on: None,
             })
             .await
             .expect("primary child");
@@ -496,6 +506,7 @@ return workerModel("reviewer");"#;
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("fallback child");
@@ -685,6 +696,7 @@ async fn a_parked_child_is_waited_for_and_ends_with_its_stopped_parent() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("child script");
@@ -697,6 +709,7 @@ async fn a_parked_child_is_waited_for_and_ends_with_its_stopped_parent() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent script");
@@ -790,6 +803,7 @@ async fn a_child_left_running_by_a_returned_parent_finishes_before_the_parent_en
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("child script");
@@ -802,6 +816,7 @@ async fn a_child_left_running_by_a_returned_parent_finishes_before_the_parent_en
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent script");
@@ -855,6 +870,7 @@ async fn a_child_whose_stop_fails_to_write_is_stopped_before_its_parent_ends() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("child script");
@@ -867,6 +883,7 @@ async fn a_child_whose_stop_fails_to_write_is_stopped_before_its_parent_ends() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent script");
@@ -1160,6 +1177,7 @@ async fn a_running_child_whose_stop_cannot_be_recorded_ends_in_its_parent_s_name
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("child script");
@@ -1172,6 +1190,7 @@ async fn a_running_child_whose_stop_cannot_be_recorded_ends_in_its_parent_s_name
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent script");

@@ -37,6 +37,7 @@ use crate::channel_gateway::{
 use crate::config_change::{ConfigChange, RouteCaller, config_change_event, write_change};
 use crate::service::ConversationService;
 use crate::state::AppState;
+use crate::turn::Limits;
 use crate::work_behind::Behind;
 
 const SCHEDULE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
@@ -255,19 +256,25 @@ pub async fn create_schedule(
     request: wire::CreateScheduleRequest,
     creator: ScheduleCreator,
 ) -> Result<wire::Schedule, GatewayError> {
-    create_schedule_change(state, request, creator, "operator_http", None)
+    create_schedule_change(state, request, creator, "operator_http", None, Limits::NONE)
         .await
         .map_err(GatewayError::from)
 }
 
+/// Create a schedule whose runs are held to `limits`, those of the agent
+/// that makes it.
 pub(crate) async fn create_schedule_change(
     state: &AppState,
     request: wire::CreateScheduleRequest,
     creator: ScheduleCreator,
     source: &str,
     session_id: Option<Uuid>,
+    limits: Limits,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
-    let intended = resolve_create_schedule(state, request, creator).await?;
+    let intended = NewSchedule {
+        limits_handed_on: limits.stored(),
+        ..resolve_create_schedule(state, request, creator).await?
+    };
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
     if state.storage.get_schedule(intended.id).await?.is_some() {
@@ -345,6 +352,7 @@ pub(crate) async fn resolve_create_schedule(
         gate: request.gate,
         next_run_at: parsed.initial_next_run_at(now),
         last_run_at: None,
+        limits_handed_on: None,
     })
 }
 
@@ -364,9 +372,16 @@ pub async fn update_schedule(
     schedule_id: Uuid,
     request: wire::UpdateScheduleRequest,
 ) -> Result<wire::Schedule, GatewayError> {
-    update_schedule_change(state, schedule_id, request, "operator_http", None)
-        .await
-        .map_err(GatewayError::from)
+    update_schedule_change(
+        state,
+        schedule_id,
+        request,
+        "operator_http",
+        None,
+        Limits::NONE,
+    )
+    .await
+    .map_err(GatewayError::from)
 }
 
 pub(crate) fn validate_schedule_agent_update(has_agent_id: bool) -> Result<(), GatewayError> {
@@ -378,15 +393,19 @@ pub(crate) fn validate_schedule_agent_update(has_agent_id: bool) -> Result<(), G
     Ok(())
 }
 
+/// Change what a schedule does. Its runs are then held to `limits`, those of
+/// the agent that changed it, and to what the schedule kept already; a
+/// person's change lifts both.
 pub(crate) async fn update_schedule_change(
     state: &AppState,
     schedule_id: Uuid,
     request: wire::UpdateScheduleRequest,
     source: &str,
     session_id: Option<Uuid>,
+    limits: Limits,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
     validate_schedule_agent_update(request.agent_id.is_some())?;
-    let (intended, update) = resolve_update_schedule(state, schedule_id, request).await?;
+    let (intended, update) = resolve_update_schedule(state, schedule_id, request, limits).await?;
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
 
@@ -427,8 +446,10 @@ async fn resolve_update_schedule(
     state: &AppState,
     schedule_id: Uuid,
     request: wire::UpdateScheduleRequest,
+    limits: Limits,
 ) -> Result<(NewSchedule, UpdateSchedule), GatewayError> {
     let existing = get_schedule(state, schedule_id).await?;
+    let limits = limits.after_changing(schedule_limits(&existing)?).stored();
 
     let now = Utc::now();
     let parsed = request.spec.as_ref().map(ParsedSpec::parse).transpose()?;
@@ -463,6 +484,7 @@ async fn resolve_update_schedule(
         expression: parsed.as_ref().map(ParsedSpec::expression),
         delivery_routing: request.routing.as_ref().map(routing_to_value).transpose()?,
         gate,
+        limits_handed_on: Some(limits.clone()),
         next_run_at: armed.map(|(_, next)| next),
         last_run_at: None,
     };
@@ -481,6 +503,7 @@ async fn resolve_update_schedule(
         gate: update.gate.clone().unwrap_or(existing.gate),
         next_run_at: update.next_run_at.unwrap_or(existing.next_run_at),
         last_run_at: existing.last_run_at,
+        limits_handed_on: limits,
     };
     Ok((intended, update))
 }
@@ -557,18 +580,25 @@ pub async fn resume_schedule(
     state: &AppState,
     schedule_id: Uuid,
 ) -> Result<wire::Schedule, GatewayError> {
-    resume_schedule_change(state, schedule_id, "operator_http", None)
+    resume_schedule_change(state, schedule_id, "operator_http", None, Limits::NONE)
         .await
         .map_err(GatewayError::from)
 }
 
+/// Resume a schedule. An agent that sets one going again hands on its work,
+/// so its runs are held to that agent's `limits` too; a person who does
+/// leaves the schedule's as they are, having changed nothing it does.
 pub(crate) async fn resume_schedule_change(
     state: &AppState,
     schedule_id: Uuid,
     source: &str,
     session_id: Option<Uuid>,
+    limits: Limits,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
-    let intended = resolve_resume_schedule(state, schedule_id).await?;
+    let mut intended = resolve_resume_schedule(state, schedule_id).await?;
+    intended.limits_handed_on = Limits::from_stored(intended.limits_handed_on.as_ref())?
+        .within(limits)
+        .stored();
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
 
@@ -629,6 +659,7 @@ fn new_schedule_from_existing(schedule: Schedule) -> NewSchedule {
         gate: schedule.gate,
         next_run_at: schedule.next_run_at,
         last_run_at: schedule.last_run_at,
+        limits_handed_on: schedule.limits_handed_on,
     }
 }
 
@@ -742,6 +773,7 @@ async fn apply_schedule_resume(
             UpdateSchedule {
                 status: Some(schedule.status),
                 next_run_at: Some(schedule.next_run_at),
+                limits_handed_on: Some(schedule.limits_handed_on.clone()),
                 ..Default::default()
             },
         )
@@ -829,14 +861,24 @@ pub(crate) async fn fire_now(
 ) -> Result<Firing, GatewayError> {
     let schedule = get_schedule(state, schedule_id).await?;
     let fired_in = crate::work_behind::of_caller(state, &caller).await?;
+    let limits = caller.limits().await;
     fire(
         state,
         schedule,
         ScheduleRunTrigger::Manual,
         None,
-        FiredBy { caller, fired_in },
+        FiredBy {
+            caller,
+            fired_in,
+            limits,
+        },
     )
     .await
+}
+
+/// The limits a schedule's runs are held to.
+fn schedule_limits(schedule: &Schedule) -> Result<Limits, GatewayError> {
+    Limits::from_stored(schedule.limits_handed_on.as_ref())
 }
 
 async fn get_schedule(state: &AppState, schedule_id: Uuid) -> Result<Schedule, GatewayError> {
@@ -948,6 +990,7 @@ async fn validate_gate(
         last_run_at: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
+        limits_handed_on: None,
     };
     if scheduled_session_workspace(&state.storage, &probe)
         .await?
@@ -1237,6 +1280,9 @@ struct FiredBy {
     caller: RouteCaller,
     /// The work an agent fired it in.
     fired_in: Behind,
+    /// What that agent hands on. The run is held to these and to the
+    /// schedule's own.
+    limits: Limits,
 }
 
 impl FiredBy {
@@ -1244,6 +1290,7 @@ impl FiredBy {
     const CLOCK: Self = Self {
         caller: RouteCaller::PERSON,
         fired_in: Behind::NOTHING,
+        limits: Limits::NONE,
     };
 }
 
@@ -1331,7 +1378,7 @@ async fn fire(
         let _ = recorded_sender.send(run.clone());
         let (schedule_id, run_id) = (schedule.id, run.id);
         // Whoever fired it may be gone by now, so it is said here.
-        carry_run(&state, schedule, run, by.fired_in, begun_sender)
+        carry_run(&state, schedule, run, by.fired_in, by.limits, begun_sender)
             .await
             .inspect_err(|error| {
                 tracing::warn!(%schedule_id, %run_id, %error, "a schedule run's ending was not recorded");
@@ -1391,6 +1438,7 @@ async fn carry_run(
     schedule: Schedule,
     run: ScheduleRun,
     fired_in: Behind,
+    limits: Limits,
     begun: oneshot::Sender<ScheduleRun>,
 ) -> Result<ScheduleRun, GatewayError> {
     let run_id = run.id;
@@ -1399,7 +1447,7 @@ async fn carry_run(
         let state = state.clone();
         let schedule = schedule.clone();
         let opened = Arc::clone(&opened);
-        async move { run_body(&state, &schedule, &run, fired_in, begun, &opened).await }
+        async move { run_body(&state, &schedule, &run, fired_in, limits, begun, &opened).await }
     });
     let outcome = match work.await {
         Ok(result) => result,
@@ -1484,6 +1532,7 @@ async fn run_body(
     schedule: &Schedule,
     run: &ScheduleRun,
     fired_in: Behind,
+    limits: Limits,
     begun: oneshot::Sender<ScheduleRun>,
     opened: &OnceLock<OpenedTurn>,
 ) -> Result<RunOutcome, RunFailure> {
@@ -1491,6 +1540,7 @@ async fn run_body(
     // schedule may be gone before that has finished.
     let mut behind = crate::work_behind::of_schedule(state, schedule).await?;
     behind.add(fired_in);
+    let limits = schedule_limits(schedule)?.within(limits);
     // Stored schedules also need admission before a gate can observe
     // their target. A continuation resolves its agent again after the gate.
     validate_session_policy(state, &schedule.session_policy).await?;
@@ -1586,7 +1636,10 @@ async fn run_body(
     let claim = if found_holding.is_some() {
         Err(GatewayError::TurnInProgress { session_id })
     } else {
-        crate::automated_turn::create_placeholder_turn(state, session_id, &agent_id, &input).await
+        crate::automated_turn::create_placeholder_turn_within(
+            state, session_id, &agent_id, &input, &limits,
+        )
+        .await
     };
     let turn_id = match claim {
         Ok(turn_id) => turn_id,
@@ -1616,6 +1669,7 @@ async fn run_body(
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
                 Vec::new(),
                 found_holding,
+                limits,
             )
             .await?;
             return Ok(RunOutcome::Queued);
@@ -2824,6 +2878,7 @@ mod tests {
                 message: Some("Read again".into()),
                 ..Default::default()
             },
+            Limits::NONE,
         )
         .await
         .unwrap();
@@ -2977,6 +3032,7 @@ mod tests {
                 }),
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .expect("schedule");
@@ -3124,6 +3180,7 @@ mod tests {
             last_run_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            limits_handed_on: None,
         };
         let schedule = schedule_with(blind.clone());
         let digest = GateStateDigest::default();
@@ -3221,6 +3278,7 @@ mod tests {
                 }),
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .expect("schedule");
@@ -3385,6 +3443,7 @@ mod tests {
                 }),
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -3451,6 +3510,7 @@ mod tests {
                 }),
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -3593,6 +3653,7 @@ mod tests {
                 }),
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .expect("schedule");

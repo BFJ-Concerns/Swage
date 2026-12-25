@@ -72,6 +72,7 @@ async fn inherited_queued_input_settles_in_branches_without_erasing_lineage() {
                 attachments: Vec::new(),
                 schedule_run_id: None,
                 channel_message_ids: Vec::new(),
+                limits_handed_on: None,
             })
             .await
             .expect("enqueue");

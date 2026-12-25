@@ -788,6 +788,7 @@ pub async fn import_gateway_recovery_bundle(
             gate: schedule.gate,
             next_run_at: schedule.next_run_at,
             last_run_at: schedule.last_run_at,
+            limits_handed_on: None,
         };
         let schedule_id = imported.id;
         let summary = format!(

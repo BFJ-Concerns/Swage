@@ -6,6 +6,7 @@ use swage_tool::context::ToolContext;
 use uuid::Uuid;
 
 use crate::{
+    config_change::AgentCaller,
     tool::Tool,
     tool::workflow_list::{workflow_catalogue_error_summary, workflows_for_session},
     workflow::{GatewayWorkflowLauncher, WorkflowLauncher},
@@ -168,7 +169,8 @@ impl Tool for WorkflowRunTool {
                 name: self.name().into(),
                 message: "workflow gateway state is unavailable".into(),
             })?;
-        let launcher = GatewayWorkflowLauncher::new(state.clone());
+        let limits = AgentCaller::from_tool("workflow_run", ctx)?.limits().await;
+        let launcher = GatewayWorkflowLauncher::new(state.clone()).within(limits);
         let result = match (name, source) {
             (Some(name), None) => {
                 launcher
@@ -444,6 +446,7 @@ mod tests {
                 delivery_grant: None,
                 captured_sources_grant: Default::default(),
                 authoring_session_id: None,
+                limits_handed_on: None,
             })
             .await
             .expect("saved workflow");

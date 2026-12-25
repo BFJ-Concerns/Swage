@@ -38,6 +38,8 @@ pub(crate) struct ReplyAction {
     /// The session's question timers and policies, for the questions the
     /// action asks.
     hitl: swage_config::HitlConfig,
+    /// The limits of the agent that runs the control, where one does.
+    handed_on: Option<crate::turn::HandedOn>,
     calls: Mutex<Vec<RecordedCall>>,
 }
 
@@ -137,6 +139,7 @@ impl ReplyAction {
         label: &str,
         place: QuestionPlace,
         hitl: swage_config::HitlConfig,
+        handed_on: Option<crate::turn::HandedOn>,
     ) -> Self {
         Self {
             reference: ReplyActionRef {
@@ -149,6 +152,7 @@ impl ReplyAction {
             label: label.to_owned(),
             lifetime,
             hitl,
+            handed_on,
             calls: Mutex::default(),
         }
     }
@@ -668,6 +672,7 @@ impl ReplyAction {
                         std::path::Path::new(&path),
                         access,
                         within_private.as_deref().map(std::path::Path::new),
+                        self.handed_on.as_ref(),
                     )
                     .await
                     {
@@ -821,6 +826,7 @@ impl ReplyAction {
         let remembered = !matches!(question.subject, QuestionSubject::Location { .. })
             && crate::question::SessionAnswers::load(state, Some(session_id), self.place.topic_id)
                 .await
+                .within(self.handed_on.as_ref())
                 .cover(&question.subject);
         if remembered {
             return Ok(ActionAnswer::Allowed(AnswerScope::Once));

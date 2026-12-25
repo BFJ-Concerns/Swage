@@ -353,6 +353,7 @@ mod tests {
             agent_id: "reviewer".into(),
             policy: None,
             turn_id: None,
+            access: None,
         }
         .into()
     }
