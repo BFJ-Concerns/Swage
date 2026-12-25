@@ -3404,6 +3404,45 @@ async fn an_agent_reads_what_the_page_itself_goes_on_showing() {
     pages.host.shutdown().await;
 }
 
+/// A field is replaced as a whole, so the person is given all of what is in it
+/// to correct, however long.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_corrects_a_long_text_without_losing_its_end() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let (status, page) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"address": pages.site.url("/long-field")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let page = page["id"].as_str().expect("page id").to_owned();
+    let view = view_until(&pages.router, &page, |view| {
+        part(view, "field", "Letter").is_some_and(|field| field["filled"] == true)
+    })
+    .await;
+    let letter = part(&view, "field", "Letter").expect("the letter");
+    let corrected = letter["value"]
+        .as_str()
+        .expect("what is in it")
+        .replacen("Deer", "Dear", 1);
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind": "fill", "reference": letter["reference"], "text": corrected}]),
+    )
+    .await;
+    view_until(&pages.router, &page, |view| {
+        parts(view).any(|part| part["text"] == "5019 long, from Dear Ada to yours, Bo")
+    })
+    .await;
+    pages.host.shutdown().await;
+}
+
 /// A page handed back is on a website the agent may open without another
 /// question. One on the gateway's own network is still refused where the
 /// browser's settings do not name it.
@@ -5427,6 +5466,7 @@ impl SignInSite {
             .route("/changing-fields", get(changing_fields_page))
             .route("/repeats", get(repeats_page))
             .route("/swaps-fields", get(swaps_fields_page))
+            .route("/long-field", get(long_field_page))
             .route("/around-boxes", get(|| around_own_frame("/framed-boxes")))
             .route("/framed-boxes", get(framed_boxes_page))
             .route(
@@ -5685,6 +5725,23 @@ async fn swaps_fields_page() -> Html<&'static str> {
         <input id="hides" type="password" aria-label="Password">
         <input id="shows" hidden aria-label="Password as text">
         <button onclick="shows.value = hides.value; hides.hidden = true; shows.hidden = false">Show it</button>"#,
+    )
+}
+
+/// A field that has a long text in it, which the page can say the end of.
+async fn long_field_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>A long text</title>
+        <h1>A long text to correct</h1>
+        <label>Letter <textarea id="letter"></textarea></label>
+        <p id="told"></p>
+        <script>
+        letter.value = "Deer Ada, " + "word ".repeat(1000) + "yours, Bo";
+        letter.addEventListener("input", () => {
+            told.textContent = `${letter.value.length} long, from ${letter.value.slice(0, 8)} to ${letter.value.slice(-9)}`;
+        });
+        </script>"#,
     )
 }
 

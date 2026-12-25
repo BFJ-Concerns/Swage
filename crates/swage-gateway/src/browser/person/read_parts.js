@@ -119,7 +119,8 @@
       reference: referenceTo(element),
       label: nameOf(element, false),
       hint: textOfIds(element, "aria-describedby") || null,
-      value: secret ? null : value.slice(0, LONGEST_TEXT),
+      // All of it, however long: what the person types replaces the whole.
+      value: secret ? null : value,
       filled: value !== "",
       secret,
       input_type: type,
