@@ -170,6 +170,15 @@ impl Limits {
         };
         config.runtime.tools.browser.allow_hosts.retain(&site);
         config.sandbox.egress_hosts.retain(&site);
+        config
+            .sandbox
+            .local_sockets
+            .retain(|listed| super::access::listed_service(listed).is_some_and(&open));
+        config.sandbox.network = config.sandbox.network.narrower(access.network);
+        if access.standing(&Resource::here(ResourceItem::Unconfined)) != Standing::Has {
+            config.sandbox.enabled = true;
+        }
+        config.sandbox.allow_degraded_execution &= access.runs_degraded;
         Some(HandedOn { access, own_preset })
     }
 }

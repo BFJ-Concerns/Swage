@@ -1008,8 +1008,8 @@ impl TurnAccess {
             .sandbox
             .local_sockets
             .iter()
-            .filter_map(|listed| path_text(&sandbox_path(&self.absolute(listed))))
-            .map(|path| Resource::here(ResourceItem::LocalService { path }));
+            .filter_map(|listed| listed_service(listed))
+            .map(Resource::here);
         // With the sandbox switched off, no command of the run is confined.
         let unconfined =
             (!self.config.sandbox.enabled).then(|| Resource::here(ResourceItem::Unconfined));
@@ -1051,6 +1051,7 @@ impl TurnAccess {
             .collect();
         let deny = &self.config.runtime.tools.permissions.deny;
         let install_deny = &self.state.active_config().runtime.tools.permissions.deny;
+        let confined = super::session_policy(&self.config, &self.state.config).requests_sandbox();
         RunAccess {
             preset: self
                 .handed_on
@@ -1069,6 +1070,13 @@ impl TurnAccess {
             held,
             own,
             home: home_folder(),
+            // A command that runs outside the sandbox has the machine's.
+            network: if confined {
+                self.config.sandbox.network
+            } else {
+                Default::default()
+            },
+            runs_degraded: !confined || self.config.sandbox.allow_degraded_execution,
             handed_on: self
                 .handed_on
                 .as_ref()
@@ -1156,6 +1164,16 @@ pub(crate) fn readable(access: &RunAccess, path: &Path) -> bool {
 fn open_for(access: &RunAccess, path: &Path, level: LocationAccess) -> bool {
     path_text(&sandbox_path(path))
         .is_some_and(|path| access.standing(&Resource::folder(path, level)) == Standing::Has)
+}
+
+/// The local service a configuration lists as `listed`: a path, or one under
+/// the home folder.
+pub(super) fn listed_service(listed: &str) -> Option<ResourceItem> {
+    let path = match listed.strip_prefix("~/") {
+        Some(below) => home_folder()?.join(below),
+        None => listed.into(),
+    };
+    path_text(&sandbox_path(&path)).map(|path| ResourceItem::LocalService { path })
 }
 
 fn folder_of(resource: Resource) -> Option<(PathBuf, LocationAccess)> {

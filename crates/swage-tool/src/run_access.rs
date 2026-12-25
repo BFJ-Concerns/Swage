@@ -38,6 +38,7 @@ use swage_protocol::client::{
     permission::PermissionPreset,
     question::LocationAccess,
     resource::{RefusedBecause, Resource, ResourceItem, ResourceRefusal, Standing},
+    settings::SandboxNetwork,
 };
 
 use crate::filesystem_authority::{FilesystemAuthority, LocationDecision, WorkspacePathAccess};
@@ -78,6 +79,13 @@ pub struct RunAccess {
     /// keeps their own things in are each asked for by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<PathBuf>,
+    /// The network the run's commands have.
+    #[serde(default)]
+    pub network: SandboxNetwork,
+    /// Whether the run's commands go on without the sandbox where it cannot
+    /// be started.
+    #[serde(default)]
+    pub runs_degraded: bool,
     /// What the run that handed on this work could use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handed_on: Option<Box<RunAccess>>,
@@ -390,6 +398,8 @@ impl RunAccess {
             held,
             own: Vec::new(),
             home: self.home.or_else(|| other.home.clone()),
+            network: self.network.narrower(other.network),
+            runs_degraded: self.runs_degraded && other.runs_degraded,
             handed_on: None,
         }
     }
@@ -665,6 +675,7 @@ mod tests {
             own: all(&["folder:/scratch"]),
             home: Some("/home/me".into()),
             handed_on: None,
+            ..RunAccess::default()
         }
     }
 

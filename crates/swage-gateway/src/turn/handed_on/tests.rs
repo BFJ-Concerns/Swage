@@ -739,3 +739,63 @@ fn a_site_the_handing_run_had_to_ask_for_is_not_open_as_listed() {
         assert_eq!(config.sandbox.egress_hosts, open);
     }
 }
+
+/// A conversation that runs commands outside the sandbox, or gives them more
+/// of the network or the machine's services, does so for its own work.
+#[test]
+fn a_command_is_confined_as_the_handing_runs_would_be() {
+    use swage_config::SandboxNetwork::{None as Shut, Open, Proxy};
+
+    let held = |access: RunAccess, network| {
+        let mut config = swage_config::ResolvedConfig {
+            permission_preset: PermissionPreset::TakesWhatItNeeds,
+            ..Default::default()
+        };
+        config.sandbox.enabled = false;
+        config.sandbox.network = network;
+        config.sandbox.local_sockets = vec!["/srv/engine.sock".into()];
+        Limits::of(access).hold(&mut config);
+        (
+            config.sandbox.enabled,
+            config.sandbox.network,
+            config.sandbox.local_sockets.len(),
+        )
+    };
+    let strict = |network| RunAccess {
+        network,
+        ..RunAccess::default()
+    };
+    assert_eq!(held(strict(Proxy), Open), (true, Proxy, 0));
+    assert_eq!(held(strict(Open), Proxy), (true, Proxy, 0));
+    assert_eq!(held(strict(Shut), Proxy), (true, Shut, 0));
+
+    let taking = RunAccess {
+        preset: PermissionPreset::TakesWhatItNeeds,
+        ..RunAccess::default()
+    };
+    assert_eq!(held(taking, Open), (true, Open, 1));
+    let unconfined = RunAccess {
+        held: vec![
+            Resource::here(ResourceItem::Unconfined),
+            "service:/srv/engine.sock".parse().unwrap(),
+        ],
+        ..RunAccess::default()
+    };
+    assert_eq!(held(unconfined, Open), (false, Open, 1));
+
+    // Nor does a sandbox that cannot be started let its commands out.
+    for runs_degraded in [false, true] {
+        let mut config = swage_config::ResolvedConfig::default();
+        config.sandbox.allow_degraded_execution = true;
+        Limits::of(RunAccess {
+            runs_degraded,
+            ..RunAccess::default()
+        })
+        .hold(&mut config);
+        assert_eq!(config.sandbox.allow_degraded_execution, runs_degraded);
+    }
+
+    // Between two agents, the narrower of their networks.
+    let both = Limits::of(strict(Proxy)).within(Limits::of(strict(Open)));
+    assert_eq!(both.0.unwrap().network, Proxy);
+}
