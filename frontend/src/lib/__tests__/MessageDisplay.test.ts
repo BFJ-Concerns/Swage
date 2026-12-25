@@ -14,7 +14,6 @@
  */
 import { describe, it, expect, afterEach, onTestFinished, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
-import { compile } from "svelte/compiler";
 vi.mock("../api/turns", () => ({
   fetchTurnContext: vi.fn(),
 }));
@@ -26,7 +25,7 @@ vi.mock("../api/plugins", async (importOriginal) => ({
 
 import { fetchTurnContext } from "../api/turns";
 import MessageDisplay from "../components/MessageDisplay.svelte";
-import { renderedStyles } from "./rendered-styles";
+import { componentStyles, renderedStyles } from "./rendered-styles";
 import messageDisplaySource from "../components/MessageDisplay.svelte?raw";
 import { DEFAULT_DISPLAY_PREFERENCES } from "../display-preferences";
 import type { ConversationStore } from "../stores/conversations";
@@ -182,23 +181,12 @@ function openToolRuns(root: ParentNode = document): void {
   flushSync();
 }
 
-/** The production stylesheets, with this component's scoped rules bound to the mounted markup. */
-const fixtureScope = "svelte-message-display-fixture";
-let scopedCss: string | undefined;
+const messageDisplayStyles = componentStyles(messageDisplaySource, "MessageDisplay.svelte");
 
+/** Apply the production stylesheets, with this component's scoped rules bound to the mounted markup. */
 function applyComponentStyles(): void {
-  // Vitest mounts the markup without the stylesheet. Compile the production
-  // selectors once and bind them to the scope on the rendered component.
-  scopedCss ??= compile(messageDisplaySource, {
-    filename: "MessageDisplay.svelte",
-    css: "external",
-    cssHash: () => fixtureScope,
-  }).css!.code;
-  const scope = [...document.querySelector(".message-display")!.classList].find((name) =>
-    name.startsWith("svelte-"),
-  )!;
   // jsdom resolves the cascade over the rendered elements without laying them out.
-  const style = renderedStyles(scopedCss.replaceAll(fixtureScope, scope));
+  const style = renderedStyles(messageDisplayStyles(document.querySelector(".message-display")!));
   onTestFinished(() => style.remove());
 }
 
@@ -253,7 +241,9 @@ describe("fenced code rendering", () => {
 });
 
 describe("provider failure notice", () => {
-  it("keeps diagnostics collapsed, names the selected route and offers recovery once", () => {
+  // The first styles jsdom works out in a file are its slowest, and slower
+  // still while other work shares the machine.
+  it("keeps diagnostics collapsed, names the selected route and offers recovery once", { timeout: 15_000 }, () => {
     const raw = '{"error":{"message":"Rejected at https://Proxy.Example/v1","request_id":"Req-AbC"}}';
     const request: MessageView = { role: "user", content: "Hello", timestamp: "2026-10-15T12:00:00Z", turn_id: "failed-turn" };
     const reply = { ...makeAssistantMessage("Partial answer", undefined, "MixedCase-Model", "failed", "failed-turn"), failure_message: raw };
