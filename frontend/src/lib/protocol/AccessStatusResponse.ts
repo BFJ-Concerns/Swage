@@ -14,4 +14,12 @@ gated: boolean, mode: AccessGateMode,
  * Whether this request carried the token or came from the gateway's
  * own machine: over loopback, or from the address it is bound to.
  */
-admitted: boolean, };
+admitted: boolean,
+/**
+ * The name the web UI keeps a person's unsent writing under in their
+ * browser: one for this install and the sign-in it gives, changing
+ * when either does, so a browser shows what it kept only to the
+ * install and sign-in it was written under. Absent from a request that
+ * is not admitted.
+ */
+kept_for?: string | null, };

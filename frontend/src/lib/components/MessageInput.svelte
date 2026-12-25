@@ -6,7 +6,7 @@
   sits beside it.
 -->
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { randomUuid } from "../random-uuid";
   import { archiveMaterial, createMaterial, listAttachedMaterials } from "../api/materials";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
@@ -17,6 +17,10 @@
   import type { EffortChoices } from "../protocol/EffortChoices";
   import { changeSessionEffort, readSessionEffort, sessionEfforts } from "../stores/session-effort";
   import { fromStore, get } from "svelte/store";
+  import {
+    addDraftPictures, draftOf, drafts, moveDraft, removeDraftPictures, UNSTARTED_SESSION, writeDraftText,
+    type DraftPicture,
+  } from "../stores/drafts";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import SlashSuggestions from "./SlashSuggestions.svelte";
   import { slashContext } from "../slash-names";
@@ -53,6 +57,11 @@
     sessionEffort?: Effort | null;
     /** The gateway's session signal; the shared one unless a test supplies its own. */
     openChannel?: () => WorkSurfaceChannel;
+    /**
+     * Why nothing can be sent from where the composer stands, such as a
+     * branch set aside. What is written stays in hand and can be changed.
+     */
+    closed?: string | null;
   }
 
   let {
@@ -78,6 +87,7 @@
     effortChoices,
     sessionEffort = null,
     openChannel = openSharedWorkSurfaceChannel,
+    closed = null,
   }: Props = $props();
 
   let modelOverride = $state("");
@@ -102,8 +112,16 @@
   const isStreamingHere = $derived(stream?.isStreaming ?? store?.isStreaming ?? false);
   const stopping = $derived(stream?.stopRequested ?? false);
 
-  // Local draft content — cleared after every successful send.
-  let content = $state("");
+  // A session this composer is creating: until the creation settles, what
+  // is written stays the unstarted session's, whichever session comes into
+  // view meanwhile.
+  let creatingSession = $state(false);
+  // What is written here is held as its conversation's draft, outside the
+  // composer, so that it is still there when the composer comes back.
+  const draftKey = $derived(!sessionId || creatingSession ? UNSTARTED_SESSION : sessionId);
+  const heldDrafts = fromStore(drafts);
+  const draft = $derived(draftOf(heldDrafts.current, draftKey));
+  const content = $derived(draft.text);
   const preferredModel = $derived(canSelectAgent
     ? agentDefinitions.find((definition) => definition.id === selectedAgentId)?.model_id
     : undefined);
@@ -120,12 +138,11 @@
   const conversationModel = $derived(sessionId && !followDefault ? selectedModelId : null);
   let modelConversationModel = $state<string | null | undefined>(undefined);
 
-  // The composer's attachments. Images are a draft that travels with the
-  // next message. Files, and the text files of a chosen folder, register at
-  // once as the session's reference material, so the list below the field
-  // is the session's active material, each removable.
-  type DraftImage = { name: string; url: string };
-  let images = $state<DraftImage[]>([]);
+  // The composer's attachments. Images are part of the draft and travel
+  // with the next message. Files, and the text files of a chosen folder,
+  // register at once as the session's reference material, so the list below
+  // the field is the session's active material, each removable.
+  const images = $derived<readonly DraftPicture[]>(draft.pictures);
   let materials = $state<{ id: string; title: string }[]>([]);
   // The session's material is read one list at a time. A change to it the
   // gateway signals while a list is being read, or while files are being
@@ -150,10 +167,10 @@
   function restoreSend(send: RefusedSend): void {
     if (!sessionId) return;
     refusal = { sessionId, threadId, reason: send.reason };
-    content = [content, send.content].filter(Boolean).join("\n\n");
-    images = [...images, ...(send.attachments ?? []).map(({ url }, index) => ({
+    writeDraftText(draftKey, [content, send.content].filter(Boolean).join("\n\n"));
+    addDraftPictures(draftKey, (send.attachments ?? []).map(({ url }, index) => ({
       name: `Attachment ${images.length + index + 1}`, url,
-    }))];
+    })));
     store?.takeRefusedSend?.(sessionId, send.client_id);
   }
 
@@ -167,13 +184,14 @@
   // Bumped whenever the composer moves to another session; work begun for
   // the previous one checks it and stops.
   let attachmentGeneration = 0;
-  // A session this composer is creating keeps the draft. While the creation
-  // is outstanding, a move from no session to some session keeps it
-  // provisionally (`provisionalSession`); when the creation settles, the
-  // draft stays only if that session is the one created. A creation that
+  // A session this composer is creating takes what is written and attached
+  // with it. While the creation is outstanding, a move from no session to
+  // some session keeps the attachments provisionally (`provisionalSession`);
+  // when the creation settles, they stay, and the draft becomes that
+  // session's, only if that session is the one created. A creation that
   // settles before its session arrives leaves the id it awaits in
-  // `awaitedSession`. Any other move clears the draft.
-  let creatingSession = false;
+  // `awaitedSession`. Any other move leaves the draft with the conversation
+  // it was written in and lists the attachments afresh.
   let provisionalSession: string | null = null;
   let awaitedSession: string | null = null;
 
@@ -187,19 +205,19 @@
     attachmentScope = sessionId;
     if (fromNoSession && sessionId === awaitedSession) {
       awaitedSession = null;
-    } else if (fromNoSession && creatingSession) {
+      moveDraft(UNSTARTED_SESSION, sessionId!);
+    } else if (fromNoSession && untrack(() => creatingSession)) {
       provisionalSession = sessionId;
     } else {
       provisionalSession = null;
       awaitedSession = null;
-      clearDraft();
+      clearAttachments();
     }
     if (sessionId) void loadMaterials(sessionId, attachmentGeneration);
   });
 
-  function clearDraft(): void {
+  function clearAttachments(): void {
     attachmentGeneration += 1;
-    images = [];
     materials = [];
     materialsStale = false;
     registeredAfter.clear();
@@ -215,8 +233,10 @@
     if (provisionalSession !== null) {
       const kept = provisionalSession === created;
       provisionalSession = null;
-      if (!kept) {
-        clearDraft();
+      if (kept) {
+        moveDraft(UNSTARTED_SESSION, created);
+      } else {
+        clearAttachments();
         if (sessionId) void loadMaterials(sessionId, attachmentGeneration);
       }
     } else if (created && sessionId !== created) {
@@ -334,7 +354,7 @@
           const body = await readFile(file, image);
           if (generation !== attachmentGeneration) return;
           if (image) {
-            images = [...images, { name, url: body }];
+            addDraftPictures(draftKey, [{ name, url: body }]);
             continue;
           }
           if (body.includes("\u0000")) throw new Error("Choose a text file or a PNG or JPEG image.");
@@ -654,6 +674,7 @@
   const EFFORT_CHANGING = "The effort is still changing. Send again once it has.";
 
   export function sendBlockedReason(): string | null {
+    if (closed) return closed;
     if (topicConfigurationError) return topicConfigurationError;
     if (hasNoConfiguredModels) return "Offer a model in Settings before sending.";
     if (modelChoiceNeeded) return "Choose another model in the composer, then send again.";
@@ -690,14 +711,16 @@
     const text = typed.trim() ? typed : "";
     // Guard: no-op when there is nothing to send. A turn in progress is not
     // a reason to refuse: the gateway queues the message for the next turn.
-    if (!store || (!text && images.length === 0) || modelUnavailable || pendingReads > 0 || effortChanging || sending) return;
+    if (!store || closed || (!text && images.length === 0) || modelUnavailable || pendingReads > 0 || effortChanging || sending) return;
 
     // At session start the gateway resolves the agent's current preference
     // unless the person explicitly chose a model in the composer.
-    const sentImages = images;
+    const sentFrom = draftKey;
+    const sentImages = images.map((image) => image.id);
+    // What went is no longer a draft. Anything written since stays.
     const clearSentDraft = () => {
-      images = images.filter((image) => !sentImages.includes(image));
-      if (content === typed) content = "";
+      removeDraftPictures(sentFrom, sentImages);
+      if (draftOf(get(drafts), sentFrom).text === typed) writeDraftText(sentFrom, "");
       refusal = null;
       textarea?.focus();
     };
@@ -709,10 +732,11 @@
       sending = true;
       void result.then(async (sentTo) => {
         await tick();
-        settleCreation(sentTo);
         if (sentTo) clearSentDraft();
+        settleCreation(sentTo);
       }).finally(() => { sending = false; });
     } else {
+      creatingSession = false;
       clearSentDraft();
     }
   }
@@ -752,7 +776,7 @@
       const next = textarea.selectionEnd + 1;
       textarea.setSelectionRange(next, next);
     }
-    content = textarea.value;
+    writeDraftText(draftKey, textarea.value);
     textarea.focus();
     dismissed = true;
     trackCaret();
@@ -794,7 +818,7 @@
       onblur={() => (dismissed = true)}
       onfocus={() => { dismissed = false; trackCaret(); }}
       bind:this={textarea}
-      bind:value={content}
+      bind:value={() => content, (value) => writeDraftText(draftKey, value)}
       placeholder={isStreamingHere ? "Write the next message. It is sent when this turn ends." : "Write a message. Type / for commands and skills. Shift+Enter starts a new line."}
       rows="2"
       onkeydown={handleKeydown}
@@ -827,11 +851,11 @@
     />
     {#if images.length || materials.length}
       <ul class="attachments" aria-label="Attachments">
-        {#each images as image (image)}
+        {#each images as image (image.id)}
           <li class="tag attachment attached-image">
             <img src={image.url} alt="" />
             <span>{image.name}<span class="kept-as"> · with your next message</span></span>
-            <button type="button" aria-label={`Remove ${image.name}`} title="Remove" onclick={() => { images = images.filter((other) => other !== image); }}><Icon name="close" size={0.7} /></button>
+            <button type="button" aria-label={`Remove ${image.name}`} title="Remove" onclick={() => removeDraftPictures(draftKey, [image.id])}><Icon name="close" size={0.7} /></button>
           </li>
         {/each}
         {#each materials as material (material.id)}
@@ -965,7 +989,7 @@
               type="button"
               class="btn small primary reactive action queue"
               onclick={send}
-              disabled={!store || modelUnavailable || pendingReads > 0 || effortChanging || sending}
+              disabled={!store || Boolean(closed) || modelUnavailable || pendingReads > 0 || effortChanging || sending}
               title="Hold this message and send it when the turn ends"
             ><span>Queue</span><Icon name="send" /></button>
           {/if}
@@ -974,7 +998,7 @@
             type="button"
             class="btn small primary reactive action send"
             onclick={send}
-            disabled={(!content.trim() && images.length === 0) || !store || modelUnavailable || pendingReads > 0 || effortChanging || sending}
+            disabled={(!content.trim() && images.length === 0) || !store || Boolean(closed) || modelUnavailable || pendingReads > 0 || effortChanging || sending}
           ><span>Send</span><Icon name="send" /></button>
         {/if}
       </span>

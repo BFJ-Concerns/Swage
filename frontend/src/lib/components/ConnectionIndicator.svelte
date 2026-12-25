@@ -28,7 +28,12 @@
     role="status"
     aria-live="polite"
   >
-    {#if store.status === "reconnecting"}
+    {#if store.hasConnected === false && store.status !== "error"}
+      <!-- No connection has been made for this conversation yet, so none
+           dropped and there is none to make again. -->
+      <span class="dot pulsing" aria-hidden="true"></span>
+      <span class="message">Connecting to the gateway…</span>
+    {:else if store.status === "reconnecting"}
       <span class="dot pulsing" aria-hidden="true"></span>
       <span class="message">Reconnecting to the gateway…</span>
     {:else if store.status === "disconnected"}
