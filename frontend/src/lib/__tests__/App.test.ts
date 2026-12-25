@@ -128,6 +128,7 @@ vi.mock("../protocol/client", async (importOriginal) => ({
 // Most journeys drive the page through the stand-in above. One about the
 // connection itself puts the real client here, over the mock socket.
 let socketClient: () => WebSocketClient = () => wsClient;
+const realClients: WebSocketClient[] = [];
 vi.mock("../api/websocket", () => ({
   createWebSocketClient: () => socketClient(),
 }));
@@ -253,6 +254,10 @@ describe("ambient channel control path", () => {
       unmount(component);
       component = undefined;
     }
+    // Closing the tab ends the page's connections; unmounting it does not. One
+    // left waiting to dial again would open a socket seconds later, in the
+    // middle of another test.
+    for (const client of realClients.splice(0)) client.disconnect();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.useRealTimers();
@@ -716,7 +721,11 @@ describe("ambient channel control path", () => {
 
     beforeEach(async () => {
       const actual = await vi.importActual<typeof import("../api/websocket")>("../api/websocket");
-      socketClient = () => actual.createWebSocketClient({ wsBaseUrl: "ws://fixture" });
+      socketClient = () => {
+        const client = actual.createWebSocketClient({ wsBaseUrl: "ws://fixture" });
+        realClients.push(client);
+        return client;
+      };
     });
     afterEach(() => { socketClient = () => wsClient; });
 
