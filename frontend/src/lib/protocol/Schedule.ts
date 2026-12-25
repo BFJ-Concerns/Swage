@@ -4,8 +4,10 @@ import type { GateConfig } from "./GateConfig";
 import type { GateWarning } from "./GateWarning";
 import type { QuestionSubject } from "./QuestionSubject";
 import type { ScheduleCreator } from "./ScheduleCreator";
+import type { ScheduleScript } from "./ScheduleScript";
 import type { ScheduleSpec } from "./ScheduleSpec";
 import type { ScheduleStatus } from "./ScheduleStatus";
+import type { ScriptRun } from "./ScriptRun";
 import type { SessionPolicy } from "./SessionPolicy";
 
 /**
@@ -25,4 +27,10 @@ gate_warnings?: Array<GateWarning>,
  * What the person has allowed every run of it. A change to its
  * instructions takes nothing from this.
  */
-allowed?: Array<QuestionSubject>, next_run_at?: string | null, last_run_at?: string | null, created_at: string, updated_at: string, };
+allowed?: Array<QuestionSubject>, script?: ScheduleScript | null,
+/**
+ * The latest run of this schedule's script: when it ran, whether it
+ * failed, and the opening of what it wrote. The run itself keeps the
+ * whole.
+ */
+last_script_run?: ScriptRun | null, next_run_at?: string | null, last_run_at?: string | null, created_at: string, updated_at: string, };

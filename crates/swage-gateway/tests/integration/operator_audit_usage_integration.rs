@@ -235,6 +235,7 @@ async fn operator_search_queries_sessions_messages_approvals_runs_and_deliveries
             creator: ScheduleCreator::User,
             delivery_routing: json!({"store_local_output": true}),
             gate: None,
+            script: None,
             next_run_at: None,
             last_run_at: None,
         })
@@ -381,6 +382,7 @@ async fn audit_trail_survives_restart_for_approvals_deliveries_and_runs() {
             creator: ScheduleCreator::User,
             delivery_routing: json!({"store_local_output": true}),
             gate: None,
+            script: None,
             next_run_at: None,
             last_run_at: None,
         })
@@ -526,6 +528,7 @@ async fn operator_usage_reports_run_level_and_aggregate_costs() {
             creator: ScheduleCreator::User,
             delivery_routing: json!({"store_local_output": true}),
             gate: None,
+            script: None,
             next_run_at: None,
             last_run_at: None,
         })

@@ -233,7 +233,8 @@ stops a running conversation as Stop does, deletes one, switches one to
 another model or another effort, and attaches reference material to one or
 removes it. It switches a conversation, its own included, to another
 [permission preset](#permission-presets) once you have said yes. It changes
-no conversation's agent, and sends no message. An agent cannot stop or delete the conversation it is running in.
+no conversation's agent, and sends no message. An agent cannot stop or delete
+the conversation it is running in.
 
 Two tools let an agent act in your place in another conversation or in a
 workflow run, where what it does runs with that conversation's or run's agents
@@ -693,7 +694,9 @@ an attended session pauses each call until you approve or reject it. A Python
 program's own calls through the `swage` module meet the same review: a call
 that needs one asks its own question, apart from the answer given for the
 `python_execute` call. A turn nobody attends, or one that skips questions,
-passes this review unasked. This default is defined in `ToolPermissionConfig::default()`;
+passes this review unasked. A [schedule's
+script](interfaces-and-tooling.md#scripts-in-schedules) that would meet a review
+does not run at all. This default is defined in `ToolPermissionConfig::default()`;
 a `require_approval` list in a global, topic or agent config file replaces it
 rather than adding to it. An agent definition's permission overlay narrows
 grants only; an explicit `require_approval` field is refused before saving.
@@ -1330,6 +1333,10 @@ Your yes belongs to the schedule. If its instructions change later it keeps
 what it was allowed, and Swage tells you so, in the conversation and in your
 linked chats. The **Schedules** page shows what each may do. A run that comes
 upon something nobody named asks then, and that answer is the schedule's too.
+
+A [script the schedule runs first](interfaces-and-tooling.md#scripts-in-schedules)
+has none of this. Whatever its agent would have to ask for fails the run, also
+where you have allowed it for the schedule.
 
 ### Changes that go back unless you keep them
 

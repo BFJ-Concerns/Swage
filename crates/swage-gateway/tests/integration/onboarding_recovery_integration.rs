@@ -317,7 +317,8 @@ async fn recovery_bundle_exports_and_imports_operator_state_into_fresh_instance(
         json!({
             "message": "General morning check",
             "spec": { "kind": "interval", "every": "every 1 days" },
-            "session": { "policy": "fresh", "agent_id": "gateway" }
+            "session": { "policy": "fresh", "agent_id": "gateway" },
+            "script": { "command": "./check.sh", "then": "wake_agent", "timeout_secs": 20 }
         }),
     )
     .await;
@@ -423,6 +424,7 @@ async fn recovery_bundle_exports_and_imports_operator_state_into_fresh_instance(
         restored_general["session"].get("topic_id").is_none(),
         "the restored schedule remains in the general scope: {restored_general}"
     );
+    assert_eq!(restored_general["script"], general_schedule["script"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

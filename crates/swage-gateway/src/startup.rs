@@ -3304,30 +3304,57 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_store_a_past_release_made_is_refused_by_its_name() {
-        let path = std::path::Path::new("/data/swage.db");
+    /// What is said of a store whose form is `release`'s, once it is shown to
+    /// name that release as the one that still opens it.
+    fn refusal_of_a_store_made_by(release: &str) -> String {
         let refusal = storage_open_error(
-            path,
+            std::path::Path::new("/data/swage.db"),
             &swage_core::StorageError::UnknownSchema {
-                release_schema: Some("0.0.1".into()),
+                release_schema: Some(release.into()),
             },
         );
+        assert!(
+            refusal.contains(&format!(
+                "Its schema is release {release}'s, which this build does not carry forward from"
+            )),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains(&format!("release {release} still opens it")),
+            "{refusal}"
+        );
+        refusal
+    }
 
-        assert!(
-            refusal.contains(
-                "Its schema is release 0.0.1's, which this build does not carry forward from"
-            ),
-            "{refusal}"
-        );
-        assert!(
-            refusal.contains("release 0.0.1 still opens it"),
-            "{refusal}"
-        );
+    /// The 0.x line this build is of, which moves with each release that
+    /// opens one: a test of the lines behind it counts back from here.
+    fn running_line() -> u64 {
+        line_of(env!("CARGO_PKG_VERSION")).expect("this build's version has a line")
+    }
+
+    #[test]
+    fn a_store_a_past_release_made_is_refused_by_its_name() {
+        let line_before = running_line().saturating_sub(1);
+        let refusal = refusal_of_a_store_made_by(&format!("0.{line_before}.1"));
+
         assert!(
             !refusal.contains("each 0.x line in between"),
             "a release of the line before is not told to step through lines: {refusal}"
         );
+    }
+
+    /// While Swage is at 0.1.x no line is further back than the one before,
+    /// and there is nothing here to refuse.
+    #[test]
+    fn a_store_from_further_back_than_the_line_before_is_told_to_step_through_lines() {
+        for line in 0..running_line().saturating_sub(1) {
+            let refusal = refusal_of_a_store_made_by(&format!("0.{line}.1"));
+
+            assert!(
+                refusal.contains("upgrade it through a release of each 0.x line in between"),
+                "{refusal}"
+            );
+        }
     }
 
     #[test]

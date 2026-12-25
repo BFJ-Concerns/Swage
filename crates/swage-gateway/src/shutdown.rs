@@ -29,7 +29,7 @@ pub(crate) const TURN_SHUTDOWN_REASON: &str = "The gateway shut down while the t
 pub(crate) const TURN_RECOVERY_REASON: &str = "The gateway stopped while the turn was running, and the turn was interrupted when it started again.";
 
 pub(crate) const SCHEDULE_INTERRUPTION_REASON: &str =
-    "gateway stopped while schedule run was running";
+    "Swage stopped while this run was going, so it did not finish. It is not run again by itself.";
 
 /// Install the process signal handlers before reading the store.
 pub(crate) fn watch_startup_signals(
