@@ -141,7 +141,7 @@ async fn reach_site(
     mask_record_text(&mut reported_host, &secrets);
     mask_record_text(&mut reported_url, &secrets);
     let site = |host: &str| Resource::here(ResourceItem::Site { host: host.into() });
-    let call = recorded_call(tool_name, ctx);
+    let call = RecordedCall::new(tool_name, ctx);
     let account = access.now().await;
     let standing = account.standing(&site(&host));
     let reported = site(&reported_host);
@@ -205,15 +205,6 @@ fn turn_access(ctx: &dyn ToolContext) -> Option<(Arc<TurnAccess>, TurnCallPolicy
     Some((gateway.access.clone()?, gateway.call_policy()?))
 }
 
-fn recorded_call(tool: &str, ctx: &dyn ToolContext) -> RecordedCall {
-    RecordedCall {
-        tool: tool.to_owned(),
-        session_id: ctx.session_id().to_owned(),
-        turn_id: ctx.turn_id(),
-        call_id: ctx.call_id().map(str::to_owned),
-    }
-}
-
 /// Put `question` about a site to the person, and keep what they said: the
 /// record of it, and the site for the rest of the turn where they allowed it.
 async fn ask_for_site(
@@ -258,7 +249,7 @@ pub(crate) async fn decide_site(
         SiteReach::Ask(question) => {
             let (access, _) = turn_access(ctx).expect("a question is a turn's");
             let person = ctx.questions().expect("somebody to ask");
-            ask_for_site(*question, person, access, recorded_call(tool_name, ctx))
+            ask_for_site(*question, person, access, RecordedCall::new(tool_name, ctx))
                 .await
                 .map_err(|error| ToolError::ExecutionFailed {
                     name: tool_name.into(),
@@ -333,7 +324,7 @@ async fn with_site_decisions<T>(
                 *question,
                 person,
                 Arc::clone(&access),
-                recorded_call(tool_name, ctx),
+                RecordedCall::new(tool_name, ctx),
             );
             let answering = tokio::spawn(async move {
                 match asked.await {
@@ -1326,10 +1317,9 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .filter(|event| event.event_kind == "resource_decided")
+            .filter(|event| event.metadata["decision"] == "had")
             .collect::<Vec<_>>();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].metadata["resource"], "site:news.example");
-        assert_eq!(recorded[0].metadata["decision"], "had");
     }
 }

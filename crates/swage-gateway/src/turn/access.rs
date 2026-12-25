@@ -102,12 +102,7 @@ pub(crate) struct NamingCall<'a> {
 impl NamingCall<'_> {
     /// Whose record a decision about this call belongs to.
     pub(crate) fn recorded(&self) -> RecordedCall {
-        RecordedCall {
-            tool: self.tool.name().to_owned(),
-            session_id: self.ctx.session_id().to_owned(),
-            turn_id: self.ctx.turn_id(),
-            call_id: self.ctx.call_id().map(str::to_owned),
-        }
+        RecordedCall::new(self.tool.name(), self.ctx)
     }
 }
 
@@ -117,8 +112,31 @@ impl NamingCall<'_> {
 pub(crate) struct RecordedCall {
     pub(crate) tool: String,
     pub(crate) session_id: String,
-    pub(crate) turn_id: Option<Uuid>,
+    pub(crate) owner: QuestionOwner,
     pub(crate) call_id: Option<String>,
+}
+
+impl RecordedCall {
+    pub(crate) fn new(tool: &str, ctx: &dyn ToolContext) -> Self {
+        use crate::tool_executor::{GatewayToolContext, ToolInvocation};
+        let host = ctx.as_any().downcast_ref::<GatewayToolContext>();
+        let owner = match host.and_then(GatewayToolContext::invocation) {
+            Some(ToolInvocation::ReplyAction(action)) => {
+                QuestionOwner::ReplyAction(action.reference)
+            }
+            Some(ToolInvocation::Turn(id)) => QuestionOwner::Turn(*id),
+            None => match ctx.turn_id() {
+                Some(id) => QuestionOwner::Turn(id),
+                None => QuestionOwner::Session(ctx.session_id().parse().unwrap_or_default()),
+            },
+        };
+        Self {
+            tool: tool.to_owned(),
+            session_id: ctx.session_id().to_owned(),
+            owner,
+            call_id: ctx.call_id().map(str::to_owned),
+        }
+    }
 }
 
 impl TurnAccess {
@@ -259,9 +277,18 @@ impl TurnAccess {
                 let lacks = vec![lacked(&resource, standing, because)];
                 return Err(refused(call, lacks, &access));
             }
-            // Leaving the sandbox is for the call that asked: the next one
-            // that names it is decided afresh.
-            if resource.item != ResourceItem::Unconfined {
+            // Leaving the sandbox is for the call that asked, and so is one
+            // yes to a tool the person asked to be asked about: the next call
+            // is decided afresh.
+            let for_the_call = match &resource.item {
+                ResourceItem::Unconfined => true,
+                ResourceItem::Tool { .. } => {
+                    decision == Decision::Allowed(AnswerScope::Once)
+                        && access.asks.iter().any(|listed| listed.covers(&resource))
+                }
+                _ => false,
+            };
+            if !for_the_call {
                 self.keep(resource);
             }
         }
@@ -602,12 +629,7 @@ impl TurnAccess {
             .subject
             .resource()
             .unwrap_or_else(|| tool_named(&tool));
-        let call = RecordedCall {
-            tool: tool.clone(),
-            session_id: ctx.session_id().to_owned(),
-            turn_id: ctx.turn_id(),
-            call_id: ctx.call_id().map(str::to_owned),
-        };
+        let call = RecordedCall::new(&tool, ctx);
         let standing = Standing::MustAsk;
         self.record(&resource, standing, &Decision::Asked, &call)
             .await?;
@@ -647,16 +669,12 @@ impl TurnAccess {
         decision: &Decision,
         call: &RecordedCall,
     ) -> Result<(), ToolError> {
-        let session_id = call.session_id.parse::<Uuid>().ok();
         self.state
             .storage
             .create_audit_event(
                 ResourceDecision {
-                    session_id,
-                    owner: match call.turn_id {
-                        Some(turn_id) => QuestionOwner::Turn(turn_id),
-                        None => QuestionOwner::Session(session_id.unwrap_or_default()),
-                    },
+                    session_id: call.session_id.parse().ok(),
+                    owner: call.owner,
                     tool: &call.tool,
                     call_id: call.call_id.as_deref(),
                     resource,

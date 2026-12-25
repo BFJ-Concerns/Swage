@@ -2327,7 +2327,10 @@ on the Light work model chosen in **Settings → Providers**.
 
 **External** — `url_fetch` and `web_search`. Set `page` to ask the search
 service for a later page. `max_results` limits the number shown from that
-page and defaults to ten.
+page and defaults to ten. `url_fetch` opens a page on this machine or a private
+network where the conversation may have that site (see
+[When an agent lacks something](agents-and-permissions.md#when-an-agent-lacks-something)),
+and never Swage's own address.
 
 **Documentation** — `docs_read` lists or reads the gateway's hosted
 documentation (see [Hosted documentation](#hosted-documentation)).
@@ -2341,6 +2344,11 @@ or set `shell_timeout_secs` under `[tools]` in a topic's or an agent's
 `config.toml` to change it there. An agent can
 shorten or extend one command by passing `timeout_secs` in whole seconds
 from 1 to 3,600.
+
+A command that needs something outside the conversation's own, such as another
+folder to write in, names it, as Python programs and the tools that write files
+do: see
+[When an agent lacks something](agents-and-permissions.md#when-an-agent-lacks-something).
 
 Open a failed call to see how the command ended and what it printed.
 At the deadline Swage stops the command’s process group and keeps the

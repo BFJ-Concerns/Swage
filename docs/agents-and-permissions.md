@@ -921,7 +921,7 @@ This is the short list. Each waits for your yes, except under **No limits**:
 - the private places listed under [Bubblewrap](#bubblewrap), and Swage's own
   data;
 - the sockets of Docker, Podman, containerd and CRI-O, which act as root;
-- a tool on your `require_approval` list;
+- each call of a tool on your `require_approval` list;
 - running without the sandbox.
 
 Where nobody is there to answer, such as in a schedule's run, the agent is

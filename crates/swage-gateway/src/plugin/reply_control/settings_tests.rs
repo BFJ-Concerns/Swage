@@ -84,18 +84,20 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
     let context = MockToolContext::new(&session.agent_id, session.id.to_string());
     let denied = build(vec![], scope.config.permission_preset).await;
     assert!(!denied.dispatcher.offered_tools().contains(PLUGIN_SETTINGS));
-    assert!(matches!(
-        denied
-            .dispatcher
-            .dispatch(
-                PLUGIN_SETTINGS,
-                json!({"action": "list"}),
-                &context,
-                &session.agent_id
-            )
-            .await,
-        Err(swage_core::ToolError::PermissionDenied { .. }),
-    ));
+    let refused = denied
+        .dispatcher
+        .dispatch(
+            PLUGIN_SETTINGS,
+            json!({"action": "list"}),
+            &context,
+            &session.agent_id,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("tool:plugin_settings"),
+        "{refused}"
+    );
     let granted = build(vec![PLUGIN_SETTINGS.into()], scope.config.permission_preset).await;
     let definition = granted
         .dispatcher

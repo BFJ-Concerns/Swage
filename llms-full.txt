@@ -4797,7 +4797,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `url_fetch` | Fetch content from a URL. |
+| `url_fetch` | Fetch content from a URL. One on this machine or a private network names its `site:`, which the run has, takes or is refused (`Destination` in `tool/url_fetch.rs`). |
 | `web_search` | Search through the configured provider. `page` counts from 1 and `max_results` defaults to ten per page. |
 
 ### Documentation
@@ -4903,13 +4903,13 @@ defined once as `swage_protocol::plugin::ReturnedImage` and published in
 ### Shell commands
 
 `shell` takes `command`, an optional `timeout_secs` (1–3,600 whole
-seconds), and an optional `needs`, the names of folders outside the turn's
-own that the command writes to ([what a run may
+seconds), and an optional `needs`, the names of what the command needs that is
+not the turn's own ([what a run may
 use](agents-and-permissions.md#what-a-run-may-use)). `timeout_secs` overrides
 `[tools].shell_timeout_secs` (default 300) for one call, and is
 `tools.shell_timeout_secs` in Settings → Tools and `change_settings`. A
-command stopped at a folder it did not name carries `refused` in its
-result. Python exposes `swage.shell(command, timeout_secs=None)`.
+command stopped at a folder, a local service or a site it did not name carries
+`refused` in its result. Python exposes `swage.shell(command, timeout_secs=None)`.
 Each call runs a fresh non-interactive `sh -c` in the working directory.
 
 `output` holds stdout followed by labelled stderr. On failure, check

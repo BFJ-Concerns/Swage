@@ -2570,13 +2570,8 @@ mod tests {
                 "gateway",
             )
             .await;
-        assert!(matches!(
-            denied_write,
-            Err(swage_core::ToolError::PermissionDenied {
-                reason: swage_core::PermissionDeniedReason::ExplicitlyDenied,
-                ..
-            })
-        ));
+        let denied_write = denied_write.unwrap_err().to_string();
+        assert!(denied_write.contains("tool:file_write"), "{denied_write}");
         assert!(
             reached_topic
                 && !offered.contains("python_execute")
@@ -2852,9 +2847,9 @@ mod tests {
                 &swage_config::model::PythonExecuteToolConfig::default(),
             )
             .unwrap();
-            // Outside the workspace and outside /tmp, which the policy
-            // always leaves writable.
-            let outside = tempfile::tempdir_in(deps).unwrap();
+            // Outside the workspace, /tmp and the person's caches, which the
+            // policy always leaves writable; the build may be in a cache.
+            let outside = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
             let output = std::process::Command::new(&binary)
                 .args(["--exact", name, "--nocapture"])
                 .env("SWAGE_DEGRADED_PYTHON_CHILD", "1")

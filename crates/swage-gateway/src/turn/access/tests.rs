@@ -98,12 +98,11 @@ async fn turn_with(
         eprintln!("not run: this machine has no sandbox: {problem}");
         return None;
     }
-    // Beside the test's own binary, so that no policy opens it as the
-    // person's temporary directory or a shared cache.
-    let beside = std::env::current_exe().unwrap();
+    // The second is where no policy opens it as the person's temporary
+    // directory or a shared cache, which the build may be in.
     let directories = [
         tempfile::tempdir().unwrap(),
-        tempfile::tempdir_in(beside.parent().unwrap()).unwrap(),
+        tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap(),
     ];
     let data_root = directories[0].path().join("swage-home");
     let own = directories[0].path().join("own");
@@ -141,11 +140,12 @@ async fn turn_with(
     if let Some(port) = port {
         state.serve_on_port(port);
     }
-    let agent_config = AgentConfig::new("gateway").with_tool_root(
+    let mut agent_config = AgentConfig::new("gateway").with_tool_root(
         &own,
         vec![own.clone()],
         ToolRootSource::ManagedScratch,
     );
+    agent_config.approval_prompts_enabled = answer.is_some();
     let turn_id = Uuid::new_v4();
     let build = build_gateway_dispatcher(
         &state,
@@ -238,6 +238,7 @@ impl Turn {
         let events = self.state.storage.list_audit_events().await.unwrap();
         events
             .into_iter()
+            .rev()
             .filter(|event| event.event_kind == "resource_decided")
             .map(|event| {
                 assert_eq!(event.entity_id, self.turn_id.to_string());
@@ -618,39 +619,41 @@ async fn a_run_has_a_tool_by_calling_it_and_is_offered_it_from_then_on() {
     turn.end().await;
 }
 
-/// A tool the run was not given, which the person asked to be asked about:
-/// the review of the call is the one question, and until it is answered with
-/// a yes the run has nothing. With nobody to put it to, the call is refused.
+/// A tool the run was not given and the person asked to be asked about is
+/// asked about at each call, whichever way the run has what it lacks. With
+/// nobody to ask, the call is refused.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tool_that_waits_for_a_yes_is_not_had_by_calling_it() {
+async fn a_tool_that_waits_for_a_yes_is_asked_about_at_each_call() {
     let narrow = |config: &mut swage_config::ResolvedConfig| {
         let permissions = &mut config.runtime.tools.permissions;
         permissions.allow = vec!["shell".into()];
         permissions.require_approval = vec![serde_json::from_value(json!("file_write")).unwrap()];
     };
     let once: fn() -> _ = || Ok(AnswerScope::Once);
+    let no: fn() -> _ = || Err(QuestionError::Rejected);
     for preset in [
         PermissionPreset::TakesWhatItNeeds,
         PermissionPreset::Workspace,
     ] {
-        let Some(attended) = turn_with(preset, Some(once), None, narrow).await else {
+        let write = |turn: &Turn| json!({ "path": turn.own.join("a"), "content": "a" });
+        let Some(allowed) = turn_with(preset, Some(once), None, narrow).await else {
             return;
         };
-        let write = json!({ "path": attended.own.join("a"), "content": "a" });
-        let paused = attended.call("file_write", write).await.unwrap_err();
-        assert!(
-            matches!(paused, ToolError::RequiresApproval { .. }),
-            "{paused}"
-        );
-        assert!(!attended.dispatcher.offered_tools().contains("file_write"));
-        attended.end().await;
+        for _ in 0..2 {
+            allowed.call("file_write", write(&allowed)).await.unwrap();
+        }
+        let person = allowed.ctx.person.as_ref().unwrap();
+        assert_eq!(person.asked.lock().unwrap().len(), 2);
+        allowed.end().await;
 
-        let alone = turn_with(preset, None, None, narrow).await.unwrap();
-        let write = json!({ "path": alone.own.join("a"), "content": "a" });
-        let refusal = Turn::refusal(alone.call("file_write", write).await.unwrap_err());
-        assert_eq!(refusal["lacks"][0]["because"], "nobody_to_ask", "{refusal}");
-        assert!(!alone.own.join("a").exists());
-        alone.end().await;
+        for (answer, because) in [(Some(no), "declined"), (None, "nobody_to_ask")] {
+            let refused = turn_with(preset, answer, None, narrow).await.unwrap();
+            let error = refused.call("file_write", write(&refused)).await;
+            let refusal = Turn::refusal(error.unwrap_err());
+            assert_eq!(refusal["lacks"][0]["because"], because, "{refusal}");
+            assert!(!refused.own.join("a").exists());
+            refused.end().await;
+        }
     }
 }
 

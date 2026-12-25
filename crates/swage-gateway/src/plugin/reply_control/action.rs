@@ -889,6 +889,7 @@ impl AskQuestion for ReplyActionQuestions {
                 | QuestionSubject::Location { .. }
                 | QuestionSubject::Site { .. }
                 | QuestionSubject::Secret { .. }
+                | QuestionSubject::Resource { .. }
         ) {
             return Err(QuestionError::UnsupportedSubject);
         }
