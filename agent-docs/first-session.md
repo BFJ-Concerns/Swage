@@ -94,6 +94,12 @@ inside a removed folder is unlinked and never followed. The folder a
 session's helpers work in is named for the delegating turn, is not the
 session's own, and stays. A topic's own directory `topics/<slug>` stays too.
 
+Each deleted session is announced with `session_updated` once its row is
+gone, for a topic's deletion as for a session's own. A page open on one reads
+it again on that signal, is answered 404 and leaves it
+(`open-conversation-updates.ts`); `settings_changed` from a topic's deletion
+moves a session not yet started in that topic to the general scope.
+
 Whether an attached folder is at its path is looked at as each turn begins
 (`turn/workspace.rs`, `load_workspace_attachment_access`); the attachment's
 stored `is_missing` is what the workspaces route last recorded and decides

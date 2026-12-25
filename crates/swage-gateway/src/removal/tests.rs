@@ -574,6 +574,33 @@ async fn deleting_a_topic_removes_its_conversations_folders_and_keeps_an_attache
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_topic_tells_every_page_open_on_one_of_its_conversations() {
+    use swage_protocol::client::websocket::ServerEvent;
+
+    let (state, storage, topic_id) = quiet().await;
+    let first = open(&storage, topic_id).await;
+    let second = open(&storage, topic_id).await;
+    let elsewhere = open(&storage, storage.general_scope().await.unwrap().id).await;
+    let mut signals = state.broadcast.subscribe();
+
+    remove_topic(&state, topic_id, &RouteCaller::PERSON)
+        .await
+        .unwrap();
+
+    // Nothing ran in either, so nothing but their deletion is announced: a
+    // page open on one reads it again on this and finds it gone.
+    let told: HashSet<Uuid> = std::iter::from_fn(|| signals.try_recv().ok())
+        .filter_map(|event| match event {
+            ServerEvent::SessionUpdated { session_id } => Some(session_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told, HashSet::from([first, second]));
+    assert!(storage.get_session(first).await.unwrap().is_none());
+    assert!(storage.get_session(elsewhere).await.unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_schedules_run_says_that_its_conversation_was_deleted() {
     use swage_storage::{NewScheduleRun, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleStore};
 

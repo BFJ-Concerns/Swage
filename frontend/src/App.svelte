@@ -697,7 +697,12 @@
       refreshModelCatalogue().catch((error) => {
         console.error("Failed to refresh model settings after saving:", error);
       }),
-      topicStore.loadTopics().catch((error) => {
+      topicStore.loadTopics().then(() => {
+        // A topic deleted somewhere else may be the scope of a session not
+        // yet started here. A session open in it is told of by its own
+        // signal, and takes the scope with it as it leaves.
+        if (!conversationStore.activeConversation) return leaveDeletedScope(false);
+      }, (error) => {
         console.error("Failed to refresh topics after saving:", error);
       }),
       refreshScopeModels(),

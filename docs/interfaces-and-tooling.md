@@ -2321,8 +2321,9 @@ run `V8_FROM_SOURCE=1 cargo build --locked --bin swage`. This asks the
 Going Back or Forward to the conversation that is already open keeps it as it
 is, even through a brief network failure. A link to a conversation that has
 been deleted opens a new session with a notice. A page left open on a
-conversation that is then deleted, from another tab or by an agent, does the
-same, and says that it was deleted. A schedule's run whose session has been
+conversation that is then deleted, by itself or with its topic, from another
+tab or by an agent, does the same, and says that it was deleted. A session
+not yet started in a topic that is deleted starts in no topic. A schedule's run whose session has been
 deleted says so in place of the link to it.
 
 ## Hosted documentation

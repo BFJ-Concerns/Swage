@@ -3462,6 +3462,70 @@ describe("App", () => {
     });
   });
 
+  it("shows that a session was deleted when its topic was deleted elsewhere, and starts the next one in no topic", async () => {
+    await withSignals(async (signal) => {
+      await openWithReplyRunning();
+
+      // The topic went with every session in it: the gateway says so of
+      // each session, and of the topics.
+      deleteAtGateway();
+      vi.mocked(topicsApi.listTopics).mockResolvedValue([]);
+      signal({ type: "session_updated", session_id: reconnectId });
+      signal({ type: "settings_changed" });
+
+      await waitForText(DELETED_ELSEWHERE);
+      expectNothingOfTheDeletedSession();
+      await vi.waitFor(() => expect(draftTopicSelect()?.value).toBe(""));
+      expect(Array.from(draftTopicSelect()!.options, (option) => option.value)).not.toContain("proj-default");
+    });
+  });
+
+  it("moves a session not yet started out of a topic deleted elsewhere", async () => {
+    await withSignals(async (signal) => {
+      vi.mocked(topicsApi.listTopics).mockResolvedValue([makeTopic()]);
+      component = mount(App, { target: document.body });
+      await vi.waitFor(() => expect(draftTopicSelect()).not.toBeNull());
+      await chooseDraftTopic("proj-default");
+      expect(draftTopicSelect()?.value).toBe("proj-default");
+
+      // The gateway has nothing to say of a topic that is gone.
+      const readAgents = vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions);
+      const agentsOf = readAgents.getMockImplementation();
+      readAgents.mockImplementation(async (topicId) => {
+        if (topicId === "proj-default") throw goneFromGateway();
+        return agentsOf ? agentsOf(topicId) : [];
+      });
+      vi.mocked(topicsApi.listTopics).mockResolvedValue([]);
+      signal({ type: "settings_changed" });
+
+      await vi.waitFor(() => expect(draftTopicSelect()?.value).toBe(""));
+      expect(Array.from(draftTopicSelect()!.options, (option) => option.value)).not.toContain("proj-default");
+      // The session to start is in the general scope, with that scope's
+      // models, and not left asking for a deleted topic's.
+      await vi.waitFor(() => expect(readAgents.mock.lastCall).toEqual([null]));
+      await settleUi();
+      expect(document.body.textContent).not.toContain("Could not load the conversation's models");
+      // Nothing was open, so nothing is said to have been deleted.
+      expect(document.body.textContent).not.toContain(DELETED_ELSEWHERE);
+      expect(document.body.textContent).not.toContain("no longer exists");
+
+      // The first message starts its session in no topic, not in one that
+      // has gone.
+      vi.mocked(conversationsApi.createConversation).mockResolvedValue({
+        id: "conv-after", agent_id: "gateway", topic_id: null,
+        created_at: "2026-04-07T13:00:00Z", last_activity: "2026-04-07T13:00:00Z",
+      } as ConversationResponse);
+      const textarea = document.querySelector<HTMLTextAreaElement>("textarea")!;
+      flushSync(() => {
+        textarea.value = "Start here";
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
+      await vi.waitFor(() => expect(conversationsApi.createConversation).toHaveBeenCalled());
+      expect(conversationsApi.createConversation).toHaveBeenCalledExactlyOnceWith(null, null, null, null);
+    });
+  });
+
   it("shows the same after a gap in the gateway's signals", async () => {
     await withSignals(async (signal) => {
       await openWithReplyRunning();

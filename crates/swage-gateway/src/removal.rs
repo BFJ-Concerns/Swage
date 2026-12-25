@@ -218,6 +218,9 @@ pub(crate) async fn remove_topic(
         tokio::time::sleep(RUNS_END_POLL).await;
     };
     for session_id in &sessions {
+        // A page open on a conversation reads it again on this, as it does
+        // for one deleted by itself, and finds it gone.
+        crate::service::announce_session_updated(&state.broadcast, *session_id);
         if stop_work(state, *session_id).await {
             conversations_stopped.insert(*session_id);
         }
