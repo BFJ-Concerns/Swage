@@ -1691,8 +1691,14 @@ Swage does not record or log your typing. The audit trail records that you
 took a page and handed it back, with the website's address and nothing else
 of the page. Once you hand a page back, though, what its agent reads there is
 kept with the session, as with any page it reads: a name or an email address
-still showing is part of that, and a password or a code is masked in it too.
-Handing a page back also lets that session's agent read the website it is on.
+still showing is part of that, and what is masked from the agent is masked in
+it too.
+
+Handing a page back also lets that session's agent open the website it is on
+without asking you, whatever the session's permissions, and no other website.
+A website on the gateway's own network is the exception: the agent is refused
+it, handed back or not, unless you have listed it among the browser's allowed
+hosts (`allow_hosts` under `[tools.browser]`).
 
 A page you leave open closes after thirty minutes without your looking at it.
 Its agent is not given it, and is told that the step was not taken. If you

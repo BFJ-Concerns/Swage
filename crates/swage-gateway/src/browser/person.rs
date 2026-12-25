@@ -33,8 +33,8 @@ pub(crate) use page::{ClosedPage, PersonPage};
 
 use super::session_pages::PageUse;
 use super::{
-    BrowserHost, BrowserProcess, BrowserTurn, INSTALL_SCOPE, PageSession, SiteAuthority,
-    current_url, destination_of,
+    BrowserHost, BrowserProcess, BrowserTurn, INSTALL_SCOPE, PageSession, current_url,
+    destination_of,
 };
 use crate::tool::browser::hand_over_definition;
 
@@ -208,17 +208,8 @@ impl BrowserHost {
             .await
             .remove(&id)
             .ok_or(PersonPageError::Closed)?;
-        let closed = page.close(finished, KEPT_FOR_AGENT).await;
-        if let (Some(session_id), Some(host)) = (closed.session_id, &closed.handed_back)
-            && let Some(SiteAuthority::Decided { hosts, .. }) = self
-                .sites
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_mut(&session_id.to_string())
-        {
-            hosts.insert(host.clone());
-        }
-        Ok(closed)
+        let given = |session_id: Uuid, host| self.give_site(&session_id.to_string(), host);
+        Ok(page.close(finished, KEPT_FOR_AGENT, given).await)
     }
 
     /// Close the pages the person left open and has not looked at for
@@ -319,9 +310,9 @@ pub(crate) async fn record_taken(storage: &dyn Storage, page: &PersonPage) {
 pub(crate) async fn record_closed(storage: &dyn Storage, page: &ClosedPage) {
     let place = place(page.site.as_deref());
     let summary = match (&page.handed_back, page.finished) {
-        (Some(_), _) => format!("the person handed {place} back"),
-        (None, true) => format!("the person finished with {place}, which closed"),
-        (None, false) => format!("{place} closed without the person finishing with it"),
+        (true, _) => format!("the person handed {place} back"),
+        (false, true) => format!("the person finished with {place}, which closed"),
+        (false, false) => format!("{place} closed without the person finishing with it"),
     };
     record(
         storage,
@@ -332,7 +323,7 @@ pub(crate) async fn record_closed(storage: &dyn Storage, page: &ClosedPage) {
         json!({
             "site": page.site,
             "finished": page.finished,
-            "handed_back": page.handed_back.is_some(),
+            "handed_back": page.handed_back,
             "open_seconds": page.open_for.as_secs(),
         }),
     )

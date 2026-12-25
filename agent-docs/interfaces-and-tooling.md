@@ -2951,7 +2951,11 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   `reference`. A window the page opens is shown in its place, and a JavaScript
   dialog is passed on to be answered.
 - The person may open any `http` or `https` address except the gateway's own.
-  Handing a page back adds its host to the session's decided sites.
+  Handing a page back gives its host to the session (`BrowserHost::give_site`):
+  every later call of that session's opens it unasked, on every preset and
+  after a change of preset, until the gateway restarts or an answer about the
+  host is forgotten. The address checks still apply, so a private address is
+  refused unless `allow_hosts` names it.
 - Closing with `finished` hands a session's page back and allows the waiting
   `sign_in` question. Closing without it closes the page and refuses the
   question. A page not viewed for 30 minutes is closed without finishing.

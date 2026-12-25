@@ -151,8 +151,8 @@ pub(crate) struct ClosedPage {
     pub(crate) site: Option<String>,
     pub(crate) finished: bool,
     pub(crate) open_for: Duration,
-    /// The host of the page the conversation's agent now has again.
-    pub(super) handed_back: Option<String>,
+    /// Whether the conversation's agent has the page again.
+    pub(super) handed_back: bool,
 }
 
 impl PersonPage {
@@ -827,7 +827,14 @@ impl PersonPage {
     /// End the person's use of the page. One they finished with goes back to
     /// the conversation it came from, without the passwords and codes they
     /// typed; any other closes.
-    pub(super) async fn close(self: &Arc<Self>, finished: bool, idle: Duration) -> ClosedPage {
+    /// `give` is told the host a page goes back on, before any call of the
+    /// agent's can reach it.
+    pub(super) async fn close(
+        self: &Arc<Self>,
+        finished: bool,
+        idle: Duration,
+        give: impl FnOnce(Uuid, String),
+    ) -> ClosedPage {
         self.closed.cancel();
         let _acting = self.acting.lock().await;
         self.answer_dialog(&self.page, false, None).await;
@@ -857,13 +864,19 @@ impl PersonPage {
             }
             _ => None,
         };
-        let (session, host) = match handed_back {
-            Some((session, host)) => (Some(session), host),
+        let session = match handed_back {
+            Some((session, host)) => {
+                if let (Some(session_id), Some(host)) = (self.session_id, host) {
+                    give(session_id, host);
+                }
+                Some(session)
+            }
             None => {
                 self.close_target(&self.page).await;
-                (None, None)
+                None
             }
         };
+        let handed_back = session.is_some();
         self.slot.return_from_person(session, idle).await;
         let site = self.now().site.clone();
         ClosedPage {
@@ -872,7 +885,7 @@ impl PersonPage {
             site,
             finished,
             open_for: self.opened.elapsed(),
-            handed_back: host,
+            handed_back,
         }
     }
 

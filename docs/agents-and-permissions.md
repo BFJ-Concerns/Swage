@@ -652,7 +652,9 @@ reviewed and confined.
   asks before each call that can change something.
 - **Read-only** refuses every call that would change something — file edits,
   commands, browser actions — and any location outside the workspace or new
-  site. Calls that only read, browsing allowed sites included, still run.
+  site, except a site whose page
+  [you handed back yourself](interfaces-and-tooling.md#using-a-website-yourself).
+  Calls that only read, browsing allowed sites included, still run.
 - **Unrestricted** asks for no permission and runs commands without the sandbox. A
   location or site it reaches without asking is still recorded in the audit
   trail.

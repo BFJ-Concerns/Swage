@@ -695,6 +695,9 @@ pub struct BrowserHost {
     own_port: OwnPort,
     /// The pages the person is using themselves.
     with_person: Mutex<person::PersonPages>,
+    /// The hosts whose pages the person handed to each session's agent. No
+    /// preset decided them, so a change of preset leaves them.
+    given_sites: std::sync::Mutex<HashMap<String, HashSet<String>>>,
 }
 
 /// Process selection and page reservation change together under this lock.
@@ -799,6 +802,7 @@ impl BrowserHost {
     pub async fn shutdown(&self) {
         let mut state = self.lifecycle.lock().await;
         state.sessions = SessionPages::default();
+            given_sites: std::sync::Mutex::default(),
         state
             .processes
             .stop_all(PluginProcessStopReason::GatewayStopping)
@@ -887,7 +891,8 @@ impl BrowserHost {
     /// neither configured nor decided waits, unsent, for the answer. Hosts
     /// decided before are kept only for a hold that is not `fresh` and runs
     /// under the same call `policy` that decided them, so a changed preset
-    /// or attendance decides every site again.
+    /// or attendance decides every site again. A host the person handed a page
+    /// back on ([`Self::give_site`]) is decided under every hold.
     pub fn hold_sites(
         &self,
         session_id: &str,
@@ -896,7 +901,7 @@ impl BrowserHost {
         policy: TurnCallPolicy,
     ) -> SiteHold {
         let mut authorities = self.sites.lock().unwrap_or_else(|e| e.into_inner());
-        let (hosts, set_aside) = match authorities.remove(session_id) {
+        let (mut hosts, mut set_aside) = match authorities.remove(session_id) {
             Some(SiteAuthority::Decided {
                 hosts,
                 policy: decided_under,
@@ -916,6 +921,15 @@ impl BrowserHost {
                 hosts,
                 generation: Arc::new(()),
                 policy,
+        if let Some(given) = self
+            .given_sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+        {
+            set_aside.retain(|host| !given.contains(host));
+            hosts.extend(given.iter().cloned());
+        }
                 asker: Some(asker.clone()),
             },
         );
@@ -951,8 +965,30 @@ impl BrowserHost {
         for (session, authority) in authorities.iter_mut() {
             if session_id.is_none_or(|id| session == id)
                 && let SiteAuthority::Decided {
+    /// The person handed `session_id`'s agent a page on `host`, so it may open
+    /// that host, whatever its preset would decide, until the person forgets
+    /// their answer about it. The address checks still apply.
+    fn give_site(&self, session_id: &str, host: String) {
+        self.given_sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(session_id.to_owned())
+            .or_default()
+            .insert(host);
+    }
+
                     hosts, generation, ..
                 } = authority
+        for (session, given) in self
+            .given_sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+        {
+            if session_id.is_none_or(|id| session == id) {
+                given.remove(host);
+            }
+        }
             {
                 hosts.remove(host);
                 *generation = Arc::new(());
@@ -4031,6 +4067,75 @@ pub(crate) mod tests {
             assert_eq!(gate.stopped.len(), 1, "a retried refusal is kept once");
             for host in 0..50 {
                 gate.record_refusal(refused(&format!("site{host}.example"), None));
+        /// The person handed the agent a page on the site, which no preset
+        /// decided and none takes away. Other sites are decided as before.
+        #[tokio::test]
+        async fn a_site_handed_back_opens_unasked_whatever_the_preset() {
+            let root = tempfile::tempdir().unwrap();
+            let browser = host(root.path());
+            let host = host_of(PAGE).unwrap();
+            let refuses = || Err("refused".to_owned());
+            let read_only = policy(PermissionPreset::ReadOnly, TurnAttendance::Unattended);
+            let workspace = policy(PermissionPreset::Workspace, TurnAttendance::Attended);
+
+            assert_eq!(
+                hop(&browser, "page", read_only, refuses()).await,
+                (false, 1)
+            );
+            browser.give_site("page", host.clone());
+            for policy in [read_only, workspace, read_only] {
+                assert_eq!(hop(&browser, "page", policy, refuses()).await, (true, 0));
+                browser.forget_sites("page");
+            }
+            let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let mut hold = browser.hold_sites("page", asker, true, workspace);
+            hold.keep(&host);
+            hold.left_kept(Some("elsewhere.example"));
+            let decider = |session: &str| Hop {
+                gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
+                session_id: session.into(),
+                authorities: Arc::clone(&browser.sites),
+                registered_secrets: browser.registered_secrets.clone(),
+                own_port: browser.own_port.clone(),
+            };
+            assert!(decider("page").decide(PAGE).await.is_none());
+            assert!(requests.try_recv().is_err(), "nobody is asked");
+            drop(hold);
+
+            assert_eq!(
+                hop(&browser, "another", workspace, refuses()).await,
+                (false, 1),
+                "another session's agent was given nothing"
+            );
+            browser.give_site("elsewhere", "example.org".into());
+            assert_eq!(
+                hop(&browser, "elsewhere", workspace, refuses()).await,
+                (false, 1),
+                "one website was given, and no other"
+            );
+            browser.give_site("page", "192.168.1.1".into());
+            let (asker, _requests) = tokio::sync::mpsc::unbounded_channel();
+            let _hold = browser.hold_sites("page", asker, false, workspace);
+            let refused = decider("page").decide("http://192.168.1.1/").await;
+            assert!(
+                matches!(
+                    refused,
+                    Some(StoppedNavigation {
+                        refusal: SiteRefusal::Rejected(_),
+                        ..
+                    })
+                ),
+                "an address on the gateway's own network needs allow_hosts"
+            );
+            drop(_hold);
+
+            browser.forget_site(&host, Some("page"));
+            assert_eq!(
+                hop(&browser, "page", workspace, refuses()).await,
+                (false, 1)
+            );
+        }
+
             }
             assert_eq!(gate.stopped.len(), super::super::UNTOLD_REFUSALS);
 
