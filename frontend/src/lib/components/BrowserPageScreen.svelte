@@ -258,8 +258,13 @@
     font-size: var(--font-body-sm);
   }
 
-  /* A finger has no Enter to press: it taps the page, and types below. */
+  /* A finger has no Enter to press: it taps the page, and types below, in a
+     field that shows without scrolling to it. */
   @media (hover: none) {
+    .frame {
+      height: 45vh;
+    }
+
     .keys {
       display: none;
     }

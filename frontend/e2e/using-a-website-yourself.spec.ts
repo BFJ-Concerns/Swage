@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { expect, test, type Page } from "@playwright/test";
@@ -24,10 +25,12 @@ class SignInSite {
       for await (const chunk of request) body += chunk;
       return new URLSearchParams(body);
     };
+    // A cookie is every port's of its host, so each website names its own.
+    const account = `account-${randomUUID()}`;
     const server = createServer(async (request, response) => {
-      const cookie = request.headers.cookie ?? "";
+      const cookie = (request.headers.cookie ?? "").split("; ").find((one) => one.startsWith(`${account}=`)) ?? "";
       const to = (path: string, set?: string) => {
-        response.writeHead(303, { location: path, ...(set ? { "set-cookie": `account=${set}; Path=/; HttpOnly` } : {}) });
+        response.writeHead(303, { location: path, ...(set ? { "set-cookie": `${account}=${set}; Path=/; HttpOnly` } : {}) });
         response.end();
       };
       if (request.method === "POST") {
@@ -92,7 +95,7 @@ test("signs in to a website from the keyboard alone, and finds it still signed i
 });
 
 test.describe("on a phone", () => {
-  test.use({ viewport: { width: 390, height: 800 }, hasTouch: true, isMobile: true });
+  test.use({ viewport: { width: 390, height: 800 }, deviceScaleFactor: 3, hasTouch: true, isMobile: true });
 
   test("signs in by touching the picture of the page", async ({ page }) => {
     await page.goto(`/browser?website=${encodeURIComponent(site.address)}`);

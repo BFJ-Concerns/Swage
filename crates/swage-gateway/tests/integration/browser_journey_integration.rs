@@ -2583,13 +2583,9 @@ async fn a_person_signs_in_for_an_agent_and_the_site_stays_signed_in() {
         "browser-channel-model",
         vec![navigate_round, hand_over_round, finish_round],
     );
-    let (router, addr, host) = start_browser_tool_server(
-        temp.path(),
-        provider,
-        browser.clone(),
-        Arc::clone(&storage),
-    )
-    .await;
+    let (router, addr, host) =
+        start_browser_tool_server(temp.path(), provider, browser.clone(), Arc::clone(&storage))
+            .await;
     let (_, body) = http(&router, "POST", "/api/conversations").await;
     let conversation = body["id"].as_str().expect("conversation id").to_owned();
     let (mut ws_write, mut ws_read) = connect_ws(addr, &conversation).await;
@@ -2805,6 +2801,77 @@ async fn a_person_signs_in_for_an_agent_and_the_site_stays_signed_in() {
         "the site forgot them:\n{}",
         later.output
     );
+    host.shutdown().await;
+}
+
+/// A page drawn again and again for a phone that looks on lays itself out in
+/// the room the phone gave it, and takes each touch where the picture shows
+/// it. The phone gives the size as the website opens, and each page is watched
+/// from its start, which is when the browser loses a drawing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_takes_each_touch_where_its_picture_shows_it() {
+    const TOUCHES: usize = 5;
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let site = SignInSite::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let (router, _addr, host) = start_browser_tool_server(
+        temp.path(),
+        ChannelProvider::new("browser-channel-model", vec![]),
+        browser_config(&binary, temp.path(), "127.0.0.1".into()),
+        Arc::new(SqliteStorage::in_memory().expect("storage")),
+    )
+    .await;
+    for _ in 0..6 {
+        let (status, opened) = send_json(
+            &router,
+            "/api/browser-pages",
+            json!({"address": site.url("/touch")}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        let page = opened["id"].as_str().expect("page id").to_owned();
+        let touched = format!("Touched {TOUCHES}");
+        let touching = async {
+            act(
+                &router,
+                &page,
+                json!([{"kind": "resize", "width": 390, "height": 600, "scale": 3.0}]),
+            )
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            for _ in 0..TOUCHES {
+                act(
+                    &router,
+                    &page,
+                    json!([
+                        {"kind": "pointer", "phase": "down", "x": 340.0, "y": 30.0},
+                        {"kind": "pointer", "phase": "up", "x": 340.0, "y": 30.0},
+                    ]),
+                )
+                .await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        let watching = view_until(&router, &page, |view| {
+            parts(view).any(|part| part["text"] == touched)
+        });
+        let (view, ()) = tokio::join!(watching, touching);
+        assert!(
+            parts(&view).any(|part| part["text"] == "390 wide"),
+            "{view}"
+        );
+        assert_eq!(view["picture"]["width"], 390, "{view}");
+        let (status, body) = send_json(
+            &router,
+            &format!("/api/browser-pages/{page}/close"),
+            json!({"finished": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
     host.shutdown().await;
 }
 
@@ -4004,7 +4071,10 @@ async fn send_json(router: &Router, uri: &str, body: Value) -> (StatusCode, Valu
     let bytes = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("response bytes");
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 /// Do `inputs` on a page the person has open.
@@ -4066,7 +4136,10 @@ const SITE_CODE: &str = "493817";
 
 fn assert_nothing_typed(surface: &str, text: &str) {
     for typed in [SITE_PASSWORD, SITE_CODE] {
-        assert!(!text.contains(typed), "{surface} holds what was typed:\n{text}");
+        assert!(
+            !text.contains(typed),
+            "{surface} holds what was typed:\n{text}"
+        );
     }
 }
 
@@ -4688,6 +4761,7 @@ impl SignInSite {
             .route("/code", get(code_page).post(code_step))
             .route("/elsewhere", get(elsewhere_page))
             .route("/window", get(window_page))
+            .route("/touch", get(touch_page))
             .route("/allow", get(|| async { sent_on(SIGNED_IN, "/allowed") }))
             .route("/allowed", get(allowed_page));
         let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -4831,6 +4905,23 @@ async fn allowed_page() -> Html<&'static str> {
         <script>
         opener.postMessage('signed in', location.origin);
         close();
+        </script>"#,
+    )
+}
+
+/// A button at the edge of whatever room the page has, counting its presses.
+async fn touch_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Touch</title>
+        <style>button { position: fixed; right: 20px; top: 10px; width: 60px; height: 40px }</style>
+        <p id="wide"></p><p id="touched"></p>
+        <button onclick="touched.textContent = 'Touched ' + ++presses">Press</button>
+        <script>
+        let presses = 0;
+        const say = () => { wide.textContent = innerWidth + " wide"; };
+        addEventListener("resize", say);
+        say();
         </script>"#,
     )
 }

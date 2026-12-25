@@ -55,6 +55,14 @@ const LOOK_AGAIN: Duration = Duration::from_millis(600);
 const CLOSE_WATCH: Duration = Duration::from_secs(3);
 /// How long a page has to draw itself, and to take one input.
 const ANSWER_WAIT: Duration = Duration::from_secs(5);
+/// How long each request for a picture has, within [`ANSWER_WAIT`]. The
+/// browser never answers one that a page left for another address part-way
+/// through, and answers the next as usual.
+const DRAW_WAITS: [Duration; 3] = [
+    Duration::from_millis(600),
+    Duration::from_millis(1500),
+    Duration::from_millis(2500),
+];
 /// The size the browser gives every page an agent uses, which it has again
 /// when it is handed back.
 const AGENTS_SIZE: Size = Size {
@@ -101,6 +109,11 @@ pub(crate) struct PersonPage {
     session: Mutex<Option<PageSession>>,
     /// Held while inputs are carried out, so that two requests' never mix.
     acting: Mutex<()>,
+    /// Held while the browser draws a page, sets its size or takes a pointer
+    /// to it. The browser gives a page another scale while it draws it, and
+    /// then puts back the size the page had. A pointer that came meanwhile
+    /// would miss, and a size set meanwhile would be undone.
+    drawing: Arc<Mutex<()>>,
     now: std::sync::Mutex<Now>,
     changed: Notify,
     closed: CancellationToken,
@@ -160,6 +173,7 @@ impl PersonPage {
             gate: Arc::clone(&session.sites),
             session: Mutex::new(Some(session)),
             acting: Mutex::new(()),
+            drawing: Arc::default(),
             now: std::sync::Mutex::new(Now {
                 size: AGENTS_SIZE,
                 popups: Vec::new(),
@@ -232,15 +246,10 @@ impl PersonPage {
                 person.changed.notify_waiters();
             }
         });
-        let size = {
-            let mut now = self.now();
-            now.listening.insert(
-                page.target_id().clone(),
-                AbortOnDropHandle::new(listening),
-            );
-            now.size
-        };
-        lay_out(page, size).await?;
+        self.now()
+            .listening
+            .insert(page.target_id().clone(), AbortOnDropHandle::new(listening));
+        self.lay_out(page).await?;
         // The page is in no window, and so in none that has the focus. Without
         // this it draws no cursor and may ignore what is typed.
         page.execute(SetFocusEmulationEnabledParams::new(true))
@@ -255,8 +264,10 @@ impl PersonPage {
         let mut opened = Vec::new();
         {
             let mut now = self.now();
-            now.popups
-                .retain(|popup| open.iter().any(|page| page.target_id() == popup.target_id()));
+            now.popups.retain(|popup| {
+                open.iter()
+                    .any(|page| page.target_id() == popup.target_id())
+            });
             for page in &open {
                 let ours = page.opener_id().as_ref().is_some_and(|opener| {
                     opener == self.page.target_id()
@@ -367,11 +378,7 @@ impl PersonPage {
 
     async fn look(self: &Arc<Self>) -> Result<BrowserPageView, PersonPageError> {
         let page = self.on_top().await.map_err(not_answering)?;
-        let address = page
-            .url()
-            .await
-            .map_err(not_answering)?
-            .unwrap_or_default();
+        let address = page.url().await.map_err(not_answering)?.unwrap_or_default();
         let (picture, read) = match self.dialog_on(&page) {
             Some(_) => (None, None),
             None => tokio::join!(
@@ -412,21 +419,48 @@ impl PersonPage {
     }
 
     async fn draw(&self, page: &Page) -> Result<BrowserPagePicture, CdpError> {
+        let drawing = Arc::clone(&self.drawing).lock_owned().await;
         let Size { width, height, .. } = self.now().size;
-        let jpeg = page
-            .screenshot(
-                CaptureScreenshotParams::builder()
-                    .format(CaptureScreenshotFormat::Jpeg)
-                    .quality(70)
-                    .optimize_for_speed(true)
-                    .build(),
-            )
-            .await?;
+        let page = page.clone();
+        // The browser goes on drawing though nobody waits for the picture, so
+        // the turn lasts until it has answered.
+        let jpeg = tokio::spawn(async move {
+            let _drawing = drawing;
+            for wait in DRAW_WAITS {
+                let picture = page.screenshot(
+                    CaptureScreenshotParams::builder()
+                        .format(CaptureScreenshotFormat::Jpeg)
+                        .quality(70)
+                        .optimize_for_speed(true)
+                        .build(),
+                );
+                if let Ok(picture) = tokio::time::timeout(wait, picture).await {
+                    return picture;
+                }
+            }
+            Err(CdpError::Timeout)
+        })
+        .await
+        .map_err(|error| CdpError::msg(error.to_string()))??;
         Ok(BrowserPagePicture {
             jpeg_base64: BASE64.encode(jpeg),
             width,
             height,
         })
+    }
+
+    /// Give `page` the room the person has for it.
+    async fn lay_out(&self, page: &Page) -> Result<(), CdpError> {
+        let _still = self.drawing.lock().await;
+        let size = self.now().size;
+        page.execute(SetDeviceMetricsOverrideParams::new(
+            size.width,
+            size.height,
+            size.scale,
+            false,
+        ))
+        .await
+        .map(drop)
     }
 
     /// Carry out `inputs` in order. One that cannot be done ends them there.
@@ -476,7 +510,7 @@ impl PersonPage {
                     DispatchMouseEventParams::new(DispatchMouseEventType::MouseWheel, x, y);
                 wheel.delta_x = Some(across);
                 wheel.delta_y = Some(down);
-                self.answer(&page, page.execute(wheel)).await;
+                self.point_at(&page, wheel).await;
             }
             BrowserPageInput::Key {
                 key,
@@ -533,7 +567,7 @@ impl PersonPage {
                     now.popups.clone()
                 };
                 for page in std::iter::once(&self.page).chain(&popups) {
-                    self.answer(page, lay_out(page, size)).await;
+                    self.answer(page, self.lay_out(page)).await;
                 }
             }
         }
@@ -559,7 +593,7 @@ impl PersonPage {
             // A page expects a pointer to arrive before it presses.
             let mut arrive = event(DispatchMouseEventType::MouseMoved);
             arrive.buttons = Some(0);
-            self.answer(page, page.execute(arrive)).await;
+            self.point_at(page, arrive).await;
         }
         let mut event = event(match phase {
             BrowserPointerPhase::Down => DispatchMouseEventType::MousePressed,
@@ -572,7 +606,15 @@ impl PersonPage {
         if phase != BrowserPointerPhase::Move || pressed {
             event.button = Some(MouseButton::Left);
         }
-        self.answer(page, page.execute(event)).await;
+        self.point_at(page, event).await;
+    }
+
+    async fn point_at(&self, page: &Page, event: DispatchMouseEventParams) {
+        self.answer(page, async {
+            let _still = self.drawing.lock().await;
+            page.execute(event).await
+        })
+        .await;
     }
 
     async fn key(
@@ -585,8 +627,9 @@ impl PersonPage {
             self.type_text(page, name).await;
             return Ok(());
         }
-        let key = typing::key(name)
-            .ok_or_else(|| PersonPageError::Refused("That key can't be sent to the page.".into()))?;
+        let key = typing::key(name).ok_or_else(|| {
+            PersonPageError::Refused("That key can't be sent to the page.".into())
+        })?;
         {
             let mut now = self.now();
             if name == "Backspace" && !modifiers.command() {
@@ -764,7 +807,7 @@ impl PersonPage {
         let handed_back = match session {
             Some(mut session) if finished && self.session_id.is_some() => {
                 let typed = std::mem::take(&mut self.now().typed);
-                match hand_back(&mut session, typed).await {
+                match self.hand_back(&mut session, typed).await {
                     Ok(host) => Some((session, host)),
                     // What they typed may still be on it.
                     Err(error) => {
@@ -793,30 +836,35 @@ impl PersonPage {
             handed_back: host,
         }
     }
-}
 
-/// Make the page the agent's again, keeping from it what the person typed.
-/// Gives the host of the page it is on.
-async fn hand_back(session: &mut PageSession, typed: Typed) -> Result<Option<String>, CdpError> {
-    if typed.anything() {
-        mask_filled_fields(session).await?;
-    }
-    lay_out(&session.page, AGENTS_SIZE).await?;
-    session
-        .page
-        .execute(SetFocusEmulationEnabledParams::new(false))
-        .await?;
-    let address = session.page.url().await?.unwrap_or_default();
-    session.refs.clear();
-    let mut gate = session.sites.lock().unwrap_or_else(|e| e.into_inner());
-    for run in typed.into_runs() {
-        if !gate.typed_secrets.contains(&run) {
-            gate.typed_secrets.push(run);
+    /// Make the page the agent's again, keeping from it what the person typed.
+    /// Gives the host of the page it is on.
+    async fn hand_back(
+        &self,
+        session: &mut PageSession,
+        typed: Typed,
+    ) -> Result<Option<String>, CdpError> {
+        if typed.anything() {
+            mask_filled_fields(session).await?;
         }
+        self.now().size = AGENTS_SIZE;
+        self.lay_out(&session.page).await?;
+        session
+            .page
+            .execute(SetFocusEmulationEnabledParams::new(false))
+            .await?;
+        let address = session.page.url().await?.unwrap_or_default();
+        session.refs.clear();
+        let mut gate = session.sites.lock().unwrap_or_else(|e| e.into_inner());
+        for run in typed.into_runs() {
+            if !gate.typed_secrets.contains(&run) {
+                gate.typed_secrets.push(run);
+            }
+        }
+        gate.stopped.clear();
+        gate.with_person = false;
+        Ok(super::super::host_of(&address))
     }
-    gate.stopped.clear();
-    gate.with_person = false;
-    Ok(super::super::host_of(&address))
 }
 
 /// Keep the agent from what the page's fields hold, which may be too short to
@@ -840,7 +888,9 @@ async fn mask_filled_fields(session: &mut PageSession) -> Result<(), CdpError> {
         );
         let filled = ax_value_string(node.value.as_ref()).is_some_and(|value| !value.is_empty());
         if let Some(backend_node_id) = node.backend_dom_node_id.filter(|_| field && filled) {
-            session.mask_ref_target(&filled_field(backend_node_id)).await;
+            session
+                .mask_ref_target(&filled_field(backend_node_id))
+                .await;
         }
     }
     Ok(())
@@ -854,17 +904,6 @@ fn filled_field(backend_node_id: BackendNodeId) -> RefEntry {
         role: String::new(),
         name: String::new(),
     }
-}
-
-async fn lay_out(page: &Page, size: Size) -> Result<(), CdpError> {
-    page.execute(SetDeviceMetricsOverrideParams::new(
-        size.width,
-        size.height,
-        size.scale,
-        false,
-    ))
-    .await
-    .map(drop)
 }
 
 fn not_answering(error: CdpError) -> PersonPageError {

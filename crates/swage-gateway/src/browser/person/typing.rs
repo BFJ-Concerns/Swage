@@ -189,7 +189,10 @@ mod tests {
 
         // Shift types: it is a command of nothing.
         assert!(!Modifiers::new(true, false, false, false).command());
-        let (down, _) = strokes(key("Tab").unwrap(), Modifiers::new(true, false, false, false));
+        let (down, _) = strokes(
+            key("Tab").unwrap(),
+            Modifiers::new(true, false, false, false),
+        );
         assert_eq!(down.modifiers, Some(8));
     }
 

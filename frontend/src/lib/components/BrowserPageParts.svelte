@@ -47,7 +47,7 @@
 </script>
 
 <section class="parts" aria-labelledby="browser-page-parts">
-  <h2 id="browser-page-parts">The page as a list</h2>
+  <h2 id="browser-page-parts" tabindex="-1">The page as a list</h2>
   <p class="about">The same page, for a keyboard, a screen reader or your voice.</p>
   {#if missing}
     <p class="notice"><span>Some of this page is in the picture only.</span></p>

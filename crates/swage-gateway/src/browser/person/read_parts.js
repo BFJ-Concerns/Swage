@@ -61,11 +61,24 @@
     Array.from(element.querySelectorAll?.("img[alt], svg[aria-label], svg title") ?? [], (picture) =>
       picture.getAttribute("alt") ?? picture.getAttribute("aria-label") ?? picture.textContent).join(" ");
 
+  // The words of a control's label, without the control's own where the label
+  // is around it: a list's choices are no part of what the list is called.
+  const wordsOf = (label, element) => {
+    if (!label.contains(element) || element.childNodes.length === 0) return label.innerText;
+    const words = [];
+    const texts = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+    while (texts.nextNode()) {
+      const text = texts.currentNode;
+      if (!element.contains(text) && text.parentElement.checkVisibility()) words.push(text.data);
+    }
+    return words.join(" ");
+  };
+
   // What a person would call a control: the page's own names for it first.
   const nameOf = (element, ownText) =>
     textOfIds(element, "aria-labelledby")
     || tidy(element.getAttribute("aria-label"))
-    || tidy(Array.from(element.labels ?? [], (label) => label.innerText).join(" "))
+    || tidy(Array.from(element.labels ?? [], (label) => wordsOf(label, element)).join(" "))
     || (ownText ? tidy(element.innerText) || tidy(pictureNames(element)) : "")
     || tidy(element.getAttribute("alt"))
     || tidy(element.getAttribute("title"))

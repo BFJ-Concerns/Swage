@@ -83,6 +83,27 @@ function press(target: Element, key: string): boolean {
 const ENTER = { kind: "key", key: "Enter", shift: false, control: false, alt: false, meta: false };
 
 describe("a page as controls", () => {
+  it("keeps the keyboard's place when the page moves on", async () => {
+    await open(showing({ parts: [field({})] }));
+    (document.getElementById(labelled("Password").getAttribute("for")!) as HTMLInputElement).focus();
+
+    give(showing({ stamp: "s2", title: "Enter your code", parts: [field({ reference: "f2", label: "Code", secret: false })] }));
+    await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("The page as a list"));
+
+    // It stays where it is while what it is on does.
+    const code = document.getElementById(labelled("Code").getAttribute("for")!) as HTMLInputElement;
+    code.focus();
+    give(showing({ stamp: "s3", title: "Still here", parts: [field({ reference: "f2", label: "Code", secret: false, value: "4" })] }));
+    await vi.waitFor(() => expect(document.querySelector("h1")!.textContent).toBe("Still here"));
+    expect(document.activeElement).toBe(code);
+
+    // A message takes it, and gives it back.
+    give(showing({ stamp: "s4", dialog: { kind: "alert", message: "Hello", suggestion: null } }));
+    await vi.waitFor(() => expect(document.activeElement?.getAttribute("role")).toBe("alertdialog"));
+    give(showing({ stamp: "s5", parts: [field({})] }));
+    await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("The page as a list"));
+  });
+
   it("offers each field by its own name and sends what is typed with Enter", async () => {
     await open(showing({ parts: [field({ hint: "At least eight characters." })] }));
     const input = document.getElementById(labelled("Password").getAttribute("for")!) as HTMLInputElement;

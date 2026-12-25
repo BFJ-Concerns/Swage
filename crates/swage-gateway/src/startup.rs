@@ -3522,11 +3522,11 @@ mod tests {
                 .with_writer(std::io::sink)
                 .finish();
             tracing::subscriber::with_default(subscriber, || {
-                assert!(!tracing::enabled!(target: "chromiumoxide::handler", tracing::Level::DEBUG));
-                assert!(!tracing::enabled!(target: "chromiumoxide::conn", tracing::Level::TRACE));
                 assert!(
-                    !tracing::enabled!(target: "tungstenite::protocol", tracing::Level::DEBUG)
+                    !tracing::enabled!(target: "chromiumoxide::handler", tracing::Level::DEBUG)
                 );
+                assert!(!tracing::enabled!(target: "chromiumoxide::conn", tracing::Level::TRACE));
+                assert!(!tracing::enabled!(target: "tungstenite::protocol", tracing::Level::DEBUG));
                 assert!(tracing::enabled!(target: "chromiumoxide::handler", tracing::Level::WARN));
             });
         }

@@ -63,10 +63,7 @@ async fn a_page_that_is_not_open_is_said_to_be_closed() {
         .await,
     ] {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(
-            body_json(response).await["message"],
-            "This page is closed."
-        );
+        assert_eq!(body_json(response).await["message"], "This page is closed.");
     }
 }
 
@@ -133,12 +130,7 @@ async fn only_a_websites_address_is_opened_and_never_swages_own() {
             "Enter the address of a website, such as https://example.org.",
         ),
     ] {
-        let refused = post(
-            &router,
-            "/api/browser-pages",
-            json!({ "address": address }),
-        )
-        .await;
+        let refused = post(&router, "/api/browser-pages", json!({ "address": address })).await;
         assert_eq!(
             refused.status(),
             StatusCode::UNPROCESSABLE_ENTITY,

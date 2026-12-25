@@ -119,6 +119,19 @@
     };
   });
 
+  // The page moves on, and takes the control that had the focus with it. The
+  // keyboard goes on from the top of what came in its place.
+  let root: HTMLElement | undefined = $state();
+  let hadFocus = false;
+  $effect.pre(() => {
+    void view;
+    hadFocus = root?.contains(document.activeElement) ?? false;
+  });
+  $effect(() => {
+    void view;
+    if (hadFocus && !root?.contains(document.activeElement)) root?.querySelector<HTMLElement>("#browser-page-parts")?.focus();
+  });
+
   async function close(finished: boolean): Promise<void> {
     closing = true;
     refused = null;
@@ -142,7 +155,7 @@
   }
 </script>
 
-<div class="browser-page">
+<div class="browser-page" bind:this={root}>
   <header>
     <div>
       <h1>{view?.title || "Use a website yourself"}</h1>
