@@ -88,7 +88,7 @@ pub(super) struct SinceItBegan {
     /// What the turn took or was allowed.
     resources: Mutex<Vec<Resource>>,
     /// What the record already says the turn has only by how it runs.
-    noted: Mutex<HashSet<Resource>>,
+    noted: tokio::sync::Mutex<HashSet<Resource>>,
 }
 
 impl std::fmt::Debug for TurnAccess {
@@ -536,15 +536,13 @@ impl TurnAccess {
         if access.was_given(resource) {
             return Ok(());
         }
-        let first = self
-            .taken
-            .noted
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(resource.clone());
-        if first {
+        // Held while it is written, so that a call made beside this one waits
+        // for the record, and one made after a write that failed tries again.
+        let mut noted = self.taken.noted.lock().await;
+        if !noted.contains(resource) {
             self.record(resource, Standing::Has, &Decision::Had, call)
                 .await?;
+            noted.insert(resource.clone());
         }
         Ok(())
     }

@@ -3,6 +3,7 @@
 //! command runs under the mounts of the turn's own policy.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use serde_json::json;
 use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
@@ -992,4 +993,38 @@ async fn with_the_sandbox_off_a_run_is_already_unconfined() {
         let unconfined = Resource::here(ResourceItem::Unconfined);
         assert_eq!(access.now().await.standing(&unconfined), standing);
     }
+}
+
+/// A record that could not be written is written by the next call, and the
+/// run has nothing until then.
+#[tokio::test]
+async fn what_a_run_has_is_on_the_record_before_any_call_uses_it() {
+    let storage = Arc::new(crate::test_support::MockStorage::new());
+    let (state, session_id) =
+        crate::test_support::make_state_with_storage(Vec::new(), Arc::clone(&storage)).await;
+    let access = TurnAccess::for_tests(&state, session_id, PermissionPreset::Unrestricted);
+    let account = access.now().await;
+    let site = Resource::here(ResourceItem::Site {
+        host: "files.example".into(),
+    });
+    let call = RecordedCall {
+        tool: "shell".into(),
+        session_id: session_id.to_string(),
+        owner: QuestionOwner::Turn(Uuid::new_v4()),
+        call_id: None,
+    };
+    let note = || access.note_had(&account, &site, &call);
+
+    storage.fail_audit_writes.store(true, Ordering::SeqCst);
+    assert!(note().await.is_err());
+    assert!(note().await.is_err());
+    storage.fail_audit_writes.store(false, Ordering::SeqCst);
+    let (first, second) = tokio::join!(note(), note());
+    first.unwrap();
+    second.unwrap();
+    let events = state.storage.list_audit_events().await.unwrap();
+    let noted = events
+        .iter()
+        .filter(|event| event.event_kind == "resource_decided");
+    assert_eq!(noted.count(), 1);
 }
