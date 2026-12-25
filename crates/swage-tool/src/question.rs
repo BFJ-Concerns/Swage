@@ -29,8 +29,14 @@ pub enum QuestionError {
     #[error("The question expired before the action was approved")]
     Expired,
     /// The question stays with the person, who has not answered it. The asker
-    /// goes on without it.
-    #[error("The person has been asked and has not answered yet")]
+    /// goes on without it. A model reads this inside a tool error, which keeps
+    /// 320 characters of it.
+    #[error(
+        "The person has been asked to allow this and has not answered yet, so it was not done. \
+         Calling again puts no new question. Leave it undone, by any other route too, carry on \
+         with what does not depend on it, and say in your reply that it waits for their yes. \
+         You are told in a message when they answer"
+    )]
     Waiting,
     #[error("This execution cannot receive questions")]
     Unavailable,

@@ -5006,8 +5006,13 @@ impl Agent {
                     QuestionError::Expired
                     | QuestionError::Unavailable
                     | QuestionError::UnsupportedSubject => ApprovalGateOutcome::Rejected {
-                        feedback: "This needs the user's yes, and there is no way to ask them \
-                                   from here. It did not run."
+                        feedback: "This needs the user's yes, and they cannot be asked from \
+                                   here. It did not run, no question is waiting, and the same \
+                                   call would be refused again. Leave it undone, by any other \
+                                   route too, and carry on with what does not depend on it. \
+                                   Say in your reply what was left undone and that it needs \
+                                   their yes, so that they can have it done from a \
+                                   conversation of their own."
                             .into(),
                     },
                 });

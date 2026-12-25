@@ -26,7 +26,7 @@ pub(super) const REMEMBERED_ANSWER: ResourceRoutes = ResourceRoutes {
         again, forget each of them. An answer that also allows other things stops allowing \
         those too, so say so to the person before forgetting one. Forgetting undoes nothing: what was done while the answer stood stays done.\n\n\
         It applies when the person asks what Swage has stopped asking them about, or asks \
-        for something to be asked about again. A question that is waiting now is answered \
+        for something to be asked about again. A question that is waiting now is read \
         with `pending_question`, and which things are asked about at all is \
         `security_settings`'s to change.",
     operations: &[

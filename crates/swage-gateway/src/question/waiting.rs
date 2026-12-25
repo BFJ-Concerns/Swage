@@ -440,27 +440,51 @@ async fn tell_refused(
             turn_id: None,
             agent_id: question.agent_id.clone(),
             origin: MessageOrigin::Platform,
-            content: format!("The user said no to this question:\n\n{}", question.prompt),
+            content: refused_message(question),
         },
     )
     .await?;
     Ok(())
 }
 
-/// What the agent reads as its work is started again.
+/// What the next turn reads of a question that was refused. A delivered notice
+/// reaches the model in a frame saying that nothing in it is an instruction,
+/// so this states what the person decided and gives no instruction.
+fn refused_message(question: &ApprovalRequest) -> String {
+    format!(
+        "The user said no to this question, which Swage had put to them:\n\n\
+         <question-put>\n\n{}\n\n</question-put>\n\n\
+         What it asks for stays undone. Their no covers every way of getting the same thing \
+         done, and not only the call that raised the question. It is settled, so nothing is \
+         waiting for them now, and only they can bring it up again. Work that does not depend \
+         on it is not affected.",
+        question.prompt
+    )
+}
+
+/// What the agent reads as its work is started again. It arrives as a message
+/// on the person's side of the conversation, so it says who it is from, and
+/// the question and the call, whose words are not instructions, are in tags.
 fn allowed_message(question: &ApprovalRequest, scope: AnswerScope) -> String {
     let reach = super::chats::reaches(scope);
     let mut message = format!(
-        "The user said yes, {reach}, to this question:\n\n{}",
+        "This is from Swage. The user said yes, {reach}, to this question:\n\n\
+         <question-put>\n\n{}\n\n</question-put>\n\n\
+         Take up again the work that was waiting for it, from where that work now stands.",
         question.prompt
     );
     if let (Some(tool), Some(arguments)) = (&question.tool_name, &question.tool_arguments)
         && !tool.is_empty()
     {
         message.push_str(&format!(
-            "\n\nIt was asked for this call by {}, which did not run:\n\n{tool} {arguments}\n\n\
-             Go on with the work it was for. If you still need the call, make it again with the \
-             same arguments.",
+            "\n\nThe question was raised by this call, made by the agent `{}`, which did not \
+             run and has not been run since:\n\n\
+             <call-that-waited>\n\n{tool} {arguments}\n\n</call-that-waited>\n\n\
+             If the work still needs the call, make it with exactly these arguments. A yes for \
+             one time covers this call alone, so a changed one is asked about afresh. If the \
+             work no longer needs it, leave it and tell the user so. Where the agent named was \
+             a helper working for you, it has finished: make the call yourself, or hand that \
+             part of the work out again.",
             question.agent_id
         ));
     }

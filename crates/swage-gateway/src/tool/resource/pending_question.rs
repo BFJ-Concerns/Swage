@@ -8,17 +8,29 @@ use super::ResourceRoutes;
 
 pub(super) const PENDING_QUESTION: ResourceRoutes = ResourceRoutes {
     resource: configuration::PENDING_QUESTION,
-    about: "Read the questions that conversations in this installation are waiting on the \
-        person to answer, and refuse one the person has told you to refuse. A question is put \
-        when something an agent is about to do needs the person's yes first: a tool call that \
-        is reviewed, a folder or a site outside what it may reach, running without the sandbox, \
-        or a change to what limits an agent. The question stays open until the person answers \
-        it; work that was waiting inside a turn may end meanwhile and is taken up again when \
-        they do.\n\n\
-        Only the person can allow a question, by answering it themselves: with its buttons, or \
-        by saying or typing \"allow\" in the conversation that asked or in a chat linked to \
-        Swage. An allowing answer from you is refused. So where the person asks what is waiting \
-        on them, tell them what each question asks, from its `prompt`, and where it was asked.",
+    about: "Read the questions that wait for the person's yes, in every conversation and \
+        schedule of this installation, and refuse one the person has told you to refuse. Swage \
+        puts such a question to them when an agent comes to something that is theirs to allow, \
+        such as administrator rights, a private folder, a tool they want to be asked about, or \
+        a change to how freely an agent works. The rest of the work goes on, and once they say \
+        yes the part that waited is taken up again without your doing anything.\n\n\
+        It applies when the person asks what is waiting for them, or tells you to turn \
+        something down. Asked what is waiting, tell them what each question asks, in ordinary \
+        words from its `prompt`, which work it came from, and how they can answer:\n\
+        - with the buttons, in the conversation that asked or in Activity;\n\
+        - by saying or typing \"allow\" or \"don't allow\" in the conversation that asked, or in \
+        a chat linked to Swage that the question was sent to. It has to be the whole message, \
+        and where several wait there, it answers the one asked first.\n\
+        \"Allow\" alone gives the first answer in `offered`, and they can say how far it goes, \
+        as in \"allow for this conversation\" or \"allow everywhere\", where `offered` has it. A \
+        question whether to keep a change is answered with \"keep it\" or \"put it back\".\n\n\
+        Only the person can allow a question, and an allowing answer from you is refused. When \
+        they tell you to allow one, or say yes to it among other words, it is still waiting: \
+        say so, and give them the word that answers it. To refuse one, call \
+        `answer_pending_question` with `decision` as `rejected`, and only for a question they \
+        have told you to refuse. They can allow a refused one later, from the conversation \
+        that asked. What is asked about at all is changed with `security_settings`. A \
+        question a workflow run is waiting on is answered with `workflow_question`.",
     operations: &["list_pending_questions", "answer_pending_question"],
     admits: &[],
     limits: |_, _| false,

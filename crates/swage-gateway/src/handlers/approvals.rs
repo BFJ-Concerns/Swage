@@ -70,8 +70,9 @@ pub async fn list_approvals(
     }))
 }
 
-const ONLY_THE_PERSON_ALLOWS: &str = "Only the person can allow this, by answering the question \
-     themselves. Tell them it is waiting.";
+const ONLY_THE_PERSON_ALLOWS: &str = "Only the person can allow this, and it has not been \
+     allowed. Tell them what it asks, and that they allow it with its buttons, or with \"allow\" \
+     as a message of its own in the conversation that asked.";
 
 /// `POST /api/approvals/:id` — decide on a pending approval.
 ///
