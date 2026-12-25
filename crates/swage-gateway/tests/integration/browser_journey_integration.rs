@@ -2733,7 +2733,8 @@ async fn browser_reports_dynamic_stale_refs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn browser_recovers_after_process_crash_with_lost_state_error() {
+async fn a_browser_that_ended_by_itself_is_said_to_have_stopped_and_starts_again() {
+    const STOPPED: &str = "the browser has stopped, and the page that was open in it is gone";
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
     let Some(binary) = browser_binary_or_skip() else {
         return;
@@ -2741,42 +2742,66 @@ async fn browser_recovers_after_process_crash_with_lost_state_error() {
     let fixture = FixtureServer::spawn().await;
     let temp = TempDir::new().expect("tempdir");
     let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
-
-    host.turn("crash-session")
-        .navigate(&fixture.url("/login"))
-        .await
-        .expect("navigate before crash");
+    for session in ["reads", "navigates", "busy"] {
+        host.turn(session)
+            .navigate(&fixture.url("/login"))
+            .await
+            .expect("navigate before the browser ends");
+    }
     let pid = host
         .browser_pid_for_tests()
         .await
         .expect("browser process should be running");
+
+    // A call under way as it ends is answered then, and not once the
+    // DevTools client gives up waiting.
+    let busy = tokio::spawn({
+        let turn = host.turn("busy");
+        async move {
+            loop {
+                if let Err(error) = turn.snapshot().await {
+                    return error;
+                }
+            }
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
     }
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-    let crash_error = host
-        .turn("crash-session")
-        .navigate(&fixture.url("/whoami"))
+    let within = std::time::Duration::from_secs(5);
+    let error = tokio::time::timeout(within, busy)
         .await
-        .expect_err("first call after browser crash should report lost state");
-    assert!(
-        crash_error
-            .to_string()
-            .contains("the browser restarted and page state was lost"),
-        "unexpected crash recovery error: {crash_error}"
-    );
+        .expect("the call under way is answered as the browser ends")
+        .unwrap();
+    assert!(error.to_string().contains(STOPPED), "{error}");
 
-    let recovered = host
-        .turn("crash-session")
+    // Told once, a session's next navigation opens its page.
+    let reopened = host
+        .turn("busy")
         .navigate(&fixture.url("/login"))
         .await
-        .expect("fresh navigate after crash should respawn browser");
-    assert!(
-        recovered.output.contains("heading \"Sign in\""),
-        "expected recovered browser to navigate freshly, got:\n{}",
-        recovered.output
-    );
+        .expect("a session already told navigates at once");
+    assert!(reopened.output.contains("heading \"Sign in\""));
+
+    // The others are told too, though a new browser runs by now.
+    let error = tokio::time::timeout(within, host.turn("reads").snapshot())
+        .await
+        .expect("a page that is gone is answered for at once")
+        .expect_err("the page went with its browser");
+    assert!(error.to_string().contains(STOPPED), "{error}");
+    let error = host
+        .turn("navigates")
+        .navigate(&fixture.url("/whoami"))
+        .await
+        .expect_err("a session is told that its page was lost");
+    assert!(error.to_string().contains(STOPPED), "{error}");
+    for session in ["reads", "navigates"] {
+        host.turn(session)
+            .navigate(&fixture.url("/login"))
+            .await
+            .expect("navigate in the new browser");
+    }
     host.shutdown().await;
 }
 

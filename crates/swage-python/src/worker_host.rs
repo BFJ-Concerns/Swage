@@ -55,6 +55,9 @@ pub enum PythonWorkerError {
     SpawnFailed(String),
     #[error("worker protocol error: {0}")]
     Protocol(String),
+    /// The worker ended without saying so, before the program was done.
+    #[error("the program's interpreter ended before the program finished")]
+    Ended,
     #[error("worker startup timed out after {0}s")]
     StartupTimeout(u64),
     #[error("worker execution timed out after {0}s")]
@@ -1029,11 +1032,12 @@ impl WorkerTransport {
             .reader
             .read_line(&mut line)
             .await
-            .map_err(|error| PythonWorkerError::Protocol(error.to_string()))?;
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::ConnectionReset => PythonWorkerError::Ended,
+                _ => PythonWorkerError::Protocol(error.to_string()),
+            })?;
         if bytes == 0 {
-            return Err(PythonWorkerError::Protocol(
-                "worker connection closed".into(),
-            ));
+            return Err(PythonWorkerError::Ended);
         }
         serde_json::from_str(line.trim_end())
             .map_err(|error| PythonWorkerError::Protocol(error.to_string()))
@@ -1842,6 +1846,30 @@ print([name for name in dir(swage) if name.startswith("memory_")])
             .into_iter()
             .map(PathBuf::from)
             .find(|path| path.exists())
+    }
+
+    #[tokio::test]
+    async fn an_interpreter_that_ends_part_way_is_said_to_have_ended() {
+        let runtime = unsandboxed_test_runtime(5);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let execution = runtime
+            .execute_python(
+                &mut worker,
+                "import os\nprint(123, flush=True)\nos.kill(os.getpid(), 9)\n",
+                Path::new("/tmp"),
+                &NoopToolHost,
+            )
+            .await
+            .unwrap();
+        assert_eq!(execution.stdout, "123\n");
+        assert!(
+            matches!(
+                execution.result.interruption,
+                Some(PythonWorkerError::Ended)
+            ),
+            "{:?}",
+            execution.result.interruption
+        );
     }
 
     /// An interpreter that exits abnormally after the program finished is

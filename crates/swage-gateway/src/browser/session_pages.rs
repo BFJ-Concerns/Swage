@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use swage_core::ToolError;
@@ -26,6 +27,8 @@ struct Slot {
 pub(super) struct PageUse {
     slot: Arc<Mutex<Slot>>,
     process_closed: CancellationToken,
+    /// Whether a call of the session's has said that the browser closed.
+    said_closed: Arc<AtomicBool>,
 }
 
 impl SessionPages {
@@ -43,17 +46,32 @@ impl SessionPages {
                     idle: Duration::ZERO,
                 })),
                 process_closed: process_closed.clone(),
+                said_closed: Arc::default(),
             })
             .clone()
     }
 
-    pub(super) fn existing(&self, session_id: &str) -> Option<PageUse> {
-        self.entries.get(session_id).cloned()
+    /// The session's page, or none where it has none open. Where its browser
+    /// has closed, the page is let go of, and the session is told once.
+    pub(super) fn existing(&mut self, session_id: &str) -> Result<Option<PageUse>, ToolError> {
+        let Some(entry) = self.entries.get(session_id) else {
+            return Ok(None);
+        };
+        if !entry.process_closed.is_cancelled() {
+            return Ok(Some(entry.clone()));
+        }
+        let said = entry.said_closed.load(Ordering::Relaxed);
+        self.entries.remove(session_id);
+        if said {
+            return Ok(None);
+        }
+        Err(browser_closed().before_execution())
     }
 
     pub(super) fn take_idle(&mut self, now: Instant) -> Vec<PageSession> {
         let mut expired = Vec::new();
         self.entries.retain(|_, entry| {
+            let closed = entry.process_closed.is_cancelled();
             // A caller queued on the page owns a reservation too.
             let Some(slot) = Arc::get_mut(&mut entry.slot) else {
                 return true;
@@ -62,7 +80,8 @@ impl SessionPages {
             if slot.page.is_some() && now.saturating_duration_since(slot.last_used) < slot.idle {
                 return true;
             }
-            expired.extend(slot.page.take());
+            // A page that went with its browser has nothing left to close.
+            expired.extend(slot.page.take().filter(|_| !closed));
             false
         });
         expired
@@ -81,10 +100,10 @@ impl PageUse {
     ) -> Result<R, ToolError> {
         tokio::select! {
             biased;
-            _ = self.process_closed.cancelled() => Err(ToolError::ExecutionFailed {
-                name: "browser".to_owned(),
-                message: "the browser closed while this call was using its page".to_owned(),
-            }),
+            _ = self.process_closed.cancelled() => {
+                self.said_closed.store(true, Ordering::Relaxed);
+                Err(browser_closed())
+            }
             result = async {
                 let mut slot = self.slot.lock().await;
                 slot.idle = idle;
@@ -93,6 +112,14 @@ impl PageUse {
                 action(page).await
             } => result,
         }
+    }
+}
+
+fn browser_closed() -> ToolError {
+    ToolError::ExecutionFailed {
+        name: "browser".to_owned(),
+        message: "the browser has stopped, and the page that was open in it is gone; browser_navigate opens a page in a new one"
+            .to_owned(),
     }
 }
 

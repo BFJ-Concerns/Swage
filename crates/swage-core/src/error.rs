@@ -652,6 +652,13 @@ pub enum SandboxError {
     #[error("sandbox IPC error: {message}")]
     IpcError { message: String },
 
+    /// The sandbox process ended, or was given up part-way through a
+    /// message, while the turn still had use for it (permanent).
+    #[error(
+        "the sandbox process that runs commands and file tools has ended; a new one starts with the next turn"
+    )]
+    Ended,
+
     /// Sandbox environment is not available (permanent).
     #[error("sandbox unavailable: {message}")]
     Unavailable { message: String },
