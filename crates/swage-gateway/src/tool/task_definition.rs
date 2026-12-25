@@ -79,6 +79,13 @@ impl Tool for TaskDefinitionTool {
         }
     }
 
+    /// What a task that exists may use is part of how limited the agents
+    /// given it are. Whether there is one of that id is found as the call runs
+    /// ([`changed_tools`]).
+    fn may_change_limits(&self, params: &Value) -> bool {
+        params["action"] == "upsert"
+    }
+
     fn name(&self) -> &str {
         NAME
     }

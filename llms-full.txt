@@ -913,7 +913,9 @@ Three things make a call wait for the person's yes, whoever attends:
   whether a call does so, the tool asks as it runs: `agent_definition` does
   for a `create` or `delete` that changes the tools an existing agent of that
   id may call (`changed_tools`). A read-only session refuses those two before
-  they run, with nothing asked.
+  they run, with nothing asked. `task_definition` does for an `upsert` of a task
+  that exists, which says so with `Tool::may_change_limits`: a read-only session
+  lets it run, and it refuses there whatever changes no tools.
 - The list `waits_for_yes` (install, topic; `WaitsForYes` in
   `swage-protocol/src/client/resource.rs`): resources by their
   [`Resource`] name, or `private` for the private places together. Shipped:

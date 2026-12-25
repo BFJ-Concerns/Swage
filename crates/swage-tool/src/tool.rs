@@ -228,6 +228,14 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Whether this call may turn out to change what holds an agent, which
+    /// only what is stored tells. The tool then finds out as it runs, has the
+    /// person's yes first where it does, and refuses the rest itself in a
+    /// session that is read-only, which such a call is not refused for.
+    fn may_change_limits(&self, _params: &Value) -> bool {
+        false
+    }
+
     /// What a person asked to allow this call needs to know beyond its
     /// arguments: what the call would act on, as the tool finds it now. The
     /// approval question shows it beneath its own line; `None`, the

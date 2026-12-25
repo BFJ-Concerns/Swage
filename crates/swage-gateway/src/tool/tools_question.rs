@@ -5,7 +5,7 @@
 //! ([`Tool::changes_limits`](swage_tool::tool::Tool::changes_limits)).
 
 use serde_json::Value;
-use swage_core::ToolError;
+use swage_core::{PermissionDeniedReason, ToolError};
 use swage_protocol::client::{question::QuestionSubject, resource::Resource};
 use swage_tool::context::ToolContext;
 
@@ -16,19 +16,32 @@ pub(crate) struct DefinedTools(pub(crate) Option<Value>);
 
 /// Have the person's yes to `changed`, what `tool` called with `params`
 /// would make of the tools. Nothing is asked where they stay as they are, or
-/// where the session skips questions.
+/// where the session skips questions. A read-only session lets such a call in
+/// only for what it might change of them
+/// ([`Tool::may_change_limits`](swage_tool::tool::Tool::may_change_limits)), so
+/// one that changes none is refused there.
 pub(crate) async fn yes_to(
     changed: Option<&DefinedTools>,
     tool: &str,
     params: &Value,
     ctx: &dyn ToolContext,
 ) -> Result<(), ToolError> {
-    let asks_nobody = ctx
+    let session = ctx
         .as_any()
         .downcast_ref::<crate::tool_executor::GatewayToolContext>()
         .and_then(|context| context.call_policy())
-        .is_some_and(|policy| policy.session.skip_questions);
-    if changed.is_none() || asks_nobody {
+        .map(|policy| policy.session);
+    if changed.is_none() {
+        return match session {
+            Some(session) if !session.preset.allows_changes() => Err(ToolError::PermissionDenied {
+                name: tool.into(),
+                reason: PermissionDeniedReason::ReadOnlySession,
+            }
+            .before_execution()),
+            _ => Ok(()),
+        };
+    }
+    if session.is_some_and(|session| session.skip_questions) {
         return Ok(());
     }
     ctx.ask(swage_tool::question::ToolQuestion {

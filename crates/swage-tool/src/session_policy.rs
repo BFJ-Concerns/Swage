@@ -117,7 +117,11 @@ impl SessionPolicy {
         // only speak to an agent must be able to change it from either. Where
         // questions are skipped there is no yes, so read-only stays as it is.
         let limits = tool.changes_limits(args) && !self.skip_questions;
-        if effect != CallEffect::Observe && !self.preset.allows_changes() && !limits {
+        let asks_as_it_runs = tool.may_change_limits(args) && !self.skip_questions;
+        if effect != CallEffect::Observe
+            && !self.preset.allows_changes()
+            && !(limits || asks_as_it_runs)
+        {
             return Err(ToolError::PermissionDenied {
                 name: tool.name().into(),
                 reason: PermissionDeniedReason::ReadOnlySession,

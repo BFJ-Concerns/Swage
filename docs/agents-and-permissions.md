@@ -645,7 +645,8 @@ reviewed and confined.
   site. Calls that only read, browsing allowed sites included, still run. It
   asks you about one thing: a change to how freely agents run or to the list
   of [what waits for your yes](#what-waits-for-your-yes). So you can tell its
-  agent to let itself do more, and say yes.
+  agent to let itself do more, or to change which tools an agent or an existing
+  task may use, and say yes.
 - **Unrestricted** asks nothing and runs commands without the sandbox. A
   location or site it reaches without asking is still recorded in the audit
   trail. The one thing it still asks about is a change to how freely agents

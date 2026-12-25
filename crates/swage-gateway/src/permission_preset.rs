@@ -551,6 +551,24 @@ mod tests {
 
     use super::*;
 
+    /// Whether the call was refused since the session is read-only, before it
+    /// did anything.
+    fn refused_as_read_only<T>(result: &Result<T, swage_core::ToolError>) -> bool {
+        use swage_core::{PermissionDeniedReason, ToolError};
+        let error = match result {
+            Err(ToolError::BeforeExecution { source }) => source.as_ref(),
+            Err(error) => error,
+            Ok(_) => return false,
+        };
+        matches!(
+            error,
+            ToolError::PermissionDenied {
+                reason: PermissionDeniedReason::ReadOnlySession,
+                ..
+            }
+        )
+    }
+
     async fn fixture(
         default: PermissionPreset,
     ) -> (AppState, Arc<SqliteStorage>, Uuid, tempfile::TempDir) {
@@ -677,7 +695,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn read_only_dispatch_allows_only_observational_operations_on_mixed_tools() {
-        use swage_core::{PermissionDeniedReason, ToolError};
         use swage_tool::context::MockToolContext;
         use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
 
@@ -689,15 +706,7 @@ mod tests {
         let (state, storage, session_id, _root) = fixture(PermissionPreset::ReadOnly).await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let base = MockToolContext::new("gateway", session_id.to_string());
-        let ctx = crate::tool_executor::GatewayToolContext::new(&base, tx, storage)
-            .with_app_state(Some(state));
-        let tools: [Arc<dyn Tool>; 4] = [
-            Arc::new(TaskDefinitionTool),
-            Arc::new(SurfaceLibraryTool),
-            Arc::new(AgentDefinitionTool),
-            Arc::new(ScheduleTool),
-        ];
-        let dispatcher = ToolDispatcher::allow_all(tools).with_call_policy(TurnCallPolicy {
+        let policy = TurnCallPolicy {
             session: SessionPolicy {
                 preset: PermissionPreset::ReadOnly,
                 sandbox_enabled: true,
@@ -706,7 +715,17 @@ mod tests {
             },
             attendance: TurnAttendance::Attended,
             sandboxed: true,
-        });
+        };
+        let ctx = crate::tool_executor::GatewayToolContext::new(&base, tx, storage)
+            .with_app_state(Some(state))
+            .with_call_policy(Some(policy));
+        let tools: [Arc<dyn Tool>; 4] = [
+            Arc::new(TaskDefinitionTool),
+            Arc::new(SurfaceLibraryTool),
+            Arc::new(AgentDefinitionTool),
+            Arc::new(ScheduleTool),
+        ];
+        let dispatcher = ToolDispatcher::allow_all(tools).with_call_policy(policy);
 
         for (tool, arguments, field) in [
             (
@@ -762,16 +781,92 @@ mod tests {
             ("surface_library", serde_json::json!({"add": Uuid::nil()})),
         ] {
             let result = dispatcher.dispatch(tool, arguments, &ctx, "gateway").await;
-            assert!(
-                matches!(
-                    result,
-                    Err(ToolError::PermissionDenied {
-                        reason: PermissionDeniedReason::ReadOnlySession,
-                        ..
-                    })
-                ),
-                "{tool}: {result:?}"
-            );
+            assert!(refused_as_read_only(&result), "{tool}: {result:?}");
+        }
+    }
+
+    /// The person can be asked from a read-only conversation to change what a
+    /// task that exists may use, as they can for an agent. Everything else
+    /// about a task stays refused there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_only_conversation_may_ask_to_change_what_a_task_may_use() {
+        use swage_storage::TaskDefinitionStore;
+        use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+
+        use crate::tool::tools_question::fixture::Person;
+        use crate::tool::{Tool, ToolDispatcher, task_definition::TaskDefinitionTool};
+
+        let (state, storage, session_id, _root) = fixture(PermissionPreset::ReadOnly).await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let base = swage_tool::context::MockToolContext::new("gateway", session_id.to_string());
+        let task = |allow: &str, instructions: &str| {
+            serde_json::json!({
+                "action": "upsert",
+                "id": "review",
+                "instructions": instructions,
+                "tool_permissions": {
+                    "allow": [allow], "deny": [], "bundles": {}, "require_approval": []
+                },
+            })
+        };
+        for (skip_questions, allows) in [(false, true), (false, false), (true, true)] {
+            let person = Person::who(allows);
+            let outside_a_turn =
+                crate::tool_executor::GatewayToolContext::new(&base, tx.clone(), storage.clone())
+                    .with_app_state(Some(state.clone()));
+            TaskDefinitionTool
+                .execute(
+                    task("file_read", "Review."),
+                    &outside_a_turn
+                        .clone()
+                        .with_questions(Some(Person::who(true))),
+                )
+                .await
+                .unwrap();
+            let policy = TurnCallPolicy {
+                session: SessionPolicy {
+                    preset: PermissionPreset::ReadOnly,
+                    sandbox_enabled: true,
+                    skip_questions,
+                    allow_unanswered_unattended: false,
+                },
+                attendance: TurnAttendance::Attended,
+                sandboxed: true,
+            };
+            let ctx = outside_a_turn
+                .with_questions(Some(person.clone()))
+                .with_call_policy(Some(policy));
+            let dispatcher =
+                ToolDispatcher::allow_all([Arc::new(TaskDefinitionTool) as Arc<dyn Tool>])
+                    .with_call_policy(policy);
+            let reworded = dispatcher
+                .dispatch(
+                    "task_definition",
+                    task("file_read", "Review twice."),
+                    &ctx,
+                    "gateway",
+                )
+                .await;
+            assert!(refused_as_read_only(&reworded), "{reworded:?}");
+            assert!(person.asked().is_empty());
+
+            let changed = dispatcher
+                .dispatch("task_definition", task("shell", "Review."), &ctx, "gateway")
+                .await;
+            assert_eq!(changed.is_ok(), allows && !skip_questions, "{changed:?}");
+            assert_eq!(person.asked().len(), usize::from(!skip_questions));
+            let stored = storage
+                .get_task_definition("review")
+                .await
+                .unwrap()
+                .unwrap();
+            let tools = stored.tool_permissions.unwrap()["allow"][0].clone();
+            let now = if changed.is_ok() {
+                "shell"
+            } else {
+                "file_read"
+            };
+            assert_eq!(tools, now);
         }
     }
 
