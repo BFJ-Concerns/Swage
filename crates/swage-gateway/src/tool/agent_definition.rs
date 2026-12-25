@@ -765,6 +765,7 @@ mod tests {
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,
+                served_api: None,
             },
         );
         let provider = Arc::new(MockProvider::new(vec![]));

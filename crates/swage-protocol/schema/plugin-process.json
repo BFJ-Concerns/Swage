@@ -184,6 +184,11 @@
           "type": "string"
         },
         {
+          "const": "provider",
+          "description": "The provider's own settings: what a person set for every model it\nserves.",
+          "type": "string"
+        },
+        {
           "const": "listing",
           "description": "What the provider's model listing declares.",
           "type": "string"

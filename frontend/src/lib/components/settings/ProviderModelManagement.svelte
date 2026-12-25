@@ -7,7 +7,9 @@
 -->
 <script lang="ts">
   import Icon from "../Icon.svelte";
+  import { checkProviderModel } from "../../api/settings";
   import { settingsLabels } from "../../protocol/settings-labels";
+  import type { OpenAiApi } from "../../protocol/OpenAiApi";
   import type { ReasoningReplay } from "../../protocol/ReasoningReplay";
   import type { Effort } from "../../protocol/Effort";
   import type { ProtocolDefault } from "../../protocol/ProtocolDefault";
@@ -27,6 +29,8 @@
     missingSignIn: string | null;
     /** Whether the gateway also reads the listing as it starts and every hour, as it does for every provider but one whose turns run in an installed program. */
     listingReadOnItsOwn: boolean;
+    /** Whether a saved model here can be asked what it does: not one a program or a plugin sends its requests for. */
+    canBeChecked: boolean;
     supportsReasoningReplay: boolean;
     /** The protocol's answers for a row that sets neither; null until the gateway has answered. */
     acceptsSuppliedReasoning: ProtocolDefault | null;
@@ -53,7 +57,7 @@
     onrefresh: (id: string) => void;
   }
 
-  let { context, providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, missingSignIn, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, effortChangeCostsCache, carriesImages, readsImages, supportsTools, selected, query, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
+  let { context, providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, missingSignIn, listingReadOnItsOwn, canBeChecked, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, effortChangeCostsCache, carriesImages, readsImages, supportsTools, selected, query, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
 
   /** The provider's rows a search names by model id, listed name or catalogue key. */
   const needle = $derived((selected ? query : "").trim().toLowerCase());
@@ -160,6 +164,24 @@
     if (listed != null) return `From listing (${listed ? answerWords[field].yes : answerWords[field].no})`;
     if (!answer) return "Protocol default";
     return `Protocol default (${answer.answer ? answerWords[field].yes : answerWords[field].no})`;
+  }
+
+  const apiWords: Record<OpenAiApi, string> = { chat_completions: "Chat Completions", responses: "Responses" };
+
+  // How the last check asked for here went, by row. What it found comes with
+  // the settings and is stated beside each answer.
+  let checks = $state<Record<string, { checking: true } | { checking: false; said: string; failed: boolean }>>({});
+  async function checkAgain(modelKey: string, modelId: string): Promise<void> {
+    checks[modelKey] = { checking: true };
+    try {
+      const { failed, through, requests } = await checkProviderModel(providerId, modelId);
+      const sent = `${requests} ${requests === 1 ? "request" : "requests"} sent.`;
+      checks[modelKey] = failed
+        ? { checking: false, failed: true, said: `The model could not be checked: ${failed}. ${sent} What was known before still stands.` }
+        : { checking: false, failed: false, said: `Checked${through ? ` through ${through}` : ""}. ${sent}` };
+    } catch (err) {
+      checks[modelKey] = { checking: false, failed: true, said: `The model could not be checked: ${err instanceof Error ? err.message : "Swage did not answer"}` };
+    }
   }
 
   /** Set one of a model's answers; "" leaves what its listing or protocol gives. */
@@ -290,6 +312,20 @@
         {#if open}
           <div class="model-settings" id={`${modelKey}-settings`}>
             <p class="model-key">Catalogue key <code>{modelKey}</code>{model.from_listing ? ". Offered because the provider's listing names it." : ""}</p>
+            {#if canBeChecked && model.answers}
+              {@const check = checks[modelKey]}
+              {@const { api, several_tool_calls: severalCalls } = model.answers}
+              <div class="found">
+                {#if api}<p>Uses OpenAI's {apiWords[api.answer]} API. {api.why}</p>{/if}
+                {#if model.checked?.through?.length}<p>Checked through {model.checked.through.join(", ")}.</p>{/if}
+                {#if severalCalls && severalCalls.source === "check"}<p>{severalCalls.answer ? "Makes several tool calls in one reply when it is let." : "Makes one tool call in a reply."} Swage asks for one at a time.</p>{/if}
+                <div class="check-line">
+                  <button type="button" class="btn small" disabled={check?.checking} aria-label={`Check ${modelKey} again`} onclick={() => void checkAgain(modelKey, model.model_id)}><Icon name="retry" /><span>{check?.checking ? "Checking…" : "Check again"}</span></button>
+                  <small>Sends the model a few small requests to find out what it does here. They are listed with your other model calls. What you set below still wins.</small>
+                </div>
+                {#if check && !check.checking}<p class:check-failed={check.failed} role="status">{check.said}</p>{/if}
+              </div>
+            {/if}
             {#if efforts.length || model.default_effort}
               <div class="detail">
                 <label for={`${modelKey}-effort`}>{effortLabel}</label>
@@ -322,12 +358,12 @@
                 <small>Whether the model's earlier reasoning is sent back to it on later requests. The provider default sends it back wherever Swage knows the form the provider takes it in.</small>
               </div>
             {/if}
-            {@render answerSetting(modelKey, model, "accepts_supplied_reasoning", suppliedReasoningLabel, "Whether the model takes reasoning that a plugin's step supplies with a reply.", model.listed?.reasons === false ? false : null, acceptsSuppliedReasoning)}
+            {@render answerSetting(modelKey, model, "accepts_supplied_reasoning", suppliedReasoningLabel, "Whether the model takes reasoning that a plugin's step supplies with a reply.", model.listed?.reasons === false ? false : null, acceptsSuppliedReasoning, model.found?.accepts_supplied_reasoning)}
             {@render answerSetting(modelKey, model, "drops_earlier_reasoning", earlierReasoningLabel, "Whether the provider drops reasoning from replies before your latest message, so the model no longer sees it.", null, dropsEarlierReasoning, model.found?.drops_earlier_reasoning)}
             {#if carriesImages}
-              {@render answerSetting(modelKey, model, "reads_images", readsImagesLabel, "A model that reads no images refuses an attached image before the turn starts, and is told where a tool's images were saved in place of seeing them.", model.listed?.reads_images, readsImages)}
+              {@render answerSetting(modelKey, model, "reads_images", readsImagesLabel, "A model that reads no images refuses an attached image before the turn starts, and is told where a tool's images were saved in place of seeing them.", model.listed?.reads_images, readsImages, model.found?.reads_images)}
             {/if}
-            {@render answerSetting(modelKey, model, "supports_tools", supportsToolsLabel, "A model that takes no tools is offered none, and its turns run without them.", model.listed?.supports_tools, supportsTools)}
+            {@render answerSetting(modelKey, model, "supports_tools", supportsToolsLabel, "A model that takes no tools is offered none, and its turns run without them.", model.listed?.supports_tools, supportsTools, model.found?.supports_tools)}
             {#if !model.from_listing}
               <div class="detail remove">
                 <button type="button" class="btn small danger opt-warn" onclick={() => onremove(modelKey)}>Remove</button>
@@ -498,6 +534,34 @@
   .model-key code {
     font-family: var(--font-mono);
     color: var(--ink-soft);
+  }
+
+  .found {
+    display: grid;
+    gap: var(--space-2);
+    font-size: var(--font-body-sm);
+  }
+
+  .found p,
+  .found small {
+    max-width: var(--measure);
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .found .check-failed {
+    color: var(--warning);
+  }
+
+  .check-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--space-3);
+  }
+
+  .check-line small {
+    flex: 1 1 16rem;
   }
 
   .detail {

@@ -705,7 +705,7 @@ listing (`GET /v1beta/models`) offers the models that serve
 | File | Holds | Written by |
 |---|---|---|
 | `config.toml` | A `[models.entries.<key>]` row for each model the owner decided something about, and the owner's `[models] default`. `offered = false` switches a model off | Settings, `model_provider`, `settings`, or by hand |
-| `model-listings.json`, beside the install's `config.toml` | What each provider last listed, and a default Swage chose | The gateway alone; do not edit it. A file that cannot be read counts as empty, with a warning at start |
+| `model-listings.json`, beside the install's `config.toml` | What each provider last listed, a default Swage chose, and what [checks of a model](#checks-of-a-model) found (`checks`) | The gateway alone; do not edit it. A file that cannot be read counts as empty, with a warning at start |
 
 An unknown key in a row, its `capabilities` or its `effort_parameters` is a
 configuration problem.
@@ -850,9 +850,9 @@ address: the installed program holds the sign-in.
 
 | Settings kind | `protocol` | Endpoint contract |
 |---|---|---|
-| OpenAI Responses | `openai-responses` | Responses API for GPT-family models; appends `/responses` to the base URL |
-| OpenAI | `openai` | Chat Completions; appends `/chat/completions` to the base URL |
-| OpenAI compatible | `openai` | Appends `/chat/completions` to the supplied base URL |
+| OpenAI | `openai` | Chat Completions or Responses, found by asking each model ([Checks of a model](#checks-of-a-model)); appends `/chat/completions` or `/responses` to the base URL |
+| OpenAI compatible | `openai` | The same, on the supplied base URL |
+| None; a release stored it | `openai-responses` | Responses for every model, never asked; shown as **OpenAI** or **OpenAI compatible** with **OpenAI API** set to **Responses** |
 | Anthropic | `anthropic` | Anthropic Messages |
 | Google | `google` | Google generative language API |
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
@@ -867,12 +867,13 @@ every property, so an optional argument would arrive with an invented value
 and two that exclude one another would arrive together. The tool's own
 `required` list and its local validation decide what a call must carry.
 
-For a GPT-family Responses route choose **OpenAI Responses**. An OpenAI-family
-proxy's **Base URL** must include its API prefix (for example
-`https://api.example.com/v1`); a Responses route must serve Responses.
-Anthropic and Google base URLs precede the protocol paths the adapter adds
-(`/v1/messages` and `/v1beta/models/...`, respectively). **OpenAI compatible** selects Chat Completions; it does
-not select Responses. Native OpenAI kinds default to `https://api.openai.com/v1`.
+An OpenAI-family proxy's **Base URL** must include its API prefix (for example
+`https://api.example.com/v1`). `providers.entries.<id>.api`
+(`chat_completions` or `responses`; **OpenAI API** under **More connection
+options**) sets the API for every model on an `openai` provider and is refused
+on any other protocol. Anthropic and Google base URLs precede the protocol
+paths the adapter adds (`/v1/messages` and `/v1beta/models/...`,
+respectively). The **OpenAI** kind defaults to `https://api.openai.com/v1`.
 
 After the provider is saved, every model its listing names is offered
 without being added (key `<provider>/<model>`), less any the listing says
@@ -957,9 +958,10 @@ the returned `reference` verbatim. The IDs below are placeholders:
 
 ```toml
 [providers.entries.gpt]
-protocol = "openai-responses"
+protocol = "openai"
 api_key_secret_ref = "secret://file/<returned-id>"
-# base_url = "https://api.example.com/v1" # only for a Responses-serving proxy
+# base_url = "https://api.example.com/v1" # only for a proxy
+# api = "responses" # or "chat_completions"; unset, each model is asked
 
 [models]
 default = "gpt"
@@ -1056,8 +1058,10 @@ Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
 model's own value, else, for `accepts_supplied_reasoning` alone, `false`
 from the `Listing` where the listing says the model does not reason
 (`listed.reasons == Some(false)`; a listing saying it does reason leaves
-the protocol to answer), else `Protocol::accepts_supplied_reasoning` /
-`::drops_earlier_reasoning`. No listing answers
+the rest to answer), else what a check found
+([Checks of a model](#checks-of-a-model)), else
+`Protocol::accepts_supplied_reasoning` / `::drops_earlier_reasoning` of the
+protocol the model is served over. No listing answers
 `drops_earlier_reasoning`. The
 `model_provider` tool reads its `_source` fields from the same resolution.
 
@@ -1072,9 +1076,9 @@ the protocol to answer), else `Protocol::accepts_supplied_reasoning` /
 
 - Settings: `POST /api/settings/provider-capabilities`
   (`describe_provider_capabilities`, `settings.rs`) answers each protocol's
-  two defaults as `ProtocolDefault { answer, grounds }`; the model row
-  (`ProviderModelManagement.svelte`) shows them as its **Protocol default**
-  choice and sets or clears the model's own value in
+  two defaults as `ProtocolDefault { answer, grounds }`, which the model row
+  (`ProviderModelManagement.svelte`) shows for a row not yet saved; a saved
+  row shows its `found` answers with their sources. The row sets or clears the model's own value in
   `capabilities`, which a save carries whole.
 - `ProviderConfig::with_supplied_reasoning` (set in `startup.rs` provider
   construction) carries the resolved answer; `with_accepted_reasoning`
@@ -1108,8 +1112,8 @@ the protocol to answer), else `Protocol::accepts_supplied_reasoning` /
 `ModelCapabilitiesConfig::short_replies` (`Option<bool>`) says whether
 requests ask the model for short replies, resolved by
 `ModelEndpointConfig::asks_for_short_replies(&ProviderEndpointConfig)` to a
-`SettledAnswer`: the model's own value, else true only for an
-`openai-responses` provider whose `request_base_url()` host is
+`SettledAnswer`: the model's own value, else true only for a
+model served over Responses on a provider whose `request_base_url()` host is
 `api.openai.com` and a model id `gpt-<n>…` with `n` ≥ 5 and no `-chat`
 part. A session's draw at `turn.short_replies_default` answers for a model that
 sets none (see agents-and-permissions.md).
@@ -1117,9 +1121,62 @@ sets none (see agents-and-permissions.md).
 `EntryServing`) carries it, and the Responses adapter sends
 `text: {"verbosity": "low"}` where it is true; no other adapter sends a
 reply-length preference. Config validation refuses `short_replies = true`
-(`false` and unset are accepted) on a row whose provider protocol is not
-`openai-responses` (`Protocol::carries_short_replies`), at
+(`false` and unset are accepted) on a row whose provider is not
+`openai-responses` or `openai` with `api` unset or `responses`, at
 `models.entries.<id>.capabilities.short_replies`.
+
+### Checks of a model
+
+`settings/model_check/` (gateway) finds what neither a person nor a listing
+says by asking the model. `asking.rs` sends the requests and reads the replies,
+`when.rs` decides when, and `mod.rs` keeps the findings.
+
+- **Where answers live.** `ModelListings.checks` in `model-listings.json`, by
+  provider and model for the endpoint asked (`ListingEndpoint`): `found` for the
+  endpoint itself, `upstreams` by the name a relay's replies give
+  (`provider` in OpenRouter's). `ModelListings::found_of` gives a row what holds:
+  `CheckedCapabilities::agreed` over upstreams, and `holding_over` the API the
+  model is spoken to in, since `asked_over` names the API the other answers were
+  asked over. Each answer is a `Checked { answer, failed, checked_at }`; no
+  `answer` is "not known", and a `failed` one never replaces a found one.
+- **Sources** (`CapabilitySource`): `model`, `provider` (the provider's `api`,
+  or `openai-responses`), `listing`, `check`, `protocol_default`, `not_known`.
+- **API.** `ProviderEndpointConfig::settled_api` gives the model's `served_api`
+  and `ModelEndpointConfig::served_over(&Protocol)` the protocol its requests are
+  made in. Every per-model accessor applies `served_over` itself, so pass it the
+  provider's protocol. An adapter, a reasoning format or anything else chosen
+  from a protocol for one model must go through it.
+- **When.** `before_use` runs before a model's provider is built (in
+  `coordinate_turn`, a delegated child and `selected_model_provider`): it asks
+  the API where unknown, waits for it, and queues the rest, which waits until no
+  turn has run for five seconds (ten minutes at most). A save queues up to three
+  models newly offered as rows of the person's, or made Default or Light work.
+  Nothing runs before the gateway serves (`ModelChecks::start`), so a test's
+  scripted endpoint gets no extra request unless it calls that.
+- **Asked again.** A failed API question after 60 seconds, at a use; another
+  failed question after 30 minutes, at a use; an answer of "could not tell"
+  only by `POST /api/settings/providers/{id}/models/check` (`{ model_id }`;
+  **Check again**), which asks everything the listing leaves open.
+- **API question.** A greeting capped at 16 tokens, again without the cap where
+  that is refused with 400 or 422. Any other 4xx, a 5xx or a body that holds no
+  reply tries the other API; 401, 402, 403, 408, 409, 425, 429, a timeout or no
+  connection stops, since neither API would answer.
+- **Reasoning questions.** A code word is put in reasoning alone, then asked for.
+  Naming it is a yes. Otherwise the prompt's token count with and without the
+  reasoning decides: 10 or more apart it reached the model, 3 or fewer it did
+  not, anything between or no counts is "could not tell". So is a small
+  difference for earlier reasoning where the reply that gave it came to fewer
+  than 20 tokens, or the provider did not say: too little to show either way.
+- **Images and tools.** A two-colour picture whose colours must be named; two
+  tool calls asked for at once with `parallel_tool_calls` true where the API
+  takes it. A refusal counts as a no only where the same request without the
+  picture or the tool is answered. A turn's own requests keep
+  `parallel_tool_calls: false`.
+- **Record.** Each request is a `completion` event and a model call with purpose
+  `model_check`, made outside a session and naming the session that set it off.
+  The wording of a check's requests is chosen and recorded for each check at the
+  experiment location `prompts.model_check`.
+  Keeping findings is a configuration change by `model_check`.
 
 ## Providers that run an installed program
 
@@ -1243,9 +1300,8 @@ recorded then as it was last announced: a command left running or cut off by
 Stop has `status` `inProgress`, and under `output` what Codex's model had been
 told of it.
 
-GPT/Codex-family models are also reachable by API key: `openai-responses`
-where they are served over Responses, `openai` only for an endpoint serving
-Chat Completions. Add the upstream model ID under that provider and select it
+GPT/Codex-family models are also reachable by API key through an `openai`
+provider, over whichever of OpenAI's APIs the endpoint answers. Add the upstream model ID under that provider and select it
 with **Make default**. A Codex sign-in supplies no credential for these routes.
 
 ### Antigravity and Claude subscription

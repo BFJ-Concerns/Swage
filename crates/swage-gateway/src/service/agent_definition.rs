@@ -548,6 +548,7 @@ mod validation_tests {
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,
+                served_api: None,
             },
         );
         *state.runtime_config.write().unwrap() = config;

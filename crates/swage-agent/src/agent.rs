@@ -1456,6 +1456,7 @@ mod compaction_caller_tests {
                 provider_stop_reason: None,
                 cost: None,
                 model: None,
+                upstream: None,
             })
         }
 

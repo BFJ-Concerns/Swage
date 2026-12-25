@@ -34,10 +34,14 @@ impl Default for ServerConfig {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
+    /// OpenAI, or an endpoint compatible with it. As a provider's
+    /// protocol it leaves open which of OpenAI's two APIs a model is spoken
+    /// to in ([`ProviderEndpointConfig::api`]); as what serves a model
+    /// ([`ModelEndpointConfig::served_over`]) it is Chat Completions.
     OpenAi,
-    /// The OpenAI Responses API (`POST /v1/responses`) — the envelope
-    /// GPT-family models are addressed with by their native harness. `OpenAi`
-    /// remains Chat Completions for generic OpenAI-compatible endpoints.
+    /// The OpenAI Responses API (`POST /v1/responses`). As a provider's
+    /// protocol, every model on it is spoken to in that API, as one a
+    /// release stored so always was.
     #[serde(rename = "openai-responses")]
     OpenAiResponses,
     #[default]
@@ -79,6 +83,11 @@ pub struct ProviderEndpointConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     pub protocol: Protocol,
+    /// Which of OpenAI's APIs every model on an `openai` provider is
+    /// spoken to in, where a person set it. Unset, each model is asked
+    /// which it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<OpenAiApi>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_secret_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,6 +121,7 @@ impl Default for ProviderEndpointConfig {
         Self {
             display_name: None,
             protocol: Protocol::OpenAi,
+            api: None,
             api_key_secret_ref: None,
             api_key_env: None,
             base_url: None,
@@ -171,13 +181,21 @@ pub struct ModelEndpointConfig {
     /// configuration.
     #[serde(skip)]
     pub listed: ListedCapabilities,
-    /// What checks of the model on its provider found, where its provider's
-    /// endpoint named no upstream; an answer neither the model's own
-    /// settings nor its listing gives is taken from here before the
+    /// What checks of the model on its provider found
+    /// ([`crate::ModelListings::found_of`]); an answer neither the model's
+    /// own settings nor its listing gives is taken from here before the
     /// protocol's. Taken from the saved findings when the catalogue is
     /// served, never written to the configuration.
     #[serde(skip)]
     pub checked: CheckedCapabilities,
+    /// Which of OpenAI's APIs the model is spoken to in on an `openai`
+    /// provider, and what decided it: a person's answer for the provider,
+    /// else what asking the model found. `None` where nothing has, and the
+    /// model is spoken to in Chat Completions. Settled when the catalogue
+    /// is served ([`ProviderEndpointConfig::settled_api`]), never written
+    /// to the configuration.
+    #[serde(skip)]
+    pub served_api: Option<Sourced<OpenAiApi>>,
     /// Whether the provider's listing, when last read, did not name the
     /// model.
     #[serde(skip)]
@@ -211,6 +229,7 @@ impl Default for ModelEndpointConfig {
             offered: true,
             listed: ListedCapabilities::default(),
             checked: CheckedCapabilities::default(),
+            served_api: None,
             missing_from_listing: false,
             from_listing: false,
         }
@@ -219,10 +238,60 @@ impl Default for ModelEndpointConfig {
 
 pub use swage_protocol::client::settings::{
     CapabilitySource, Checked, CheckedCapabilities, EffortParameters, ListedCapabilities,
-    ModelAnswers, ModelCapabilitiesConfig, ReasoningReplay,
+    ModelAnswers, ModelCapabilitiesConfig, OpenAiApi, ReasoningReplay,
 };
 
 impl ModelEndpointConfig {
+    /// The protocol a request for this model is made in on a provider of
+    /// `protocol`: `protocol` itself, but on an `openai` provider the API
+    /// settled for the model ([`Self::served_api`]). Every answer below
+    /// about what `protocol` does for the model is about this one.
+    pub fn served_over(&self, protocol: &Protocol) -> Protocol {
+        match (protocol, self.served_api) {
+            (
+                Protocol::OpenAi,
+                Some(Sourced {
+                    value: OpenAiApi::Responses,
+                    ..
+                }),
+            ) => Protocol::OpenAiResponses,
+            _ => protocol.clone(),
+        }
+    }
+
+    /// Which of OpenAI's APIs the model is spoken to in on a provider of
+    /// `protocol`, and why; `None` where `protocol` speaks neither.
+    pub fn api(&self, protocol: &Protocol) -> Option<ModelAnswer<OpenAiApi>> {
+        let settled = match protocol {
+            Protocol::OpenAi => self
+                .served_api
+                .unwrap_or(Sourced::protocol(OpenAiApi::ChatCompletions)),
+            Protocol::OpenAiResponses => Sourced {
+                value: OpenAiApi::Responses,
+                source: CapabilitySource::Provider,
+            },
+            _ => return None,
+        };
+        let why = match settled.source {
+            CapabilitySource::Provider => "The provider's settings say so.",
+            CapabilitySource::Check => "Swage asked the model, and this API answered.",
+            CapabilitySource::NotKnown => {
+                "Not known: neither API answered when Swage asked. Until one does, Swage uses \
+                 Chat Completions."
+            }
+            CapabilitySource::ProtocolDefault
+            | CapabilitySource::Model
+            | CapabilitySource::Listing => {
+                "Not asked yet: Swage asks the model before it is first used."
+            }
+        };
+        Some(ModelAnswer {
+            answer: settled.value,
+            source: settled.source,
+            why: why.to_owned(),
+        })
+    }
+
     /// How far this model's earlier reasoning is sent back on this protocol:
     /// the model's own setting, else what its provider's listing declares,
     /// else the session's drawn default, else the protocol's default.
@@ -251,6 +320,7 @@ impl ModelEndpointConfig {
         protocol: &Protocol,
         drawn: Option<ReasoningReplay>,
     ) -> Sourced<ReasoningReplay> {
+        let protocol = &self.served_over(protocol);
         if !protocol.supports_reasoning_replay() {
             return Sourced::protocol(ReasoningReplay::Off);
         }
@@ -361,7 +431,7 @@ impl ModelEndpointConfig {
     /// switch: the model's own setting, else its listing's, and `None`
     /// over an adapter that cannot put them anywhere but its own field.
     pub fn effort_parameters(&self, protocol: &Protocol) -> Option<EffortParameters> {
-        if !protocol.carries_effort_parameters() {
+        if !self.served_over(protocol).carries_effort_parameters() {
             return None;
         }
         self.capabilities
@@ -401,6 +471,7 @@ impl ModelEndpointConfig {
     /// weighing its declaration (own, else listed) against what the
     /// adapter puts in a request.
     pub fn served_effort(&self, protocol: &Protocol) -> swage_core::EffortCapability {
+        let protocol = &self.served_over(protocol);
         let documented = protocol.documented_effort_capability(&self.model_id);
         protocol.served_effort_capability(
             &self.model_id,
@@ -424,8 +495,9 @@ impl From<swage_protocol::client::settings::ModelSettings> for ModelEndpointConf
             listed,
             checked,
             // The answers in force and found are worked out from the row,
-            // never read back from a save.
-            answers: _,
+            // never read back from a save; but which API serves the model
+            // is told by them alone.
+            answers,
             found: _,
             missing_from_listing,
             from_listing,
@@ -441,6 +513,10 @@ impl From<swage_protocol::client::settings::ModelSettings> for ModelEndpointConf
             offered,
             listed,
             checked,
+            served_api: answers.and_then(|answers| answers.api).map(|api| Sourced {
+                value: api.answer,
+                source: api.source,
+            }),
             missing_from_listing,
             from_listing,
         }
@@ -460,6 +536,7 @@ impl From<ModelEndpointConfig> for swage_protocol::client::settings::ModelSettin
             offered,
             listed,
             checked,
+            served_api: _,
             missing_from_listing,
             from_listing,
         } = model;
@@ -552,6 +629,54 @@ impl<T> Sourced<T> {
 }
 
 impl ProviderEndpointConfig {
+    /// The protocol the provider's own settings settle on for every model
+    /// it serves: `protocol`, but for an `openai` provider a person set to
+    /// the Responses API, that one.
+    pub fn protocol_by_hand(&self) -> Protocol {
+        match (&self.protocol, self.api) {
+            (Protocol::OpenAi, Some(OpenAiApi::Responses)) => Protocol::OpenAiResponses,
+            (protocol, _) => protocol.clone(),
+        }
+    }
+
+    /// Whether a model row may set the same things on this provider as on
+    /// `other`: their protocols by hand agree, and both or neither ask each
+    /// model which API it answers, which leaves open what a set API rules
+    /// out.
+    pub fn serves_rows_as(&self, other: &Self) -> bool {
+        self.protocol_by_hand() == other.protocol_by_hand()
+            && self.asks_which_api() == other.asks_which_api()
+    }
+
+    /// Whether each model on the provider is asked which of OpenAI's APIs
+    /// it answers.
+    pub fn asks_which_api(&self) -> bool {
+        self.protocol == Protocol::OpenAi && self.api.is_none()
+    }
+
+    /// Which API a model on this provider is spoken to in, given what
+    /// asking it found: the provider's own setting, else the finding.
+    /// `None` where neither says, and on a provider of another protocol.
+    pub fn settled_api(&self, found: Option<Checked<OpenAiApi>>) -> Option<Sourced<OpenAiApi>> {
+        if self.protocol != Protocol::OpenAi {
+            return None;
+        }
+        if let Some(value) = self.api {
+            return Some(Sourced {
+                value,
+                source: CapabilitySource::Provider,
+            });
+        }
+        found.map(|found| Sourced {
+            value: found.answer.unwrap_or(OpenAiApi::ChatCompletions),
+            source: if found.answer.is_some() {
+                CapabilitySource::Check
+            } else {
+                CapabilitySource::NotKnown
+            },
+        })
+    }
+
     /// The base a turn's adapter joins its request paths to: the configured
     /// Base URL, else the protocol's own public endpoint. Empty for an
     /// installed program and for plugin providers, which have no default.
@@ -847,8 +972,8 @@ impl ModelEndpointConfig {
         settled(
             self.capabilities.accepts_supplied_reasoning,
             self.listed.reasons.filter(|reasons| !reasons),
-            None,
-            protocol.accepts_supplied_reasoning(),
+            self.checked.accepts_supplied_reasoning,
+            self.served_over(protocol).accepts_supplied_reasoning(),
         )
     }
 
@@ -861,7 +986,7 @@ impl ModelEndpointConfig {
             self.capabilities.drops_earlier_reasoning,
             None,
             self.checked.drops_earlier_reasoning,
-            protocol.drops_earlier_reasoning(),
+            self.served_over(protocol).drops_earlier_reasoning(),
         )
     }
 
@@ -870,7 +995,20 @@ impl ModelEndpointConfig {
     /// model's row.
     pub fn answers(&self, protocol: &Protocol) -> ModelAnswers {
         ModelAnswers {
+            api: self.api(protocol),
+            accepts_supplied_reasoning: self.accepts_supplied_reasoning(protocol).into(),
             drops_earlier_reasoning: self.drops_earlier_reasoning(protocol).into(),
+            reads_images: self.reads_images(protocol),
+            supports_tools: self.supports_tools(protocol),
+            several_tool_calls: self.checked.several_tool_calls.map(|checked| {
+                settled(
+                    None,
+                    None,
+                    Some(checked),
+                    (false, "a turn asks for one tool call at a time"),
+                )
+                .into()
+            }),
         }
     }
 
@@ -902,6 +1040,7 @@ impl ModelEndpointConfig {
     /// else the protocol's default. Over an adapter that cannot carry
     /// images the answer is no, whatever the setting or listing says.
     pub fn reads_images(&self, protocol: &Protocol) -> ModelAnswer {
+        let protocol = &self.served_over(protocol);
         let default = protocol.reads_images();
         if !protocol.carries_images() {
             return ModelAnswer {
@@ -916,7 +1055,7 @@ impl ModelEndpointConfig {
         settled(
             self.capabilities.reads_images,
             self.listed.reads_images,
-            None,
+            self.checked.reads_images,
             default,
         )
         .into()
@@ -929,8 +1068,8 @@ impl ModelEndpointConfig {
         settled(
             self.capabilities.supports_tools,
             self.listed.supports_tools,
-            None,
-            protocol.supports_tools(),
+            self.checked.supports_tools,
+            self.served_over(protocol).supports_tools(),
         )
         .into()
     }
@@ -943,7 +1082,11 @@ impl ModelEndpointConfig {
             self.capabilities.short_replies,
             None,
             None,
-            short_replies_default(provider, &self.model_id),
+            short_replies_default(
+                &self.served_over(&provider.protocol),
+                provider.request_base_url(),
+                &self.model_id,
+            ),
         )
     }
 }
@@ -953,16 +1096,17 @@ impl ModelEndpointConfig {
 /// Responses endpoint is known to take the preference, and there every GPT
 /// model from GPT-5 on takes it except the chat-tuned ones.
 fn short_replies_default(
-    provider: &ProviderEndpointConfig,
+    protocol: &Protocol,
+    base_url: &str,
     model_id: &str,
 ) -> (bool, &'static str) {
-    if !provider.protocol.carries_short_replies() {
+    if !protocol.carries_short_replies() {
         return (
             false,
             "only the OpenAI Responses API is known to take a reply-length preference",
         );
     }
-    if endpoint_host(provider.request_base_url()) != Some("api.openai.com") {
+    if !is_openais_own(base_url) {
         return (
             false,
             "an endpoint other than OpenAI's own may refuse the Responses API's \
@@ -984,6 +1128,12 @@ fn short_replies_default(
              medium",
         )
     }
+}
+
+/// Whether `base_url` is OpenAI's own endpoint, rather than one compatible
+/// with it.
+pub fn is_openais_own(base_url: &str) -> bool {
+    endpoint_host(base_url) == Some("api.openai.com")
 }
 
 /// The host `base_url` names, without scheme, credentials or port.
@@ -1026,6 +1176,7 @@ impl SettledAnswer {
     pub fn why(&self) -> String {
         match self.source {
             CapabilitySource::Model => "This model's settings say so.".to_owned(),
+            CapabilitySource::Provider => "Its provider's settings say so.".to_owned(),
             CapabilitySource::Listing => "Its provider's model listing says so.".to_owned(),
             CapabilitySource::Check => "A check of the model on its provider found so.".to_owned(),
             CapabilitySource::ProtocolDefault => {
@@ -1623,9 +1774,11 @@ impl ResolvedConfig {
         self.providers.entries.get(&model.provider_id)
     }
 
+    /// The protocol the default model is served over on its provider.
     pub fn default_provider_protocol(&self) -> Protocol {
         self.default_provider_endpoint()
-            .map(|provider| provider.protocol.clone())
+            .zip(self.models.default_model())
+            .map(|(provider, model)| model.served_over(&provider.protocol))
             .unwrap_or(Protocol::OpenAi)
     }
 
@@ -1647,6 +1800,7 @@ impl ResolvedConfig {
                 capabilities: ModelCapabilitiesConfig::default(),
                 listed: Default::default(),
                 checked: CheckedCapabilities::default(),
+                served_api: None,
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,
@@ -1994,9 +2148,6 @@ mod tests {
         assert_eq!(answer.source, CapabilitySource::Model);
     }
 
-    /// Unset, only a Chat Completions model takes supplied reasoning and
-    /// only an Anthropic model keeps earlier reasoning; a model's own
-    /// setting stands on any protocol, and each answer says which it is.
     /// The pattern every answer a check can find follows: a person's own
     /// answer, then what a check found, then the protocol's, with a check
     /// that could not tell held as not known.
@@ -2005,7 +2156,12 @@ mod tests {
         let checked_at = chrono::DateTime::UNIX_EPOCH;
         let checked = |answer| ModelEndpointConfig {
             checked: CheckedCapabilities {
-                drops_earlier_reasoning: Some(Checked { answer, checked_at }),
+                drops_earlier_reasoning: Some(Checked {
+                    answer,
+                    failed: false,
+                    checked_at,
+                }),
+                ..CheckedCapabilities::default()
             },
             ..ModelEndpointConfig::default()
         };
@@ -2056,10 +2212,83 @@ mod tests {
         );
     }
 
+    /// Which API a model on an `openai` provider is spoken to in: what the
+    /// provider sets, then what asking found, then Chat Completions. Every
+    /// answer about the protocol is then about that API.
+    #[test]
+    fn a_model_is_served_over_the_api_its_provider_sets_or_asking_found() {
+        let checked = |answer: Option<OpenAiApi>| Checked {
+            answer,
+            failed: answer.is_none(),
+            checked_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        let provider = |protocol, api| ProviderEndpointConfig {
+            protocol,
+            api,
+            ..ProviderEndpointConfig::default()
+        };
+        let responses = Some(checked(Some(OpenAiApi::Responses)));
+        for (provider, found, served, source) in [
+            (
+                provider(Protocol::OpenAi, None),
+                None,
+                Protocol::OpenAi,
+                Some(CapabilitySource::ProtocolDefault),
+            ),
+            (
+                provider(Protocol::OpenAi, None),
+                responses,
+                Protocol::OpenAiResponses,
+                Some(CapabilitySource::Check),
+            ),
+            (
+                provider(Protocol::OpenAi, None),
+                Some(checked(None)),
+                Protocol::OpenAi,
+                Some(CapabilitySource::NotKnown),
+            ),
+            (
+                provider(Protocol::OpenAi, Some(OpenAiApi::ChatCompletions)),
+                responses,
+                Protocol::OpenAi,
+                Some(CapabilitySource::Provider),
+            ),
+            (
+                provider(Protocol::OpenAiResponses, None),
+                None,
+                Protocol::OpenAiResponses,
+                Some(CapabilitySource::Provider),
+            ),
+            (
+                provider(Protocol::Anthropic, None),
+                None,
+                Protocol::Anthropic,
+                None,
+            ),
+        ] {
+            let model = ModelEndpointConfig {
+                served_api: provider.settled_api(found),
+                ..ModelEndpointConfig::default()
+            };
+            assert_eq!(model.served_over(&provider.protocol), served);
+            assert_eq!(
+                model.api(&provider.protocol).map(|api| api.source),
+                source,
+                "{provider:?}"
+            );
+            assert_eq!(
+                model.accepts_supplied_reasoning(&provider.protocol).answer,
+                served == Protocol::OpenAi,
+                "{provider:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_listing_s_statement_wins_over_a_check() {
         let checked = Some(Checked {
             answer: Some(false),
+            failed: false,
             checked_at: chrono::DateTime::UNIX_EPOCH,
         });
         assert_eq!(
@@ -2078,6 +2307,9 @@ mod tests {
         );
     }
 
+    /// Unset, only a Chat Completions model takes supplied reasoning and
+    /// only an Anthropic model keeps earlier reasoning; a model's own
+    /// setting stands on any protocol, and each answer says which it is.
     #[test]
     fn reasoning_answers_default_by_protocol_and_a_setting_overrides_them() {
         let unset = ModelEndpointConfig::default();
@@ -2486,6 +2718,7 @@ mod tests {
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,
+                served_api: None,
             },
         );
         models.entries.insert(
@@ -2503,6 +2736,7 @@ mod tests {
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,
+                served_api: None,
             },
         );
 

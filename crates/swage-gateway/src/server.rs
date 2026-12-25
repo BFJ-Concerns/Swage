@@ -767,6 +767,10 @@ fn api_routes() -> Router<AppState> {
             post(handlers::providers::discover_provider_models),
         )
         .route(
+            "/api/settings/providers/{id}/models/check",
+            post(handlers::providers::check_provider_model),
+        )
+        .route(
             "/api/settings/provider-capabilities",
             post(handlers::providers::describe_provider_capabilities),
         )

@@ -12,4 +12,10 @@ export type Checked<T> = {
  * the answer is then held as not known, and no guess is kept in its
  * place.
  */
-answer?: T | null, checked_at: string, };
+answer?: T | null,
+/**
+ * Whether the answer is unset because the check's requests failed,
+ * rather than because what came back could not tell. A failure is
+ * usually passing, so the model is asked again later.
+ */
+failed?: boolean, checked_at: string, };

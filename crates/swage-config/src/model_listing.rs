@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ConfigProblem, ConfigProblemKind};
 use crate::model::{
-    CheckedCapabilities, ListedCapabilities, ModelCatalogConfig, ModelEndpointConfig, Protocol,
-    ProviderCatalogConfig, ProviderEndpointConfig,
+    CheckedCapabilities, ListedCapabilities, ModelCatalogConfig, ModelEndpointConfig, OpenAiApi,
+    Protocol, ProviderCatalogConfig, ProviderEndpointConfig, Sourced,
 };
 
 /// The file, beside the global `config.toml`, that holds every provider's
@@ -275,27 +275,46 @@ impl ModelListings {
             .retain(|provider_id, checks| reaches(provider_id, &checks.endpoint));
     }
 
-    /// What checks found of `model_id` while `provider_id` reaches
-    /// `provider`: through `upstream` where the endpoint relays the model
-    /// to an upstream provider it names, else as the endpoint itself
-    /// answered. `None` where no check of it was made on this endpoint.
-    pub fn checked(
+    /// What is known of `model_id` from checks while `provider_id` reaches
+    /// `provider`, and which of OpenAI's APIs it is spoken to in for that:
+    /// what the endpoint itself answered, or where a relay named the
+    /// upstream providers that did, what they all answered, since which of
+    /// them serves the next request is the relay's to choose. An answer
+    /// asked over the API the model is not spoken to in is left out.
+    pub fn found_of(
         &self,
         provider_id: &str,
         provider: &ProviderEndpointConfig,
         model_id: &str,
-        upstream: Option<&str>,
-    ) -> Option<&CheckedCapabilities> {
+    ) -> (CheckedCapabilities, Option<Sourced<OpenAiApi>>) {
         let model = self
             .checks
             .get(provider_id)
-            .filter(|checks| checks.endpoint == ListingEndpoint::of(provider))?
-            .models
-            .get(model_id)?;
-        match upstream {
-            Some(upstream) => model.upstreams.get(upstream),
-            None => Some(&model.found),
+            .filter(|checks| checks.endpoint == ListingEndpoint::of(provider))
+            .and_then(|checks| checks.models.get(model_id));
+        let answered = model.and_then(|model| model.found.api);
+        let api = provider.settled_api(answered);
+        let spoken = match provider.protocol {
+            Protocol::OpenAi => Some(api.map_or(OpenAiApi::ChatCompletions, |api| api.value)),
+            Protocol::OpenAiResponses => Some(OpenAiApi::Responses),
+            _ => None,
+        };
+        let Some(model) = model else {
+            return (CheckedCapabilities::default(), api);
+        };
+        if model.upstreams.is_empty() {
+            return (model.found.clone().holding_over(spoken), api);
         }
+        let upstreams: BTreeMap<_, _> = model
+            .upstreams
+            .iter()
+            .filter(|(_, found)| found.asked_over == spoken)
+            .collect();
+        let found = CheckedCapabilities {
+            api: answered,
+            ..CheckedCapabilities::agreed(upstreams)
+        };
+        (found, api)
     }
 
     /// Keep what a check of `model_id`, made just now on `provider`, found:
@@ -398,15 +417,11 @@ impl ModelCatalogConfig {
                 .get(provider_id)
                 .and_then(|provider| self.listings.for_provider(provider_id, provider))
         };
-        // What a check found of the model as its endpoint answers. A turn
-        // that knows which upstream provider a relay handed it to reads
-        // that upstream's findings from the listings itself.
         let checked_of = |provider_id: &str, model_id: &str| {
             providers
                 .entries
                 .get(provider_id)
-                .and_then(|provider| self.listings.checked(provider_id, provider, model_id, None))
-                .cloned()
+                .map(|provider| self.listings.found_of(provider_id, provider, model_id))
                 .unwrap_or_default()
         };
         let named: HashSet<(String, String)> = rows
@@ -421,7 +436,7 @@ impl ModelCatalogConfig {
             let listing = listing_of(&row.provider_id);
             let listed = listing.and_then(|listing| listing.models.get(&row.model_id));
             row.listed = listed.map(|model| model.listed.clone()).unwrap_or_default();
-            row.checked = checked_of(&row.provider_id, &row.model_id);
+            (row.checked, row.served_api) = checked_of(&row.provider_id, &row.model_id);
             row.missing_from_listing = listing.is_some()
                 && listed.is_none_or(|model| {
                     model.missing
@@ -457,13 +472,15 @@ impl ModelCatalogConfig {
                 {
                     continue;
                 }
+                let (checked, served_api) = checked_of(provider_id, model_id);
                 entries.insert(
                     key,
                     ModelEndpointConfig {
                         provider_id: provider_id.clone(),
                         model_id: model_id.clone(),
                         listed: model.listed.clone(),
-                        checked: checked_of(provider_id, model_id),
+                        checked,
+                        served_api,
                         missing_from_listing: model.missing
                             || model.listed.answers_chat == Some(false),
                         from_listing: true,
@@ -483,12 +500,14 @@ impl ModelCatalogConfig {
             && let [(provider_id, model_id)] =
                 listing_key_readings(&self.default, providers).as_slice()
         {
+            let (checked, served_api) = checked_of(provider_id, model_id);
             entries.insert(
                 self.default.clone(),
                 ModelEndpointConfig {
                     provider_id: (*provider_id).to_owned(),
                     model_id: (*model_id).to_owned(),
-                    checked: checked_of(provider_id, model_id),
+                    checked,
+                    served_api,
                     missing_from_listing: true,
                     from_listing: true,
                     ..ModelEndpointConfig::default()
@@ -626,8 +645,11 @@ mod tests {
         CheckedCapabilities {
             drops_earlier_reasoning: Some(crate::Checked {
                 answer,
+                failed: false,
                 checked_at: chrono::DateTime::UNIX_EPOCH,
             }),
+            asked_over: Some(OpenAiApi::ChatCompletions),
+            ..CheckedCapabilities::default()
         }
     }
 
@@ -687,18 +709,86 @@ mod tests {
             dropped(Some(false)),
         );
 
-        let through = |upstream| listings.checked("local", &endpoint, "alpha", upstream);
-        assert_eq!(through(Some("one")), Some(&dropped(Some(true))));
-        assert_eq!(through(Some("two")), Some(&dropped(Some(false))));
-        assert_eq!(through(Some("three")), None);
-        assert_eq!(
-            through(None),
-            Some(&CheckedCapabilities::default()),
+        let kept = &listings.checks["local"].models["alpha"];
+        assert_eq!(kept.upstreams["one"], dropped(Some(true)));
+        assert_eq!(kept.upstreams["two"], dropped(Some(false)));
+        assert!(
+            kept.found.is_empty(),
             "nothing was found with no upstream named"
         );
 
+        // Which of them answers next is the relay's choice, so the row
+        // reads only what they agree on.
+        let read = |listings: &ModelListings| listings.found_of("local", &endpoint, "alpha").0;
+        let answer = read(&listings).drops_earlier_reasoning.unwrap().answer;
+        assert_eq!(answer, None);
+        assert_eq!(read(&listings).through, ["one", "two"]);
+        listings.record_check(
+            "local",
+            &endpoint,
+            "alpha",
+            Some("two"),
+            dropped(Some(true)),
+        );
+        let answer = read(&listings).drops_earlier_reasoning.unwrap().answer;
+        assert_eq!(answer, Some(true));
+
         let saved: ModelListings = serde_json::from_str(&listings.to_json()).unwrap();
         assert_eq!(saved, listings, "the findings are saved as they are held");
+    }
+
+    /// An answer one upstream gave does not stand for another that was not
+    /// asked, and an upstream asked over the other API is not counted.
+    #[test]
+    fn an_upstream_not_asked_leaves_an_answer_not_known() {
+        let mut listings = ModelListings::default();
+        let endpoint = provider("http://a/v1");
+        let tools = crate::Checked {
+            answer: Some(false),
+            failed: false,
+            checked_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        let with_tools = CheckedCapabilities {
+            supports_tools: Some(tools),
+            ..dropped(Some(true))
+        };
+        let record = |listings: &mut ModelListings, upstream, found| {
+            listings.record_check("local", &endpoint, "alpha", Some(upstream), found);
+        };
+        record(&mut listings, "one", dropped(Some(true)));
+        record(&mut listings, "two", with_tools.clone());
+        let (found, _) = listings.found_of("local", &endpoint, "alpha");
+        assert_eq!(found.supports_tools.unwrap().answer, None);
+        assert_eq!(found.drops_earlier_reasoning.unwrap().answer, Some(true));
+
+        let over_responses = CheckedCapabilities {
+            asked_over: Some(OpenAiApi::Responses),
+            ..dropped(Some(false))
+        };
+        record(&mut listings, "one", over_responses);
+        let (found, _) = listings.found_of("local", &endpoint, "alpha");
+        assert_eq!(found.supports_tools.unwrap().answer, Some(false));
+        assert_eq!(found.through, ["two"]);
+    }
+
+    /// What was asked over one of OpenAI's APIs says nothing of the model
+    /// over the other, which a person can set the provider to.
+    #[test]
+    fn findings_reach_the_row_only_over_the_api_they_were_asked_over() {
+        let mut listings = ModelListings::default();
+        let mut endpoint = provider("http://a/v1");
+        listings.record_check("local", &endpoint, "alpha", None, dropped(Some(false)));
+        let read = |endpoint: &ProviderEndpointConfig| {
+            listings
+                .found_of("local", endpoint, "alpha")
+                .0
+                .drops_earlier_reasoning
+        };
+        assert!(read(&endpoint).is_some());
+        endpoint.api = Some(OpenAiApi::Responses);
+        assert!(read(&endpoint).is_none());
+        endpoint.api = Some(OpenAiApi::ChatCompletions);
+        assert!(read(&endpoint).is_some());
     }
 
     /// The owner's default stays offered when its listing re-types it as a

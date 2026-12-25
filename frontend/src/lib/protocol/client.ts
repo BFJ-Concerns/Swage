@@ -17,6 +17,7 @@ import type { ChannelLinkCodeListResponse } from "./ChannelLinkCodeListResponse"
 import type { ChannelLinkCodeResponse } from "./ChannelLinkCodeResponse";
 import type { ChannelLinkListResponse } from "./ChannelLinkListResponse";
 import type { ChannelStatusListResponse } from "./ChannelStatusListResponse";
+import type { CheckModelRequest } from "./CheckModelRequest";
 import type { CloseBrowserPageRequest } from "./CloseBrowserPageRequest";
 import type { ConversationBranchListResponse } from "./ConversationBranchListResponse";
 import type { ConversationBranchResponse } from "./ConversationBranchResponse";
@@ -55,6 +56,7 @@ import type { MemoryInstructionRequest } from "./MemoryInstructionRequest";
 import type { MemoryInstructionResponse } from "./MemoryInstructionResponse";
 import type { MemoryPageListResponse } from "./MemoryPageListResponse";
 import type { MemoryPageResponse } from "./MemoryPageResponse";
+import type { ModelCheckResponse } from "./ModelCheckResponse";
 import type { ModelDiscoveryResponse } from "./ModelDiscoveryResponse";
 import type { MoveSurfaceModuleRequest } from "./MoveSurfaceModuleRequest";
 import type { OpenBrowserPageRequest } from "./OpenBrowserPageRequest";
@@ -860,6 +862,11 @@ export async function discoverDraftProviderModels(id: string, body: SaveProvider
   if (q != null) query.set("q", q);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<ModelDiscoveryResponse>("POST", `/api/settings/providers/${encodeURIComponent(id)}/models${suffix}`, body);
+}
+
+/** Ask a configured provider's model what it does, with a few small requests, and keep what is found. */
+export async function checkProviderModel(id: string, body: CheckModelRequest): Promise<ModelCheckResponse> {
+  return request<ModelCheckResponse>("POST", `/api/settings/providers/${encodeURIComponent(id)}/models/check`, body);
 }
 
 /** Answer what a turn does with a provider's model rows, saved or draft. */

@@ -36,12 +36,13 @@ pub use model::{
     ContextTransferTargetConfig, EffortParameters, GenerationConfig, GenerationPresetConfig,
     HierarchyLevel, HitlConfig, JudgeConfig, ListedCapabilities, LogLevel, LoggingConfig,
     MemoryConfig, ModelAnswers, ModelCapabilitiesConfig, ModelCatalogConfig, ModelEndpointConfig,
-    ModelPricing, ObservabilityConfig, OutputConfig, PlaintextCredentialPolicy, PricingConfig,
-    Protocol, ProviderCatalogConfig, ProviderEndpointConfig, ProviderRoute,
+    ModelPricing, ObservabilityConfig, OpenAiApi, OutputConfig, PlaintextCredentialPolicy,
+    PricingConfig, Protocol, ProviderCatalogConfig, ProviderEndpointConfig, ProviderRoute,
     PythonExecuteToolConfig, PythonRuntimePolicy, QuestionTimers, ReasoningReplay,
-    RequireApprovalEntry, ResolvedConfig, SandboxConfig, SandboxNetwork, ScopedToolLists, SearchProviderConfig,
-    ServerConfig, SessionsConfig, SettledAnswer, Sourced, TelegramChannelConfig, ToolConfig,
-    ToolPermissionConfig, VoiceConfig, resolve_provider_route,
+    RequireApprovalEntry, ResolvedConfig, SandboxConfig, SandboxNetwork, ScopedToolLists,
+    SearchProviderConfig, ServerConfig, SessionsConfig, SettledAnswer, Sourced,
+    TelegramChannelConfig, ToolConfig, ToolPermissionConfig, VoiceConfig, is_openais_own,
+    resolve_provider_route,
 };
 
 pub use agent_set_endpoints::{

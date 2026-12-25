@@ -16,10 +16,16 @@
 //! ([`swage_protocol::client::settings::Checked`]). A check that could not
 //! tell writes that, and never the answer it would have guessed.
 //!
-//! Sending a check's requests, and recording each with its cost, is the
-//! check's own work and happens before this is called.
+//! [`asking`] sends a check's requests and reads the replies. [`when`]
+//! decides that a model is to be asked, and what.
+
+mod asking;
+mod when;
 
 use swage_config::CheckedCapabilities;
+
+pub use when::{ModelChecks, check_model};
+pub(crate) use when::{before_use, queue_newly_chosen};
 
 use super::{SettingsEdit, SettingsEntity, change_catalogue};
 use crate::config_change::ConfigChangeCaller;
@@ -127,13 +133,22 @@ fn describe(found: &CheckedCapabilities) -> String {
         .as_object()
         .into_iter()
         .flatten()
+        // The API the answers were asked over says how they were found.
+        .filter(|(_, checked)| checked.get("checked_at").is_some())
         .map(|(name, checked)| match checked.get("answer") {
             Some(answer) => format!("{name} is {answer}"),
+            None if checked.get("failed").is_some() => {
+                format!("{name} is not known, since asking failed")
+            }
             None => format!("{name} is not known"),
         })
         .collect::<Vec<_>>()
         .join("; ")
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod asking_tests;
 
 #[cfg(test)]
 mod tests {
@@ -180,8 +195,11 @@ mod tests {
         CheckedCapabilities {
             drops_earlier_reasoning: Some(Checked {
                 answer,
+                failed: false,
                 checked_at: chrono::Utc::now(),
             }),
+            asked_over: Some(swage_config::OpenAiApi::ChatCompletions),
+            ..CheckedCapabilities::default()
         }
     }
 

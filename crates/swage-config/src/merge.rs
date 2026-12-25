@@ -839,6 +839,7 @@ mod tests {
                         state_dir: None,
                         worker_staleness_threshold_ms: None,
                         plaintext_credentials: Default::default(),
+                        api: None,
                     },
                 )])),
             }),
@@ -859,6 +860,7 @@ mod tests {
                         missing_from_listing: false,
                         offered: true,
                         from_listing: false,
+                        served_api: None,
                     },
                 )])),
                 ..Default::default()
@@ -896,6 +898,7 @@ mod tests {
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,
+                served_api: None,
             },
         )]);
 
@@ -939,6 +942,7 @@ mod tests {
                         missing_from_listing: false,
                         offered: true,
                         from_listing: false,
+                        served_api: None,
                     },
                 )])),
             }),
@@ -962,6 +966,7 @@ mod tests {
                         missing_from_listing: false,
                         offered: true,
                         from_listing: false,
+                        served_api: None,
                     },
                 )])),
                 ..Default::default()
@@ -997,6 +1002,7 @@ mod tests {
                         missing_from_listing: false,
                         offered: true,
                         from_listing: false,
+                        served_api: None,
                     },
                 )])),
             }),
@@ -1019,6 +1025,7 @@ mod tests {
                         missing_from_listing: false,
                         offered: true,
                         from_listing: false,
+                        served_api: None,
                     },
                 )])),
                 ..Default::default()

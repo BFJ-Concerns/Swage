@@ -133,12 +133,12 @@ already running, also give it its own port, as in
 
 Open `http://localhost:5173`, then **Settings → Providers**:
 
-1. Choose **Add provider** and the kind for your endpoint. For GPT-family
-   models over the Responses API, choose **OpenAI Responses**
-   (`protocol = "openai-responses"`). **OpenAI** and **OpenAI compatible**
-   use Chat Completions (`protocol = "openai"`). For an OpenAI-family proxy,
-   fill in its **Base URL**, including its API prefix such as `/v1`;
-   other protocols use different paths (see [Provider setup](docs/interfaces-and-tooling.md#provider-setup)).
+1. Choose **Add provider** and the kind for your endpoint: **OpenAI** for
+   OpenAI's own models, **OpenAI compatible** for a proxy or local server that
+   offers an OpenAI-style API. Swage finds out which of OpenAI's APIs each
+   model answers. For an OpenAI-family proxy, fill in its **Base URL**,
+   including its API prefix such as `/v1`; other protocols use different paths
+   (see [Provider setup](docs/interfaces-and-tooling.md#provider-setup)).
    For **OpenAI compatible**, enter a provider name and URL, then choose
    **Connect** to open its fields.
 2. Paste the provider key into **API key** and wait for the saved notice

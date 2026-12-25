@@ -731,6 +731,29 @@ pub fn validate_resolved_catalog_references(
         }
     }
 
+    // Only an `openai` provider leaves which API it is spoken to in open.
+    let mut api_providers = config
+        .providers
+        .entries
+        .iter()
+        .filter(|(_, provider)| {
+            provider.api.is_some() && provider.protocol != crate::Protocol::OpenAi
+        })
+        .collect::<Vec<_>>();
+    api_providers.sort_by_key(|(provider_id, _)| *provider_id);
+    for (provider_id, _) in api_providers {
+        problems.push(make_problem(
+            file_path,
+            Some(format!("providers.entries.{provider_id}.api")),
+            ConfigProblemKind::SemanticError {
+                message: format!(
+                    "provider '{provider_id}' sets which of OpenAI's APIs to use, which only a \
+                     provider with the protocol 'openai' takes; remove the setting"
+                ),
+            },
+        ));
+    }
+
     // The gateway runs one Codex, on one sign-in, for every Codex provider.
     let mut codex_providers = config
         .providers
@@ -771,11 +794,13 @@ pub fn validate_resolved_catalog_references(
                 },
             ));
         }
-        let protocol = config
-            .providers
-            .entries
-            .get(&model.provider_id)
-            .map(|provider| &provider.protocol);
+        // What asking a model finds changes without the owner, as a listing
+        // does, so a row is judged by the API the owner set for its
+        // provider, and where that is left to be found, by what either API
+        // could carry.
+        let provider = config.providers.entries.get(&model.provider_id);
+        let protocol = provider.map(crate::ProviderEndpointConfig::protocol_by_hand);
+        let protocol = protocol.as_ref();
         if let Some(protocol) = protocol
             && model.capabilities.reasoning_replay.is_some()
             && !protocol.supports_reasoning_replay()
@@ -793,13 +818,14 @@ pub fn validate_resolved_catalog_references(
         if let Some(protocol) = protocol
             && model.capabilities.short_replies == Some(true)
             && !protocol.carries_short_replies()
+            && !provider.is_some_and(crate::ProviderEndpointConfig::asks_which_api)
         {
             problems.push(make_problem(
                 file_path,
                 Some(format!("models.entries.{model_id}.capabilities.short_replies")),
                 ConfigProblemKind::SemanticError {
                     message: format!(
-                        "model '{model_id}' asks for short replies, but only an OpenAI Responses provider (openai-responses) carries a reply-length preference; remove the setting"
+                        "model '{model_id}' asks for short replies, but only the OpenAI Responses API carries a reply-length preference; remove the setting"
                     ),
                 },
             ));
@@ -824,7 +850,7 @@ pub fn validate_resolved_catalog_references(
                     "model '{model_id}' names effort request fields that cannot be honoured: {message}"
                 )),
                 (Some(protocol), Ok(())) if !protocol.carries_effort_parameters() => Some(format!(
-                    "model '{model_id}' names the request fields its effort goes in, but only a Chat Completions provider (openai or openrouter) puts effort in fields a model names; remove the setting"
+                    "model '{model_id}' names the request fields its effort goes in, but only Chat Completions (an openai or openrouter provider) puts effort in fields a model names; remove the setting"
                 )),
                 _ => None,
             };
@@ -2771,19 +2797,23 @@ message_ttl_secs = 86400
     #[test]
     fn short_replies_are_refused_where_the_provider_carries_no_reply_length() {
         let mut config = ResolvedConfig::default();
-        for (provider_id, protocol) in [
-            ("chat", crate::Protocol::OpenAi),
-            ("responses", crate::Protocol::OpenAiResponses),
+        let chat = Some(crate::OpenAiApi::ChatCompletions);
+        for (provider_id, protocol, api) in [
+            ("asked", crate::Protocol::OpenAi, None),
+            ("chat", crate::Protocol::OpenAi, chat),
+            ("responses", crate::Protocol::OpenAiResponses, None),
         ] {
             config.providers.entries.insert(
                 provider_id.into(),
                 crate::ProviderEndpointConfig {
                     protocol,
+                    api,
                     ..Default::default()
                 },
             );
         }
         for (id, provider_id, short_replies) in [
+            ("asked-short", "asked", Some(true)),
             ("chat-short", "chat", Some(true)),
             ("chat-long", "chat", Some(false)),
             ("responses-short", "responses", Some(true)),
@@ -2807,6 +2837,31 @@ message_ttl_secs = 86400
             ["models.entries.chat-short.capabilities.short_replies"],
             "{problems:?}"
         );
+    }
+
+    #[test]
+    fn only_an_openai_provider_sets_which_of_openais_apis_to_use() {
+        let mut config = ResolvedConfig::default();
+        for (provider_id, protocol) in [
+            ("openai", crate::Protocol::OpenAi),
+            ("claude", crate::Protocol::Anthropic),
+        ] {
+            config.providers.entries.insert(
+                provider_id.into(),
+                crate::ProviderEndpointConfig {
+                    protocol,
+                    api: Some(crate::OpenAiApi::Responses),
+                    ..Default::default()
+                },
+            );
+        }
+        let problems = validate_resolved_catalog_references(&config, Path::new("config.toml"));
+        let fields: Vec<_> = problems
+            .iter()
+            .filter_map(|problem| problem.field_path.as_deref())
+            .filter(|field| field.rsplit('.').next() == Some("api"))
+            .collect();
+        assert_eq!(fields, ["providers.entries.claude.api"], "{problems:?}");
     }
 
     #[test]

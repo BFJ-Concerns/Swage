@@ -282,6 +282,7 @@
         command: provider.command,
         adapter: provider.adapter,
         state_dir: provider.state_dir,
+        api: provider.api,
         plaintext_credentials: provider.plaintext_credentials,
       };
     }

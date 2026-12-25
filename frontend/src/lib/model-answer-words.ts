@@ -10,6 +10,7 @@ export interface AnswerWords {
 /** Where an answer came from, as a model's row names it. */
 export const answerSourceWords: Record<CapabilitySource, string> = {
   model: "Set on this model",
+  provider: "Set on its provider",
   listing: "From listing",
   check: "Found by a check",
   protocol_default: "Protocol default",

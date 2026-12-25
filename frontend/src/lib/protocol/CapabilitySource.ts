@@ -6,4 +6,4 @@
  * Swage found, a listing's statement over a check, and a check over what
  * is known of the protocol.
  */
-export type CapabilitySource = "model" | "listing" | "check" | "protocol_default" | "not_known";
+export type CapabilitySource = "model" | "provider" | "listing" | "check" | "protocol_default" | "not_known";

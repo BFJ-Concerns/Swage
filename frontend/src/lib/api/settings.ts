@@ -8,6 +8,7 @@ import type {
 } from "../types";
 import type { ProviderCapabilitiesRequest } from "../protocol/ProviderCapabilitiesRequest";
 import type { ProviderCapabilitiesResponse } from "../protocol/ProviderCapabilitiesResponse";
+import type { ModelCheckResponse } from "../protocol/ModelCheckResponse";
 import type { ProviderSignInState } from "../protocol/ProviderSignInState";
 import type { SignInMethod } from "../protocol/SignInMethod";
 import type { StartProviderSignInResponse } from "../protocol/StartProviderSignInResponse";
@@ -53,6 +54,12 @@ export async function describeProviderCapabilities(
   request: ProviderCapabilitiesRequest,
 ): Promise<ProviderCapabilitiesResponse> {
   return generated.describeProviderCapabilities(request);
+}
+
+// Ask one of a saved provider's models what it does. What it finds arrives
+// with the settings, which the gateway announces as changed.
+export async function checkProviderModel(providerId: string, modelId: string): Promise<ModelCheckResponse> {
+  return generated.checkProviderModel(providerId, { model_id: modelId });
 }
 
 export async function fetchRestartStatus(): Promise<RestartStatusResponse> {
