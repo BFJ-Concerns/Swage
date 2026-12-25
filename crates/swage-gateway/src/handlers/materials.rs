@@ -8,7 +8,8 @@ use crate::{
     config_change::RouteCaller,
     error::{ApiError, Json, Path},
     material::{
-        CreateMaterialRequest, MaterialListResponse, MaterialResponse, PromoteMaterialRequest,
+        AttachedMaterialsResponse, CreateMaterialRequest, MaterialListResponse, MaterialResponse,
+        PromoteMaterialRequest,
     },
     state::AppState,
 };
@@ -40,6 +41,17 @@ pub async fn list_session_materials(
 ) -> Result<Json<MaterialListResponse>, ApiError> {
     Ok(Json(
         crate::material::list_session_materials(&state, id).await?,
+    ))
+}
+
+/// `GET /api/sessions/:id/materials/attached` — the titles of the materials
+/// attached to a session now.
+pub async fn list_attached_materials(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<AttachedMaterialsResponse>, ApiError> {
+    Ok(Json(
+        crate::material::list_attached_materials(&state, id).await?,
     ))
 }
 

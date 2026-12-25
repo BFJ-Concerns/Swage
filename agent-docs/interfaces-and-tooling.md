@@ -433,6 +433,10 @@ from `GET /api/threads/{id}` (`ConversationThreadDetail`).
 
 All four routes are in the client route manifest.
 
+Making or abandoning a branch sends `session_updated` for its conversation,
+and a view open on the conversation reads its branches again on that signal,
+so a branch an agent makes or closes shows without a reload.
+
 To edit or repeat a request, branch with `before: true` at the request's
 message and submit the new text with `POST /api/turns`, `thread_id` set to
 the branch's thread. A person-authored
@@ -703,6 +707,7 @@ agents to read.
 |---|---|
 | `POST /api/materials` | Registers material and answers `201` with a `MaterialResponse`, whose `id` the other requests take |
 | `GET /api/sessions/{id}/materials`, `GET /api/topics/{id}/materials` | Lists a session's or a topic's material, `{"materials": […]}`, each with its `status` |
+| `GET /api/sessions/{id}/materials/attached` | Lists what is attached to a session now, `{"materials": [{"id", "title"}]}` (`AttachedMaterialsResponse`): no text, and nothing archived or moved elsewhere |
 | `GET /api/materials/{id}` | Reads one, with its `content_text` |
 | `POST /api/materials/{id}/archive`, `POST /api/materials/{id}/restore` | Takes one out of context, or puts it back |
 
@@ -728,7 +733,14 @@ budget. Read any other with `material_read`: `id`, optional `offset_bytes`
 bounded by `[tools] max_output_bytes`. Archived material, and material of
 another session or topic, is left out of the context and refused by
 `material_read`. The requests above, and the `conversation` tool's
-`list_session_materials`, still return archived material with its text.
+`list_session_materials`, still return archived material with its text;
+only the `attached` listing leaves both out.
+
+A change to a session's material, whoever makes it, sends
+`session_materials_changed` with the `session_id` on the work-surface
+channel. The composer reads the `attached` listing again on it, so its
+list costs nothing at a turn's start and end, which send `session_updated`
+alone, and no session list is read again for a file attached.
 
 The composer's **Attach files** and **Attach folder** register text files as
 session material. A folder of more than 500 files, dot-paths aside, is
@@ -1310,6 +1322,24 @@ instead. Preserve the encryption key with the database in backups: a different
 key cannot decrypt stored credentials. Never include the key's contents in
 logs or documentation.
 
+### Masking registered values
+
+`SecretManager::known_values` reads every active secret and makes the result
+the set each record writer masks through (`RegisteredSecretValues` in
+`swage-core/src/secret_masking.rs`). The gateway reads it before the start
+records anything. A secret that cannot be read keeps the last value read for
+it and leaves the others alone. `store_value` holds a new value in the set
+from before the store is written. Readings are ordered by when they began,
+so one that a change or a newer reading overtook never drops a stored value.
+A value under four characters (`SHORTEST_MASKED_SECRET`) is not masked,
+because it occurs by chance in ordinary text.
+
+`GET /api/secrets` answers with `problems` beside `secrets`: each active
+secret that is `unreadable` or `too_short_to_hide`, with `secret_id`, `name`
+and a `detail` for the person. Secrets owned by `harness` are left out, since
+an installed program that nobody has signed in to has none to read. Settings
+→ Security shows them (`StoredSecretProblems.svelte`).
+
 ### File backend
 
 The file is re-read on every resolution. When `json_pointer` is absent, the
@@ -1345,7 +1375,7 @@ The request fields (`CreateSecretRequest` in `secret.rs`):
 | `material_kind` | Yes | What the secret is — `"provider_key"` for provider credentials |
 | `owner_kind` | Yes | Who owns it — `"operator"`, `"harness"`, etc. `"agent"` is the gateway's mark on a secret an agent stored, and is refused from anyone else with `validation_error` |
 | `backend_kind` | Yes | `"file"`, `"env"`, or `"managed"` |
-| `scope_kind` | Yes | Scope category — `"provider"`, `"plugin"`, `"site"`, `"global"`, etc. |
+| `scope_kind` | Yes | Scope category — `"provider"`, `"plugin"`, `"site"`, `"global"`, etc. `"provider"` keeps the key from plugins and websites and does not hold it to the provider in `scope_id`: every provider entry that names the reference sends it |
 | `scope_id` | For `site` | Scope within the category. For `site`, the site's address alone (`https://example.org`), stored as its origin; anything else is refused with `validation_error` |
 | `external_reference` | No | File path (for `file`) or env var name (for `env`) |
 | `metadata` | No | Backend-specific; `{"json_pointer": "..."}` for `file` |
@@ -1888,10 +1918,12 @@ stable until restart completes.
 
 `POST /api/settings/restart` (`settings::restart_gateway`, Settings' **Restart
 Swage** and the `settings` tool's `restart_gateway`) restarts the gateway from
-within, however it was started. `startup::check_fresh_start` first checks that
-the program is there and that the store, the saved bind defaults
-(`service.json`), the configuration and the provider call placement can be
-read; a failure is refused and the gateway runs on. The
+within, however it was started. `startup::FreshStart::check` first checks that
+the program is there, that the data root's path still leads to the directory
+the gateway holds, that the store, the configuration, the managed secret key and
+the provider call placement can be read, and that the address to serve on is
+one, whether the command line, `service.json` or `config.toml` gives it; a
+failure is refused and the gateway runs on. The
 gateway then stops as at any stop, and `self_restart.rs` (`StartedAs`)
 replaces its process with the program at the same path, under the arguments
 and environment it was started with, keeping its PID and passing on its hold.
@@ -3219,7 +3251,8 @@ process why it stops (`PluginProcessStopReason`): `session_closed`,
 `removed` (the plugin removed) or `boundary_changed` (checked in
 `ProcessPlugin::invoke_tool`: at the next tool call, a serving process
 whose boundary differs from the call's is stopped and one is started under
-the call's boundary).
+the call's boundary). Under `sandbox.network = "proxy"` its connections end
+with the turn that last called it (`ProcessLauncher::egress`).
 
 Host grants (`HostGrant`) and the functions they add to `swage`; a function
 whose grant is absent is not defined:
@@ -3586,10 +3619,14 @@ outcome.
 - `GET`/`PUT /api/settings/provider-wrappers` read and replace the saved list, on
   **Settings → Providers** and through the `settings` tool. The answer has `saved`,
   `offered` (what serving plugins declare) and `restart_required`, true while the
-  saved list differs from the one in force. A save refuses an added wrapper that
-  could not be met, keeps one already listed whatever its state, and records a
-  `configuration_change` under `provider_call_placement` (`action`
-  `save_provider_wrappers`).
+  saved list differs from the one in force, as the file stands when it is asked:
+  the same answer `GET /api/settings` and `GET /api/settings/restart-required`
+  give.
+- A save may carry `replaces`, the saved list it was made from, as the page does,
+  and is answered 409 where another has been saved since. It sends
+  `settings_changed`, refuses an added wrapper that could not be met, keeps one
+  already listed whatever its state, and records a `configuration_change` under
+  `provider_call_placement` (`action` `save_provider_wrappers`).
 - `GET /api/plugins` carries `provider_calls`: the file's path and each placed
   wrapper with its `problem` and `evidence` sources.
 - No file tool writes the file, under any grant or by another name. A sandbox that

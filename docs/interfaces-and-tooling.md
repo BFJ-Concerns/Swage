@@ -528,7 +528,8 @@ recorded message has a branch action, a thread switcher shows when branches
 exist, and the composer sends on whichever thread is active. A branch can be
 abandoned — a terminal state that keeps its history and lineage but takes no
 further turns. Both branching and abandoning are recorded in the session's
-audit trail.
+audit trail, and a branch that an agent or another browser makes or abandons
+shows in a conversation already open.
 
 Two actions branch and send in one step, while no reply is streaming:
 
@@ -659,7 +660,8 @@ attachments: choose those with **Attach files** instead. It rejects the whole
 folder if more than 500 files remain, before checking their size or content.
 For an accepted folder it skips empty files, files over 1 MiB and decoded
 files containing a NUL character. The list under the message field shows the
-session's active material, and **Remove** archives one.
+session's active material, kept current when an agent or another browser
+attaches or removes some, and **Remove** archives one.
 
 Each turn's context carries the active material of its session and, inside a
 topic, of that topic: one entry per material with its title, type, size and
@@ -1482,6 +1484,16 @@ the setting of the provider that serves voice.
 The secret manager resolves `secret://` references and audits successful
 access. Provider request captures and provider-attempt errors use active
 secret values for redaction; this does not promise general log redaction.
+Each active secret's value is hidden this way from the moment it is stored,
+in what Swage records and in what its pages and API answer. The exception is
+a value shorter than four characters. Such a value turns up by chance all
+through ordinary text, so Swage leaves it as it is.
+
+A secret Swage cannot read does not affect the others. **Settings →
+Security** names each such secret under **Stored secrets that need
+attention**, says why, and takes a new value for one Swage keeps itself. It
+names a secret too short to be hidden there too.
+
 Three backends determine where a secret's value lives:
 
 - **Managed** — encrypted at rest in the gateway's own SQLite store. Used by
@@ -1550,11 +1562,14 @@ the key inline in the JSON body:
 }
 ```
 
-Replace the placeholder with the key. Use the returned `reference` verbatim
-in `api_key_secret_ref`. The create response includes the submitted value
-in `revealed_value`; keep the response out of logs and reports. `owner_kind`
-is a label of your own, except `agent`, which marks a secret an agent
-stored and is refused here.
+Replace the placeholder with the key. Use the returned `reference` verbatim in
+`api_key_secret_ref`. The `provider` scope keeps a key from plugins and
+websites, and Settings offers it for the provider `scope_id` names alone. It
+does not stop another entry in `config.toml` from naming the same reference:
+every provider entry that names a key sends it. The create response includes
+the submitted value in `revealed_value`; keep the response out of logs and
+reports. `owner_kind` is a label of your own, except `agent`, which marks a
+secret an agent stored and is refused here.
 
 `POST /api/secrets/{id}/rotate` replaces the `value`, which must be one the
 secret could have been created with. For a secret read from an environment
@@ -2742,7 +2757,11 @@ Each stop is announced to the process with its reason (`session_closed`,
 `gateway_stopping`). The audit trail records a start as
 `plugin_process_started`, an orderly stop as `plugin_process_stopped` with
 its reason, and a process that ends on its own as
-`plugin_process_exited`. The process runs under the same
+`plugin_process_exited`. Where the sandbox's
+network is `proxy`, the process has the network only while a turn that called
+it runs: its connections are cut when that turn ends or is stopped, or when
+another turn calls it, and each call opens the network again under the hosts
+allowed then. The process runs under the same
 boundary the session's turn runs its commands under — the sandbox with its
 filesystem rules, the permitted fallback's rules alone, or none where the
 turn itself has none — with a clean environment, and speaks the

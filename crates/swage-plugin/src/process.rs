@@ -31,7 +31,7 @@ use swage_protocol::plugin::{
     PluginProcessStopReason,
 };
 use swage_sandbox::egress::EgressProxy;
-use swage_sandbox::{ChildProcessManager, EgressSetup, SocketManager};
+use swage_sandbox::{ChildProcessManager, SocketManager, TurnEgress};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
@@ -103,10 +103,10 @@ pub trait ProcessLauncher: Send + Sync {
 
     /// What decides and records the process's connections, where its
     /// boundary leaves it no other route to the network. One proxy serves
-    /// the process for as long as it runs; each call puts its own launcher's
-    /// setup in place, so a connection is decided and recorded for the turn
-    /// that called last.
-    fn egress(&self) -> Option<EgressSetup> {
+    /// the process for as long as it runs; each call puts its own turn in
+    /// place, so a connection is decided and recorded for the turn that
+    /// called last, and lasts no longer than that turn.
+    fn egress(&self) -> Option<TurnEgress> {
         None
     }
 
@@ -491,8 +491,8 @@ impl ProcessPlugin {
                 || PluginError::Stopped,
             )
             .await?;
-        if let (Some(proxy), Some(setup)) = (&process.egress, launcher.egress()) {
-            proxy.serve_under(setup);
+        if let (Some(proxy), Some(turn)) = (&process.egress, launcher.egress()) {
+            proxy.serve_under(turn);
         }
         let outcome = process.invoke(tool, params, context, host).await;
         if let Err(PluginError::ProcessExited(_)) = &outcome {
@@ -600,7 +600,7 @@ impl ServingProcess {
             .map_err(|error| PluginError::Process(error.to_string()))?;
         let egress = launcher
             .egress()
-            .map(EgressProxy::start)
+            .map(EgressProxy::start_for_turn)
             .transpose()
             .map_err(|error| PluginError::Process(error.to_string()))?;
         let command = launcher.command(

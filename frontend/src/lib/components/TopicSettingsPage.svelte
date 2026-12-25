@@ -13,7 +13,7 @@
   import { topicSettingsLabels as labels } from "../protocol/settings-labels";
   import { sessionOutcomeLabel } from "../session-outcome";
   import { untrack } from "svelte";
-  import { watchSessionList } from "../gateway-signal-updates";
+  import { watchGatewaySignals, watchSessionList } from "../gateway-signal-updates";
   import WorkspaceAccessOptions from "./WorkspaceAccessOptions.svelte";
   import {
     attachTopicWorkspace,
@@ -34,7 +34,7 @@
   import type { LibraryEntrySummary } from "../protocol/LibraryEntrySummary";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import type { TopicSettingsTab } from "../router";
-  import type { Topic, ConversationSummary, WorkspaceAttachment } from "../types";
+  import type { Topic, ConversationSummary, ServerEvent, WorkspaceAttachment } from "../types";
 
   interface Props {
     topic: Topic | null;
@@ -115,6 +115,8 @@
 
   const topicId = $derived(topic?.id);
   let workspaceLoad = 0;
+  // The read that first fills the page for the topic in view.
+  let firstLoad: Promise<void> = Promise.resolve();
   $effect(() => {
     const selected = topicId;
     untrack(() => {
@@ -124,10 +126,45 @@
       sessionCount = 0;
       typedPlaces = {};
       isLoading = false;
-      if (selected) void loadTopicSettings();
+      firstLoad = selected ? loadTopicSettings() : Promise.resolve();
     });
     return () => { workspaceLoad += 1; };
   });
+
+  // A folder attached, trusted, moved or detached anywhere else — another
+  // tab, an agent the person allowed — reaches the open page through the
+  // gateway's settings signal.
+  const FOLDER_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set(["settings_changed", "lagged"]);
+  $effect(() => {
+    const selected = topicId;
+    if (!selected) return;
+    let watching = true;
+    const stop = watchGatewaySignals(FOLDER_SIGNALS, async () => {
+      // A change made while the first read was on its way may not be in it.
+      await firstLoad;
+      // The page may have been closed, or turned to another topic, while
+      // that read was awaited: nothing is read for a page that has gone.
+      if (watching) await refreshWorkspaces(selected);
+    });
+    return () => {
+      watching = false;
+      stop();
+    };
+  });
+
+  // Read the topic's folders again without taking the page away. Paths
+  // being typed for folders that have moved stay as typed.
+  async function refreshWorkspaces(selected: string): Promise<void> {
+    const generation = workspaceLoad;
+    try {
+      const workspaceList = await listTopicWorkspaces(selected);
+      if (generation !== workspaceLoad || topic?.id !== selected) return;
+      workspaces = workspaceList;
+      workspacesLoaded = true;
+    } catch {
+      // A failed read leaves the folders as they were shown.
+    }
+  }
 
   $effect(() => {
     const topicId = topic?.id;
@@ -165,29 +202,81 @@
     };
   });
 
-  // The surfaces tab loads its library and defaults when it is shown,
-  // whether the page mounted on it or the user moved to it.
+  // The surfaces tab reads its library and defaults each time it is shown,
+  // whether the page mounted on it or the user moved to it, and again when
+  // the gateway says either may have changed: a default surface added or
+  // taken off anywhere else, or a surface saved to the library or removed
+  // from it. Nothing is read for the tab while another is showing, so a
+  // change made meanwhile is met by the read on the way back.
+  const SURFACE_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set(["settings_changed", "library_updated", "lagged"]);
+  // The read that first fills the tab, and a count of the reads begun
+  // since, so that an older answer never replaces a newer one.
+  let firstSurfaceLoad: Promise<void> = Promise.resolve();
+  let surfaceReads = 0;
+  // The tags field is filled from the topic once, when the tab is first
+  // shown, so no read of the lists replaces tags being typed.
+  let tagsFilled = false;
   $effect(() => {
-    if (tab === "surfaces" && !surfacesLoaded) void loadSurfaceSettings();
+    const selected = topicId;
+    if (!selected || tab !== "surfaces") return;
+    let showing = true;
+    const readAgain = async (): Promise<void> => {
+      // A change made while the first read was on its way may not be in it.
+      await firstSurfaceLoad;
+      if (!showing) return;
+      // A first read that failed is tried again; its notice says so if it fails.
+      if (!surfacesLoaded) return loadSurfaceSettings();
+      const read = ++surfaceReads;
+      try {
+        const [catalogue, defaults] = await Promise.all([listLibrary(), listTopicDefaultSurfaces(selected)]);
+        if (!showing || read !== surfaceReads) return;
+        library = catalogue.entries;
+        defaultSurfaces = defaults.entries;
+      } catch {
+        // A failed read leaves the surfaces as they were shown.
+      }
+    };
+    untrack(() => {
+      if (!tagsFilled) {
+        tagsDraft = (topic?.tags ?? []).join(", ");
+        tagsFilled = true;
+      }
+      void (surfacesLoaded ? readAgain() : loadSurfaceSettings());
+    });
+    const stop = watchGatewaySignals(SURFACE_SIGNALS, readAgain);
+    return () => {
+      showing = false;
+      stop();
+    };
   });
 
-  async function loadSurfaceSettings(): Promise<void> {
+  function loadSurfaceSettings(): Promise<void> {
+    firstSurfaceLoad = readSurfaceSettings();
+    return firstSurfaceLoad;
+  }
+
+  // Fill the tab's lists: the library and the topic's defaults. Where
+  // another read was begun after this one, that one fills the tab and says
+  // how it went, and this one's answer is dropped whole.
+  async function readSurfaceSettings(): Promise<void> {
     if (!topic) return;
     isLoadingSurfaces = true;
     surfaceError = null;
+    const read = ++surfaceReads;
     try {
       const [catalogue, defaults] = await Promise.all([
         listLibrary(),
         listTopicDefaultSurfaces(topic.id),
       ]);
+      if (read !== surfaceReads) return;
       library = catalogue.entries;
       defaultSurfaces = defaults.entries;
-      tagsDraft = (topic.tags ?? []).join(", ");
       surfacesLoaded = true;
     } catch (err) {
+      if (read !== surfaceReads) return;
       surfaceError = err instanceof Error ? err.message : "The surface library could not be read.";
     } finally {
-      isLoadingSurfaces = false;
+      if (read === surfaceReads) isLoadingSurfaces = false;
     }
   }
 

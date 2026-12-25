@@ -16,7 +16,8 @@
 
   let { topicId = null, topics = [], generalName = "General" }: Props = $props();
 
-  const scopeName = $derived(topicId ? topics.find((topic) => topic.id === topicId)?.name ?? topicId : generalName);
+  const nameOf = (id: string | null | undefined) => id ? topics.find((topic) => topic.id === id)?.name ?? id : generalName;
+  const scopeName = $derived(nameOf(topicId));
 
   let channels = $state<ChannelStatusResponse[]>([]);
   let links = $state<ChannelLinkResponse[]>([]);
@@ -126,7 +127,7 @@
             <article>
               <h3>{channelName(code.integration)}</h3>
               {#if code.integration === "telegram"}
-                <p>Send this command to your Telegram bot to link your chat.</p>
+                <p>Send this command to your Telegram bot to link your chat to {nameOf(code.topic_id)}.</p>
                 <code>{`/link ${code.link_code}`}</code>
               {:else if code.integration === "dev_dm"}
                 <p>This code belongs to the development direct-message integration. Its inbound API links conversations directly; code redemption is not available.</p>
