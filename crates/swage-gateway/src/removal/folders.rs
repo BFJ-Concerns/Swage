@@ -13,7 +13,8 @@
 //!   worker is;
 //! - a place the person allowed other conversations to use;
 //! - a link put where the folder was, which leads somewhere else;
-//! - another filesystem mounted inside it.
+//! - something mounted in it: another filesystem, or a folder bound there
+//!   from the same one.
 //!
 //! A folder any of these holds is left where it is, and the deletion says
 //! so with the reason ([`KeptFolder`]). Links inside a folder that is
@@ -239,7 +240,7 @@ fn remove_one(data_root: &Path, folder: &Path, holds: &[Hold]) -> Result<(), Str
     }
     if let Some(mounted) = mounted_inside(&resolved) {
         return Err(format!(
-            "another filesystem is mounted inside it, at {}",
+            "something is mounted in it, at {}",
             mounted.display()
         ));
     }
@@ -247,10 +248,60 @@ fn remove_one(data_root: &Path, folder: &Path, holds: &[Hold]) -> Result<(), Str
     std::fs::remove_dir_all(&resolved).map_err(|error| format!("it could not be removed ({error})"))
 }
 
-/// The first folder inside `folder` that is on another filesystem than it.
-/// What is mounted there is not the conversation's, whoever mounted it.
+/// The first place at or inside `folder` where something is mounted. What
+/// is mounted there is not the conversation's, whoever mounted it.
 #[cfg(unix)]
 fn mounted_inside(folder: &Path) -> Option<PathBuf> {
+    // The kernel's own list names a folder bound from the same filesystem
+    // too. Its device is the folder's, so no look at devices tells it, and
+    // removing the folder would empty the place it was bound from.
+    #[cfg(target_os = "linux")]
+    if let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") {
+        return mounted_in(&mounts, folder);
+    }
+    on_another_device(folder)
+}
+
+/// The first mount point at or inside `folder` in `mounts`, which is in the
+/// form of Linux's `/proc/<pid>/mountinfo`: one mount to a line, its mount
+/// point the fifth field, with a space, tab, newline or backslash in it
+/// written as a backslash and three octal digits.
+#[cfg(target_os = "linux")]
+fn mounted_in(mounts: &str, folder: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    mounts
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .map(|written| {
+            let written = written.as_bytes();
+            let mut point = Vec::with_capacity(written.len());
+            let mut at = 0;
+            while at < written.len() {
+                let escaped = (written[at] == b'\\')
+                    .then(|| written.get(at + 1..at + 4))
+                    .flatten()
+                    .and_then(|digits| std::str::from_utf8(digits).ok())
+                    .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+                match escaped {
+                    Some(byte) => {
+                        point.push(byte);
+                        at += 4;
+                    }
+                    None => {
+                        point.push(written[at]);
+                        at += 1;
+                    }
+                }
+            }
+            PathBuf::from(std::ffi::OsString::from_vec(point))
+        })
+        .find(|point| point.starts_with(folder))
+}
+
+/// The first folder inside `folder` that is on another filesystem than it:
+/// what can be told of mounts where the kernel's list cannot be read.
+#[cfg(unix)]
+fn on_another_device(folder: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let device = folder.symlink_metadata().ok()?.dev();
     let mut pending = vec![folder.to_path_buf()];
@@ -277,4 +328,51 @@ fn mounted_inside(folder: &Path) -> Option<PathBuf> {
 #[cfg(not(unix))]
 fn mounted_inside(_: &Path) -> Option<PathBuf> {
     None
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    // Two lines of the kernel's list: the root, and a folder bound into a
+    // session's folder from the same filesystem, in a path with a space.
+    const MOUNTS: &str = "\
+        24 1 259:2 / / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw\n\
+        91 24 259:2 /home/sam/club\\040site /data/scratch/general/sessions/one/club\\040site rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw\n";
+
+    #[test]
+    fn a_folder_bound_into_a_sessions_folder_is_found_though_its_device_is_the_same() {
+        assert_eq!(
+            mounted_in(MOUNTS, Path::new("/data/scratch/general/sessions/one")),
+            Some(PathBuf::from(
+                "/data/scratch/general/sessions/one/club site"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_mount_on_the_folder_itself_is_found() {
+        assert_eq!(
+            mounted_in(
+                MOUNTS,
+                Path::new("/data/scratch/general/sessions/one/club site")
+            ),
+            Some(PathBuf::from(
+                "/data/scratch/general/sessions/one/club site"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_mount_beside_the_folder_or_above_it_is_not_one_in_it() {
+        // `one` is not inside `on`, and the root is above both.
+        assert_eq!(
+            mounted_in(MOUNTS, Path::new("/data/scratch/general/sessions/on")),
+            None
+        );
+        assert_eq!(
+            mounted_in(MOUNTS, Path::new("/data/scratch/general/sessions/two")),
+            None
+        );
+    }
 }

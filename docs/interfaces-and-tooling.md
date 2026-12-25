@@ -527,8 +527,7 @@ topic removes the scratch directory of each session in it. A folder you
 attached is never touched. A scratch directory stays on the disk where
 something else uses it: a folder you attached is inside it, another session
 was given a place in it to work, you allowed other sessions to use a place in
-it, a link has been put in its place, or another filesystem is mounted inside
-it. The page then says that it was kept, where it is and why, and so does the
+it, a link has been put in its place, or something is mounted inside it. The page then says that it was kept, where it is and why, and so does the
 answer an agent gets. A link inside a directory that is removed is removed as
 a link, and what it leads to stays. The folders a session's helpers worked in
 are those helpers' own, and stay with them.
