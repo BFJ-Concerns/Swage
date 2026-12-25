@@ -667,7 +667,8 @@ you answer it; "don't ask again" is remembered like any other answer. Each
 switch, and each refusal, is recorded in the audit trail. After a switch, a
 browser page the session left open is held to the new preset: a site it
 opened under the old one is decided again, unless the browser's allowed
-sites or a remembered answer cover it.
+sites or a remembered answer cover it. A process a plugin kept for the
+session stops, and starts under the new preset when it is next needed.
 
 What an agent starts is held to the preset of the session the agent is
 working in, as that preset stands when the work starts:

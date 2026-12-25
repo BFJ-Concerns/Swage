@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 use crate::config_change::{ConfigChange, ConfigChangeCaller, RouteCaller, record_config_change};
 use crate::error::ApiError;
+use crate::plugin::process::{LimitsChangedFor, limits_changed};
 use crate::question::{SessionAnswers, deadline, question_place};
 use crate::state::AppState;
 use crate::work_behind::Behind;
@@ -495,6 +496,8 @@ async fn publish_switch(
     if let Some(browser) = state.browser_runtime.host().await {
         browser.forget_sites(&session_id.to_string());
     }
+    // Nor may a plugin's process keep what the old one let it reach.
+    limits_changed(state, LimitsChangedFor::Session(session_id)).await;
     let (source, _) = ConfigChangeCaller::OPERATOR_HTTP.audit_fields();
     record_config_change(
         state,

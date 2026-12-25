@@ -455,22 +455,9 @@ impl ProcessPlugin {
         launcher: &dyn ProcessLauncher,
     ) -> Result<Value, PluginError> {
         let session = context.session_id.clone();
-        // A process started under another boundary than this call's turn
-        // places processes under — the sandbox switched on since, say — is
-        // stopped, and this call starts one under the turn's own.
-        if let Some(serving) = self.keeper.current(&session).await
-            && serving.boundary != launcher.boundary()
-            && self
-                .keeper
-                .stop(&session, PluginProcessStopReason::BoundaryChanged)
-                .await
-        {
-            self.observer.stopped(
-                &self.spec.plugin,
-                &session,
-                PluginProcessStopReason::BoundaryChanged,
-            );
-        }
+        // Where this call's turn places processes under another boundary,
+        // this call starts one under the turn's own.
+        self.hold_to(&session, launcher).await;
         let process = self
             .keeper
             .get_or_start(
@@ -503,18 +490,24 @@ impl ProcessPlugin {
         outcome
     }
 
-    /// The session has closed: stop its process, if one is serving.
-    pub async fn stop_session(&self, session: &str) -> bool {
-        let stopped = self
-            .keeper
-            .stop(session, PluginProcessStopReason::SessionClosed)
-            .await;
+    /// Stop `session`'s process where it was started under another boundary
+    /// than `launcher` places one under now — the sandbox switched on since,
+    /// say; `true` if one was stopped.
+    pub async fn hold_to(&self, session: &str, launcher: &dyn ProcessLauncher) -> bool {
+        match self.keeper.current(session).await {
+            Some(serving) if serving.boundary != launcher.boundary() => {
+                self.stop_session(session, PluginProcessStopReason::BoundaryChanged)
+                    .await
+            }
+            _ => false,
+        }
+    }
+
+    /// Stop `session`'s process for `reason`, if one is serving.
+    pub async fn stop_session(&self, session: &str, reason: PluginProcessStopReason) -> bool {
+        let stopped = self.keeper.stop(session, reason).await;
         if stopped {
-            self.observer.stopped(
-                &self.spec.plugin,
-                session,
-                PluginProcessStopReason::SessionClosed,
-            );
+            self.observer.stopped(&self.spec.plugin, session, reason);
         }
         stopped
     }

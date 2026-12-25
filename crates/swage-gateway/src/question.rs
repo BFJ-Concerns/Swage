@@ -25,7 +25,11 @@ use swage_protocol::client::question::{
 use swage_storage::model::ApprovalRequest;
 use uuid::Uuid;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{
+    error::ApiError,
+    plugin::process::{LimitsChangedFor, limits_changed},
+    state::AppState,
+};
 
 /// Where a session's questions are asked: the session, and its topic where
 /// it runs under one. A session started without a topic belongs to the
@@ -203,7 +207,15 @@ pub(crate) async fn forget_remembered_answer(
         .ok_or_else(|| ApiError::not_found("remembered answer", id))?;
 
     match answer.subject {
-        QuestionSubject::Location { .. } => state.sandbox_grants.changed(),
+        QuestionSubject::Location { .. } => {
+            state.sandbox_grants.changed();
+            let whose = match answer.remembered_for {
+                RememberedFor::Session { session_id } => LimitsChangedFor::Session(session_id),
+                RememberedFor::Topic { topic_id } => LimitsChangedFor::Topic(topic_id),
+                RememberedFor::Everywhere => LimitsChangedFor::Everywhere,
+            };
+            limits_changed(&state, whose).await;
+        }
         QuestionSubject::Site { host } => {
             if let Some(browser) = state.browser_runtime.host().await {
                 let session = match answer.remembered_for {

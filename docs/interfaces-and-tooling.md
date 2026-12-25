@@ -2752,9 +2752,13 @@ driver — declares a `[process]` instead of a script: a command in the
 package the gateway starts for a session on its first call to one of the
 plugin's tools, keeps for that session, and stops when the session closes,
 after `idle_secs` without a call (300 by default), when a newer revision of
-the plugin is installed, when the plugin is removed, at the plugin's next
-tool call after the session's turns move to another sandbox boundary (the
-process then starts again under the new one), or when the gateway stops.
+the plugin is installed, when the plugin is removed, when what it may reach
+changes, or when the gateway stops. What it may reach changes when you save
+the sandbox's settings, switch the session's permissions, forget a folder you
+had allowed or change a topic's folders. The process then stops at once or, if
+the session is in a turn, within a minute of that turn ending. It starts under
+the new limits when the plugin is next called. A process whose limits no longer
+match the session's also stops as the session's next turn starts.
 Each stop is announced to the process with its reason (`session_closed`,
 `idle`, `superseded`, `removed`, `boundary_changed` or
 `gateway_stopping`). The audit trail records a start as

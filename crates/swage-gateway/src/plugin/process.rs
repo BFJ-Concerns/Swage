@@ -19,6 +19,8 @@ use swage_storage::model::NewAuditEvent;
 use swage_storage::store::Storage;
 use uuid::Uuid;
 
+use crate::state::AppState;
+
 /// Where a session's turn places the processes started on its behalf: the
 /// boundary its own commands run under.
 #[derive(Clone)]
@@ -55,6 +57,72 @@ impl ProcessPlacement {
     pub fn fallback(config: SandboxConfig, egress: Option<TurnEgress>) -> Self {
         Self::Fallback(SandboxedPlacement { config, egress })
     }
+}
+
+/// The sessions a change to what processes may reach applies to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LimitsChangedFor {
+    Everywhere,
+    Topic(Uuid),
+    Session(Uuid),
+}
+
+impl LimitsChangedFor {
+    async fn includes(self, state: &AppState, session_id: Uuid) -> bool {
+        match self {
+            Self::Everywhere => true,
+            Self::Session(id) => id == session_id,
+            // A session that cannot be read is taken to be the topic's: its
+            // next call starts another process.
+            Self::Topic(id) => match state.storage.get_session(session_id).await {
+                Ok(Some(session)) => session.topic_id == id,
+                Ok(None) => true,
+                Err(error) => {
+                    tracing::warn!(%session_id, %error, "cannot read which topic a plugin's process serves; it is stopped");
+                    true
+                }
+            },
+        }
+    }
+}
+
+/// What the processes of `whose` sessions may reach has changed in the
+/// record: stop each one kept from before. A turn that is running keeps the
+/// limits it started with, so the processes of its session go once it has
+/// ended ([`stop_outdated`]). Call it after the change is written.
+pub(crate) async fn limits_changed(state: &AppState, whose: LimitsChangedFor) {
+    let running = state.turn_ownership.held_sessions().await;
+    let mut idle = Vec::new();
+    for session in state.plugins.sessions_with_processes().union(&running) {
+        if !whose.includes(state, *session).await {
+            continue;
+        }
+        if running.contains(session) {
+            state
+                .plugins
+                .outdated_after_turn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(*session);
+        } else {
+            idle.push(*session);
+        }
+    }
+    state.plugins.stop_outdated(idle);
+}
+
+/// Stop the processes of the sessions whose limits changed during a turn
+/// that has since ended.
+pub(crate) async fn stop_outdated(state: &AppState) {
+    let running = state.turn_ownership.held_sessions().await;
+    let ended: Vec<Uuid> = state
+        .plugins
+        .outdated_after_turn
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extract_if(|session| !running.contains(session))
+        .collect();
+    state.plugins.stop_outdated(ended);
 }
 
 /// Places a plugin's process where the turn's placement says.

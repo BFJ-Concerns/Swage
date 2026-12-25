@@ -280,8 +280,12 @@ async fn session_close_idle_and_shutdown_each_stop_the_process_with_the_reason()
     invoke(&plugin, "closing", "echo", json!({}), &host)
         .await
         .expect("serves");
-    assert!(plugin.stop_session("closing").await);
-    assert!(!plugin.stop_session("closing").await, "stopped once");
+    let closed = PluginProcessStopReason::SessionClosed;
+    assert!(plugin.stop_session("closing", closed).await);
+    assert!(
+        !plugin.stop_session("closing", closed).await,
+        "stopped once"
+    );
     assert_eq!(
         std::fs::read_to_string(&stop_file).unwrap(),
         "SessionClosed"
