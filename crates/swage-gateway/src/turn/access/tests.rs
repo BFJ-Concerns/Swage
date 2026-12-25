@@ -601,6 +601,47 @@ async fn a_folder_the_handing_run_lacked_is_not_open_for_writing() {
     }
 }
 
+/// A worktree made for a worker is the worker's whatever the limits of its
+/// work, to read alone where the folder it was made from is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_is_the_workers_own_as_far_as_the_folder_it_is_of_is_open() {
+    let Some(turn) = turn(PermissionPreset::Workspace, None).await else {
+        return;
+    };
+    for can_write in [true, false] {
+        let access = TurnAccess {
+            state: turn.state.clone(),
+            config: turn.config.clone(),
+            agent_config: AgentConfig::new("worker").with_tool_root(
+                &turn.notes,
+                vec![turn.notes.clone()],
+                ToolRootSource::WorkerPlacement,
+            ),
+            session_metadata: Some(json!({
+                crate::turn::WORKER_PLACEMENT_CWD_METADATA_KEY: turn.notes,
+                crate::turn::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY: can_write,
+                crate::turn::WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY: "/srv/repository",
+                crate::turn::WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY: Uuid::new_v4(),
+            })),
+            topic_id: None,
+            active_workspace_attachment_id: None,
+            session_id: None,
+            handed_on: Some(HandedOn {
+                access: RunAccess::default(),
+                own_preset: PermissionPreset::Workspace,
+            }),
+            taken: Default::default(),
+        };
+        let folder = access.folders().await.0.active_workspace.unwrap();
+        assert!(folder.is_trusted && folder.can_read);
+        assert_eq!(folder.can_write, can_write);
+        let now = access.now().await;
+        assert!(readable(&now, &turn.notes));
+        assert_eq!(writable(&now, &turn.notes), can_write);
+    }
+    turn.end().await;
+}
+
 fn decided(expected: &[(&str, &str)]) -> Vec<(String, String)> {
     expected
         .iter()

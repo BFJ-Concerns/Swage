@@ -881,6 +881,7 @@ impl SessionScope {
             &topic,
             session.id,
             session.active_workspace_attachment_id,
+            handed_on.as_ref(),
         )
         .await;
         agent_config.tool_output_directory = Some(crate::turn::session_tool_output_directory(
@@ -889,11 +890,6 @@ impl SessionScope {
             session.id,
             session.metadata.as_ref(),
         ));
-        if let Some(handed_on) = &handed_on {
-            agent_config
-                .remembered_answers
-                .retain(|subject| handed_on.leaves(subject));
-        }
         Self {
             browser,
             topic,

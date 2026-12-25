@@ -763,7 +763,8 @@ delegates to one with **No limits** gets no more done by it than it could have
 done itself: the same folders are open, and the same things ask or are refused.
 The one that does the work keeps the folder Swage makes for it, and any limits
 of its own that are narrower still. So does whatever that one hands on in
-turn.
+turn. Where the conversation works in a folder that the agent handing on the
+work was not given to read, the work is done in the folder Swage makes instead.
 
 What you gave the conversation that does the work is for your own work in it,
 a website whose [page you handed

@@ -82,7 +82,7 @@ impl Gateway {
         let notes = tempfile::tempdir().unwrap();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let topic = storage.general_scope().await.unwrap();
-        let state = Self::state(&storage, script(&notes));
+        let state = Self::state(&storage, script(&notes), false);
         let strict = conversation(&storage, topic.id).await;
         storage
             .set_session_permission_preset(strict, PermissionPreset::Workspace.into())
@@ -108,12 +108,12 @@ impl Gateway {
         }
     }
 
-    fn state(storage: &Arc<SqliteStorage>, rounds: Vec<Round>) -> AppState {
+    fn state(storage: &Arc<SqliteStorage>, rounds: Vec<Round>, sandboxed: bool) -> AppState {
         let mut config = swage_config::ResolvedConfig {
             permission_preset: PermissionPreset::Unrestricted,
             ..Default::default()
         };
-        config.sandbox.enabled = false;
+        config.sandbox.enabled = sandboxed;
         config.runtime.hitl.timeout = Some(1);
         config.runtime.hitl.timeout_policy = ApprovalTimeoutPolicy::Reject;
         let tools: Vec<Arc<dyn Tool>> = [
@@ -150,7 +150,16 @@ impl Gateway {
     /// The gateway as it starts again, whose agents answer with `rounds`.
     fn restarted(self, rounds: Vec<Round>) -> Self {
         Self {
-            state: Self::state(&self.storage, rounds),
+            state: Self::state(&self.storage, rounds, false),
+            ..self
+        }
+    }
+
+    /// As [`Self::restarted`], with the sandbox on, so that what each turn may
+    /// reach is worked out as it starts.
+    fn restarted_sandboxed(self, rounds: Vec<Round>) -> Self {
+        Self {
+            state: Self::state(&self.storage, rounds, true),
             ..self
         }
     }
@@ -243,8 +252,19 @@ impl Gateway {
 }
 
 async fn conversation(storage: &SqliteStorage, topic_id: Uuid) -> Uuid {
+    conversation_with(storage, topic_id, None).await
+}
+
+async fn conversation_with(
+    storage: &SqliteStorage,
+    topic_id: Uuid,
+    metadata: Option<Value>,
+) -> Uuid {
     let session = storage
-        .create_session(swage_storage::fixtures::new_session(topic_id))
+        .create_session(swage_storage::NewSession {
+            metadata,
+            ..swage_storage::fixtures::new_session(topic_id)
+        })
         .await
         .unwrap();
     ThreadStore::create(
@@ -456,11 +476,8 @@ async fn a_message_to_another_conversation_is_held_and_the_persons_beside_it_is_
     assert!(refused[0].1);
 }
 
-/// The folder the other conversation works in is open to what the person asks
-/// there, and closed for writing to an agent that lacked it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_message_gains_no_folder_from_the_conversation_it_is_sent_to() {
-    let gateway = Gateway::answering(|_| Vec::new()).await;
+/// A topic that works in the gateway's `notes`.
+async fn notes_topic(gateway: &Gateway) -> Uuid {
     let topic = TopicStore::create(
         &*gateway.storage,
         swage_storage::model::NewTopic {
@@ -483,7 +500,16 @@ async fn a_message_gains_no_folder_from_the_conversation_it_is_sent_to() {
         )
         .await
         .unwrap();
-    let free = conversation(&gateway.storage, topic.id).await;
+    topic.id
+}
+
+/// The folder the other conversation works in is open to what the person asks
+/// there, and closed for writing to an agent that lacked it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_gains_no_folder_from_the_conversation_it_is_sent_to() {
+    let gateway = Gateway::answering(|_| Vec::new()).await;
+    let topic = notes_topic(&gateway).await;
+    let free = conversation(&gateway.storage, topic).await;
     let file = |name: &str| {
         let path = gateway.notes.path().join(name);
         call("file_write", json!({"path": path, "content": "written"}))
@@ -496,7 +522,7 @@ async fn a_message_gains_no_folder_from_the_conversation_it_is_sent_to() {
         file("persons"),
         done(),
     ];
-    let gateway = gateway.restarted(rounds);
+    let gateway = gateway.restarted_sandboxed(rounds);
     // The message waits, so that whose round comes next is settled.
     gateway
         .state
@@ -507,10 +533,94 @@ async fn a_message_gains_no_folder_from_the_conversation_it_is_sent_to() {
     crate::turn_queue::drain_queue(&gateway.state, free)
         .await
         .unwrap();
-    gateway.settled(free).await;
+    let turns = gateway.settled(free).await;
+    assert_eq!(turns[0].state, TurnState::Completed, "{turns:?}");
     assert!(!gateway.wrote("agents"));
 
     gateway.person_writes_in(free).await;
+    assert!(gateway.wrote("persons"));
+}
+
+/// A conversation placed in one folder does the work in the folder Swage
+/// makes for it, where the agent that sent it lacked the conversation's own.
+/// The person's own message there is still answered in the folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_for_a_placed_conversation_whose_folder_the_sender_lacked_is_done_elsewhere() {
+    let gateway = Gateway::answering(|_| Vec::new()).await;
+    let topic = notes_topic(&gateway).await;
+    let place = gateway.notes.path().canonicalize().unwrap();
+    let placed = conversation_with(
+        &gateway.storage,
+        topic,
+        Some(json!({
+            crate::turn::WORKER_PLACEMENT_CWD_METADATA_KEY: place,
+            crate::turn::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY: true,
+            crate::turn::WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY: place,
+            crate::turn::WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY: Uuid::new_v4(),
+        })),
+    )
+    .await;
+    let write_here = |name: &str| call("file_write", json!({"path": name, "content": "written"}));
+    let gateway = gateway.restarted_sandboxed(vec![
+        message_to(placed),
+        done(),
+        write_here("agents"),
+        done(),
+        write_here("persons"),
+        done(),
+    ]);
+    gateway
+        .state
+        .occupy_session(placed, CancellationToken::new())
+        .await;
+    gateway.person_writes_in(gateway.strict).await;
+    gateway.state.vacate_session(placed).await;
+    crate::turn_queue::drain_queue(&gateway.state, placed)
+        .await
+        .unwrap();
+    let turns = gateway.settled(placed).await;
+    assert_eq!(turns[0].state, TurnState::Completed, "{turns:?}");
+    assert!(!gateway.wrote("agents"));
+    let scope = gateway.state.topic_store.get(topic).await.unwrap().unwrap();
+    let own = crate::turn::session_own_folders(
+        &gateway.state.config_root,
+        &scope.location(),
+        placed,
+        None,
+    );
+    assert!(own[0].join("agents").exists());
+
+    // A schedule's script is held as its agent is.
+    let work = HandedWork {
+        limits: Limits::of(RunAccess {
+            held: vec![tool("shell")],
+            ..RunAccess::default()
+        }),
+        behind: Behind::NOTHING,
+    };
+    let ending = Box::pin(crate::turn::run_unattended_command(
+        &gateway.state,
+        crate::turn::CommandPlace::Session(placed),
+        crate::turn::UnattendedCommand {
+            command: "echo written > script",
+            timeout_secs: None,
+            needs: &[],
+            schedule_run: Uuid::new_v4(),
+            work: &work,
+            called: "script",
+        },
+        &CancellationToken::new(),
+    ))
+    .await
+    .unwrap();
+    assert!(
+        matches!(ending, crate::turn::CommandEnding::Ran(_)),
+        "{ending:?}"
+    );
+    assert!(!gateway.wrote("script"));
+    assert!(own[0].join("script").exists());
+
+    gateway.person_writes_in(placed).await;
     assert!(gateway.wrote("persons"));
 }
 

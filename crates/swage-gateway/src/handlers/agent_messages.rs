@@ -318,13 +318,9 @@ async fn execute_external_delegate_message(
         &topic,
         sender_turn_id.unwrap_or_else(Uuid::new_v4),
         active_workspace_attachment_id,
+        handed_on.as_ref(),
     )
     .await;
-    if let Some(handed_on) = &handed_on {
-        target_agent_config
-            .remembered_answers
-            .retain(|subject| handed_on.leaves(subject));
-    }
     let mut session_metadata = serde_json::json!({});
     if let Some(sender) = &sender_session {
         crate::session_lineage::keep_what_opens(&state, sender.id, &work, &mut session_metadata)
@@ -367,7 +363,7 @@ async fn execute_external_delegate_message(
             turn_id: sender_turn_id,
             call_hook: None,
             conversation_position: None,
-            handed_on,
+            handed_on: handed_on.clone(),
         },
         "external delegated turn",
         // The child executes without a session; its build's audit belongs to
@@ -451,6 +447,7 @@ async fn execute_external_delegate_message(
             dispatcher_build.delegated_tools,
             output_limit,
             work,
+            handed_on,
         ),
         snapshot_recorder: Some(crate::turn::delegation_snapshot_recorder_for_state(
             state.clone(),

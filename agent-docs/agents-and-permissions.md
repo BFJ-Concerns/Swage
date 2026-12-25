@@ -1243,6 +1243,7 @@ asked for is refused. That holds in each place that opens something:
 |---|---|
 | A tool | Offered to the model as usual, and settled on its first call by `TurnAccess::have_granted_tool`, for a program's own actions too. A tool made for the turn alone passes. So does one the other run was given with its calls reviewed (`RunAccess::reviewed`): `HandedWork::take_up` lists it for review here, and an unattended turn reviews nothing. One in `asks` alone was never given, so it is asked for or refused |
 | Folders to read and write in | `TurnAccess::folders` and `settle_places` |
+| The folder the conversation works in, and the guidance and orientation drawn from its folders | `TrustedWorkspacePolicy::within` and, for a placed worker, `worker_placement_within`: one the other run could not read is left out, and the work is done in the session's managed scratch folder |
 | Sites the person allowed, by an answer or by handing a page back | `reach_site` (`tool/browser.rs`) and `TurnAccess::reaches_site`, by the turn's account |
 | `allow_hosts`, `egress_hosts`, `local_sockets` | `HandedWork::take_up` keeps those the other run had or could take. The browser forgets the sites it opened for the conversation's earlier turns |
 | Commands outside the sandbox, their network, `allow_degraded_execution` | `HandedWork::take_up` takes the narrower |

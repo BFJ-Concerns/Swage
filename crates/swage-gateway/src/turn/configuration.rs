@@ -300,6 +300,8 @@ pub(crate) fn with_drawn_short_replies(
     config
 }
 
+/// How an agent is set up to work in `topic`, on work held by `handed_on`, and
+/// the folder it works in.
 pub(crate) async fn build_agent_config_for_topic_workspace(
     state: &AppState,
     agent_id: String,
@@ -308,10 +310,12 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
     topic: &swage_storage::model::Topic,
     session_id: Uuid,
     active_workspace_attachment_id: Option<Uuid>,
+    handed_on: Option<&super::HandedOn>,
 ) -> (AgentConfig, ResolvedToolRoot) {
     let workspace_policy =
         load_trusted_workspace_policy(&state.storage, topic.id, active_workspace_attachment_id)
-            .await;
+            .await
+            .within(handed_on);
     let (tool_root, mut allowed_paths) = resolve_agent_tool_root_from_policy(
         &state.config_root,
         &workspace_policy,
@@ -320,7 +324,9 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
     );
     // Work in the topic with no session of its own yet takes what the person
     // allowed for the topic's sessions and for every session.
-    let answers = crate::question::SessionAnswers::load(state, None, Some(topic.id)).await;
+    let answers = crate::question::SessionAnswers::load(state, None, Some(topic.id))
+        .await
+        .within(handed_on);
     append_remembered_write_locations(&mut allowed_paths, &answers, None);
     let mut agent_config = build_agent_config_with_workspace(
         agent_id,

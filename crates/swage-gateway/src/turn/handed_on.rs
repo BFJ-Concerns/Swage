@@ -249,6 +249,11 @@ impl HandedOn {
         self.access.standing(asked)
     }
 
+    /// Whether the run that handed on the work could read what is in `folder`.
+    pub(super) fn reads(&self, folder: &std::path::Path) -> bool {
+        super::access::readable(&self.access, folder)
+    }
+
     /// Whether an answer kept for the turn's own conversation still opens
     /// `subject`. The answer was not given to the run that handed on the
     /// work.

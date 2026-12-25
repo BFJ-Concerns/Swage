@@ -7,8 +7,6 @@
 //! dispatcher as that agent's own `shell` call. Nobody is there to answer a
 //! question, so a command that would need a person's yes does not run.
 
-use std::path::PathBuf;
-
 use serde_json::{Value, json};
 use swage_core::{PermissionDeniedReason, ToolError};
 use swage_protocol::client::permission::PermissionChoice;
@@ -19,14 +17,16 @@ use swage_tool::call_stop::CallStop;
 use swage_tool::run_access::NEEDS;
 
 use super::access::tool_named;
-use super::configuration::worker_placement_path;
+use super::configuration::resolve_turn_tool_root;
+use super::workspace::worker_placement_within;
 use super::{
     AgentConfig, AppState, Arc, BuildAuditOwner, BuildAuditSubject, CancellationToken,
-    GatewayDispatcherRequest, GatewayError, HandedOn, HandedWork, ResolvedToolRoot, Uuid,
-    build_agent_config_for_topic_workspace, build_gateway_dispatcher_for_unattended_execution,
-    load_active_skills_for_agent, load_agent_config, mpsc, reauthorise_worker_placement_for_turn,
-    resolve_swage_root, resolve_turn_config_within, session_tool_output_directory,
-    shutdown_sandbox_guard,
+    GatewayDispatcherRequest, GatewayError, HandedOn, HandedWork, ResolvedToolRoot,
+    TrustedWorkspacePolicy, Uuid, build_agent_config_for_topic_workspace,
+    build_gateway_dispatcher_for_unattended_execution, load_active_skills_for_agent,
+    load_agent_config, mpsc, reauthorise_worker_placement_for_turn, resolve_swage_root,
+    resolve_turn_config_within, session_tool_output_directory, shutdown_sandbox_guard,
+    worker_placement_metadata_present,
 };
 use crate::tool_executor::GatewayToolContext;
 
@@ -126,11 +126,6 @@ pub(crate) async fn run_unattended_command(
     // attended call is, and one that needs a person's yes comes back as the
     // question instead of running.
     agent_config.approval_prompts_enabled = true;
-    if let Some(handed_on) = &handed_on {
-        agent_config
-            .remembered_answers
-            .retain(|subject| handed_on.leaves(subject));
-    }
 
     // Nothing listens: the command's record is its caller's to keep.
     let (ws_tx, _) = mpsc::unbounded_channel();
@@ -324,7 +319,7 @@ async fn resolve(
 ) -> Result<Resolved, GatewayError> {
     let Configured {
         topic,
-        session,
+        mut session,
         agent_id,
         folder,
         own,
@@ -345,11 +340,21 @@ async fn resolve(
         session
             .as_ref()
             .and_then(|session| session.active_workspace_attachment_id),
+        handed_on.as_ref(),
     )
     .await;
-    if let Some(session) = &session {
-        if let Some(path) = worker_placement_path(session.metadata.as_ref()) {
-            agent_config = in_placement(agent_config, path);
+    if let Some(session) = &mut session {
+        if worker_placement_metadata_present(session.metadata.as_ref()) {
+            // Its directory, or its own folder where the work may not have
+            // that, and never a folder of the topic's.
+            let (root, _) = resolve_turn_tool_root(
+                &state.config_root,
+                &TrustedWorkspacePolicy::default(),
+                &topic.location(),
+                folder,
+                worker_placement_within(session.metadata.as_mut(), handed_on.as_ref()),
+            );
+            agent_config = in_placement(agent_config, root);
         }
         agent_config.tool_output_directory = Some(session_tool_output_directory(
             &state.config_root,
@@ -391,8 +396,7 @@ async fn topic(
 
 /// A placed worker's directory is its whole filesystem authority, as it is
 /// for the worker's turns.
-fn in_placement(agent_config: AgentConfig, path: PathBuf) -> AgentConfig {
-    let root = ResolvedToolRoot::worker_placement(path);
+fn in_placement(agent_config: AgentConfig, root: ResolvedToolRoot) -> AgentConfig {
     let mut agent_config =
         agent_config.with_tool_root(&root.path, vec![root.path.clone()], root.source);
     agent_config

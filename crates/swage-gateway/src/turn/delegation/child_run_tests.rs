@@ -1707,6 +1707,7 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
         None,
         None,
         crate::work_behind::Behind::NOTHING,
+        None,
     );
 
     let thread = ThreadStore::create(

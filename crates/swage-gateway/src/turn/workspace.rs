@@ -190,6 +190,21 @@ pub(crate) async fn refresh_attachment_roots(
 }
 
 impl TrustedWorkspacePolicy {
+    /// This policy less the folders that the run which handed on the work, held
+    /// by `handed_on`, could not read: the work is neither done in one nor
+    /// begun with what is in it.
+    pub(crate) fn within(mut self, handed_on: Option<&super::HandedOn>) -> Self {
+        if let Some(handed_on) = handed_on {
+            self.active_workspace
+                .take_if(|grant| !handed_on.reads(&grant.path));
+            self.attachments
+                .retain(|grant| handed_on.reads(&grant.path));
+            self.missing
+                .retain(|missing| handed_on.reads(&missing.path));
+        }
+        self
+    }
+
     pub(super) fn from_attachments(
         attachments: Vec<WorkspaceAttachmentAccess>,
         active_workspace_attachment_id: Option<Uuid>,
@@ -543,6 +558,28 @@ pub(crate) async fn reauthorise_worker_placement_for_turn(
     metadata[super::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY] =
         serde_json::Value::Bool(placement.can_write);
     Ok(())
+}
+
+/// The directory the placed worker whose `metadata` this is works in, or none
+/// where the run that handed on its work, held by `handed_on`, could not read
+/// that directory. The work is then done in the folder Swage makes for the
+/// session, which `metadata`, the turn's own copy, says may be written in. A
+/// worktree made for the worker is its own whoever hands it work.
+pub(super) fn worker_placement_within(
+    metadata: Option<&mut serde_json::Value>,
+    handed_on: Option<&super::HandedOn>,
+) -> Option<PathBuf> {
+    let metadata = metadata?;
+    let path = super::worker_placement_path(Some(metadata))?;
+    let is_worktree = recorded_placement(Some(metadata))
+        .ok()
+        .flatten()
+        .is_some_and(|placement| !path.starts_with(placement.authority_path));
+    if is_worktree || handed_on.is_none_or(|handed_on| handed_on.reads(&path)) {
+        return Some(path);
+    }
+    metadata[super::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY] = true.into();
+    None
 }
 
 /// The session's preset and the settings that relax its questions, as a

@@ -1022,14 +1022,24 @@ impl TurnAccess {
             .chain(listed_services)
             .chain(unconfined)
             .collect();
-        // A worktree made for the worker is its own too.
+        // A worktree made for the worker is its own too, to read where the
+        // folder it is of may only be read.
         let worktree = policy.active_workspace.as_ref().filter(|workspace| {
             recorded_placement(self.session_metadata.as_ref())
                 .ok()
                 .flatten()
                 .is_some_and(|placement| {
-                    workspace.can_write && !placement.path.starts_with(&placement.authority_path)
+                    workspace.path == placement.path
+                        && !placement.path.starts_with(&placement.authority_path)
                 })
+        });
+        let worktree = worktree.and_then(|workspace| {
+            let access = if workspace.can_write {
+                LocationAccess::Write
+            } else {
+                LocationAccess::Read
+            };
+            folder(&workspace.path, access)
         });
         let own_directory = (self.agent_config.working_directory_source
             == Some(ToolRootSource::ManagedScratch))
@@ -1037,8 +1047,8 @@ impl TurnAccess {
         let own = own_directory
             .into_iter()
             .chain(&self.agent_config.tool_output_directory)
-            .chain(worktree.map(|workspace| &workspace.path))
             .filter_map(|path| folder(path, LocationAccess::Write))
+            .chain(worktree)
             .chain(self.taken().iter().cloned())
             .collect();
         let deny = &self.config.runtime.tools.permissions.deny;

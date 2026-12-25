@@ -1145,13 +1145,21 @@ async fn coordinate_turn(
     // The workspace root doubles as the session's working directory in the
     // orientation baseline and as the working directory a plugin's slot or
     // hook sees, so it is resolved before the first hook runs.
-    let workspace_policy = load_trusted_workspace_policy(
-        &state.storage,
-        topic_id,
-        session.active_workspace_attachment_id,
-    )
-    .await;
-    let worker_placement = worker_placement_path(session.metadata.as_ref());
+    let worker_placement = worker_placement_within(session.metadata.as_mut(), handed_on.as_ref());
+    let workspace_policy = if worker_placement.is_none()
+        && worker_placement_metadata_present(session.metadata.as_ref())
+    {
+        // The topic's folders are not a placed worker's to fall back on.
+        TrustedWorkspacePolicy::default()
+    } else {
+        load_trusted_workspace_policy(
+            &state.storage,
+            topic_id,
+            session.active_workspace_attachment_id,
+        )
+        .await
+        .within(handed_on.as_ref())
+    };
     let has_deliberate_tool_root = worker_placement.is_some()
         || workspace_policy.active_workspace.is_some()
         || state.config_root.is_absolute();

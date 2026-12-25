@@ -212,6 +212,8 @@ struct GatewayDelegatedContextAssembler {
     /// goes on after the turn that set it going where it is detached, and a
     /// named one was opened by an earlier turn than this one's.
     work: crate::work_behind::Behind,
+    /// What the child's work is held by.
+    handed_on: Option<super::HandedOn>,
 }
 
 pub(crate) fn delegated_context_assembler(
@@ -227,6 +229,7 @@ pub(crate) fn delegated_context_assembler(
     delegated_tools: Option<super::dispatcher::DelegatedTools>,
     output_limit: Option<swage_core::ResolvedOutputLimit>,
     work: crate::work_behind::Behind,
+    handed_on: Option<super::HandedOn>,
 ) -> Arc<dyn DelegationContextAssembler> {
     let swage_root = resolve_swage_root(&state).to_path_buf();
     Arc::new(GatewayDelegatedContextAssembler {
@@ -243,6 +246,7 @@ pub(crate) fn delegated_context_assembler(
         delegated_tools,
         output_limit,
         work,
+        handed_on,
     })
 }
 
@@ -609,7 +613,8 @@ impl GatewayDelegatedContextAssembler {
             self.topic.id,
             session.active_workspace_attachment_id,
         )
-        .await;
+        .await
+        .within(self.handed_on.as_ref());
         let mut environment =
             build_session_environment(&self.topic, &self.tool_root, session, &workspace_policy);
         environment.sandboxed_ssh = super::SandboxedSsh::status_for(
@@ -1920,13 +1925,9 @@ impl DelegationHandler for GatewayDelegationHandler {
             &topic,
             sender_turn_id,
             active_workspace_attachment_id,
+            handed_on.as_ref(),
         )
         .await;
-        if let Some(handed_on) = &handed_on {
-            target_agent_config
-                .remembered_answers
-                .retain(|subject| handed_on.leaves(subject));
-        }
         target_agent_config.model_id = Some(selection.model_id.clone());
         let output_limit = super::runtime_launch::settle_output_limit(
             &target_resolved,
@@ -1973,7 +1974,14 @@ impl DelegationHandler for GatewayDelegationHandler {
                         .await
                         .map_err(AgentError::InvalidConfig)?,
                     ),
-                    None => sender_filesystem_authority.placement.clone(),
+                    // A sender kept out of its own directory has none to give.
+                    None => sender_filesystem_authority
+                        .placement
+                        .clone()
+                        .filter(|placement| {
+                            (handed_on.as_ref())
+                                .is_none_or(|handed_on| handed_on.reads(&placement.path))
+                        }),
                 },
                 Some(swage_protocol::client::workflow::WorkerIsolation::Worktree) => {
                     let repo = cwd.as_deref().ok_or_else(|| {
@@ -2061,7 +2069,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 turn_id: Some(sender_turn_id),
                 call_hook: None,
                 conversation_position: None,
-                handed_on,
+                handed_on: handed_on.clone(),
             },
             "delegated turn",
             // The child executes without a session; its build's audit belongs
@@ -2168,6 +2176,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 target_dispatcher_build.delegated_tools,
                 output_limit,
                 work,
+                handed_on,
             ),
             snapshot_recorder: Some(delegation_snapshot_recorder_for_state(self.state.clone())),
             interruption: Some(Arc::clone(&self.state.turn_interruption)),
