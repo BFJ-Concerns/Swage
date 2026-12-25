@@ -119,28 +119,60 @@
     return Boolean(model.default_effort) || Object.values(set).some((value) => value != null);
   }
 
-  // The name being typed for the open model, as typed: the model takes it
-  // without the spaces around it, so the field keeps the text a person is
-  // part-way through.
-  let nameTyped = $state<{ key: string; text: string } | null>(null);
+  // The name being typed for a model, from the first keystroke until the
+  // field is left: the text as typed, and the other names the model had when
+  // the typing began. The field keeps the text a person is part-way through,
+  // an empty one included, and the other names stay as they were under it:
+  // none is moved into the field or dropped while a name is being replaced.
+  let nameTyped = $state<{ key: string; text: string; others: string[] } | null>(null);
 
-  function nameText(modelKey: string, model: ModelSettings): string {
-    const name = ownName(model) ?? "";
-    return nameTyped?.key === modelKey && nameTyped.text.trim() === name ? nameTyped.text : name;
+  /** The names a model has with `text` in its name's field and `others` beside it. */
+  function namesWith(text: string, others: readonly string[]): string[] {
+    const name = text.trim();
+    const rest = others.filter((other) => other !== name);
+    return name ? [name, ...rest] : rest;
   }
 
-  /** Give the model its name, the first of the names it answers to; an empty one takes the name away. */
+  /** The typing under way in this model's name field; none once its names have been changed from anywhere else. */
+  function typing(modelKey: string, model: ModelSettings): { text: string; others: string[] } | null {
+    if (nameTyped?.key !== modelKey) return null;
+    const names = namesWith(nameTyped.text, nameTyped.others);
+    return names.length === model.aliases.length && names.every((name, index) => name === model.aliases[index]) ? nameTyped : null;
+  }
+
+  function nameText(modelKey: string, model: ModelSettings): string {
+    return typing(modelKey, model)?.text ?? ownName(model) ?? "";
+  }
+
+  /** The names the model answers to beside the one it is shown by. */
+  function otherNames(modelKey: string, model: ModelSettings): string[] {
+    const typed = typing(modelKey, model);
+    return typed ? typed.others.filter((other) => other !== typed.text.trim()) : model.aliases.slice(1);
+  }
+
+  /**
+   * Give the model its name, the first of the names it answers to. With the
+   * field emptied the model keeps its other names, and is shown by the first
+   * of them, since a model is shown by the first name it has.
+   */
   function setName(modelKey: string, model: ModelSettings, text: string): void {
-    nameTyped = { key: modelKey, text };
-    const name = text.trim();
-    const others = model.aliases.slice(1).filter((other) => other !== name);
-    model.aliases = name ? [name, ...others] : others;
+    const others = typing(modelKey, model)?.others ?? model.aliases.slice(1);
+    nameTyped = { key: modelKey, text, others };
+    model.aliases = namesWith(text, others);
+  }
+
+  /** The name's field was left: it shows the model's name as it now stands. */
+  function nameLeft(modelKey: string): void {
+    if (nameTyped?.key === modelKey) nameTyped = null;
   }
 
   /** Change another of the names the model answers to, or with an empty one remove it. */
-  function setOtherName(model: ModelSettings, index: number, text: string): void {
+  function setOtherName(modelKey: string, model: ModelSettings, other: string, text: string): void {
+    nameLeft(modelKey);
     const name = text.trim();
     const names = [...model.aliases];
+    const index = names.indexOf(other);
+    if (index < 0) return;
     if (name && !names.includes(name)) names[index] = name;
     else if (!name) names.splice(index, 1);
     model.aliases = names;
@@ -318,6 +350,7 @@
         </div>
         {#if open}
           {@const refusedName = model.aliases.map((name) => nameRefusal(modelKey, name)).find((reason) => reason) ?? null}
+          {@const others = otherNames(modelKey, model)}
           <div class="model-settings" id={`${modelKey}-settings`}>
             <p class="model-key">Catalogue key <code>{modelKey}</code>{model.from_listing ? ". Offered because the provider's listing names it." : ""}</p>
             <div class="detail">
@@ -331,20 +364,21 @@
                 aria-invalid={!!refusedName}
                 value={nameText(modelKey, model)}
                 oninput={(event) => setName(modelKey, model, event.currentTarget.value)}
+                onblur={() => nameLeft(modelKey)}
                 placeholder={model.listed?.name || model.model_id}
                 autocomplete="off"
               />
-              <small id={`${modelKey}-name-help`}>Your own name for this model. It is shown in place of the key wherever a model is chosen, and the model answers to it wherever one is named, an agent's definition included. Leave it empty to go by the name above.</small>
+              <small id={`${modelKey}-name-help`}>Your own name for this model. It is shown in place of the key wherever a model is chosen, and the model answers to it wherever one is named, an agent's definition included. {others.length > 0 ? "Leave it empty and the model is shown by the first of its other names." : "Leave it empty to go by the name above."}</small>
               {#if refusedName}<p id={`${modelKey}-name-error`} class="setting-error field-error" role="alert">{refusedName}</p>{/if}
             </div>
-            {#if model.aliases.length > 1}
+            {#if others.length > 0}
               <div class="detail">
                 <span id={`${modelKey}-other-names`}>Other names</span>
                 <ul class="other-names" aria-labelledby={`${modelKey}-other-names`}>
-                  {#each model.aliases.slice(1) as other, index (other)}
+                  {#each others as other (other)}
                     <li>
-                      <input type="text" class="input" aria-label={`Another name for ${modelKey}`} value={other} onchange={(event) => setOtherName(model, index + 1, event.currentTarget.value)} autocomplete="off" />
-                      <button type="button" class="btn small quiet" aria-label={`Remove the name ${other} from ${modelKey}`} onclick={() => setOtherName(model, index + 1, "")}>Remove</button>
+                      <input type="text" class="input" aria-label={`Another name for ${modelKey}`} value={other} onchange={(event) => setOtherName(modelKey, model, other, event.currentTarget.value)} autocomplete="off" />
+                      <button type="button" class="btn small quiet" aria-label={`Remove the name ${other} from ${modelKey}`} onclick={() => setOtherName(modelKey, model, other, "")}>Remove</button>
                     </li>
                   {/each}
                 </ul>

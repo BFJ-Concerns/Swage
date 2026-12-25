@@ -2985,11 +2985,45 @@ async fn discover_openai_compatible_models(
         .json()
         .await
         .map_err(|error| call.unreadable(error))?;
-    model_listing::read_listing(&body).ok_or_else(|| {
+    let models = model_listing::read_listing(&body).ok_or_else(|| {
         listing_call::listing_failure(format!(
             "model discovery at {endpoint} answered without a list of models"
         ))
-    })
+    })?;
+    // OpenRouter gives its list of models to anyone, whatever key the
+    // request carries, so alone among these listings a list read says
+    // nothing of the key. Its own account of a key does.
+    if provider.protocol == swage_config::Protocol::OpenRouter
+        && let Some(api_key) = api_key
+        && let Some(refusal) = openrouter_key_refusal(provider, api_key, &call).await
+    {
+        return Err(refusal);
+    }
+    Ok(models)
+}
+
+/// The refusal of `api_key` by OpenRouter, asked at the address where it
+/// describes the key a request carries (`/key`), which answers HTTP 401 to
+/// one it does not know. Only that plain refusal counts: an address that
+/// speaks OpenRouter's protocol without that path, or does not answer, says
+/// nothing against the key, and the listing stands as read.
+async fn openrouter_key_refusal(
+    provider: &swage_config::ProviderEndpointConfig,
+    api_key: &str,
+    call: &listing_call::ListingCall,
+) -> Option<ApiError> {
+    let url = reqwest::Url::parse(&format!("{}/key", provider.request_base_url().trim())).ok()?;
+    let client = call.client(&url, reqwest::redirect::Policy::default).ok()?;
+    let response = call.send(client.get(url).bearer_auth(api_key)).await.ok()?;
+    if matches!(
+        response.status(),
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        return Some(call.failed_status(response).await);
+    }
+    // Whatever stands around the call reads the reply whole.
+    let _ = response.bytes().await;
+    None
 }
 
 /// The model listing for `provider`, at the address its turns' requests
@@ -3468,6 +3502,192 @@ mod tests {
             assert!(!message.contains("key-in-path"), "{message}");
             assert!(!message.contains("secret-echo"), "{message}");
         }
+        server.abort();
+    }
+
+    /// Google answers a key it does not know with HTTP 400, at its own
+    /// address and where it speaks OpenAI's protocol, and says in the reply
+    /// that the key is what is wrong. That is told apart as a refused key;
+    /// another HTTP 400 is a listing that failed.
+    #[tokio::test]
+    async fn a_key_refused_with_http_400_is_told_apart_by_what_the_reply_says() {
+        use std::sync::Arc;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let bad_request = |body: serde_json::Value| async move {
+            (axum::http::StatusCode::BAD_REQUEST, axum::Json(body))
+        };
+        // The replies Google gave a made-up key on 2026-12-25.
+        let endpoint = axum::Router::new()
+            .route(
+                "/google/v1beta/models",
+                axum::routing::get(move || {
+                    bad_request(json!({"error": {
+                        "code": 400,
+                        "message": "API key not valid. Please pass a valid API key.",
+                        "status": "INVALID_ARGUMENT",
+                        "details": [{
+                            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                            "reason": "API_KEY_INVALID",
+                            "domain": "googleapis.com"
+                        }]
+                    }}))
+                }),
+            )
+            .route(
+                "/google-as-openai/models",
+                axum::routing::get(move || {
+                    bad_request(json!({"error": {
+                        "code": 400,
+                        "message": "Please pass a valid API key",
+                        "status": "INVALID_ARGUMENT"
+                    }}))
+                }),
+            )
+            .route(
+                "/other/models",
+                axum::routing::get(move || {
+                    bad_request(json!({"error": {
+                        "code": 400,
+                        "message": "pageSize must be positive",
+                        "status": "INVALID_ARGUMENT"
+                    }}))
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let code_for = async |protocol: &str, path: &str| {
+            let draft = serde_json::from_value(json!({
+                "protocol": protocol, "base_url": format!("{origin}/{path}"), "api_key": "made-up"
+            }))
+            .unwrap();
+            let refusal = discover_models(&state, "draft".into(), None, Some(draft))
+                .await
+                .unwrap_err();
+            assert!(!refusal.to_string().contains("API key"), "{refusal}");
+            assert!(refusal.to_string().contains("HTTP 400"), "{refusal}");
+            refusal.code()
+        };
+        use swage_protocol::client::error::ErrorCode;
+        assert_eq!(
+            code_for("google", "google").await,
+            ErrorCode::ProviderRefusedKey
+        );
+        assert_eq!(
+            code_for("openai", "google-as-openai").await,
+            ErrorCode::ProviderRefusedKey
+        );
+        assert_ne!(
+            code_for("openai", "other").await,
+            ErrorCode::ProviderRefusedKey
+        );
+        server.abort();
+    }
+
+    /// OpenRouter lists its models for any key, so the key is asked about
+    /// where OpenRouter describes one: a key refused there is a refused
+    /// key, and an address without that path leaves the listing as read.
+    #[tokio::test]
+    async fn a_key_openrouter_does_not_take_is_refused_though_its_models_are_listed() {
+        use std::sync::{Arc, Mutex};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let listing = |asked: Arc<Mutex<Vec<String>>>, path: &'static str| {
+            axum::routing::get(move || {
+                asked.lock().unwrap().push(path.to_owned());
+                async { axum::Json(json!({"data": [{"id": "vendor/model"}]})) }
+            })
+        };
+        let key_asked = Arc::clone(&asked);
+        let endpoint = axum::Router::new()
+            .route(
+                "/known/models",
+                listing(Arc::clone(&asked), "/known/models"),
+            )
+            .route(
+                "/known/key",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    key_asked.lock().unwrap().push("/known/key".to_owned());
+                    let taken = headers
+                        .get("authorization")
+                        .is_some_and(|key| key == "Bearer the-right-key");
+                    async move {
+                        if taken {
+                            (axum::http::StatusCode::OK, "{\"data\":{}}")
+                        } else {
+                            (axum::http::StatusCode::UNAUTHORIZED, "secret-echo")
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/proxy/models",
+                listing(Arc::clone(&asked), "/proxy/models"),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let read = async |protocol: &str, path: &str, key: Option<&str>| {
+            let mut draft = json!({ "protocol": protocol, "base_url": format!("{origin}/{path}") });
+            if let Some(key) = key {
+                draft["api_key"] = json!(key);
+            }
+            asked.lock().unwrap().clear();
+            let read = discover_models(
+                &state,
+                "draft".into(),
+                None,
+                Some(serde_json::from_value(draft).unwrap()),
+            )
+            .await;
+            (read, asked.lock().unwrap().clone())
+        };
+
+        let (refused, _) = read("openrouter", "known", Some("a-wrong-key")).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(
+            refused.code(),
+            swage_protocol::client::error::ErrorCode::ProviderRefusedKey
+        );
+        assert!(!refused.to_string().contains("secret-echo"), "{refused}");
+
+        let (taken, _) = read("openrouter", "known", Some("the-right-key")).await;
+        assert_eq!(taken.unwrap().models.len(), 1);
+
+        // No key, nothing to ask about; and another protocol's listing is
+        // its own word on the key.
+        let (unkeyed, paths) = read("openrouter", "known", None).await;
+        assert_eq!(unkeyed.unwrap().models.len(), 1);
+        assert_eq!(paths, ["/known/models"]);
+        let (other, paths) = read("openai", "known", Some("a-wrong-key")).await;
+        assert_eq!(other.unwrap().models.len(), 1);
+        assert_eq!(paths, ["/known/models"]);
+
+        // An address that speaks the protocol without the key's path.
+        let (proxied, _) = read("openrouter", "proxy", Some("a-wrong-key")).await;
+        assert_eq!(proxied.unwrap().models.len(), 1);
         server.abort();
     }
 

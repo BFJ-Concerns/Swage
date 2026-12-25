@@ -6,7 +6,7 @@
 -->
 <script lang="ts">
   import { settingsLabels } from "../../protocol/settings-labels";
-  import { modelLabels, modelNames } from "../../model-names";
+  import { modelLabels, modelNames, nameOrKey } from "../../model-names";
   interface Props {
     models: Record<string, import("../../types").ModelSettings>;
     providerName: (id: string) => string;
@@ -106,7 +106,7 @@
           onchange={(event) => onlightselect(event.currentTarget.value)}
         >
           <option value="">None: use the conversation's model</option>
-          {#if lightModel && !modelIds.includes(lightModel)}<option value={lightModel} disabled>{lightModel} (not offered)</option>{/if}
+          {#if lightModel && !modelIds.includes(lightModel)}<option value={lightModel} disabled title={lightModel}>{nameOrKey(lightModel, modelNames(models))} (not offered)</option>{/if}
           {#each groups as group (group.providerId)}
             <optgroup label={group.name}>
               {#each group.ids as id (id)}

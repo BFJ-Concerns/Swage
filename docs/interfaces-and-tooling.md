@@ -791,7 +791,11 @@ is and the pasted key is stored for this provider in its place. **Use
 another saved key** switches to a key Swage already holds, and **Use no
 key** leaves the provider without one. A stored key is never shown again.
 When the provider refuses the key, the field says so in place of its stored
-mark, and a new key goes in the same field. An address that wants a key
+mark, and a new key goes in the same field. Swage learns of a refusal as it
+reads the provider's models: most providers answer a key they do not know
+with HTTP 401 or 403, Google answers HTTP 400 and says the key is not valid,
+and OpenRouter, which lists its models for any key, is asked about the key
+itself. An address that wants a key
 where the provider has none says so beside the models, as a step not yet
 taken.
 
@@ -1128,13 +1132,15 @@ The models Swage offers are two things combined:
 
 A model can have a name of your own. Open a model's row in Settings and fill
 in **Name**: the composer, the **Default model** and **Light work model**
-choices and an agent's definition then show that name in place of the
-model's key, and the key stays in view on the row and when you point at a
-choice. The name is the first of the model's `aliases`, so the model also
+choices, an agent's definition and a topic's settings then show that name
+in place of the model's key, and the key stays in view on the row and when
+you point at the name. The name is the first of the model's `aliases`, so the model also
 answers to it wherever a model is named: an agent's definition, a workflow's
 `model`, `swage run --model`. A model with no name of yours is shown by the
 name its provider's listing gives it, and with neither by its key. The row
-shows any other aliases the configuration holds, to be changed or removed.
+shows any other aliases the configuration holds, to be changed or removed;
+they stay where they are while you retype the name, and a model whose name
+you leave empty is shown by the first of them.
 A name another model has, as its key or as one of its aliases, is refused
 as you type it, with the model that has it, and is not saved.
 

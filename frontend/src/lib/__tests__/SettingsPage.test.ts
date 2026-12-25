@@ -1965,6 +1965,55 @@ describe("SettingsPage", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"].aliases).toEqual(["speedy"]);
   });
 
+  it("keeps a model's other names where they are while its name is emptied and typed again", async () => {
+    const settings = configuredProvider("stored");
+    settings.models["proxy:MixedCase-Model"].aliases = ["Big one", "big", "quick"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    openModelSettings("proxy:MixedCase-Model");
+    const field = () => nameField("proxy:MixedCase-Model");
+    const others = () => [...document.querySelectorAll<HTMLInputElement>('input[aria-label="Another name for proxy:MixedCase-Model"]')].map((input) => input.value);
+    const draft = () => vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"].aliases;
+    const help = () => document.getElementById("proxy:MixedCase-Model-name-help")!.textContent;
+    expect(help()).toContain("Leave it empty and the model is shown by the first of its other names.");
+
+    // Emptied on the way to another name: the field stays empty, and no
+    // other name moves into it or leaves the list beneath.
+    type(field(), "");
+    flushSync();
+    expect(field().value).toBe("");
+    expect(others()).toEqual(["big", "quick"]);
+
+    // The new name goes in front of the others, none of which is lost.
+    type(field(), "Bigger");
+    flushSync();
+    expect(field().value).toBe("Bigger");
+    expect(others()).toEqual(["big", "quick"]);
+    await waitForSaveCall();
+    expect(draft()).toEqual(["Bigger", "big", "quick"]);
+
+    // A name typed through one of the others takes its place only while it
+    // is that name, and gives it back as the typing goes on.
+    type(field(), "big");
+    flushSync();
+    expect(others()).toEqual(["quick"]);
+    type(field(), "bigg");
+    flushSync();
+    expect(others()).toEqual(["big", "quick"]);
+
+    // Left empty, the model is shown by the first of its other names, and
+    // the field says so once it is left.
+    type(field(), "");
+    flushSync();
+    field().dispatchEvent(new FocusEvent("blur"));
+    flushSync();
+    expect(field().value).toBe("big");
+    expect(others()).toEqual(["quick"]);
+    await vi.waitFor(() => expect(draft()).toEqual(["big", "quick"]));
+  });
+
   it("refuses a name another model has as it is typed, with the reason, and saves the model as it was", async () => {
     const settings = configuredProvider("stored");
     settings.models["proxy:other"] = { provider_id: "proxy", model_id: "other", aliases: ["Workhorse"], generation_preset: null };

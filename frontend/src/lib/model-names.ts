@@ -53,6 +53,11 @@ export function modelLabels(keys: readonly string[], names: Readonly<Record<stri
   }));
 }
 
+/** What to call one model where there is room for one thing: its name, or its key where it has none. */
+export function nameOrKey(key: string, names: Readonly<Record<string, string>>): string {
+  return names[key] || key;
+}
+
 /** What to show for one model wherever its key should stay in view beside its name. */
 export function nameWithKey(key: string, names: Readonly<Record<string, string>>): string {
   const name = names[key];
