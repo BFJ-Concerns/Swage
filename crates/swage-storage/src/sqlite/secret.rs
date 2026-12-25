@@ -720,8 +720,8 @@ impl SecretStore for SqliteStorage {
         .await
     }
 
-    /// A schedule's last run is recorded a moment after the schedule is marked
-    /// completed, so one that fired within the last minute has not ended yet.
+    /// A schedule is marked completed as it fires for the last time, a moment
+    /// before that run is recorded. Until the run is, it has a minute to be.
     async fn ended_secrets(&self, now: DateTime<Utc>) -> Result<Vec<SecretRecord>, StorageError> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&format!(
@@ -734,11 +734,17 @@ impl SecretStore for SqliteStorage {
                             SELECT 1 FROM schedules
                             WHERE schedules.id = secrets.kept_until
                               AND (schedules.status <> 'completed'
-                                   OR julianday(schedules.last_run_at) > julianday(?1) - 1.0 / 1440
                                    OR EXISTS (
                                     SELECT 1 FROM schedule_runs
                                     WHERE schedule_runs.schedule_id = schedules.id
-                                      AND schedule_runs.state IN ('pending', 'running')))))"
+                                      AND schedule_runs.state IN ('pending', 'running'))
+                                   OR (julianday(schedules.last_run_at)
+                                           > julianday(?1) - 1.0 / 1440
+                                       AND NOT EXISTS (
+                                        SELECT 1 FROM schedule_runs
+                                        WHERE schedule_runs.schedule_id = schedules.id
+                                          AND julianday(schedule_runs.created_at)
+                                              >= julianday(schedules.last_run_at))))))"
             ))?;
             let rows = stmt.query_map(params![now.to_rfc3339()], row_to_secret)?;
             rows.collect()
@@ -1192,6 +1198,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ended().await, ["conversation", "gone", "past"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_ends_as_its_schedules_last_run_does() {
+        use crate::model::{
+            NewSchedule, NewScheduleRun, ScheduleCreator, ScheduleKind, ScheduleRunState,
+            ScheduleRunTrigger, ScheduleRunUpdate, ScheduleStatus, SessionPolicy, UpdateSchedule,
+        };
+        use crate::store::{ScheduleStore, TopicStore};
+
+        let _guard = with_managed_secret_key().await;
+        let storage = SqliteStorage::in_memory().unwrap();
+        let topic = storage.general_scope().await.unwrap();
+        let schedule = storage
+            .create_schedule(NewSchedule {
+                id: Uuid::new_v4(),
+                message: "send the report".into(),
+                status: ScheduleStatus::Active,
+                kind: ScheduleKind::OneShot,
+                expression: Utc::now().to_rfc3339(),
+                session_policy: SessionPolicy::Fresh {
+                    topic_id: Some(topic.id),
+                    agent_id: "gateway".into(),
+                },
+                creator: ScheduleCreator::User,
+                delivery_routing: json!({}),
+                gate: None,
+                script: None,
+                next_run_at: Some(Utc::now()),
+                last_run_at: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .create_secret(login(
+                "mail",
+                LoginDetails {
+                    kept_until: Some(KeptUntil::Schedule {
+                        schedule_id: schedule.id,
+                    }),
+                    ..LoginDetails::default()
+                },
+            ))
+            .await
+            .unwrap();
+        let ended = async |after: i64| {
+            let at = Utc::now() + chrono::Duration::seconds(after);
+            !storage.ended_secrets(at).await.unwrap().is_empty()
+        };
+        assert!(!ended(120).await, "the schedule has yet to run");
+
+        storage
+            .update_schedule(
+                schedule.id,
+                UpdateSchedule {
+                    status: Some(ScheduleStatus::Completed),
+                    last_run_at: Some(Some(Utc::now())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!ended(0).await, "its last run is about to be recorded");
+        assert!(ended(120).await, "and never was");
+
+        let run = storage
+            .create_schedule_run(NewScheduleRun::pending(
+                schedule.id,
+                ScheduleRunTrigger::Tick,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(!ended(120).await, "its last run goes on");
+        storage
+            .update_schedule_run(
+                run.id,
+                ScheduleRunUpdate {
+                    state: Some(ScheduleRunState::Completed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(ended(0).await, "its last run is over");
     }
 
     #[tokio::test(flavor = "multi_thread")]

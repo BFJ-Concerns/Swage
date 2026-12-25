@@ -5951,10 +5951,28 @@ impl swage_storage::store::SecretStore for MockStorage {
                     .sessions
                     .get(session_id)
                     .is_none_or(|session| session.archived_at.is_some()),
-                Some(KeptUntil::Schedule { schedule_id }) => db
-                    .schedules
-                    .get(schedule_id)
-                    .is_none_or(|schedule| schedule.status == ScheduleStatus::Completed),
+                Some(KeptUntil::Schedule { schedule_id }) => {
+                    db.schedules.get(schedule_id).is_none_or(|schedule| {
+                        let runs = || {
+                            db.schedule_runs
+                                .values()
+                                .filter(|run| run.schedule_id == schedule.id)
+                        };
+                        let running = |run: &ScheduleRun| {
+                            matches!(
+                                run.state,
+                                ScheduleRunState::Pending | ScheduleRunState::Running
+                            )
+                        };
+                        let to_be_recorded = schedule.last_run_at.is_some_and(|fired| {
+                            fired > now - chrono::Duration::minutes(1)
+                                && !runs().any(|run| run.created_at >= fired)
+                        });
+                        schedule.status == ScheduleStatus::Completed
+                            && !runs().any(running)
+                            && !to_be_recorded
+                    })
+                }
             })
             .cloned()
             .collect())
