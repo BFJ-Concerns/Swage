@@ -409,12 +409,14 @@ fn closed_confirmation() -> ApiError {
 
 const CONFIRMATION_PROMPT: &str = "Switch this session to no limits? \
 Nothing asks you from then on, and its commands run as you, outside the sandbox. \
-It still has only the tools it was given.";
+It can use any tool except those you denied it and the few you have to grant by name, such as \
+the one for Swage's security settings.";
 
 /// The same, where what the session would change goes on waiting for a yes.
-const CONFIRMATION_PROMPT_ASKING_BEFORE_CHANGES: &str = "Switch this session to the \
-unrestricted preset? It then runs its commands without the sandbox, and still asks before it \
-changes anything. Its grants still decide which tools it may call.";
+const CONFIRMATION_PROMPT_ASKING_BEFORE_CHANGES: &str = "Switch this session to no limits, \
+still asking you before it changes anything? Once you say yes to a change, it is made as you, \
+outside the sandbox. It can use any tool except those you denied it and the few you have to \
+grant by name, such as the one for Swage's security settings.";
 
 /// What a session is switched to when the person allows `question`, its
 /// confirmation of a switch to unrestricted.

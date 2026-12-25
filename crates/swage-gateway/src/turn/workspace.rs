@@ -547,8 +547,8 @@ pub(crate) async fn reauthorise_worker_placement_for_turn(
 
 /// The session's preset and the settings that relax its questions, as a
 /// turn under `config` applies them. Skipping permissions, in the turn's
-/// configuration or the gateway's, skips questions and nothing else: the
-/// grants still decide every call. A session that asks before changes was
+/// configuration or the gateway's, skips questions and nothing else: what
+/// the person ruled out stays ruled out. A session that asks before changes was
 /// chosen to ask, so nothing is skipped in it.
 pub(crate) fn session_policy(
     config: &swage_config::ResolvedConfig,

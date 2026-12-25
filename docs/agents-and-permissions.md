@@ -635,10 +635,12 @@ turns.
 ### Permission presets
 
 Every session runs in one of four ways, narrowest first, and may [ask before
-every change](#asking-before-changes) as well. The grants still decide which
-tools a session may call; the way it runs decides what those tools may reach
-and what you are asked about. The name in brackets is the
-value `permission_preset` takes in a configuration file.
+every change](#asking-before-changes) as well. The allow list says which tools
+a session starts with. The way it runs decides whether it can have another,
+what its tools may reach and what you are asked about. A tool you deny stays
+denied however it runs, and the tools [a wildcard leaves
+out](#tools-a-wildcard-leaves-out) are only ever yours to grant. The name in
+brackets is the value `permission_preset` takes in a configuration file.
 
 - **Only what you gave it** (`workspace`, the default). A file tool asks
   before it uses a file outside the folders you gave the agent. A command
@@ -793,8 +795,10 @@ there, from their next turn. A topic cannot turn it off while the install has
 it on. Settings has no control for it, but **Settings → Security** says
 **Questions: skipped** where it is on.
 
-The grants still apply: the agent's allow list, bundles and explicit denies
-hold, and a session that asks before changes still asks.
+What you ruled out still holds: a tool you deny stays denied, and the tools [a
+wildcard leaves out](#tools-a-wildcard-leaves-out) still need your grant. An
+agent can have any other tool by calling it, on its allow list or not. A
+session that asks before changes still asks.
 
 ### Default grants
 

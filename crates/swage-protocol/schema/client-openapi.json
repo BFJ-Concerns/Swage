@@ -3185,7 +3185,7 @@
             "description": "The preset a new session in the scope starts under."
           },
           "questions_skipped": {
-            "description": "Whether `dangerously_skip_permissions` is set for the scope or the\ngateway: questions are skipped, while the grants still decide every\ncall.",
+            "description": "Whether `dangerously_skip_permissions` is set for the scope or the\ngateway: questions are skipped, and what waited for a yes is had\nwithout one. A tool denied by name stays denied.",
             "type": "boolean"
           },
           "require_approval": {

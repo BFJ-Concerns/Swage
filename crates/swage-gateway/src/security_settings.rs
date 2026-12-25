@@ -821,7 +821,7 @@ fn relaxations(
             check: SecurityCheck::ApprovalPrompts,
             relaxed_by: scope,
             detail:
-                "This scope skips approval, location and site questions. Tool grants still apply."
+                "This scope skips approval, location and site questions. Tools you denied stay denied."
                     .into(),
         });
     } else if !missing.is_empty() {
