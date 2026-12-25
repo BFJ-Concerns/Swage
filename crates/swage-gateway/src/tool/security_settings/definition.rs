@@ -22,11 +22,7 @@ pub(super) const DESCRIPTION: &str = "Read or change the security settings of th
      whose preset has since been switched asks and is confined as its own preset says. \
      `effective` also holds `environment_passthrough`, the names of the gateway's environment \
      variables that commands are given too, which is set in the installation's `config.toml` \
-     and cannot be saved here, and `browser_hosts`, the sites an agent's browser opens without \
-     asking, ones on this machine or the person's network among them. Only the person changes \
-     `browser_hosts`, in Settings, under Security: where they want a site on it, tell them so and \
-     name the host. No entry is needed to open a site once, since the browser asks for it as it \
-     opens the address.\n\n\
+     and cannot be saved here.\n\n\
      It applies when the person asks what sessions may do without asking, or asks for a \
      check to be relaxed, tightened or restored for a topic or for the whole installation, \
      which includes letting commands use a service on this machine through its local socket. \
@@ -57,6 +53,7 @@ pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
         "ask_before_changes",
         "local_sockets",
         "egress_hosts",
+        "browser_hosts",
     ],
 }];
 
@@ -130,6 +127,11 @@ pub(super) fn parameters() -> Value {
                 "type": ["array", "null"],
                 "items": { "type": "string" },
                 "description": "For save: every host a sandboxed command reaches without the connection being judged first. The list counts only while `sandbox_network` reads `proxy`, where a connection to any other host is refused unless a model judges that it may be made; under `open` commands already reach every host, and under `none` they reach none. `proxy` is set in `config.toml` and cannot be saved here. Each entry is one host name or address, or `*.` followed by a domain for that domain and every name beneath it, with no scheme, port or path."
+            },
+            "browser_hosts": {
+                "type": ["array", "null"],
+                "items": { "type": "string" },
+                "description": "For save: every site an agent's browser opens without asking, ones on this machine or the person's network included. Swage's own address is refused whatever is listed. Each entry is one whole host as an address gives it, such as `wiki.example.org`, `192.168.1.20` or `[::1]`, with no scheme, port, path or `*`."
             }
         },
         "required": ["action", "scope"],
@@ -146,7 +148,8 @@ pub(super) fn parameters() -> Value {
                     { "required": ["permission_preset"] },
                     { "required": ["ask_before_changes"] },
                     { "required": ["local_sockets"] },
-                    { "required": ["egress_hosts"] }
+                    { "required": ["egress_hosts"] },
+                    { "required": ["browser_hosts"] }
                 ]
             }
         ]

@@ -221,8 +221,6 @@ pub struct SaveSecuritySettingsRequest {
     )]
     #[ts(optional = nullable)]
     pub egress_hosts: Option<Option<Vec<String>>>,
-    /// The person's alone to change: a request an agent makes with it is
-    /// refused.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

@@ -1126,24 +1126,23 @@ fn refuse_what_an_agent_may_not_reach(
                 .cloned()
         };
         if held_in(document) != held_in(changed) {
-            return Err(ApiError::validation(format!(
-                "An agent cannot change `{}`: it lets the gateway act on its own host past what \
-                 holds a turn back. The person sets it {}.",
-                path.join("."),
-                where_the_person_sets_it(path)
-            )));
+            let setting = path.join(".");
+            return Err(ApiError::validation(
+                if setting == "tools.browser.allow_hosts" {
+                    // A security check, so the grant that changes it is the one
+                    // that changes the others.
+                    format!("`{setting}` is changed with `security_settings`, as `browser_hosts`.")
+                } else {
+                    format!(
+                        "An agent cannot change `{setting}`: it lets the gateway act on its own host \
+                     past what holds a turn back. The person sets it in the gateway's \
+                     `config.toml`."
+                    )
+                },
+            ));
         }
     }
     refuse_credentials_an_agent_does_not_hold(document, change)
-}
-
-/// Where the person changes a setting an agent may not, said after "sets it".
-fn where_the_person_sets_it(path: &[String]) -> &'static str {
-    if path == ["tools", "browser", "allow_hosts"] {
-        "in Settings, under Security"
-    } else {
-        "in the gateway's `config.toml`"
-    }
 }
 
 /// Refuse an agent's change that would send a credential the agent was

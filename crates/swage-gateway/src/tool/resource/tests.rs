@@ -424,7 +424,7 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
         ),
         (
             json!({"tools": {"browser": {"allow_hosts": ["169.254.169.254"]}}}),
-            "`tools.browser.allow_hosts`",
+            "`security_settings`",
         ),
         (
             json!({"providers": {"probe": {"protocol": "openai", "base_url": "http://10.0.0.5/v1"}}}),

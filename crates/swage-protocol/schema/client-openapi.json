@@ -9053,7 +9053,6 @@
             ]
           },
           "browser_hosts": {
-            "description": "The person's alone to change: a request an agent makes with it is\nrefused.",
             "items": {
               "type": "string"
             },

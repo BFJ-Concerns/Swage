@@ -43,8 +43,8 @@ counts.
 Settings → Security (`security_settings.rs`, `GET`/`PUT
 /api/settings/security` and `/api/topics/{id}/settings/security`) reads
 and writes `sandbox_enabled`, `sandbox_network`, `local_sockets`,
-`egress_hosts`, `browser_hosts` (`tools.browser.allow_hosts`, refused from an
-agent), `require_approval`,
+`egress_hosts`, `browser_hosts` (`tools.browser.allow_hosts`),
+`require_approval`,
 `permission_preset` (the preset new sessions in the scope start under),
 `ask_before_changes` (whether they also ask before each change) and,
 for the install only, `access_gate` (a topic request carrying it is

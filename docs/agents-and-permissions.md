@@ -206,8 +206,9 @@ one. It cannot:
   protocol, or whether the key may travel unencrypted;
 - sign a provider in or out, such as Codex;
 - choose or clear a program the gateway runs on its own machine, such as the
-  Python interpreter or the browser, or change the hosts the browser may reach
-  beyond its defaults. You set these in `config.toml`;
+  Python interpreter or the browser. You set these in `config.toml`;
+- change the sites the browser opens without asking, which `security_settings`
+  changes;
 - point a provider or web search at a private, link-local or metadata address,
   such as those a home or office network uses, or at any address this machine
   holds. The exception is an address whose scheme (`http` or `https`), host
@@ -708,8 +709,8 @@ agent's browser opens without asking you (`tools.browser.allow_hosts`), one
 to a line, including ones on this machine or your own network. An entry is
 one whole host, such as `wiki.example.org`, `192.168.1.20` or `[::1]`, with
 no scheme, port, path or `*`. A topic's own list stands in place of the
-install's. Swage's own address is refused whatever the list says. No agent
-changes the list.
+install's. Swage's own address is refused whatever the list says. An agent
+you grant `security_settings` can change the list for you.
 
 ### Asking before changes
 

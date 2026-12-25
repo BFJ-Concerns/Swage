@@ -73,14 +73,6 @@ pub async fn save_security_settings(
     request: SaveSecuritySettingsRequest,
     caller: ConfigChangeCaller<'_>,
 ) -> Result<SecuritySettingsResponse, ApiError> {
-    if request.browser_hosts.is_some() && caller.made_by_an_agent() {
-        return Err(ApiError::validation(
-            "nothing was saved, because only the person changes `browser_hosts`, in Settings, \
-             under Security. If they want a site on it, tell them which host to add. To open a \
-             site now, open its address in the browser, which asks for the site itself"
-                .into(),
-        ));
-    }
     validate_overrides(&scope, &request)?;
     let _config_update = state.config_updates.lock().await;
     let resolved = ResolvedScope::resolve(state, &scope).await?;
@@ -3097,34 +3089,102 @@ mod tests {
         }
     }
 
-    /// An agent's request for the list is refused, whichever way it arrives:
-    /// the browser would then reach a private address nobody allowed it.
+    /// An agent granted the tool changes the list as the person does on the
+    /// page, for the install and for a topic, and the record names its session.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_agent_changes_no_browser_site() {
+    async fn an_agent_with_the_tool_changes_the_browsers_sites() {
+        use swage_storage::store::SessionStore;
+        use swage_tool::tool::Tool;
+
         let (state, storage, _root) = fixture().await;
-        let agent: crate::config_change::RouteCaller = crate::config_change::AgentCaller {
-            tool: "security_settings",
-            session_id: uuid::Uuid::new_v4(),
-            agent_id: "gateway".into(),
-            policy: None,
-            turn_id: None,
-            access: None,
-        }
-        .into();
-        for hosts in [Some(vec!["localhost".to_owned()]), None] {
-            super::save_security_settings(
-                &state,
-                SettingsScope::Install,
-                SaveSecuritySettingsRequest {
-                    browser_hosts: Some(hosts),
-                    ..Default::default()
-                },
-                agent.config_change(),
-            )
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
             .await
-            .expect_err("only the person changes the browser's sites");
+            .unwrap();
+        let base = swage_tool::context::MockToolContext::new("gateway", session.id.to_string());
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        let context = crate::tool_executor::GatewayToolContext::new(
+            &base,
+            events,
+            Arc::clone(&state.storage) as Arc<dyn swage_storage::store::Storage>,
+        )
+        .with_app_state(Some(state.clone()));
+        let tool = crate::tool::security_settings::SecuritySettingsTool;
+        let save = async |scope: &str, hosts: serde_json::Value| {
+            let call = serde_json::json!({
+                "action": "save", "scope": scope, "browser_hosts": hosts,
+            });
+            swage_tool::validation::validate_tool_schema(tool.name(), &tool.parameters(), &call)
+                .expect("the tool takes the list");
+            tool.execute(call, &context).await
+        };
+
+        save("install", serde_json::json!(["wiki.example.org"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            state.active_config().runtime.tools.browser.allow_hosts,
+            ["wiki.example.org"]
+        );
+        let own = save("topic", serde_json::json!(["192.168.1.20"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            own["effective"]["browser_hosts"],
+            serde_json::json!(["192.168.1.20"])
+        );
+        let cleared = save("topic", serde_json::Value::Null).await.unwrap();
+        assert_eq!(
+            cleared["effective"]["browser_hosts"],
+            serde_json::json!(["wiki.example.org"])
+        );
+        save("install", serde_json::json!(["https://wiki.example.org"]))
+            .await
+            .expect_err("an entry the page refuses is refused here");
+
+        let saves: Vec<_> = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.summary.contains("sites the browser opens"))
+            .collect();
+        assert_eq!(saves.len(), 3);
+        assert!(
+            saves
+                .iter()
+                .all(|event| event.session_id == Some(session.id))
+        );
+    }
+
+    /// Whatever the page saves, the tool takes: a setting it left out would
+    /// be out of reach of a person who has only an agent to change it with.
+    #[test]
+    fn the_tool_takes_every_setting_the_page_saves() {
+        use swage_tool::tool::Tool;
+
+        let keys = |schema: &serde_json::Value| -> std::collections::BTreeSet<String> {
+            schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let published: serde_json::Value =
+            serde_json::from_str(include_str!("../../swage-protocol/schema/client.json")).unwrap();
+        let request = &published["$defs"]["SaveSecuritySettingsRequest"];
+        let tool = crate::tool::security_settings::SecuritySettingsTool.parameters();
+        let left_out: Vec<_> = keys(request).difference(&keys(&tool)).cloned().collect();
+        assert!(left_out.is_empty(), "{left_out:?}");
+        let named_by_a_save = tool["oneOf"][1]["anyOf"].to_string();
+        for setting in keys(request) {
+            assert!(
+                named_by_a_save.contains(&format!("\"{setting}\"")),
+                "{setting}"
+            );
         }
-        assert!(security_summaries(&storage).await.is_empty());
     }
 
     /// Any way freer than a new install's is a relaxation, and moving
