@@ -215,7 +215,8 @@ impl Tool for ScheduleTool {
     fn description(&self) -> &str {
         "Create and manage standing schedules — recurring or one-off background work the \
          gateway runs on its own clock, whether or not this conversation is still open. Set \
-         `action` to create, list, update, pause, resume, remove, run_now or runs.\n\n\
+         `action` to create, list, update, pause, resume, remove, run_now, stop_script \
+         or runs.\n\n\
          You choose where each run executes with `session` (required on create). Almost always \
          set it to `fresh`: every run gets its own new session, opened with just the task and the \
          previous run's outcome — a clean, minimal context each time, not the entire history of \
@@ -253,14 +254,23 @@ impl Tool for ScheduleTool {
                                     schedule's timing, and return that run once it is under way, \
                                     or skipped or failed, without waiting for it to end. Where the \
                                     schedule has a script, that is once the script has ended, \
-                                    and the run shows its exit status and what it wrote. runs: \
-                                    return the schedule's recorded runs with their outcomes."
+                                    and the run shows its exit status and what it wrote. \
+                                    stop_script: stop the script the schedule is running now, \
+                                    with everything the script started. That run ends there, \
+                                    recorded as stopped by an agent: no agent is woken and \
+                                    nothing is sent. What the script had already changed stays \
+                                    changed. The schedule and its timing stay as they are, so \
+                                    any later run starts the script again unless you pause or \
+                                    change the schedule. Returns `status` (`stopped`), `schedule_id` \
+                                    and `run_id`; refused when the schedule is running no \
+                                    script, which may have just ended. runs: return the \
+                                    schedule's recorded runs with their outcomes."
                 },
                 "schedule_id": {
                     "type": "string",
                     "description": "The schedule's UUID, from a create result or a list entry. \
-                                    Required for update, pause, resume, remove, run_now and \
-                                    runs; ignored otherwise."
+                                    Required for update, pause, resume, remove, run_now, \
+                                    stop_script and runs; ignored otherwise."
                 },
                 "message": {
                     "type": "string",
