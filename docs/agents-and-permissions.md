@@ -1145,7 +1145,8 @@ other host is put to the request judge, a model you name to decide such
 requests, and without its yes the connection is refused. The judge is off
 until you name one (see [Requests beyond the
 grants](#requests-beyond-the-grants)), and with none only the listed hosts are
-reachable. A host you take off the list is like any other from the next turn,
+reachable. Work an agent handed on reaches a listed host only where that agent
+could have it without asking; any other is put to the judge. A host you take off the list is like any other from the next turn,
 for a command, a Python run and a plugin's process: the judge, if you have
 one, is asked about it. No connection made before that stays open: a command
 and a Python run end with their turn, and a plugin's process that is kept for

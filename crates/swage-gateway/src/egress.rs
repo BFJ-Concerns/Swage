@@ -1,8 +1,8 @@
 //! What a sandboxed command may reach on the network, and the record of it.
 //!
 //! The sandbox crate's egress proxy decides nothing itself: this module
-//! supplies the policy — the install's list of hosts anyone may reach, then
-//! the request judge for a host the list does not name, failing closed
+//! supplies the policy — what the turn may use, the listed hosts among it,
+//! then the request judge for a host that leaves shut, failing closed
 //! without its yes — and the recorder, which writes every connection attempt
 //! as an `egress_connection` audit event attributed to the session and turn
 //! whose command made it (C15, C67).
@@ -53,8 +53,8 @@ impl HostPattern {
     }
 }
 
-/// The policy a turn's sandbox runs under: the install's reachable hosts,
-/// then the judge.
+/// The policy a turn's sandbox runs under: the sites the turn has, then the
+/// judge.
 pub struct SessionEgressPolicy {
     allowed: Vec<HostPattern>,
     /// What the turn may use, where a turn owns the connection.
@@ -94,7 +94,7 @@ impl SessionEgressPolicy {
         }
     }
 
-    /// Ask `access` about a host the install does not list.
+    /// Decide by what `access` has, the listed hosts among it.
     pub(crate) fn for_turn(mut self, access: Arc<crate::turn::TurnAccess>) -> Self {
         self.access = Some(access);
         self
@@ -108,19 +108,24 @@ impl SessionEgressPolicy {
 #[async_trait]
 impl EgressPolicy for SessionEgressPolicy {
     async fn decide(&self, request: &EgressRequest) -> EgressVerdict {
-        if self.listed(&request.host) {
-            return EgressVerdict::Allowed {
-                basis: "the install's reachable hosts".into(),
-            };
+        let listed = self.listed(&request.host);
+        // A turn has the listed hosts among the rest of what it may use, and
+        // none that the limits its work came with leave shut.
+        let open = match &self.access {
+            Some(access) => access.reaches_site(&request.host).await,
+            None => listed,
+        };
+        if !open {
+            return self.judged(request).await;
         }
-        if let Some(access) = &self.access
-            && access.reaches_site(&request.host).await
-        {
-            return EgressVerdict::Allowed {
-                basis: "the run has this site".into(),
-            };
+        let basis = if listed {
+            "the install's reachable hosts"
+        } else {
+            "the run has this site"
+        };
+        EgressVerdict::Allowed {
+            basis: basis.into(),
         }
-        self.judged(request).await
     }
 }
 
@@ -475,6 +480,63 @@ mod tests {
         assert_eq!(judged[0].metadata["reach"]["kind"], "network_host");
         assert_eq!(judged[0].metadata["verdict"], "allowed");
         assert_eq!(judged[0].metadata["confident"], true);
+    }
+
+    /// Work handed to a conversation that lists more hosts than the agent
+    /// that sent it could reach gains none of them by going there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listed_host_is_open_to_handed_on_work_only_where_its_sender_could_have_it() {
+        use crate::turn::{Limits, TurnAccess};
+        use swage_protocol::client::permission::PermissionPreset;
+        use swage_protocol::client::resource::{Resource, ResourceItem};
+        use swage_tool::run_access::RunAccess;
+
+        let hosts = ["github.com".to_owned(), "*.crates.io".to_owned()];
+        let mut config = swage_config::ResolvedConfig::default();
+        config.sandbox.egress_hosts = hosts.to_vec();
+        let (state, session_id) =
+            crate::test_support::make_state_with_config(Vec::new(), config).await;
+        let sender = |preset, sites: &[&str]| {
+            Limits::of(RunAccess {
+                preset,
+                held: sites
+                    .iter()
+                    .map(|host| {
+                        Resource::here(ResourceItem::Site {
+                            host: (*host).into(),
+                        })
+                    })
+                    .collect(),
+                ..RunAccess::default()
+            })
+        };
+        let strict = PermissionPreset::Workspace;
+        for (limits, github, crates) in [
+            (Limits::NONE, true, true),
+            (sender(strict, &[]), false, false),
+            (sender(strict, &["*.crates.io"]), false, true),
+            (sender(PermissionPreset::TakesWhatItNeeds, &[]), true, true),
+        ] {
+            let access = TurnAccess::for_tests(&state, session_id, PermissionPreset::Unrestricted)
+                .under(limits.clone());
+            let policy = SessionEgressPolicy::new(
+                &hosts,
+                None,
+                state.storage.clone(),
+                Some(session_id),
+                Some(Uuid::new_v4()),
+                "agent",
+            )
+            .for_turn(Arc::new(access));
+            for (host, open) in [("github.com", github), ("index.crates.io", crates)] {
+                let verdict = policy.decide(&request(host)).await;
+                assert_eq!(
+                    verdict.is_allowed(),
+                    open,
+                    "{host} under {limits:?}: {verdict:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
