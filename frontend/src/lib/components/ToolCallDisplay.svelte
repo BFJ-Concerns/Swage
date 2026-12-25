@@ -22,7 +22,7 @@
   import type { ToolCallView } from "../types";
   import { getContext, onDestroy, untrack } from "svelte";
   import Icon from "./Icon.svelte";
-  import { childLeftIncomplete, displayedTool as toolRunAs, toolCallOutcome } from "../tool-call-outcome";
+  import { childLeftIncomplete, childWasStopped, displayedTool as toolRunAs, toolCallOutcome } from "../tool-call-outcome";
   import { durationWords } from "../tool-call-summary";
   import { resultAddress } from "../tool-result-links";
   // Self-import for recursive sub-call rendering.
@@ -293,6 +293,8 @@
     <p class="outcome" role="status">The delegated agent's answer is incomplete.</p>
   {:else if outcomeText}
     <p class="outcome" role="status">{outcomeText}</p>
+  {:else if childWasStopped(toolCall)}
+    <p class="outcome stopped" role="status">The agent was stopped.</p>
   {/if}
 
   {#if detailOpen}
@@ -495,6 +497,10 @@
     margin: 0 0 0.2rem 1.45rem;
     color: var(--error);
     font-size: var(--font-label-md);
+  }
+
+  .outcome.stopped {
+    color: var(--ink-mute);
   }
 
   .detail {

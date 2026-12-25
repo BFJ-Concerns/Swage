@@ -498,7 +498,8 @@ stays beside the open session. Narrow it to one topic with the **All
 topics** filter, or choose **Show archived** to find sessions hidden after
 inactivity. Select an entry to reopen it with its surfaces. Automated
 sessions are folded under their source until you open the group, or while
-one of them is running or waiting on you.
+one of them is running or waiting on you. A session whose latest turn ended
+early says so: **Stopped**, **Interrupted** or **Last response failed**.
 
 Sessions nobody has spoken in for seven days leave the recent list. The
 delay is set under **Settings → Tools → Session archiving**. A session with
@@ -1790,7 +1791,7 @@ defaults it to `true`, and a schedule has no originating channel. The
 ### No-delivery records
 
 When a schedule run produces no output delivery, the gateway records a
-no-delivery entry so the run history accounts for every tick. Three
+no-delivery entry so the run history accounts for every tick. Four
 outcomes produce this record:
 
 - **Gate skip** — the gate model decided no work was needed. The run is
@@ -1800,6 +1801,9 @@ outcomes produce this record:
 - **Failure before delivery** — the run failed before delivery was
   attempted. The run is marked `failed` with an error message describing
   the failure.
+- **Conversation deleted** — the conversation the run was working in, or its
+  topic, was deleted while the schedule stayed. The run is marked `failed`,
+  and its error message says so.
 
 A run that fails after delivery has already been attempted does not
 receive a no-delivery record — the delivery records themselves account
@@ -2496,6 +2500,9 @@ scope. The child also runs under that agent's configuration files, where
 it has any. It runs on the conversation's model unless its agent names one.
 The call or the agent's definition can mark the work light, so that it runs
 on the Light work model chosen in **Settings → Providers**.
+An agent you stop answers the conversation that asked for its work by saying
+that it was stopped. One that a shutdown or a time limit ends is not called
+stopped.
 
 **External** — `url_fetch` and `web_search`. Set `page` to ask the search
 service for a later page. `max_results` limits the number shown from that

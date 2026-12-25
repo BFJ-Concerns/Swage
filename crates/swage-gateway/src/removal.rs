@@ -42,6 +42,8 @@ pub(crate) async fn delete_conversation(
         .with_broadcast(state.broadcast.clone())
         .delete_conversation(id)
         .await?;
+    // A schedule's run working in it ended with it.
+    crate::schedule::notify_schedules_changed(state);
     stop_work(state, id).await;
     state.turn_ownership.forget_stopped(id);
     record_callers_change(
@@ -97,6 +99,7 @@ pub(crate) async fn remove_topic(
             stop_work(state, session.id).await;
         }
         if let Some(sessions) = crate::plugin::installation::delete_topic(state, id).await? {
+            crate::schedule::notify_schedules_changed(state);
             break sessions;
         }
         if Instant::now() >= deadline {

@@ -1111,8 +1111,9 @@ mod approval_tests {
         }
     }
 
-    /// A waited child that answers with the error it ended on.
-    struct ErroredDelegation(String);
+    /// A waited child that answers with the error it ended on, and whether
+    /// a Stop is what ended it.
+    struct ErroredDelegation(String, bool);
 
     #[async_trait::async_trait]
     impl crate::delegation::DelegationHandler for ErroredDelegation {
@@ -1136,7 +1137,7 @@ mod approval_tests {
             _: bool,
         ) -> Result<crate::delegation::DelegationOutcome, AgentError> {
             Ok(crate::delegation::DelegationOutcome::Completed(
-                serde_json::json!({ "error": self.0 }),
+                serde_json::json!({ "error": self.0, "stopped": self.1 }),
             ))
         }
     }
@@ -1147,10 +1148,10 @@ mod approval_tests {
             ToolCompletion, ToolExecution, ToolExecutionStage, ToolOutcome,
         };
         use swage_storage::store::ToolCallStore;
-        let stopped = AgentError::Cancelled.to_string();
-        for (child_error, expected_status, expected_execution) in [
+        for (stopped, child_error, expected_status, expected_execution) in [
             (
-                stopped.as_str(),
+                true,
+                crate::STOPPED_DELEGATE,
                 "cancelled",
                 ToolExecution {
                     outcome: ToolOutcome::Cancelled,
@@ -1158,7 +1159,7 @@ mod approval_tests {
                     completion: ToolCompletion::Confirmed,
                 },
             ),
-            ("child failed", "error", ToolExecution::failed()),
+            (false, "child failed", "error", ToolExecution::failed()),
         ] {
             let storage = Arc::new(SqliteStorage::in_memory().unwrap());
             let topic = storage.general_scope().await.unwrap();
@@ -1215,7 +1216,10 @@ mod approval_tests {
                 model_call_steps: None,
                 required_step_failure: None,
                 interruption: None,
-                delegation_handler: Some(Arc::new(ErroredDelegation(child_error.to_owned()))),
+                delegation_handler: Some(Arc::new(ErroredDelegation(
+                    child_error.to_owned(),
+                    stopped,
+                ))),
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
                 compaction_summariser: None,
                 failure_explanation: None,
@@ -4743,9 +4747,10 @@ impl Agent {
                     .and_then(|v| v.as_str())
                     .map(str::to_owned);
                 // A child that ended in error answers with `error`
-                // in place of a response; one stopped answers with
-                // the cancellation's own error.
+                // in place of a response, and one stopped says that too.
                 let child_error = result.get("error").and_then(Value::as_str);
+                let cut_short = cancel_token.is_cancelled()
+                    || result.get("stopped").and_then(Value::as_bool) == Some(true);
                 let _ = event_tx.send(AgentEvent::DelegationCompleted {
                     incomplete_reason: incomplete_reason.clone(),
                     target_agent_id: target_agent_id.clone(),
@@ -4754,7 +4759,7 @@ impl Agent {
                 let result_str = serde_json::to_string(&result).unwrap_or_default();
                 let mut delivered: ToolDispatchResult = match child_error {
                     None => (result_str, false, "success".to_string()).into(),
-                    Some(error) if error == AgentError::Cancelled.to_string() => {
+                    Some(_) if cut_short => {
                         let mut cancelled: ToolDispatchResult = (
                             result_str,
                             true,

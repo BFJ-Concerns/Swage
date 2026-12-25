@@ -997,6 +997,7 @@ pub(crate) async fn track_delegated_session(
     state: &AppState,
     token: CancellationToken,
     withdrawal: CancellationToken,
+    stopped: CancellationToken,
     mut started_rx: tokio::sync::oneshot::Receiver<swage_agent::ChildStart>,
     forward_started: Option<tokio::sync::oneshot::Sender<swage_agent::DetachedDelegation>>,
     mut execution: std::pin::Pin<
@@ -1011,7 +1012,7 @@ pub(crate) async fn track_delegated_session(
                     let session_id = child.child_session_id;
                     let turn_id = child.child_turn_id;
                     let owner = match state.turn_ownership.session(session_id).claim().await {
-                        Some(claim) => Some(claim.start_with_withdrawal(turn_id, token, withdrawal)),
+                        Some(claim) => Some(claim.start_delegated(turn_id, token, withdrawal, stopped)),
                         None => {
                             tracing::warn!(%session_id, %turn_id, "a delegated child's session is held by another turn; Stop does not reach the child");
                             None
@@ -1945,6 +1946,13 @@ impl DelegationHandler for GatewayDelegationHandler {
         };
 
         let router = Arc::new(self.state.message_router());
+        // Told apart from whatever else cancels the sender's turn.
+        let stopped = self
+            .state
+            .turn_ownership
+            .session(sender_session_id)
+            .stopped_with(sender_turn_id)
+            .await;
         let executor = DelegationExecutor {
             admission: Some(admit_delegation(self.state.clone())),
             execution_isolation: Some(super::turn_isolation(&target_dispatcher_build.isolation)),
@@ -1981,6 +1989,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             ),
             snapshot_recorder: Some(delegation_snapshot_recorder_for_state(self.state.clone())),
             interruption: Some(Arc::clone(&self.state.turn_interruption)),
+            stopped: Some(stopped.clone()),
             // A waiting parent has the Result as its tool call's answer.
             result_written: matches!(completion_mode, DelegateCompletionMode::Detach)
                 .then(|| deliver_written_result(self.state.clone())),
@@ -2077,6 +2086,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                                 &tracking_state,
                                 child_cancel_token,
                                 child_withdrawal,
+                                stopped,
                                 started_rx,
                                 None,
                                 execution,
@@ -2197,6 +2207,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                             &tracking_state,
                             child_cancel_token,
                             child_withdrawal,
+                            stopped,
                             started_rx,
                             Some(registered_tx),
                             execution,
@@ -2434,6 +2445,7 @@ mod settlement_tests {
         });
         track_delegated_session(
             &state,
+            CancellationToken::new(),
             CancellationToken::new(),
             CancellationToken::new(),
             started_rx,
@@ -2766,6 +2778,7 @@ mod settlement_tests {
                 >());
                 track_delegated_session(
                     &state,
+                    CancellationToken::new(),
                     CancellationToken::new(),
                     CancellationToken::new(),
                     started_rx,

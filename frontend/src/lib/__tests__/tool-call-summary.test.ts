@@ -27,6 +27,7 @@ describe("tool run summary", () => {
       running: null,
       didNotRun: [],
       problems: [],
+      stopped: 0,
       durationMs: 140,
     });
     expect(toolRunWords(summary)).toBe("Ran read_file once");
@@ -72,6 +73,7 @@ describe("tool run summary", () => {
       running,
       didNotRun: [],
       problems: [],
+      stopped: 0,
       durationMs: 0,
     });
     expect(toolRunWords(summary)).toBe("Running search; Ran read_file once");
@@ -104,6 +106,7 @@ describe("tool run summary", () => {
     expect(endedSummary).toEqual({
       ran: [],
       settled: 0,
+      stopped: 0,
       running: null,
       didNotRun: [],
       problems: ["read_file"],
@@ -141,7 +144,7 @@ describe("tool run summary", () => {
   it("has no summary words for an empty run", () => {
     const summary = summariseToolRun([], false);
 
-    expect(summary).toEqual({ ran: [], settled: 0, running: null, didNotRun: [], problems: [], durationMs: null });
+    expect(summary).toEqual({ ran: [], settled: 0, running: null, didNotRun: [], problems: [], stopped: 0, durationMs: null });
     expect(toolRunWords(summary)).toBe("");
   });
 });
@@ -288,6 +291,27 @@ describe("toolCallOutcome", () => {
       cutShort: false,
       problem: null,
     });
+  });
+});
+
+describe("a delegated agent somebody stopped", () => {
+  const stopped = { error: "the delegated agent was stopped", stopped: true };
+
+  it("is said to have been stopped and is not counted among what went wrong", () => {
+    const call = makeCall({ tool: "delegate", status: "cancelled", result: stopped });
+    const summary = summariseToolRun([call], false);
+
+    expect(toolCallOutcome(call).problem).toBeNull();
+    expect(summary.problems).toEqual([]);
+    expect(toolRunWords(summary)).toBe("Ran delegate once; The agent was stopped");
+    expect(toolRunWords(summariseToolRun([call, { ...call, call_id: "c2" }], false)))
+      .toBe("Ran delegate twice; 2 agents were stopped");
+  });
+
+  it("is told apart from one that failed or was ended by something else", () => {
+    const call = makeCall({ tool: "delegate", status: "error", result: { error: "the delegated agent was ended before it finished" } });
+
+    expect(summariseToolRun([call], false)).toMatchObject({ problems: ["delegate"], stopped: 0 });
   });
 });
 
