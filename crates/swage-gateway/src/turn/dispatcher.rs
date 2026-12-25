@@ -1819,7 +1819,7 @@ pub(crate) async fn build_gateway_dispatcher(
         });
 
     let call_policy = swage_tool::session_policy::TurnCallPolicy {
-        session: super::workspace::session_policy(config, &install_config),
+        session: super::workspace::session_policy(config),
         attendance: if agent_config.approval_prompts_enabled {
             super::TurnAttendance::Attended
         } else {

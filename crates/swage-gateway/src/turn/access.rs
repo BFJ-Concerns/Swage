@@ -305,7 +305,7 @@ impl TurnAccess {
         prompt: String,
         call: NamingCall<'_>,
     ) -> Decision {
-        if super::session_policy(&self.config, &self.state.config).skip_questions {
+        if super::session_policy(&self.config).skip_questions {
             return Decision::Taken;
         }
         let Some(questions) = call.ctx.questions() else {

@@ -308,9 +308,7 @@ impl TurnSandbox {
         let ended = CancellationToken::new();
         // The session's preset decides with the configuration, for every
         // build a delegated one included: unrestricted runs unsandboxed.
-        let requested =
-            super::workspace::session_policy(&source.access.config, &source.access.state.config)
-                .requests_sandbox();
+        let requested = super::workspace::session_policy(&source.access.config).requests_sandbox();
         if !requested {
             return Ok(Self {
                 source,

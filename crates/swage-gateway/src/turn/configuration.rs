@@ -523,7 +523,9 @@ pub(crate) fn load_session_config(
     scope: &ScopeLocation,
     agent_id: &str,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
-    load_session_config_from_root(&state.config_root, state.active_config(), scope, agent_id)
+    let mut installed = state.active_config();
+    installed.dangerously_skip_permissions |= state.config.dangerously_skip_permissions;
+    load_session_config_from_root(&state.config_root, installed, scope, agent_id)
 }
 
 /// The configuration an agent runs under in a topic: its file layers
@@ -622,14 +624,21 @@ pub(crate) struct WorkflowTurnModel {
 /// topic or agent file edit at the next turn under it, and a scope with no
 /// files of its own runs under the running configuration unchanged. A
 /// present but invalid scope file fails the turn.
+///
+/// Questions switched off for the installation are off in every scope,
+/// whatever its files say, so this is where that setting is read: a question
+/// is not put where the configuration returned here skips permissions.
 pub(crate) fn load_session_config_from_root(
     root: &Path,
     active_config: swage_config::ResolvedConfig,
     scope: &ScopeLocation,
     agent_id: &str,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
-    swage_config::overlay_scope_layers(active_config, root, scope, agent_id)
-        .map_err(|error| GatewayError::ConfigError(error.to_string()))
+    let off_everywhere = active_config.dangerously_skip_permissions;
+    let mut config = swage_config::overlay_scope_layers(active_config, root, scope, agent_id)
+        .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
+    config.dangerously_skip_permissions |= off_everywhere;
+    Ok(config)
 }
 
 /// Overlay an effective agent definition onto the session's resolved config.

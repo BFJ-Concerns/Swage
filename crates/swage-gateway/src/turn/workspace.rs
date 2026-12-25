@@ -542,15 +542,13 @@ pub(crate) async fn reauthorise_worker_placement_for_turn(
 }
 
 /// The session's preset and the settings that relax its questions, as a
-/// turn under `config` applies them. Skipping permissions, in the turn's
-/// configuration or the gateway's, skips questions and nothing else: the
-/// grants still decide every call.
+/// turn under `config` applies them. Skipping permissions skips questions and
+/// nothing else: the grants still decide every call. Where it is set for the
+/// installation, `load_session_config` has set it in `config` too.
 pub(crate) fn session_policy(
     config: &swage_config::ResolvedConfig,
-    startup_config: &swage_config::ResolvedConfig,
 ) -> swage_tool::session_policy::SessionPolicy {
-    let skip_questions =
-        config.dangerously_skip_permissions || startup_config.dangerously_skip_permissions;
+    let skip_questions = config.dangerously_skip_permissions;
     swage_tool::session_policy::SessionPolicy {
         preset: config.permission_preset,
         sandbox_enabled: config.sandbox.enabled,
@@ -573,7 +571,7 @@ pub(super) fn build_permission_config(
     tools: &swage_tool::registry::ToolRegistry,
     tool_names: &std::collections::BTreeSet<String>,
 ) -> PermissionConfig {
-    let policy = session_policy(config, install_config);
+    let policy = session_policy(config);
 
     let mut deny = config.runtime.tools.permissions.deny.clone();
     for entry in &install_config.runtime.tools.permissions.deny {
