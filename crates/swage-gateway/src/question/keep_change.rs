@@ -55,7 +55,14 @@ pub(crate) enum Changed {
 /// The settings [`ways_in`] reads, by the way in they are together. Each way
 /// goes back by itself, and whole: a person who has changed part of one since
 /// has it as they want it.
-const WAYS: [&[&str]; 2] = [&["default_model", "default_model_automatic"], &["voice"]];
+const WAYS: [&[&str]; 2] = [
+    &[
+        "default_model",
+        "default_model_automatic",
+        "default_provider",
+    ],
+    &["voice"],
+];
 
 /// The settings the person reaches Swage through, as they stand.
 pub(crate) fn ways_in(state: &AppState) -> Map<String, Value> {
@@ -66,6 +73,7 @@ pub(crate) fn ways_in(state: &AppState) -> Map<String, Value> {
         "default_model_automatic".into(),
         json!(config.models.default_is_automatic()),
     );
+    ways.insert("default_provider".into(), json!(config.providers.default));
     if let Ok(voice) = serde_json::to_value(&config.runtime.voice) {
         ways.insert("voice".into(), voice);
     }
@@ -80,9 +88,12 @@ pub(crate) fn settings_changed(
 ) -> Option<Changed> {
     let (mut was, mut is) = differing(before, after);
     if !was.contains_key("default_model") {
-        // Whose choice the model is changes nothing about what answers.
-        was.remove("default_model_automatic");
-        is.remove("default_model_automatic");
+        // Whose choice the model is, and the provider a model named without
+        // one is looked for at, change nothing about what answers.
+        for beside in ["default_model_automatic", "default_provider"] {
+            was.remove(beside);
+            is.remove(beside);
+        }
     }
     (!was.is_empty()).then_some(Changed::Settings {
         before: was,
@@ -350,10 +361,10 @@ async fn put_back(state: &AppState, changed: &Changed) -> Result<Option<Changed>
                 return Ok(None);
             }
             let mut change = before.clone();
-            if change.get("default_model_automatic") == Some(&json!(true)) {
-                change.remove("default_model");
-            } else {
+            if change.get("default_model_automatic") != Some(&json!(true)) {
+                // The person's own choice, which its provider follows.
                 change.remove("default_model_automatic");
+                change.remove("default_provider");
             }
             crate::settings::apply_settings_change(
                 state,

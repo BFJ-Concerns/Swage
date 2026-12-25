@@ -167,6 +167,7 @@ pub(crate) fn not_undone(changed: &Changed, why: &str) -> String {
 fn reach_lines(settings: &serde_json::Map<String, Value>) -> String {
     let mut settings = settings.clone();
     settings.remove("default_model_automatic");
+    settings.remove("default_provider");
     setting_lines(
         &settings_labels::SETTINGS_DOCUMENT,
         &Value::Object(settings),

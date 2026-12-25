@@ -1532,7 +1532,8 @@ An agent that changes a schedule's message leaves its answers standing, and
 `for_schedule::say_kept` says so in the conversation and the linked chats.
 
 `keep_change::ask_after_settings` compares the default model and the voice
-settings (`keep_change::ways_in`) before and after an agent's change;
+settings (`keep_change::ways_in`), with whose choice the model was and the
+default provider, before and after an agent's change;
 `set_conversation_model` asks the same for a conversation's own model. What
 was changed is kept in the question's `context`, so the deadline undoes it
 after a restart too. The default model and the voice each go back by themselves,
@@ -2792,7 +2793,8 @@ credential it was read from.
 (`default_model_automatic` in the settings document): its earlier choice while
 that is offered, else the same provider's same upstream model under another
 key, else the first offered key in sort order. A save that names another
-`default_model` makes it the owner's.
+`default_model` makes it the owner's; a settings change that names one with
+`default_model_automatic` true makes it Swage's choice.
 
 **When a listing is read.** At start and hourly for every provider but those
 that run an installed program (Codex, Antigravity, Claude subscription), when

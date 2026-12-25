@@ -861,7 +861,7 @@ pub async fn apply_settings_change(
             .collect(),
     };
     let named: Vec<String> = change.keys().cloned().collect();
-    change_settings_adopting(state, caller, &adopting, |document| {
+    change_settings_adopting(state, caller, &adopting, |document, listings| {
         let mut base = serde_json::to_value(&*document)
             .map_err(|error| ApiError::validation(error.to_string()))?;
         let config = state.active_config();
@@ -893,7 +893,7 @@ pub async fn apply_settings_change(
             ))
         })?;
         clear_what_a_save_would_keep(document, &change)?;
-        settle_the_named_default(document, &change)?;
+        settle_the_named_default(document, listings, &change)?;
         Ok(SettingsEdit {
             action: "change_settings",
             summary: format!("changed {}", named.join(", ")),
@@ -1042,9 +1042,11 @@ fn clear_what_a_save_would_keep(
 /// Finish the choice of a default model that `change` names, as the
 /// Settings page does when the person picks one: it is a choice, though it
 /// names the model Swage had chosen, and the default provider is the one
-/// serving it.
+/// serving it. A change that says outright that the choice is Swage's leaves
+/// it Swage's, so a default an agent took over can be handed back.
 fn settle_the_named_default(
     document: &mut SaveSettingsRequest,
+    listings: &mut swage_config::ModelListings,
     change: &serde_json::Map<String, Value>,
 ) -> Result<(), ApiError> {
     let Some(named) = change
@@ -1058,6 +1060,7 @@ fn settle_the_named_default(
         document.default_model_automatic = false;
     }
     if document.default_model_automatic {
+        listings.settled_default = Some(named.to_owned());
         return Ok(());
     }
     // A name no row has is refused where the save is validated.
@@ -1404,7 +1407,10 @@ async fn change_settings_adopting(
     state: &AppState,
     caller: ConfigChangeCaller<'_>,
     adopting: &[String],
-    edit: impl FnOnce(&mut SaveSettingsRequest) -> Result<SettingsEdit, ApiError>,
+    edit: impl FnOnce(
+        &mut SaveSettingsRequest,
+        &mut swage_config::ModelListings,
+    ) -> Result<SettingsEdit, ApiError>,
 ) -> Result<SettingsResponse, ApiError> {
     let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
     Box::pin(change_catalogue_on_publish(
@@ -1413,7 +1419,7 @@ async fn change_settings_adopting(
         caller,
         SettingsEntity::Document,
         adopting,
-        |document, _| edit(document),
+        edit,
         || {},
     ))
     .await
@@ -1448,7 +1454,8 @@ pub(super) async fn change_catalogue_on_publish(
     let SettingsEdit { action, summary } = edit(&mut request, &mut listings)?;
     let automatic = request.default_model_automatic
         && (request.default_model.is_empty()
-            || request.default_model == prior_settings.default_model);
+            || request.default_model == prior_settings.default_model
+            || listings.settled_default.as_ref() == Some(&request.default_model));
     if automatic && !request.providers.contains_key(&request.default_provider) {
         request.default_provider.clear();
     }

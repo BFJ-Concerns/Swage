@@ -637,7 +637,8 @@ credential it was read from.
 (`default_model_automatic` in the settings document): its earlier choice while
 that is offered, else the same provider's same upstream model under another
 key, else the first offered key in sort order. A save that names another
-`default_model` makes it the owner's.
+`default_model` makes it the owner's; a settings change that names one with
+`default_model_automatic` true makes it Swage's choice.
 
 **When a listing is read.** At start and hourly for every provider but those
 that run an installed program (Codex, Antigravity, Claude subscription), when

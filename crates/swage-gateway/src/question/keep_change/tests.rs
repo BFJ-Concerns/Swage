@@ -251,3 +251,40 @@ fn an_agent_is_told_how_long_a_change_stands_unanswered() {
         assert!(text.contains("after ten minutes"), "{text}");
     }
 }
+
+/// A default Swage had chosen goes back to being that model, chosen by Swage,
+/// and leaves nothing of the change in the person's file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_default_swage_chose_goes_back_to_that_model_as_swages_choice() {
+    let gateway = started().await;
+    let providers = json!({"providers": {
+        "other": {"protocol": "openai", "base_url": "http://127.0.0.1:65535/v1"},
+    }, "models": {
+        "other:model": {"provider_id": "other", "model_id": "other-wire", "aliases": []},
+    }});
+    change_settings(&gateway, RouteCaller::PERSON, providers).await;
+    // Not the model Swage would choose afresh, which is the first by name.
+    for change in [
+        json!({"default_model": "local:third"}),
+        json!({"default_model_automatic": true}),
+    ] {
+        change_settings(&gateway, RouteCaller::PERSON, change).await;
+    }
+    let before = gateway.state.active_config();
+    assert_eq!(before.models.default, "local:third");
+    assert!(before.models.default_is_automatic());
+
+    let change = json!({"default_model": "other:model"});
+    change_settings(&gateway, gateway.agent("settings"), change).await;
+    let now = gateway.state.active_config();
+    assert_eq!(now.models.default, "other:model");
+    assert_eq!(now.providers.default, "other");
+    let [question] = gateway.waiting().await.try_into().unwrap();
+    assert!(!question.prompt.contains("rovider"), "{}", question.prompt);
+
+    runs_out(&gateway).await;
+    let now = gateway.state.active_config();
+    assert_eq!(now.models.default, "local:third");
+    assert!(now.models.default_is_automatic());
+    assert_eq!(now.providers.default, before.providers.default);
+}
