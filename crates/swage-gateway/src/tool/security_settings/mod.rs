@@ -143,3 +143,32 @@ impl super::Tool for SecuritySettingsTool {
             .map_err(|error| super::configuration_call_error(NAME, error))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use swage_protocol::client::permission::PermissionPreset;
+
+    use super::*;
+    use crate::tool::Tool;
+
+    #[test]
+    fn every_preset_can_be_the_one_new_sessions_start_under() {
+        let parameters = SecuritySettingsTool.parameters();
+        let offered = &parameters["properties"]["permission_preset"]["enum"];
+        for preset in [
+            PermissionPreset::ReadOnly,
+            PermissionPreset::Workspace,
+            PermissionPreset::TakesWhatItNeeds,
+            PermissionPreset::UnrestrictedButAsks,
+            PermissionPreset::Unrestricted,
+        ] {
+            assert!(
+                offered
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(preset)),
+                "{preset:?} is not in {offered}"
+            );
+        }
+    }
+}

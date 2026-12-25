@@ -118,6 +118,40 @@ mod tests {
     }
 
     #[test]
+    fn a_question_that_waits_reaches_the_model_whole_and_offers_no_retry() {
+        use swage_protocol::client::resource::{
+            LackedResource, RefusedBecause, ResourceRefusal, Standing,
+        };
+        use swage_tool::question::QuestionError;
+
+        let waiting = QuestionError::Waiting.to_string();
+        let error = || QuestionError::Waiting.into_tool_error("browser_navigate".into());
+        let after_a_click = ToolError::ExecutionUncertain {
+            source: Box::new(error()),
+        };
+        for error in [error().execution_uncertain(), after_a_click] {
+            assert_eq!(format_tool_error_for_model(&error), format!("{waiting}."));
+        }
+
+        let lacking = |because| {
+            let told = format_tool_error_for_model(&ToolError::ResourceRefused {
+                name: "shell".into(),
+                refusal: Box::new(ResourceRefusal {
+                    lacks: vec![LackedResource {
+                        name: "folder:/srv/notes".into(),
+                        standing: Standing::MustAsk,
+                        because: Some(because),
+                    }],
+                    ..ResourceRefusal::default()
+                }),
+            });
+            serde_json::from_str::<serde_json::Value>(&told).unwrap()
+        };
+        assert_eq!(lacking(RefusedBecause::Waiting)["waiting"], waiting);
+        assert!(lacking(RefusedBecause::Declined).get("waiting").is_none());
+    }
+
+    #[test]
     fn model_error_rendering_preserves_uncertain_execution() {
         let _root = tempfile::tempdir().unwrap();
         let source = ToolError::Timeout {
@@ -3486,6 +3520,12 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
                 format_tool_error_for_model(source)
             )
         }
+        // It says itself what was left undone.
+        ToolError::ExecutionUncertain { source }
+            if matches!(source.as_ref(), ToolError::WaitsForYes { .. }) =>
+        {
+            format_tool_error_for_model(source)
+        }
         ToolError::ExecutionUncertain { source } => format!(
             "The operation may have run; completion is unconfirmed. {}",
             format_tool_error_for_model(source)
@@ -3529,8 +3569,20 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
         // Data, whole, in the field a command's result carries the same
         // refusal in, so the model learns one form.
         ToolError::ResourceRefused { refusal, .. } => {
-            serde_json::json!({ swage_tool::run_access::REFUSED: refusal }).to_string()
+            use swage_protocol::client::resource::RefusedBecause;
+            use swage_tool::{question::QuestionError, run_access};
+            let mut told = serde_json::json!({ run_access::REFUSED: refusal });
+            if refusal
+                .lacks
+                .iter()
+                .any(|lacked| lacked.because == Some(RefusedBecause::Waiting))
+            {
+                told[run_access::WAITING] = QuestionError::Waiting.to_string().into();
+            }
+            told.to_string()
         }
+        // Whole, and with no word of trying again: the question is asked.
+        ToolError::WaitsForYes { told, .. } => format!("{told}."),
         ToolError::RequiresApproval { call } => format!(
             "Tool error: `{}` requires approval before it can run.",
             call.name

@@ -113,6 +113,7 @@ pub(crate) enum SiteAnswer {
     Go,
     Refused(String),
     Unanswered,
+    Waiting(String),
 }
 
 impl SiteRequest {
@@ -128,6 +129,12 @@ impl SiteRequest {
     /// of time with nobody answering it.
     pub fn unanswered(self) {
         let _ = self.reply.send(SiteAnswer::Unanswered);
+    }
+
+    /// Fail the held request because the question about its site waits for the
+    /// person, who has not answered it.
+    pub fn left_waiting(self, told: String) {
+        let _ = self.reply.send(SiteAnswer::Waiting(told));
     }
 
     /// A held request for `url`, and how it is answered.
@@ -354,6 +361,8 @@ enum SiteRefusal {
     Cancelled,
     /// The question about the site ran out of time unanswered.
     Unanswered,
+    /// The question about the site waits for the person, as the reason says.
+    Waiting(String),
     Rejected(String),
 }
 
@@ -371,9 +380,12 @@ impl StoppedNavigation {
             PagePlace::Unknown => "the page's address could not be read".to_owned(),
         };
         let host = self.host;
+        let waits = matches!(self.refusal, SiteRefusal::Waiting(_));
         let message = match (self.refusal, self.frame) {
-            (SiteRefusal::Rejected(reason), false) => format!("{reason}; {place}"),
-            (SiteRefusal::Rejected(reason), true) => {
+            (SiteRefusal::Rejected(reason) | SiteRefusal::Waiting(reason), false) => {
+                format!("{reason}; {place}")
+            }
+            (SiteRefusal::Rejected(reason) | SiteRefusal::Waiting(reason), true) => {
                 format!("a frame in the page could not open {host}: {reason}; {place}")
             }
             (SiteRefusal::Cancelled, false) => format!("the navigation to {host} was cancelled"),
@@ -393,13 +405,19 @@ impl StoppedNavigation {
                 "a frame in the page tried to open {host}, which this session has not allowed; {place}"
             ),
         };
-        mask_browser_error(
-            ToolError::ExecutionFailed {
-                name: tool.to_string(),
-                message,
-            },
-            secrets,
-        )
+        let name = tool.to_string();
+        let error = if waits {
+            // The action that led to the site may have done its own part.
+            ToolError::ExecutionUncertain {
+                source: Box::new(ToolError::WaitsForYes {
+                    name,
+                    told: message,
+                }),
+            }
+        } else {
+            ToolError::ExecutionFailed { name, message }
+        };
+        mask_browser_error(error, secrets)
     }
 
     /// How a refusal no call was failed with is told beside what the
@@ -425,7 +443,7 @@ impl StoppedNavigation {
         if self.frame {
             let host = self.host;
             return match self.refusal {
-                SiteRefusal::Rejected(mut reason) => {
+                SiteRefusal::Rejected(mut reason) | SiteRefusal::Waiting(mut reason) => {
                     mask_record_text(&mut reason, secrets);
                     format!(
                         "A frame in the page tried to open {host} and was stopped: {reason}\n\n"
@@ -443,7 +461,7 @@ impl StoppedNavigation {
             };
         }
         match self.refusal {
-            SiteRefusal::Rejected(mut reason) => {
+            SiteRefusal::Rejected(mut reason) | SiteRefusal::Waiting(mut reason) => {
                 mask_record_text(&mut reason, secrets);
                 format!(
                     "The page tried to go on to {} and stayed here: {reason}\n\n",
@@ -2302,7 +2320,8 @@ fn mask_browser_error(mut error: ToolError, secrets: &[String]) -> ToolError {
     loop {
         match inner {
             ToolError::ExecutionFailed { message, .. }
-            | ToolError::InvalidParameters { message, .. } => {
+            | ToolError::InvalidParameters { message, .. }
+            | ToolError::WaitsForYes { told: message, .. } => {
                 mask_record_text(message, secrets);
                 break;
             }
@@ -2619,6 +2638,7 @@ impl Hop {
                         return stopped(SiteRefusal::Rejected(reason));
                     }
                     Some(SiteAnswer::Unanswered) => return stopped(SiteRefusal::Unanswered),
+                    Some(SiteAnswer::Waiting(told)) => return stopped(SiteRefusal::Waiting(told)),
                     None => return stopped(SiteRefusal::Cancelled),
                 }
             }
@@ -4157,6 +4177,26 @@ pub(crate) mod tests {
             );
             assert!(hidden.contains("stayed here"), "{hidden}");
         }
+    }
+
+    #[test]
+    fn a_site_that_waits_for_a_yes_is_told_as_waiting_and_where_the_page_is() {
+        use super::{PagePlace, SiteRefusal, StoppedNavigation};
+
+        let told = swage_tool::question::QuestionError::Waiting.to_string();
+        let error = StoppedNavigation {
+            url: "https://example.test/".into(),
+            host: "example.test".into(),
+            refusal: SiteRefusal::Waiting(told.clone()),
+            frame: false,
+            opened_by_call: false,
+            call: Some(1),
+        }
+        .into_error("browser_navigate", PagePlace::Stayed, &[]);
+        assert_eq!(
+            swage_agent::agent::format_tool_error_for_model(&error),
+            format!("{told}; the page stayed where it was.")
+        );
     }
 
     #[test]

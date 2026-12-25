@@ -989,7 +989,10 @@ asks for it, or refuses the call with none of it run, and writes a
 `resource_decided` audit event for each decision. What a turn takes ends with
 the turn. A refusal is a `ResourceRefusal` in the field `refused`, whether it
 is a call's error or part of the result of a command that was stopped
-(`TurnAccess::explain`).
+(`TurnAccess::explain`). Where something lacked waits for the person's yes, the
+error also carries `waiting`, which says what the agent does meanwhile. A
+question a tool put itself (`ToolContext::ask`) and left with the person ends
+the call as `ToolError::WaitsForYes`, whose words reach the model whole.
 
 Folders named beside a `shell` call are held this way, and the sandbox policy
 is derived from them. The file tools, the dispatcher's grants and review, the

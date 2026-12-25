@@ -130,3 +130,25 @@ async fn nothing_is_asked_of_the_persons_own_change_or_of_another_setting() {
     change_settings(&gateway, gateway.agent("settings"), other).await;
     assert!(gateway.waiting().await.is_empty());
 }
+
+/// What an agent reads of how long a change stands is written out in words.
+#[test]
+fn an_agent_is_told_how_long_a_change_stands_unanswered() {
+    use swage_tool::tool::Tool;
+
+    assert_eq!(KEPT_FOR, chrono::Duration::minutes(10), "change the texts");
+    let mut texts: Vec<_> = crate::tool::resource::resource_tools()
+        .into_iter()
+        .filter(|tool| ["settings", "conversation"].contains(&tool.name()))
+        .map(|tool| tool.description().to_owned())
+        .collect();
+    texts.push(
+        crate::tool::model_provider::ModelProviderTool
+            .parameters()
+            .to_string(),
+    );
+    assert_eq!(texts.len(), 3);
+    for text in texts {
+        assert!(text.contains("after ten minutes"), "{text}");
+    }
+}

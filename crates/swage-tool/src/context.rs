@@ -277,10 +277,7 @@ impl dyn ToolContext + '_ {
             Some(gate) => gate.ask(question).await,
             None => Err(crate::question::QuestionError::Unavailable),
         };
-        answer.map_err(|error| swage_core::ToolError::ExecutionFailed {
-            name,
-            message: error.to_string(),
-        })
+        answer.map_err(|error| error.into_tool_error(name))
     }
 }
 

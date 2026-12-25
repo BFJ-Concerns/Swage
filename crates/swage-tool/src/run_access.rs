@@ -305,6 +305,10 @@ pub const NEEDS: &str = "needs";
 // agent does next.
 pub const REFUSED: &str = "refused";
 
+/// Beside [`REFUSED`], where something the call lacked waits for the person's
+/// yes: what the agent does meanwhile, in words.
+pub const WAITING: &str = "waiting";
+
 /// The schema of [`NEEDS`], for a tool to put among its parameters.
 // It has no `description` yet. What belongs there, written once for every
 // tool: that these are the things outside the run's own that this call uses,

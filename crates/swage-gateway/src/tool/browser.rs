@@ -306,6 +306,9 @@ async fn with_site_decisions<T>(
                 match person.ask(*question).await {
                     Ok(_) => request.answer(Ok(())),
                     Err(QuestionError::Expired) => request.unanswered(),
+                    Err(waiting @ QuestionError::Waiting) => {
+                        request.left_waiting(waiting.to_string());
+                    }
                     // Nothing is left to answer: the turn was stopped.
                     Err(QuestionError::Unavailable) => drop(request),
                     Err(error) => request.answer(Err(error.to_string())),

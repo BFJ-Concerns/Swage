@@ -29,8 +29,7 @@ pub enum QuestionError {
     #[error("The question expired before the action was approved")]
     Expired,
     /// The question stays with the person, who has not answered it. The asker
-    /// goes on without it. A model reads this inside a tool error, which keeps
-    /// 320 characters of it.
+    /// goes on without it, and the model reads this whole.
     #[error(
         "The person has been asked to allow this and has not answered yet, so it was not done. \
          Calling again puts no new question. Leave it undone, by any other route too, carry on \
@@ -40,6 +39,20 @@ pub enum QuestionError {
     Waiting,
     #[error("This execution cannot receive questions")]
     Unavailable,
+}
+
+impl QuestionError {
+    /// The error of the call of `tool` that asked.
+    pub fn into_tool_error(self, tool: String) -> swage_core::ToolError {
+        let told = self.to_string();
+        match self {
+            Self::Waiting => swage_core::ToolError::WaitsForYes { name: tool, told },
+            _ => swage_core::ToolError::ExecutionFailed {
+                name: tool,
+                message: told,
+            },
+        }
+    }
 }
 
 /// Wait for an answer before continuing the action. Only approval returns

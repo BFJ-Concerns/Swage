@@ -120,8 +120,8 @@ pub(super) fn parameters() -> Value {
             },
             "permission_preset": {
                 "type": ["string", "null"],
-                "enum": ["workspace", "read_only", "unrestricted", null],
-                "description": "For save: the preset a new session in the scope starts under. `workspace`, the shipped default, works inside the session's workspace without asking, sandboxed, and asks at its boundary; `read_only` reads without acting; `unrestricted` asks nothing and runs without the sandbox. Sessions already open keep the preset they have."
+                "enum": ["read_only", "workspace", "takes_what_it_needs", "unrestricted_but_asks", "unrestricted", null],
+                "description": "For save: the preset a new session in the scope starts under. From the strictest: `read_only` reads, searches and browses, and changes nothing; `workspace`, the shipped default, called strict, has what the person gave it and asks for anything else; `takes_what_it_needs` also takes whatever else its work needs, and asks only for what is on `waits_for_yes`; `unrestricted_but_asks` has everything, and still asks for what is on that list; `unrestricted` has everything, asks for nothing on the list, and runs commands outside the sandbox. Sessions already open keep the preset they have."
             },
             "waits_for_yes": {
                 "type": ["array", "null"],
