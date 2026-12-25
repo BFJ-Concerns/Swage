@@ -1574,8 +1574,15 @@ settings (`keep_change::ways_in`), with whose choice the model was and the
 default provider, before and after an agent's change;
 `set_conversation_model` asks the same for a conversation's own model. What
 was changed is kept in the question's `context`, so the deadline undoes it
-after a restart too. The default model and the voice each go back by themselves,
-and one the person has changed since is left alone (`keep_change::still_there`).
+after a restart too. The default model and each voice setting go back by
+themselves, and one the person has changed since is left alone
+(`keep_change::still_there`). A model goes back with the effort chosen for it. A
+change whose question cannot be put is undone at once and the agent told, and
+one whose conversation is deleted goes back with it.
+
+The question goes to the conversation the agent works in, or to a linked chat
+where the change is to that chat's model. A change to the model of any other
+conversation is not asked about.
 
 ### Timeout and rejection
 

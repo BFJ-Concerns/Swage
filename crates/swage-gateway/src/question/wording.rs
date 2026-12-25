@@ -23,6 +23,7 @@ use swage_protocol::client::topic::default_workspace_permissions;
 use uuid::Uuid;
 
 use super::keep_change::Changed;
+use crate::conversation_model::Answering;
 use crate::state::AppState;
 use crate::tool::{agent_definition::changed_tools, tools_question::DefinedTools};
 
@@ -108,7 +109,7 @@ pub(crate) fn schedule_keeps(instructions: &str, allowed: &[QuestionSubject]) ->
 pub(crate) fn change_words(changed: &Changed) -> String {
     match changed {
         Changed::ConversationModel { after, .. } => {
-            format!("{} answering in this conversation", quoted(after))
+            format!("{} answering in this conversation", quoted(&after.model))
         }
         Changed::Settings { after, .. } => match (after.get("default_model"), after.get("voice")) {
             (Some(model), None) => format!(
@@ -121,10 +122,20 @@ pub(crate) fn change_words(changed: &Changed) -> String {
     }
 }
 
+fn answering_words(answering: &Answering) -> String {
+    let model = quoted(&answering.model);
+    match answering.effort {
+        Some(effort) => format!("{model} at {effort} effort"),
+        None => model,
+    }
+}
+
 /// The question whether `changed` stays.
 pub(crate) fn keep_change(changed: &Changed, minutes: i64) -> String {
     let goes_back = match changed {
-        Changed::ConversationModel { before, .. } => format!("It goes back to {}", quoted(before)),
+        Changed::ConversationModel { before, .. } => {
+            format!("It goes back to {}", answering_words(before))
+        }
         Changed::Settings { before, after } => {
             return format!(
                 "Keep {}?\n\nIt is now:\n{}\n\nUnless you say to keep it within {minutes} minutes, \
@@ -146,7 +157,7 @@ pub(crate) fn undone(changed: &Changed) -> String {
     match changed {
         Changed::ConversationModel { before, .. } => format!(
             "This conversation is answered by {} again, since you did not say to keep the change.",
-            quoted(before)
+            answering_words(before)
         ),
         Changed::Settings { before, .. } => format!(
             "These are as they were again, since you did not say to keep the change:\n\n{}",

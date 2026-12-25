@@ -84,6 +84,31 @@ pub(crate) async fn session_question_place(
     })
 }
 
+/// Whether questions are switched off where `session_id`'s are asked, for the
+/// installation or in the files of its topic or its agent
+/// (`crate::turn::load_session_config_from_root` reads the setting for every
+/// question).
+pub(crate) async fn switched_off_in(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<bool, GatewayError> {
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await?
+        .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+    let topic =
+        state
+            .topic_store
+            .get(session.topic_id)
+            .await?
+            .ok_or(GatewayError::TopicNotFound {
+                id: session.topic_id,
+            })?;
+    let config = crate::turn::load_session_config(state, &topic.location(), &session.agent_id)?;
+    Ok(config.dangerously_skip_permissions)
+}
+
 /// The answers to keep where `approval` is allowed with `scope`: none for
 /// `Once`. Each is kept as what the question's subject says it allows, so it
 /// covers what was asked, with the access that was asked, and for the place

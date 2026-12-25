@@ -59,6 +59,7 @@ pub(crate) async fn delete_conversation(
     )
     .await?;
     let mut stopped_work = stop_work(state, id).await;
+    crate::question::keep_change::undo_unanswered_in(state, &[id]).await?;
     ConversationService::new(state.storage.clone(), state.topic_store.clone())
         .with_broadcast(state.broadcast.clone())
         .delete_conversation(id)
@@ -198,7 +199,8 @@ pub(crate) async fn remove_topic(
             }
             own_folders.insert(session.id, folders::of_session(state, session).await);
         }
-        let in_topic: HashSet<Uuid> = in_topic.iter().map(|session| session.id).collect();
+        let in_topic: Vec<Uuid> = in_topic.iter().map(|session| session.id).collect();
+        crate::question::keep_change::undo_unanswered_in(state, &in_topic).await?;
         let schedules = schedules_running_in(state, |policy| match policy {
             SessionPolicy::Fresh { topic_id, .. } => *topic_id == Some(id),
             SessionPolicy::Continuation { session_id } => in_topic.contains(session_id),

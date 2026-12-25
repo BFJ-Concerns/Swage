@@ -181,15 +181,15 @@ pub async fn set_conversation_model(
     Path(id): Path<Uuid>,
     Json(request): Json<SetConversationModelRequest>,
 ) -> Result<Json<ConversationModelResponse>, ApiError> {
-    let before = crate::conversation_model::current(&state, id).await?;
-    let model =
+    let (before, after) =
         crate::conversation_model::select(&state, id, request.model.trim(), caller.config_change())
             .await?;
-    if before != model {
+    let model = after.model.clone();
+    if before.model != model {
         let changed = crate::question::keep_change::Changed::ConversationModel {
             session_id: id,
             before,
-            after: model.clone(),
+            after,
         };
         crate::question::keep_change::ask(&state, &caller, changed).await?;
     }

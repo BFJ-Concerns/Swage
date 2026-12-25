@@ -1703,7 +1703,7 @@ impl SessionStore for MockStorage {
     async fn change_session_model(
         &self,
         id: Uuid,
-        model: String,
+        model: Option<String>,
         metadata: Vec<(&'static str, Option<serde_json::Value>)>,
         records: Vec<swage_storage::NewAuditEvent>,
     ) -> Result<Session, StorageError> {
@@ -1716,7 +1716,7 @@ impl SessionStore for MockStorage {
                 None => self.clear_session_metadata_key(id, key).await?,
             };
         }
-        let session = self.set_session_selected_model(id, Some(model)).await?;
+        let session = self.set_session_selected_model(id, model).await?;
         for record in records {
             swage_storage::AuditStore::create_audit_event(self, record).await?;
         }

@@ -312,13 +312,13 @@ pub trait SessionStore: Send + Sync {
         id: Uuid,
         selected_model_id: Option<String>,
     ) -> Result<Session, StorageError>;
-    /// Make `model` the session's own, set or remove each key of its
+    /// Make `model` the session's own, or none, set or remove each key of its
     /// metadata that `metadata` names, and write `records`, all together or
     /// not at all.
     async fn change_session_model(
         &self,
         id: Uuid,
-        model: String,
+        model: Option<String>,
         metadata: Vec<(&'static str, Option<serde_json::Value>)>,
         records: Vec<NewAuditEvent>,
     ) -> Result<Session, StorageError>;
@@ -2971,7 +2971,7 @@ mod tests {
         async fn change_session_model(
             &self,
             _: Uuid,
-            _: String,
+            _: Option<String>,
             _: Vec<(&'static str, Option<serde_json::Value>)>,
             _: Vec<NewAuditEvent>,
         ) -> Result<Session, StorageError> {

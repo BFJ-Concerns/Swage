@@ -764,7 +764,7 @@ impl SessionStore for SqliteStorage {
     async fn change_session_model(
         &self,
         id: Uuid,
-        model: String,
+        model: Option<String>,
         metadata: Vec<(&'static str, Option<Value>)>,
         records: Vec<crate::model::NewAuditEvent>,
     ) -> Result<Session, StorageError> {

@@ -1382,7 +1382,13 @@ with no way to put it right. So when an agent changes the default model, the
 model of your conversation, or the voice settings, the change takes effect and
 Swage asks whether to keep it. Say "keep it" and it stays. Say "put it back",
 or nothing for ten minutes, and it goes back to what it was, also if the
-gateway restarted meanwhile. A change you make yourself in Settings stays.
+gateway restarted meanwhile. Each setting goes back by itself, and one you have
+changed since stays as you left it. A change you make yourself in Settings
+stays.
+
+The question is put in the conversation the agent is working in or, where it
+changed the model of a linked chat, in that chat. Nobody is asked about a change
+to the model of another conversation, since you still have the one you are in.
 
 ### The record of your answers
 

@@ -445,7 +445,8 @@ const TRIED_AGAIN_AFTER: [Duration; 3] = [
 
 /// Do what follows from the settled question `id`, unless it has been done.
 /// The answer itself stands: where what follows cannot be done now it is
-/// tried again, and at last as the gateway next starts.
+/// tried again, and where it never can be, a change that then stays is said
+/// to stay, and anything else is tried as the gateway next starts.
 pub(crate) fn follow_up(state: &AppState, id: Uuid) -> BoxFuture<'_, ()> {
     // Boxed, since undoing a change may itself settle questions.
     Box::pin(async move {
@@ -467,6 +468,9 @@ pub(crate) fn follow_up(state: &AppState, id: Uuid) -> BoxFuture<'_, ()> {
                 }
             }
             tracing::error!(approval_id = %id, error = %last, "what an answer calls for was not done");
+            if let Err(error) = super::keep_change::could_not_undo(&state, id, &last).await {
+                tracing::error!(approval_id = %id, %error, "could not say that a change stays");
+            }
         });
     })
 }
@@ -515,7 +519,7 @@ async fn follow(state: &AppState, id: Uuid) -> Result<(), GatewayError> {
             | (QuestionSubject::ScheduleNeeds { .. }, ApprovalState::Approved)
             | (QuestionSubject::Unrestricted, _) => {}
             (QuestionSubject::KeepChange { .. }, _) => {
-                super::keep_change::undo(state, &question).await;
+                super::keep_change::undo(state, &question).await?;
             }
             (_, ApprovalState::Approved) => take_up_again(state, conversation, &question).await?,
             (_, ApprovalState::Rejected) => tell_refused(state, conversation, &question).await?,
