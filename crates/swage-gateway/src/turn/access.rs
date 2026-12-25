@@ -527,6 +527,42 @@ impl TurnAccess {
         self.obtain(&[resource], call).await
     }
 
+    /// Have `tool`, which the turn's own grants reach, for the call that was
+    /// just made of it, where another run handed on the work: what a
+    /// conversation was given is for the person's own work in it, so a tool
+    /// that run did not have is had as that run would have had it.
+    pub(crate) async fn have_granted_tool(
+        &self,
+        reviewed: bool,
+        call: NamingCall<'_>,
+    ) -> Result<(), ToolError> {
+        if self.granted_tool_waits(call.tool.name()) {
+            self.have_tool(reviewed, call).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether the run that handed on the work would have had to ask for
+    /// `name`, a tool the turn's own grants reach, and this one has not had
+    /// it yet.
+    pub(crate) fn granted_tool_waits(&self, name: &str) -> bool {
+        let Some(handed_on) = &self.handed_on else {
+            return false;
+        };
+        let tool = tool_named(name);
+        // A tool made for this turn alone was nobody's to hand on. One the
+        // person asked to be asked about has the review of the call itself,
+        // which these limits put it to.
+        self.state.tool_names().contains(name)
+            && handed_on.access.standing(&tool) > Standing::CanTake
+            && !handed_on
+                .access
+                .asks
+                .iter()
+                .any(|listed| listed.covers(&tool))
+            && !self.taken().contains(&tool)
+    }
+
     /// Record that `call` was refused because what the run changes waits for
     /// a yes and there is nobody to give one.
     pub(crate) async fn refuse_a_change(&self, call: NamingCall<'_>) -> Result<(), ToolError> {

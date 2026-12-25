@@ -210,6 +210,8 @@ struct Session {
     stops_at_an_open_question: bool,
     /// Withdraw the session's leave to write while a question is open.
     withdraws_at_an_open_question: bool,
+    /// What the turns' work came with.
+    limits: crate::turn::Limits,
 }
 
 struct Ran {
@@ -288,6 +290,7 @@ impl Session {
             answers: Vec::new(),
             stops_at_an_open_question: false,
             withdraws_at_an_open_question: false,
+            limits: crate::turn::Limits::NONE,
         }
     }
 
@@ -365,9 +368,14 @@ impl Session {
         if let Some((schema, retries)) = &self.schema {
             config = config.with_output_schema(schema.clone(), *retries);
         }
+        if self.limits != crate::turn::Limits::NONE {
+            // The folder is one Swage made for the conversation.
+            config.working_directory_source = Some(crate::turn::ToolRootSource::ManagedScratch);
+        }
         let reach = Workspace {
             folder: workspace,
-            access: crate::turn::TurnAccess::of_test_turn(&self.state, &config),
+            access: crate::turn::TurnAccess::of_test_turn(&self.state, &config)
+                .under(self.limits.clone()),
         };
         let agent = swage_agent::AgentBuilder::new()
             .config(config)
@@ -1385,6 +1393,30 @@ async fn what_antigravity_lacks_is_settled_as_for_the_session_s_own_tools() {
             row("shell", "unconfined".into(), "refused", "declined"),
         ]
     );
+}
+
+/// Work handed on by an agent that lacked the tool, in a folder of the
+/// conversation's own: the person is asked once whether the work may use it.
+#[tokio::test]
+async fn antigravity_waits_once_for_a_tool_the_handing_agent_lacked() {
+    let mut session = Session::new(Program::Antigravity).await;
+    (session.state).replace_tool_dispatcher(Session::dispatcher());
+    let workspace = session.workspace().canonicalize().unwrap();
+    session.limits = crate::turn::Limits::of(swage_tool::run_access::RunAccess::default());
+    session.answers = vec![ApprovalDecisionValue::Approved];
+    let notes = workspace.join("notes.md");
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [asks_leave_for(vec![
+                (reading(&notes), true),
+                (reading(&notes), true),
+            ])],
+        )
+        .await;
+    assert_eq!(ran.reply(), "Done.");
+    assert_eq!(ran.questions(), ["file_read"]);
 }
 
 /// The program's sandbox goes on opening what the session has lost, so a

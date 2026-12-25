@@ -123,6 +123,19 @@ pub trait ToolExecutionStrategy: Send + Sync {
         Err(refusal)
     }
 
+    /// Have `tool`, which the grants allow, for this call of it: they are not
+    /// all that limits a turn whose work another agent handed on. `reviewed`
+    /// is as for [`Self::have_tool`].
+    async fn have_granted_tool(
+        &self,
+        _tool: &dyn Tool,
+        _params: &Value,
+        _ctx: &dyn ToolContext,
+        _reviewed: bool,
+    ) -> Result<(), ToolError> {
+        Ok(())
+    }
+
     /// The tools the turn has beside its grants, for the model to be offered
     /// from now on.
     fn tools_taken(&self) -> Vec<String> {
@@ -729,6 +742,9 @@ impl ToolDispatcher {
         // creating the approval request record, and re-dispatching once the
         // human approves. PermissionDenied short-circuits via the ? operator.
         let policy = self.call_policy.as_ref();
+        let goes_on_to_a_question = |review: &Result<PermissionCheckResult, ToolError>| {
+            matches!(review, Ok(PermissionCheckResult::RequiresApproval { .. }))
+        };
         let review = match review_call(&self.permissions, policy, tool.as_ref(), &params) {
             // Calling a tool names it, so a run that can take one it was not
             // given has it now, and the call is reviewed as one of a tool it
@@ -740,13 +756,21 @@ impl ToolDispatcher {
                 let mut grants = self.permissions.clone();
                 grants.allow.push(tool_name.to_owned());
                 let review = review_call(&grants, policy, tool.as_ref(), &params);
-                let reviewed = matches!(review, Ok(PermissionCheckResult::RequiresApproval { .. }));
+                let reviewed = goes_on_to_a_question(&review);
                 strategy
                     .have_tool(tool.as_ref(), &params, ctx, reviewed, refusal)
                     .await?;
                 review
             }
-            review => review,
+            review => {
+                if let (Ok(_), Some(strategy)) = (&review, &self.execution_strategy) {
+                    let reviewed = goes_on_to_a_question(&review);
+                    strategy
+                        .have_granted_tool(tool.as_ref(), &params, ctx, reviewed)
+                        .await?;
+                }
+                review
+            }
         };
         match review? {
             PermissionCheckResult::Allowed => {}

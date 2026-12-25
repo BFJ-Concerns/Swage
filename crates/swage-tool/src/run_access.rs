@@ -102,6 +102,15 @@ impl RunAccess {
         // outright.
         match other.standing(asked) {
             Standing::CanTake if self.opened_by(&self.held, &self.workspaces, asked) => given,
+            // It was out of the other run's reach only because nobody had
+            // given it, and somebody gave it to this one: the person is asked
+            // whether that covers this work.
+            Standing::CannotHave
+                if !other.rules_out(asked)
+                    && self.opened_by(&self.held, &self.workspaces, asked) =>
+            {
+                given.max(Standing::MustAsk)
+            }
             theirs => given.max(theirs),
         }
     }

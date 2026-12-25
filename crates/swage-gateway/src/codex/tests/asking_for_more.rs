@@ -634,7 +634,9 @@ async fn codex_can_name_what_it_lacks_and_has_the_network_only_without_limits() 
             TurnAttendance::Attended,
         )
         .await;
-        let config = Confinement::of(&turn, Some(&reach)).unwrap().config;
+        let config = Confinement::of(&turn, Some(&reach), |_| false)
+            .unwrap()
+            .config;
         for feature in ["exec_permission_approvals", "request_permissions_tool"] {
             assert_eq!(config["features"][feature], names, "{granted}");
         }
@@ -643,4 +645,54 @@ async fn codex_can_name_what_it_lacks_and_has_the_network_only_without_limits() 
             network
         );
     }
+}
+
+/// Work handed on by an agent that had no shell: the conversation's own is
+/// asked for once, before Codex's first command, and is the run's after that.
+#[tokio::test]
+async fn a_command_waits_once_for_a_shell_the_handing_agent_lacked() {
+    let limits = crate::turn::Limits::of(swage_tool::run_access::RunAccess::default());
+    let ran = Scripted {
+        limits: limits.clone(),
+        answers: vec![(Approved, Once)],
+        ..turn(
+            PermissionPreset::Workspace,
+            vec![
+                opening(),
+                turn_sending(asks_to_run("first", "make")),
+                answered("first", "accept", asks_to_run("second", "make")),
+                answered("second", "accept", successful_turn_notifications()),
+            ],
+        )
+    }
+    .run()
+    .await;
+    ran.done();
+    assert_eq!(ran.questions().len(), 1);
+    let shell = || "tool:shell".to_owned();
+    assert_eq!(
+        ran.decided().await,
+        [
+            (shell(), "asked".to_owned(), Value::Null),
+            (shell(), "allowed".to_owned(), json!("once")),
+        ]
+    );
+
+    let ran = Scripted {
+        limits,
+        answers: vec![(Rejected, Once)],
+        ..turn(
+            PermissionPreset::Workspace,
+            vec![
+                opening(),
+                turn_sending(asks_to_run("first", "make")),
+                told(),
+                answered("first", "decline", successful_turn_notifications()),
+            ],
+        )
+    }
+    .run()
+    .await;
+    ran.done();
+    assert_eq!(ran.lacks_told()[0]["lacks"][0]["because"], "declined");
 }

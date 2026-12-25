@@ -213,7 +213,9 @@ impl CodexTurnRequest {
             })?),
             None => None,
         };
-        Confinement::of(&self.turn, reach.as_ref())
+        Confinement::of(&self.turn, reach.as_ref(), |tool| {
+            (self.reach.as_ref()).is_some_and(|reach| reach.access().granted_tool_waits(tool))
+        })
     }
 
     /// Refuse to go on under `started` where the record no longer grants all
@@ -1282,6 +1284,8 @@ mod tests {
         cancellation: CancellationToken,
         model_call_steps: Option<Arc<dyn ModelCallSteps>>,
         step_failures: Option<Arc<crate::turn_graph::steps::StepFailurePolicy>>,
+        /// What the turn's work came with.
+        limits: crate::turn::Limits,
         /// What the person answers each question with, in turn. A question
         /// past the last is left open.
         answers: Vec<(ApprovalDecisionValue, AnswerScope)>,
@@ -1352,6 +1356,7 @@ mod tests {
                 cancellation: CancellationToken::new(),
                 model_call_steps: None,
                 step_failures: None,
+                limits: crate::turn::Limits::NONE,
                 answers: Vec::new(),
                 stops_at_an_open_question: false,
                 grants_change_at_a_question: false,
@@ -1407,6 +1412,7 @@ mod tests {
             {
                 client.note_started(codex_thread);
             }
+            state.replace_tool_dispatcher(ToolDispatcher::allow_all(own_action_tools()));
             state.codex_supervisor = swage_codex::AppServerSupervisor::with_client(
                 swage_codex::AppServerConfig::codex("/tmp/swage-codex-scenario".into()),
                 client,
@@ -1422,7 +1428,8 @@ mod tests {
             });
             let (event_tx, mut events) = mpsc::unbounded_channel();
             let failure_wording = crate::turn::TurnFailureWording::new("fake-codex", None);
-            let access = crate::turn::TurnAccess::of_test_turn(&state, &self.config);
+            let access =
+                crate::turn::TurnAccess::of_test_turn(&state, &self.config).under(self.limits);
             let mut agent = swage_agent::AgentBuilder::new()
                 .config(self.config)
                 .provider(Arc::new(swage_provider::UnsupportedLlmProvider::new(
@@ -3261,7 +3268,7 @@ mod tests {
                 attendance,
             )
             .await;
-            let confinement = Confinement::of(&turn, Some(&workspace_reach())).unwrap();
+            let confinement = Confinement::of(&turn, Some(&workspace_reach()), |_| false).unwrap();
             let settings = &confinement.config;
             let profile = &settings["permissions"][PROFILE];
             assert_eq!(
@@ -3289,7 +3296,7 @@ mod tests {
             TurnAttendance::Attended,
         )
         .await;
-        let confinement = Confinement::of(&turn, None).unwrap();
+        let confinement = Confinement::of(&turn, None, |_| false).unwrap();
         assert_eq!(confinement.config["features"]["shell_tool"], false);
         assert_eq!(confinement.config["features"]["view_image"], false);
         assert_eq!(
@@ -3320,7 +3327,7 @@ mod tests {
             TurnAttendance::Attended,
         )
         .await;
-        let confinement = Confinement::of(&turn, Some(&reach)).unwrap();
+        let confinement = Confinement::of(&turn, Some(&reach), |_| false).unwrap();
         assert_eq!(
             confinement.config["permissions"][PROFILE]["filesystem"],
             json!({
@@ -3383,7 +3390,7 @@ mod tests {
             TurnAttendance::Attended,
         )
         .await;
-        let confinement = Confinement::of(&turn, Some(&reach)).unwrap();
+        let confinement = Confinement::of(&turn, Some(&reach), |_| false).unwrap();
         let mut expected = json!({
             ":root":"read",
             "/home/me/.aws":"deny",
@@ -3410,7 +3417,7 @@ mod tests {
             TurnAttendance::Attended,
         )
         .await;
-        let confinement = Confinement::of(&turn, Some(&workspace_reach())).unwrap();
+        let confinement = Confinement::of(&turn, Some(&workspace_reach()), |_| false).unwrap();
         let given = confinement.config["shell_environment_policy"]["include_only"]
             .as_array()
             .unwrap();

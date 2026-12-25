@@ -75,8 +75,31 @@ impl<'a> ProgramAction<'a> {
         }
     }
 
-    /// Have each of `wanted`, a path the action touches and what names it,
-    /// for the run. `open` says whether the turn's policy opens a path to
+    /// Have the session's tool that does the same, which another run that
+    /// handed on the work may have lacked
+    /// ([`TurnAccess::have_granted_tool`]). The outer error ends the turn.
+    pub(crate) async fn have_the_tool(&self) -> Result<Result<(), ToolError>, AgentError> {
+        let access = self.reach.access();
+        if !access.granted_tool_waits(self.tool.name()) {
+            return Ok(Ok(()));
+        }
+        // A review that puts the action to the person anyway stands for this
+        // question too, as it does for a call.
+        let reviewed = self.turn.dispatcher().is_some_and(|dispatcher| {
+            matches!(
+                dispatcher.standing_of_action(self.tool.name(), &self.arguments, true),
+                Err(ToolError::RequiresApproval { .. })
+            )
+        });
+        self.turn
+            .settling(&self.id, |ctx| async move {
+                access.have_granted_tool(reviewed, self.call(&ctx)).await
+            })
+            .await
+    }
+
+    /// Have the tool, and each of `wanted`, a path the action touches and
+    /// what names it, for the run. `open` says whether the turn's policy opens a path to
     /// the action. A place the policy holds read-only of its own accord stays
     /// so whatever is had around it, so nobody is asked for one.
     ///
@@ -87,6 +110,9 @@ impl<'a> ProgramAction<'a> {
         reviewed: Reviewed,
         open: impl Fn(&SandboxConfig, &Path) -> bool,
     ) -> Result<Result<(), ToolError>, AgentError> {
+        if let Err(error) = self.have_the_tool().await? {
+            return Ok(Err(error));
+        }
         let now = match self.reach_now().await {
             Ok(now) => now,
             Err(error) => return Ok(Err(error)),

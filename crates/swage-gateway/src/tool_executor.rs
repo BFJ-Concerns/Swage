@@ -695,6 +695,25 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         access.have_tool(reviewed, call).await
     }
 
+    async fn have_granted_tool(
+        &self,
+        tool: &dyn Tool,
+        params: &Value,
+        ctx: &dyn ToolContext,
+        reviewed: bool,
+    ) -> Result<(), ToolError> {
+        let Some(access) = &self.access else {
+            return Ok(());
+        };
+        let call = crate::turn::NamingCall {
+            tool,
+            arguments: params,
+            ctx: &self.gateway_context(ctx),
+            here: true,
+        };
+        access.have_granted_tool(reviewed, call).await
+    }
+
     fn tools_taken(&self) -> Vec<String> {
         self.access
             .as_ref()

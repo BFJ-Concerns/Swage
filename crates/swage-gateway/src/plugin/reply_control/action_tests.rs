@@ -2294,7 +2294,11 @@ async fn a_run_an_agents_control_starts_is_that_agents() {
         agent_id: "gateway".into(),
         policy: None,
         turn_id: None,
-        access: None,
+        access: Some(Arc::new(crate::turn::TurnAccess::for_tests(
+            state,
+            agents_session,
+            swage_protocol::client::permission::PermissionPreset::Workspace,
+        ))),
     }
     .into();
     let person = RouteCaller::default();
@@ -2413,9 +2417,14 @@ async fn a_run_an_agents_control_starts_is_that_agents() {
         .await
         .expect("the person is asked about the agent's run");
     refused.expect_err("the person did not let the agent start a run");
-    invoke(state, &person, start())
-        .await
-        .expect("the person's own press does as before");
+    tokio::select! {
+        ran = invoke(state, &person, start()) => {
+            ran.expect("the person's own press does as before");
+        }
+        asked = super::tests::next_question(&mut listened) => {
+            panic!("the person was asked about their own press: {asked:?}")
+        }
+    }
 }
 
 /// An agent stopped while its control waits stops the control with it, and

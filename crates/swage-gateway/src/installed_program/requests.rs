@@ -207,6 +207,9 @@ async fn judge_as_the_session_s(
     let Some(action) = ProgramAction::new(turn, reach, tool, id, arguments.clone()) else {
         return Ok((reviewed, declined("the session has no tool that does this")));
     };
+    if let Err(error) = action.have_the_tool().await? {
+        return Ok((reviewed, ActionReview::Declined(error.to_string())));
+    }
     let mut touched = Vec::new();
     if let Some((paths, access, opens)) = files {
         let resolved: Option<Vec<_>> = paths

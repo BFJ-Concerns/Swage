@@ -20,6 +20,8 @@ use swage_tool::dispatch::ToolDispatcher;
 
 use super::requests::{COMMAND_TOOL, EDIT_TOOL, WRITE_TOOL};
 use super::whole_machine;
+#[cfg(doc)]
+use crate::turn::TurnAccess;
 
 /// Requests for leave come to the turn, which asks the person. Codex's own
 /// default for some accounts has a model of its choosing answer them.
@@ -38,11 +40,14 @@ enum Stance {
 }
 
 impl Stance {
-    fn on(tool: &str, dispatcher: &ToolDispatcher) -> Self {
+    /// `waits` says whether the tool waits for a yes though the session was
+    /// given it ([`TurnAccess::granted_tool_waits`]).
+    fn on(tool: &str, dispatcher: &ToolDispatcher, waits: impl Fn(&str) -> bool) -> Self {
         if !dispatcher.offered_tools().contains(tool) {
             return Self::Refused;
         }
         match dispatcher.standing_of_action(tool, &json!({}), true) {
+            Ok(()) if waits(tool) => Self::Asks,
             Ok(()) => Self::Allowed,
             Err(ToolError::RequiresApproval { .. }) => Self::Asks,
             Err(_) => Self::Refused,
@@ -74,12 +79,19 @@ pub(super) struct Confinement {
 impl Confinement {
     /// `reach` is what the session's commands may reach on this machine, or
     /// none where they run on another: Codex works on this one alone, so
-    /// none of its own actions is then the session's to allow.
-    pub(super) fn of(turn: &HostedTurn, reach: Option<&SandboxConfig>) -> Result<Self, AgentError> {
+    /// none of its own actions is then the session's to allow. `waits` is as
+    /// for [`Stance::on`].
+    pub(super) fn of(
+        turn: &HostedTurn,
+        reach: Option<&SandboxConfig>,
+        waits: impl Fn(&str) -> bool,
+    ) -> Result<Self, AgentError> {
         let stance = |tool| {
             turn.dispatcher()
                 .filter(|_| reach.is_some())
-                .map_or(Stance::Refused, |dispatcher| Stance::on(tool, dispatcher))
+                .map_or(Stance::Refused, |dispatcher| {
+                    Stance::on(tool, dispatcher, &waits)
+                })
         };
         let command = stance(COMMAND_TOOL);
         let patches = [stance(EDIT_TOOL), stance(WRITE_TOOL)];

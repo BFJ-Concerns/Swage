@@ -17,6 +17,8 @@ use crate::test_support::{ASKS_BEFORE_CHANGES, MockProvider, sandboxed_turn_conf
 use crate::tool::shell::{ShellEnvironment, ShellTool};
 use crate::turn::{GatewayDispatcherRequest, SandboxGuard, build_gateway_dispatcher};
 
+mod handed_on;
+
 /// A person who gives every question the same answer, or nobody.
 struct Person {
     answer: fn() -> Result<AnswerScope, QuestionError>,
@@ -78,6 +80,7 @@ struct Turn {
     turn_id: Uuid,
     reach: Option<Arc<dyn crate::turn::GrantedReach>>,
     guard: Option<SandboxGuard>,
+    handed_on: Option<HandedOn>,
     directories: [tempfile::TempDir; 2],
 }
 
@@ -92,6 +95,17 @@ async fn turn(
 /// As [`turn`], of a gateway serving `port`, with the configuration `adjust`
 /// leaves.
 async fn turn_with(
+    choice: impl Into<PermissionChoice>,
+    answer: Option<fn() -> Result<AnswerScope, QuestionError>>,
+    port: Option<u16>,
+    adjust: impl FnOnce(&mut swage_config::ResolvedConfig),
+) -> Option<Turn> {
+    turn_under(Limits::NONE, choice, answer, port, adjust).await
+}
+
+/// As [`turn_with`], doing work that came with `limits`.
+async fn turn_under(
+    limits: Limits,
     choice: impl Into<PermissionChoice>,
     answer: Option<fn() -> Result<AnswerScope, QuestionError>>,
     port: Option<u16>,
@@ -117,6 +131,7 @@ async fn turn_with(
     let mut config = sandboxed_turn_config();
     config.set_permission_choice(choice.into());
     adjust(&mut config);
+    let handed_on = limits.hold(&mut config);
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
     let session = storage
@@ -150,14 +165,16 @@ async fn turn_with(
             asked: Mutex::default(),
         })
     });
-    Some(started(state, config, session.id, own, notes, person, directories).await)
+    let of = (session.id, handed_on);
+    Some(started(state, config, of, own, notes, person, directories).await)
 }
 
-/// A turn of `session_id`, with what the person has allowed for it so far.
+/// A turn of a session, with what the person has allowed for it so far, held
+/// to what its work came with.
 async fn started(
     state: AppState,
     config: swage_config::ResolvedConfig,
-    session_id: Uuid,
+    (session_id, handed_on): (Uuid, Option<HandedOn>),
     own: PathBuf,
     notes: PathBuf,
     person: Option<Arc<Person>>,
@@ -195,7 +212,7 @@ async fn started(
             turn_id: Some(turn_id),
             call_hook: None,
             conversation_position: None,
-            handed_on: None,
+            handed_on: handed_on.clone(),
         },
     )
     .await
@@ -214,6 +231,7 @@ async fn started(
         turn_id,
         reach: build.reach,
         guard: build.sandbox_guard,
+        handed_on,
         directories,
     }
 }
@@ -278,14 +296,16 @@ impl Turn {
     }
 
     async fn end(self) {
-        self.guard.unwrap().shutdown().await.unwrap();
+        // Nothing of a run with no limits is confined.
+        if let Some(guard) = self.guard {
+            guard.shutdown().await.unwrap();
+        }
     }
 
     /// The next turn of the same session, begun after the person's yes to
     /// `resource` was kept for the session.
     async fn next_remembering(self, resource: &Resource) -> Self {
         use swage_protocol::client::question::{RememberedAnswer, RememberedFor};
-        self.guard.unwrap().shutdown().await.unwrap();
         let session_id = self.ctx.base.session_id().parse().unwrap();
         let answer = RememberedAnswer {
             subject: QuestionSubject::for_resource(resource),
@@ -294,10 +314,19 @@ impl Turn {
         };
         let storage = &self.state.storage;
         storage.remember_answer(answer, None).await.unwrap();
+        self.next().await
+    }
+
+    /// The next turn of the same session.
+    async fn next(mut self) -> Self {
+        if let Some(guard) = self.guard.take() {
+            guard.shutdown().await.unwrap();
+        }
+        let session_id = self.ctx.base.session_id().parse().unwrap();
         Box::pin(started(
             self.state,
             self.config,
-            session_id,
+            (session_id, self.handed_on),
             self.own,
             self.notes,
             self.ctx.person,
