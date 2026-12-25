@@ -165,6 +165,7 @@
     font-weight: 500;
     line-height: 1.35;
     overflow-wrap: anywhere;
+    white-space: pre-line;
   }
 
   .skill-version {

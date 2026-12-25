@@ -768,6 +768,12 @@ struct PageSession {
     /// Fields that hold a password or a code the person typed. No picture is
     /// taken of the page while one is on it.
     kept_fields: HashSet<BackendNodeId>,
+    /// What the person hid on the document they handed back, while the page
+    /// is on it.
+    hidden: Option<person::HiddenOnDocument>,
+    /// No picture is taken for as long as the page is open: something the
+    /// person hid could be in one unnoticed.
+    no_pictures: bool,
     snapshot_seq: u64,
 }
 
@@ -796,13 +802,13 @@ impl BrowserHost {
             registered_secrets,
             own_port,
             with_person: Mutex::default(),
+            given_sites: std::sync::Mutex::default(),
         })
     }
 
     pub async fn shutdown(&self) {
         let mut state = self.lifecycle.lock().await;
         state.sessions = SessionPages::default();
-            given_sites: std::sync::Mutex::default(),
         state
             .processes
             .stop_all(PluginProcessStopReason::GatewayStopping)
@@ -915,12 +921,6 @@ impl BrowserHost {
             }
             _ => (HashSet::new(), HashSet::new()),
         };
-        authorities.insert(
-            session_id.to_string(),
-            SiteAuthority::Decided {
-                hosts,
-                generation: Arc::new(()),
-                policy,
         if let Some(given) = self
             .given_sites
             .lock()
@@ -930,6 +930,12 @@ impl BrowserHost {
             set_aside.retain(|host| !given.contains(host));
             hosts.extend(given.iter().cloned());
         }
+        authorities.insert(
+            session_id.to_string(),
+            SiteAuthority::Decided {
+                hosts,
+                generation: Arc::new(()),
+                policy,
                 asker: Some(asker.clone()),
             },
         );
@@ -959,12 +965,6 @@ impl BrowserHost {
         }
     }
 
-    /// Reconsider a forgotten host in the affected sessions on their next hop.
-    pub(crate) fn forget_site(&self, host: &str, session_id: Option<&str>) {
-        let mut authorities = self.sites.lock().unwrap_or_else(|e| e.into_inner());
-        for (session, authority) in authorities.iter_mut() {
-            if session_id.is_none_or(|id| session == id)
-                && let SiteAuthority::Decided {
     /// The person handed `session_id`'s agent a page on `host`, so it may open
     /// that host, whatever its preset would decide, until the person forgets
     /// their answer about it. The address checks still apply.
@@ -977,8 +977,8 @@ impl BrowserHost {
             .insert(host);
     }
 
-                    hosts, generation, ..
-                } = authority
+    /// Reconsider a forgotten host in the affected sessions on their next hop.
+    pub(crate) fn forget_site(&self, host: &str, session_id: Option<&str>) {
         for (session, given) in self
             .given_sites
             .lock()
@@ -989,6 +989,12 @@ impl BrowserHost {
                 given.remove(host);
             }
         }
+        let mut authorities = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        for (session, authority) in authorities.iter_mut() {
+            if session_id.is_none_or(|id| session == id)
+                && let SiteAuthority::Decided {
+                    hosts, generation, ..
+                } = authority
             {
                 hosts.remove(host);
                 *generation = Arc::new(());
@@ -1868,6 +1874,12 @@ impl BrowserTurn {
         if nodes.len() <= 1 {
             nodes = query_accessibility_tree(&page.page).await?;
         }
+        person::keep_fields_drawn_again(page, &nodes)
+            .await
+            .map_err(browser_error(
+                "browser_snapshot",
+                "failed to read the page's fields",
+            ))?;
         let actual_url = current_url(&page.page).await?;
         let mut url = actual_url.clone();
         let mut title = current_title(&page.page).await?;
@@ -2729,6 +2741,8 @@ impl PageSession {
             masked_backend_nodes: HashSet::new(),
             masked_selectors: HashSet::new(),
             kept_fields: HashSet::new(),
+            hidden: None,
+            no_pictures: false,
             snapshot_seq: 0,
         })
     }
@@ -2919,6 +2933,9 @@ impl PageSession {
     /// its readable content is clear.
     async fn may_show_secret(&self, secrets: &[String]) -> bool {
         use chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotParams;
+        if self.no_pictures {
+            return true;
+        }
         if secrets.is_empty() && self.kept_fields.is_empty() {
             return false;
         }
@@ -4050,23 +4067,6 @@ pub(crate) mod tests {
             );
         }
 
-        #[test]
-        fn a_retried_refusal_is_kept_once_and_the_untold_ones_are_bounded() {
-            let mut gate = SiteGate::default();
-            let refused = |host: &str, call| StoppedNavigation {
-                url: format!("http://{host}/"),
-                host: host.into(),
-                refusal: SiteRefusal::NoDecision,
-                frame: false,
-                opened_by_call: false,
-                call,
-            };
-            for _ in 0..50 {
-                gate.record_refusal(refused("retry.example", None));
-            }
-            assert_eq!(gate.stopped.len(), 1, "a retried refusal is kept once");
-            for host in 0..50 {
-                gate.record_refusal(refused(&format!("site{host}.example"), None));
         /// The person handed the agent a page on the site, which no preset
         /// decided and none takes away. Other sites are decided as before.
         #[tokio::test]
@@ -4136,6 +4136,23 @@ pub(crate) mod tests {
             );
         }
 
+        #[test]
+        fn a_retried_refusal_is_kept_once_and_the_untold_ones_are_bounded() {
+            let mut gate = SiteGate::default();
+            let refused = |host: &str, call| StoppedNavigation {
+                url: format!("http://{host}/"),
+                host: host.into(),
+                refusal: SiteRefusal::NoDecision,
+                frame: false,
+                opened_by_call: false,
+                call,
+            };
+            for _ in 0..50 {
+                gate.record_refusal(refused("retry.example", None));
+            }
+            assert_eq!(gate.stopped.len(), 1, "a retried refusal is kept once");
+            for host in 0..50 {
+                gate.record_refusal(refused(&format!("site{host}.example"), None));
             }
             assert_eq!(gate.stopped.len(), super::super::UNTOLD_REFUSALS);
 

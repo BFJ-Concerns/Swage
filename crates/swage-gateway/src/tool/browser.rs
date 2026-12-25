@@ -603,8 +603,9 @@ impl Tool for BrowserHandOverTool {
             tool_name: self.name().into(),
             arguments: json!({ "reason": reason }),
             prompt: format!(
-                "The agent asks you to do something yourself in its browser, on {}: {reason}",
-                page.site
+                "The agent asks you to do something yourself in its browser, on {}: {reason}\n\n{}",
+                page.site,
+                hand_over_definition::BEFORE_HANDING_BACK
             ),
             context: None,
             timeout_secs: None,

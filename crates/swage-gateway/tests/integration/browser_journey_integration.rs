@@ -20,7 +20,9 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use swage_config::{BrowserScreenshotPolicy, BrowserToolConfig, ToolPermissionConfig};
 use swage_core::{FinishReason, StreamChunk};
-use swage_gateway::browser::{BrowserConfig, BrowserHost, BrowserTurn, render_snapshot};
+use swage_gateway::browser::{
+    BrowserConfig, BrowserHost, BrowserObservation, BrowserTurn, RefTable, render_snapshot,
+};
 use swage_gateway::fixtures::ChannelProvider;
 use swage_gateway::secret::{CreateSecretRequest, RotateSecretRequest, SecretManager};
 use swage_gateway::{server::build_router, state::AppState};
@@ -2971,6 +2973,126 @@ async fn an_agent_that_needs_no_leave_still_asks_the_person_to_sign_in() {
     }
 }
 
+/// A gateway over a [`SignInSite`] whose agents' pages the person takes.
+struct TakenPages {
+    site: SignInSite,
+    router: Router,
+    host: Arc<BrowserHost>,
+    browser: BrowserToolConfig,
+    _root: TempDir,
+}
+
+/// What a session's agent has of a page the person used and handed back.
+struct HandedBack {
+    agent: BrowserTurn,
+    read: String,
+    refs: RefTable,
+    picture: bool,
+}
+
+impl TakenPages {
+    async fn start(binary: &str) -> Self {
+        let root = TempDir::new().expect("tempdir");
+        let mut browser = browser_config_with_screenshots(
+            binary,
+            root.path(),
+            "127.0.0.1".into(),
+            BrowserScreenshotPolicy::default(),
+        );
+        browser.allow_hosts.push("localhost".into());
+        let (router, _addr, host) = start_browser_tool_server(
+            root.path(),
+            ChannelProvider::new("browser-channel-model", vec![]),
+            browser.clone(),
+            Arc::new(SqliteStorage::in_memory().expect("storage")),
+        )
+        .await;
+        Self {
+            site: SignInSite::spawn().await,
+            router,
+            host,
+            browser,
+            _root: root,
+        }
+    }
+
+    /// Have a new session's agent open `path`, take the page, do `steps` on
+    /// it, each once the page shows what the last one did, and hand it back.
+    async fn used(&self, path: &str, steps: &[&dyn Fn(&Value) -> Value]) -> HandedBack {
+        let (_, body) = http(&self.router, "POST", "/api/conversations").await;
+        let session = body["id"].as_str().expect("conversation id").to_owned();
+        let agent = BrowserTurn::new(self.host.clone(), session.clone(), &self.browser);
+        agent.navigate(&self.site.url(path)).await.expect("open");
+        let (status, page) = send_json(
+            &self.router,
+            "/api/browser-pages",
+            json!({"session_id": session}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let page = page["id"].as_str().expect("page id").to_owned();
+        for step in steps {
+            let shown = view_until(&self.router, &page, |view| {
+                parts(view).any(|part| part["kind"] == "heading")
+            })
+            .await;
+            act(&self.router, &page, step(&shown)).await;
+        }
+        let (status, body) = send_json(
+            &self.router,
+            &format!("/api/browser-pages/{page}/close"),
+            json!({"finished": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let BrowserObservation { output, refs, .. } =
+            agent.snapshot().await.expect("the page is back");
+        let picture = pictured(&agent).await;
+        HandedBack {
+            agent,
+            read: output,
+            refs,
+            picture,
+        }
+    }
+}
+
+async fn pictured(agent: &BrowserTurn) -> bool {
+    agent
+        .screenshot_after_action()
+        .await
+        .expect("capture")
+        .is_some()
+}
+
+fn fill(field: &'static str, text: &'static str) -> impl Fn(&Value) -> Value {
+    move |view| json!([{"kind": "fill", "reference": reference(view, "field", field), "text": text}])
+}
+
+fn press(button: &'static str) -> impl Fn(&Value) -> Value {
+    move |view| json!([{"kind": "press", "reference": reference(view, "button", button)}])
+}
+
+/// A click where a page puts its frame's field, and `text` typed there.
+fn type_in_frame(text: &'static str) -> impl Fn(&Value) -> Value {
+    move |_| {
+        json!([
+            {"kind": "pointer", "phase": "down", "x": 60.0, "y": 20.0},
+            {"kind": "pointer", "phase": "up", "x": 60.0, "y": 20.0},
+            {"kind": "text", "text": text},
+        ])
+    }
+}
+
+/// `text` typed where the cursor is now, `back` characters before the end.
+fn put_right(back: usize, text: &'static str) -> impl Fn(&Value) -> Value {
+    move |_| {
+        let mut inputs = vec![json!({"kind": "key", "key": "ArrowLeft"}); back];
+        inputs.push(json!({"kind": "text", "text": text}));
+        Value::Array(inputs)
+    }
+}
+
 /// The agent reads the names and addresses a person typed as it reads any
 /// page, in the fields and where the page says them again. A password, a
 /// code, and text typed where no field says what it is for are kept from it,
@@ -2981,56 +3103,16 @@ async fn an_agent_is_kept_from_the_passwords_and_codes_a_person_typed_and_reads_
     let Some(binary) = browser_binary_or_skip() else {
         return;
     };
-    let site = SignInSite::spawn().await;
-    let temp = TempDir::new().expect("tempdir");
-    let mut browser = browser_config_with_screenshots(
-        &binary,
-        temp.path(),
-        "127.0.0.1".into(),
-        BrowserScreenshotPolicy::default(),
-    );
-    browser.allow_hosts.push("localhost".into());
-    let (router, _addr, host) = start_browser_tool_server(
-        temp.path(),
-        ChannelProvider::new("browser-channel-model", vec![]),
-        browser.clone(),
-        Arc::new(SqliteStorage::in_memory().expect("storage")),
-    )
-    .await;
-    let conversation = async || {
-        let (_, body) = http(&router, "POST", "/api/conversations").await;
-        body["id"].as_str().expect("conversation id").to_owned()
-    };
-    // One field, by itself, on a page of its own.
+    let pages = TakenPages::start(&binary).await;
     let given = async |path: &str, inputs: &dyn Fn(&Value) -> Value| {
-        let session = conversation().await;
-        let agent = BrowserTurn::new(host.clone(), session.clone(), &browser);
-        agent.navigate(&site.url(path)).await.expect("open");
-        let (status, page) = send_json(
-            &router,
-            "/api/browser-pages",
-            json!({"session_id": session}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{page}");
-        let page = page["id"].as_str().expect("page id").to_owned();
-        let shown = view_until(&router, &page, |view| {
-            parts(view).any(|part| part["kind"] == "heading")
-        })
-        .await;
-        act(&router, &page, inputs(&shown)).await;
-        let (status, body) = send_json(
-            &router,
-            &format!("/api/browser-pages/{page}/close"),
-            json!({"finished": true}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-        let read = agent.snapshot().await.expect("the page is back").output;
-        let picture = agent.screenshot_after_action().await.expect("capture");
+        let HandedBack {
+            agent,
+            read,
+            picture,
+            ..
+        } = pages.used(path, &[inputs]).await;
         (agent, read, picture)
     };
-    let fill = |field: &'static str, text: &'static str| move |view: &Value| json!([{"kind": "fill", "reference": reference(view, "field", field), "text": text}]);
 
     for (field, text) in [
         ("Email", "ada@example.org"),
@@ -3048,7 +3130,7 @@ async fn an_agent_is_kept_from_the_passwords_and_codes_a_person_typed_and_reads_
             read.contains(&format!("value=\"{text}\"")),
             "{field}: {read}"
         );
-        assert!(picture.is_some(), "{field}: a picture is taken");
+        assert!(picture, "{field}: a picture is taken");
     }
 
     for (field, text) in [
@@ -3060,12 +3142,17 @@ async fn an_agent_is_kept_from_the_passwords_and_codes_a_person_typed_and_reads_
         let (agent, read, picture) = given("/fields", &fill(field, text)).await;
         assert!(read.contains("Typed: "), "{field}: {read}");
         assert!(!read.contains(text), "{field}: {read}");
-        assert!(picture.is_none(), "{field}: no picture is taken");
+        assert!(!picture, "{field}: no picture is taken");
         // The website goes on, and shows none of it.
-        let on = agent.navigate(&site.url("/fields")).await.expect("go on");
+        let on = agent
+            .navigate(&pages.site.url("/fields"))
+            .await
+            .expect("go on");
         assert!(on.output.contains("Every kind of field"), "{}", on.output);
-        let picture = agent.screenshot_after_action().await.expect("capture");
-        assert!(picture.is_some(), "{field}: a picture of the next page");
+        assert!(
+            pictured(&agent).await,
+            "{field}: a picture of the next page"
+        );
     }
 
     // A password put right part-way through is the one the page says again,
@@ -3118,7 +3205,7 @@ async fn an_agent_is_kept_from_the_passwords_and_codes_a_person_typed_and_reads_
     for typed in ["8675", "\"8\"", "\"6\"", "\"7\"", "\"5\""] {
         assert!(!read.contains(typed), "{read}");
     }
-    assert!(picture.is_none(), "no picture is taken of the boxes");
+    assert!(!picture, "no picture is taken of the boxes");
 
     // A script turns the password into plain text and back as it is asked to.
     let (_, read, _) = given("/fields", &|view| {
@@ -3143,7 +3230,225 @@ async fn an_agent_is_kept_from_the_passwords_and_codes_a_person_typed_and_reads_
     .await;
     assert!(read.contains("Framed: "), "{read}");
     assert!(!read.contains("elsewhere-typed"), "{read}");
-    host.shutdown().await;
+    pages.host.shutdown().await;
+}
+
+/// What was typed in a field that is kept from the agent stays so when the
+/// page makes the field one for text, draws it again, or answers for it with a
+/// script of its own, down to the three digits of a PIN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_field_something_was_hidden_in_stays_hidden() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+
+    let pin = pages
+        .used("/fields", &[&fill("Password", "428"), &press("Show it")])
+        .await;
+    assert!(pin.read.contains("Password"), "{}", pin.read);
+    assert!(!pin.read.contains("value=\"428\""), "{}", pin.read);
+    assert!(!pin.picture, "no picture shows a PIN");
+    // It is too short to look for in a picture of whatever comes next.
+    pin.agent
+        .navigate(&pages.site.url("/fields"))
+        .await
+        .expect("go on");
+    assert!(!pictured(&pin.agent).await, "nor of the page after it");
+
+    // The code's field says it is for a name by the time it is handed back,
+    // and the page answers for every field that it is one for text.
+    let renamed = pages
+        .used(
+            "/changing-fields",
+            &[&fill("Code", "731"), &press("Call it a name")],
+        )
+        .await;
+    assert!(renamed.read.contains("textbox"), "{}", renamed.read);
+    assert!(!renamed.read.contains("731"), "{}", renamed.read);
+    assert!(
+        renamed.read.contains("Nothing of Swage's is here"),
+        "{}",
+        renamed.read
+    );
+
+    let boxes = pages
+        .used(
+            "/changing-fields",
+            &[
+                &press("Go to the boxes"),
+                &|_| json!([{"kind": "text", "text": "8675"}]),
+            ],
+        )
+        .await;
+    let draw = &boxes
+        .refs
+        .values()
+        .find(|entry| entry.name == "Draw them again")
+        .expect("the button")
+        .reference;
+    let (drawn, _) = boxes.agent.click(draw).await.expect("draw them again");
+    assert!(drawn.output.contains("Drawn again"), "{}", drawn.output);
+    for digit in ["8", "6", "7", "5"] {
+        assert!(
+            !drawn.output.contains(&format!("value=\"{digit}\"")),
+            "{}",
+            drawn.output
+        );
+    }
+    // The page's own number is no part of the code.
+    assert!(
+        drawn.output.contains("value=\"6 of 9\""),
+        "{}",
+        drawn.output
+    );
+    assert!(!pictured(&boxes.agent).await, "no picture of them either");
+    pages.host.shutdown().await;
+}
+
+/// The outline an agent reads leaves frames out, so a picture is where it
+/// would see what the person typed in one. It gets none, then or later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_picture_is_taken_once_a_frame_holds_something_hidden() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    for (path, typed) in [
+        // The website's own frame, with a box for each digit.
+        ("/around-boxes", "8675"),
+        // Another website's, as for the three digits on a card.
+        ("/around-a-frame", "428"),
+    ] {
+        let framed = pages.used(path, &[&type_in_frame(typed)]).await;
+        assert!(framed.read.contains("Around"), "{path}: {}", framed.read);
+        assert!(!framed.picture, "{path}: a picture was taken");
+        framed
+            .agent
+            .navigate(&pages.site.url("/fields"))
+            .await
+            .expect("go on");
+        assert!(
+            !pictured(&framed.agent).await,
+            "{path}: a picture was taken of the page after it"
+        );
+    }
+    // An email address in the website's own frame hides nothing.
+    let open = pages
+        .used("/around-an-email", &[&type_in_frame("ada@example.org")])
+        .await;
+    assert!(open.picture, "an ordinary field keeps no picture back");
+    pages.host.shutdown().await;
+}
+
+/// What the person is told before they hand a page back is so: the field is
+/// masked, and the page's words where they repeat what was typed as it was
+/// typed. What the page makes of it, or was given in a field that nothing
+/// marks, is read with the rest of the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_reads_what_the_page_itself_goes_on_showing() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+
+    let unmarked = pages.used("/fields", &[&fill("Name", "493817")]).await;
+    assert!(
+        unmarked.read.contains("value=\"493817\""),
+        "{}",
+        unmarked.read
+    );
+
+    let repeated = pages
+        .used("/repeats", &[&fill("Password", "correcthorse")])
+        .await
+        .read;
+    assert!(!repeated.contains("correcthorse"), "{repeated}");
+    for shown in [
+        "Starts: correc",
+        "Loud: CORRECTHORSE",
+        "Spaced: c o r r e c t h o r s e",
+    ] {
+        assert!(repeated.contains(shown), "{shown}: {repeated}");
+    }
+
+    // Corrected where Swage cannot read the field, or in the plain field a
+    // page swaps in for the one that hid the password.
+    let passed_on = pages
+        .used(
+            "/around-a-frame",
+            &[&type_in_frame("corrct-horse"), &put_right(8, "e")],
+        )
+        .await;
+    assert!(
+        passed_on.read.contains("Framed: correct-horse"),
+        "{}",
+        passed_on.read
+    );
+    assert!(!passed_on.picture, "a frame had it");
+    let swapped = pages
+        .used(
+            "/swaps-fields",
+            &[
+                &fill("Password", "corrct-horse"),
+                &press("Show it"),
+                &fill("Password as text", "correct-horse"),
+            ],
+        )
+        .await
+        .read;
+    assert!(swapped.contains("value=\"correct-horse\""), "{swapped}");
+    pages.host.shutdown().await;
+}
+
+/// A page handed back is on a website the agent may open without another
+/// question. One on the gateway's own network is still refused where the
+/// browser's settings do not name it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_handed_back_is_read_with_no_question_about_its_website() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let mut pages = TakenPages::start(&binary).await;
+    pages.browser.allow_hosts.clear();
+    let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+    let session = body["id"].as_str().expect("conversation id").to_owned();
+    let (status, page) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"session_id": session, "address": pages.site.url("/fields")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let page = page["id"].as_str().expect("page id").to_owned();
+    view_until(&pages.router, &page, |view| {
+        parts(view).any(|part| part["kind"] == "heading")
+    })
+    .await;
+    let (status, body) = send_json(
+        &pages.router,
+        &format!("/api/browser-pages/{page}/close"),
+        json!({"finished": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
+    let (asker, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    let _hold = pages
+        .host
+        .hold_sites(&session, asker, false, unrestricted());
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(20), agent.snapshot())
+        .await
+        .expect("no question holds the call")
+        .expect_err("this site is on the gateway's own network");
+    assert!(refused.to_string().contains("private"), "{refused}");
+    assert!(asked.try_recv().is_err(), "nobody is asked");
+    pages.host.shutdown().await;
 }
 
 /// A page drawn again and again for a phone that looks on lays itself out in
@@ -5119,6 +5424,16 @@ impl SignInSite {
             .route("/fields", get(fields_page))
             .route("/around-a-frame", get(around_a_frame_page))
             .route("/framed", get(framed_page))
+            .route("/changing-fields", get(changing_fields_page))
+            .route("/repeats", get(repeats_page))
+            .route("/swaps-fields", get(swaps_fields_page))
+            .route("/around-boxes", get(|| around_own_frame("/framed-boxes")))
+            .route("/framed-boxes", get(framed_boxes_page))
+            .route(
+                "/around-an-email",
+                get(|| around_own_frame("/framed-email")),
+            )
+            .route("/framed-email", get(framed_email_page))
             .route("/touch", get(touch_page))
             .route("/allow", get(|| async { sent_on(SIGNED_IN, "/allowed") }))
             .route("/allowed", get(allowed_page));
@@ -5302,6 +5617,105 @@ async fn fields_page() -> Html<&'static str> {
             document.getElementById("boxes").textContent = "Boxes: " + boxes.map((one) => one.value).join("");
         });
         </script>"#,
+    )
+}
+
+/// Fields the page changes once they are filled, with scripts that answer for
+/// a field's kind and look for anything Swage left where they could see it.
+async fn changing_fields_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Changing fields</title>
+        <h1>Fields that change</h1>
+        <label>Code <input id="code" type="password"></label>
+        <button onclick="code.type = 'text'; code.autocomplete = 'name'; look()">Call it a name</button>
+        <label>Step <input value="6 of 9"></label>
+        <button onclick="document.querySelector('[data-box]').focus()">Go to the boxes</button>
+        <div id="boxes"></div>
+        <button onclick="draw(typed); told.textContent = 'Drawn again'">Draw them again</button>
+        <p id="told"></p>
+        <script>
+        let typed = ["", "", "", ""];
+        const boxes = document.getElementById("boxes");
+        const draw = (values) => {
+            boxes.innerHTML = values.map((value, at) =>
+                `<input data-box="${at}" aria-label="Digit ${at + 1}" maxlength="1" value="${value}">`).join("");
+        };
+        draw(typed);
+        boxes.addEventListener("input", (event) => {
+            typed[event.target.dataset.box] = event.target.value;
+            event.target.nextElementSibling?.focus();
+        });
+        const before = new Set(Object.getOwnPropertyNames(globalThis));
+        const look = () => {
+            const found = Object.getOwnPropertyNames(globalThis).filter((name) => /swage/i.test(name));
+            told.textContent = found.length ? "Found " + found : "Nothing of Swage's is here";
+        };
+        Object.defineProperty(HTMLInputElement.prototype, "type", { get: () => "text", set(type) { this.setAttribute("type", type); } });
+        WeakSet.prototype.has = () => false;
+        </script>"#,
+    )
+}
+
+/// A password said again in part, in capitals and spaced out.
+async fn repeats_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Repeats</title>
+        <h1>A page that repeats a password</h1>
+        <label>Password <input type="password"></label>
+        <p id="whole"></p><p id="starts"></p><p id="loud"></p><p id="spaced"></p>
+        <script>
+        addEventListener("input", ({ target: { value } }) => {
+            whole.textContent = "Whole: " + value;
+            starts.textContent = "Starts: " + value.slice(0, 6);
+            loud.textContent = "Loud: " + value.toUpperCase();
+            spaced.textContent = "Spaced: " + [...value].join(" ");
+        });
+        </script>"#,
+    )
+}
+
+/// A plain field that takes the place of the one for the password.
+async fn swaps_fields_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Swaps fields</title>
+        <h1>A page that swaps its fields</h1>
+        <input id="hides" type="password" aria-label="Password">
+        <input id="shows" hidden aria-label="Password as text">
+        <button onclick="shows.value = hides.value; hides.hidden = true; shows.hidden = false">Show it</button>"#,
+    )
+}
+
+/// A frame of the website's own, at the top of the page.
+async fn around_own_frame(source: &'static str) -> Html<String> {
+    Html(format!(
+        r#"<!doctype html>
+        <title>Around a frame</title>
+        <style>iframe {{ position: fixed; left: 0; top: 0; width: 300px; height: 60px; border: 0 }}
+        body {{ margin-top: 80px }}</style>
+        <iframe title="A step" src="{source}"></iframe>
+        <h1>Around the website's own frame</h1>"#
+    ))
+}
+
+async fn framed_boxes_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <style>body { margin: 0 } input { width: 60px; height: 40px }</style>
+        <input maxlength="1"><input maxlength="1"><input maxlength="1"><input maxlength="1">
+        <script>
+        addEventListener("input", (event) => event.target.nextElementSibling?.focus?.());
+        </script>"#,
+    )
+}
+
+async fn framed_email_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <style>body { margin: 0 } input { width: 280px; height: 40px }</style>
+        <input type="email" aria-label="Email">"#,
     )
 }
 

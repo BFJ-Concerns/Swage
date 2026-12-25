@@ -579,6 +579,7 @@
     max-width: var(--measure);
     color: var(--ink);
     line-height: 1.5;
+    white-space: pre-line;
   }
 
   .actions {

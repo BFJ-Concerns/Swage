@@ -175,16 +175,17 @@
       <h1>{view?.title || "Use a website yourself"}</h1>
       <p class="lead">
         {#if sessionId}
-          What you type here goes to the website. The agent sees nothing of the page until you hand it back, and never a password or a code you typed.
+          What you type here goes to the website. The agent sees nothing of the page until you hand it back. It then reads the page as it stands, with what you typed in a password field, or in one the website marks for a code, masked.
         {:else}
-          What you type here goes to the website, and to no agent. Once you have signed in, the browser stays signed in.
+          What you type here goes to the website, and no agent sees this page. Once you have signed in, the browser stays signed in.
         {/if}
       </p>
     </div>
     {#if !ended && sessionId !== undefined}
       <div class="way-out">
         {#if sessionId}
-          <button type="button" class="btn primary" disabled={closing} onclick={() => void close(true)}>Hand it back to the agent</button>
+          <p id="before-handing-back" class="lead">Finish the step before you hand the page back: the agent may read a password or a code that the page itself still shows.</p>
+          <button type="button" class="btn primary" aria-describedby="before-handing-back" disabled={closing} onclick={() => void close(true)}>Hand it back to the agent</button>
           <button type="button" class="btn" disabled={closing} onclick={() => void close(false)}>Close without finishing</button>
         {:else}
           <button type="button" class="btn primary" disabled={closing} onclick={() => void close(true)}>Done</button>
@@ -285,6 +286,14 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--space-2);
+  }
+
+  header .way-out {
+    flex: 0 1 29rem;
+  }
+
+  .way-out .lead {
+    flex-basis: 100%;
   }
 
   .address {

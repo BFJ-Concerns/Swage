@@ -63,9 +63,7 @@
   <p class="lead">
     Open a website in the browser your agents use, and sign in there yourself.
     It stays signed in, for every agent that may open the website. What you
-    type goes to the website, and no agent is shown a password or a code. If you
-    hand a page to an agent, it reads whatever else the page still shows, and
-    that is kept with its session.
+    type goes to the website. No agent sees the page while you have it.
   </p>
 
   <form onsubmit={start}>
@@ -77,7 +75,15 @@
       />
       <button type="submit" class="btn primary" disabled={opening || !address.trim()}>{opening ? "Opening…" : "Open"}</button>
     </div>
-    {#if sessionId}<p class="lead">When you are done, you can hand the page to the session's agent.</p>{/if}
+    {#if sessionId}
+      <p class="lead">
+        When you are done, you can hand the page to the session's agent. It then
+        reads the page as it stands, and that is kept with the session. What you
+        typed in a password field, or in one the website marks for a code, is
+        masked, but a password or a code that the page itself still shows may be
+        read, so finish the step first.
+      </p>
+    {/if}
   </form>
   {#if error}<p class="notice error" role="alert"><span>{error}</span></p>{/if}
 

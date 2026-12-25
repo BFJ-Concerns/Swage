@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::accessibility::{
-    EnableParams as EnableAccessibilityParams, GetFullAxTreeParams,
+    AxNode, EnableParams as EnableAccessibilityParams, GetFullAxTreeParams,
 };
 use chromiumoxide::cdp::browser_protocol::dom::BackendNodeId;
 use chromiumoxide::cdp::browser_protocol::emulation::{
@@ -18,13 +18,13 @@ use chromiumoxide::cdp::browser_protocol::emulation::{
 use chromiumoxide::cdp::browser_protocol::input::{
     DispatchMouseEventParams, DispatchMouseEventType, MouseButton,
 };
+use chromiumoxide::cdp::browser_protocol::network::LoaderId;
 use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, CaptureScreenshotParams, DialogType, EventJavascriptDialogOpening,
-    GetNavigationHistoryParams, HandleJavaScriptDialogParams, NavigateParams,
-    NavigateToHistoryEntryParams, ReloadParams,
+    Frame, GetFrameTreeParams, GetNavigationHistoryParams, HandleJavaScriptDialogParams,
+    NavigateParams, NavigateToHistoryEntryParams, ReloadParams,
 };
 use chromiumoxide::cdp::browser_protocol::target::{CloseTargetParams, TargetId};
-use chromiumoxide::cdp::js_protocol::runtime::CallFunctionOnParams;
 use chromiumoxide::error::CdpError;
 use futures::StreamExt;
 use reqwest::Url;
@@ -40,13 +40,10 @@ use uuid::Uuid;
 
 use super::super::render::{RefEntry, ax_value_string};
 use super::super::session_pages::PageUse;
-use super::super::{
-    BrowserProcess, OwnPort, PageSession, SiteGate, destination_of, resolve_object,
-};
+use super::super::{BrowserProcess, OwnPort, PageSession, SiteGate, destination_of};
 use super::PersonPageError;
 use super::reading::{self, Act, CursorField, FieldKind, Next, Reading};
-use super::typing::{self, Modifiers, Typed, Typing};
-use crate::tool::browser::hand_over_definition;
+use super::typing::{self, Modifiers, Typed, Typing, holds_one_of};
 
 /// How long a view waits for the page to change before it is answered with
 /// the page as it was.
@@ -649,13 +646,16 @@ impl PersonPage {
     }
 
     async fn type_text(&self, page: &Page, text: &str) {
-        let before = self.cursor_field(page).await.kind;
-        self.now().typed.add(text, before);
+        let before = self.cursor_field(page).await;
+        self.now().typed.add(text, &before);
         self.answer(page, typing::type_on(page, Typing::of(text)))
             .await;
         // The page may have moved the cursor on part-way.
-        if before == FieldKind::Open && self.cursor_field(page).await.kind == FieldKind::Kept {
-            self.now().typed.add(text, FieldKind::Kept);
+        if before.kind == FieldKind::Open {
+            let after = self.cursor_field(page).await;
+            if after.kind == FieldKind::Kept {
+                self.now().typed.add(text, &after);
+            }
         }
     }
 
@@ -678,10 +678,10 @@ impl PersonPage {
             None
         };
         let mut now = self.now();
-        now.typed.end_run();
         if let Some(held) = held {
             now.typed.held(&held);
         }
+        now.typed.end_run();
     }
 
     async fn use_part(
@@ -794,7 +794,7 @@ impl PersonPage {
         if let Some(text) = &text {
             let mut now = self.now();
             // A message does not say what it wants the text for.
-            now.typed.add(text, FieldKind::Kept);
+            now.typed.add(text, &CursorField::UNTOLD);
             now.typed.end_run();
         }
         let mut answer = HandleJavaScriptDialogParams::new(accept);
@@ -897,7 +897,7 @@ impl PersonPage {
         typed: Typed,
     ) -> Result<Option<String>, CdpError> {
         if typed.anything() {
-            keep_filled_fields(session).await?;
+            hide(session, typed).await?;
         }
         self.now().size = AGENTS_SIZE;
         self.lay_out(&session.page).await?;
@@ -908,71 +908,121 @@ impl PersonPage {
         let address = session.page.url().await?.unwrap_or_default();
         session.refs.clear();
         let mut gate = session.sites.lock().unwrap_or_else(|e| e.into_inner());
-        for run in typed.into_runs() {
-            if !gate.typed_secrets.contains(&run) {
-                gate.typed_secrets.push(run);
-            }
-        }
         gate.stopped.clear();
         gate.with_person = false;
         Ok(super::super::host_of(&address))
     }
 }
 
-/// Keep the agent from what the page's fields for passwords and codes hold,
-/// which may be too short to look for in its words: a digit of a code in a box
-/// of its own.
-async fn keep_filled_fields(session: &mut PageSession) -> Result<(), CdpError> {
+/// What the person hid on the document they handed back, whose fields the
+/// page may draw again.
+pub(in super::super) struct HiddenOnDocument {
+    document: LoaderId,
+    values: Vec<String>,
+}
+
+/// Keep the agent from what was `typed`: wherever the page's words hold it,
+/// and in every filled field for a password or a code, since that may be too
+/// short to look for in words.
+async fn hide(session: &mut PageSession, typed: Typed) -> Result<(), CdpError> {
     session
         .page
         .execute(EnableAccessibilityParams::default())
         .await?;
+    let main = main_document(&session.page).await?;
     let nodes = session
         .page
         .execute(GetFullAxTreeParams::builder().depth(100).build())
         .await?
         .result
         .nodes;
-    for node in nodes {
-        let role = ax_value_string(node.role.as_ref()).unwrap_or_default();
-        let field = matches!(
-            role.as_str(),
-            "textbox" | "searchbox" | "spinbutton" | "combobox"
-        );
-        let filled = ax_value_string(node.value.as_ref()).is_some_and(|value| !value.is_empty());
-        if let Some(field) = node.backend_dom_node_id.filter(|_| field && filled)
-            && kind_of(&session.page, field).await == FieldKind::Kept
+    let mut hidden = typed.finish();
+    for (field, value) in filled_fields(&nodes) {
+        if reading::field_told(&session.page, &main.id, field)
+            .await
+            .kind
+            == FieldKind::Kept
         {
-            session.mask_ref_target(&filled_field(field)).await;
-            session.kept_fields.insert(field);
+            hidden.found_in_field(&value);
+            keep_field(session, field).await;
         }
+    }
+    session.no_pictures |= hidden.unseen;
+    {
+        let mut gate = session.sites.lock().unwrap_or_else(|e| e.into_inner());
+        for value in hidden.sought() {
+            if !gate.typed_secrets.contains(value) {
+                gate.typed_secrets.push(value.clone());
+            }
+        }
+    }
+    let mut values = hidden.into_values();
+    if let Some(before) = session.hidden.take()
+        && before.document == main.loader_id
+    {
+        values.extend(before.values);
+    }
+    session.hidden = Some(HiddenOnDocument {
+        document: main.loader_id,
+        values,
+    });
+    Ok(())
+}
+
+/// Keep the agent from fields among `nodes` that the page has drawn since it
+/// was handed back and that hold what the person hid there: a digit of a code
+/// in a box of its own is only known by its field.
+pub(in super::super) async fn keep_fields_drawn_again(
+    session: &mut PageSession,
+    nodes: &[AxNode],
+) -> Result<(), CdpError> {
+    let Some(hidden) = &session.hidden else {
+        return Ok(());
+    };
+    let main = main_document(&session.page).await?;
+    if main.loader_id != hidden.document {
+        session.hidden = None;
+        return Ok(());
+    }
+    let mut again = Vec::new();
+    for (field, value) in filled_fields(nodes) {
+        if session.masked_backend_nodes.contains(&field) {
+            continue;
+        }
+        let told = reading::field_told(&session.page, &main.id, field).await;
+        if told.kind == FieldKind::Kept && holds_one_of(&hidden.values, &value, told.room) {
+            again.push(field);
+        }
+    }
+    for field in again {
+        keep_field(session, field).await;
     }
     Ok(())
 }
 
-async fn kind_of(page: &Page, field: BackendNodeId) -> FieldKind {
-    let asked = async {
-        let object = resolve_object(page, field, hand_over_definition::NAME)
-            .await
-            .map_err(|error| CdpError::msg(error.to_string()))?;
-        let ask = CallFunctionOnParams::builder()
-            .function_declaration(format!(
-                "function () {{ return ({})(this); }}",
-                reading::FIELD_KIND
-            ))
-            .object_id(object)
-            .return_by_value(true)
-            .build()
-            .map_err(CdpError::msg)?;
-        page.execute(ask).await
-    };
-    match asked.await {
-        Ok(answer) => FieldKind::told(answer.result.result.value.as_ref()),
-        Err(error) => {
-            debug!(%error, "a filled field did not tell its kind");
-            FieldKind::Kept
-        }
-    }
+async fn keep_field(session: &mut PageSession, field: BackendNodeId) {
+    session.mask_ref_target(&filled_field(field)).await;
+    session.kept_fields.insert(field);
+}
+
+async fn main_document(page: &Page) -> Result<Frame, CdpError> {
+    let tree = page.execute(GetFrameTreeParams::default()).await?;
+    Ok(tree.result.frame_tree.frame.clone())
+}
+
+/// The fields among `nodes` that hold anything, with what each holds.
+fn filled_fields(nodes: &[AxNode]) -> impl Iterator<Item = (BackendNodeId, String)> {
+    nodes.iter().filter_map(|node| {
+        let role = ax_value_string(node.role.as_ref())?;
+        let field = matches!(
+            role.as_str(),
+            "textbox" | "searchbox" | "spinbutton" | "combobox"
+        );
+        let value = ax_value_string(node.value.as_ref())?;
+        node.backend_dom_node_id
+            .filter(|_| field && !value.is_empty())
+            .map(|id| (id, value))
+    })
 }
 
 fn filled_field(backend_node_id: BackendNodeId) -> RefEntry {

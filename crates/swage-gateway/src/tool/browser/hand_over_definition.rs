@@ -13,9 +13,11 @@ pub(super) const DESCRIPTION: &str = "Ask the person to take a step themselves o
      code sent to their phone, or a check that a person is there. `browser_act` takes every \
      other step, typing a registered secret included.\n\n\
      The person is asked in the conversation and shown the page as it stands, so bring the \
-     page to that step first. What they type goes to the website, and a password or a code \
-     they type is masked in what you read, so use this in place of asking them to send one in \
-     the conversation. This browser cannot use a passkey kept on their own phone or computer: a \
+     page to that step first. What they type goes to the website. What they typed in a \
+     password field, or in one the website marks for a code, is masked in what you read, and \
+     the rest of the page is as it stands, so a password or a code that the page itself still \
+     shows may be in it. Use this in place of asking them to send one in the conversation. \
+     This browser cannot use a passkey kept on their own phone or computer: a \
      website that asks for one has to be signed in to another way, such as with a code. A \
      website they sign in to stays signed in for later sessions.\n\n\
      The result is what `browser_navigate` returns: the snapshot, with new refs that replace \
@@ -29,6 +31,11 @@ pub(super) const DESCRIPTION: &str = "Ask the person to take a step themselves o
 const REASON: &str = "What the person is to do on the page and why you need it, said to them in a sentence or \
      two. They read it straight after \"The agent asks you to do something yourself in its \
      browser, on\", the website's address and a colon, so begin with what to do.";
+
+/// Told to the person under `reason`, wherever the question reaches them.
+pub(super) const BEFORE_HANDING_BACK: &str = "What you type in a password field, or in one the website marks for a code, is masked from \
+     the agent. It reads the rest of the page as it stands when you hand it back, so finish the \
+     step first: it may read a password or a code that the page itself still shows.";
 
 /// The session's browser has no page of a website open to hand over.
 pub(crate) const NO_PAGE: &str = "This session's browser has no website open, so there was no page to show the person and \
@@ -86,6 +93,7 @@ mod tests {
         for text in [
             DESCRIPTION,
             REASON,
+            BEFORE_HANDING_BACK,
             NO_PAGE,
             SECRET_ADDRESS,
             NOBODY_THERE,

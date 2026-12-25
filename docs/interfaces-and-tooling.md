@@ -1673,19 +1673,33 @@ checks do, is in the picture only.
 
 While you have a session's page, its agent can neither see nor use it. When
 you hand it back, the agent carries on from what the page then shows, and
-reads it as it reads any page: a name or an email address you typed, for
-instance, where the page shows it. It does not get a password or a code:
+reads it as it stands, as it reads any page: a name or an email address you
+typed, for instance, where the page shows it. Swage masks what you typed in
+these fields:
 
-- What you typed in a field for a password, or in one the website marks as
-  being for a one-time code, is masked from it.
-- So is what you typed where Swage could not tell what the field was for: a
-  field for digits, or for a single character, that does not say why it wants
-  them; a part of the page that belongs to another website; or a message the
-  website shows.
+- a password field, also after an eye button has made it show the password;
+- a field the website marks as being for a password or a one-time code;
+- a field for digits, or for a single character, that does not say why it
+  wants them.
 
-It is masked in the field, and wherever the page repeats four characters or
-more of it, for as long as the page is open. The agent gets no picture of the
-page while it shows.
+It is masked in the field. Where the page's own words repeat the whole of it
+just as you typed it, that is masked too, if it is four characters or longer.
+So is what you typed in a part of the page that belongs to another website, or
+in a message the website shows, where the page's words repeat it.
+
+**Finish the step before you hand the page back.** Swage cannot recognise
+every password or code that the page itself goes on showing, and the agent may
+read one: a code you typed in an ordinary field that nothing marks, for
+instance, or a password the page shows in part, spaced out or in capitals.
+Once the website has moved on from the step, there is usually nothing left to
+read.
+
+The agent gets no picture of the page while something masked is on it. After
+you type a password or a code of fewer than four characters, one that goes in
+a box for each character, or one in a page set inside the page, it gets no
+picture for as long as the page stays open in its browser. The same goes for
+anything you type in a part that belongs to another website, or in a message
+the website shows.
 
 Swage does not record or log your typing. The audit trail records that you
 took a page and handed it back, with the website's address and nothing else

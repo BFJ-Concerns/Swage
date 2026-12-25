@@ -5109,7 +5109,11 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   `reference`. A window the page opens is shown in its place, and a JavaScript
   dialog is passed on to be answered.
 - The person may open any `http` or `https` address except the gateway's own.
-  Handing a page back adds its host to the session's decided sites.
+  Handing a page back gives its host to the session (`BrowserHost::give_site`):
+  every later call of that session's opens it unasked, on every preset and
+  after a change of preset, until the gateway restarts or an answer about the
+  host is forgotten. The address checks still apply, so a private address is
+  refused unless `allow_hosts` names it.
 - Closing with `finished` hands a session's page back and allows the waiting
   `sign_in` question. Closing without it closes the page and refuses the
   question. A page not viewed for 30 minutes is closed without finishing.
@@ -5117,18 +5121,30 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   page (`ToolQuestion::under_way`, `QuestionClock`), and its stored
   `timeout_at` is null meanwhile. It runs on if the browser stops.
 - What the agent is kept from is decided by the field typed in
-  (`person/field_kind.js`), asked before and after the typing. Kept: a
+  (`person/field_kind.js`), asked before and after the typing, in Swage's
+  isolated world of the document, which the page's scripts can neither see nor
+  answer for. That world remembers a field once kept, so it stays kept whatever
+  the page makes of it. Kept: a
   password field, one that was one earlier or that hides its text,
   `autocomplete` of `one-time-code`, `current-password` or `new-password`, a
   field for digits or one character with no `autocomplete` purpose, a
   JavaScript prompt, and anywhere a script cannot find the field, as in a
   frame of another origin. Everything else is read as the page shows it.
-- What is kept is held in memory only, as strings of four characters or more:
-  each run of keys, and what the field held whenever the person left off
+- What is kept is held in memory only: each run of keys, and what the field held whenever the person left off
   typing in it (`PersonPage::leave_off_typing`), since a correction makes the
-  value none of the runs. It joins `SiteGate::typed_secrets` when the page is handed back. Fields of
-  those kinds left filled are masked by element, and no screenshot is taken
-  while one is on the page (`PageSession::kept_fields`).
+  value none of the runs. When the page is handed back, strings of four
+  characters or more join `SiteGate::typed_secrets`. Fields of those kinds left
+  filled are masked by element, and no screenshot is taken while one is on the
+  page (`PageSession::kept_fields`). A field the same document draws later is
+  masked where it is of those kinds and holds what was typed
+  (`keep_fields_drawn_again`).
+- No screenshot is taken for as long as the page is open
+  (`PageSession::no_pictures`) once a kept value went into a frame or a
+  JavaScript prompt, is shorter than four characters, or went into fields that
+  take fewer.
+- What the page does to a value itself is not followed: cut, spaced, recased or
+  copied to an unmarked field and corrected there, it is read. The person is
+  told so beside the button that hands the page back.
 - The inputs themselves are neither recorded nor logged: the debug output of
   these requests names their kind alone, and the log filter caps the
   browser's transport libraries at `info`, below the level at which they

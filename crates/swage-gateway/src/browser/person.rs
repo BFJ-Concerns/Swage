@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 use page::web_address;
 pub(crate) use page::{ClosedPage, PersonPage};
+pub(super) use page::{HiddenOnDocument, keep_fields_drawn_again};
 
 use super::session_pages::PageUse;
 use super::{

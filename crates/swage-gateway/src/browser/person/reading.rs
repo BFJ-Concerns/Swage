@@ -6,19 +6,23 @@
 //! again, and finds nothing once its document has gone.
 
 use chromiumoxide::Page;
+use chromiumoxide::cdp::browser_protocol::dom::{BackendNodeId, ResolveNodeParams};
 use chromiumoxide::cdp::browser_protocol::page::{
     CreateIsolatedWorldParams, FrameId, FrameTree, GetFrameTreeParams,
 };
-use chromiumoxide::cdp::js_protocol::runtime::{EvaluateParams, ExecutionContextId};
+use chromiumoxide::cdp::js_protocol::runtime::{
+    CallFunctionOnParams, EvaluateParams, ExecutionContextId,
+};
 use chromiumoxide::error::CdpError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_protocol::client::browser_page::BrowserPagePart;
+use tracing::debug;
 
 const READ_PARTS: &str = include_str!("read_parts.js");
 const USE_PART: &str = include_str!("use_part.js");
 const CURSOR_FIELD: &str = include_str!("cursor_field.js");
-pub(super) const FIELD_KIND: &str = include_str!("field_kind.js");
+const FIELD_KIND: &str = include_str!("field_kind.js");
 const WORLD: &str = "swage";
 
 /// The most parts of a page one view carries. A page with more is told as
@@ -131,6 +135,10 @@ pub(super) struct CursorField {
     pub(super) kind: FieldKind,
     /// What it holds, for one that is kept from the agent and tells.
     pub(super) kept: Option<String>,
+    /// The most characters it takes, for one that is kept and has a limit.
+    pub(super) room: Option<usize>,
+    /// Whether it is in a frame of the page, whether or not that can be read.
+    pub(super) framed: bool,
 }
 
 impl CursorField {
@@ -139,6 +147,8 @@ impl CursorField {
     pub(super) const UNTOLD: Self = Self {
         kind: FieldKind::Kept,
         kept: None,
+        room: None,
+        framed: true,
     };
 }
 
@@ -148,7 +158,9 @@ pub(super) async fn cursor_field(page: &Page) -> Result<CursorField, CdpError> {
         .await?
         .result
         .frame_tree;
-    for frame in std::iter::once(&tree.frame.id).chain(frames_inside(&tree)) {
+    let documents = std::iter::once((&tree.frame.id, false))
+        .chain(frames_inside(&tree).into_iter().map(|frame| (frame, true)));
+    for (frame, framed) in documents {
         // A frame can go while the page is being read.
         let Ok(context) = world_in(page, frame).await else {
             continue;
@@ -159,10 +171,68 @@ pub(super) async fn cursor_field(page: &Page) -> Result<CursorField, CdpError> {
             return Ok(CursorField {
                 kind: FieldKind::told(field.get("kind")),
                 kept: field["value"].as_str().map(str::to_owned),
+                room: room_told(&field),
+                framed,
             });
         }
     }
     Ok(CursorField::UNTOLD)
+}
+
+fn room_told(field: &Value) -> Option<usize> {
+    field["room"]
+        .as_u64()
+        .and_then(|room| usize::try_from(room).ok())
+}
+
+/// A field of the page's own document, asked its kind.
+pub(super) struct FieldTold {
+    pub(super) kind: FieldKind,
+    /// The most characters it takes, where it sets a limit.
+    pub(super) room: Option<usize>,
+}
+
+/// Ask `field`, of the page's own document, for its kind in Swage's world of
+/// that document: the page's scripts neither see it asked nor can answer, and
+/// the fields that world knows to be kept are kept whatever they say now. One
+/// that does not answer is kept.
+pub(super) async fn field_told(page: &Page, main: &FrameId, field: BackendNodeId) -> FieldTold {
+    let asked = async {
+        let world = world_in(page, main).await?;
+        let object = page
+            .execute(
+                ResolveNodeParams::builder()
+                    .backend_node_id(field)
+                    .execution_context_id(world)
+                    .build(),
+            )
+            .await?
+            .result
+            .object
+            .object_id
+            .ok_or_else(|| CdpError::msg("the field is no longer on the page"))?;
+        let ask = CallFunctionOnParams::builder()
+            .function_declaration(format!(
+                "function () {{ return {{ kind: ({FIELD_KIND})(this), \
+                 room: this.maxLength > 0 ? this.maxLength : null }}; }}"
+            ))
+            .object_id(object)
+            .return_by_value(true)
+            .build()
+            .map_err(CdpError::msg)?;
+        page.execute(ask).await
+    };
+    let told = match asked.await {
+        Ok(answer) => answer.result.result.value.clone().unwrap_or_default(),
+        Err(error) => {
+            debug!(%error, "a filled field did not tell its kind");
+            Value::Null
+        }
+    };
+    FieldTold {
+        kind: FieldKind::told(told.get("kind")),
+        room: room_told(&told),
+    }
 }
 
 async fn run(
