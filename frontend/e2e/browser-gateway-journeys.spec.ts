@@ -81,11 +81,11 @@ async function send(page: Page, prompt: string, beforeSending?: () => Promise<vo
   await expect(composer).toBeEnabled();
   await composer.fill(prompt);
   await beforeSending?.();
-  await page.getByRole("button", { name: "Send" }).click();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect(page.getByLabel("Your message").getByText(prompt, { exact: true })).toBeVisible();
 }
 
-async function providerRequests(): Promise<Array<{ prompt: unknown; system: unknown; effort: string | null; model: string }>> {
+async function providerRequests(): Promise<Array<{ prompt: unknown; system: unknown; messages: unknown; effort: string | null; model: string }>> {
   const root = process.env.SWAGE_E2E_INVOCATION_DIR;
   if (!root) throw new Error("The E2E invocation directory was not provided");
   try {
@@ -93,7 +93,7 @@ async function providerRequests(): Promise<Array<{ prompt: unknown; system: unkn
       .trim()
       .split("\n")
       .filter(Boolean)
-      .map((line) => JSON.parse(line) as { prompt: unknown; system: unknown; effort: string | null; model: string });
+      .map((line) => JSON.parse(line) as { prompt: unknown; system: unknown; messages: unknown; effort: string | null; model: string });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
@@ -104,9 +104,9 @@ async function sendNewConversation(page: Page, prompt: string, effort?: "high"):
   await expect(page.getByRole("textbox", { name: "Message" })).toBeVisible();
   if (effort) await page.getByRole("combobox", { name: "Effort" }).selectOption(effort);
   await page.getByRole("textbox", { name: "Message" }).fill(prompt);
-  await page.getByRole("button", { name: "Send" }).click();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect(page.getByLabel("Your message").getByText(prompt, { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
 }
 
 test("discovers slash commands and shows loaded skills live and after reload", async ({ page, request }) => {
@@ -179,8 +179,12 @@ test("an agent can load instructions on demand and keep them for the next turn",
   await expect(page.getByRole("button", { name: /skill_activate.*research/ }).last()).toBeVisible();
   await sendNewConversation(page, "continue researching");
   await expect(page.getByRole("button", { name: "Loaded research", exact: true })).toBeVisible();
+  // A conversation goes on opening as its first turn sent it, so the
+  // instructions reach the next turn where the call that loaded them left
+  // them, and the opening does not gain them.
   const next = (await providerRequests()).find(({ prompt }) => prompt === "continue researching");
-  expect(JSON.stringify(next?.system)).toContain("Active skill: research.");
+  expect(JSON.stringify(next?.system)).toBe(initial);
+  expect(JSON.stringify(next?.messages)).toContain("A research sweep turns a subject");
 });
 
 test("General keeps its own settings and supplies only trusted folders to new chats", async ({ page, request }) => {
@@ -467,7 +471,7 @@ test("follows a long reply to its end as it streams and leaves a reader who scro
 
   // Part-way through a second reply the reader scrolls up, and stays there.
   await page.getByRole("textbox", { name: "Message" }).fill("write 80 sections 3ms apart");
-  await page.getByRole("button", { name: "Send" }).click();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect(page.getByText("const section = 45;").first()).toBeAttached();
   await messages.hover();
   await page.mouse.wheel(0, -1600);
@@ -852,7 +856,7 @@ test("renders an early streamed response before the delayed remainder", async ({
   await expect(assistant).toContainText("Streamed ");
   await expect(assistant).not.toContainText("response reached the browser.");
   await expect(assistant).toContainText("Streamed response reached the browser.");
-  await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
 });
 
 test("edits an earlier request and asks again on separate branches", async ({ page }) => {
@@ -1135,10 +1139,10 @@ test("cancels an active turn from the rendered conversation", async ({ page }) =
   await expect(page.getByLabel("Assistant message")).toContainText(
     "Partial response before cancellation.",
   );
-  await page.getByRole("button", { name: "Stop" }).click();
+  await page.getByRole("button", { name: "Stop", exact: true }).click();
   await expect(page.getByText("Stopped before the reply was finished.")).toBeVisible();
   await expect(page.getByText("Writing a reply", { exact: true })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
   await page.waitForTimeout(8_100);
   await expect(page.locator("body")).not.toContainText(
     "This tail must never render.",
@@ -1577,16 +1581,19 @@ test("reconnects mid-stream and restores the completed conversation", async ({ p
 
   await writeFile(join(root, `reconnect-${gateId}`), "");
   await expect(reply).toContainText("First half before disconnect. Second half after reconnect.");
-  await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
 });
 
 test("keeps an accepted message sent across a disconnect before the first server event", async ({ page }) => {
   const prompt = "accepted before disconnect";
   let openingSocket: WebSocketRoute | undefined;
-  const reconnect = await holdReconnect(page, (_, gateway) => {
+  const reconnect = await holdReconnect(page, (socket, gateway) => {
     openingSocket = gateway;
-    // The request reaches the gateway, but this connection loses its replies.
-    gateway.onMessage(() => {});
+    // The page sends once the gateway says it holds the session. The request
+    // reaches the gateway, but this connection loses every reply to it.
+    gateway.onMessage((message) => {
+      if (JSON.parse(String(message)).type === "attached") socket.send(message);
+    });
   });
   await send(page, prompt);
   await expect.poll(async () => (await providerRequests()).some((request) => request.prompt === prompt)).toBe(true);
@@ -1979,18 +1986,18 @@ test("approves a pending tool call through the rendered UI", async ({ page }) =>
   await expect(page.getByLabel("Assistant message")).toContainText(
     "Approval completed through the gateway.",
   );
-  await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
 });
 
 test("clears effort after switching conversations before the following new-conversation send", async ({ page }) => {
   await page.goto("/");
   await sendNewConversation(page, effortJourneyPrompts[0], "high");
-  await page.getByRole("button", { name: "New session" }).click();
+  await page.getByRole("button", { name: "New session", exact: true }).click();
   await sendNewConversation(page, effortJourneyPrompts[1], "high");
 
   await sessionRow(page, effortJourneyPrompts[0]).click();
   await expect(page.getByLabel("Your message").getByText(effortJourneyPrompts[0], { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "New session" }).click();
+  await page.getByRole("button", { name: "New session", exact: true }).click();
   await expect(page.getByRole("combobox", { name: "Effort" })).toHaveValue("");
   await sendNewConversation(page, effortJourneyPrompts[2]);
 
