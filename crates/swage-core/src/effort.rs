@@ -35,6 +35,20 @@ fn substituted(
     }
 }
 
+/// The level a turn is shown as served at when it asks a model with
+/// `capability` for `requested`: the level itself where the model takes it,
+/// the level it is clamped to where the model lacks it, none where no
+/// request carries an effort, and for a reasoning switch the level asked,
+/// which reads as on unless it is `off`.
+pub fn served_effort_level(requested: Effort, capability: &EffortCapability) -> Option<Effort> {
+    let resolved = resolve_effort(requested, capability);
+    match resolved.control {
+        EffortControl::Omitted => None,
+        EffortControl::Enabled => Some(resolved.requested),
+        _ => resolved.served_level(),
+    }
+}
+
 /// Resolve an intent against a model's declared capability.
 ///
 /// - A level the model expresses natively is sent as that level.

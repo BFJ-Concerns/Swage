@@ -1517,6 +1517,8 @@ async fn attach_native_workspace(
     conversation: &str,
     path: &std::path::Path,
 ) {
+    // Attaching a folder records its own path, whatever link it was named by.
+    let path = path.canonicalize().unwrap();
     let session_id = conversation.parse().unwrap();
     let session = storage.get_session(session_id).await.unwrap().unwrap();
     let workspace = match storage
@@ -2661,9 +2663,7 @@ async fn the_placement_around_provider_calls_is_never_written_by_a_file_tool() {
         let result = call.result.as_deref().unwrap();
         assert_eq!(call.status.as_deref(), Some("error"), "{result}");
         assert!(
-            result.contains(
-                "what stands around provider calls is set only by the person at the machine"
-            ),
+            result.contains("what stands around provider calls is changed in Settings"),
             "{result}"
         );
         match call_id {

@@ -63,6 +63,7 @@ use swage_config::EndpointChosenBy;
 use crate::call_wrapper::{
     Admitted, AttemptEnd, CallStopped, CallWrapper, EndCause, OutgoingCall, PeerTrust, Reached,
 };
+use crate::own_addresses::may_lead_here;
 
 /// Whether `ip` is an address no call made for an agent's choosing may
 /// reach: private, loopback, link-local (cloud metadata services among
@@ -105,22 +106,13 @@ fn is_private_or_metadata_ipv6(ip: Ipv6Addr) -> bool {
         || ip.is_unicast_link_local()
 }
 
-/// Whether `ip` is an address this machine holds: one a socket here can be
-/// bound to. That is every address of every interface, a global IPv6 or
-/// IPv4 address among them, and any range the machine's routes deliver to
-/// itself, so a connection to it reaches a service on this machine however
-/// public its class.
-pub fn is_this_machines_address(ip: IpAddr) -> bool {
-    std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
-}
-
 /// Whether no call made for an agent's choosing may reach `ip`: an address
 /// of a class that is not public ([`is_private_or_metadata_address`]), or
-/// one of this machine's own ([`is_this_machines_address`]). Another
+/// one that leads to this machine ([`may_lead_here`]). Another
 /// machine on the person's network that holds a global address is reached
 /// as any public address is; only its class tells it apart.
 pub fn is_closed_to_agents(ip: IpAddr) -> bool {
-    is_private_or_metadata_address(ip) || is_this_machines_address(ip)
+    is_private_or_metadata_address(ip) || may_lead_here(ip)
 }
 
 /// A connection made for an address an agent set reached a peer it may not.
@@ -575,12 +567,11 @@ mod tests {
     fn this_machines_addresses_are_closed_to_agents_and_others_are_not() {
         for own in ["127.0.0.1", "127.0.0.2", "::1"] {
             let own: IpAddr = own.parse().unwrap();
-            assert!(is_this_machines_address(own), "{own}");
             assert!(is_closed_to_agents(own), "{own}");
         }
-        // Addresses set aside for documentation, which no machine holds.
-        for other in ["203.0.113.7", "2001:db8::7"] {
-            assert!(!is_this_machines_address(other.parse().unwrap()), "{other}");
+        // Public addresses that other machines hold.
+        for other in ["1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(!is_closed_to_agents(other.parse().unwrap()), "{other}");
         }
     }
 

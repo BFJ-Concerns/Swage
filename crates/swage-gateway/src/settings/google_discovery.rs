@@ -105,7 +105,7 @@ pub(super) async fn discover_models(
             None => return Ok(models),
             Some(token) if visited.insert(token.clone()) => page_token = Some(token),
             Some(_) => {
-                return Err(ApiError::validation(format!(
+                return Err(super::listing_call::listing_failure(format!(
                     "model discovery at {endpoint} returned a page token it had already given"
                 )));
             }

@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use chromiumoxide::cdp::browser_protocol::fetch::{RequestPattern, RequestStage};
 use reqwest::Url;
+use swage_provider::own_addresses::may_lead_here;
 
 /// The port the gateway serves, known once it listens. Clones share it, so a
 /// browser host made before the gateway listens learns it too. Until it is
@@ -35,13 +36,13 @@ impl OwnPort {
             return None;
         }
         let host = url.host()?;
-        let leads_here = match &host {
-            url::Host::Ipv4(ip) => is_this_machine(IpAddr::V4(*ip)),
-            url::Host::Ipv6(ip) => is_this_machine(IpAddr::V6(*ip)),
+        let is_own = match &host {
+            url::Host::Ipv4(ip) => may_lead_here(IpAddr::V4(*ip)),
+            url::Host::Ipv6(ip) => may_lead_here(IpAddr::V6(*ip)),
             url::Host::Domain(name) if is_loopback_name(name) => true,
             url::Host::Domain(name) => match tokio::net::lookup_host((*name, port)).await {
                 Ok(mut addresses) => {
-                    addresses.any(|address: SocketAddr| is_this_machine(address.ip()))
+                    addresses.any(|address: SocketAddr| may_lead_here(address.ip()))
                 }
                 Err(error) => {
                     return Some(format!(
@@ -50,7 +51,7 @@ impl OwnPort {
                 }
             },
         };
-        leads_here.then(|| {
+        is_own.then(|| {
             format!(
                 "Blocked destination: {host}:{port} is Swage's own address, which the browser never opens"
             )
@@ -85,10 +86,6 @@ impl OwnPort {
 fn is_loopback_name(name: &str) -> bool {
     let name = name.trim_end_matches('.');
     name.eq_ignore_ascii_case("localhost") || name.to_ascii_lowercase().ends_with(".localhost")
-}
-
-fn is_this_machine(ip: IpAddr) -> bool {
-    swage_provider::endpoint_reach::is_this_machines_address(ip.to_canonical())
 }
 
 #[cfg(test)]

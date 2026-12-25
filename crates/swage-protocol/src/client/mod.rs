@@ -26,6 +26,7 @@ pub mod runtime_settings;
 pub mod schedule;
 pub mod security_settings;
 pub mod settings;
+pub mod settings_change;
 pub mod settings_labels;
 pub mod settings_section;
 pub mod skill;
@@ -135,6 +136,8 @@ pub struct ClientSurface {
     skill_switch_request: skill::SkillSwitchRequest,
     skill_switch: skill::SkillSwitchResponse,
     plugin_list: plugin::PluginListResponse,
+    provider_wrapper_settings: plugin::ProviderWrapperSettings,
+    save_provider_wrappers: plugin::SaveProviderWrappersRequest,
     install_plugin_request: plugin::InstallPluginRequest,
     plugin_enablement_request: plugin::PluginEnablementRequest,
     set_plugin_secret_binding: plugin::SetPluginSecretBinding,
@@ -183,6 +186,7 @@ pub struct ClientSurface {
     create_material: material::CreateMaterialRequest,
     promote_material: material::PromoteMaterialRequest,
     material_list: material::MaterialListResponse,
+    attached_materials: material::AttachedMaterialsResponse,
     recovery_exports: recovery::RecoveryExportListResponse,
     knowledge_search: knowledge::KnowledgeSearchResponse,
     orientation_find: knowledge::OrientationFindResponse,

@@ -71,6 +71,7 @@ async fn a_folder_that_has_gone_is_reported_missing_and_not_made_again() {
         [MissingWorkspace {
             label: "Project".into(),
             path: gone.clone(),
+            leads_to: None,
             is_working_folder: true,
         }]
     );
@@ -247,4 +248,60 @@ async fn active_workspace_file_access_tracks_trust_and_revocation() {
             }
         }
     }
+}
+
+/// A folder replaced by a link, or reached through one put above it, grants
+/// nothing where the link leads, and the folder put back is used again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_replaced_by_a_link_grants_nothing_where_it_leads() {
+    use std::os::unix::fs::symlink;
+
+    let storage: Arc<dyn swage_storage::store::Storage> = Arc::new(MockStorage::new());
+    let topic = Uuid::new_v4();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let work = root.join("work");
+    let project = work.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(root.join("private/project")).unwrap();
+    let id = storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id: topic,
+            label: "Project".into(),
+            path: project.to_string_lossy().into_owned(),
+            permissions: vec!["read".into(), "write".into()],
+            is_trusted: true,
+        })
+        .await
+        .unwrap()
+        .id;
+    let policy = || load_trusted_workspace_policy(&storage, topic, Some(id));
+    let leads_to = |place: PathBuf| {
+        [MissingWorkspace {
+            label: "Project".into(),
+            path: project.clone(),
+            leads_to: Some(place),
+            is_working_folder: true,
+        }]
+    };
+    assert!(policy().await.permissions.has_write);
+
+    let aside = root.join("aside");
+    std::fs::rename(&project, &aside).unwrap();
+    symlink(root.join("private"), &project).unwrap();
+    let replaced = policy().await;
+    assert_eq!(replaced.missing, leads_to(root.join("private")));
+    assert_eq!(replaced.active_workspace, None);
+    assert_eq!(replaced.permissions, WorkspacePermissionSummary::default());
+
+    std::fs::remove_file(&project).unwrap();
+    std::fs::rename(&aside, &project).unwrap();
+    assert!(policy().await.missing.is_empty());
+
+    std::fs::rename(&work, &aside).unwrap();
+    symlink(root.join("private"), &work).unwrap();
+    let above = policy().await;
+    assert_eq!(above.missing, leads_to(root.join("private/project")));
+    assert_eq!(above.active_workspace, None);
 }

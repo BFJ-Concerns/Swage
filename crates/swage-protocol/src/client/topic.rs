@@ -149,7 +149,15 @@ pub struct WorkspaceAttachmentResponse {
     pub label: String,
     pub path: String,
     pub canonical_path: String,
+    /// Whether the folder the person attached is not at its path. Agents are
+    /// then given nothing there.
     pub is_missing: bool,
+    /// The folder the path leads to now, by a link put in its place or above
+    /// it since the person attached it. Relinking the attachment to this path
+    /// accepts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub leads_to: Option<String>,
     /// Why the topic listing could not check the path. The attachment is treated as missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]

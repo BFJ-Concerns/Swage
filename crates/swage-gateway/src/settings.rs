@@ -74,8 +74,8 @@ pub async fn load_settings(state: &AppState) -> Result<SettingsResponse, ApiErro
     settings_from_config(
         state.active_config(),
         state.gateway_run,
-        state.restart_required(),
-        state.managed_gateway,
+        state.restart_required().await?,
+        state.can_restart(),
     )
 }
 
@@ -199,12 +199,14 @@ pub(crate) fn provider_overview(provider: &ProviderSettings) -> ProviderOverview
 /// ([`swage_protocol::client::runtime_settings::address_fields`]), by its
 /// origin alone, and a provider's key by `has_credential` alone, as records
 /// and tool listings tell them. So no key reaches a model's context from a
-/// URL's path, user, password or query, or by where the key is kept.
+/// URL's path, user, password or query, or by where the key or a sign-in
+/// is kept.
 pub(crate) fn as_told_to_an_agent(mut settings: SettingsResponse) -> SettingsResponse {
     for provider in settings.providers.values_mut() {
         provider.base_url = provider.base_url.as_deref().and_then(told_base_url);
         provider.api_key_env = None;
         provider.api_key_secret_ref = None;
+        provider.state_dir = None;
     }
     let mut runtime =
         serde_json::to_value(&settings.runtime).expect("the runtime settings serialise");
@@ -830,7 +832,10 @@ pub async fn save_settings(
 /// lock. A runtime section it names is first filled with the section's
 /// running values, so naming one setting of a section keeps the others.
 /// The result is then checked, saved, applied and recorded as a save of the
-/// whole is, attributed to `caller`.
+/// whole is, attributed to `caller`. A change that names something it could
+/// not have changed is refused ([`refuse_what_a_change_cannot_carry`]), so
+/// one that succeeds took whole. Choosing the default model moves the
+/// default provider with it, as choosing it on the Settings page does.
 pub async fn apply_settings_change(
     state: &AppState,
     caller: ConfigChangeCaller<'_>,
@@ -859,8 +864,10 @@ pub async fn apply_settings_change(
     change_settings_adopting(state, caller, &adopting, |document| {
         let mut base = serde_json::to_value(&*document)
             .map_err(|error| ApiError::validation(error.to_string()))?;
-        let running = serde_json::to_value(state.active_config().runtime)
+        let config = state.active_config();
+        let running = serde_json::to_value(&config.runtime)
             .map_err(|error| ApiError::validation(error.to_string()))?;
+        refuse_what_a_change_cannot_carry(&config, &base, &running, &change)?;
         let general = swage_protocol::client::runtime_settings::general_save_fields();
         for section in &named {
             if let Some(fields) = general.get(section) {
@@ -875,21 +882,204 @@ pub async fn apply_settings_change(
                 base[section.as_str()] = Value::Object(values);
             }
         }
+        let mut changed = base.clone();
+        swage_protocol::client::settings_change::lay_over(&mut changed, change.clone());
         if made_by == ChangeMadeBy::Agent {
-            refuse_what_an_agent_may_not_reach(&base, &change)?;
+            refuse_what_an_agent_may_not_reach(&base, &changed, &change)?;
         }
-        merge_patch(&mut base, Value::Object(change));
-        *document = serde_json::from_value(base).map_err(|error| {
+        *document = serde_json::from_value(changed).map_err(|error| {
             ApiError::validation(format!(
                 "The change does not fit the Settings document: {error}."
             ))
         })?;
+        clear_what_a_save_would_keep(document, &change)?;
+        settle_the_named_default(document, &change)?;
         Ok(SettingsEdit {
             action: "change_settings",
             summary: format!("changed {}", named.join(", ")),
         })
     })
     .await
+}
+
+/// What a model entry of the Settings document tells of the provider's
+/// listing. The gateway writes these, and a save ignores them.
+const LISTING_REPORTS: [&str; 3] = ["listed", "missing_from_listing", "from_listing"];
+
+/// Refuse a change that names something laying it over the document would
+/// not change: a name the document has no place for, such as a misspelt
+/// setting or one the reading only reports; what a model's listing says of
+/// it; and `null` for what is not there to remove.
+fn refuse_what_a_change_cannot_carry(
+    config: &swage_config::ResolvedConfig,
+    document: &Value,
+    running: &Value,
+    change: &serde_json::Map<String, Value>,
+) -> Result<(), ApiError> {
+    let refuse = |message: String| Err(ApiError::validation(message));
+    if let Some(path) = swage_protocol::client::settings_change::name_without_a_setting(change) {
+        let named = path.join(".");
+        let saved_by_security = path[0] == "sandbox"
+            || path
+                .iter()
+                .try_fold(running, |level, part| level.get(part.as_str()))
+                .is_some();
+        return refuse(if saved_by_security {
+            format!(
+                "`{named}` is one of the security settings, which are read and changed as \
+                 those and not with these settings."
+            )
+        } else {
+            format!(
+                "`{named}` is not a setting a change can name. Name each setting under its \
+                 section, as get_settings shows it; what that reading only reports, such as \
+                 `has_credential`, cannot be set."
+            )
+        });
+    }
+    if change.contains_key("model_baseline") {
+        return refuse(
+            "`model_baseline` belongs to a save of the whole document. A change names only what \
+             it changes."
+                .to_owned(),
+        );
+    }
+    for (section, value) in change {
+        if value.is_null() && running.get(section).is_some() {
+            return refuse(format!(
+                "`{section}` is a whole section, which `null` cannot remove. Name the settings \
+                 in it to change."
+            ));
+        }
+    }
+    for (map, entry) in [
+        ("providers", "provider"),
+        ("models", "model"),
+        ("generation_presets", "generation preset"),
+    ] {
+        for (id, value) in change
+            .get(map)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let held = document[map].get(id);
+            if value.is_null() && held.is_none() {
+                return refuse(format!("There is no {entry} '{id}' in `{map}` to remove."));
+            }
+            if map != "models" {
+                continue;
+            }
+            if value.is_null()
+                && config
+                    .models
+                    .every_row()
+                    .any(|(key, row)| key == id && row.from_listing)
+            {
+                return refuse(format!(
+                    "Model '{id}' is offered by its provider's listing and has nothing of its \
+                     own to remove. Set its `offered` to false to stop offering it."
+                ));
+            }
+            // What the entry already holds may be named again, as a row
+            // copied from a reading names it.
+            if let Some(field) = LISTING_REPORTS.into_iter().find(|field| {
+                value.get(*field).is_some_and(|given| {
+                    held.and_then(|held| held.get(*field))
+                        .map_or_else(|| !says_nothing(given), |held| held != given)
+                })
+            }) {
+                return refuse(format!(
+                    "`models.{id}.{field}` is read from the provider's model listing and cannot \
+                     be set. What the model can do is set in its `capabilities`, and whether it \
+                     is offered by `offered`."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `value` is what a field left out reads as.
+fn says_nothing(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => true,
+        Value::Object(fields) => fields.is_empty(),
+        Value::Array(entries) => entries.is_empty(),
+        _ => false,
+    }
+}
+
+/// Clear each setting `change` gives `null` that a save takes the absence
+/// of as leaving it be: the Light work model, and a provider's
+/// plaintext-credential policy, which returns to its default.
+fn clear_what_a_save_would_keep(
+    document: &mut SaveSettingsRequest,
+    change: &serde_json::Map<String, Value>,
+) -> Result<(), ApiError> {
+    if change.get("light_model").is_some_and(Value::is_null) {
+        document.light_model = Some(String::new());
+    }
+    for (id, provider) in change
+        .get("providers")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        if provider
+            .get("plaintext_credentials")
+            .is_some_and(Value::is_null)
+            && let Some(provider) = document.providers.get_mut(id)
+        {
+            provider.plaintext_credentials = Some(try_wire_from_config(
+                swage_config::PlaintextCredentialPolicy::default(),
+            )?);
+        }
+    }
+    Ok(())
+}
+
+/// Finish the choice of a default model that `change` names, as the
+/// Settings page does when the person picks one: it is a choice, though it
+/// names the model Swage had chosen, and the default provider is the one
+/// serving it.
+fn settle_the_named_default(
+    document: &mut SaveSettingsRequest,
+    change: &serde_json::Map<String, Value>,
+) -> Result<(), ApiError> {
+    let Some(named) = change
+        .get("default_model")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+    else {
+        return Ok(());
+    };
+    if !change.contains_key("default_model_automatic") {
+        document.default_model_automatic = false;
+    }
+    if document.default_model_automatic {
+        return Ok(());
+    }
+    // A name no row has is refused where the save is validated.
+    let Some(serving) = document.models.get(named).or_else(|| {
+        document
+            .models
+            .values()
+            .find(|model| model.aliases.iter().any(|alias| alias == named))
+    }) else {
+        return Ok(());
+    };
+    if let Some(provider) = change.get("default_provider").and_then(Value::as_str)
+        && provider != serving.provider_id
+    {
+        return Err(ApiError::validation(format!(
+            "`default_model` '{named}' is served by provider '{}', and `default_provider` names \
+             '{provider}'. Name `default_model` alone: the default provider follows it.",
+            serving.provider_id
+        )));
+    }
+    document.default_provider.clone_from(&serving.provider_id);
+    Ok(())
 }
 
 /// Who asked for a settings change, which bounds the credentials it may
@@ -918,21 +1108,27 @@ const KEY_TRANSPORT_FIELDS: [&str; 4] =
 /// browser may reach past the private-address checks
 /// ([`swage_protocol::client::runtime_settings::host_reach_fields`]), or a
 /// credential the agent was never given sent wherever it chooses.
+///
+/// `changed` is `document` with `change` laid over it. A setting of the
+/// first kind is judged by whether the two hold different values for it, so
+/// clearing what the person chose is refused as setting it is, whether the
+/// change names the setting or a section holding it.
 fn refuse_what_an_agent_may_not_reach(
     document: &Value,
+    changed: &Value,
     change: &serde_json::Map<String, Value>,
 ) -> Result<(), ApiError> {
     for path in swage_protocol::client::runtime_settings::host_reach_fields() {
-        let (field, sections) = path.split_last().expect("a setting has a name");
-        let given = sections
-            .iter()
-            .try_fold(change, |level, section| level.get(section)?.as_object())
-            .and_then(|section| section.get(field))
-            .is_some_and(|value| !value.is_null());
-        if given {
+        let held_in = |document: &Value| {
+            path.iter()
+                .try_fold(document, |level, part| level.get(part.as_str()))
+                .filter(|value| !says_nothing(value))
+                .cloned()
+        };
+        if held_in(document) != held_in(changed) {
             return Err(ApiError::validation(format!(
-                "An agent cannot set `{}`: it lets the gateway act on its own host past what \
-                 holds a turn back. Ask the person to set it on the Settings page.",
+                "An agent cannot change `{}`: it lets the gateway act on its own host past what \
+                 holds a turn back. The person sets it in the gateway's `config.toml`.",
                 path.join(".")
             )));
         }
@@ -963,10 +1159,15 @@ fn refuse_credentials_an_agent_does_not_hold(
             .into_iter()
             .find(|field| given(field))
         {
+            let the_person = if field == "api_key_secret_ref" {
+                "ask the person to choose the stored secret on the Providers page"
+            } else {
+                "ask the person to set it in the gateway's `config.toml`"
+            };
             return Err(ApiError::validation(format!(
                 "An agent cannot set `{field}` on provider '{id}': it names a credential or a \
                  program this install already holds. Give the provider's key itself as \
-                 `api_key`, or ask the person to set `{field}` on the Providers page."
+                 `api_key`, or {the_person}."
             )));
         }
         let held = &document["providers"][id.as_str()];
@@ -1024,7 +1225,8 @@ fn endpoints_named(document: &serde_json::Map<String, Value>) -> Vec<(String, &s
 /// browser refuse to reach one.
 /// An origin the person has already given one of those services is theirs
 /// to have chosen and stays open to the agent, so it can add a model
-/// provider beside a local one the person runs.
+/// provider beside a local one the person runs, and so does one at which an
+/// agent has moved the person's own service.
 ///
 /// This tells the agent at once. What holds every later call to the
 /// address, wherever it resolves or redirects then, is the record the save
@@ -1039,19 +1241,10 @@ async fn refuse_private_endpoints_an_agent_names(
         return Ok(());
     }
     let config = state.active_config();
-    let chosen: Vec<url::Origin> = config
-        .service_endpoints()
-        .into_iter()
-        .filter(|(setting, address)| {
-            config.endpoint_chosen_by(setting, address) == swage_config::EndpointChosenBy::Person
-        })
-        .filter_map(|(_, address)| reqwest::Url::parse(address).ok())
-        .map(|url| url.origin())
-        .collect();
     for (path, url) in named {
         let parsed = reqwest::Url::parse(url)
             .map_err(|error| ApiError::validation(format!("`{path}` is not a URL: {error}.")))?;
-        if chosen.contains(&parsed.origin()) {
+        if config.owner_calls_origin_of(url) {
             continue;
         }
         if let Err(error) =
@@ -1071,25 +1264,6 @@ async fn refuse_private_endpoints_an_agent_names(
         }
     }
     Ok(())
-}
-
-/// Lay `patch` over `target` as a JSON merge patch (RFC 7396) does.
-fn merge_patch(target: &mut Value, patch: Value) {
-    let Value::Object(patch) = patch else {
-        *target = patch;
-        return;
-    };
-    if !target.is_object() {
-        *target = Value::Object(serde_json::Map::new());
-    }
-    let fields = target.as_object_mut().expect("made an object above");
-    for (key, value) in patch {
-        if value.is_null() {
-            fields.remove(&key);
-        } else {
-            merge_patch(fields.entry(key).or_insert(Value::Null), value);
-        }
-    }
 }
 
 fn apply_catalogue_edits<Row: Clone + Serialize + DeserializeOwned>(
@@ -1625,8 +1799,8 @@ pub(super) async fn change_catalogue_on_publish(
     let response = settings_from_config(
         runtime_config.clone(),
         state.gateway_run,
-        false,
-        state.managed_gateway,
+        state.restart_required().await?,
+        state.can_restart(),
     )?;
     let state = state.clone();
     let keys = keys.clone();
@@ -1637,7 +1811,8 @@ pub(super) async fn change_catalogue_on_publish(
     let write_settings = toml_value(&partial)? != unchanged;
     let voice_route_unchanged = crate::startup::voice_route(&runtime_config)
         == crate::startup::voice_route(&previous_config)
-        && !record_changed;
+        && crate::startup::voice_endpoint_chosen_by(&runtime_config)
+            == crate::startup::voice_endpoint_chosen_by(&previous_config);
     let (source, session_id) = caller.audit_fields();
     let source = source.to_owned();
     let credential_caller = crate::config_change::HeldConfigChangeCaller::from(caller);
@@ -2080,7 +2255,7 @@ pub(crate) async fn list_models(
                 listing_wrapper(state, &provider_id, &provider),
             )
             .await
-            .map_err(|error| ApiError::validation(error.to_string()))?
+            .map_err(|error| adapter_listing_failure(&error))?
         }
         swage_config::Protocol::Anthropic => {
             let base_url = provider.request_base_url();
@@ -2166,6 +2341,19 @@ pub(crate) async fn list_models(
     named_models(models)
 }
 
+/// A listing a plugin's adapter reads, as [`listing_call`] tells one: a
+/// refusal where nothing was sent, and the call's failure otherwise.
+fn adapter_listing_failure(error: &swage_core::ProviderError) -> ApiError {
+    use swage_core::ProviderError;
+
+    match error {
+        ProviderError::InvalidConfig { .. }
+        | ProviderError::ClientUnavailable { .. }
+        | ProviderError::CallStopped { sent: false, .. } => ApiError::validation(error.to_string()),
+        _ => listing_call::listing_failure(error.to_string()),
+    }
+}
+
 /// What a settings save makes of the catalogue and runtime settings.
 struct NextCatalogue {
     default_provider: String,
@@ -2178,11 +2366,13 @@ struct NextCatalogue {
     runtime: swage_protocol::client::runtime_settings::RuntimeSettings,
 }
 
-/// The running configuration a save of `next` over `previous` produces.
 /// The record of the service addresses agents set, once `next` replaces
 /// `previous`: each address the change sets is the agent's where
 /// `by_an_agent`, and the person's otherwise, as is the address of each
 /// setting in `adopting`; an entry `next` no longer bears out is dropped.
+/// A service of the person's that an agent moves along its own server is
+/// kept within reach
+/// ([`swage_config::AgentSetEndpoints::keep_owners_origins`]).
 fn agent_set_endpoints_after(
     previous: &swage_config::ResolvedConfig,
     next: &swage_config::ResolvedConfig,
@@ -2203,10 +2393,14 @@ fn agent_set_endpoints_after(
             record.forget(&setting);
         }
     }
+    if by_an_agent {
+        record.keep_owners_origins(previous, next);
+    }
     record.retain_current(next);
     record
 }
 
+/// The running configuration a save of `next` over `previous` produces.
 fn next_runtime_config(
     previous: &swage_config::ResolvedConfig,
     next: NextCatalogue,
@@ -2251,8 +2445,8 @@ fn named_models(models: Vec<DiscoveredModel>) -> Result<Vec<DiscoveredModel>, Ap
         .filter(|model| !model.id.trim().is_empty())
         .collect();
     if given > 0 && named.is_empty() {
-        return Err(ApiError::validation(
-            "model discovery answered with models none of which is named by an id".to_owned(),
+        return Err(listing_call::listing_failure(
+            "model discovery answered with models none of which is named by an id",
         ));
     }
     Ok(named)
@@ -2389,7 +2583,7 @@ fn settings_response_from_saved_config(
         sandbox: wire_from_config(sandbox),
         runtime: active_config.runtime,
         restart_required: true,
-        can_restart: state.managed_gateway,
+        can_restart: state.can_restart(),
         agent_set_addresses: Vec::new(),
     }
 }
@@ -2416,28 +2610,55 @@ async fn provider_for_discovery(
     Err(ApiError::not_found_str("provider", provider_id))
 }
 
-pub fn restart_status(state: &AppState) -> RestartStatusResponse {
-    RestartStatusResponse {
-        restart_required: state.restart_required(),
-        can_restart: state.managed_gateway,
-        guidance: if !state.restart_required() {
-            "Settings are saved and active for new turns.".to_string()
-        } else if state.managed_gateway {
-            "Settings are saved, but the running gateway is still using the provider/model runtime from startup. Restart the managed gateway to apply them.".to_string()
-        } else {
-            "Settings are saved, but the running gateway is still using the provider/model runtime from startup. Restart the gateway process manually to apply them.".to_string()
-        },
-    }
+pub async fn restart_status(state: &AppState) -> Result<RestartStatusResponse, ApiError> {
+    let restart_required = state.restart_required().await?;
+    Ok(RestartStatusResponse {
+        restart_required,
+        can_restart: state.can_restart(),
+        guidance: match (restart_required, state.can_restart()) {
+            (false, _) => "Every saved setting is in force.",
+            (true, true) => {
+                "The wrappers around provider calls were changed, and the gateway goes on using the ones it started with. Restart it to use the saved ones. A restart ends every running turn."
+            }
+            (true, false) => {
+                "The wrappers around provider calls were changed, and the gateway goes on using the ones it started with. Stop it and start it again to use the saved ones."
+            }
+        }
+        .to_owned(),
+    })
 }
 
+/// Stop the gateway and start it again. What a start reads is checked
+/// first, so that a restart is refused, and the gateway goes on, where the
+/// fresh start would fail on it.
 pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, ApiError> {
-    if !state.managed_gateway {
+    let Some(fresh_start) = state.fresh_start.clone() else {
         return Err(ApiError::validation(
-            "this gateway is not managed by the desktop runtime".to_string(),
+            "this gateway cannot start itself again; stop it and start it where it was started"
+                .to_owned(),
+        ));
+    };
+    // A save under way finishes, and none begins before the stop.
+    let _config_update = state.config_updates.lock().await;
+    let root = state.config_root.clone();
+    tokio::task::spawn_blocking(move || fresh_start.check(&root))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(|reason| {
+            ApiError::validation(format!(
+                "the gateway was not restarted, since it could not start again: {reason}"
+            ))
+        })?;
+    let answer = restart_status(state).await?;
+    // Nothing is waited for from here on, or a stop asked for meanwhile
+    // would be turned into a restart.
+    if state.shutdown_signal.is_cancelled() {
+        return Err(ApiError::conflict(
+            "the gateway is already stopping".to_owned(),
         ));
     }
-    state.shutdown_signal.cancel();
-    Ok(restart_status(state))
+    state.end_run("the gateway is restarting".to_owned(), true);
+    Ok(answer)
 }
 
 fn validate_settings_request(
@@ -2702,7 +2923,7 @@ async fn discover_openai_compatible_models(
         .await
         .map_err(|error| call.unreadable(error))?;
     model_listing::read_listing(&body).ok_or_else(|| {
-        ApiError::validation(format!(
+        listing_call::listing_failure(format!(
             "model discovery at {endpoint} answered without a list of models"
         ))
     })
@@ -3223,7 +3444,7 @@ mod tests {
     async fn model_discovery_follows_the_plaintext_credential_policy() {
         use swage_storage::store::AuditStore;
 
-        let Some(address) = crate::handlers::gateway::local_interface_addresses()
+        let Some(address) = swage_provider::own_addresses::interface_addresses()
             .ok()
             .and_then(|addresses| {
                 addresses.into_iter().find(
@@ -4943,7 +5164,7 @@ mod tests {
             state.active_config().runtime.tools.permissions.deny,
             vec!["shell"]
         );
-        assert!(!state.restart_required());
+        assert!(!state.restart_required().await.unwrap());
         let events = state.storage.list_audit_events().await.unwrap();
         let changes: Vec<_> = events
             .iter()
@@ -5216,7 +5437,7 @@ mod tests {
             45,
             "the running gateway reads the new value without a restart"
         );
-        assert!(!state.restart_required());
+        assert!(!state.restart_required().await.unwrap());
 
         let reloaded = swage_config::load_resolved_config_from(
             swage_home.path(),
@@ -5365,7 +5586,7 @@ mod tests {
                 .unwrap()
                 .contains("has not been checked")
         );
-        assert!(!state.restart_required());
+        assert!(!state.restart_required().await.unwrap());
 
         let reloaded = swage_config::load_resolved_config_from(
             swage_home.path(),
@@ -5595,7 +5816,7 @@ mod tests {
         assert_eq!(response.runtime.tools.shell_timeout_secs, 2);
         assert_eq!(state.active_config().runtime.tools.shell_timeout_secs, 2);
         assert_eq!(state.active_config().runtime.tools.max_output_bytes, 12_345);
-        assert!(!state.restart_required());
+        assert!(!state.restart_required().await.unwrap());
         let dispatcher = state.active_tool_dispatcher();
         let search = dispatcher
             .registry()
@@ -5685,6 +5906,7 @@ mod tests {
                 swage_config::ModelPricing {
                     input_price_per_mtok: 10,
                     output_price_per_mtok: 25,
+                    ..Default::default()
                 },
             )]
             .into_iter()
@@ -5772,7 +5994,7 @@ mod tests {
             state.active_agent_message_expiry_communication(),
             Some(communication)
         );
-        assert!(!state.restart_required());
+        assert!(!state.restart_required().await.unwrap());
         state.stop_agent_message_expiry();
     }
 
@@ -5837,7 +6059,7 @@ mod tests {
         assert!(
             error
                 .message()
-                .contains("tools.shell_timeout_secs: shell_timeout_secs must be at least 1")
+                .contains("tools.shell_timeout_secs: must be at least 1")
         );
 
         tools.shell_timeout_secs = 30;
@@ -6015,7 +6237,7 @@ mod tests {
             state.active_config().runtime.attachments.accepted_schemes,
             ["http"]
         );
-        assert!(!state.restart_required());
+        assert!(!state.restart_required().await.unwrap());
         let reloaded = swage_config::load_resolved_config_from(
             &state.config_root,
             &ScopeLocation::General,

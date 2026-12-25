@@ -10,30 +10,33 @@ use crate::model::{
     ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
     DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
     InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryModule,
-    LibrarySeeding, Material, Message, MessageHistory, ModuleDelivery, ModuleSourceReplacement,
-    NewAgentDefinition, NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent,
-    NewBackgroundJob, NewChannelInboundMessage, NewChannelLink, NewCurationAssertion,
-    NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation, NewLibraryEntry,
-    NewLibraryEntryModule, NewMaterial, NewMessage, NewOrientationCard, NewPluginRevision,
-    NewSchedule, NewScheduleRun, NewSecretRecord, NewSession, NewSourceObservation, NewSurface,
-    NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic,
-    NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
-    NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
-    OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
-    PluginRevisionRecord, PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange,
-    PluginSettingsRecord, ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText,
-    QueuedInputAdmission, QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun,
-    ScheduleRunUpdate, ScriptRun, SecretChangeMaker, SecretRecord, SecretRotation, Session,
-    SessionActivity, SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable,
-    SkillSwitchRecord, SourceCapture, SourceObservation, StoredRememberedAnswer, Surface,
-    SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
-    ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord,
-    TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord,
-    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    LibrarySeeding, Material, MaterialTitle, Message, MessageHistory, ModuleDelivery,
+    ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage, NewApprovalRequest,
+    NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage, NewChannelLink,
+    NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation,
+    NewLibraryEntry, NewLibraryEntryModule, NewMaterial, NewMessage, NewOrientationCard,
+    NewPluginRevision, NewSchedule, NewScheduleRun, NewSecretRecord, NewSession,
+    NewSourceObservation, NewSurface, NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition,
+    NewThread, NewToolCall, NewTopic, NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent,
+    NewWorkflowRun, NewWorkflowRunEvent, NewWorkflowRunHold, NewWorkflowRunHoldRejection,
+    NewWorkflowScript, NewWorkspaceAttachment, OrientationCard, OrientationCardLifecycle,
+    PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord, PluginSecretDeclaration,
+    PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord, ProviderRoundReasoning,
+    ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission, QueuedMessageRefusal,
+    RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate, ScriptRun, SecretChangeMaker,
+    SecretRecord, SecretRotation, Session, SessionActivity, SessionDispatchBounds, SessionListing,
+    SessionRuntime, SessionVariable, SkillSwitchRecord, SourceCapture, SourceObservation,
+    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
+    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution,
+    TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement,
+    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
     WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
     WorkspaceAttachment,
 };
-use crate::model::{NewQueuedTurnInput, PromptCacheObservation, QueuedTurnInput};
+use crate::model::{
+    ModelCallFilter, ModelCallPage, NewModelCall, NewQueuedTurnInput, ProgramTurnCalls,
+    PromptCacheObservation, QueuedTurnInput,
+};
 
 // ---------------------------------------------------------------------------
 // Store sub-traits
@@ -66,11 +69,26 @@ pub trait TopicStore: Send + Sync {
         slug: Option<TopicSlug>,
         tags: Option<Vec<String>>,
     ) -> Result<Topic, StorageError>;
-    /// Delete a topic and cascade its sessions.
-    ///
-    /// Returns `true` if the topic existed and was removed, `false` if not found.
-    /// Returns `StorageError::ConstraintViolation` if called on the default topic.
-    async fn delete(&self, id: Uuid) -> Result<bool, StorageError>;
+    /// Whether [`TopicStore::delete`] would refuse the topic for what it is
+    /// or holds, found by deleting it and putting everything back. A refusal
+    /// is a `StorageError::ConstraintViolation` saying why, in words for the
+    /// person who asked. Workflow runs still open are no refusal: they are
+    /// ended first.
+    async fn check_deletable(&self, id: Uuid) -> Result<(), StorageError>;
+    /// Delete a topic and cascade its sessions, unless a workflow run in it
+    /// is still open. Refuses as [`TopicStore::check_deletable`] does.
+    async fn delete(&self, id: Uuid) -> Result<TopicDeletion, StorageError>;
+}
+
+/// What became of a topic's deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopicDeletion {
+    /// The topic is gone, and with it the sessions named here.
+    Deleted { sessions: Vec<Uuid> },
+    /// There is no such topic.
+    NotFound,
+    /// Nothing was deleted: a workflow run in the topic has not ended.
+    WorkflowRunsOpen,
 }
 
 /// An operator mutation of a topic's workspace attachment.
@@ -211,6 +229,15 @@ pub trait SessionStore: Send + Sync {
     /// List sessions belonging to an agent, ordered by updated_at DESC.
     async fn list_sessions_by_agent_id(&self, agent_id: &str)
     -> Result<Vec<Session>, StorageError>;
+    /// A session with every session its work set going, itself first and
+    /// the rest oldest first: the sessions a turn of it delegated to, the
+    /// memory passes attending it, the workers of each workflow run it
+    /// dispatched and of each run composed from one, and whatever those
+    /// sessions set going in turn. Empty where the session is not stored.
+    async fn list_sessions_set_going_by(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<Session>, StorageError>;
     /// Delete a session. Returns true if it existed and was removed.
     async fn delete_session(&self, id: Uuid) -> Result<bool, StorageError>;
     /// Bump the session's updated_at to now.
@@ -385,6 +412,32 @@ pub trait AuditStore: Send + Sync {
         &self,
         filter: AuditEventFilter,
     ) -> Result<Vec<AuditEvent>, StorageError>;
+    /// Record a model call the gateway made: its `completion` event,
+    /// `call` beside it for the lists that show the call without what it
+    /// was sent and returned, and the events of the same account in
+    /// `beside`. Every one of them is kept, or none is.
+    async fn record_model_call(
+        &self,
+        completion: NewAuditEvent,
+        call: NewModelCall,
+        beside: Vec<NewAuditEvent>,
+    ) -> Result<(), StorageError>;
+    /// One page of the model calls the record holds under a filter, newest
+    /// first, with the totals of every call the filter covers. It reads
+    /// what was recorded beside each call's `completion` event and nothing
+    /// of the event, however much the call was sent.
+    async fn list_model_calls(
+        &self,
+        filter: ModelCallFilter,
+    ) -> Result<ModelCallPage, StorageError>;
+    /// The turns of `sessions` that ran in an installed program
+    /// ([`INSTALLED_PROGRAM_TURN_EVENT`](crate::INSTALLED_PROGRAM_TURN_EVENT)),
+    /// by program, with what each program reported of the model calls it
+    /// made in them: calls no list of model calls holds.
+    async fn list_program_turn_calls(
+        &self,
+        sessions: Vec<Uuid>,
+    ) -> Result<Vec<ProgramTurnCalls>, StorageError>;
     /// Keep a provider call's use of its prompt cache.
     async fn record_prompt_cache_observation(
         &self,
@@ -795,6 +848,12 @@ pub trait MaterialStore: Send + Sync {
         &self,
         session_id: Uuid,
     ) -> Result<Vec<Material>, StorageError>;
+    /// The materials attached to a session now, oldest first, by title
+    /// alone: a list of them is read far more often than their text.
+    async fn list_attached_material_titles(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<MaterialTitle>, StorageError>;
     async fn list_materials_by_topic(&self, topic_id: Uuid) -> Result<Vec<Material>, StorageError>;
     async fn update_material_content(
         &self,
@@ -1674,10 +1733,25 @@ pub trait TurnGraphStore: Send + Sync {
 /// (Approved / Rejected / Expired).
 #[async_trait]
 pub trait ApprovalStore: Send + Sync {
-    /// Persist a new approval request. Assigns `id`, sets `state = Pending`,
-    /// and leaves `decided_at` as `None`. Returns the stored record.
+    /// Persist a new approval request under an id of its own; see
+    /// [`Self::create_approval_as`].
+    ///
+    /// For a question nothing in the process waits on. One that something
+    /// does wait on takes `create_approval_as`, so that the wait is
+    /// registered before anyone can read the question.
     async fn create_approval(
         &self,
+        approval: NewApprovalRequest,
+    ) -> Result<ApprovalRequest, StorageError> {
+        self.create_approval_as(Uuid::new_v4(), approval).await
+    }
+
+    /// Persist a new approval request under `id`, with `state = Pending` and
+    /// no `decided_at`. Returns the stored record. It can be read, and so
+    /// answered, from the moment it is stored: before this returns.
+    async fn create_approval_as(
+        &self,
+        id: Uuid,
         approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError>;
 
@@ -2660,7 +2734,10 @@ mod tests {
         ) -> Result<Topic, StorageError> {
             unimplemented!()
         }
-        async fn delete(&self, _: Uuid) -> Result<bool, StorageError> {
+        async fn check_deletable(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn delete(&self, _: Uuid) -> Result<TopicDeletion, StorageError> {
             unimplemented!()
         }
     }
@@ -2688,6 +2765,9 @@ mod tests {
             unimplemented!()
         }
         async fn list_sessions_by_agent_id(&self, _: &str) -> Result<Vec<Session>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_sessions_set_going_by(&self, _: Uuid) -> Result<Vec<Session>, StorageError> {
             unimplemented!()
         }
         async fn delete_session(&self, _: Uuid) -> Result<bool, StorageError> {
@@ -2967,6 +3047,26 @@ mod tests {
             &self,
             _: AuditEventFilter,
         ) -> Result<Vec<AuditEvent>, StorageError> {
+            unimplemented!()
+        }
+        async fn record_model_call(
+            &self,
+            _: NewAuditEvent,
+            _: NewModelCall,
+            _: Vec<NewAuditEvent>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn list_model_calls(
+            &self,
+            _: ModelCallFilter,
+        ) -> Result<ModelCallPage, StorageError> {
+            unimplemented!()
+        }
+        async fn list_program_turn_calls(
+            &self,
+            _: Vec<Uuid>,
+        ) -> Result<Vec<ProgramTurnCalls>, StorageError> {
             unimplemented!()
         }
         async fn record_prompt_cache_observation(
@@ -3458,6 +3558,13 @@ mod tests {
         }
 
         async fn list_materials_by_session(&self, _: Uuid) -> Result<Vec<Material>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn list_attached_material_titles(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<MaterialTitle>, StorageError> {
             unimplemented!()
         }
 
@@ -4088,8 +4195,9 @@ mod tests {
             Ok(crate::model::SessionQuestionResult::Closed)
         }
 
-        async fn create_approval(
+        async fn create_approval_as(
             &self,
+            _: Uuid,
             _: NewApprovalRequest,
         ) -> Result<ApprovalRequest, StorageError> {
             unimplemented!()

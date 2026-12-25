@@ -57,6 +57,7 @@ function createMockWsClient(): MockWsClient {
     }),
     hasWaitingFrames: vi.fn(() => false),
     onWaitingOver: vi.fn(),
+    takeBackMessages: vi.fn(),
 
     triggerStatus: (s, message) => statusHandler?.(s, message),
     triggerEvent: (e) => eventHandler?.(e),

@@ -30,6 +30,14 @@
 //! - a setting with no entry was set by the owner, so a data root that has
 //!   no such file holds only the owner's choices.
 //!
+//! An agent may name another path on a server the owner's service is at,
+//! and may do it to that service itself, which leaves no address of the
+//! owner's there. The record then keeps the server's origin beside the
+//! agent's address ([`AgentSetEndpoints::keep_owners_origins`]), so the
+//! service the owner runs there stays within reach. Only an agent's change
+//! keeps one: where the owner takes their own service away, an address an
+//! agent left there is the agent's alone.
+//!
 //! A loaded configuration carries the record
 //! (`ResolvedConfig::agent_set_endpoints`), so a caller about to reach an
 //! endpoint asks the configuration it is running under who chose it
@@ -67,9 +75,10 @@ pub enum EndpointChosenBy {
     Person,
     /// An agent, through a settings change it was allowed to make.
     Agent,
-    /// An agent, at the scheme, host and port of a service the owner set:
-    /// reached wherever the owner's service there is, but still the agent's
-    /// choice in everything else, a secret the owner granted included.
+    /// An agent, at the scheme, host and port of a service the owner set,
+    /// or of one an agent has since moved along the same server: reached
+    /// wherever the owner's service there is, but still the agent's choice
+    /// in everything else, a secret the owner granted included.
     AgentAtPersonsOrigin,
 }
 
@@ -80,11 +89,17 @@ impl EndpointChosenBy {
     }
 }
 
-/// The addresses an agent gave each setting it set, keyed by the setting.
+/// The addresses an agent gave each setting it set, keyed by the setting,
+/// and the owner's origins those addresses are at.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentSetEndpoints {
     #[serde(default)]
     pub addresses: BTreeMap<String, BTreeSet<String>>,
+    /// For a setting that holds an agent's address, the origin the owner's
+    /// own service was at when an agent's change left no address of the
+    /// owner's there.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub owners_origins: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl AgentSetEndpoints {
@@ -119,7 +134,7 @@ impl AgentSetEndpoints {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.addresses.is_empty()
+        self.addresses.is_empty() && self.owners_origins.is_empty()
     }
 
     /// Record that an agent gave `setting` the address `address`, in place
@@ -134,19 +149,50 @@ impl AgentSetEndpoints {
     /// an address either holds stays the agent's until the move is done.
     pub fn including(&self, other: &Self) -> Self {
         let mut both = self.clone();
-        for (setting, addresses) in &other.addresses {
-            both.addresses
-                .entry(setting.clone())
-                .or_default()
-                .extend(addresses.iter().cloned());
+        for (held, added) in [
+            (&mut both.addresses, &other.addresses),
+            (&mut both.owners_origins, &other.owners_origins),
+        ] {
+            for (setting, values) in added {
+                held.entry(setting.clone())
+                    .or_default()
+                    .extend(values.iter().cloned());
+            }
         }
         both
+    }
+
+    /// Keep within reach the servers of the owner's that an agent's change
+    /// from `before` to `after` leaves only the agent's addresses at: each
+    /// address this record holds in `after` whose origin the gateway called
+    /// for the owner in `before`, and calls for the owner by no address of
+    /// theirs in `after`.
+    pub fn keep_owners_origins(&mut self, before: &ResolvedConfig, after: &ResolvedConfig) {
+        let called_before = before.owners_origins();
+        let endpoints = after.service_endpoints();
+        let still_the_owners: BTreeSet<String> = endpoints
+            .iter()
+            .filter(|(setting, address)| !self.holds(setting, address))
+            .filter_map(|(_, address)| origin(address))
+            .collect();
+        for (setting, address) in endpoints {
+            if !self.holds(&setting, address) {
+                continue;
+            }
+            if let Some(at) = origin(address)
+                && called_before.contains(&at)
+                && !still_the_owners.contains(&at)
+            {
+                self.owners_origins.entry(setting).or_default().insert(at);
+            }
+        }
     }
 
     /// Drop what is recorded of `setting`: the owner has taken the address
     /// it holds as their own.
     pub fn forget(&mut self, setting: &str) {
         self.addresses.remove(setting);
+        self.owners_origins.remove(setting);
     }
 
     /// Whether an agent gave `setting` the address `address`.
@@ -157,7 +203,8 @@ impl AgentSetEndpoints {
     }
 
     /// Keep only the entries `config` still bears out: a setting removed,
-    /// or holding another address, is no longer the agent's.
+    /// or holding another address, is no longer the agent's, and an origin
+    /// of the owner's is kept only for an agent's address that is at it.
     pub fn retain_current(&mut self, config: &ResolvedConfig) {
         let current = config.service_endpoints();
         self.addresses.retain(|setting, addresses| {
@@ -167,6 +214,16 @@ impl AgentSetEndpoints {
                     .any(|(held, at)| held == setting && at == address)
             });
             !addresses.is_empty()
+        });
+        let addresses = &self.addresses;
+        self.owners_origins.retain(|setting, origins| {
+            origins.retain(|at| {
+                addresses.get(setting).is_some_and(|set| {
+                    set.iter()
+                        .any(|address| origin(address).as_ref() == Some(at))
+                })
+            });
+            !origins.is_empty()
         });
     }
 }
@@ -189,12 +246,32 @@ impl ResolvedConfig {
         providers.chain(search).collect()
     }
 
+    /// The origins the gateway calls for the owner: of each address the owner
+    /// set, and of each service of theirs an agent has since moved along the
+    /// same server ([`AgentSetEndpoints::keep_owners_origins`]).
+    fn owners_origins(&self) -> BTreeSet<String> {
+        let record = &self.agent_set_endpoints;
+        self.service_endpoints()
+            .iter()
+            .filter(|(setting, address)| !record.holds(setting, address))
+            .filter_map(|(_, address)| origin(address))
+            .chain(record.owners_origins.values().flatten().cloned())
+            .collect()
+    }
+
+    /// Whether the gateway already calls the scheme, host and port of
+    /// `address` for the owner, wherever they lead.
+    pub fn owner_calls_origin_of(&self, address: &str) -> bool {
+        origin(address).is_some_and(|at| self.owners_origins().contains(&at))
+    }
+
     /// Who chose `address`, the address `setting` holds or is about to.
     ///
     /// An agent chose it where the record holds it for that setting
     /// ([`AgentSetEndpoints::holds`]). Where the owner has given some
     /// service an address of the same origin, the gateway already calls
-    /// that scheme, host and port for the owner, so a second service there
+    /// that scheme, host and port for the owner
+    /// ([`Self::owner_calls_origin_of`]), so a second service there
     /// is reached as the first is and an agent can add a provider beside a
     /// local one the owner runs ([`EndpointChosenBy::AgentAtPersonsOrigin`]).
     /// The address stays the agent's otherwise: trusting a host and port
@@ -204,13 +281,7 @@ impl ResolvedConfig {
         if !self.agent_set_endpoints.holds(setting, address) {
             return EndpointChosenBy::Person;
         }
-        let Some(named) = origin(address) else {
-            return EndpointChosenBy::Agent;
-        };
-        let owner_calls_origin = self.service_endpoints().iter().any(|(held, at)| {
-            !self.agent_set_endpoints.holds(held, at) && origin(at).as_ref() == Some(&named)
-        });
-        if owner_calls_origin {
+        if self.owner_calls_origin_of(address) {
             EndpointChosenBy::AgentAtPersonsOrigin
         } else {
             EndpointChosenBy::Agent
@@ -239,9 +310,9 @@ impl ResolvedConfig {
 }
 
 /// The scheme, host and port `address` names; `None` where it names none.
-fn origin(address: &str) -> Option<url::Origin> {
+fn origin(address: &str) -> Option<String> {
     let origin = url::Url::parse(address.trim()).ok()?.origin();
-    origin.is_tuple().then_some(origin)
+    origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
 #[cfg(test)]
@@ -318,6 +389,64 @@ mod tests {
         );
         assert_eq!(chosen_by(&config, "own"), EndpointChosenBy::Person);
         assert_eq!(chosen_by(&config, "another-port"), EndpointChosenBy::Agent);
+    }
+
+    #[test]
+    fn a_service_an_agent_moves_along_the_owners_server_stays_within_reach() {
+        let first = "http://127.0.0.1:11434/v1";
+        let second = "http://127.0.0.1:11434/v2";
+        let third = "http://127.0.0.1:11434/v3";
+        let before = config(&[("own", first)], &[]);
+
+        let mut moved = config(&[("own", second)], &[("own", second)]);
+        assert_eq!(chosen_by(&moved, "own"), EndpointChosenBy::Agent);
+        let mut record = moved.agent_set_endpoints.clone();
+        record.keep_owners_origins(&before, &moved);
+        record.retain_current(&moved);
+        moved.agent_set_endpoints = record;
+        assert_eq!(
+            chosen_by(&moved, "own"),
+            EndpointChosenBy::AgentAtPersonsOrigin
+        );
+        assert!(moved.owner_calls_origin_of(third));
+
+        // A later change by an agent, under another name, finds it so too.
+        let mut renamed = config(&[("mine", third)], &[("mine", third)]);
+        let mut record = moved
+            .agent_set_endpoints
+            .including(&renamed.agent_set_endpoints);
+        record.keep_owners_origins(&moved, &renamed);
+        record.retain_current(&renamed);
+        assert_eq!(
+            record.owners_origins.keys().collect::<Vec<_>>(),
+            ["providers.mine.base_url"]
+        );
+        renamed.agent_set_endpoints = record;
+        assert_eq!(
+            chosen_by(&renamed, "mine"),
+            EndpointChosenBy::AgentAtPersonsOrigin
+        );
+
+        // Once the setting leads elsewhere, the origin goes with it.
+        let elsewhere = "http://127.0.0.1:8080/v1";
+        let away = config(&[("mine", elsewhere)], &[("mine", elsewhere)]);
+        let mut record = renamed
+            .agent_set_endpoints
+            .including(&away.agent_set_endpoints);
+        record.keep_owners_origins(&renamed, &away);
+        record.retain_current(&away);
+        assert_eq!(record, away.agent_set_endpoints);
+    }
+
+    #[test]
+    fn an_origin_the_owner_still_calls_is_not_kept_apart() {
+        let own = ("own", "http://127.0.0.1:11434/v1");
+        let beside = ("beside", "http://127.0.0.1:11434/other");
+        let before = config(&[own], &[]);
+        let after = config(&[own, beside], &[beside]);
+        let mut record = after.agent_set_endpoints.clone();
+        record.keep_owners_origins(&before, &after);
+        assert_eq!(record, after.agent_set_endpoints);
     }
 
     #[test]

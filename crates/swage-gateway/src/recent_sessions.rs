@@ -174,7 +174,7 @@ fn source_activity(source: &RecentSessionsSource) -> Option<DateTime<Utc>> {
     }
 }
 
-fn wire_origin(origin: &SessionOrigin) -> WireSessionOrigin {
+pub(crate) fn wire_origin(origin: &SessionOrigin) -> WireSessionOrigin {
     match origin {
         SessionOrigin::Direct => WireSessionOrigin::Direct,
         SessionOrigin::ScheduleRun { schedule_id } => WireSessionOrigin::ScheduleRun {

@@ -74,21 +74,21 @@ pub async fn list_channel_links(
 ) -> Result<Json<ChannelLinkListResponse>, ApiError> {
     let mut listed = crate::onboarding::list_channel_links(&state).await?;
     if caller.agent().is_some() {
-        for target in listed
-            .links
-            .iter_mut()
-            .filter_map(|link| link.home_target.as_mut())
-        {
-            if let Some(url) = target.get_mut("url") {
-                let told = url
-                    .as_str()
-                    .and_then(crate::settings::told_base_url)
-                    .unwrap_or_default();
-                *url = serde_json::Value::String(told);
-            }
+        for link in &mut listed.links {
+            cut_target_to_origin(&mut link.home_target);
         }
     }
     Ok(Json(listed))
+}
+
+fn cut_target_to_origin(target: &mut Option<serde_json::Value>) {
+    if let Some(url) = target.as_mut().and_then(|target| target.get_mut("url")) {
+        let told = url
+            .as_str()
+            .and_then(crate::settings::told_base_url)
+            .unwrap_or_default();
+        *url = serde_json::Value::String(told);
+    }
 }
 
 /// `POST /api/onboarding/channels` — link an external channel origin to a session.
@@ -130,12 +130,23 @@ pub async fn create_channel_link_code(
 }
 
 /// `GET /api/onboarding/channels/link-codes` — read valid unredeemed codes.
+///
+/// A code links whichever chat sends it first, so an agent reads which
+/// codes are waiting, where each leads and when it expires, and never a code
+/// itself: one it issues, it is given once, in the answer to issuing it. A
+/// `home_target` is cut as in [`list_channel_links`].
 pub async fn list_channel_link_codes(
     State(state): State<AppState>,
+    caller: crate::config_change::RouteCaller,
 ) -> Result<Json<channel_wire::ChannelLinkCodeListResponse>, ApiError> {
-    Ok(Json(
-        crate::onboarding::list_channel_link_codes(&state).await?,
-    ))
+    let mut listed = crate::onboarding::list_channel_link_codes(&state).await?;
+    if caller.agent().is_some() {
+        for code in &mut listed.0 {
+            code.link_code = "[REDACTED]".to_owned();
+            cut_target_to_origin(&mut code.home_target);
+        }
+    }
+    Ok(Json(listed))
 }
 
 #[cfg(test)]

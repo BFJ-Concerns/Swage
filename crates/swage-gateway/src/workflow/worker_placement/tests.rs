@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use axum::extract::State;
 use serde_json::Value;
@@ -12,14 +12,19 @@ use swage_storage::{
     SqliteStorage, Storage, ToolCallStore, TopicStore, WorkflowJournalRecord, WorkflowStore,
     WorkspaceAttachmentStore,
 };
+use swage_workflow::ResolvedWorkerPlacement;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{reauthorise_recorded_worker_placement, runtime_worker_placement};
+use super::{
+    reauthorise_recorded_worker_placement, resolve_agent_placement_command,
+    runtime_worker_placement, worker_placement_directory,
+};
 
 use crate::error::{Json, Path};
 use crate::state::AppState;
+use crate::turn::resolve_authorised_worker_directory;
 use crate::workflow::cancellation::cancel_run;
 use crate::workflow::command_loop::{PARK_TIMER_THRESHOLD_MS, run_host_commands};
 use crate::workflow::engine_supervision::launch_existing_run;
@@ -976,4 +981,94 @@ async fn parallel_cwd_placement_replays_in_dispatch_order() {
         2,
         "completed replay must not invoke either worker again"
     );
+}
+
+/// A run a placed worker started places its own workers in the directory it
+/// inherited, by any of the ways a call can name one. A link that has replaced
+/// that directory, or the one it was authorised by, places nobody where it
+/// leads, though the attached folder they were given under still stands.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_places_no_worker_where_a_link_took_its_inherited_directory() {
+    let fixture = tempfile::tempdir().expect("workspace fixture");
+    let root = fixture.path().canonicalize().unwrap();
+    let (project, private) = (root.join("project"), root.join("private"));
+    let part = project.join("part");
+    std::fs::create_dir_all(&part).unwrap();
+    std::fs::create_dir(&private).unwrap();
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    grant_workspace(storage.as_ref(), topic.id, &project).await;
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(ScriptedRecordingProvider {
+            outputs: std::sync::Mutex::new(Default::default()),
+            requests: std::sync::Mutex::new(vec![]),
+        }),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let inherited = |path: &std::path::Path, authority: &std::path::Path| ResolvedWorkerPlacement {
+        path: path.to_string_lossy().into_owned(),
+        can_write: true,
+        authority_path: authority.to_string_lossy().into_owned(),
+        authority_context_id: Uuid::new_v4(),
+        worktree_seq: None,
+        worktree_base_commit: None,
+    };
+    let cwd = part.to_string_lossy().into_owned();
+    let place = async |placement: &ResolvedWorkerPlacement, call: Value| {
+        resolve_agent_placement_command(
+            &state,
+            Uuid::new_v4(),
+            topic.id,
+            &[],
+            &AtomicU64::new(0),
+            Some(placement),
+            &serde_json::from_value(call).expect("a call"),
+        )
+        .await
+    };
+    let plain = serde_json::json!({"prompt": "work", "max_attempts": 1});
+    let placed = place(&inherited(&part, &project), plain.clone())
+        .await
+        .expect("the directory the run was given")
+        .expect("a placement");
+    assert_eq!((placed.path, placed.can_write), (cwd.clone(), true));
+
+    std::fs::rename(&part, project.join("aside")).unwrap();
+    std::os::unix::fs::symlink(&private, &part).unwrap();
+    for (placement, call) in [
+        (inherited(&part, &project), plain.clone()),
+        (
+            inherited(&part, &project),
+            serde_json::json!({"prompt": "work", "max_attempts": 1, "cwd": cwd}),
+        ),
+        (
+            inherited(&part, &project),
+            serde_json::json!({"prompt": "work", "max_attempts": 1, "cwd": cwd, "isolation": "worktree"}),
+        ),
+        (inherited(&project, &part), plain),
+    ] {
+        let error = place(&placement, call.clone())
+            .await
+            .expect_err("nobody gave the run that place");
+        assert!(error.contains("now leads to"), "{call}: {error}");
+    }
+
+    // The resolution every placement comes to follows no such link either.
+    let error = resolve_authorised_worker_directory(
+        &state,
+        topic.id,
+        Uuid::new_v4(),
+        None,
+        None,
+        Some(&worker_placement_directory(&inherited(&part, &project))),
+        &cwd,
+    )
+    .await
+    .expect_err("the link leads out of the placement");
+    assert!(error.contains("placed workspace root"), "{error}");
 }

@@ -661,7 +661,7 @@ fn on_path(command: &str) -> bool {
 /// repository's metadata names nothing.
 pub(crate) fn git_metadata_outside(workspace: &Path) -> Vec<PathBuf> {
     let dot_git = workspace.join(".git");
-    let Ok(pointer) = std::fs::read_to_string(&dot_git) else {
+    let Ok(pointer) = read_regular_file(&dot_git) else {
         return Vec::new();
     };
     let Some(gitdir) = pointer.trim().strip_prefix("gitdir:") else {
@@ -685,7 +685,7 @@ pub(crate) fn git_metadata_outside(workspace: &Path) -> Vec<PathBuf> {
         }
         paths.push(gitdir.clone());
     }
-    if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
+    if let Ok(common) = read_regular_file(&gitdir.join("commondir")) {
         let common = sandbox_path(&gitdir.join(common.trim()));
         if !common.starts_with(&workspace) && !paths.contains(&common) {
             if !is_git_metadata(&common, true)
@@ -703,11 +703,17 @@ pub(crate) fn git_metadata_outside(workspace: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// The text of a file a command may have made, refusing a named pipe, which
+/// would keep the turn waiting for something to write to it.
+fn read_regular_file(path: &Path) -> std::io::Result<String> {
+    std::io::read_to_string(crate::tool::workspace::open_for_read(path)?)
+}
+
 /// Whether git metadata outside a workspace points back at it: a linked
 /// worktree's gitdir holds a `gitdir` file naming the workspace's `.git`,
 /// and a submodule's sets `core.worktree` to the workspace.
 fn names_workspace(gitdir: &Path, workspace: &Path) -> bool {
-    if let Ok(back) = std::fs::read_to_string(gitdir.join("gitdir")) {
+    if let Ok(back) = read_regular_file(&gitdir.join("gitdir")) {
         return sandbox_path(&gitdir.join(back.trim())) == workspace.join(".git");
     }
     std::process::Command::new("git")
@@ -1261,7 +1267,7 @@ pub(crate) fn ssh_files_without_keys(home: &Path) -> Vec<PathBuf> {
 
 /// Where the system keeps this user's session sockets, whatever
 /// `XDG_RUNTIME_DIR` the gateway was started with.
-fn session_runtime_directory() -> PathBuf {
+pub(crate) fn session_runtime_directory() -> PathBuf {
     // Safety: geteuid has no preconditions and cannot fail.
     PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }))
 }
@@ -1323,6 +1329,9 @@ pub(super) fn grant_remembered_locations(
     }
 }
 
+/// Hold a placed worker's policy to its own directory. The topic's folders
+/// outside it are none of the worker's; one inside it keeps the access the
+/// person gave it, as it does for the conversation itself.
 pub(crate) fn apply_worker_placement_permission(
     policy: &mut TrustedWorkspacePolicy,
     agent_config: &AgentConfig,
@@ -1335,13 +1344,20 @@ pub(crate) fn apply_worker_placement_permission(
         .and_then(|metadata| metadata.get(WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let place = sandbox_path(&agent_config.working_directory);
+    // Asked again here, as a folder can be made read-only while the worker's
+    // turn runs.
+    let can_write = can_write && policy.nearest_attachment_allows_write(&place) != Some(false);
+    policy.attachments.extend(policy.active_workspace.take());
+    policy
+        .attachments
+        .retain(|attached| attached.path != place && attached.path.starts_with(&place));
     policy.active_workspace = Some(TrustedWorkspacePath {
         path: agent_config.working_directory.clone(),
         is_trusted: true,
         can_read: true,
         can_write,
     });
-    policy.attachments.clear();
 }
 
 /// Start a sandbox under `policy` for a turn whose configuration has the
@@ -1723,7 +1739,8 @@ pub(crate) async fn build_gateway_dispatcher(
     // A process started on the session's behalf — a plugin's brokered
     // process — runs where the turn's commands run: inside the same sandbox
     // policy under bubblewrap, plainly where the turn itself has no
-    // boundary (declared, disabled, or the permitted fallback). It is placed
+    // boundary (declared, disabled, or the permitted fallback), and through
+    // the same recording proxy where they reach the network by it. It is placed
     // under the policy this build derived, and a later change does not
     // reach it.
     let policy = turn_sandbox.policy().await?;
@@ -1734,12 +1751,23 @@ pub(crate) async fn build_gateway_dispatcher(
     } else {
         None
     };
+    // The process outlives the turn, and its connections do not.
+    let process_egress = egress.clone().map(|setup| swage_sandbox::TurnEgress {
+        setup,
+        ended: turn_sandbox.ended().clone(),
+    });
     let process_placement = Arc::new(match (turn_sandbox.backend(), policy) {
         (SandboxBackend::Bubblewrap, Some(policy)) => {
-            crate::plugin::process::ProcessPlacement::sandboxed(policy.reach().clone())
+            crate::plugin::process::ProcessPlacement::sandboxed(
+                policy.reach().clone(),
+                process_egress,
+            )
         }
         (SandboxBackend::Fallback, Some(policy)) => {
-            crate::plugin::process::ProcessPlacement::fallback(policy.reach().clone())
+            crate::plugin::process::ProcessPlacement::fallback(
+                policy.reach().clone(),
+                process_egress,
+            )
         }
         _ => crate::plugin::process::ProcessPlacement::plain(),
     });
@@ -1777,6 +1805,7 @@ pub(crate) async fn build_gateway_dispatcher(
         advertisement_filter: build_gateway_advertisement_filter(device.as_ref(), agent_config),
         device,
         process_placement,
+        turn_sandbox,
         inner_strategy,
         python_boundary,
         credentials,
@@ -1912,6 +1941,7 @@ struct DispatcherEnvironment {
     call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
     advertisement_filter: Option<Arc<GatewayToolAdvertisementFilter>>,
     process_placement: Arc<crate::plugin::process::ProcessPlacement>,
+    turn_sandbox: Arc<TurnSandbox>,
     inner_strategy: Option<Arc<dyn swage_tool::dispatch::ToolExecutionStrategy>>,
     python_boundary: crate::tool_executor::PythonBoundary,
     credentials: Arc<crate::git_credential::CredentialServer>,
@@ -1942,6 +1972,7 @@ impl DispatcherEnvironment {
             .with_skill_files(self.skill_files.clone())
             .with_plugin_completion_config(Arc::clone(&self.plugin_completion_config))
             .with_admission(admission.clone())
+            .with_turn_sandbox(Arc::clone(&self.turn_sandbox))
             .with_call_policy(call_policy)
         };
         let dispatcher = ToolDispatcher::new(
@@ -3186,6 +3217,80 @@ mod tests {
             "a sandbox switched off by configuration is recorded as that, not as degraded"
         );
         assert_eq!(build.backend(), SandboxBackend::None);
+    }
+
+    /// A command refused a local socket is told so and how the person can
+    /// allow it; once the socket is listed there is nothing to tell.
+    #[tokio::test]
+    async fn a_result_says_which_socket_the_sandbox_refused_until_it_is_listed() {
+        let (state, _session_id) = make_state_with_session(Vec::new()).await;
+        let state = state.with_test_sandbox();
+        let workspace = tempfile::tempdir().unwrap();
+        let services = tempfile::tempdir().unwrap();
+        let socket = services.path().canonicalize().unwrap().join("engine.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let refused = serde_json::json!({
+            "success": false,
+            "exit_code": 1,
+            "output": format!("dial unix {}: connect: permission denied", socket.display()),
+        });
+
+        for (listed, explained) in [(Vec::new(), true), (vec![socket.clone()], false)] {
+            let mut config = swage_config::ResolvedConfig::default();
+            config.sandbox.local_sockets = listed
+                .iter()
+                .map(|path: &PathBuf| path.display().to_string())
+                .collect();
+            let agent_config = AgentConfig::new("gateway").with_tool_root(
+                workspace.path(),
+                vec![workspace.path().to_path_buf()],
+                crate::turn::ToolRootSource::ManagedScratch,
+            );
+            let sandbox = TurnSandbox::start(policy_source(&state, config, agent_config), None)
+                .await
+                .unwrap();
+            if !sandbox.refuses_sockets() {
+                return;
+            }
+            let mut result = refused.clone();
+            crate::tool::sandbox_refusal::explain(
+                &serde_json::json!({ "command": "docker ps" }),
+                &mut result,
+                &sandbox,
+                chrono::Utc::now(),
+            )
+            .await;
+            assert_eq!(
+                result
+                    .get(crate::tool::sandbox_refusal::REFUSALS_FIELD)
+                    .and_then(|said| said.as_str())
+                    .is_some_and(|said| said.contains(&socket.display().to_string())),
+                explained,
+                "{result}"
+            );
+        }
+    }
+
+    /// A sandboxed command may make a named pipe where the turn looks for
+    /// git's pointer, and no turn waits on one.
+    #[test]
+    fn a_named_pipe_in_place_of_gits_pointer_names_no_metadata() {
+        let workspace = tempfile::tempdir().unwrap();
+        let pipe = std::ffi::CString::new(
+            workspace
+                .path()
+                .join(".git")
+                .into_os_string()
+                .into_encoded_bytes(),
+        )
+        .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || answered.send(git_metadata_outside(workspace.path())));
+        assert_eq!(
+            answer.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(Vec::new())
+        );
     }
 
     #[tokio::test]

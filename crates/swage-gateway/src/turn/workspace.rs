@@ -2,9 +2,11 @@ use super::{
     AgentConfig, Arc, GatewayToolAdvertisementFilter, Path, PathBuf, PermissionConfig, Tool,
     ToolRequireApprovalEntry, Uuid,
 };
+use crate::service::WorkspacePlace;
 use crate::turn::managed_scratch_workspace;
 use swage_protocol::client::question::LocationAccess;
 pub(crate) use swage_tool::filesystem_authority::WorkspacePathAccess as TrustedWorkspacePath;
+use swage_tool::filesystem_authority::{FilesystemAuthority, LocationDecision};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WorkspacePermissionSummary {
@@ -17,12 +19,14 @@ pub(crate) struct TrustedWorkspacePolicy {
     pub(crate) permissions: WorkspacePermissionSummary,
     pub(crate) active_workspace: Option<TrustedWorkspacePath>,
     pub(crate) attachments: Vec<TrustedWorkspacePath>,
-    /// The trusted attachments whose folder is not at its path. They grant
-    /// nothing while they are missing.
+    /// The trusted attachments whose folder is not at its path, one whose
+    /// path now leads somewhere else among them. They grant nothing while
+    /// they are missing.
     pub(crate) missing: Vec<MissingWorkspace>,
-    /// Every attachment declared read-only, trusted or not. A sandbox mount
-    /// that writes over one holds it read-only, as the file tools refuse a
-    /// write there; a read answer holds nothing read-only.
+    /// The path of every attachment declared read-only, trusted or not, and
+    /// wherever it leads now. A sandbox mount that writes over the place it
+    /// leads to holds that read-only, as the file tools refuse a write there;
+    /// a read answer holds nothing read-only.
     pub(crate) read_only_limits: Vec<PathBuf>,
     pub(crate) remembered_locations: Vec<(PathBuf, LocationAccess)>,
 }
@@ -32,6 +36,9 @@ pub(crate) struct TrustedWorkspacePolicy {
 pub(crate) struct MissingWorkspace {
     pub(crate) label: String,
     pub(crate) path: PathBuf,
+    /// The folder the path leads to now, by a link put there since the person
+    /// attached it.
+    pub(crate) leads_to: Option<PathBuf>,
     /// Whether the session's tools would work in it were it there.
     pub(crate) is_working_folder: bool,
 }
@@ -61,10 +68,18 @@ pub(crate) async fn summarise_trusted_workspace_permissions(
 pub(crate) struct WorkspaceAttachmentAccess {
     pub(crate) attachment: swage_storage::WorkspaceAttachment,
     pub(crate) grant: TrustedWorkspacePath,
-    /// Whether the folder is at its path, looked at as the access is read. A
+    /// What is at the folder's path, looked at as the access is read. A
     /// folder can go and come back with nobody opening the page that lists
     /// it, so the stored `is_missing` settles nothing here.
-    pub(crate) is_present: bool,
+    pub(crate) place: WorkspacePlace,
+}
+
+impl WorkspaceAttachmentAccess {
+    /// Whether the folder the person attached is at its path: nothing is
+    /// granted there otherwise.
+    pub(crate) fn is_present(&self) -> bool {
+        self.place == WorkspacePlace::Here
+    }
 }
 
 /// Read attachment access once for both runtime grants and target restrictions.
@@ -92,7 +107,10 @@ pub(crate) async fn load_workspace_attachment_access(
                     .any(|permission| permission == "write"),
             };
             WorkspaceAttachmentAccess {
-                is_present: grant.path.is_dir(),
+                place: crate::service::workspace_place(&attachment).unwrap_or_else(|error| {
+                    tracing::warn!(path = %grant.path.display(), %error, "cannot look at an attached folder; it grants nothing");
+                    WorkspacePlace::Gone
+                }),
                 attachment,
                 grant,
             }
@@ -159,7 +177,7 @@ pub(crate) async fn refresh_attachment_roots(
         |grant: &TrustedWorkspacePath| grant.is_trusted && (grant.can_read || grant.can_write);
     for access in attachments
         .iter()
-        .filter(|access| access.is_present && granted(&access.grant))
+        .filter(|access| access.is_present() && granted(&access.grant))
     {
         if !allowed_paths.contains(&access.grant.path) {
             allowed_paths.push(access.grant.path.clone());
@@ -180,18 +198,28 @@ impl TrustedWorkspacePolicy {
                 .map(|access| access.attachment.id)
         });
 
-        for WorkspaceAttachmentAccess {
-            attachment,
-            grant,
-            is_present,
-        } in attachments
-        {
+        for access in attachments {
+            let is_present = access.is_present();
+            let WorkspaceAttachmentAccess {
+                attachment,
+                grant,
+                place,
+            } = access;
             let is_working_folder = Some(attachment.id) == default_workspace_attachment_id;
+            // A limit takes nothing the person gave, so it goes where the
+            // folder's path leads, where a grant stays behind.
+            if !grant.can_write {
+                policy.read_only_limits.push(grant.path.clone());
+            }
             if !is_present {
                 if grant.is_trusted && (grant.can_read || grant.can_write) {
                     policy.missing.push(MissingWorkspace {
                         label: attachment.label,
                         path: grant.path,
+                        leads_to: match place {
+                            WorkspacePlace::LeadsTo(place) => Some(place),
+                            WorkspacePlace::Here | WorkspacePlace::Gone => None,
+                        },
                         is_working_folder,
                     });
                 }
@@ -199,9 +227,6 @@ impl TrustedWorkspacePolicy {
             }
             policy.permissions.has_read |= grant.is_trusted && grant.can_read;
             policy.permissions.has_write |= grant.is_trusted && grant.can_write;
-            if !grant.can_write {
-                policy.read_only_limits.push(grant.path.clone());
-            }
             // Selecting a working folder does not grant access to an untrusted
             // attachment. Every execution root follows the same trust gate.
             if !grant.is_trusted || !(grant.can_read || grant.can_write) {
@@ -214,6 +239,40 @@ impl TrustedWorkspacePolicy {
             }
         }
         policy
+    }
+
+    /// Whether the attached folder nearest to `path`, a path with every link
+    /// resolved, lets agents write there, or `None` where no attached folder
+    /// holds it. A folder attached inside another answers for what is in it,
+    /// as it does for a command and a file tool of the conversation itself.
+    pub(super) fn nearest_attachment_allows_write(&self, path: &Path) -> Option<bool> {
+        let attachments: Vec<_> = self
+            .active_workspace
+            .iter()
+            .chain(&self.attachments)
+            .cloned()
+            .chain(
+                self.read_only_limits
+                    .iter()
+                    .map(|limit| TrustedWorkspacePath {
+                        path: limit.canonicalize().unwrap_or_else(|_| limit.clone()),
+                        is_trusted: false,
+                        can_read: false,
+                        can_write: false,
+                    }),
+            )
+            .collect();
+        let authority = FilesystemAuthority {
+            writable_roots: &[],
+            attachments: &attachments,
+            remembered: &[],
+            masked_paths: &[],
+        };
+        match authority.resolve(path, LocationAccess::Write) {
+            LocationDecision::Granted(_) => Some(true),
+            LocationDecision::ReadOnlyWorkspace(_) => Some(false),
+            LocationDecision::Unanswered => None,
+        }
     }
 }
 
@@ -275,10 +334,16 @@ pub(crate) async fn resolve_authorised_worker_directory(
             .locations(),
         None => Vec::new(),
     };
+    // A grant is of the place its path named, so one that leads elsewhere by
+    // now covers nothing there.
     let within = |root: &Path| {
-        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        path_within_device_workspace(&candidate, &[canonical_root])
+        crate::tool::workspace::place_still_named(&state.config_root, root)
+            .is_some_and(|place| candidate.starts_with(place))
     };
+
+    // Which grant covers the place says that the worker may work there; the
+    // attached folder nearest to it says whether it may write.
+    let attached_write = policy.nearest_attachment_allows_write(&candidate);
 
     // A placed worker's exact directory is its complete filesystem authority.
     // Do not let a nested dispatch fall back to the wider topic policy.
@@ -286,7 +351,7 @@ pub(crate) async fn resolve_authorised_worker_directory(
         if within(&placement.path) {
             return Ok(ResolvedWorkerDirectory {
                 path: candidate,
-                can_write: placement.can_write,
+                can_write: attached_write.unwrap_or(placement.can_write),
                 authority_path: placement.authority_path.clone(),
                 authority_context_id: placement.authority_context_id,
             });
@@ -297,16 +362,16 @@ pub(crate) async fn resolve_authorised_worker_directory(
         ));
     }
 
-    if let Some(grant) = policy
+    if policy
         .active_workspace
         .iter()
         .chain(policy.attachments.iter())
-        .find(|grant| within(&grant.path))
+        .any(|grant| within(&grant.path))
     {
         return Ok(ResolvedWorkerDirectory {
             authority_path: candidate.clone(),
             path: candidate,
-            can_write: grant.can_write,
+            can_write: attached_write.unwrap_or(false),
             authority_context_id: context_id,
         });
     }
@@ -314,7 +379,7 @@ pub(crate) async fn resolve_authorised_worker_directory(
         return Ok(ResolvedWorkerDirectory {
             authority_path: candidate.clone(),
             path: candidate,
-            can_write: true,
+            can_write: attached_write.unwrap_or(true),
             authority_context_id: context_id,
         });
     }
@@ -327,9 +392,11 @@ pub(crate) async fn resolve_authorised_worker_directory(
         return Ok(ResolvedWorkerDirectory {
             authority_path: candidate.clone(),
             path: candidate,
-            can_write: covering_locations
-                .iter()
-                .any(|(_, access)| *access == LocationAccess::Write),
+            // An answer never opens a folder kept read-only to a write.
+            can_write: attached_write != Some(false)
+                && covering_locations
+                    .iter()
+                    .any(|(_, access)| *access == LocationAccess::Write),
             authority_context_id: context_id,
         });
     }
@@ -340,6 +407,83 @@ pub(crate) async fn resolve_authorised_worker_directory(
     ))
 }
 
+/// The placement a session's metadata records, or `None` for a session that
+/// was not placed. The write bit is left off: only
+/// [`reauthorise_recorded_placement`] says what the worker may do now.
+pub(crate) fn recorded_placement(
+    metadata: Option<&serde_json::Value>,
+) -> Result<Option<ResolvedWorkerDirectory>, String> {
+    let Some(metadata) =
+        metadata.filter(|metadata| super::worker_placement_metadata_present(Some(metadata)))
+    else {
+        return Ok(None);
+    };
+    let recorded = |key: &str| metadata.get(key).and_then(serde_json::Value::as_str);
+    Ok(Some(ResolvedWorkerDirectory {
+        path: recorded(super::WORKER_PLACEMENT_CWD_METADATA_KEY)
+            .ok_or("worker placement is missing its immutable cwd")?
+            .into(),
+        can_write: false,
+        authority_path: recorded(super::WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY)
+            .ok_or("worker placement is missing its authority path")?
+            .into(),
+        authority_context_id: recorded(super::WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY)
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or("worker placement is missing its authority context")?,
+    }))
+}
+
+/// Authorise a recorded placement again, for the worker itself or for work it
+/// hands on. Every use of a recorded placement comes through here, so that
+/// none follows a link put in place of the directory, or of the one it was
+/// authorised by: the grant they were given under can still stand while they
+/// lead out of it. The directory may be a worktree not yet restored, so it is
+/// not required to exist. The grant is looked up as `context_id`,
+/// `session_id` and `inherited_placement` hold it.
+pub(crate) async fn reauthorise_recorded_placement(
+    state: &crate::state::AppState,
+    topic_id: Uuid,
+    context_id: Uuid,
+    session_id: Option<Uuid>,
+    active_workspace_attachment_id: Option<Uuid>,
+    inherited_placement: Option<&ResolvedWorkerDirectory>,
+    recorded: ResolvedWorkerDirectory,
+) -> Result<ResolvedWorkerDirectory, String> {
+    for path in [&recorded.path, &recorded.authority_path] {
+        if let Some(place) = crate::tool::workspace::led_elsewhere_under(&state.config_root, path) {
+            return Err(format!(
+                "worker placement {} now leads to {}, which the worker was not given",
+                path.display(),
+                place.display()
+            ));
+        }
+    }
+    let authority = resolve_authorised_worker_directory(
+        state,
+        topic_id,
+        context_id,
+        session_id,
+        active_workspace_attachment_id,
+        inherited_placement,
+        &recorded.authority_path.to_string_lossy(),
+    )
+    .await
+    .map_err(|error| format!("worker placement is no longer authorised: {error}"))?;
+    // The directory may lie deeper than what it was authorised by, with an
+    // attached folder of its own nearer to it.
+    let place = crate::tool::workspace::place_still_named(&state.config_root, &recorded.path)
+        .unwrap_or_else(|| recorded.path.clone());
+    let attached_write =
+        load_trusted_workspace_policy(&state.storage, topic_id, active_workspace_attachment_id)
+            .await
+            .nearest_attachment_allows_write(&place);
+    Ok(ResolvedWorkerDirectory {
+        can_write: attached_write.unwrap_or(authority.can_write),
+        authority_path: authority.path,
+        ..recorded
+    })
+}
+
 /// Re-authorise the durable placement carried by a session. Callers that
 /// dispatch more work use the returned exact directory as their complete
 /// filesystem authority; a partial or revoked placement fails closed.
@@ -347,71 +491,31 @@ pub(crate) async fn reauthorise_session_worker_placement(
     state: &crate::state::AppState,
     session: &swage_storage::Session,
 ) -> Result<Option<ResolvedWorkerDirectory>, swage_core::GatewayError> {
-    if !super::worker_placement_metadata_present(session.metadata.as_ref()) {
+    let refused = swage_core::GatewayError::ConfigError;
+    let Some(recorded) = recorded_placement(session.metadata.as_ref()).map_err(refused)? else {
         return Ok(None);
-    }
-    let metadata = session.metadata.as_ref().ok_or_else(|| {
-        swage_core::GatewayError::ConfigError("worker placement metadata is incomplete".to_string())
-    })?;
-    let placement_path = metadata
-        .get(super::WORKER_PLACEMENT_CWD_METADATA_KEY)
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            swage_core::GatewayError::ConfigError(
-                "worker placement is missing its immutable cwd".to_string(),
-            )
-        })?;
-    let placement_path = tokio::fs::canonicalize(placement_path)
-        .await
-        .map_err(|error| {
-            swage_core::GatewayError::ConfigError(format!(
-                "cannot resolve worker placement cwd: {error}"
-            ))
-        })?;
-    if !placement_path.is_dir() {
-        return Err(swage_core::GatewayError::ConfigError(format!(
-            "worker placement cwd is not a directory: {}",
-            placement_path.display()
-        )));
-    }
-    let authority_path = metadata
-        .get(super::WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY)
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            swage_core::GatewayError::ConfigError(
-                "worker placement is missing its authority path".to_string(),
-            )
-        })?;
-    let authority_context_id = metadata
-        .get(super::WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY)
-        .and_then(serde_json::Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .ok_or_else(|| {
-            swage_core::GatewayError::ConfigError(
-                "worker placement is missing its authority context".to_string(),
-            )
-        })?;
-    let authorised = resolve_authorised_worker_directory(
+    };
+    let context_id = recorded.authority_context_id;
+    let placement = reauthorise_recorded_placement(
         state,
         session.topic_id,
-        authority_context_id,
+        context_id,
         Some(session.id),
         session.active_workspace_attachment_id,
         None,
-        authority_path,
+        recorded,
     )
     .await
-    .map_err(|error| {
-        swage_core::GatewayError::ConfigError(format!(
-            "worker placement is no longer authorised: {error}"
-        ))
-    })?;
-    Ok(Some(ResolvedWorkerDirectory {
-        path: placement_path,
-        can_write: authorised.can_write,
-        authority_path: authorised.path,
-        authority_context_id,
-    }))
+    .map_err(refused)?;
+    // The path stays as it was recorded, so whatever uses it next can tell a
+    // link put into it from the directory the worker was given.
+    if !placement.path.is_dir() {
+        return Err(refused(format!(
+            "worker placement cwd is not a directory: {}",
+            placement.path.display()
+        )));
+    }
+    Ok(Some(placement))
 }
 
 /// Re-authorise a durable worker placement for this execution. The placement

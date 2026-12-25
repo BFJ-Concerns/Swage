@@ -11,13 +11,13 @@ use swage_protocol::client::question::RememberedAnswer;
 use swage_storage::model::{
     ActiveSkillRecord, AgentMessage, AppendMessage, ApprovalRequest, ApprovalState, Attachment,
     AttachmentScopeKind, AttachmentStatus, BackgroundJob, ChannelLink, DeviceRegistration,
-    Material, MaterialStatus, Message, NewAgentMessage, NewApprovalRequest, NewAttachment,
-    NewAuditEvent, NewBackgroundJob, NewChannelLink, NewDeviceRegistration, NewMaterial,
-    NewMessage, NewPluginRevision, NewSchedule, NewScheduleRun, NewSession, NewThread, NewToolCall,
-    NewTopic, NewTurn, NewWorkspaceAttachment, PluginEnablementRecord, PluginRevisionRecord,
-    PluginSettingsRecord, Schedule, ScheduleRun, ScheduleRunState, ScheduleRunUpdate,
-    ScheduleStatus, Session, SurfaceAnnotation, Thread, ThreadState, ToolCallRecord, Topic,
-    TopicSlug, Turn, TurnState, UpdateSchedule, WorkspaceAttachment,
+    Material, MaterialStatus, MaterialTitle, Message, NewAgentMessage, NewApprovalRequest,
+    NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelLink, NewDeviceRegistration,
+    NewMaterial, NewMessage, NewPluginRevision, NewSchedule, NewScheduleRun, NewSession, NewThread,
+    NewToolCall, NewTopic, NewTurn, NewWorkspaceAttachment, PluginEnablementRecord,
+    PluginRevisionRecord, PluginSettingsRecord, Schedule, ScheduleRun, ScheduleRunState,
+    ScheduleRunUpdate, ScheduleStatus, Session, SurfaceAnnotation, Thread, ThreadState,
+    ToolCallRecord, Topic, TopicSlug, Turn, TurnState, UpdateSchedule, WorkspaceAttachment,
 };
 use swage_storage::store::{
     ApprovalStore, AttachmentStore, BackgroundJobStore, ChannelLinkStore, ContextSnapshotStore,
@@ -641,6 +641,8 @@ pub(crate) struct InMemoryDb {
     history_compacted: HashSet<Uuid>,
     pub(crate) approvals: HashMap<Uuid, ApprovalRequest>,
     pub(crate) audit_events: Vec<swage_storage::AuditEvent>,
+    /// What a list of model calls shows of each call recorded.
+    pub(crate) model_calls: Vec<swage_storage::ModelCallRecord>,
     pub(crate) skill_switches:
         std::collections::BTreeMap<String, swage_storage::model::SkillSwitchRecord>,
     pub(crate) prompt_cache_observations: Vec<swage_storage::PromptCacheObservation>,
@@ -1295,15 +1297,29 @@ impl TopicStore for MockStorage {
         }
     }
 
-    async fn delete(&self, id: Uuid) -> Result<bool, StorageError> {
-        let mut db = self.db.lock().await;
-        match db.topics.get(&id) {
-            None => Ok(false),
-            Some(p) if p.is_general => Err(StorageError::ConstraintViolation(
-                "the general scope is not a topic and cannot be deleted".into(),
+    async fn check_deletable(&self, id: Uuid) -> Result<(), StorageError> {
+        match self.db.lock().await.topics.get(&id) {
+            Some(topic) if topic.is_general => Err(StorageError::ConstraintViolation(
+                "The general scope is not a topic and cannot be deleted.".into(),
             )),
-            _ => Ok(db.topics.remove(&id).is_some()),
+            _ => Ok(()),
         }
+    }
+
+    async fn delete(&self, id: Uuid) -> Result<swage_storage::TopicDeletion, StorageError> {
+        self.check_deletable(id).await?;
+        let mut db = self.db.lock().await;
+        if db.topics.remove(&id).is_none() {
+            return Ok(swage_storage::TopicDeletion::NotFound);
+        }
+        Ok(swage_storage::TopicDeletion::Deleted {
+            sessions: db
+                .sessions
+                .values()
+                .filter(|session| session.topic_id == id)
+                .map(|session| session.id)
+                .collect(),
+        })
     }
 }
 
@@ -1524,6 +1540,42 @@ impl SessionStore for MockStorage {
             .filter(|s| s.agent_id == agent_id)
             .cloned()
             .collect())
+    }
+
+    /// Follows delegation and memory passes; this store holds no workflow
+    /// run for a worker to be reached through.
+    async fn list_sessions_set_going_by(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<Session>, StorageError> {
+        let db = self.db.lock().await;
+        let Some(asked) = db.sessions.get(&session_id) else {
+            return Ok(Vec::new());
+        };
+        let mut listed = vec![asked.clone()];
+        let mut reached = 0;
+        while reached < listed.len() {
+            let above = listed[reached].id;
+            reached += 1;
+            let mut below: Vec<Session> = db
+                .sessions
+                .values()
+                .filter(|session| match &session.origin {
+                    swage_storage::SessionOrigin::Delegation { parent_session_id } => {
+                        *parent_session_id == above
+                    }
+                    swage_storage::SessionOrigin::MemoryCuration {
+                        attended_session_id,
+                    } => *attended_session_id == Some(above),
+                    _ => false,
+                })
+                .filter(|session| listed.iter().all(|known| known.id != session.id))
+                .cloned()
+                .collect();
+            below.sort_by_key(|session| (session.created_at, session.id));
+            listed.extend(below);
+        }
+        Ok(listed)
     }
 
     async fn delete_session(&self, id: Uuid) -> Result<bool, StorageError> {
@@ -2619,6 +2671,22 @@ impl MaterialStore for MockStorage {
             .collect();
         materials.sort_by_key(|material| material.created_at);
         Ok(materials)
+    }
+
+    async fn list_attached_material_titles(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<MaterialTitle>, StorageError> {
+        Ok(self
+            .list_materials_by_session(session_id)
+            .await?
+            .into_iter()
+            .filter(|material| material.status == MaterialStatus::Active)
+            .map(|material| MaterialTitle {
+                id: material.id,
+                title: material.title,
+            })
+            .collect())
     }
 
     async fn list_materials_by_topic(&self, topic_id: Uuid) -> Result<Vec<Material>, StorageError> {
@@ -4415,8 +4483,9 @@ impl ApprovalStore for MockStorage {
         Ok(SessionQuestionResult::InTime(()))
     }
 
-    async fn create_approval(
+    async fn create_approval_as(
         &self,
+        id: Uuid,
         approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError> {
         use swage_protocol::client::question::QuestionOwner;
@@ -4436,7 +4505,7 @@ impl ApprovalStore for MockStorage {
                 .map(|thread| thread.session_id),
         };
         let approval_req = ApprovalRequest {
-            id: Uuid::new_v4(),
+            id,
             owner: approval.owner,
             session_id,
             agent_id: approval.agent_id,
@@ -4932,6 +5001,150 @@ impl swage_storage::store::AuditStore for MockStorage {
         events.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
         events.truncate(filter.limit);
         Ok(events)
+    }
+
+    async fn record_model_call(
+        &self,
+        completion: swage_storage::NewAuditEvent,
+        call: swage_storage::NewModelCall,
+        beside: Vec<swage_storage::NewAuditEvent>,
+    ) -> Result<(), StorageError> {
+        let events = std::iter::once(completion).chain(beside).collect();
+        let recorded = self.create_audit_events(events).await?;
+        let completion = &recorded[0];
+        self.db
+            .lock()
+            .await
+            .model_calls
+            .push(swage_storage::ModelCallRecord {
+                id: completion.id.clone(),
+                ended_at: completion.created_at,
+                session_id: completion.session_id,
+                call,
+            });
+        Ok(())
+    }
+
+    async fn list_model_calls(
+        &self,
+        filter: swage_storage::ModelCallFilter,
+    ) -> Result<swage_storage::ModelCallPage, StorageError> {
+        let mut calls: Vec<swage_storage::ModelCallRecord> = self
+            .db
+            .lock()
+            .await
+            .model_calls
+            .iter()
+            .filter(|call| match (&filter.sessions, call.session_id) {
+                (Some(sessions), Some(session)) => sessions.contains(&session),
+                (None, None) => true,
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        let sum = |of: fn(&swage_storage::NewModelCall) -> Option<u64>| -> u64 {
+            calls.iter().filter_map(|recorded| of(&recorded.call)).sum()
+        };
+        let totals = swage_storage::ModelCallTotals {
+            calls: calls.len() as u64,
+            input_tokens: sum(|call| call.input_tokens),
+            output_tokens: sum(|call| call.output_tokens),
+            cache_read_tokens: sum(|call| call.cache_read_tokens),
+            cache_write_tokens: sum(|call| call.cache_write_tokens),
+        };
+        calls.sort_by(|a, b| b.ended_at.cmp(&a.ended_at).then(b.id.cmp(&a.id)));
+        if let Some(before) = &filter.before {
+            calls.retain(|call| {
+                call.ended_at < before.created_at
+                    || (call.ended_at == before.created_at && call.id < before.id)
+            });
+        }
+        calls.truncate(filter.limit);
+        Ok(swage_storage::ModelCallPage { calls, totals })
+    }
+
+    async fn list_program_turn_calls(
+        &self,
+        sessions: Vec<Uuid>,
+    ) -> Result<Vec<swage_storage::ProgramTurnCalls>, StorageError> {
+        let db = self.db.lock().await;
+        let text = |event: &swage_storage::AuditEvent, key: &str| {
+            event.metadata[key].as_str().map(str::to_owned)
+        };
+        // Each turn once, under the program and provider its event names.
+        let mut ran = std::collections::BTreeMap::new();
+        for event in db.audit_events.iter().filter(|event| {
+            event.event_kind == swage_storage::INSTALLED_PROGRAM_TURN_EVENT
+                && event
+                    .session_id
+                    .is_some_and(|session| sessions.contains(&session))
+        }) {
+            ran.entry(event.entity_id.clone())
+                .or_insert((text(event, "program"), text(event, "provider_id")));
+        }
+        let mut listed: Vec<swage_storage::ProgramTurnCalls> = Vec::new();
+        let add = |total: &mut Option<u64>, more: Option<u64>| {
+            if let Some(more) = more {
+                *total = Some(total.unwrap_or(0) + more);
+            }
+        };
+        for (turn_id, (program, provider_id)) in ran {
+            let position = listed
+                .iter()
+                .position(|turns| turns.program == program && turns.provider_id == provider_id)
+                .unwrap_or_else(|| {
+                    listed.push(swage_storage::ProgramTurnCalls {
+                        program,
+                        provider_id,
+                        ..Default::default()
+                    });
+                    listed.len() - 1
+                });
+            let turns = &mut listed[position];
+            turns.turns += 1;
+            let turn_id = turn_id.parse::<Uuid>().ok();
+            // What the program reported of the turn's calls, a call it
+            // reported no usage of left out.
+            let mut input = None;
+            for reported in db
+                .prompt_cache_observations
+                .iter()
+                .filter(|reported| turn_id.is_some() && reported.turn_id == turn_id)
+                // A call the gateway made in the turn is a listed call.
+                .filter(|reported| {
+                    let call_id = reported.call_id.to_string();
+                    !db.model_calls.iter().any(|listed| listed.id == call_id)
+                })
+            {
+                let Some(read) = reported.input_tokens else {
+                    continue;
+                };
+                turns.reported_calls += 1;
+                add(&mut input, Some(u64::from(read)));
+                add(
+                    &mut turns.cache_read_tokens,
+                    reported.cache_read_tokens.map(u64::from),
+                );
+                add(
+                    &mut turns.cache_write_tokens,
+                    reported.cache_write_tokens.map(u64::from),
+                );
+            }
+            add(&mut turns.input_tokens, input);
+            // The turn's own count of what its model wrote, where its count
+            // of what the model read is that of those calls.
+            let count = |count: Option<i64>| count.and_then(|count| u64::try_from(count).ok());
+            if let Some(turn) = turn_id.and_then(|id| db.turns.get(&id))
+                && input.is_some()
+                && count(turn.input_tokens) == input
+                && let Some(output) = count(turn.output_tokens)
+            {
+                add(&mut turns.output_tokens, Some(output));
+                turns.output_turns += 1;
+            }
+        }
+        listed.sort_by(|a, b| (&a.program, &a.provider_id).cmp(&(&b.program, &b.provider_id)));
+        Ok(listed)
     }
 
     async fn record_prompt_cache_observation(

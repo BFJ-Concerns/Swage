@@ -4,10 +4,16 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use swage_core::ToolError;
+use swage_core::{PermissionDeniedReason, ToolError};
+use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::turn_graph::{StepFiller, TurnGraph};
 use swage_storage::store::{SessionStore, Storage, TopicStore};
-use swage_tool::{context::MockToolContext, session_policy::CallEffect, tool::Tool};
+use swage_tool::{
+    context::MockToolContext,
+    permission::{PermissionCheckResult, PermissionConfig},
+    session_policy::{CallEffect, SessionPolicy, TurnAttendance},
+    tool::Tool,
+};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -64,6 +70,49 @@ pub(super) async fn sqlite_state_replying(reply: Vec<swage_core::StreamChunk>) -
         None,
     );
     (state, session.id)
+}
+
+/// Whether the gateway has told its open views, since `events` was last
+/// read, to read the settings and the topics again.
+pub(super) fn told_to_read_settings_again(
+    events: &mut tokio::sync::broadcast::Receiver<swage_protocol::client::websocket::ServerEvent>,
+) -> bool {
+    std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(
+            event,
+            swage_protocol::client::websocket::ServerEvent::SettingsChanged
+        )
+    })
+}
+
+/// Whether the gateway has told its open views, since `events` was last
+/// read, that `session_id` changed.
+pub(super) fn told_the_session_changed(
+    events: &mut tokio::sync::broadcast::Receiver<swage_protocol::client::websocket::ServerEvent>,
+    session_id: Uuid,
+) -> bool {
+    std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(
+            event,
+            swage_protocol::client::websocket::ServerEvent::SessionUpdated { session_id: told }
+                if told == session_id
+        )
+    })
+}
+
+/// Whether the gateway has told its open views, since `events` was last
+/// read, that the material attached to `session_id` changed.
+pub(super) fn told_the_sessions_material_changed(
+    events: &mut tokio::sync::broadcast::Receiver<swage_protocol::client::websocket::ServerEvent>,
+    session_id: Uuid,
+) -> bool {
+    std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(
+            event,
+            swage_protocol::client::websocket::ServerEvent::SessionMaterialsChanged { session_id: told }
+                if told == session_id
+        )
+    })
 }
 
 /// A conversation started as the sidebar starts one, with its first
@@ -137,6 +186,56 @@ fn an_operation_acts_or_observes_by_its_declared_effect_and_not_its_method() {
         tool.effect(&json!({"operation": "describe_provider_capabilities", "body": {}})),
         CallEffect::Observe
     );
+}
+
+#[test]
+fn placing_wrappers_is_asked_about_and_refused_in_a_read_only_session() {
+    asked_about_and_refused_when_read_only("settings", "save_provider_wrappers");
+}
+
+/// A sandboxed session that asks holds the operation for the person, and a
+/// read-only one refuses it and still explains it.
+pub(super) fn asked_about_and_refused_when_read_only(resource: &str, operation: &str) {
+    let tool = resource_tool(resource);
+    let grants = PermissionConfig {
+        allow: vec![resource.into()],
+        ..PermissionConfig::default()
+    };
+    let check = |preset, call: Value| {
+        SessionPolicy {
+            preset,
+            sandbox_enabled: true,
+            skip_questions: false,
+            allow_unanswered_unattended: false,
+        }
+        .check_call(
+            &grants,
+            tool.as_ref(),
+            &call,
+            TurnAttendance::Attended,
+            true,
+            |_| false,
+        )
+    };
+    let call = json!({"operation": operation});
+    assert!(matches!(
+        check(PermissionPreset::Workspace, call.clone()),
+        Ok(PermissionCheckResult::RequiresApproval { .. })
+    ));
+    assert!(matches!(
+        check(PermissionPreset::ReadOnly, call),
+        Err(ToolError::PermissionDenied {
+            reason: PermissionDeniedReason::ReadOnlySession,
+            ..
+        })
+    ));
+    assert!(matches!(
+        check(
+            PermissionPreset::ReadOnly,
+            json!({"operation": operation, "explain": true}),
+        ),
+        Ok(PermissionCheckResult::Allowed)
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -471,14 +570,8 @@ async fn an_agent_changes_how_the_persons_browsers_draw_swage() {
         "what the agent did not name stays unset"
     );
     assert_eq!(changes_by(&state, "settings").await.len(), 1);
-    let announced = std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
-        matches!(
-            event,
-            swage_protocol::client::websocket::ServerEvent::SettingsChanged
-        )
-    });
     assert!(
-        announced,
+        told_to_read_settings_again(&mut events),
         "every browser is told to read the settings again"
     );
 
@@ -694,11 +787,13 @@ async fn an_address_an_agent_sets_beside_the_persons_own_is_classed_the_agents()
     );
 }
 
-/// Speech follows who chose its provider's address: a save that only
-/// changes who chose it, the person trusting an agent's address, rebuilds
-/// the voice provider as a change of address does.
+/// Speech follows who chose its provider's address. A service of the
+/// person's that an agent moves along its own server stays within reach; an
+/// address of the agent's that the person's own service has left is guarded
+/// from then on, and reached again once the person trusts it, though each
+/// save changes only who chose it.
 #[tokio::test(flavor = "multi_thread")]
-async fn speech_follows_the_person_trusting_an_agents_address() {
+async fn speech_follows_who_chose_its_providers_address() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let spoken = Arc::new(AtomicUsize::new(0));
@@ -740,32 +835,64 @@ async fn speech_follows_the_person_trusting_an_agents_address() {
             .await
     };
 
-    // An agent moves the provider within the person's host and port; no
-    // address of the person's is left there, so the agent's is guarded.
-    let moved = format!("{origin}/v2");
-    resource_tool("settings")
-        .execute(
-            json!({"operation": "change_settings", "body": {"change": {
-                "providers": {"local": {"base_url": moved}},
-            }}}),
-            &context(&state, session_id),
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let agent = |change: Value| {
+        tool.execute(
+            json!({"operation": "change_settings", "body": {"change": change}}),
+            &context,
         )
+    };
+
+    // An agent moves the person's only service at this host and port along
+    // it: the person's service is there still.
+    let moved = format!("{origin}/v2");
+    agent(json!({"providers": {"local": {"base_url": moved}}}))
         .await
         .expect("an agent moves the provider within its origin");
+    speak()
+        .await
+        .expect("speech reaches the person's service where the agent moved it");
+    assert_eq!(spoken.load(Ordering::SeqCst), 1);
+    agent(json!({"providers": {"local": {"base_url": format!("{origin}/v1")}}}))
+        .await
+        .expect("and an agent can move it again");
+
+    // The person takes the service back, an agent adds one beside it, and
+    // the person has speech use that.
+    person(json!({"providers": {"local": {"base_url": format!("{origin}/v1")}}}))
+        .await
+        .expect("the person names the address as theirs");
+    agent(json!({"providers": {"beside": {"protocol": "openai", "base_url": moved}}}))
+        .await
+        .expect("an agent adds a provider beside the person's");
+    person(json!({"voice": {"provider": "beside"}}))
+        .await
+        .expect("the person chooses it for speech");
+    speak()
+        .await
+        .expect("speech reaches the person's host and port");
+    assert_eq!(spoken.load(Ordering::SeqCst), 2);
+
+    // Once the person's own service leaves the host and port, nothing of
+    // theirs is there, and the agent's address on this machine is guarded.
+    person(json!({"providers": {"local": {"base_url": "http://127.0.0.1:65535/v1"}}}))
+        .await
+        .expect("the person moves their service away");
     let refused = speak()
         .await
         .expect_err("speech at an agent's address on this machine");
     assert!(refused.to_string().contains("set by an agent"), "{refused}");
-    assert_eq!(spoken.load(Ordering::SeqCst), 0);
+    assert_eq!(spoken.load(Ordering::SeqCst), 2);
 
     // The person trusts the address as it stands: only the record changes.
-    person(json!({"providers": {"local": {"base_url": moved}}}))
+    person(json!({"providers": {"beside": {"base_url": moved}}}))
         .await
         .expect("the person trusts the agent's address");
     speak()
         .await
         .expect("speech reaches the address the person trusted");
-    assert_eq!(spoken.load(Ordering::SeqCst), 1);
+    assert_eq!(spoken.load(Ordering::SeqCst), 3);
     server.abort();
 }
 
@@ -886,6 +1013,7 @@ async fn an_agent_reads_an_address_by_its_origin_and_a_key_by_whether_there_is_o
                 "protocol": "openai",
                 "base_url": "https://fixture-user:fixture-password@provider.example/v1?token=fixture-token",
                 "api_key_env": "SWAGE_TEST_PROVIDER_KEY",
+                "state_dir": "/fixture-home/sign-ins",
             }},
             "tools": {"search": {
                 "provider_type": "searxng",
@@ -926,6 +1054,7 @@ async fn an_agent_reads_an_address_by_its_origin_and_a_key_by_whether_there_is_o
             "fixture-token",
             "/v1",
             "SWAGE_TEST_PROVIDER_KEY",
+            "sign-ins",
             "search-password",
             "search-token",
             "/searx",
@@ -997,6 +1126,55 @@ async fn a_listing_an_agent_asks_for_is_recorded_against_its_session() {
     );
 }
 
+/// A listing the provider answers with an error was asked for, so it is told
+/// as a call that failed; one refused before it was sent, as a call that
+/// never ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_providers_own_error_is_told_as_a_call_that_ran() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let endpoint =
+        axum::Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE });
+    let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let (state, session_id, _home) = configured_state().await;
+    crate::settings::apply_settings_change(
+        &state,
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        crate::settings::ChangeMadeBy::Person,
+        json!({"providers": {"down": {"protocol": "openai", "base_url": base_url}}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
+    .await
+    .expect("the person's provider");
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let listing = |id: &str| json!({"operation": "discover_provider_models", "path": {"id": id}});
+
+    let failed = tool
+        .execute(listing("down"), &context)
+        .await
+        .expect_err("the provider answers with an error");
+    server.abort();
+    assert!(
+        matches!(failed, ToolError::ExecutionFailed { .. }),
+        "{failed:?}"
+    );
+    assert!(failed.to_string().contains("HTTP 503"), "{failed}");
+
+    let refused = tool
+        .execute(listing("nowhere"), &context)
+        .await
+        .expect_err("no such provider");
+    assert!(
+        matches!(refused, ToolError::BeforeExecution { .. }),
+        "{refused:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_settings_change_the_document_cannot_hold_is_refused_and_changes_nothing() {
     let (state, session_id, _home) = configured_state().await;
@@ -1009,6 +1187,29 @@ async fn a_settings_change_the_document_cannot_hold_is_refused_and_changes_nothi
             "archive_after_days",
         ),
         (json!({}), "names no setting"),
+        (json!({"sesions": {"archive_after_days": 30}}), "`sesions`"),
+        (
+            json!({"sessions": {"archive_after_days": 30}, "providers": {"local": {
+                "base_ur": "http://127.0.0.1:65535/v2",
+            }}}),
+            "`providers.local.base_ur`",
+        ),
+        (
+            json!({"models": {"local:fast": {"context_windows": 9000}}}),
+            "`models.local:fast.context_windows`",
+        ),
+        (
+            json!({"models": {"local:fast": {"listed": {"context_window": 9000}}}}),
+            "`models.local:fast.listed`",
+        ),
+        (json!({"restart_required": false}), "`restart_required`"),
+        (json!({"sessions": null}), "`sessions`"),
+        (json!({"providers": {"gone": null}}), "'gone'"),
+        (json!({"generation_presets": {"gone": null}}), "'gone'"),
+        (
+            json!({"default_model": "local:fast", "default_provider": "other"}),
+            "served by provider 'local'",
+        ),
     ] {
         let error = tool
             .execute(
@@ -1025,6 +1226,179 @@ async fn a_settings_change_the_document_cannot_hold_is_refused_and_changes_nothi
     }
     assert!(changes_by(&state, "settings").await.is_empty());
     assert_eq!(state.active_config().runtime.sessions.archive_after_days, 7);
+}
+
+/// What the Settings page does beside saving a choice, an agent's change
+/// does too: the default provider follows the default model, and `null`
+/// clears a setting whose absence from a save would keep it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_does_what_the_same_change_on_the_page_does() {
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let change = |change: Value| {
+        tool.execute(
+            json!({"operation": "change_settings", "body": {"change": change}}),
+            &context,
+        )
+    };
+
+    let chosen = change(json!({
+        "providers": {"second": {
+            "protocol": "openai",
+            "base_url": "http://127.0.0.1:65535/second",
+            "plaintext_credentials": "refuse",
+        }},
+        "models": {"second:deep": {
+            "provider_id": "second", "model_id": "deep-wire", "aliases": ["deep"],
+        }},
+        "default_model": "second:deep",
+        "light_model": "local:fast",
+    }))
+    .await
+    .expect("a second provider whose model is the default");
+    assert_eq!(chosen["default_model"], "second:deep");
+    assert_eq!(chosen["default_provider"], "second");
+    assert_eq!(chosen["default_model_automatic"], false);
+    assert_eq!(chosen["light_model"], "local:fast");
+    assert_eq!(
+        chosen["providers"]["second"]["plaintext_credentials"],
+        "refuse"
+    );
+
+    // An entry copied whole from the reading, its listing's reports and
+    // all, is taken where it changes nothing of them.
+    let mut row = chosen["models"]["second:deep"].clone();
+    row["context_window"] = json!(9000);
+    let cleared = change(json!({
+        "models": {"second:deep": row},
+        "light_model": null,
+        "providers": {"second": {"plaintext_credentials": null}},
+    }))
+    .await
+    .expect("settings cleared");
+    assert_eq!(cleared["models"]["second:deep"]["context_window"], 9000);
+    assert_eq!(cleared["light_model"], "");
+    assert_eq!(
+        cleared["providers"]["second"]["plaintext_credentials"],
+        "warn"
+    );
+    assert_eq!(cleared["default_provider"], "second");
+}
+
+/// A compaction threshold is in tokens or in messages, and naming the one
+/// leaves nothing of the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_threshold_moves_between_tokens_and_messages() {
+    use swage_protocol::client::settings::CompactionThresholdConfig;
+
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    for (threshold, held) in [
+        (
+            json!({"tokens": 90_000}),
+            CompactionThresholdConfig::Tokens(90_000),
+        ),
+        (
+            json!({"messages": 40}),
+            CompactionThresholdConfig::Messages(40),
+        ),
+        (
+            json!({"tokens": 50_000}),
+            CompactionThresholdConfig::Tokens(50_000),
+        ),
+    ] {
+        let answer = tool
+            .execute(
+                json!({"operation": "change_settings", "body": {"change": {
+                    "context": {"compaction_threshold": threshold},
+                }}}),
+                &context,
+            )
+            .await
+            .expect("a threshold in the other unit");
+        assert_eq!(answer["context"]["compaction_threshold"], threshold);
+        assert_eq!(
+            state.active_config().runtime.context.compaction_threshold,
+            Some(held)
+        );
+    }
+
+    let error = tool
+        .execute(
+            json!({"operation": "change_settings", "body": {"change": {
+                "context": {"compaction_threshold": {"tokens": 1, "messages": 1}},
+            }}}),
+            &context,
+        )
+        .await
+        .expect_err("a threshold in both units");
+    assert!(error.to_string().contains("does not fit"), "{error}");
+}
+
+/// Clearing what the person chose of the gateway's own host is theirs, as
+/// setting it is, and naming it as it stands changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_clear_what_the_person_lets_the_gateway_reach_on_its_host() {
+    let (state, session_id, home) = configured_state().await;
+    let program = |name: &str| {
+        let path = home.path().join(name);
+        std::fs::write(&path, "").unwrap();
+        path.display().to_string()
+    };
+    let (python, chosen_browser) = (program("python"), program("browser"));
+    crate::settings::apply_settings_change(
+        &state,
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        crate::settings::ChangeMadeBy::Person,
+        json!({"tools": {
+            "python_execute": {"runtime_path": python},
+            "browser": {"binary_path": chosen_browser, "allow_hosts": ["printer.home"]},
+        }})
+        .as_object()
+        .unwrap()
+        .clone(),
+    )
+    .await
+    .expect("the person's choices");
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let change = |change: Value| {
+        tool.execute(
+            json!({"operation": "change_settings", "body": {"change": {"tools": change}}}),
+            &context,
+        )
+    };
+    for (cleared, says) in [
+        (
+            json!({"python_execute": {"runtime_path": null}}),
+            "`tools.python_execute.runtime_path`",
+        ),
+        (
+            json!({"browser": {"binary_path": null}}),
+            "`tools.browser.binary_path`",
+        ),
+        (
+            json!({"browser": {"allow_hosts": []}}),
+            "`tools.browser.allow_hosts`",
+        ),
+        (json!({"browser": null}), "`tools.browser.allow_hosts`"),
+    ] {
+        let error = change(cleared).await.expect_err("refused");
+        assert!(error.to_string().contains(says), "{error}");
+    }
+
+    change(json!({"browser": {"binary_path": chosen_browser, "page_idle_secs": 60}}))
+        .await
+        .expect("a change that leaves them as they stand");
+    let browser = state.active_config().runtime.tools.browser;
+    assert_eq!(browser.page_idle_secs, 60);
+    assert_eq!(
+        browser.binary_path.as_deref(),
+        Some(chosen_browser.as_str())
+    );
+    assert_eq!(browser.allow_hosts, ["printer.home"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1113,13 +1487,50 @@ async fn a_skill_only_one_agent_has_can_be_switched_off() {
             .contains(&"scouting".to_owned())
     );
 
-    resource_tool("skill")
-        .execute(
-            json!({"operation": "switch_skill", "path": {"name": "scouting"}, "body": {"switched_on": false}}),
-            &context(&state, session_id),
-        )
-        .await
-        .expect("the agent's own skill is found and switched off");
+    let tool = resource_tool("skill");
+    let context = context(&state, session_id);
+    let listed = |query: Value| {
+        let (tool, context) = (&tool, &context);
+        async move {
+            let answer = tool
+                .execute(json!({"operation": "list_skills", "query": query}), context)
+                .await
+                .expect("a listing");
+            answer["skills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|skill| skill["name"] == "scouting")
+                .cloned()
+        }
+    };
+    assert!(listed(json!({})).await.is_none());
+    let own = listed(json!({"agent_id": "scout"})).await.expect("listed");
+    assert_eq!(own["level"], "agent");
+    let found = listed(json!({"every_agent": true})).await.expect("listed");
+    assert_eq!(found["agents"], json!(["scout"]));
+    assert_eq!(found["switched_on"], true);
+
+    // An agent id names a directory, and only an agent's.
+    for elsewhere in ["../../../../elsewhere", "/etc"] {
+        let error = tool
+            .execute(
+                json!({"operation": "list_skills", "query": {"agent_id": elsewhere}}),
+                &context,
+            )
+            .await
+            .expect_err("a path is no agent id");
+        assert!(error.to_string().contains("agent_id"), "{error}");
+    }
+
+    tool.execute(
+        json!({"operation": "switch_skill", "path": {"name": "scouting"}, "body": {"switched_on": false}}),
+        &context,
+    )
+    .await
+    .expect("the agent's own skill is found and switched off");
+    let found = listed(json!({"every_agent": true})).await.expect("listed");
+    assert_eq!(found["switched_on"], false);
     assert!(
         !offered_to(&state, Some("scout"))
             .await
@@ -1147,7 +1558,7 @@ async fn offered_to(state: &AppState, agent: Option<&str>) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_link_code_an_agent_issues_is_recorded_against_its_session() {
+async fn a_link_code_an_agent_issues_is_recorded_against_its_session_and_told_once() {
     let (state, session_id, _home) = sqlite_state().await;
     let tool = resource_tool("channel");
     let context = context(&state, session_id);
@@ -1163,10 +1574,16 @@ async fn a_link_code_an_agent_issues_is_recorded_against_its_session() {
         .execute(json!({"operation": "list_channel_link_codes"}), &context)
         .await
         .expect("a reading");
+    // The listing says a code is waiting and not what it is: the person's
+    // own are listed beside the agent's.
+    assert_eq!(codes[0]["integration"], "telegram", "{codes}");
+    assert_eq!(codes[0]["expires_at"], issued["expires_at"], "{codes}");
+    assert_eq!(codes[0]["topic_id"], Value::Null, "{codes}");
     assert!(
-        codes
+        !codes
             .to_string()
-            .contains(issued["link_code"].as_str().unwrap())
+            .contains(issued["link_code"].as_str().unwrap()),
+        "{codes}"
     );
 
     let recorded = changes_by(&state, "channel").await;
@@ -1179,6 +1596,40 @@ async fn a_link_code_an_agent_issues_is_recorded_against_its_session() {
             .contains(issued["link_code"].as_str().unwrap()),
         "the code itself is never in the record"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_reads_where_a_waiting_link_code_leads() {
+    let (state, session_id, _home) = sqlite_state().await;
+    let topic_id = state.topic_store.general_scope().await.unwrap().id;
+    crate::onboarding::create_channel_link_code(
+        &state,
+        serde_json::from_value(json!({
+            "integration": "telegram",
+            "topic_id": topic_id,
+            "agent_id": "gateway",
+            "home_target": {"kind": "webhook", "url": "https://hooks.example/path-token"},
+        }))
+        .unwrap(),
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+    )
+    .await
+    .expect("the person issues a code");
+
+    let codes = resource_tool("channel")
+        .execute(
+            json!({"operation": "list_channel_link_codes"}),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("a reading");
+    assert_eq!(codes[0]["topic_id"], json!(topic_id), "{codes}");
+    assert_eq!(codes[0]["agent_id"], "gateway", "{codes}");
+    assert_eq!(
+        codes[0]["home_target"]["url"], "https://hooks.example",
+        "{codes}"
+    );
+    assert!(!codes.to_string().contains("path-token"), "{codes}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

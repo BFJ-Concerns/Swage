@@ -445,6 +445,9 @@ pub struct GatewayExecutionStrategy {
     session_dispatcher: Option<Arc<ToolDispatcher>>,
     /// Where this turn places processes started on the session's behalf.
     process_placement: Option<Arc<crate::plugin::process::ProcessPlacement>>,
+    /// The sandbox the turn's commands run in, for a result to say what of
+    /// this machine it kept from the command.
+    turn_sandbox: Option<Arc<crate::turn::TurnSandbox>>,
     /// The policy the dispatcher this strategy serves decides its calls
     /// under, handed to each call's context.
     call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
@@ -477,6 +480,7 @@ impl GatewayExecutionStrategy {
             app_state,
             session_dispatcher: None,
             process_placement: None,
+            turn_sandbox: None,
             call_policy: None,
             admission: None,
             plugin_completion_config: None,
@@ -495,6 +499,11 @@ impl GatewayExecutionStrategy {
         placement: Arc<crate::plugin::process::ProcessPlacement>,
     ) -> Self {
         self.process_placement = Some(placement);
+        self
+    }
+
+    pub(crate) fn with_turn_sandbox(mut self, sandbox: Arc<crate::turn::TurnSandbox>) -> Self {
+        self.turn_sandbox = Some(sandbox);
         self
     }
 
@@ -548,7 +557,9 @@ impl GatewayExecutionStrategy {
 impl ToolExecutionStrategy for GatewayExecutionStrategy {
     /// A call that would hand a secret to a site is asked about as that,
     /// and one the secret's scope does not cover is refused with nobody
-    /// asked. A sandboxed call of a skill is asked about as the skill.
+    /// asked. So is one that would attach a folder by a path leading to
+    /// another, since the question names the path the call gives. A sandboxed
+    /// call of a skill is asked about as the skill.
     async fn review_subject(
         &self,
         tool: &dyn Tool,
@@ -557,6 +568,14 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
     ) -> Result<Option<QuestionSubject>, ToolError> {
         if let Some(secret) = self.secret_use(tool, params, ctx).await? {
             return Ok(Some(secret.subject()));
+        }
+        if let Some(message) =
+            crate::tool::resource::refusal_of_a_linked_folder(tool.name(), params)
+        {
+            return Err(ToolError::InvalidParameters {
+                name: tool.name().to_owned(),
+                message,
+            });
         }
         let Some(state) = self
             .app_state
@@ -618,9 +637,16 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError> {
         let mut gateway_ctx = self.file_access_context(ctx).await;
+        let started = chrono::Utc::now();
         let mut result = self
             .run_call(tool, tool_name, params, ctx, &mut gateway_ctx)
             .await?;
+        if let Some(sandbox) = &self.turn_sandbox
+            && self.remote_device().is_none()
+            && tool.effect(params) == swage_tool::session_policy::CallEffect::Run
+        {
+            crate::tool::sandbox_refusal::explain(params, &mut result, sandbox, started).await;
+        }
         crate::tool::result_images::save_result_images(
             &mut result,
             &gateway_ctx,

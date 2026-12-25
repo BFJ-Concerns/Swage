@@ -1895,7 +1895,9 @@ impl Agent {
         event_tx: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<OutboundMessage, AgentError> {
         // Every completion the turn makes on this task is attributed to its
-        // session and turn in the gateway's record of completions.
+        // session and turn in the gateway's record of completions, as a
+        // round of the turn: whatever else the turn asks a model for on the
+        // way names its own purpose around its call.
         let attribution = swage_provider::attribution::CompletionAttribution {
             session_id: request.execution.session_id,
             turn_id: request.existing_turn_id,
@@ -1906,9 +1908,14 @@ impl Agent {
             .unwrap_or_else(|| request.cancellation_token.clone());
         Box::pin(swage_provider::attribution::COMPLETION_ATTRIBUTION.scope(
             attribution,
-            swage_provider::withdrawal::within(
-                withdrawal,
-                self.run_turn_streaming(request, event_tx),
+            swage_provider::attribution::made_for(
+                swage_provider::attribution::MadeFor::purpose(
+                    swage_provider::attribution::ModelCallPurpose::Reply,
+                ),
+                swage_provider::withdrawal::within(
+                    withdrawal,
+                    self.run_turn_streaming(request, event_tx),
+                ),
             ),
         ))
         .await
@@ -2091,6 +2098,9 @@ impl Agent {
         let mut accumulated = String::new();
         let mut total_input_tokens: u32 = 0;
         let mut total_output_tokens: u32 = 0;
+        // Of the input, what the provider's prompt cache served and wrote,
+        // which the turn's cost prices at the cache's rates.
+        let mut cached_input = swage_protocol::client::runtime_settings::CachedInput::default();
         // Whether any provider round reported usage at all. A provider that
         // reports none leaves the turn's token columns unset rather than at
         // zero, so a reader can tell "spent nothing" from "cannot say".
@@ -2133,6 +2143,7 @@ impl Agent {
                     &accumulated,
                     &mut total_input_tokens,
                     &mut total_output_tokens,
+                    &mut cached_input,
                     &mut usage_reported,
                     true,
                     round,
@@ -2445,6 +2456,7 @@ impl Agent {
                         &prior_attempts,
                         &mut total_input_tokens,
                         &mut total_output_tokens,
+                        &mut cached_input,
                         &mut usage_reported,
                         false,
                         round + attempt as usize,
@@ -2589,6 +2601,7 @@ impl Agent {
             turn_id: turn.id,
             input_tokens: usage_reported.then_some(total_input_tokens),
             output_tokens: usage_reported.then_some(total_output_tokens),
+            cached_input,
             tool_calls_count: total_tool_calls,
             structured_output: structured_output.clone(),
         });
@@ -2616,6 +2629,7 @@ impl Agent {
         accumulated_prefix: &str,
         total_input_tokens: &mut u32,
         total_output_tokens: &mut u32,
+        cached_input: &mut swage_protocol::client::runtime_settings::CachedInput,
         usage_reported: &mut bool,
         collect_tool_calls: bool,
         round: usize,
@@ -2862,6 +2876,9 @@ impl Agent {
                             *usage_reported = true;
                             *total_input_tokens += usage.input_tokens;
                             *total_output_tokens += usage.output_tokens;
+                            cached_input.add(
+                                swage_protocol::client::runtime_settings::CachedInput::of(&usage),
+                            );
                             // Persist the first report immediately and coalesce
                             // rapid per-chunk updates from streaming-usage
                             // providers (flushing any remainder on round exit).
@@ -4928,32 +4945,43 @@ impl Agent {
 
         let offered = subject.offered_scopes(&self.question_place(execution));
 
-        // 1. Create the approval request record in storage.
-        let approval = self
-            .storage
-            .create_approval(NewApprovalRequest {
-                owner: swage_protocol::client::question::QuestionOwner::Turn(execution.turn_id),
-                agent_id: self.config.agent_id.clone(),
-                subject: subject.clone(),
-                offered,
-                tool_name,
-                tool_arguments,
-                hook_name,
-                prompt,
-                context,
-                timeout_at,
-                timeout_policy: timeout_policy.clone(),
-            })
-            .await?;
-
-        // 2. Transition turn to AwaitingApproval.
+        // 1. Register the oneshot channel and transition the turn to
+        // AwaitingApproval before the question is stored: whoever reads it
+        // may answer at once, and an answer that finds nobody waiting
+        // expires the question.
+        let approval_id = Uuid::new_v4();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<crate::approval::ApprovalDecision>();
+        let registration = self
+            .approval_registrar
+            .as_ref()
+            .map(|registrar| registrar(approval_id, tx));
         self.storage
             .update_turn_state(execution.turn_id, TurnState::AwaitingApproval)
             .await?;
 
-        // 3. Register the oneshot channel before exposing the approval. A client may
-        // reject immediately after receiving ApprovalRequired.
-        let Some(ref registrar) = self.approval_registrar else {
+        // 2. Create the approval request record in storage.
+        let approval = self
+            .storage
+            .create_approval_as(
+                approval_id,
+                NewApprovalRequest {
+                    owner: swage_protocol::client::question::QuestionOwner::Turn(execution.turn_id),
+                    agent_id: self.config.agent_id.clone(),
+                    subject: subject.clone(),
+                    offered,
+                    tool_name,
+                    tool_arguments,
+                    hook_name,
+                    prompt,
+                    context,
+                    timeout_at,
+                    timeout_policy: timeout_policy.clone(),
+                },
+            )
+            .await?;
+
+        // 3. Tell whoever registered the wait that the question is there.
+        let Some(registration) = registration else {
             // No approval channel infrastructure — treat as rejection.
             let _ = self
                 .storage
@@ -4971,11 +4999,9 @@ impl Agent {
                 feedback: "Tool requires approval but no approval channel is configured".into(),
             });
         };
+        registration.asked();
 
-        let (tx, mut rx) = tokio::sync::oneshot::channel::<crate::approval::ApprovalDecision>();
-        let _registration = registrar(approval.id, tx);
-
-        // 4. Emit ApprovalRequired only once a decision can be received.
+        // 4. Emit ApprovalRequired.
         let _ = event_tx.send(AgentEvent::ApprovalRequired {
             approval_id: approval.id,
             turn_id: execution.turn_id,
@@ -6650,6 +6676,64 @@ mod judge_seam_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn attended_missing_judge_asks_the_person() {
         attended_case(None, false, "success", true).await;
+    }
+
+    /// A question can be answered the moment it is stored, so by then its
+    /// answer has somewhere to go and its turn is waiting for one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_question_is_stored_only_once_its_answer_is_waited_for() {
+        let (mut agent, execution, storage) = unattended_fixture(None).await;
+        Arc::make_mut(&mut agent.config).approval_prompts_enabled = true;
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER question_of_a_turn_not_waiting
+                     BEFORE INSERT ON approval_requests
+                     WHEN (SELECT state FROM turns
+                           WHERE id = json_extract(NEW.owner, '$.turn_id'))
+                          IS NOT 'awaiting_approval'
+                     BEGIN SELECT RAISE(FAIL, 'the turn is not waiting yet'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        let questions = Arc::clone(&storage) as Arc<dyn Storage>;
+        agent.approval_registrar = Some(Arc::new(move |id, sender| {
+            let stored = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(questions.get_approval(id))
+            });
+            assert!(
+                stored.unwrap().is_none(),
+                "the question could be read before its answer was waited for"
+            );
+            sender
+                .send(crate::approval::ApprovalDecision {
+                    decision: crate::approval::ApprovalDecisionValue::Approved,
+                    scope: crate::approval::AnswerScope::Once,
+                    reason: None,
+                })
+                .unwrap();
+            crate::approval::ApprovalChannelRegistration::default()
+        }));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = agent
+            .dispatch_tool_call(
+                &ToolCall {
+                    call_id: "asked".into(),
+                    name: "outside_read".into(),
+                    arguments: json!({"path": OUTSIDE}),
+                },
+                &execution,
+                &[],
+                &tx,
+                &tokio_util::sync::CancellationToken::new(),
+                &mut TurnApprovalScope::default(),
+                None,
+                &swage_tool::admission::Admission::default(),
+            )
+            .await
+            .expect("dispatch settles");
+        assert_eq!(result.status, "success", "{}", result.content);
     }
 
     async fn failed_record_refuses(attended: bool) {

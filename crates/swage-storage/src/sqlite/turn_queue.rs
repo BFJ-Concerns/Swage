@@ -2332,7 +2332,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(TopicStore::delete(&storage, topic_id).await.unwrap());
+        TopicStore::delete(&storage, topic_id).await.unwrap();
 
         assert!(matches!(
             storage.queued_api_request(api.id).await.unwrap(),

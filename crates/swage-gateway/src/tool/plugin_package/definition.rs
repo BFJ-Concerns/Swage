@@ -20,7 +20,9 @@ pub(super) const DESCRIPTION: &str = "List the installed plugins, install a plug
      `install` reads the package, checks it, installs it and enables it in the same call. A \
      package whose name is already installed becomes that plugin's new revision. `enable` and \
      `disable` change one scope's answer; a topic's own answer overrides the install's for \
-     that topic. Each returns the plugin as `list` shows it, after the change.\n\n\
+     that topic. Each returns the plugin as `list` shows it, after the change. A wrapper \
+     around provider calls that a plugin offers does nothing until it is placed through \
+     `settings`.\n\n\
      `remove` takes an installed plugin out of the whole install: its tools, steps and hooks \
      stop serving everywhere, and its enablement, its secret grants and its saved settings \
      are cleared. A plugin shipped with Swage cannot be removed, only disabled.\n\n\
@@ -126,12 +128,12 @@ pub(super) fn parameters() -> Value {
             "scope": {
                 "type": "string",
                 "enum": ["topic", "install", "none"],
-                "description": "Where the change applies. topic: one topic, this conversation's unless topic_id names another. install: the whole install, every topic that has not switched the plugin off. none, for install only: install without enabling; a plugin installed for the first time is then enabled nowhere, and a new revision serves where the plugin is enabled already. Omitted: this conversation's topic, or the whole install when the conversation has no topic."
+                "description": "Where the change applies. topic: one topic, this conversation's unless topic_id names another. install: the whole install, every topic that has not switched the plugin off. none, for install only: install without enabling; a plugin installed for the first time is then enabled nowhere, and a new revision serves where the plugin is enabled already. Omitted: the topic topic_id names; without topic_id, this conversation's topic, or the whole install when the conversation has no topic."
             },
             "topic_id": {
                 "type": "string",
                 "format": "uuid",
-                "description": "With scope topic, the ID of the topic to change, from the topic list. Omitted: this conversation's topic."
+                "description": "The ID of the topic to change, from the topic list. Given without scope, it means scope topic; with scope install or none it is refused. Omitted with scope topic: this conversation's topic."
             }
         },
         "required": ["action"],

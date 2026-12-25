@@ -65,6 +65,12 @@ refused_ports: Array<number>,
  */
 reachable_sockets: Array<string>,
 /**
+ * Whether the sandbox has a `/dev` of its own, so that a terminal a
+ * command opens there is the sandbox's and none is the host's. Set by
+ * whatever builds the mounts; without it a command opens no terminal.
+ */
+own_devices: boolean,
+/**
  * Host-selected environment inherited by sandboxed commands.
  */
 environment: { [key in string]: string },

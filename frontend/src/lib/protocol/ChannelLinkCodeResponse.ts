@@ -3,4 +3,16 @@
 /**
  * A short-lived, single-use channel link code.
  */
-export type ChannelLinkCodeResponse = { integration: string, link_code: string, expires_at: string, };
+export type ChannelLinkCodeResponse = { integration: string, link_code: string, expires_at: string,
+/**
+ * The topic the chat will be linked to; absent for the general scope.
+ */
+topic_id?: string | null,
+/**
+ * The agent the chat will talk to; absent for `gateway`, the default.
+ */
+agent_id?: string | null,
+/**
+ * Where else the chat's replies will be sent; absent for the chat alone.
+ */
+home_target?: unknown, };

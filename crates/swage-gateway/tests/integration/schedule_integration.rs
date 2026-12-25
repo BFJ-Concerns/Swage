@@ -2839,6 +2839,139 @@ async fn settled_run(
     .expect("the run ends")
 }
 
+/// Answers a gate only when told to, so that a test can act while a run is
+/// still at its gate, and then lets the run through.
+struct HeldGateProvider {
+    asked: Mutex<Option<oneshot::Sender<()>>>,
+    answer: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+#[async_trait]
+impl LlmProvider for HeldGateProvider {
+    fn model_id(&self) -> &str {
+        "held-gate-mock"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        if let Some(asked) = self.asked.lock().unwrap().take() {
+            let _ = asked.send(());
+        }
+        let answer = self.answer.lock().unwrap().take();
+        if let Some(answer) = answer {
+            let _ = answer.await;
+        }
+        Ok(CompletionResponse {
+            content: r#"{"verdict": "run", "reasoning": "there is work"}"#.into(),
+            input_tokens: 1,
+            output_tokens: 1,
+            usage_reported: true,
+            finish_reason: FinishReason::Stop,
+            provider_stop_reason: None,
+            cost: None,
+            model: None,
+        })
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!("schedule tests do not use tool completion")
+    }
+
+    fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        Box::pin(futures::stream::iter(text_round("the next run's answer")))
+    }
+}
+
+/// A schedule deleted while its run is at the gate leaves the run nothing to
+/// be recorded on. The turn it opened in the conversation is ended all the
+/// same, and says why, so the conversation goes on taking messages.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_fails_before_its_turn_starts_ends_that_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (asked_tx, asked_rx) = oneshot::channel();
+    let (answer_tx, answer_rx) = oneshot::channel();
+    let state = test_state_with_config(
+        &dir.path().join("deleted-at-the-gate.db"),
+        HeldGateProvider {
+            asked: Mutex::new(Some(asked_tx)),
+            answer: Mutex::new(Some(answer_rx)),
+        },
+        config_with_gate_model(),
+    );
+    let router = build_router(state.clone());
+    let session_id = create_conversation(&router).await;
+    let hourly = || ScheduleSpec::Interval {
+        every: "every 1 hour".into(),
+    };
+    let gated = schedule::create_schedule(
+        &state,
+        CreateScheduleRequest {
+            gate: Some(GateConfig {
+                model: GATE_MODEL.into(),
+                criteria: None,
+                observations: Vec::new(),
+            }),
+            ..create_request("water the beds", hourly(), continuation(session_id))
+        },
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+
+    let firing = tokio::spawn({
+        let state = state.clone();
+        async move { schedule::trigger_schedule(&state, gated.id).await }
+    });
+    asked_rx.await.expect("the run reaches its gate");
+    assert!(schedule::delete_schedule(&state, gated.id).await.unwrap());
+    answer_tx.send(()).expect("the gate is still waiting");
+    tokio::time::timeout(std::time::Duration::from_secs(20), firing)
+        .await
+        .expect("the firing ends")
+        .unwrap()
+        .expect_err("the run has no record left to answer with");
+
+    let mut opened = Vec::new();
+    for thread in state.storage.list_by_session(session_id).await.unwrap() {
+        opened.extend(state.storage.list_turns_by_thread(thread.id).await.unwrap());
+    }
+    assert_eq!(opened.len(), 1, "the run opened its turn");
+    assert_eq!(opened[0].state, TurnState::Failed);
+    assert!(
+        opened[0]
+            .failure_message
+            .as_deref()
+            .is_some_and(|reason| reason.contains("schedule was deleted")),
+        "{:?}",
+        opened[0].failure_message
+    );
+
+    let next = schedule::create_schedule(
+        &state,
+        create_request("look again", hourly(), continuation(session_id)),
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    let run = schedule::trigger_schedule(&state, next.id)
+        .await
+        .unwrap()
+        .run;
+    assert_eq!(
+        run.state,
+        ScheduleRunState::Completed,
+        "the conversation takes the next turn"
+    );
+}
+
 /// A page that fires a schedule and goes away: the request is given up the
 /// moment the run's turn is at work, and the run still reaches its recorded
 /// end and lets the next one through.

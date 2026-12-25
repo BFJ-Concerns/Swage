@@ -6,7 +6,7 @@
   import type { ChannelLinkCodeResponse } from "../protocol/ChannelLinkCodeResponse";
   import type { ExternalChannelIntegration } from "../protocol/ExternalChannelIntegration";
   import type { Topic } from "../types";
-  import { CHANNEL_NAMES, channelName } from "../channel-names";
+  import { LINKED_BY_CODE, channelName } from "../channel-names";
 
   interface Props {
     generalName?: string;
@@ -16,7 +16,8 @@
 
   let { topicId = null, topics = [], generalName = "General" }: Props = $props();
 
-  const scopeName = $derived(topicId ? topics.find((topic) => topic.id === topicId)?.name ?? topicId : generalName);
+  const nameOf = (id: string | null | undefined) => id ? topics.find((topic) => topic.id === id)?.name ?? id : generalName;
+  const scopeName = $derived(nameOf(topicId));
 
   let channels = $state<ChannelStatusResponse[]>([]);
   let links = $state<ChannelLinkResponse[]>([]);
@@ -113,8 +114,8 @@
       <form class="issue" onsubmit={(event) => { event.preventDefault(); void issueCode(); }}>
         <label for="link-integration">Integration</label>
         <select id="link-integration" class="input" bind:value={integration} disabled={issuing}>
-          {#each Object.entries(CHANNEL_NAMES) as [value, label] (value)}
-            <option {value}>{label}</option>
+          {#each LINKED_BY_CODE as value (value)}
+            <option {value}>{channelName(value)}</option>
           {/each}
         </select>
         <button type="submit" class="btn primary reactive" disabled={issuing}>{issuing ? "Issuing…" : "Issue link code"}</button>
@@ -126,7 +127,7 @@
             <article>
               <h3>{channelName(code.integration)}</h3>
               {#if code.integration === "telegram"}
-                <p>Send this command to your Telegram bot to link your chat.</p>
+                <p>Send this command to your Telegram bot to link your chat to {nameOf(code.topic_id)}.</p>
                 <code>{`/link ${code.link_code}`}</code>
               {:else if code.integration === "dev_dm"}
                 <p>This code belongs to the development direct-message integration. Its inbound API links conversations directly; code redemption is not available.</p>

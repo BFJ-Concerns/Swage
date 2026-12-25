@@ -3,9 +3,9 @@ use swage_tool::normalisation::IgnoredArguments;
 
 pub(super) const DESCRIPTION: &str = "Read or change the security settings of the installation or a topic, and read the permission preset this session runs under. \
      Installation and topic settings determine whether \
-     commands run in the sandbox, whether sandboxed commands reach the network, which \
-     granted tools wait for the person's approval, the preset new sessions start under, \
-     and, for the installation, what is asked of a client on another machine. Each scope \
+     commands run in the sandbox, whether sandboxed commands reach the network, which local \
+     sockets they may connect to, which granted tools wait for the person's approval, the \
+     preset new sessions start under, and, for the installation, what is asked of a client on another machine. Each scope \
      holds only the settings it was given: a topic that sets nothing follows the \
      installation, and the installation follows the shipped defaults. `read` returns, for \
      one scope: as `effective`, every setting as it stands there once the scopes beneath \
@@ -14,12 +14,22 @@ pub(super) const DESCRIPTION: &str = "Read or change the security settings of th
      relaxed it; and as `available_tools`, the tool names an approval list accepts. `save` \
      changes the settings it is given for one scope: a setting left out keeps its value, \
      and a setting given as null is cleared, so that the scope beneath decides it \
-     again.\n\n\
+     again. A list given is the scope's whole list: it replaces the stored one, and a \
+     topic's stands in place of the installation's. So to add or remove an entry, read the \
+     scope first and save the list `effective` gives with that one change.\n\n\
      `effective` describes the scope and no one session: the checks its sessions run \
      under, and as `permission_preset` the preset a new session starts under. A session \
-     whose preset has since been switched asks and is confined as its own preset says.\n\n\
+     whose preset has since been switched asks and is confined as its own preset says. \
+     `effective` also holds `environment_passthrough`, the names of the gateway's environment \
+     variables that commands are given too, which is set in the installation's `config.toml` \
+     and cannot be saved here.\n\n\
      It applies when the person asks what sessions may do without asking, or asks for a \
-     check to be relaxed, tightened or restored for a topic or for the whole installation. \
+     check to be relaxed, tightened or restored for a topic or for the whole installation, \
+     which includes letting commands use a service on this machine through its local socket. \
+     Where the sandbox kept a command from a socket, `sandbox_refused` in that command's \
+     result can give the path. Add an entry to `local_sockets` or `egress_hosts` only when \
+     the person has asked for that access: each lets every sandboxed command in the scope \
+     through from then on, with nobody asked. \
      A topic's checks are read here, one topic at a time; `topic` lists the topics with \
      their ids. With `scope: session`, `read` returns this session's `permission_preset`, and \
      `save` is refused: the preset of a session already open, this one or any other, is the \
@@ -39,6 +49,8 @@ pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
         "require_approval",
         "access_gate",
         "permission_preset",
+        "local_sockets",
+        "egress_hosts",
     ],
 }];
 
@@ -98,6 +110,16 @@ pub(super) fn parameters() -> Value {
                 "type": ["string", "null"],
                 "enum": ["workspace", "read_only", "unrestricted", null],
                 "description": "For save: the preset a new session in the scope starts under. `workspace`, the shipped default, works inside the session's workspace without asking, sandboxed, and asks at its boundary; `read_only` reads without acting; `unrestricted` asks nothing and runs without the sandbox. Sessions already open keep the preset they have."
+            },
+            "local_sockets": {
+                "type": ["array", "null"],
+                "items": { "type": "string" },
+                "description": "For save: every local (Unix) socket a sandboxed command may connect to beyond those it can always reach, such as the ones it makes itself and the ones in its workspace. Each entry is the path of a socket, or of a folder to allow every socket in it, either absolute or starting with `~/`. What listens on a socket runs outside the sandbox and can act as the person, and Docker's gives a command control of the whole machine, so name the one socket that is needed in preference to its folder. An empty list allows none beyond those."
+            },
+            "egress_hosts": {
+                "type": ["array", "null"],
+                "items": { "type": "string" },
+                "description": "For save: every host a sandboxed command reaches without the connection being judged first. The list counts only while `sandbox_network` reads `proxy`, where a connection to any other host is refused unless a model judges that it may be made; under `open` commands already reach every host, and under `none` they reach none. `proxy` is set in `config.toml` and cannot be saved here. Each entry is one host name or address, or `*.` followed by a domain for that domain and every name beneath it, with no scheme, port or path."
             }
         },
         "required": ["action", "scope"],
@@ -111,7 +133,9 @@ pub(super) fn parameters() -> Value {
                     { "required": ["sandbox_network"] },
                     { "required": ["require_approval"] },
                     { "required": ["access_gate"] },
-                    { "required": ["permission_preset"] }
+                    { "required": ["permission_preset"] },
+                    { "required": ["local_sockets"] },
+                    { "required": ["egress_hosts"] }
                 ]
             }
         ]

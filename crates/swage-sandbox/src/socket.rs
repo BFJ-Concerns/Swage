@@ -31,6 +31,14 @@ fn socket_path_fits(root: &Path, prefix: &str) -> bool {
         < socket_address.sun_path.len()
 }
 
+/// The directories Swage's own sockets are made in.
+pub(crate) fn own_socket_roots() -> impl Iterator<Item = PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|directory| PathBuf::from(directory).join("swage"))
+        .into_iter()
+        .chain([fallback_socket_root()])
+}
+
 fn socket_root(prefix: &str) -> Result<PathBuf, SandboxError> {
     let root = match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(xdg_runtime_dir) => PathBuf::from(xdg_runtime_dir).join("swage"),

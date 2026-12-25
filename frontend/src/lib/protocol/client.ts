@@ -8,6 +8,7 @@ import type { AnswerWorkflowRunHoldResponse } from "./AnswerWorkflowRunHoldRespo
 import type { ApprovalDecisionRequest } from "./ApprovalDecisionRequest";
 import type { ApprovalDecisionResponse } from "./ApprovalDecisionResponse";
 import type { ApprovalListResponse } from "./ApprovalListResponse";
+import type { AttachedMaterialsResponse } from "./AttachedMaterialsResponse";
 import type { ChannelLinkCodeListResponse } from "./ChannelLinkCodeListResponse";
 import type { ChannelLinkCodeResponse } from "./ChannelLinkCodeResponse";
 import type { ChannelLinkListResponse } from "./ChannelLinkListResponse";
@@ -65,6 +66,7 @@ import type { ProposeTurnGraphRequest } from "./ProposeTurnGraphRequest";
 import type { ProviderCapabilitiesRequest } from "./ProviderCapabilitiesRequest";
 import type { ProviderCapabilitiesResponse } from "./ProviderCapabilitiesResponse";
 import type { ProviderSignInState } from "./ProviderSignInState";
+import type { ProviderWrapperSettings } from "./ProviderWrapperSettings";
 import type { RecentSessionsResponse } from "./RecentSessionsResponse";
 import type { RecoveryExportListResponse } from "./RecoveryExportListResponse";
 import type { RecoveryExportSummary } from "./RecoveryExportSummary";
@@ -77,6 +79,7 @@ import type { RestartStatusResponse } from "./RestartStatusResponse";
 import type { RotateSecretRequest } from "./RotateSecretRequest";
 import type { SavePluginSettingsSection } from "./SavePluginSettingsSection";
 import type { SaveProviderSettings } from "./SaveProviderSettings";
+import type { SaveProviderWrappersRequest } from "./SaveProviderWrappersRequest";
 import type { SaveSecuritySettingsRequest } from "./SaveSecuritySettingsRequest";
 import type { SaveSettingsRequest } from "./SaveSettingsRequest";
 import type { SaveSurfaceToLibraryRequest } from "./SaveSurfaceToLibraryRequest";
@@ -413,6 +416,11 @@ export async function listSessionMaterials(id: string): Promise<MaterialListResp
   return request<MaterialListResponse>("GET", `/api/sessions/${encodeURIComponent(id)}/materials`);
 }
 
+/** List the reference material attached to a conversation now, by title and without its text. */
+export async function listAttachedMaterials(id: string): Promise<AttachedMaterialsResponse> {
+  return request<AttachedMaterialsResponse>("GET", `/api/sessions/${encodeURIComponent(id)}/materials/attached`);
+}
+
 /** Attach text as reference material to a conversation or a topic, under a title and a relative path. */
 export async function createMaterial(body: CreateMaterialRequest): Promise<MaterialResponse> {
   return request<MaterialResponse>("POST", `/api/materials`, body);
@@ -634,12 +642,12 @@ export async function deleteSurfaceAnnotation(annotationId: string): Promise<Del
   return request<DeleteSurfaceAnnotationResponse>("DELETE", `/api/surface-annotations/${encodeURIComponent(annotationId)}`);
 }
 
-/** List governed secrets without revealing values. */
+/** List the stored secrets, each with what it is, whose, what may use it and its status, and never its value. */
 export async function listSecrets(): Promise<SecretListResponse> {
   return request<SecretListResponse>("GET", `/api/secrets`);
 }
 
-/** Create a governed secret. */
+/** Store a secret, whose value the gateway keeps or reads from its environment or a file on its host. */
 export async function createSecret(body: CreateSecretRequest): Promise<SecretResponse> {
   return request<SecretResponse>("POST", `/api/secrets`, body);
 }
@@ -649,27 +657,27 @@ export async function generateSecret(body: GenerateSecretRequest): Promise<Secre
   return request<SecretResponse>("POST", `/api/secrets/generate`, body);
 }
 
-/** Read a governed secret without revealing its value. */
+/** Read one stored secret as the listing shows it, never its value. */
 export async function getSecret(id: string): Promise<SecretResponse> {
   return request<SecretResponse>("GET", `/api/secrets/${encodeURIComponent(id)}`);
 }
 
-/** Rotate a governed secret. */
+/** Replace a stored secret's value, or where an environment or file secret is read from; whatever uses the secret reads the new value from then on. */
 export async function rotateSecret(id: string, body: RotateSecretRequest): Promise<SecretResponse> {
   return request<SecretResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/rotate`, body);
 }
 
-/** Revoke a governed secret. */
+/** Stop everything that uses a secret from reading it, until it is restored. */
 export async function revokeSecret(id: string): Promise<SecretResponse> {
   return request<SecretResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/revoke`);
 }
 
-/** Restore a revoked secret. */
+/** Let whatever uses a revoked secret read it again. */
 export async function restoreSecret(id: string): Promise<SecretResponse> {
   return request<SecretResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/restore`);
 }
 
-/** Resolve and validate a governed secret. */
+/** Report whether a secret can be read and its value suits its kind. */
 export async function validateSecret(id: string): Promise<SecretValidationResponse> {
   return request<SecretValidationResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/validate`);
 }
@@ -695,10 +703,11 @@ export async function saveSettings(body: SaveSettingsRequest): Promise<SettingsR
 }
 
 /** Read the skills a topic, or the general scope without one, resolves to, each with whether it is switched on. */
-export async function listSkills(topicId?: string | null, agentId?: string | null): Promise<SkillListResponse> {
+export async function listSkills(topicId?: string | null, agentId?: string | null, everyAgent?: boolean): Promise<SkillListResponse> {
   const query = new URLSearchParams();
   if (topicId != null) query.set("topic_id", topicId);
   if (agentId != null) query.set("agent_id", agentId);
+  if (everyAgent !== undefined) query.set("every_agent", String(everyAgent));
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<SkillListResponse>("GET", `/api/skills${suffix}`);
 }
@@ -835,6 +844,16 @@ export async function startProviderSignIn(id: string, body: StartProviderSignInR
 /** Sign out a provider. */
 export async function signOutProvider(id: string): Promise<ProviderSignInState> {
   return request<ProviderSignInState>("DELETE", `/api/settings/providers/${encodeURIComponent(id)}/sign-in`);
+}
+
+/** Read the saved wrappers around the install's provider calls, and those that can be added. */
+export async function getProviderWrappers(): Promise<ProviderWrapperSettings> {
+  return request<ProviderWrapperSettings>("GET", `/api/settings/provider-wrappers`);
+}
+
+/** Replace the wrappers around the install's provider calls, from the next start. */
+export async function saveProviderWrappers(body: SaveProviderWrappersRequest): Promise<ProviderWrapperSettings> {
+  return request<ProviderWrapperSettings>("PUT", `/api/settings/provider-wrappers`, body);
 }
 
 /** Read restart status. */

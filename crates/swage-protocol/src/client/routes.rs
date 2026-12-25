@@ -39,7 +39,9 @@ use super::{
     },
     docs::{DocumentListResponse, DocumentResponse},
     host::{HostSandboxResponse, WorkflowCapabilitiesResponse},
-    material::{CreateMaterialRequest, MaterialListResponse, MaterialResponse},
+    material::{
+        AttachedMaterialsResponse, CreateMaterialRequest, MaterialListResponse, MaterialResponse,
+    },
     memory::{
         MemoryInstructionRequest, MemoryInstructionResponse, MemoryPageListResponse,
         MemoryPageQuery, MemoryPageResponse, MemoryScopeQuery,
@@ -49,8 +51,9 @@ use super::{
     plugin::{
         InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
         PluginEnablementRequest, PluginListResponse, PluginSettingsQuery,
-        PluginSettingsSectionValues, PluginSummary, ReplyControlOffers, ReplyControlOutcome,
-        SavePluginSettingsSection, SetPluginSecretBinding,
+        PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings, ReplyControlOffers,
+        ReplyControlOutcome, SavePluginSettingsSection, SaveProviderWrappersRequest,
+        SetPluginSecretBinding,
     },
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
@@ -1148,6 +1151,23 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "list_attached_materials",
+            method: Method::Get,
+            path: "/api/sessions/{id}/materials/attached",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "List the reference material attached to a conversation now, by title and without its text.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<AttachedMaterialsResponse>(),
+            },
+        },
+        Route {
             operation_id: "create_material",
             method: Method::Post,
             path: "/api/materials",
@@ -1927,7 +1947,7 @@ pub fn routes() -> Vec<Route> {
             path: "/api/secrets",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "List governed secrets without revealing values.",
+            summary: "List the stored secrets, each with what it is, whose, what may use it and its status, and never its value.",
             request_optional: false,
             request: None,
             response: Response {
@@ -1941,7 +1961,7 @@ pub fn routes() -> Vec<Route> {
             path: "/api/secrets",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Create a governed secret.",
+            summary: "Store a secret, whose value the gateway keeps or reads from its environment or a file on its host.",
             request_optional: false,
             request: schema::<CreateSecretRequest>(),
             response: Response {
@@ -1972,7 +1992,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Read a governed secret without revealing its value.",
+            summary: "Read one stored secret as the listing shows it, never its value.",
             request_optional: false,
             request: None,
             response: Response {
@@ -1989,7 +2009,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Rotate a governed secret.",
+            summary: "Replace a stored secret's value, or where an environment or file secret is read from; whatever uses the secret reads the new value from then on.",
             request_optional: false,
             request: schema::<RotateSecretRequest>(),
             response: Response {
@@ -2006,7 +2026,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Revoke a governed secret.",
+            summary: "Stop everything that uses a secret from reading it, until it is restored.",
             request_optional: false,
             request: None,
             response: Response {
@@ -2023,7 +2043,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Restore a revoked secret.",
+            summary: "Let whatever uses a revoked secret read it again.",
             request_optional: false,
             request: None,
             response: Response {
@@ -2040,7 +2060,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Resolve and validate a governed secret.",
+            summary: "Report whether a secret can be read and its value suits its kind.",
             request_optional: false,
             request: None,
             response: Response {
@@ -2526,6 +2546,36 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<ProviderSignInState>(),
+            },
+        },
+        Route {
+            operation_id: "get_provider_wrappers",
+            method: Method::Get,
+            path: "/api/settings/provider-wrappers",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Read the saved wrappers around the install's provider calls, and those that can be added.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<ProviderWrapperSettings>(),
+            },
+        },
+        Route {
+            operation_id: "save_provider_wrappers",
+            method: Method::Put,
+            path: "/api/settings/provider-wrappers",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Replace the wrappers around the install's provider calls, from the next start.",
+            request_optional: false,
+
+            request: schema::<SaveProviderWrappersRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<ProviderWrapperSettings>(),
             },
         },
         Route {

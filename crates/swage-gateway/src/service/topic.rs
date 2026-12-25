@@ -12,7 +12,7 @@ use crate::state::AppState;
 use swage_core::GatewayError;
 use swage_storage::{
     model::{NewTopic, TopicSlug},
-    store::TopicStore,
+    store::{TopicDeletion, TopicStore},
 };
 
 pub use swage_protocol::client::topic::{
@@ -222,21 +222,38 @@ impl TopicService {
         self.topic_to_response(topic)
     }
 
-    /// Delete a topic.
+    /// Refuse a topic that cannot be deleted: the general scope, or one
+    /// holding what is never deleted. Changes nothing.
+    pub async fn check_deletable(&self, id: Uuid) -> Result<(), GatewayError> {
+        self.topic_store
+            .check_deletable(id)
+            .await
+            .map_err(refused_deletion)
+    }
+
+    /// Delete a topic, naming the sessions that went with it, or `None`
+    /// where a workflow run in it is still open and nothing was deleted.
     ///
-    /// Returns 404 if not found. Returns a conflict error if called on the
-    /// general scope. The topic directory on disk is preserved.
-    pub async fn delete_topic(&self, id: Uuid) -> Result<(), GatewayError> {
-        let found = self.topic_store.delete(id).await.map_err(|e| match e {
-            swage_core::StorageError::ConstraintViolation(msg) => GatewayError::TopicConflict(msg),
-            other => GatewayError::Storage(other),
-        })?;
-
-        if !found {
-            return Err(GatewayError::TopicNotFound { id });
+    /// Returns 404 if not found, and refuses as [`Self::check_deletable`]
+    /// does. The topic directory on disk is preserved.
+    pub async fn delete_topic(&self, id: Uuid) -> Result<Option<Vec<Uuid>>, GatewayError> {
+        match self
+            .topic_store
+            .delete(id)
+            .await
+            .map_err(refused_deletion)?
+        {
+            TopicDeletion::Deleted { sessions } => Ok(Some(sessions)),
+            TopicDeletion::WorkflowRunsOpen => Ok(None),
+            TopicDeletion::NotFound => Err(GatewayError::TopicNotFound { id }),
         }
+    }
+}
 
-        Ok(())
+fn refused_deletion(error: swage_core::StorageError) -> GatewayError {
+    match error {
+        swage_core::StorageError::ConstraintViolation(why) => GatewayError::TopicConflict(why),
+        other => GatewayError::Storage(other),
     }
 }
 
@@ -290,7 +307,17 @@ pub(crate) async fn list_topics(
     })
 }
 
-/// Create a topic, recorded as `caller`'s.
+/// Tell every open view that the topics there are, or what one of them is
+/// set up with, changed. A view that shows topics reads them again on this
+/// signal, so a change reaches it whichever client or agent made it.
+pub(crate) fn announce_topics_changed(state: &AppState) {
+    let _ = state
+        .broadcast
+        .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+}
+
+/// Create a topic, recorded as `caller`'s, and tell every open view of the
+/// topics.
 pub(crate) async fn create_topic(
     state: &AppState,
     request: CreateTopicRequest,
@@ -300,6 +327,7 @@ pub(crate) async fn create_topic(
     let topic = TopicService::for_gateway(state)
         .create_topic(request)
         .await?;
+    announce_topics_changed(state);
     record_callers_change(
         state,
         caller,
@@ -317,8 +345,9 @@ pub(crate) async fn create_topic(
     Ok(topic)
 }
 
-/// Delete a topic and every conversation in it, recorded as `caller`'s.
-/// What is running in it is stopped first ([`crate::removal`]).
+/// Delete a topic and every conversation in it, recorded as `caller`'s, and
+/// tell every open view of the topics. What is running in it is stopped
+/// first ([`crate::removal`]).
 pub(crate) async fn delete_topic(
     state: &AppState,
     id: Uuid,
@@ -326,6 +355,7 @@ pub(crate) async fn delete_topic(
 ) -> Result<(), GatewayError> {
     let topic = TopicService::for_gateway(state).get_topic(id).await?;
     crate::removal::remove_topic(state, id, caller).await?;
+    announce_topics_changed(state);
     record_callers_change(
         state,
         caller,
@@ -355,9 +385,7 @@ pub(crate) async fn update_topic(
     let topic = service.update_topic(id, request).await?;
     let current = topic_fields(&topic);
     if prior != current {
-        let _ = state
-            .broadcast
-            .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+        announce_topics_changed(state);
         let (source, session_id) = caller.audit_fields();
         record_config_change(
             state,

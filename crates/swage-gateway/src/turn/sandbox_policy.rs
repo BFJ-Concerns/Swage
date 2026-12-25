@@ -5,11 +5,13 @@
 //! turn derives it when its dispatcher is built and again at the first tool
 //! call after [`SandboxGrants::changed`] — never during a call — so at every
 //! call the turn's sandbox is the one a turn starting at that moment would be
-//! given. Where the derivation comes out different, [`TurnSandbox`] starts a
-//! sandbox under the new policy, records the change as a
-//! `sandbox_policy_changed` audit event on the turn, puts the new sandbox in
-//! the old one's place and shuts the old one down; a Python worker, started
-//! per call, takes the policy as it stands at its call.
+//! given. It derives again as well where a path the policy opens has come to
+//! lead somewhere else, which no change to the record tells of. Where the
+//! derivation comes out different, [`TurnSandbox`] starts a sandbox under the
+//! new policy, records the change as a `sandbox_policy_changed` audit event
+//! on the turn, puts the new sandbox in the old one's place and shuts the old
+//! one down; a Python worker, started per call, takes the policy as it stands
+//! at its call.
 //!
 //! Two rules make a change reach the turns that are running:
 //!
@@ -29,9 +31,9 @@
 //! fails: the call is refused, never run under a policy the record no longer
 //! gives.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
+use crate::tool::workspace::{led_elsewhere, led_elsewhere_under};
 use tokio::sync::{RwLock, RwLockReadGuard, watch};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::dispatcher::{
     PolicyRoots, SandboxBackend, apply_worker_placement_permission,
@@ -113,6 +115,15 @@ impl PolicySource {
             &self.agent_config,
             self.session_metadata.as_ref(),
         );
+        // The attachments were looked at as they were read; a placed worker's
+        // directory is the one its session recorded.
+        policy.active_workspace.take_if(|grant| {
+            let place = led_elsewhere_under(&self.state.config_root, &grant.path);
+            if let Some(place) = &place {
+                tracing::warn!(path = %grant.path.display(), place = %place.display(), "the turn's folder now leads somewhere else; it is left out of the sandbox");
+            }
+            place.is_some()
+        });
         let answers =
             crate::question::SessionAnswers::load(&self.state, self.session_id, self.topic_id)
                 .await;
@@ -128,7 +139,7 @@ impl PolicySource {
     /// What the turn's commands may reach as the record stands: the one
     /// derivation, made when the turn's dispatcher is built and again after
     /// every change.
-    async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
+    async fn derive(&self) -> Result<Derived, swage_core::SandboxError> {
         let roots = PolicyRoots::from_environment(&self.state.config_root)?;
         let placement = self.state.provider_call_placement_file.as_deref();
         let workspace_policy = self.workspace_policy().await;
@@ -146,7 +157,10 @@ impl PolicySource {
         }
         // The gateway takes a request from its own machine as the person's.
         policy.refused_ports.extend(self.state.gateway_port);
-        Ok(policy)
+        Ok(Derived {
+            places: places_told_by(&policy, &workspace_policy.read_only_limits),
+            reach: policy,
+        })
     }
 
     /// `reach` as a command is started under it: with the host's git
@@ -188,6 +202,18 @@ impl PolicySource {
     }
 }
 
+/// One derivation from the record.
+struct Derived {
+    reach: swage_sandbox::SandboxConfig,
+    places: Vec<Place>,
+}
+
+/// A path the record names, and where it led when the policy was derived.
+struct Place {
+    path: std::path::PathBuf,
+    led_to: Option<std::path::PathBuf>,
+}
+
 /// The policy a turn's commands run under at one moment. Whoever starts a
 /// command under it holds it until the command ends: the host signer it
 /// points git at stops when the policy is dropped.
@@ -225,7 +251,7 @@ impl GrantedReach for TurnSandbox {
     /// confines itself is told where that sandbox is switched off too, and
     /// without waiting for a call that is running in it.
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
-        self.source.reach().await
+        Ok(self.source.derive().await?.reach)
     }
 }
 
@@ -241,14 +267,55 @@ fn same_reach(left: &swage_sandbox::SandboxConfig, right: &swage_sandbox::Sandbo
     }
 }
 
+/// The paths whose leading somewhere else makes the policy another one: those
+/// `reach` opens, and those of the folders kept read-only wherever they lead.
+/// A folder kept read-only outside all the turn may write is in no mount of
+/// `reach`, and a link can bring it into one.
+fn places_told_by(
+    reach: &swage_sandbox::SandboxConfig,
+    read_only_limits: &[std::path::PathBuf],
+) -> Vec<Place> {
+    reach
+        .write_paths
+        .iter()
+        .chain(&reach.read_only_paths)
+        .chain(read_only_limits)
+        .map(|path| Place {
+            path: path.clone(),
+            led_to: led_elsewhere(path),
+        })
+        .collect()
+}
+
 /// The policy and the sandbox a turn's calls run in, as last derived.
 struct Live {
+    /// The paths the policy rests on, as they led when it was derived
+    /// ([`places_told_by`]).
+    places: Vec<Place>,
+    /// The sockets of hidden places the sandbox was started with
+    /// ([`swage_sandbox::reopened_sockets`]).
+    shown_sockets: Vec<swage_sandbox::ShownSocket>,
     /// The count of changes this was derived at.
     revision: u64,
     policy: Arc<TurnPolicy>,
     /// The running sandbox, or none where the build is the test harness's
     /// and tools run in the test process.
     sandbox: Option<Arc<dyn Sandbox>>,
+}
+
+impl Live {
+    /// Whether every path the policy rests on still leads where it did, and
+    /// the listed folders hold the sockets they held. Nothing tells of a
+    /// folder replaced by a link, and a process started under the policy
+    /// would be given wherever the link leads; nor of a service that starts
+    /// to listen, or starts again, in a folder a command sees nothing but
+    /// the sockets of.
+    fn is_where_it_was(&self) -> bool {
+        self.places
+            .iter()
+            .all(|place| led_elsewhere(&place.path) == place.led_to)
+            && self.shown_sockets == swage_sandbox::reopened_sockets(self.policy.sandbox())
+    }
 }
 
 /// A turn's sandbox for the whole turn: each tool call runs in the sandbox
@@ -263,7 +330,10 @@ pub(crate) struct TurnSandbox {
     runs_tools: bool,
     /// None where the sandbox is switched off: the turn has no policy.
     live: Option<RwLock<Live>>,
-    shut_down: AtomicBool,
+    /// Cancelled when the turn's sandbox shuts down, or is dropped where a
+    /// turn ended without that: what outlives the turn hears of its end here.
+    ended: CancellationToken,
+    _ended_on_drop: DropGuard,
 }
 
 impl TurnSandbox {
@@ -284,6 +354,7 @@ impl TurnSandbox {
                 })?;
         }
         let grants = source.state.sandbox_grants.clone();
+        let ended = CancellationToken::new();
         // The session's preset decides with the configuration, for every
         // build a delegated one included: unrestricted runs unsandboxed.
         let requested = super::workspace::session_policy(&source.config, &source.state.config)
@@ -297,14 +368,16 @@ impl TurnSandbox {
                 isolation: ExecutionIsolation::SandboxDisabled,
                 runs_tools: false,
                 live: None,
-                shut_down: AtomicBool::new(false),
+                _ended_on_drop: ended.clone().drop_guard(),
+                ended,
             });
         }
         // Read before the record is, so a change made while this derivation
         // reads leaves the turn behind the count and it derives again.
         let revision = grants.revision();
-        let reach = source.reach().await?;
+        let Derived { reach, places } = source.derive().await?;
         let policy = Arc::new(source.policy(reach).await?);
+        let shown_sockets = swage_sandbox::reopened_sockets(policy.sandbox());
         let build = build_turn_sandbox(
             &source.state,
             &source.config,
@@ -320,11 +393,14 @@ impl TurnSandbox {
             isolation: build.isolation,
             runs_tools: build.sandbox.is_some(),
             live: Some(RwLock::new(Live {
+                places,
+                shown_sockets,
                 revision,
                 policy,
                 sandbox: build.sandbox,
             })),
-            shut_down: AtomicBool::new(false),
+            _ended_on_drop: ended.clone().drop_guard(),
+            ended,
         })
     }
 
@@ -336,6 +412,54 @@ impl TurnSandbox {
 
     pub(super) fn backend(&self) -> SandboxBackend {
         self.backend
+    }
+
+    /// Cancelled when the turn ends.
+    pub(super) fn ended(&self) -> &CancellationToken {
+        &self.ended
+    }
+
+    /// Whether a command is kept from the local sockets the policy does not
+    /// name: by the kernel, or by the mounts of a sandbox that has them.
+    pub(crate) fn refuses_sockets(&self) -> bool {
+        self.live.is_some()
+            && (self.backend == SandboxBackend::Bubblewrap
+                || swage_sandbox::KernelRefusals::here().socket_paths)
+    }
+
+    /// The hosts the recording proxy has turned the turn's commands away
+    /// from since `since`, each with what it told the program. Where the
+    /// record cannot be read there is nothing to tell.
+    pub(crate) async fn hosts_refused_since(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<(String, String)> {
+        let (Some(_), Some(turn_id)) = (&self.egress, self.source.turn_id) else {
+            return Vec::new();
+        };
+        let recorded = self
+            .source
+            .state
+            .storage
+            .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                entity_kind: Some("turn".into()),
+                entity_id: Some(turn_id.to_string()),
+                event_kind: Some(crate::egress::CONNECTION_EVENT.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "the turn's refused connections could not be read");
+                Vec::new()
+            });
+        let mut refused: Vec<_> = recorded
+            .iter()
+            .filter(|event| event.created_at >= since)
+            .filter_map(|event| crate::egress::refused_destination(&event.metadata))
+            .collect();
+        refused.sort();
+        refused.dedup();
+        refused
     }
 
     /// Whether the turn's tool calls run in a sandbox process, and so
@@ -361,13 +485,13 @@ impl TurnSandbox {
         };
         {
             let current = live.read().await;
-            if current.revision == self.grants.revision() {
+            if current.revision == self.grants.revision() && current.is_where_it_was() {
                 return Ok(Some(current));
             }
         }
         let mut current = live.write().await;
         let revision = self.grants.revision();
-        if current.revision != revision {
+        if current.revision != revision || !current.is_where_it_was() {
             self.derive_again(&mut current, revision).await?;
         }
         Ok(Some(current.downgrade()))
@@ -381,17 +505,24 @@ impl TurnSandbox {
         current: &mut Live,
         revision: u64,
     ) -> Result<(), swage_core::SandboxError> {
-        if self.shut_down.load(Ordering::SeqCst) {
+        if self.ended.is_cancelled() {
             return Err(swage_core::SandboxError::Unavailable {
                 message: "the turn's sandbox has shut down".into(),
             });
         }
-        let reach = self.source.reach().await?;
-        if same_reach(&reach, current.policy.reach()) {
+        let Derived { reach, places } = self.source.derive().await?;
+        let same_reach = same_reach(&reach, current.policy.reach());
+        let policy = if same_reach {
+            Arc::clone(&current.policy)
+        } else {
+            Arc::new(self.source.policy(reach).await?)
+        };
+        let shown_sockets = swage_sandbox::reopened_sockets(policy.sandbox());
+        if same_reach && shown_sockets == current.shown_sockets {
+            current.places = places;
             current.revision = revision;
             return Ok(());
         }
-        let policy = Arc::new(self.source.policy(reach).await?);
         let build = build_turn_sandbox(
             &self.source.state,
             &self.source.config,
@@ -405,6 +536,8 @@ impl TurnSandbox {
                  and a turn keeps the isolation it started at",
                 self.backend, build.backend
             ))
+        } else if same_reach {
+            None
         } else {
             self.record_changed_policy(policy.reach())
                 .await
@@ -425,6 +558,8 @@ impl TurnSandbox {
             return Err(swage_core::SandboxError::Unavailable { message });
         }
         let replaced = std::mem::replace(&mut current.sandbox, build.sandbox);
+        current.places = places;
+        current.shown_sockets = shown_sockets;
         current.policy = policy;
         current.revision = revision;
         if let Some(replaced) = replaced
@@ -480,7 +615,7 @@ impl Sandbox for TurnSandbox {
         params: serde_json::Value,
         stop: Option<&swage_tool::call_stop::CallStop>,
     ) -> Result<swage_sandbox::ToolCallResult, swage_core::SandboxError> {
-        if self.shut_down.load(Ordering::SeqCst) {
+        if self.ended.is_cancelled() {
             return Err(swage_core::SandboxError::Unavailable {
                 message: "the turn's sandbox has shut down".into(),
             });
@@ -500,7 +635,7 @@ impl Sandbox for TurnSandbox {
     }
 
     async fn shutdown(&self) -> Result<(), swage_core::SandboxError> {
-        self.shut_down.store(true, Ordering::SeqCst);
+        self.ended.cancel();
         let Some(live) = &self.live else {
             return Ok(());
         };
@@ -637,13 +772,13 @@ mod tests {
         let alias = root.path().join("alias.toml");
         std::fs::hard_link(&previous, &alias).unwrap();
         source.config.permission_preset = PermissionPreset::Workspace;
-        let error = source.reach().await.expect_err("a second name");
+        let error = source.derive().await.err().expect("a second name");
         assert!(error.to_string().contains("has another name"), "{error}");
         std::fs::remove_file(alias).unwrap();
 
         for preset in [PermissionPreset::ReadOnly, PermissionPreset::Workspace] {
             source.config.permission_preset = preset;
-            let policy = source.reach().await.unwrap();
+            let policy = source.derive().await.unwrap().reach;
             assert!(policy.read_only_paths.contains(&path), "{preset:?}");
             assert_eq!(
                 policy.working_directory_is_writable(),
@@ -668,6 +803,176 @@ mod tests {
             assert_eq!(output.stdout, original.as_bytes());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
         }
+    }
+
+    /// Nothing tells of a folder replaced by a link while a turn runs, so the
+    /// next command looks: the folder's grant does not follow the link.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_replaced_by_a_link_leaves_a_running_turns_policy() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let (folder, private) = (root.join("folder"), root.join("private"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let config = sandboxed_turn_config();
+        let (state, topic_id) = sandboxed_gateway(&root, config.clone(), vec![]).await;
+        attach_working_folder(&state, topic_id, &folder, &["read", "write"]).await;
+        let source = PolicySource {
+            credentials: crate::git_credential::CredentialServer::start(
+                state.storage.clone(),
+                None,
+                None,
+                Some(state.config_root.clone()),
+            )
+            .unwrap(),
+            state,
+            config,
+            agent_config: AgentConfig::new("gateway").with_workspace(&folder, vec![folder.clone()]),
+            skill_files: Default::default(),
+            session_metadata: None,
+            topic_id: Some(topic_id),
+            active_workspace_attachment_id: None,
+            session_id: None,
+            turn_id: None,
+        };
+        let sandbox = TurnSandbox::start(source, None).await.unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().write_paths.contains(&folder));
+
+        let aside = root.join("aside");
+        std::fs::rename(&folder, &aside).unwrap();
+        std::os::unix::fs::symlink(&private, &folder).unwrap();
+        let error = sandbox.policy().await.err().expect("a refusal").to_string();
+        assert!(error.contains("no current workspace grant"), "{error}");
+
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::rename(&aside, &folder).unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().write_paths.contains(&folder));
+    }
+
+    /// A read-only folder the turn may not write near is moved into its
+    /// writable one while it runs, with a link left behind: the turn's next
+    /// command holds the folder read-only where it is now, and wherever the
+    /// link is then made to lead.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_only_folder_moved_while_a_turn_runs_stays_read_only_for_it() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let (project, reference) = (root.join("project"), root.join("reference"));
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&reference).unwrap();
+        let config = sandboxed_turn_config();
+        let (state, topic_id) = sandboxed_gateway(&root, config.clone(), vec![]).await;
+        attach_working_folder(&state, topic_id, &project, &["read", "write"]).await;
+        let attachments = WorkspaceAttachmentService::from_state(state.clone());
+        let attached = attachments
+            .attach_workspace(
+                topic_id,
+                CreateWorkspaceAttachmentRequest {
+                    path: reference.to_string_lossy().into_owned(),
+                    label: None,
+                    set_as_default: false,
+                    active_session_id: None,
+                    permissions: vec!["read".into()],
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .storage
+            .set_workspace_trust(attached.id, false)
+            .await
+            .unwrap();
+        let source = PolicySource {
+            credentials: crate::git_credential::CredentialServer::start(
+                state.storage.clone(),
+                None,
+                None,
+                Some(state.config_root.clone()),
+            )
+            .unwrap(),
+            state,
+            config,
+            agent_config: AgentConfig::new("gateway")
+                .with_workspace(&project, vec![project.clone()]),
+            skill_files: Default::default(),
+            session_metadata: None,
+            topic_id: Some(topic_id),
+            active_workspace_attachment_id: None,
+            session_id: None,
+            turn_id: None,
+        };
+        let sandbox = TurnSandbox::start(source, None).await.unwrap();
+        sandbox.policy().await.unwrap().unwrap();
+
+        let (inside, again) = (project.join("reference"), project.join("again"));
+        std::fs::rename(&reference, &inside).unwrap();
+        std::os::unix::fs::symlink(&inside, &reference).unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().write_paths.contains(&project));
+        assert!(policy.reach().read_only_paths.contains(&inside));
+
+        std::fs::rename(&inside, &again).unwrap();
+        std::fs::remove_file(&reference).unwrap();
+        std::os::unix::fs::symlink(&again, &reference).unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().read_only_paths.contains(&again));
+    }
+
+    /// A worker's worktree hangs off the data root as that is configured,
+    /// which may be a link: its commands run in it, until a link replaces the
+    /// worktree itself.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worktree_under_a_linked_data_root_is_the_workers_to_write() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let config = sandboxed_turn_config();
+        let (state, topic_id) = sandboxed_gateway(&root, config.clone(), vec![]).await;
+        let (disk, private) = (root.join("disk"), root.join("private"));
+        std::fs::rename(&state.config_root, &disk).unwrap();
+        std::os::unix::fs::symlink(&disk, &state.config_root).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let made = format!(
+            "{}/{}/worker-0",
+            crate::worktree::WORKTREES_DIR,
+            Uuid::new_v4()
+        );
+        let worktree = state.config_root.join(&made);
+        std::fs::create_dir_all(&worktree).unwrap();
+        let source = PolicySource {
+            credentials: crate::git_credential::CredentialServer::start(
+                state.storage.clone(),
+                None,
+                None,
+                Some(state.config_root.clone()),
+            )
+            .unwrap(),
+            state,
+            config,
+            agent_config: AgentConfig::new("worker")
+                .with_workspace(&worktree, vec![worktree.clone()]),
+            skill_files: Default::default(),
+            session_metadata: Some(serde_json::json!({
+                crate::turn::WORKER_PLACEMENT_CWD_METADATA_KEY: worktree,
+                crate::turn::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY: true,
+            })),
+            topic_id: Some(topic_id),
+            active_workspace_attachment_id: None,
+            session_id: None,
+            turn_id: None,
+        };
+        let sandbox = TurnSandbox::start(source, None).await.unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().write_paths.contains(&disk.join(&made)));
+
+        std::fs::remove_dir(&worktree).unwrap();
+        std::os::unix::fs::symlink(&private, &worktree).unwrap();
+        let error = sandbox.policy().await.err().expect("a refusal").to_string();
+        assert!(error.contains("no current workspace grant"), "{error}");
     }
 
     /// The two rules of this module's header, end to end. The policy's

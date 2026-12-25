@@ -347,7 +347,7 @@ async fn recovery_bundle_exports_and_imports_operator_state_into_fresh_instance(
         swage_gateway::tool::ToolDispatcher::allow_all(vec![Arc::new(DeviceIdentityTool {
             marker: "gateway-unused",
         }) as Arc<dyn Tool>]);
-    let (destination_addr, _destination_state) = start_test_server(
+    let (destination_addr, destination_state) = start_test_server(
         Some(&destination_db),
         destination_provider,
         destination_dispatcher,
@@ -361,6 +361,24 @@ async fn recovery_bundle_exports_and_imports_operator_state_into_fresh_instance(
     )
     .await;
     assert_eq!(import_status, StatusCode::ACCEPTED, "{import_body:?}");
+    let masked = destination_state
+        .storage
+        .registered_secret_values()
+        .current();
+    let imported: Vec<_> = export_body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|secret| secret["status"] == "active")
+        .filter_map(|secret| secret["managed_value"].as_str())
+        .collect();
+    assert!(!imported.is_empty());
+    for value in imported {
+        assert!(
+            masked.iter().any(|held| held == value),
+            "an imported secret is masked from the moment it is stored"
+        );
+    }
 
     let (_, secrets_body) = get_json(destination_addr, "/api/secrets").await;
     let owners: Vec<_> = secrets_body["secrets"]

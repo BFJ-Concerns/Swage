@@ -210,15 +210,23 @@ async fn completed_and_failed_journal_broadcasts_match_persisted_entries() {
     )
     .await
     .expect("start");
-    wait_for_terminal(&state, started.id).await;
-    let mut observed = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        match event {
-            ServerEvent::WorkflowEntryStarted { event }
-            | ServerEvent::WorkflowEntryCompleted { event } => observed.push(event.entry),
-            _ => {}
+    // The run's stored ending comes first, then what it announces of its
+    // closing entries, and its own ending last.
+    let observed = tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+        let mut observed = Vec::new();
+        loop {
+            match events.recv().await.expect("workflow broadcast") {
+                ServerEvent::WorkflowEntryStarted { event }
+                | ServerEvent::WorkflowEntryCompleted { event } => observed.push(event.entry),
+                ServerEvent::WorkflowRunCompleted { event } if event.run.id == started.id => {
+                    return observed;
+                }
+                _ => {}
+            }
         }
-    }
+    })
+    .await
+    .expect("the run's ending is announced");
     let log_events = observed
         .into_iter()
         .filter(|entry| entry.kind == WorkflowJournalEntryKind::Log)

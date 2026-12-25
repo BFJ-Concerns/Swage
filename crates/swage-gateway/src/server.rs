@@ -160,6 +160,11 @@ pub fn build_router(state: AppState) -> Router {
             std::sync::Arc::clone(&state.page_token),
             crate::same_origin::same_origin_middleware,
         ))
+        // Refuse what a browser asks for ahead of a click, by whichever
+        // route (crate::fetched_ahead).
+        .layer(middleware::from_fn(
+            crate::fetched_ahead::refuse_fetched_ahead,
+        ))
         // Emit a tracing span for every inbound request.
         .layer(TraceLayer::new_for_http())
         // Assign a UUID request_id to each request; the ID is inherited by all
@@ -335,6 +340,10 @@ fn api_routes() -> Router<AppState> {
             "/api/sessions/{id}/materials",
             get(handlers::materials::list_session_materials),
         )
+        .route(
+            "/api/sessions/{id}/materials/attached",
+            get(handlers::materials::list_attached_materials),
+        )
         // Topic-scoped session routes. These supplement /api/conversations
         // and allow the frontend to fetch/create sessions per topic.
         .route(
@@ -467,6 +476,10 @@ fn api_routes() -> Router<AppState> {
         .route(
             "/api/operator/audit-events",
             get(handlers::operator::operator_audit_events),
+        )
+        .route(
+            "/api/operator/model-calls",
+            get(handlers::operator::operator_model_calls),
         )
         .route(
             "/api/topics/{topic_id}/agent-definitions",
@@ -760,6 +773,11 @@ fn api_routes() -> Router<AppState> {
                 .delete(handlers::providers::provider_sign_out),
         )
         .route(
+            "/api/settings/provider-wrappers",
+            get(handlers::plugins::get_provider_wrappers)
+                .put(handlers::plugins::save_provider_wrappers),
+        )
+        .route(
             "/api/settings/restart-required",
             get(handlers::gateway::restart_status),
         )
@@ -1023,7 +1041,7 @@ mod tests {
     async fn a_gateway_bound_to_one_network_address_pairs_from_its_own_machine() {
         use std::net::SocketAddr;
 
-        let addresses: Vec<_> = crate::handlers::gateway::local_interface_addresses()
+        let addresses: Vec<_> = swage_provider::own_addresses::interface_addresses()
             .unwrap()
             .into_iter()
             .filter(|address| address.is_ipv4() && !address.is_loopback())

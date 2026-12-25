@@ -14,7 +14,7 @@
   import { channelName } from "../channel-names";
   import { messagePreview } from "../message-preview";
   import { allowLabel } from "../question-words";
-  import { conversationPath } from "../router";
+  import { conversationPath, type ModelCallsAddress } from "../router";
   import { momentWords, scriptTrouble } from "../schedule-words";
   import { relativeTime } from "../utils/relative-time";
   import type { ApprovalSummary } from "../protocol/ApprovalSummary";
@@ -25,13 +25,20 @@
   import QuestionArguments from "./QuestionArguments.svelte";
   import StatusBadge, { type Register } from "./StatusBadge.svelte";
 
-  let { onNavigate, channelFactory = openSharedWorkSurfaceChannel }: {
+  let { onNavigate, modelCalls = null, channelFactory = openSharedWorkSurfaceChannel }: {
     onNavigate?: (path: string) => void;
+    // Set when the address asks for model calls, and whose.
+    modelCalls?: ModelCallsAddress | null;
     // The page's gateway signal channel; tests supply a fake.
     channelFactory?: () => WorkSurfaceChannel;
   } = $props();
 
   let view = $state<"now" | "record">("now");
+
+  // An address that asks for model calls opens the record, where they are.
+  $effect(() => {
+    if (modelCalls) view = "record";
+  });
   let overview = $state<OperatorOverview | null>(null);
   let isLoading = $state(true);
   // Why the overview could not be read; the next read replaces it.
@@ -303,7 +310,7 @@
   </header>
 
   {#if view === "record"}
-    <ActivityRecord {onNavigate} />
+    <ActivityRecord {onNavigate} {modelCalls} />
   {:else}
     {#if actionError}
       <p class="notice error" role="alert"><span>{actionError}</span></p>

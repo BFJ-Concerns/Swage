@@ -1,7 +1,7 @@
 <script lang="ts">
   import "./settings/catalogue.css";
   import "./settings/controls.css";
-  import { listSkills } from "../api/skills";
+  import { listEverySkill } from "../api/skills";
   import { switchSkill } from "../protocol/client";
   import type { SkillItem } from "../protocol/SkillItem";
 
@@ -33,7 +33,7 @@
     selectedName = "";
     error = null;
     loading = true;
-    void listSkills(currentTopicId)
+    void listEverySkill(currentTopicId)
       .then((loaded) => {
         if (generation !== loadGeneration) return;
         skills = loaded;
@@ -64,6 +64,7 @@
   }
 
   function scopeLabel(skill: SkillItem): string {
+    if (skill.agents?.length) return `${skill.agents.length === 1 ? "Agent" : "Agents"} ${skill.agents.join(", ")}`;
     return skill.level === "topic" ? "This topic" : skill.level === "agent" ? "This agent" : "Every topic";
   }
 

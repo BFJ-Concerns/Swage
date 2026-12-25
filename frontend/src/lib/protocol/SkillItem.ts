@@ -18,4 +18,10 @@ shipped: boolean,
  * off is listed here and nowhere else: no turn is offered it, and it
  * has no slash command.
  */
-switched_on: boolean, };
+switched_on: boolean,
+/**
+ * The agents whose own directories hold the skill, where nothing
+ * else in the scope does: it is offered to them alone. Empty for any
+ * other skill.
+ */
+agents?: Array<string>, };
