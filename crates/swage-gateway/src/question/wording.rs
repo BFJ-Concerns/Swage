@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use super::keep_change::Changed;
 use crate::state::AppState;
+use crate::tool::agent_definition::changed_tools;
 
 /// How much of a name or a message a question quotes.
 const QUOTED: usize = 80;
@@ -570,7 +571,19 @@ async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> O
             )
         ),
         "update" => format!("change the agent {agent}"),
-        action => format!("{} the agent {agent}", spaced(action)),
+        action => {
+            let act = format!("{} the agent {agent}", spaced(action));
+            match changed_tools(state, session_id, arguments).await {
+                Ok(Some(tools)) => format!(
+                    "{act}, which changes the tools its conversations have\n\n{}",
+                    match tools.0 {
+                        Some(tools) => setting_lines(&settings_labels::FIELD_NAMES, &tools),
+                        None => "- Allow: every tool your settings allow".to_owned(),
+                    }
+                ),
+                _ => act,
+            }
+        }
     })
 }
 
