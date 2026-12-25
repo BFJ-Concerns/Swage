@@ -14,7 +14,7 @@
   list again when the gateway says a session changed.
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import Icon from "./Icon.svelte";
   import { listRecentSessions } from "../api/sessions";
   import { sessionOutcomeLabel } from "../session-outcome";
@@ -96,11 +96,25 @@
 
   function setFilter(topicId: string | null): void {
     topicFilter = topicId;
+    filterTopicDeleted = false;
     foregroundLoad = load();
   }
 
+  // The topic the list is filtered by can be deleted from anywhere. The
+  // filter then offers it no longer, and the list goes back to every
+  // topic's sessions rather than staying empty under a name that has gone.
+  let filterTopicDeleted = $state(false);
+  $effect(() => {
+    if (topicFilter === null || topics.some((topic) => topic.id === topicFilter)) return;
+    untrack(() => {
+      setFilter(null);
+      filterTopicDeleted = true;
+    });
+  });
+
   function toggleArchived(): void {
     showArchived = !showArchived;
+    filterTopicDeleted = false;
     foregroundLoad = load();
   }
 
@@ -237,6 +251,9 @@
   </header>
 
   <div class="index-body">
+    {#if filterTopicDeleted}
+      <p class="state" role="status">The topic this list was showing has been deleted. Sessions from every topic are shown.</p>
+    {/if}
     {#if loadState === "loading"}
       <p class="state" role="status">Loading sessions…</p>
     {:else if loadState === "error"}

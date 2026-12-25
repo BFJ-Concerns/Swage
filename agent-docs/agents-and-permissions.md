@@ -413,7 +413,9 @@ omits `effort`, the session keeps none, and each turn takes the default of
 whichever model serves it.
 
 `EffortChoices` says what a model takes: `levels`, `switch_on` for a model
-whose reasoning only switches, and `change_costs_cache`. Read it at
+whose reasoning only switches, `served_default` (the level a turn is served
+where neither its caller nor its session names one, unset where nothing says),
+and `change_costs_cache`. Read it at
 `ConversationModelCatalogue.effort_choices[<key>]` or
 `SettingsResponse.model_effort_choices[<key>]`.
 

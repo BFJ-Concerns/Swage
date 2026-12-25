@@ -1000,6 +1000,14 @@ pub struct Material {
     pub archived_at: Option<DateTime<Utc>>,
 }
 
+/// A material as a list of what is attached names it: which it is and what
+/// it is called, without its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterialTitle {
+    pub id: Uuid,
+    pub title: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewMaterial {
     pub id: Uuid,

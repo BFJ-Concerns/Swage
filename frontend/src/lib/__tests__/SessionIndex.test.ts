@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
+import { createClassComponent } from "svelte/legacy";
 
 import SessionIndex from "../components/SessionIndex.svelte";
 import * as sessionsApi from "../api/sessions";
@@ -339,6 +340,38 @@ describe("SessionIndex", () => {
     expect(sessionsApi.listRecentSessions).toHaveBeenLastCalledWith(null, false);
     expect(document.querySelectorAll(".entry")).toHaveLength(2);
     expect(topicFilter().selectedOptions[0]?.text).toBe("All topics");
+  });
+
+  it("returns to every topic's sessions, and says why, when the topic it is filtered by is deleted elsewhere", async () => {
+    const general = conversationEntry(makeSession({ id: "a", message_preview: "General conversation" }));
+    vi.mocked(sessionsApi.listRecentSessions)
+      .mockResolvedValueOnce([general])
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([general]);
+    const ops = { id: "topic-ops", name: "Ops", description: "", slug: "ops", created_at: "" };
+    const index = createClassComponent({ component: SessionIndex, target: document.body, props: { topics: [ops] } });
+    try {
+      await settle();
+      filterByTopic("topic-ops");
+      await settle();
+      expect(document.querySelectorAll(".entry")).toHaveLength(0);
+
+      // Another client deletes the topic, and the list of topics is read again.
+      index.$set({ topics: [] });
+      await settle();
+      expect(sessionsApi.listRecentSessions).toHaveBeenLastCalledWith(null, false);
+      expect(topicFilter().selectedOptions[0]?.text).toBe("All topics");
+      expect(sessionButton("General conversation")).toBeDefined();
+      expect(document.querySelector('[role="status"]')?.textContent)
+        .toBe("The topic this list was showing has been deleted. Sessions from every topic are shown.");
+
+      // The notice is about that change, and goes with the next choice.
+      filterByTopic("");
+      await settle();
+      expect(document.querySelector('[role="status"]')).toBeNull();
+    } finally {
+      index.$destroy();
+    }
   });
 
   it("distinguishes an empty topic from an empty index", async () => {

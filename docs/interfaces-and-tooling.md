@@ -531,7 +531,8 @@ recorded message has a branch action, a thread switcher shows when branches
 exist, and the composer sends on whichever thread is active. A branch can be
 abandoned — a terminal state that keeps its history and lineage but takes no
 further turns. Both branching and abandoning are recorded in the session's
-audit trail.
+audit trail, and a branch that an agent or another browser makes or abandons
+shows in a conversation already open.
 
 Two actions branch and send in one step, while no reply is streaming:
 
@@ -662,7 +663,8 @@ attachments: choose those with **Attach files** instead. It rejects the whole
 folder if more than 500 files remain, before checking their size or content.
 For an accepted folder it skips empty files, files over 1 MiB and decoded
 files containing a NUL character. The list under the message field shows the
-session's active material, and **Remove** archives one.
+session's active material, kept current when an agent or another browser
+attaches or removes some, and **Remove** archives one.
 
 Each turn's context carries the active material of its session and, inside a
 topic, of that topic: one entry per material with its title, type, size and

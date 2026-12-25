@@ -388,7 +388,10 @@ Effort can be set in three places, checked in this order:
    a change reaches the session's next turn, never one already running.
    The composer's **Effort** menu does both: before the first message it
    goes with the session's creation, afterwards each choice is applied at
-   once. **Model's default** leaves it unset. An agent granted
+   once. **Model's default** leaves it unset, and names beside it the
+   level that default comes to for the composer's chosen model, or says
+   that it is not known where neither the model's entry nor its listing
+   gives one. An agent granted
    `session_effort` can read and change its own session's effort the same
    way, and tells you first where the change costs the prompt cache. Every
    change is recorded in the audit trail with the effort before and after
