@@ -1260,6 +1260,31 @@ describe("threads and branches", () => {
     expect(api.listBranches).toHaveBeenCalledTimes(3);
   });
 
+  it("reads the branches again once a conversation is open, for one made while it was being opened", async () => {
+    vi.mocked(api.getConversation).mockResolvedValue(makeRootDetail("conv-1"));
+    // The first read is answered before the branch is made, and arrives
+    // after the gateway's signal of it.
+    let answer!: (branches: ReturnType<typeof makeBranch>[]) => void;
+    vi.mocked(api.listBranches)
+      .mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }))
+      .mockResolvedValue([makeBranch("branch-1")]);
+    const store = createConversationStore();
+    expect(store.openingConversationId).toBeNull();
+    const opened = store.selectConversation("conv-1");
+    expect(store.openingConversationId).toBe("conv-1");
+
+    const reading = store.refreshBranches!();
+    await Promise.resolve();
+    expect(api.listBranches).toHaveBeenCalledTimes(1);
+    answer([]);
+    await opened;
+    await reading;
+
+    expect(store.openingConversationId).toBeNull();
+    expect(store.branches?.map((branch) => branch.child_thread_id)).toEqual(["branch-1"]);
+    expect(api.listBranches).toHaveBeenCalledTimes(2);
+  });
+
   it("leaves another conversation's branches alone when the one they were read for has been left", async () => {
     vi.mocked(api.getConversation).mockImplementation(async (id) => makeRootDetail(id));
     vi.mocked(api.listBranches).mockResolvedValue([]);

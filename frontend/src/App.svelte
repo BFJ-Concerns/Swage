@@ -650,6 +650,7 @@
   onMount(() =>
     watchOpenConversation({
       openConversationId: () => conversationStore.activeConversation?.id ?? null,
+      openingConversationId: () => conversationStore.openingConversationId ?? null,
       holdsSocket: () => {
         const id = conversationStore.activeConversation?.id;
         return connectionStore.status === "connected" && !conversationStore.historyRecoveryIncomplete &&

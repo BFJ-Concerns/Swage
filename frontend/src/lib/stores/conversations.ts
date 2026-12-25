@@ -39,6 +39,8 @@ function conversationViewKey(id: string, threadId: string | null): string {
 export interface ConversationStore {
   readonly conversations: ConversationSummary[];
   readonly activeConversation: ConversationDetail | null;
+  /** The conversation being opened, until its first read is in view. */
+  readonly openingConversationId?: string | null;
   readonly isLoading: boolean;
   readonly historyRecoveryIncomplete?: boolean;
   loadConversations(topicId: string | null): Promise<void>;
@@ -229,6 +231,9 @@ export function createConversationStore(
   const branchesState = fromStore(branchesStore);
   // Counts each change to the list, so that a read of the branches begun
   // before one made here is known to be older than it.
+  // The conversation being opened and the end of its first read, kept or
+  // not.
+  let opening: { id: string; settled: Promise<void> } | null = null;
   let branchChanges = 0;
   branchesStore.subscribe(() => { branchChanges += 1; });
 
@@ -636,6 +641,9 @@ export function createConversationStore(
       );
     },
 
+    get openingConversationId() {
+      return opening?.id ?? null;
+    },
     get activeThreadId() {
       return activeThreadIdState.current;
     },
@@ -675,11 +683,15 @@ export function createConversationStore(
     async selectConversation(id, shouldInstall, onSelected) {
       const request = ++selectionRequest;
       isSelectingStore.set(true);
+      const read = loadConversationDetail(
+        id, () => request === selectionRequest && (shouldInstall?.() ?? true), onSelected,
+      );
+      const mine = { id, settled: read.then(() => undefined, () => undefined) };
+      opening = mine;
       try {
-        await loadConversationDetail(
-          id, () => request === selectionRequest && (shouldInstall?.() ?? true), onSelected,
-        );
+        await read;
       } finally {
+        if (opening === mine) opening = null;
         if (request === selectionRequest) isSelectingStore.set(false);
       }
     },
@@ -990,6 +1002,12 @@ export function createConversationStore(
     },
 
     async refreshBranches() {
+      // A conversation still being opened is waited for: a branch made or
+      // set aside while its first read was on its way may not be in it.
+      for (let waited: typeof opening = null; opening && opening !== waited;) {
+        waited = opening;
+        await waited.settled;
+      }
       const id = get(activeConversationStore)?.id;
       if (id === undefined) return;
       const conversation = selectionRequest;
