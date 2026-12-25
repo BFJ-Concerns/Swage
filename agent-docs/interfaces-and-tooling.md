@@ -324,6 +324,11 @@ status 0 is `wake_agent`, or `done` for `deliver_output`. Everything else is
 schedule being deleted or its session's permissions narrowing. Both of those
 fail the run.
 
+A script's two streams come back from `shell` as one text (`split_streams` in
+`tool/program_output.rs`). `stdout_lines_starting_stderr` in the result, present only
+where it is not nought, says how many lines of ordinary output begin with the
+label that marks the errors.
+
 `schedule_runs.script_json` holds a `ScriptRun`, written as the script
 starts and again as it ends; the run stays `pending` in between.
 `recover_incomplete_schedule_runs` marks one the process went down with as

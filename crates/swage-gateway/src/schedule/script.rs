@@ -241,7 +241,7 @@ fn judge(then: ScriptFollowUp, ending: Result<CommandEnding, GatewayError>) -> J
             );
         }
     };
-    let (output, errors) = split_streams(ran["output"].as_str().unwrap_or_default());
+    let (output, errors) = split_streams(&ran);
     let exit_code = ran["exit_code"]
         .as_i64()
         .and_then(|code| i32::try_from(code).ok());

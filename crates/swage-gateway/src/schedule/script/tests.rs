@@ -403,6 +403,29 @@ async fn a_stored_secret_a_script_writes_is_kept_out_of_the_record_and_what_is_s
     assert!(!fixture.sent().await[0].content.contains("swordfish-4711"));
 }
 
+/// What a whole job writes is what people are sent, so a line of it that
+/// begins as the shell labels a command's errors is a line like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_that_reads_like_an_error_label_is_sent_whole() {
+    let fixture = fixture(0, |_| {}).await;
+    let schedule = fixture
+        .schedule(
+            "echo 'stderr: 3 warnings'; echo 'all sent'; echo 'a real one' >&2",
+            ScriptFollowUp::DeliverOutput,
+        )
+        .await;
+
+    let run = fixture.run(schedule).await;
+
+    let script = run.script.expect("the run keeps its script");
+    assert_eq!(script.output, "stderr: 3 warnings\nall sent\n");
+    assert_eq!(script.errors, "a real one\n");
+    assert_eq!(
+        fixture.sent().await[0].content.trim(),
+        "stderr: 3 warnings\nall sent"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_schedule_stops_its_script() {
     let fixture = fixture(0, |_| {}).await;
