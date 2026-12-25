@@ -2070,6 +2070,42 @@ describe("SettingsPage", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"].aliases).toEqual(["Workhorse two"]);
   });
 
+  it("refuses a name held by a model whose own new name was refused, so the save still goes through", async () => {
+    const settings = configuredProvider("stored");
+    settings.models["proxy:MixedCase-Model"].aliases = ["x"];
+    settings.models["proxy:other"] = { provider_id: "proxy", model_id: "other", aliases: ["y"], generation_preset: null };
+    settings.models["proxy:third"] = { provider_id: "proxy", model_id: "third", aliases: ["z"], generation_preset: null };
+    settings.models["proxy:fourth"] = { provider_id: "proxy", model_id: "fourth", aliases: [], generation_preset: null };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+
+    // The second model is given the third's name, which is refused: it is
+    // saved still answering to y.
+    openModelSettings("proxy:other");
+    type(nameField("proxy:other"), "z");
+    flushSync();
+    expect(fieldError(nameField("proxy:other"))?.textContent).toContain("“z” is already a name of proxy:third.");
+
+    // So y is not free for the first, though no field shows it any more.
+    openModelSettings("proxy:MixedCase-Model");
+    type(nameField("proxy:MixedCase-Model"), "y");
+    flushSync();
+    expect(fieldError(nameField("proxy:MixedCase-Model"))?.textContent).toBe("“y” is already a name of proxy:other. Two models cannot share a name. This name is not saved: give the model another.");
+
+    // Another change saves, with both models as they were and no name shared.
+    openModelSettings("proxy:fourth");
+    type(nameField("proxy:fourth"), "four");
+    flushSync();
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models;
+    expect(sent["proxy:MixedCase-Model"].aliases).toEqual(["x"]);
+    expect(sent["proxy:other"].aliases).toEqual(["y"]);
+    expect(sent["proxy:third"].aliases).toEqual(["z"]);
+    expect(sent["proxy:fourth"].aliases).toEqual(["four"]);
+  });
+
   it("selects the provider a failure link names", async () => {
     const settings = configuredProvider();
     settings.providers.second = { ...settings.providers.proxy, display_name: "Second proxy" };

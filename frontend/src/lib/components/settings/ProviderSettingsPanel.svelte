@@ -7,7 +7,7 @@
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import { ApiError } from "../../api/error";
   import { installedProgram } from "../../installed-programs";
-  import { nameRefusal } from "../../model-names";
+  import { nameRefusal, refusedNames } from "../../model-names";
   import { offeredModelKeys } from "./offered-models";
   import { providerBaseUrlError } from "./provider-endpoint";
   import ProviderConfiguration from "./ProviderConfiguration.svelte";
@@ -428,12 +428,17 @@
 
   /** Why a model cannot have a name, said at the name's field; null where it can. */
   function refusedName(modelKey: string, name: string): string | null {
-    const reason = nameRefusal(settings.models, modelKey, name);
-    if (!reason) return null;
-    return savedModels[modelKey]?.aliases.includes(name)
-      ? `${reason} Give one of them another name.`
-      : `${reason} This name is not saved: give the model another.`;
+    // A name the model already had when last saved is its own to keep, and
+    // sharing it is for one of the two to mend.
+    if (savedModels[modelKey]?.aliases.includes(name)) {
+      const reason = nameRefusal(settings.models, modelKey, name);
+      return reason ? `${reason} Give one of them another name.` : null;
+    }
+    const refusal = namesNotSaved[modelKey];
+    return refusal?.name === name ? `${refusal.reason} This name is not saved: give the model another.` : null;
   }
+  // The names given on this page that a save leaves out, by model.
+  const namesNotSaved = $derived(refusedNames(settings.models, savedModels));
 
   function providerModels(providerId: string): [string, ModelSettings][] {
     if (!settings) return [];

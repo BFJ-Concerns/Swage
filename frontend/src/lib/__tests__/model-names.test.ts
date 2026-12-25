@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { modelLabels, modelNames, modelsWithRefusedNames, nameRefusal, nameWithKey, ownName, shownName } from "../model-names";
+import { modelLabels, modelNames, modelsWithRefusedNames, nameRefusal, nameWithKey, ownName, refusedNames, shownName } from "../model-names";
 
 const models = {
   "relay:vendor/big-model-20261001": { aliases: ["Big one", "big"], listed: { name: "Vendor Big Model" } },
@@ -45,5 +45,26 @@ describe("what a model is called", () => {
     expect(modelsWithRefusedNames(saved, saved)).toEqual([]);
     const edited = { ...saved, three: { aliases: ["shared"] } };
     expect(modelsWithRefusedNames(edited, saved)).toEqual(["three"]);
+  });
+
+  it("weighs a new name against what a refused model is saved with, not the name it was refused", () => {
+    const saved = { a: { aliases: ["x"] }, b: { aliases: ["y"] }, c: { aliases: ["z"] } };
+    // b was given c's name, so b is saved still answering to y: y is not
+    // free for a, though no model's field shows it.
+    const edited = { a: { aliases: ["y"] }, b: { aliases: ["z"] }, c: { aliases: ["z"] } };
+    expect(refusedNames(edited, saved)).toEqual({
+      b: { name: "z", reason: "“z” is already a name of c. Two models cannot share a name." },
+      a: { name: "y", reason: "“y” is already a name of b. Two models cannot share a name." },
+    });
+    // What a save takes shares no newly given name.
+    const taken: Record<string, { aliases: string[] }> = { ...edited, a: saved.a, b: saved.b };
+    expect(refusedNames(taken, saved)).toEqual({});
+  });
+
+  it("lets two models exchange names once both have been typed", () => {
+    const saved = { a: { aliases: ["x"] }, b: { aliases: ["y"] } };
+    // Half-way, a's new name is still b's.
+    expect(Object.keys(refusedNames({ a: { aliases: ["y"] }, b: { aliases: ["y"] } }, saved))).toEqual(["a"]);
+    expect(refusedNames({ a: { aliases: ["y"] }, b: { aliases: ["x"] } }, saved)).toEqual({});
   });
 });

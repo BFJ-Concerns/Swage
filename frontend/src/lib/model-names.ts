@@ -64,16 +64,49 @@ export function nameWithKey(key: string, names: Readonly<Record<string, string>>
   return name && name !== key ? `${name} (${key})` : key;
 }
 
+/** A name a model was given that it cannot have, and why. */
+export interface RefusedName {
+  name: string;
+  reason: string;
+}
+
 /**
- * The models, by key, given a name another model has since `saved`: the
- * names a save would be refused for. A shared name a model already had when
- * last saved is left to its owner to mend and is not counted.
+ * The models, by key, given a name since `saved` that another model has,
+ * each with that name and why it is refused. A model so refused is saved
+ * with the names it had at `saved`, so every other model's new names are
+ * weighed against those and not against the names it was refused: a name
+ * that is free only because its holder was typed over is refused too. What
+ * is left, the models as edited with each refused one's names as they were
+ * saved, is a catalogue in which no newly given name is shared. A shared
+ * name a model already had when last saved is left to its owner to mend and
+ * is not counted.
  */
+export function refusedNames(models: Readonly<Record<string, NamedModel>>, saved: Readonly<Record<string, NamedModel>>): Record<string, RefusedName> {
+  const refused: Record<string, RefusedName> = {};
+  // The models as a save would take them, which each refusal changes.
+  const taken: Record<string, NamedModel> = { ...models };
+  for (let found = true; found;) {
+    found = false;
+    for (const [key, model] of Object.entries(models)) {
+      if (key in refused) continue;
+      // Most models have no name of their own, so only those that do are weighed.
+      for (const name of model.aliases ?? []) {
+        if (saved[key]?.aliases?.includes(name)) continue;
+        const reason = nameRefusal(taken, key, name);
+        if (!reason) continue;
+        refused[key] = { name, reason };
+        taken[key] = { ...model, aliases: saved[key]?.aliases ?? [] };
+        found = true;
+        break;
+      }
+    }
+  }
+  return refused;
+}
+
+/** The models, by key, that a save takes with the names they had at `saved` ([`refusedNames`]). */
 export function modelsWithRefusedNames(models: Readonly<Record<string, NamedModel>>, saved: Readonly<Record<string, NamedModel>>): string[] {
-  // Most models have no name of their own, so only those that do are weighed.
-  return Object.entries(models)
-    .filter(([key, model]) => model.aliases?.some((name) => !saved[key]?.aliases?.includes(name) && nameRefusal(models, key, name)))
-    .map(([key]) => key);
+  return Object.keys(refusedNames(models, saved));
 }
 
 /**
