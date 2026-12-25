@@ -205,6 +205,7 @@ pub fn accept_input(
                     priority: element.priority,
                     content: held.content(),
                     renders_session_values: held.renders_session_values(),
+                    filled: held.filled_content(),
                     token_count: held.token_count(tokeniser),
                     source: held.source(),
                     preview: held.report_preview(),
@@ -232,6 +233,7 @@ pub fn accept_input(
                     token_count: tokeniser.count_messages(&content),
                     content,
                     renders_session_values: false,
+                    filled: None,
                     // A preview is derived from how a source opens
                     // (`safe_metadata_preview`), so the step leads it: what
                     // the element came from is never previewed as what it
@@ -270,6 +272,7 @@ struct AcceptedElement {
     priority: i32,
     content: Vec<ChatMessage>,
     renders_session_values: bool,
+    filled: Option<Vec<ChatMessage>>,
     /// Counted when the step returned: by the element itself where it
     /// returned as given, so its own accounting stands.
     token_count: usize,
@@ -292,6 +295,10 @@ impl ContextElement for AcceptedElement {
 
     fn renders_session_values(&self) -> bool {
         self.renders_session_values
+    }
+
+    fn filled_content(&self) -> Option<Vec<ChatMessage>> {
+        self.filled.clone()
     }
 
     fn token_count(&self, _tokeniser: &dyn Tokeniser) -> usize {

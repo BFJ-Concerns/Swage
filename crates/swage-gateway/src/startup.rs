@@ -5232,6 +5232,42 @@ mod tests {
         }
     }
 
+    /// What a tool declares to be about other tools is in its description, and
+    /// the tools it is about are this gateway's, so a sentence reworded or a
+    /// tool renamed fails here rather than being sent to a session it is no
+    /// use to.
+    #[tokio::test]
+    async fn what_a_description_says_of_other_tools_is_found_in_it() {
+        let storage =
+            Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+        let dispatcher = build_tool_dispatcher(
+            &swage_config::ResolvedConfig::default(),
+            storage as Arc<dyn swage_storage::store::Storage>,
+        );
+        let registry = dispatcher.registry();
+
+        let mut declared = 0;
+        for name in registry.list() {
+            let tool = registry.get(name).unwrap();
+            for stretch in tool.about_other_tools() {
+                declared += 1;
+                assert!(
+                    tool.description().contains(stretch.text),
+                    "`{name}` does not say {:?}",
+                    stretch.text
+                );
+                for other in stretch.tools {
+                    assert!(stretch.text.contains(&format!("`{other}`")));
+                    assert!(
+                        registry.get(other).is_some() || registry.is_protected(other),
+                        "`{name}` names `{other}`, which is no tool of this gateway"
+                    );
+                }
+            }
+        }
+        assert!(declared > 0);
+    }
+
     /// The registered-secrets section names, from the tools' own
     /// declarations, each gateway tool whose parameters resolve a
     /// `secret://` reference — so the text never names a tool or parameter

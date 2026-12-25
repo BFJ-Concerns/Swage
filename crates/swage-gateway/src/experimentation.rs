@@ -41,6 +41,14 @@ pub const LOCATION_TASK_PROMPT: &str = "task.prompt";
 /// (`crate::material::MaterialQuoting::AUTHORED`) are the first variant.
 pub const LOCATION_MATERIAL_QUOTING: &str = "context.material_quoting";
 
+/// Whether a conversation keeps what its requests opened with
+/// (`crate::turn::opening`). The first variant keeps it as it was first sent
+/// and tells the model of a change after the conversation so far; the other
+/// builds it again for each turn, with the change in its place, and so has
+/// the provider read the whole conversation again. It is served only once the
+/// location is configured ([`only_once_configured`]).
+pub const LOCATION_CONTEXT_OPENING: &str = "context.opening";
+
 /// The closing-account request: the text that asks the model for a final
 /// account when its last round after tool rounds returns none. The authored
 /// default (`swage_agent::closing_account::CLOSING_ACCOUNT_REQUEST`) is the
@@ -160,6 +168,21 @@ pub async fn select_session_value<T: Clone>(
     )
     .await?;
     Ok(value_of(variants, &decision.variant))
+}
+
+/// The variants drawn from at a location whose alternatives would do a person
+/// harm by turning up unasked: the first alone until the configuration has
+/// an entry for the location.
+pub fn only_once_configured<'a, T>(
+    config: &ExperimentationConfig,
+    location_id: &str,
+    variants: &'a [T],
+) -> &'a [T] {
+    if config.locations.contains_key(location_id) {
+        variants
+    } else {
+        &variants[..1]
+    }
 }
 
 fn value_of<T: Clone>(variants: &[(&str, T)], name: &str) -> T {

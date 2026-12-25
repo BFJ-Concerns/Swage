@@ -56,6 +56,7 @@ pub(super) const CONVERSATION_TURN: ResourceRoutes = ResourceRoutes {
         it started, or one started by the same work. A conversation you opened with \
         `conversation` is reached like any other. Talk in this conversation by replying. \
         Every message sent and control run here is recorded as yours, not as the person's.",
+    about_other_tools: &[],
     operations: &[
         "submit_turn",
         "get_turn",

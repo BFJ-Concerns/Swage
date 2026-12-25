@@ -14,6 +14,7 @@ pub mod js_assembly;
 pub mod materials;
 pub mod memory;
 pub mod named_element;
+pub mod opening;
 pub mod orientation;
 pub mod prompts;
 pub mod report;

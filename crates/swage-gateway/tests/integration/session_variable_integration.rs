@@ -509,6 +509,15 @@ async fn live_listener_turns_set_and_update_the_values_used_by_composition() {
             second_turn_context.contains("Reloaded current work: inspect storage"),
             "the second foreground turn must re-read the rewritten named briefing: {second_turn_context}"
         );
+        assert!(
+            requests[2]
+                .messages
+                .last()
+                .unwrap()
+                .text_content()
+                .contains("Reloaded current work: inspect storage"),
+            "what the briefing now says is told after the conversation so far: {second_turn_context}"
+        );
         for context in [&first_context, &second_turn_context] {
             assert!(
                 context.contains("## Working norms"),
@@ -542,20 +551,15 @@ async fn live_listener_turns_set_and_update_the_values_used_by_composition() {
             .expect("current-work token count") as usize
     };
     let tokeniser = TiktokenTokeniser::new("tool-caller");
-    let expected_briefing_tokens = [
-        tokeniser.count_messages(&[ChatMessage::new(Role::System, "Current work: ⟦unset:task⟧")]),
-        tokeniser.count_messages(&[ChatMessage::new(
-            Role::System,
-            "Reloaded current work: inspect storage",
-        )]),
-    ];
+    let first_sent =
+        tokeniser.count_messages(&[ChatMessage::new(Role::System, "Current work: ⟦unset:task⟧")]);
     assert_eq!(
         [
             briefing_token_count(&context_reports[0]),
             briefing_token_count(&context_reports[1]),
         ],
-        expected_briefing_tokens,
-        "each foreground report must recount the rendered briefing message, not retain an ambient total"
+        [first_sent, first_sent],
+        "each foreground report must count the briefing as the conversation opens with it"
     );
     let audit = storage
         .list_audit_events_by_session(session_id)

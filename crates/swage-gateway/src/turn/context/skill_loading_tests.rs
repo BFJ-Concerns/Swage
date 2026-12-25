@@ -211,7 +211,7 @@ async fn process_turn_loads_agent_skills_and_excludes_reserved_workflow_skills()
         request
             .messages
             .iter()
-            .map(ChatMessage::text_content)
+            .map(swage_core::ChatMessage::text_content)
             .collect::<Vec<_>>()
             .join("\n")
     };

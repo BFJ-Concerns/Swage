@@ -39,6 +39,7 @@ pub(super) const PENDING_QUESTION: ResourceRoutes = ResourceRoutes {
         opened. An answer you have remembered never answers your own work's later questions, whatever \
         its scope: those are still asked, and are the person's. Every answer given here is \
         recorded as yours, not as the person's.",
+    about_other_tools: &[],
     operations: &["list_pending_questions", "answer_pending_question"],
     admits: &["answer_pending_question"],
 };

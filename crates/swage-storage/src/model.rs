@@ -2272,6 +2272,22 @@ pub struct ThreadBranch {
     pub created_at: DateTime<Utc>,
 }
 
+/// What a turn's requests opened with, where the turn opened afresh, and what
+/// it told the model had changed since.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnOpeningRecord {
+    pub turn_id: Uuid,
+    /// The text ahead of the conversation and the tools sent with it, in the
+    /// gateway's own form. `None` where the turn kept an earlier one.
+    pub opening: Option<serde_json::Value>,
+    /// Why the turn opened afresh; present with `opening`.
+    pub opened_for: Option<String>,
+    /// The changes the turn told, in the gateway's own form.
+    pub changes: serde_json::Value,
+    /// The words they were told in.
+    pub told_text: Option<String>,
+}
+
 /// A skill that is currently active for a session.
 ///
 /// Skills are activated by name and persist until explicitly deactivated or

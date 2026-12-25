@@ -731,13 +731,24 @@ async fn a_run_has_a_tool_by_calling_it_and_is_offered_it_from_then_on() {
         config.runtime.tools.permissions.allow = vec!["shell".into()];
         config.runtime.tools.permissions.deny = vec!["url_*".into()];
     };
-    let Some(turn) = turn_with(PermissionPreset::TakesWhatItNeeds, None, None, narrow).await else {
+    let Some(mut turn) = turn_with(PermissionPreset::TakesWhatItNeeds, None, None, narrow).await
+    else {
         return;
     };
     assert!(!turn.dispatcher.offered_tools().contains("file_write"));
+    // As in a conversation that goes on sending the list it opened with.
+    let opened_with = turn.dispatcher.tool_definitions();
+    turn.dispatcher = turn.dispatcher.with_sent_definitions(opened_with.clone());
     let write = json!({ "path": turn.own.join("a"), "content": "a" });
     turn.call("file_write", write).await.unwrap();
     assert!(turn.dispatcher.offered_tools().contains("file_write"));
+    let listed = turn.dispatcher.tool_definitions();
+    assert_eq!(listed[..opened_with.len()], opened_with);
+    let added: Vec<_> = listed[opened_with.len()..]
+        .iter()
+        .map(|definition| &definition["name"])
+        .collect();
+    assert_eq!(added, ["file_write"]);
     // What the person ruled out is refused in the same form, and recorded.
     let fetch = json!({ "url": "https://example.org/" });
     let refusal = Turn::refusal(turn.call("url_fetch", fetch).await.unwrap_err());

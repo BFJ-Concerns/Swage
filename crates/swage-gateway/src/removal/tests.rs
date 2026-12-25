@@ -94,9 +94,23 @@ async fn open(storage: &SqliteStorage, topic_id: Uuid) -> Uuid {
     session.id
 }
 
+/// Whether what was sent since `signals` was taken has a page of schedules
+/// read them again.
+fn schedules_are_read_again(
+    signals: &mut tokio::sync::broadcast::Receiver<swage_protocol::client::websocket::ServerEvent>,
+) -> bool {
+    std::iter::from_fn(|| signals.try_recv().ok()).any(|event| {
+        matches!(
+            event,
+            swage_protocol::client::websocket::ServerEvent::SchedulesChanged
+        )
+    })
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_conversation_ends_the_turn_running_in_it() {
     let running = running_turn().await;
+    let mut signals = running.state.broadcast.subscribe();
 
     timeout(
         BOUND,
@@ -105,6 +119,10 @@ async fn deleting_a_conversation_ends_the_turn_running_in_it() {
     .await
     .expect("the deletion does not wait for the model")
     .unwrap();
+    assert!(
+        schedules_are_read_again(&mut signals),
+        "an open page of schedules may show a run that ended with it"
+    );
 
     timeout(BOUND, running.turn)
         .await

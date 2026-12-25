@@ -400,6 +400,7 @@ async fn execute_external_delegate_message(
         &mut target_agent_config,
     );
 
+    let stopped = tokio_util::sync::CancellationToken::new();
     let executor = DelegationExecutor {
         admission: Some(crate::turn::admit_delegation(state.clone())),
         execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
@@ -443,6 +444,7 @@ async fn execute_external_delegate_message(
             state.clone(),
         )),
         interruption: Some(Arc::clone(&state.turn_interruption)),
+        stopped: Some(stopped.clone()),
         // The sender is told by the completion delivered below.
         result_written: None,
         session_preset,
@@ -478,6 +480,7 @@ async fn execute_external_delegate_message(
         &state,
         cancel,
         withdrawal,
+        stopped,
         started_rx,
         None,
         Box::pin(execution),

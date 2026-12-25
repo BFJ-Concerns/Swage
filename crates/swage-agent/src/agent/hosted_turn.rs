@@ -683,6 +683,7 @@ mod tests {
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
+            standing_changes: None,
             failure_explanation: None,
         };
         let (event_tx, events) = mpsc::unbounded_channel();

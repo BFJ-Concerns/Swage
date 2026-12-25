@@ -1510,6 +1510,10 @@ mod tests {
         ) -> Result<AssemblyOutput, String> {
             Ok(self(elements))
         }
+
+        fn carries_every_element(&self) -> bool {
+            true
+        }
     }
 
     /// A snapshot store holding one report, as a turn's earlier report would

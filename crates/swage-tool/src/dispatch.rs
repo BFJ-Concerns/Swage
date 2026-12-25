@@ -138,6 +138,12 @@ pub trait ToolExecutionStrategy: Send + Sync {
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError>;
 
+    /// Take note that the conversation the turn's model reads, results of
+    /// earlier calls included, has been cut or summarised to `messages`.
+    fn conversation_compacted(&self, messages: &[swage_core::ChatMessage]) {
+        let _ = messages;
+    }
+
     /// Take in the images the call hook's after-dispatch step added to a
     /// result (`crate::result_images`), with the same file access as the call.
     /// A step supplies a fresh ID so its copy remains available to its record.
@@ -222,6 +228,9 @@ pub struct ToolDispatcher {
     /// The session's preset as this turn applies it. Without one, the grants
     /// and their approval entries alone decide.
     call_policy: Option<TurnCallPolicy>,
+    /// The definitions a request carries where they are not the offered
+    /// tools' own: see [`ToolDispatcher::with_sent_definitions`].
+    sent_definitions: Option<Vec<Value>>,
 }
 
 /// The review a call of `tool` with `params` meets at dispatch: the session
@@ -324,6 +333,7 @@ impl ToolDispatcher {
             call_hook: None,
             advertisement_filter: None,
             call_policy: None,
+            sent_definitions: None,
         }
     }
 
@@ -356,6 +366,7 @@ impl ToolDispatcher {
             call_hook: None,
             advertisement_filter: None,
             call_policy: None,
+            sent_definitions: None,
         }
     }
 
@@ -543,6 +554,14 @@ impl ToolDispatcher {
         self
     }
 
+    /// Tell the tools that the conversation the turn's model reads has been
+    /// cut or summarised to `messages`, before the model can call one again.
+    pub fn conversation_compacted(&self, messages: &[swage_core::ChatMessage]) {
+        if let Some(strategy) = &self.execution_strategy {
+            strategy.conversation_compacted(messages);
+        }
+    }
+
     /// Set a custom execution strategy for step 5 of the pipeline.
     ///
     /// When set, `dispatch()` delegates to `strategy.execute()` instead of
@@ -561,6 +580,15 @@ impl ToolDispatcher {
     /// `true` here; approval is an allowed-but-paused state, not a denial.
     pub fn with_advertisement_filter(mut self, filter: Arc<ToolAdvertisementFilter>) -> Self {
         self.advertisement_filter = Some(filter);
+        self
+    }
+
+    /// Send `definitions` with each request in place of the offered tools'
+    /// own, so that a conversation goes on sending the list it was first
+    /// sent when a tool in it is withdrawn. What may be called is untouched:
+    /// a call to a tool that is listed and not offered is refused.
+    pub fn with_sent_definitions(mut self, definitions: Vec<Value>) -> Self {
+        self.sent_definitions = Some(definitions);
         self
     }
 
@@ -607,14 +635,42 @@ impl ToolDispatcher {
     /// only when a direct, wildcard, or bundle-expanded allow entry grants it;
     /// execution then pauses for human approval before the tool runs.
     pub fn tool_definitions(&self) -> Vec<serde_json::Value> {
-        self.registry
+        let Some(sent) = &self.sent_definitions else {
+            return self.definitions_beside(|_| false);
+        };
+        let is_sent = |name: &str| sent.iter().any(|definition| definition["name"] == name);
+        // What the turn has taken since is not in the list it opened with.
+        let taken = self
+            .definitions_beside(is_sent)
+            .into_iter()
+            .filter(|definition| !definition["name"].as_str().is_some_and(is_sent));
+        sent.iter().cloned().chain(taken).collect()
+    }
+
+    /// The offered tools' definitions for a request that also lists the tools
+    /// `also_listed` names, offered or not: what a definition says of other
+    /// tools goes by which of them are listed with it.
+    pub fn definitions_beside(&self, also_listed: impl Fn(&str) -> bool) -> Vec<serde_json::Value> {
+        let offered: Vec<_> = self
+            .registry
             .list()
             .into_iter()
             .filter_map(|name| self.offered_tool(name))
+            .collect();
+        let listed =
+            |name: &str| also_listed(name) || offered.iter().any(|tool| tool.name() == name);
+        offered
+            .iter()
             .map(|tool| {
+                let mut description = tool.description().to_owned();
+                for stretch in tool.about_other_tools() {
+                    if !stretch.tools.iter().any(|name| listed(name)) {
+                        description = description.replacen(stretch.text, "", 1);
+                    }
+                }
                 serde_json::json!({
                     "name": tool.name(),
-                    "description": tool.description(),
+                    "description": description,
                     "parameters": tool.parameters(),
                 })
             })

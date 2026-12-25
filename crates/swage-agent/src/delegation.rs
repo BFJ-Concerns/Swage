@@ -110,6 +110,14 @@ pub fn active_delegations() -> ActiveDelegations {
     ActiveDelegations::new()
 }
 
+/// What the Result of a delegate somebody stopped gives as its error, beside
+/// `"stopped": true`.
+pub const STOPPED_DELEGATE: &str = "the delegated agent was stopped";
+
+/// What it gives for a delegate cancelled by anything else that left no
+/// reason, such as the time limit of the work it was asked for in.
+const UNFINISHED_DELEGATE: &str = "the delegated agent was ended before it finished";
+
 /// Dependencies needed to instantiate and execute target agents for delegation.
 pub struct DelegationExecutor {
     /// Retain the caller's session admission until child execution ends.
@@ -141,6 +149,10 @@ pub struct DelegationExecutor {
     /// their tokens: a child the stop cuts off ends interrupted with this
     /// reason, as its parent does (`AgentBuilder::interruption`).
     pub interruption: Option<Arc<std::sync::OnceLock<String>>>,
+    /// Cancelled where somebody's Stop is what cancels the child, its own or
+    /// one of the work it was asked for in. A shutdown or a time limit
+    /// cancels the child alone.
+    pub stopped: Option<tokio_util::sync::CancellationToken>,
     /// Told that a child's Result is written, before the child's `turn_end`
     /// hooks are: a caller that does not wait for the child tells the parent
     /// here, however long those hooks take.
@@ -253,6 +265,9 @@ pub struct DelegatedAssembly {
     /// What writes the summary when the child's context is compacted, when
     /// the embedder serves summaries through its own step.
     pub compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
+    /// What to restate of the changes told in the child's conversation,
+    /// should its context be compacted.
+    pub standing_changes: Option<Arc<dyn crate::compaction::StandingChanges>>,
     /// The steps the embedder serves after each of the child's model calls.
     pub model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
     /// A reason to fail the turn when a required step record cannot be kept.
@@ -575,6 +590,9 @@ impl DelegationExecutor {
             if let Some(summariser) = assembled.compaction_summariser {
                 builder = builder.compaction_summariser(summariser);
             }
+            if let Some(changes) = assembled.standing_changes {
+                builder = builder.standing_changes(changes);
+            }
             if let Some(steps) = assembled.model_call_steps {
                 builder = builder.model_call_steps(steps);
             }
@@ -661,13 +679,30 @@ impl DelegationExecutor {
                 result
             }
             Err(error) => {
-                if let Err(update_error) = self.storage.fail_turn(turn_id, &error.to_string()).await
-                {
+                // Cancelled, the preparation ends with whatever error it met
+                // on the way; the turn was cut short and did not fail.
+                let cancelled = cancel_token.is_cancelled()
+                    && self
+                        .interruption
+                        .as_ref()
+                        .is_none_or(|reason| reason.get().is_none());
+                let ended = if cancelled {
+                    self.storage
+                        .update_turn_state(turn_id, TurnState::Cancelled)
+                        .await
+                } else {
+                    self.storage.fail_turn(turn_id, &error.to_string()).await
+                };
+                if let Err(update_error) = ended {
                     return Err(AgentError::InvalidConfig(format!(
-                        "delegated child failed before it ran ({error}) and turn {turn_id} could not be marked failed ({update_error})"
+                        "delegated child failed before it ran ({error}) and turn {turn_id} could not be marked ended ({update_error})"
                     )));
                 }
-                Err(error)
+                Err(if cancelled {
+                    AgentError::Cancelled
+                } else {
+                    error
+                })
             }
         };
 
@@ -780,9 +815,27 @@ impl DelegationExecutor {
                 {
                     return Err(e);
                 }
-                let mut failure_payload = serde_json::json!({
-                    "error": e.to_string(),
-                });
+                // A Stop is somebody's choice, and is told apart from a
+                // failure, and from every other cancellation, wherever the
+                // ending is shown.
+                let stopped = matches!(e, AgentError::Cancelled)
+                    && self
+                        .stopped
+                        .as_ref()
+                        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled);
+                let reason = match &e {
+                    AgentError::Cancelled if stopped => STOPPED_DELEGATE.to_owned(),
+                    AgentError::Cancelled => self
+                        .interruption
+                        .as_ref()
+                        .and_then(|reason| reason.get().cloned())
+                        .unwrap_or_else(|| UNFINISHED_DELEGATE.to_owned()),
+                    error => error.to_string(),
+                };
+                let mut failure_payload = serde_json::json!({ "error": reason });
+                if stopped {
+                    failure_payload["stopped"] = true.into();
+                }
                 if let Some(working_directory) = &working_directory {
                     failure_payload["working_directory"] = working_directory.clone().into();
                 }
@@ -794,7 +847,7 @@ impl DelegationExecutor {
 
                 // Also fail the original delegate message.
                 self.router
-                    .fail_message(delegate_msg.id, &e.to_string())
+                    .fail_message(delegate_msg.id, &reason)
                     .await?;
 
                 Ok(result_msg)
@@ -1072,6 +1125,7 @@ mod tests {
                 report: serde_json::json!({}),
                 observe_end: None,
                 compaction_summariser: None,
+                standing_changes: None,
                 model_call_steps: None,
                 required_step_failure: None,
             })
@@ -1172,6 +1226,7 @@ mod tests {
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
             interruption: None,
+            stopped: None,
             result_written: None,
             session_preset: Default::default(),
             limits_handed_on: None,
@@ -1335,6 +1390,7 @@ mod tests {
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
             interruption: None,
+            stopped: None,
             result_written: None,
             session_preset: Default::default(),
             limits_handed_on: None,
@@ -1430,6 +1486,7 @@ mod tests {
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
             interruption: None,
+            stopped: None,
             result_written: None,
             session_preset: Default::default(),
             limits_handed_on: None,
@@ -1567,6 +1624,7 @@ mod tests {
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
             interruption: None,
+            stopped: None,
             result_written: None,
             session_preset: Default::default(),
             limits_handed_on: None,
@@ -1629,6 +1687,110 @@ mod tests {
             .await
             .expect("task joined")
             .expect("delegation returns a Result message");
-        assert_eq!(outcome.payload["error"], "turn cancelled");
+        // Nobody pressed Stop here, so nothing says that somebody did.
+        assert_eq!(outcome.payload["error"], UNFINISHED_DELEGATE);
+        assert_eq!(outcome.payload.get("stopped"), None);
+    }
+
+    /// A Stop that lands while the child's context is still being gathered
+    /// stops the child; whatever error the gathering then ends with is not
+    /// how the turn ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_stopped_while_it_is_prepared_was_stopped_and_did_not_fail() {
+        struct StoppedAssembler(CancellationToken);
+
+        #[async_trait::async_trait]
+        impl DelegationContextAssembler for StoppedAssembler {
+            async fn assemble(
+                &self,
+                _session: &swage_storage::Session,
+                _turn_id: Uuid,
+                _delegated_history: Vec<ChatMessage>,
+                cancel_token: &CancellationToken,
+                _admission: Option<DelegationAdmission>,
+            ) -> Result<DelegatedAssembly, DelegatedAssemblyError> {
+                self.0.cancel();
+                cancel_token.cancel();
+                Err(AgentError::InvalidConfig("the work was withdrawn".into()).into())
+            }
+        }
+
+        let storage = Arc::new(SqliteStorage::in_memory().expect("in-memory storage"));
+        let topic = storage.general_scope().await.expect("default topic");
+        let storage_trait: Arc<dyn Storage> = storage.clone();
+        let router = Arc::new(MessageRouter::new(storage_trait.clone(), None));
+        let delegate_message = router
+            .send_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
+                sender_agent_id: "agent-a".into(),
+                recipient_agent_id: "agent-b".into(),
+                kind: MessageKind::Delegate,
+                correlation_id: None,
+                payload: serde_json::json!({ "task": "Look into it" }),
+            })
+            .await
+            .expect("delegate message");
+        let stopped = CancellationToken::new();
+        let executor = DelegationExecutor {
+            admission: None,
+            execution_isolation: None,
+            storage: storage_trait,
+            provider: Arc::new(NeverCalledProvider),
+            hook_registry: None,
+            leak_detector: None,
+            approval_registrar: None,
+            request_judge: None,
+            delegation_handler: None,
+            router,
+            active_delegations: ActiveDelegations::new(),
+            context_assembler: Arc::new(StoppedAssembler(stopped.clone())),
+            snapshot_recorder: None,
+            interruption: None,
+            stopped: Some(stopped.clone()),
+            result_written: None,
+            session_preset: Default::default(),
+            limits_handed_on: None,
+        };
+
+        let result = executor
+            .execute_delegation(
+                &delegate_message,
+                None,
+                None,
+                topic.id,
+                Arc::new(AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![])),
+                swage_config::ContextTransferConfig::default(),
+                None,
+                serde_json::json!({}),
+                swage_storage::SessionRuntime {
+                    dispatch_bounds: swage_storage::SessionDispatchBounds::default()
+                        .for_child("agent-a"),
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("a stopped child still answers with its Result");
+        assert_eq!(result.payload["stopped"], true, "{}", result.payload);
+
+        let sessions = storage
+            .list_sessions_by_agent_id("agent-b")
+            .await
+            .expect("list child sessions");
+        let threads = storage
+            .list_by_session(sessions[0].id)
+            .await
+            .expect("list child threads");
+        let turns = storage
+            .list_turns_by_thread(threads[0].id)
+            .await
+            .expect("list child turns");
+        assert_eq!(turns[0].state, TurnState::Cancelled);
+        assert_eq!(turns[0].failure_message, None);
     }
 }

@@ -13,11 +13,10 @@ use super::{
     load_session_config, load_trusted_workspace_policy, mpsc, operator_guidance_rules,
     reauthorise_session_worker_placement, resolve_authorised_worker_directory,
     resolve_requested_skills_for_agent, resolve_swage_root, select_context_assembly,
-    shutdown_sandbox_guard,
+    shutdown_sandbox_guard, turn_reasoning_replay,
 };
-use crate::turn::{
-    context_selection::TurnAssembler,
-    workspace::{ResolvedWorkerDirectory, reauthorise_recorded_placement, recorded_placement},
+use crate::turn::workspace::{
+    ResolvedWorkerDirectory, reauthorise_recorded_placement, recorded_placement,
 };
 use sha2::{Digest, Sha256};
 use swage_agent::{
@@ -535,6 +534,8 @@ impl GatewayDelegatedContextAssembler {
         let offered_tools = dispatcher
             .as_ref()
             .map_or_else(|| self.offered_tools.clone(), ToolDispatcher::offered);
+        let offered_tools_read_results =
+            offered_tools.is_offered(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL);
         let active_skills = load_active_skills_for_agent(
             &self.state,
             session.id,
@@ -623,8 +624,7 @@ impl GatewayDelegatedContextAssembler {
             &self.config.instructions,
             &self.config.instruction_sources,
             operator_guidance,
-            active_skills,
-            delegated_history,
+            active_skills.clone(),
             memory_index,
             reference_materials,
             environment,
@@ -636,6 +636,70 @@ impl GatewayDelegatedContextAssembler {
             &hierarchy,
             self.composition.elements.as_deref(),
         );
+        // A child that is continued goes on opening as it first did. The
+        // history handed over holds its earlier turns as a turn opening
+        // afresh is sent them, and this turn's brief, on whose first message
+        // a change is told.
+        let standing = match context_choices.opening {
+            super::opening::OpeningPolicy::KeptAsFirstSent => {
+                super::opening::standing_opening(&self.state, turn.thread_id)
+                    .await
+                    .map_err(AgentError::StorageFailed)?
+            }
+            super::opening::OpeningPolicy::BuiltEachTurn => None,
+        };
+        let under_opening = match &standing {
+            Some(standing) => {
+                let rebuilt = super::history::rebuild_history_under_opening(
+                    &self.state,
+                    turn.thread_id,
+                    swage_core::ReplayRetrieval::with_read_tool(offered_tools_read_results),
+                    &swage_core::DeliveredMaterialFrame::authored(),
+                    turn_id,
+                    Some(standing),
+                )
+                .await
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
+                .keep_reasoning_sent_back(
+                    &self.config,
+                    self.config
+                        .models
+                        .default_model()
+                        .map_or(swage_core::ReasoningReplay::EveryRequest, |model| {
+                            turn_reasoning_replay(&self.config, model, None)
+                        }),
+                );
+                rebuilt.under_opening.map(|mut messages| {
+                    messages.truncate(messages.len().saturating_sub(brief_len));
+                    messages.extend(delegated_history[opening..].iter().cloned());
+                    messages
+                })
+            }
+            None => None,
+        };
+        let sent_definitions = dispatcher
+            .as_ref()
+            .map(ToolDispatcher::tool_definitions)
+            .unwrap_or_default();
+        let mut settled = super::opening::settle(
+            &self.state,
+            super::opening::OpeningTurn {
+                turn_id,
+                policy: context_choices.opening,
+                config: &self.config,
+                variables: &session_variables,
+                dispatcher: dispatcher.as_ref(),
+            },
+            standing,
+            elements,
+            super::history::RebuiltHistory {
+                tell_on: (opening < delegated_history.len()).then_some(opening),
+                messages: delegated_history,
+                under_opening,
+            },
+        )
+        .await
+        .map_err(AgentError::StorageFailed)?;
         let tokeniser = super::assembly_tokeniser(&self.config);
         let scope = self.topic.location();
         let mut context_program = ContextProgram::select(
@@ -659,8 +723,8 @@ impl GatewayDelegatedContextAssembler {
         )
         .await
         .serving(&self.state, &active_graph, &step_turn);
-        let output = context_program
-            .assemble(&elements)
+        let output = settled
+            .assemble(&mut context_program)
             .await
             .map_err(AgentError::RequiredStepFailed)?;
         let super::succession::SuccessionOutcome {
@@ -683,13 +747,40 @@ impl GatewayDelegatedContextAssembler {
                 stop: Some(&plugin_stop),
                 failures: Some(&step_failures),
             },
-            elements,
+            std::mem::take(&mut settled.successor),
             output,
             &mut context_program,
         ))
         .await
         .map_err(AgentError::RequiredStepFailed)?;
         let mut assembly_report = output.report;
+        let opened = settled
+            .record(
+                &self.state,
+                super::summary_took_over(&assembly_report.compaction_applied),
+                &assembly_report,
+            )
+            .await
+            .map_err(AgentError::StorageFailed)?;
+        if let Some(tools) = &self.delegated_tools {
+            tools
+                .skill_files()
+                .set_carried(&active_skills, &output.messages);
+        }
+        assembly_report.loaded_skills =
+            swage_context::skills::loaded_skills(&active_skills, &output.messages);
+        assembly_report.opening = opened.account;
+        let sent_definitions = opened.definitions.clone().unwrap_or(sent_definitions);
+        assembly_report.tool_definitions =
+            super::tool_definition_sizes(&sent_definitions, &tokeniser);
+        effective_tool_permissions.sent =
+            Some(super::sent_names(&assembly_report.tool_definitions));
+        let dispatcher = match opened.definitions {
+            Some(definitions) => {
+                dispatcher.map(|dispatcher| dispatcher.with_sent_definitions(definitions))
+            }
+            None => dispatcher,
+        };
         assembly_report.turn_graph = Some(TurnGraphAccount {
             revision: active_graph.revision,
             context_program: context_program.account,
@@ -742,6 +833,7 @@ impl GatewayDelegatedContextAssembler {
             messages: output.messages,
             report,
             compaction_summariser,
+            standing_changes: opened.standing_changes,
             model_call_steps,
             required_step_failure: Some(step_failures.stop_reason()),
             observe_end: observe_end.take(),
@@ -997,6 +1089,7 @@ pub(crate) async fn track_delegated_session(
     state: &AppState,
     token: CancellationToken,
     withdrawal: CancellationToken,
+    stopped: CancellationToken,
     mut started_rx: tokio::sync::oneshot::Receiver<swage_agent::ChildStart>,
     forward_started: Option<tokio::sync::oneshot::Sender<swage_agent::DetachedDelegation>>,
     mut execution: std::pin::Pin<
@@ -1011,7 +1104,7 @@ pub(crate) async fn track_delegated_session(
                     let session_id = child.child_session_id;
                     let turn_id = child.child_turn_id;
                     let owner = match state.turn_ownership.session(session_id).claim().await {
-                        Some(claim) => Some(claim.start_with_withdrawal(turn_id, token, withdrawal)),
+                        Some(claim) => Some(claim.start_delegated(turn_id, token, withdrawal, stopped)),
                         None => {
                             tracing::warn!(%session_id, %turn_id, "a delegated child's session is held by another turn; Stop does not reach the child");
                             None
@@ -1980,6 +2073,13 @@ impl DelegationHandler for GatewayDelegationHandler {
         };
 
         let router = Arc::new(self.state.message_router());
+        // Told apart from whatever else cancels the sender's turn.
+        let stopped = self
+            .state
+            .turn_ownership
+            .session(sender_session_id)
+            .stopped_with(sender_turn_id)
+            .await;
         let executor = DelegationExecutor {
             admission: Some(admit_delegation(self.state.clone())),
             execution_isolation: Some(super::turn_isolation(&target_dispatcher_build.isolation)),
@@ -2022,6 +2122,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             ),
             snapshot_recorder: Some(delegation_snapshot_recorder_for_state(self.state.clone())),
             interruption: Some(Arc::clone(&self.state.turn_interruption)),
+            stopped: Some(stopped.clone()),
             // A waiting parent has the Result as its tool call's answer.
             result_written: matches!(completion_mode, DelegateCompletionMode::Detach)
                 .then(|| deliver_written_result(self.state.clone())),
@@ -2120,6 +2221,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                                 &tracking_state,
                                 child_cancel_token,
                                 child_withdrawal,
+                                stopped,
                                 started_rx,
                                 None,
                                 execution,
@@ -2240,6 +2342,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                             &tracking_state,
                             child_cancel_token,
                             child_withdrawal,
+                            stopped,
                             started_rx,
                             Some(registered_tx),
                             execution,
@@ -2477,6 +2580,7 @@ mod settlement_tests {
         });
         track_delegated_session(
             &state,
+            CancellationToken::new(),
             CancellationToken::new(),
             CancellationToken::new(),
             started_rx,
@@ -2809,6 +2913,7 @@ mod settlement_tests {
                 >());
                 track_delegated_session(
                     &state,
+                    CancellationToken::new(),
                     CancellationToken::new(),
                     CancellationToken::new(),
                     started_rx,

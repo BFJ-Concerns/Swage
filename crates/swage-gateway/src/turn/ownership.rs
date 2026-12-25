@@ -108,6 +108,9 @@ enum Slot {
         /// Withdraws the turn's provider calls; a child of `token`, which
         /// a Stop cancels first.
         withdrawal: CancellationToken,
+        /// Cancelled by a Stop of this turn, or of one it works for, before
+        /// `token` is, and by nothing else that ends a turn.
+        stopped: CancellationToken,
         /// Who asked for the Stop, in the words its questions are settled
         /// with, once one is accepted.
         stop_requested: Option<Cow<'static, str>>,
@@ -203,6 +206,7 @@ impl SessionTurns {
             turn_id,
             token,
             withdrawal,
+            stopped,
             stop_requested,
         } = &mut *slot
         else {
@@ -210,6 +214,7 @@ impl SessionTurns {
         };
         tracing::info!(session_id = %self.id, %turn_id, "turn stop accepted");
         *stop_requested = Some(reason);
+        stopped.cancel();
         withdrawal.cancel();
         record_stop(*turn_id).await;
         token.cancel();
@@ -226,6 +231,19 @@ impl SessionTurns {
                 ..
             } if *running == turn_id => stop_requested.clone(),
             _ => None,
+        }
+    }
+
+    /// What a Stop of `turn_id` cancels, for work handed on by it to be
+    /// stopped with it; a fresh token where the turn no longer runs.
+    pub async fn stopped_with(&self, turn_id: Uuid) -> CancellationToken {
+        match &*self.slot.lock().await {
+            Slot::Running {
+                turn_id: running,
+                stopped,
+                ..
+            } if *running == turn_id => stopped.child_token(),
+            _ => CancellationToken::new(),
         }
     }
 
@@ -348,14 +366,16 @@ impl TurnClaim {
 
     pub fn start(self, turn_id: Uuid, token: CancellationToken) -> OwnedTurn {
         let withdrawal = token.child_token();
-        self.start_with_withdrawal(turn_id, token, withdrawal)
+        self.start_delegated(turn_id, token, withdrawal, CancellationToken::new())
     }
 
-    pub fn start_with_withdrawal(
+    /// Start a turn delegated by another, which `stopped` tells of a Stop.
+    pub fn start_delegated(
         mut self,
         turn_id: Uuid,
         token: CancellationToken,
         withdrawal: CancellationToken,
+        stopped: CancellationToken,
     ) -> OwnedTurn {
         self.session
             .stopped
@@ -367,6 +387,7 @@ impl TurnClaim {
             turn_id,
             token: token.clone(),
             withdrawal: withdrawal.clone(),
+            stopped,
             stop_requested: None,
         };
         OwnedTurn {

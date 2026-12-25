@@ -571,3 +571,29 @@ it("reads a divergence recorded as a pair, and shows any other shape as recorded
   expect(items[0].textContent).toContain("Swage sends its own tools");
   expect(items[1].querySelector("pre")?.textContent).toContain('"unexpected": 7');
 });
+
+it("shows what each tool's definition adds to a request, the dearest first", async () => {
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
+    tool_definitions: [{ name: "file_read", token_count: 300 }, { name: "browser", token_count: 1200 }],
+  }, running: false, isolation: null });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "tools", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector("table.tool-definitions")).not.toBeNull());
+  const rows = [...document.querySelectorAll("table.tool-definitions tbody tr")]
+    .map(row => [...row.querySelectorAll("td")].map(cell => cell.textContent));
+  expect(rows).toEqual([["browser", "1200"], ["file_read", "300"]]);
+  expect(document.querySelector(".summary")?.textContent).toContain("1500 more for the definitions of 2 tools");
+});
+
+it.each([
+  ["this-turn", "tools" as const, [], "sent afresh, because a tool was added or changed"],
+  ["this-turn", "assembly" as const, [], "what composes the context leaves out different parts than before"],
+  ["earlier-turn", "first" as const, ["Where you are"], "Changes this turn told the model of: Where you are"],
+  ["earlier-turn", "first" as const, [], "are the ones an earlier turn sent, so the provider can reuse"],
+])("says whether the turn opened as %s did", async (first_sent_by, opened_for, told, expected) => {
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
+    opening: { first_sent_by, opened_for, told },
+  }, running: false, isolation: null });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "this-turn", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Opening"]')).not.toBeNull());
+  expect(document.querySelector('[aria-label="Opening"]')!.textContent).toContain(expected);
+});

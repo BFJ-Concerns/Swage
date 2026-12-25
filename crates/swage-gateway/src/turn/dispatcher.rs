@@ -1902,6 +1902,10 @@ pub(crate) struct DelegatedTools {
 
 impl DelegatedTools {
     /// A child's sandbox is provisioned before its session exists.
+    pub(super) fn skill_files(&self) -> &crate::skill::TurnSkillFiles {
+        &self.environment.skill_files
+    }
+
     pub(super) fn set_active_skills(&self, skills: &[swage_context::skills::ActiveSkill]) {
         if self.environment.skill_files.set_active(skills) {
             self.environment.state.sandbox_grants.changed();

@@ -73,6 +73,7 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         `security_settings`'s; installing the plugin that offers a wrapper is \
         `plugin_package`'s; a plugin's own settings are `plugin_settings`'s; which \
         skills are switched on is `skill`'s.",
+    about_other_tools: &[],
     operations: &[
         "get_settings",
         "change_settings",
