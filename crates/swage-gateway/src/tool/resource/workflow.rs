@@ -2,6 +2,7 @@
 //! with the saved workflows they are started from.
 
 use swage_tool::configuration;
+use swage_tool::tool::AboutOtherTools;
 
 use super::ResourceRoutes;
 
@@ -23,6 +24,11 @@ pub(super) const WORKFLOW: ResourceRoutes = ResourceRoutes {
         Stopping a run ends it and every worker it started, and cannot be undone. Only a run \
         whose state is `interrupted` can be resumed: it continues from its journal, without \
         repeating the steps already recorded there.",
+    about_other_tools: &[AboutOtherTools {
+        tools: &["workflow_question"],
+        text: ", and \
+        `workflow_question`'s in any topic, in the person's place",
+    }],
     operations: &[
         "list_workflow_scripts",
         "get_workflow_script",

@@ -447,7 +447,9 @@ running.
 
 The panel opens with a summary line — the assembly's name, the request's
 total tokens and how long assembly took — and a table of elements, each with
-its source, an estimated token count and, where recorded, its full text.
+its source, an estimated token count and, where recorded, its full text. The
+last row is what the tools' definitions add to each request; open it for each
+tool's own size.
 **Tool settings** is always shown: whether the turn's commands ran
 sandboxed, off by configuration or without the sandbox and why, and, where
 recorded, the tools the model was sent, the turn's tool permissions and its
@@ -456,6 +458,10 @@ it are listed there too, each with why (see [Tools a definition names but does
 not get](agents-and-permissions.md#tools-a-definition-names-but-does-not-get)).
 Around them, these sections appear when there is something to show:
 
+- **Opening** — whether the turn sent what an earlier turn did ahead of the
+  conversation, or why it was sent afresh, and what the turn told the model
+  had changed: see [What a conversation opens
+  with](agents-and-permissions.md#what-a-conversation-opens-with).
 - **Effective request** — the selected model and provider, the attempt that
   served the turn and its endpoint, the effort requested and the level and
   control sent (with any note on a clamp), and the configured and remaining
@@ -597,11 +603,12 @@ Open the call to read the instructions it returned.
 
 **Settings → Skills** lists every skill with what it is for, those only one
 agent has included, and switches each one on or off for every topic. A skill
-switched off is offered to no agent, has no slash command, and its workflows do not start. Swage ships
-`assembly`, `commission`, `maestro` and `shakedown`, which run the phases of
-one way of commissioning and building software, switched off; switch one on
-there, or ask an agent granted `skill` to. An install that had them before
-keeps them on.
+switched off is offered to no agent, has no slash command, and its workflows
+do not start. Swage ships five switched off: `assembly`, `commission`,
+`maestro` and `shakedown`, which run the phases of one way of commissioning
+and building software, and `project-docs`, which writes and checks a
+repository's documentation. Switch one on there, or ask an agent granted
+`skill` to. An install that had them before keeps them on.
 
 ## Image attachments
 
@@ -2005,7 +2012,9 @@ and a reference to the stored result. A note explains that the earlier turn
 received the whole result. When `tool_result_read` is offered, the note tells
 the model to pass the exact `full_result_ref` as `reference` to read it again;
 otherwise it explains that the current record omits the remaining content.
-Short results need no note. These notes describe the reading turn's available
+Short results need no note, and the instructions a skill was loaded with are
+sent whole: see [What a conversation opens
+with](agents-and-permissions.md#what-a-conversation-opens-with). These notes describe the reading turn's available
 tools and are never stored with the result.
 
 Stopping a turn ends a shell command running inside the sandbox — in both

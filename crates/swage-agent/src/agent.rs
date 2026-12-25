@@ -658,6 +658,7 @@ mod approval_tests {
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
+            standing_changes: None,
             failure_explanation: None,
         };
         let execution = TurnExecutionContext {
@@ -1222,6 +1223,7 @@ mod approval_tests {
                 ))),
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
                 compaction_summariser: None,
+                standing_changes: None,
                 failure_explanation: None,
             };
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1480,10 +1482,73 @@ mod compaction_caller_tests {
         }
     }
 
-    /// Whether a turn of an agent configured by `configure`, over
-    /// `messages`, compacts its context before the first request.
-    /// Whether a turn over `messages` compacts, and the requests it
-    /// streamed to its provider.
+    /// Notes whether it was told that the conversation was compacted.
+    #[derive(Default)]
+    struct NotesCompaction(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl swage_tool::dispatch::ToolExecutionStrategy for NotesCompaction {
+        fn conversation_compacted(&self, _: &[ChatMessage]) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        async fn execute(
+            &self,
+            _: &dyn swage_tool::tool::Tool,
+            _: &str,
+            _: &serde_json::Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, swage_core::ToolError> {
+            unreachable!("the turn calls no tool")
+        }
+    }
+
+    /// Restates one line on the message it is given, in place of the message
+    /// that told it.
+    struct RestatesOneLine;
+
+    impl crate::compaction::StandingChanges for RestatesOneLine {
+        fn restate(&self, messages: &mut [ChatMessage], on: usize) {
+            for message in messages.iter_mut() {
+                *message = message.clone().without_parts(
+                    |part| matches!(part, swage_core::ContentPart::Text { text } if text == "told"),
+                );
+            }
+            messages[on] = messages[on].clone().with_text_part("told");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_was_told_is_restated_once_on_the_message_every_tier_keeps() {
+        // The summary alone fits the first limit; the second takes a cut too.
+        for limit in [5, 2, 6] {
+            let mut messages: Vec<ChatMessage> = ["a", "b", "c", "d", "e", "f"]
+                .map(|text| ChatMessage::new(Role::User, text))
+                .to_vec();
+            messages[0] = messages[0].clone().with_text_part("told");
+            let (compacted, streamed) = turn_compacts(
+                |config| config.compaction_threshold = CompactionThreshold::MessageCount(limit),
+                messages,
+            )
+            .await;
+            assert_eq!(compacted, limit < 6);
+            let sent = &streamed[0].messages;
+            assert_eq!(
+                sent.iter().any(|message| message.role() == Role::System),
+                compacted,
+                "limit {limit}"
+            );
+            let told: Vec<usize> = (0..sent.len())
+                .filter(|&index| sent[index].text_content().contains("told"))
+                .collect();
+            let expected = if compacted { sent.len() - 1 } else { 0 };
+            assert_eq!(told, [expected], "limit {limit}");
+        }
+    }
+
+    /// Whether a turn over `messages`, of an agent configured by
+    /// `configure`, compacts its context before the first request, and the
+    /// requests it streamed to its provider.
     async fn turn_compacts(
         configure: impl FnOnce(&mut AgentConfig),
         messages: Vec<ChatMessage>,
@@ -1509,11 +1574,14 @@ mod compaction_caller_tests {
         let mut config = AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]);
         configure(&mut config);
         let provider = Arc::new(NoNativeCountingProvider::default());
+        let noting = Arc::new(NotesCompaction::default());
         let agent = Agent {
             config: Arc::new(config),
             provider: provider.clone(),
             storage: Arc::clone(&storage) as Arc<dyn Storage>,
-            tool_dispatcher: None,
+            tool_dispatcher: Some(
+                ToolDispatcher::allow_all(vec![]).with_execution_strategy(noting.clone()),
+            ),
             hook_registry: None,
             leak_detector: None,
             approval_registrar: None,
@@ -1524,6 +1592,7 @@ mod compaction_caller_tests {
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
+            standing_changes: Some(Arc::new(RestatesOneLine)),
             failure_explanation: None,
         };
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1554,6 +1623,11 @@ mod compaction_caller_tests {
         assert_eq!(outbound.response, "completed");
         let compacted = std::iter::from_fn(|| event_rx.try_recv().ok())
             .any(|event| matches!(event, AgentEvent::CompactionApplied { .. }));
+        assert_eq!(
+            noting.0.load(std::sync::atomic::Ordering::SeqCst),
+            compacted,
+            "the tools are told of a compacted conversation, and only then"
+        );
         let streamed = std::mem::take(&mut *provider.streamed.lock().unwrap());
         (compacted, streamed)
     }
@@ -1818,6 +1892,9 @@ pub struct Agent {
     /// the embedder serves summaries through its own step; otherwise the
     /// turn's provider writes it.
     pub(crate) compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
+    /// What the conversation has told the model of its instructions since
+    /// they were first sent, for a context that is compacted.
+    pub(crate) standing_changes: Option<Arc<dyn crate::compaction::StandingChanges>>,
     /// How a failed turn's explanation is worded where the embedder shows
     /// the person its own wording; otherwise the agent's own is recorded.
     pub(crate) failure_explanation: Option<Arc<dyn crate::failure_explanation::FailureExplanation>>,
@@ -2017,8 +2094,9 @@ impl Agent {
         }
         // The compactor checks the threshold before it tries a summary.
         // Stop covers that first count and every subsequent tier together.
-        let prepare = crate::compaction::compact_with_model(
+        let prepare = crate::compaction::compact_restating(
             request.assembled_context,
+            self.standing_changes.as_deref(),
             &self.config.compaction_threshold,
             self.provider.as_ref(),
             self.storage.as_ref(),
@@ -2026,7 +2104,6 @@ impl Agent {
             compaction_focus.as_deref(),
             self.config.model_id.as_deref(),
             crate::compaction::SuppliedReasoning::for_model(self.config.accepts_supplied_reasoning),
-            false,
             self.compaction_summariser.as_deref(),
         );
         let prepared = crate::compaction::while_active(Some(&cancel_token), prepare).await;
@@ -2044,6 +2121,9 @@ impl Agent {
             }
             Some(Ok((context, record))) => {
                 if let Some(record) = record {
+                    if let Some(dispatcher) = &self.tool_dispatcher {
+                        dispatcher.conversation_compacted(&context);
+                    }
                     let _ = event_tx.send(AgentEvent::CompactionApplied {
                         turn_id: turn.id,
                         record,
@@ -5810,6 +5890,7 @@ mod judge_seam_tests {
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
+            standing_changes: None,
             failure_explanation: None,
         };
         let execution = TurnExecutionContext {

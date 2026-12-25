@@ -13,11 +13,10 @@ use super::{
     load_session_config, load_trusted_workspace_policy, mpsc, operator_guidance_rules,
     reauthorise_session_worker_placement, resolve_authorised_worker_directory,
     resolve_requested_skills_for_agent, resolve_swage_root, select_context_assembly,
-    shutdown_sandbox_guard,
+    shutdown_sandbox_guard, turn_reasoning_replay,
 };
-use crate::turn::{
-    context_selection::TurnAssembler,
-    workspace::{ResolvedWorkerDirectory, reauthorise_recorded_placement, recorded_placement},
+use crate::turn::workspace::{
+    ResolvedWorkerDirectory, reauthorise_recorded_placement, recorded_placement,
 };
 use sha2::{Digest, Sha256};
 use swage_agent::{
@@ -535,6 +534,8 @@ impl GatewayDelegatedContextAssembler {
         let offered_tools = dispatcher
             .as_ref()
             .map_or_else(|| self.offered_tools.clone(), ToolDispatcher::offered);
+        let offered_tools_read_results =
+            offered_tools.is_offered(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL);
         let active_skills = load_active_skills_for_agent(
             &self.state,
             session.id,
@@ -623,8 +624,7 @@ impl GatewayDelegatedContextAssembler {
             &self.config.instructions,
             &self.config.instruction_sources,
             operator_guidance,
-            active_skills,
-            delegated_history,
+            active_skills.clone(),
             memory_index,
             reference_materials,
             environment,
@@ -636,6 +636,70 @@ impl GatewayDelegatedContextAssembler {
             &hierarchy,
             self.composition.elements.as_deref(),
         );
+        // A child that is continued goes on opening as it first did. The
+        // history handed over holds its earlier turns as a turn opening
+        // afresh is sent them, and this turn's brief, on whose first message
+        // a change is told.
+        let standing = match context_choices.opening {
+            super::opening::OpeningPolicy::KeptAsFirstSent => {
+                super::opening::standing_opening(&self.state, turn.thread_id)
+                    .await
+                    .map_err(AgentError::StorageFailed)?
+            }
+            super::opening::OpeningPolicy::BuiltEachTurn => None,
+        };
+        let under_opening = match &standing {
+            Some(standing) => {
+                let rebuilt = super::history::rebuild_history_under_opening(
+                    &self.state,
+                    turn.thread_id,
+                    swage_core::ReplayRetrieval::with_read_tool(offered_tools_read_results),
+                    &swage_core::DeliveredMaterialFrame::authored(),
+                    turn_id,
+                    Some(standing),
+                )
+                .await
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
+                .keep_reasoning_sent_back(
+                    &self.config,
+                    self.config
+                        .models
+                        .default_model()
+                        .map_or(swage_core::ReasoningReplay::EveryRequest, |model| {
+                            turn_reasoning_replay(&self.config, model, None)
+                        }),
+                );
+                rebuilt.under_opening.map(|mut messages| {
+                    messages.truncate(messages.len().saturating_sub(brief_len));
+                    messages.extend(delegated_history[opening..].iter().cloned());
+                    messages
+                })
+            }
+            None => None,
+        };
+        let sent_definitions = dispatcher
+            .as_ref()
+            .map(ToolDispatcher::tool_definitions)
+            .unwrap_or_default();
+        let mut settled = super::opening::settle(
+            &self.state,
+            super::opening::OpeningTurn {
+                turn_id,
+                policy: context_choices.opening,
+                config: &self.config,
+                variables: &session_variables,
+                dispatcher: dispatcher.as_ref(),
+            },
+            standing,
+            elements,
+            super::history::RebuiltHistory {
+                tell_on: (opening < delegated_history.len()).then_some(opening),
+                messages: delegated_history,
+                under_opening,
+            },
+        )
+        .await
+        .map_err(AgentError::StorageFailed)?;
         let tokeniser = super::assembly_tokeniser(&self.config);
         let scope = self.topic.location();
         let mut context_program = ContextProgram::select(
@@ -659,8 +723,8 @@ impl GatewayDelegatedContextAssembler {
         )
         .await
         .serving(&self.state, &active_graph, &step_turn);
-        let output = context_program
-            .assemble(&elements)
+        let output = settled
+            .assemble(&mut context_program)
             .await
             .map_err(AgentError::RequiredStepFailed)?;
         let super::succession::SuccessionOutcome {
@@ -683,13 +747,40 @@ impl GatewayDelegatedContextAssembler {
                 stop: Some(&plugin_stop),
                 failures: Some(&step_failures),
             },
-            elements,
+            std::mem::take(&mut settled.successor),
             output,
             &mut context_program,
         ))
         .await
         .map_err(AgentError::RequiredStepFailed)?;
         let mut assembly_report = output.report;
+        let opened = settled
+            .record(
+                &self.state,
+                super::summary_took_over(&assembly_report.compaction_applied),
+                &assembly_report,
+            )
+            .await
+            .map_err(AgentError::StorageFailed)?;
+        if let Some(tools) = &self.delegated_tools {
+            tools
+                .skill_files()
+                .set_carried(&active_skills, &output.messages);
+        }
+        assembly_report.loaded_skills =
+            swage_context::skills::loaded_skills(&active_skills, &output.messages);
+        assembly_report.opening = opened.account;
+        let sent_definitions = opened.definitions.clone().unwrap_or(sent_definitions);
+        assembly_report.tool_definitions =
+            super::tool_definition_sizes(&sent_definitions, &tokeniser);
+        effective_tool_permissions.sent =
+            Some(super::sent_names(&assembly_report.tool_definitions));
+        let dispatcher = match opened.definitions {
+            Some(definitions) => {
+                dispatcher.map(|dispatcher| dispatcher.with_sent_definitions(definitions))
+            }
+            None => dispatcher,
+        };
         assembly_report.turn_graph = Some(TurnGraphAccount {
             revision: active_graph.revision,
             context_program: context_program.account,
@@ -742,6 +833,7 @@ impl GatewayDelegatedContextAssembler {
             messages: output.messages,
             report,
             compaction_summariser,
+            standing_changes: opened.standing_changes,
             model_call_steps,
             required_step_failure: Some(step_failures.stop_reason()),
             observe_end: observe_end.take(),

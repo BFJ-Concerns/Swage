@@ -258,6 +258,9 @@ pub struct DelegatedAssembly {
     /// What writes the summary when the child's context is compacted, when
     /// the embedder serves summaries through its own step.
     pub compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
+    /// What to restate of the changes told in the child's conversation,
+    /// should its context be compacted.
+    pub standing_changes: Option<Arc<dyn crate::compaction::StandingChanges>>,
     /// The steps the embedder serves after each of the child's model calls.
     pub model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
     /// A reason to fail the turn when a required step record cannot be kept.
@@ -581,6 +584,9 @@ impl DelegationExecutor {
             }
             if let Some(summariser) = assembled.compaction_summariser {
                 builder = builder.compaction_summariser(summariser);
+            }
+            if let Some(changes) = assembled.standing_changes {
+                builder = builder.standing_changes(changes);
             }
             if let Some(steps) = assembled.model_call_steps {
                 builder = builder.model_call_steps(steps);
@@ -1114,6 +1120,7 @@ mod tests {
                 report: serde_json::json!({}),
                 observe_end: None,
                 compaction_summariser: None,
+                standing_changes: None,
                 model_call_steps: None,
                 required_step_failure: None,
             })

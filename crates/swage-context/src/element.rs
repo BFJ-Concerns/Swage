@@ -5,8 +5,11 @@
 //! elements as input without knowing concrete types — new element types can
 //! be added without modifying the engine.
 
-use swage_core::ChatMessage;
+use std::sync::Arc;
 
+use swage_core::{ChatMessage, Role};
+
+use crate::opening::{OpeningPart, OpeningText};
 use crate::tokeniser::Tokeniser;
 
 /// A typed content provider for the context assembly engine.
@@ -55,6 +58,13 @@ pub trait ContextElement: Send + Sync {
         false
     }
 
+    /// The content with its session values already filled in, where the
+    /// element holds it so; `None` where they are the caller's to fill in
+    /// (`crate::js_assembly::rendered_content`).
+    fn filled_content(&self) -> Option<Vec<ChatMessage>> {
+        None
+    }
+
     /// Estimate the token cost of this element's content.
     ///
     /// The tokeniser is provided by the caller so elements do not need to
@@ -67,9 +77,24 @@ pub trait ContextElement: Send + Sync {
     /// Examples: `"thread history"`, `"topic: my-topic"`, `"global prompts"`.
     fn source(&self) -> String;
 
-    /// Skills from this element carried into the final context, in reading order.
-    fn loaded_skills(&self, _messages: &[ChatMessage]) -> Vec<String> {
-        Vec::new()
+    /// The element's text as the parts of it that change apart from one
+    /// another, where a conversation keeps what it was first sent
+    /// (`crate::opening`). `None` for an element that is built for each turn,
+    /// such as the conversation itself. The text of an element that says
+    /// nothing finer is one part.
+    fn opening_text(&self) -> Option<OpeningText> {
+        let content = self.content();
+        let [message] = content.as_slice() else {
+            return None;
+        };
+        (message.role() == Role::System).then(|| OpeningText {
+            parts: vec![OpeningPart::new(
+                self.name(),
+                self.name(),
+                message.text_content(),
+            )],
+            separator: "",
+        })
     }
 
     /// A bounded, safe-to-persist glimpse of this element's content.
@@ -79,6 +104,45 @@ pub trait ContextElement: Send + Sync {
     /// when it can construct a useful preview without copying that material.
     fn report_preview(&self) -> Option<String> {
         None
+    }
+}
+
+/// A shared element, for a caller that makes two assemblies of the same ones.
+impl ContextElement for Arc<dyn ContextElement> {
+    fn name(&self) -> &str {
+        self.as_ref().name()
+    }
+
+    fn priority(&self) -> i32 {
+        self.as_ref().priority()
+    }
+
+    fn content(&self) -> Vec<ChatMessage> {
+        self.as_ref().content()
+    }
+
+    fn renders_session_values(&self) -> bool {
+        self.as_ref().renders_session_values()
+    }
+
+    fn filled_content(&self) -> Option<Vec<ChatMessage>> {
+        self.as_ref().filled_content()
+    }
+
+    fn token_count(&self, tokeniser: &dyn Tokeniser) -> usize {
+        self.as_ref().token_count(tokeniser)
+    }
+
+    fn source(&self) -> String {
+        self.as_ref().source()
+    }
+
+    fn opening_text(&self) -> Option<OpeningText> {
+        self.as_ref().opening_text()
+    }
+
+    fn report_preview(&self) -> Option<String> {
+        self.as_ref().report_preview()
     }
 }
 

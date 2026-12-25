@@ -332,6 +332,9 @@ pub fn rendered_content(
     element: &dyn ContextElement,
     variables: &BTreeMap<String, String>,
 ) -> Vec<ChatMessage> {
+    if let Some(filled) = element.filled_content() {
+        return filled;
+    }
     let content = element.content();
     if !element.renders_session_values() {
         return content;
@@ -416,7 +419,6 @@ const HOST_PRELUDE: &str = r#"
     const quote = JSON.stringify;
     const hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
     const numberToString = Function.prototype.call.bind(Number.prototype.toString);
-    const replace = Function.prototype.call.bind(String.prototype.replace);
     const push = Function.prototype.call.bind(Array.prototype.push);
     const weakGet = Function.prototype.call.bind(WeakMap.prototype.get);
     const weakSet = Function.prototype.call.bind(WeakMap.prototype.set);
@@ -459,11 +461,9 @@ const HOST_PRELUDE: &str = r#"
         return json + ']}';
     };
 
-    const slot = /\{\{([a-z0-9-]+)\}\}/g;
     const variables = globalThis.__variables;
     delete globalThis.__variables;
     const valueFor = name => (hasOwn(variables, name) ? variables[name] : undefined);
-    const renderedValueFor = name => valueFor(name) ?? `⟦unset:${name}⟧`;
     globalThis.ctx = freeze({ variable: valueFor });
 
     // Element identity the script cannot forge or transfer: the host maps
@@ -477,17 +477,14 @@ const HOST_PRELUDE: &str = r#"
     for (let index = 0; index < suppliedElements.length; index += 1) {
         const element = suppliedElements[index];
         weakSet(elementIndices, element, index);
-        if (element.rendersSessionValues) {
+        const filled = element.filledMessages;
+        if (filled !== null) {
             Object.defineProperty(element, "render", {
                 enumerable: false,
                 value: () => {
                     const messages = [];
-                    for (let m = 0; m < element.messages.length; m += 1) {
-                        const message = element.messages[m];
-                        push(messages, freeze({
-                            role: message.role,
-                            text: replace(message.text, slot, (_match, name) => renderedValueFor(name)),
-                        }));
+                    for (let m = 0; m < filled.length; m += 1) {
+                        push(messages, freeze({ role: filled[m].role, text: filled[m].text }));
                     }
                     freeze(messages);
                     const rendered = freeze({
@@ -502,7 +499,7 @@ const HOST_PRELUDE: &str = r#"
                 },
             });
         }
-        delete element.rendersSessionValues;
+        delete element.filledMessages;
         for (let m = 0; m < element.messages.length; m += 1) {
             freeze(element.messages[m]);
             weakSet(messageOrigins, element.messages[m], [index, m]);
@@ -578,6 +575,17 @@ fn run_script(
     variables: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> Result<ScriptOutcome, String> {
+    let as_the_script_reads = |messages: &[ChatMessage]| -> Vec<serde_json::Value> {
+        messages
+            .iter()
+            .map(|message| {
+                serde_json::json!({
+                    "role": role_name(message.role()),
+                    "text": message.text_content(),
+                })
+            })
+            .collect()
+    };
     // Taken once: the projection the script reads and the messages a
     // supplied message resolves back to are the same.
     let contents: Vec<Vec<ChatMessage>> =
@@ -592,16 +600,11 @@ fn run_script(
                     "priority": element.priority(),
                     "source": element.source(),
                     "tokenCount": element.token_count(tokeniser),
-                    "rendersSessionValues": element.renders_session_values(),
-                    "messages": content
-                        .iter()
-                        .map(|message| {
-                            serde_json::json!({
-                                "role": role_name(message.role()),
-                                "text": message.text_content(),
-                            })
-                        })
-                        .collect::<Vec<_>>(),
+                    // What `render()` returns, on an element that has it.
+                    "filledMessages": element
+                        .renders_session_values()
+                        .then(|| as_the_script_reads(&rendered_content(&**element, variables))),
+                    "messages": as_the_script_reads(content),
                 })
             })
             .collect::<Vec<_>>(),

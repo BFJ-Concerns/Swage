@@ -4,16 +4,30 @@ import type { CompactionRecord } from "./CompactionRecord";
 import type { DeclaredOmission } from "./DeclaredOmission";
 import type { EffectiveToolPermissions } from "./EffectiveToolPermissions";
 import type { ElementReport } from "./ElementReport";
+import type { OpeningAccount } from "./OpeningAccount";
 import type { ProviderAttemptRecord } from "./ProviderAttemptRecord";
 import type { ProviderVisibleSummary } from "./ProviderVisibleSummary";
+import type { ToolDefinitionReport } from "./ToolDefinitionReport";
 import type { ToolScope } from "./ToolScope";
 import type { TurnGraphAccount } from "./TurnGraphAccount";
 
 export type AssemblyReport = { assembly_name: string, elements: Array<ElementReport>,
 /**
- * Skills included in this turn's opening context, in assembly order.
+ * Skills whose instructions the turn's first request carried whole,
+ * ahead of the conversation or in it, in assembly order.
  */
-loaded_skills?: Array<string>, total_tokens: number, provider_attempts?: Array<ProviderAttemptRecord>, budget?: number | null, budget_remaining?: number | null, compaction_applied: Array<CompactionRecord>, warnings: Array<string>, errors: Array<AssemblyError>,
+loaded_skills?: Array<string>, total_tokens: number, provider_attempts?: Array<ProviderAttemptRecord>, budget?: number | null, budget_remaining?: number | null,
+/**
+ * The definition of each tool sent with the turn's requests, which a
+ * provider is sent apart from `elements` and `total_tokens` leaves out.
+ * Empty in a record made before they were measured.
+ */
+tool_definitions?: Array<ToolDefinitionReport>,
+/**
+ * Which turn's opening the turn's requests began with. Absent where a
+ * conversation's opening is built again for each turn.
+ */
+opening?: OpeningAccount | null, compaction_applied: Array<CompactionRecord>, warnings: Array<string>, errors: Array<AssemblyError>,
 /**
  * Baseline elements the assembly script renounced by name, with the
  * reason it gave. An element absent from the assembled context and

@@ -369,11 +369,22 @@
             "type": "array"
           },
           "loaded_skills": {
-            "description": "Skills included in this turn's opening context, in assembly order.",
+            "description": "Skills whose instructions the turn's first request carried whole,\nahead of the conversation or in it, in assembly order.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "opening": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpeningAccount"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Which turn's opening the turn's requests began with. Absent where a\nconversation's opening is built again for each turn."
           },
           "provider_attempts": {
             "default": [],
@@ -391,6 +402,13 @@
                 "type": "null"
               }
             ]
+          },
+          "tool_definitions": {
+            "description": "The definition of each tool sent with the turn's requests, which a\nprovider is sent apart from `elements` and `total_tokens` leaves out.\nEmpty in a record made before they were measured.",
+            "items": {
+              "$ref": "#/components/schemas/ToolDefinitionReport"
+            },
+            "type": "array"
           },
           "tool_scope": {
             "anyOf": [
@@ -5698,6 +5716,67 @@
           "control"
         ],
         "type": "object"
+      },
+      "OpeningAccount": {
+        "description": "What a turn's requests held ahead of the conversation, and what the turn\nsaid had changed since that was first sent.",
+        "properties": {
+          "first_sent_by": {
+            "description": "The turn that first sent this opening: the turn itself where it\nopened afresh.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "opened_for": {
+            "$ref": "#/components/schemas/OpeningReason",
+            "description": "Why that turn opened afresh."
+          },
+          "told": {
+            "description": "What had changed since, each by what it is about, that this turn told\nthe model after the conversation so far.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "first_sent_by",
+          "opened_for"
+        ],
+        "type": "object"
+      },
+      "OpeningReason": {
+        "description": "Why a turn sent a new opening and not the one its conversation had.",
+        "oneOf": [
+          {
+            "const": "first",
+            "description": "The conversation had none.",
+            "type": "string"
+          },
+          {
+            "const": "model",
+            "description": "Another model answers now, which holds nothing of what the last one\nwas sent.",
+            "type": "string"
+          },
+          {
+            "const": "tools",
+            "description": "A tool was added or its definition altered. A model can be offered a\ntool only among the definitions, ahead of everything else.",
+            "type": "string"
+          },
+          {
+            "const": "compaction",
+            "description": "A summary took the place of the earlier conversation, or messages\nwere left out of it that told of a change since.",
+            "type": "string"
+          },
+          {
+            "const": "assembly",
+            "description": "What composes the context leaves out other elements than it did.",
+            "type": "string"
+          },
+          {
+            "const": "unrecoverable",
+            "description": "The opening as it was sent could no longer be read back whole: it\nheld a value since registered as a secret, or its record was damaged.",
+            "type": "string"
+          }
+        ]
       },
       "OrientationCardResult": {
         "properties": {
@@ -13087,6 +13166,25 @@
           "allow",
           "deny",
           "bundles"
+        ],
+        "type": "object"
+      },
+      "ToolDefinitionReport": {
+        "description": "What the definition of one tool adds to each request.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "token_count": {
+            "description": "Estimated as the elements' tokens are.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "token_count"
         ],
         "type": "object"
       },

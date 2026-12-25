@@ -1,7 +1,7 @@
 use super::{
-    ActiveSkill, AppState, ChatMessage, ContextElement, HierarchyLevel, HistoryElement,
-    MemoryIndexElement, Path, PathBuf, PromptRule, PromptsElement, ResolvedToolRoot, SkillManager,
-    SkillsElement, ToolRootSource, Uuid,
+    ActiveSkill, AppState, Arc, ContextElement, HierarchyLevel, MemoryIndexElement, Path, PathBuf,
+    PromptRule, PromptsElement, ResolvedToolRoot, SkillManager, SkillsElement, ToolRootSource,
+    Uuid,
 };
 use swage_context::briefing::BriefingElement;
 use swage_context::materials::MaterialsElement;
@@ -49,7 +49,6 @@ pub(crate) fn build_assembly_elements(
     instruction_sources: &[HierarchyLevel],
     operator_guidance: Vec<PromptRule>,
     active_skills: Vec<ActiveSkill>,
-    history: Vec<ChatMessage>,
     memory: Option<MemoryIndexElement>,
     materials: Option<MaterialsElement>,
     environment: SessionEnvironment,
@@ -60,9 +59,9 @@ pub(crate) fn build_assembly_elements(
     working_norms_scaffold: WorkingNormsScaffold,
     hierarchy: &[(HierarchyLevel, PathBuf)],
     requested_elements: Option<&[String]>,
-) -> Vec<Box<dyn ContextElement>> {
-    let mut elements: Vec<Box<dyn ContextElement>> = vec![
-        Box::new(
+) -> Vec<Arc<dyn ContextElement>> {
+    let mut elements: Vec<Arc<dyn ContextElement>> = vec![
+        Arc::new(
             OrientationElement::new(
                 environment,
                 available_skills,
@@ -74,16 +73,16 @@ pub(crate) fn build_assembly_elements(
         // Models arrive over the proxy bare: the norms their own harness
         // would have supplied come from the assembly, keyed by the coming
         // turn's model family.
-        Box::new(WorkingNormsElement::for_model(
+        Arc::new(WorkingNormsElement::for_model(
             model_id,
             working_norms_scaffold,
         )),
-        Box::new(PromptsElement::from_resolved_instructions(
+        Arc::new(PromptsElement::from_resolved_instructions(
             instructions,
             instruction_sources,
             operator_guidance,
         )),
-        Box::new(SkillsElement::new(active_skills)),
+        Arc::new(SkillsElement::new(active_skills)),
     ];
     let hierarchy_refs = hierarchy
         .iter()
@@ -115,21 +114,20 @@ pub(crate) fn build_assembly_elements(
     elements.extend(
         named_elements
             .into_iter()
-            .map(|resolved| Box::new(BriefingElement::new(resolved)) as Box<dyn ContextElement>),
+            .map(|resolved| Arc::new(BriefingElement::new(resolved)) as Arc<dyn ContextElement>),
     );
     // The operator's profile and memory index: present on every turn of a
     // session that serves the operator; absent for a workflow worker whose
     // composition did not name it.
     if let Some(memory) = memory {
-        elements.push(Box::new(memory));
+        elements.push(Arc::new(memory));
     }
     // The reference material the operator attached to the session or its
     // topic: present when any is active, absent otherwise, so the default
     // assembly never carries an element it would render empty.
     if let Some(materials) = materials {
-        elements.push(Box::new(materials));
+        elements.push(Arc::new(materials));
     }
-    elements.push(Box::new(HistoryElement::new(history)));
     elements
 }
 
@@ -283,7 +281,7 @@ pub(crate) fn available_skills_for_agent(
         .collect()
 }
 
-fn active_skill_from_definition(
+pub(crate) fn active_skill_from_definition(
     skill: &swage_config::skill::SkillDefinition,
     activation_order: u32,
 ) -> ActiveSkill {
@@ -509,7 +507,7 @@ mod shipped_skill_tests {
         };
         assert_eq!(
             names(&SkillSwitches::default()),
-            ["project-docs", "research", "workflow-authoring"]
+            ["research", "workflow-authoring"]
         );
         assert_eq!(
             names(
@@ -517,7 +515,7 @@ mod shipped_skill_tests {
                     .with("assembly", true)
                     .with("research", false)
             ),
-            ["assembly", "project-docs", "workflow-authoring"]
+            ["assembly", "workflow-authoring"]
         );
     }
 

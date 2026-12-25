@@ -14,7 +14,8 @@ use super::turn_graph::TurnGraphAccount;
 pub struct AssemblyReport {
     pub assembly_name: String,
     pub elements: Vec<ElementReport>,
-    /// Skills included in this turn's opening context, in assembly order.
+    /// Skills whose instructions the turn's first request carried whole,
+    /// ahead of the conversation or in it, in assembly order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub loaded_skills: Vec<String>,
@@ -24,6 +25,16 @@ pub struct AssemblyReport {
     pub provider_attempts: Vec<ProviderAttemptRecord>,
     pub budget: Option<usize>,
     pub budget_remaining: Option<isize>,
+    /// The definition of each tool sent with the turn's requests, which a
+    /// provider is sent apart from `elements` and `total_tokens` leaves out.
+    /// Empty in a record made before they were measured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub tool_definitions: Vec<ToolDefinitionReport>,
+    /// Which turn's opening the turn's requests began with. Absent where a
+    /// conversation's opening is built again for each turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<OpeningAccount>,
     pub compaction_applied: Vec<CompactionRecord>,
     pub warnings: Vec<String>,
     pub errors: Vec<AssemblyError>,
@@ -46,6 +57,52 @@ pub struct AssemblyReport {
     pub provider_visible: Option<ProviderVisibleSummary>,
     #[ts(type = "{ secs: number; nanos: number }")]
     pub duration: std::time::Duration,
+}
+
+/// What the definition of one tool adds to each request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ToolDefinitionReport {
+    pub name: String,
+    /// Estimated as the elements' tokens are.
+    pub token_count: usize,
+}
+
+/// What a turn's requests held ahead of the conversation, and what the turn
+/// said had changed since that was first sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct OpeningAccount {
+    /// The turn that first sent this opening: the turn itself where it
+    /// opened afresh.
+    pub first_sent_by: Uuid,
+    /// Why that turn opened afresh.
+    pub opened_for: OpeningReason,
+    /// What had changed since, each by what it is about, that this turn told
+    /// the model after the conversation so far.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub told: Vec<String>,
+}
+
+/// Why a turn sent a new opening and not the one its conversation had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum OpeningReason {
+    /// The conversation had none.
+    First,
+    /// Another model answers now, which holds nothing of what the last one
+    /// was sent.
+    Model,
+    /// A tool was added or its definition altered. A model can be offered a
+    /// tool only among the definitions, ahead of everything else.
+    Tools,
+    /// A summary took the place of the earlier conversation, or messages
+    /// were left out of it that told of a change since.
+    Compaction,
+    /// What composes the context leaves out other elements than it did.
+    Assembly,
+    /// The opening as it was sent could no longer be read back whole: it
+    /// held a value since registered as a secret, or its record was damaged.
+    Unrecoverable,
 }
 
 /// The expanded tool settings in force for this turn.
@@ -110,6 +167,8 @@ impl AssemblyReport {
             provider_attempts: Vec::new(),
             budget: None,
             budget_remaining: None,
+            tool_definitions: Vec::new(),
+            opening: None,
             compaction_applied: Vec::new(),
             warnings: Vec::new(),
             errors: Vec::new(),

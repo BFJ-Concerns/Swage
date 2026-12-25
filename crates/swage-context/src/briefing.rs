@@ -6,6 +6,7 @@ use swage_core::{ChatMessage, Role};
 
 use crate::element::ContextElement;
 use crate::named_element::{ResolvedNamedElement, has_valid_element_name_shape};
+use crate::opening::{OpeningPart, OpeningText};
 use crate::tokeniser::Tokeniser;
 
 /// Apply the session-value substitution contract to Markdown content.
@@ -70,6 +71,18 @@ impl ContextElement for BriefingElement {
 
     fn content(&self) -> Vec<ChatMessage> {
         vec![ChatMessage::new(Role::System, &self.content)]
+    }
+
+    /// One part, under a label the model can place it by.
+    fn opening_text(&self) -> Option<OpeningText> {
+        Some(OpeningText {
+            parts: vec![OpeningPart::new(
+                self.name(),
+                format!("The operator's briefing {}", self.name),
+                &self.content,
+            )],
+            separator: "",
+        })
     }
 
     fn renders_session_values(&self) -> bool {
