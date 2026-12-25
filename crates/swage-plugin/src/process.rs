@@ -18,9 +18,10 @@
 //! placed (a [`ProcessLauncher`]: under a sandbox, or plain) and what it
 //! records of each start and stop (a [`ProcessObserver`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -195,9 +196,9 @@ type Slot<P> = Arc<AsyncMutex<Option<Kept<P>>>>;
 /// hold the other scopes up.
 pub struct ProcessKeeper<P: Held> {
     entries: Mutex<HashMap<String, Slot<P>>>,
-    /// The scopes with a process serving, kept beside the entries so a
+    /// The process serving each scope, kept beside the entries so a
     /// listing never waits on a start in progress.
-    serving: Mutex<BTreeSet<String>>,
+    serving: Mutex<BTreeMap<String, Arc<P>>>,
     /// Set by `stop_all`: nothing starts again through a closed keeper.
     closed: std::sync::atomic::AtomicBool,
     idle: Duration,
@@ -207,7 +208,7 @@ impl<P: Held> ProcessKeeper<P> {
     pub fn new(idle: Duration) -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
-            serving: Mutex::new(BTreeSet::new()),
+            serving: Mutex::new(BTreeMap::new()),
             closed: std::sync::atomic::AtomicBool::new(false),
             idle,
         }
@@ -242,16 +243,25 @@ impl<P: Held> ProcessKeeper<P> {
         }
     }
 
-    fn mark(&self, scope: &str, serving: bool) {
-        let mut set = self
+    fn list(&self, scope: &str, process: Option<&Arc<P>>) {
+        let mut serving = self
             .serving
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if serving {
-            set.insert(scope.to_owned());
-        } else {
-            set.remove(scope);
-        }
+        match process {
+            Some(process) => serving.insert(scope.to_owned(), Arc::clone(process)),
+            None => serving.remove(scope),
+        };
+    }
+
+    /// The process listed as serving `scope`, without waiting on a start or
+    /// a stop in progress.
+    fn listed(&self, scope: &str) -> Option<Arc<P>> {
+        self.serving
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(scope)
+            .cloned()
     }
 
     pub fn idle(&self) -> Duration {
@@ -302,7 +312,7 @@ impl<P: Held> ProcessKeeper<P> {
             process: Arc::clone(&process),
             last_used: Instant::now(),
         });
-        self.mark(scope, true);
+        self.list(scope, Some(&process));
         if self.is_closed() {
             return Err(closed());
         }
@@ -326,7 +336,7 @@ impl<P: Held> ProcessKeeper<P> {
             .is_some_and(|kept| Arc::ptr_eq(&kept.process, process))
         {
             *slot = None;
-            self.mark(scope, false);
+            self.list(scope, None);
         }
         drop(slot);
         drop(entry);
@@ -335,10 +345,23 @@ impl<P: Held> ProcessKeeper<P> {
 
     /// Stop `scope`'s process for `reason`; `false` if none was serving.
     pub async fn stop(&self, scope: &str, reason: PluginProcessStopReason) -> bool {
+        self.stop_if(scope, reason, |_| true).await
+    }
+
+    /// Stop `scope`'s process for `reason` where `applies` to the one
+    /// serving when the stop's turn comes, which may have replaced the one
+    /// it was asked for; `false` if none was stopped.
+    async fn stop_if(
+        &self,
+        scope: &str,
+        reason: PluginProcessStopReason,
+        applies: impl FnOnce(&P) -> bool,
+    ) -> bool {
         let entry = self.entry(scope);
-        let stopped = self
-            .stop_slot(scope, &mut *entry.lock().await, reason)
-            .await;
+        let mut slot = entry.lock().await;
+        let stopped = slot.as_ref().is_some_and(|kept| applies(&kept.process))
+            && self.stop_slot(scope, &mut slot, reason).await;
+        drop(slot);
         drop(entry);
         self.prune(scope);
         stopped
@@ -357,7 +380,7 @@ impl<P: Held> ProcessKeeper<P> {
         };
         kept.process.stop(reason).await;
         *slot = None;
-        self.mark(scope, false);
+        self.list(scope, None);
         true
     }
 
@@ -407,7 +430,7 @@ impl<P: Held> ProcessKeeper<P> {
         self.serving
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
+            .keys()
             .cloned()
             .collect()
     }
@@ -492,20 +515,56 @@ impl ProcessPlugin {
 
     /// Stop `session`'s process where it was started under another boundary
     /// than `launcher` places one under now — the sandbox switched on since,
-    /// say; `true` if one was stopped.
+    /// say; `true` if one was stopped. One under the same boundary is no
+    /// longer outdated ([`Self::mark_outdated`]).
     pub async fn hold_to(&self, session: &str, launcher: &dyn ProcessLauncher) -> bool {
-        match self.keeper.current(session).await {
-            Some(serving) if serving.boundary != launcher.boundary() => {
-                self.stop_session(session, PluginProcessStopReason::BoundaryChanged)
-                    .await
-            }
-            _ => false,
+        let boundary = launcher.boundary();
+        self.stop_session_if(
+            session,
+            PluginProcessStopReason::BoundaryChanged,
+            |serving| {
+                let fits = serving.boundary == boundary;
+                if fits {
+                    serving.outdated.store(false, Ordering::SeqCst);
+                }
+                !fits
+            },
+        )
+        .await
+    }
+
+    /// Mark the process serving `session` now as started under limits that
+    /// have changed. The mark is that process's own: one started after it
+    /// has none, and [`Self::hold_to`] takes it off one that fits.
+    pub fn mark_outdated(&self, session: &str) {
+        if let Some(serving) = self.keeper.listed(session) {
+            serving.outdated.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// Stop `session`'s process if it is still marked outdated; `true` if
+    /// it was stopped.
+    pub async fn stop_outdated(&self, session: &str) -> bool {
+        self.stop_session_if(
+            session,
+            PluginProcessStopReason::BoundaryChanged,
+            |serving| serving.outdated.load(Ordering::SeqCst),
+        )
+        .await
     }
 
     /// Stop `session`'s process for `reason`, if one is serving.
     pub async fn stop_session(&self, session: &str, reason: PluginProcessStopReason) -> bool {
-        let stopped = self.keeper.stop(session, reason).await;
+        self.stop_session_if(session, reason, |_| true).await
+    }
+
+    async fn stop_session_if(
+        &self,
+        session: &str,
+        reason: PluginProcessStopReason,
+        applies: impl FnOnce(&ServingProcess) -> bool,
+    ) -> bool {
+        let stopped = self.keeper.stop_if(session, reason, applies).await;
         if stopped {
             self.observer.stopped(&self.spec.plugin, session, reason);
         }
@@ -547,6 +606,9 @@ pub struct ServingProcess {
     pid: u32,
     /// The boundary the process was started under ([`ProcessLauncher::boundary`]).
     boundary: String,
+    /// Whether its limits have changed since a turn last found it fit
+    /// ([`ProcessPlugin::mark_outdated`]).
+    outdated: AtomicBool,
     child: AsyncMutex<ChildProcessManager>,
     writer: AsyncMutex<OwnedWriteHalf>,
     /// Invocations awaiting their result, by id.
@@ -666,6 +728,7 @@ impl ServingProcess {
         let process = Arc::new(Self {
             pid,
             boundary: launcher.boundary(),
+            outdated: AtomicBool::new(false),
             child: AsyncMutex::new(child),
             writer: AsyncMutex::new(write_half),
             pending: Mutex::new(HashMap::new()),

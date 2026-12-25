@@ -509,21 +509,34 @@ impl PluginService {
             .collect()
     }
 
-    /// Stop the processes kept for `sessions` under limits that no longer
-    /// hold, without waiting for them to go. The next call of each starts
-    /// one under the limits there are then.
-    pub(crate) fn stop_outdated(&self, sessions: impl IntoIterator<Item = Uuid>) {
+    /// Mark the processes kept for `sessions` now as under limits that no
+    /// longer hold. A turn that starts later and finds one fit unmarks it.
+    fn mark_outdated<'a>(&self, sessions: impl IntoIterator<Item = &'a Uuid>) {
+        let plugins = self.process_plugins();
+        for session in sessions {
+            for plugin in &plugins {
+                plugin.mark_outdated(&session.to_string());
+            }
+        }
+    }
+
+    /// Stop the processes `session_id` keeps from before a turn that may not
+    /// run, without waiting for them to go.
+    pub(crate) fn stop_kept(&self, session_id: Uuid) {
+        self.mark_outdated([&session_id]);
+        self.stop_outdated([session_id]);
+    }
+
+    /// Stop the processes of `sessions` still marked outdated, without
+    /// waiting for them to go. The next call of each starts one under the
+    /// limits there are then.
+    fn stop_outdated(&self, sessions: impl IntoIterator<Item = Uuid>) {
         let plugins = self.process_plugins();
         for session in sessions {
             for plugin in &plugins {
                 let plugin = Arc::clone(plugin);
                 self.retiring_processes.spawn(async move {
-                    plugin
-                        .stop_session(
-                            &session.to_string(),
-                            PluginProcessStopReason::BoundaryChanged,
-                        )
-                        .await;
+                    plugin.stop_outdated(&session.to_string()).await;
                 });
             }
         }

@@ -439,6 +439,49 @@ async fn a_process_is_started_again_when_the_session_s_boundary_changes() {
         .await;
 }
 
+/// A stop asked for because limits changed can come late, and ends only a
+/// process from before the change that no turn has found fit since: not the
+/// one that replaced it, nor one a later turn goes on using.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_stop_spares_a_process_the_changed_limits_allow() {
+    let plugin = ProcessPlugin::new(
+        spec(vec![], vec![], Duration::from_secs(60)),
+        Arc::new(SilentObserver),
+    );
+    let call = async |boundary: &'static str| {
+        plugin
+            .invoke_tool(
+                "count",
+                &json!({}),
+                &context("s"),
+                Arc::new(RecordingHost::default()),
+                &NamedBoundary(boundary),
+            )
+            .await
+            .expect("serves")["pid"]
+            .clone()
+    };
+    call("before").await;
+    assert!(!plugin.stop_outdated("s").await, "nothing has changed");
+
+    plugin.mark_outdated("s");
+    let replaced = call("after").await;
+    assert!(!plugin.stop_outdated("s").await, "a replacement stays");
+    assert_eq!(call("after").await, replaced);
+
+    plugin.mark_outdated("s");
+    assert!(!plugin.hold_to("s", &NamedBoundary("after")).await);
+    assert!(!plugin.stop_outdated("s").await, "one still fit stays");
+    assert_eq!(call("after").await, replaced);
+
+    plugin.mark_outdated("s");
+    assert!(plugin.stop_outdated("s").await);
+    assert!(plugin.serving_sessions().is_empty());
+    plugin
+        .stop_all(PluginProcessStopReason::GatewayStopping)
+        .await;
+}
+
 /// A process whose connection fails while it keeps running is ended and
 /// reaped, not left behind once the next call starts another.
 #[tokio::test(flavor = "multi_thread")]

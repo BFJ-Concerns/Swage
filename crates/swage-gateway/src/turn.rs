@@ -1786,7 +1786,7 @@ async fn coordinate_turn(
     // A turn that may not run gives the session's plugins nowhere to keep a
     // process either.
     if !matches!(settled, Ok(SettledDispatcher::Ready(_))) {
-        state.plugins.stop_outdated([session_id]);
+        state.plugins.stop_kept(session_id);
     }
     let dispatcher_build = match settled? {
         SettledDispatcher::Ready(build) => *build,

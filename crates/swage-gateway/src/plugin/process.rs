@@ -102,29 +102,42 @@ impl LimitsChangedFor {
 /// limits it started with, so the processes of its session go once it has
 /// ended ([`stop_outdated`]). Call it after the change is written.
 pub(crate) async fn limits_changed(state: &AppState, whose: LimitsChangedFor) {
-    let running = state.turn_ownership.held_sessions().await;
-    let mut idle = Vec::new();
+    let mut running = state.turn_ownership.held_sessions().await;
+    let mut changed = Vec::new();
     for session in state.plugins.sessions_with_processes().union(&running) {
-        if !whose.includes(state, *session).await {
-            continue;
-        }
-        if running.contains(session) {
-            state
-                .plugins
-                .outdated_after_turn
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(*session);
-        } else {
-            idle.push(*session);
+        if whose.includes(state, *session).await {
+            changed.push(*session);
         }
     }
+    // Marked before the turns are read again: one that started meanwhile is
+    // either seen running here, or takes the mark off a process it can use.
+    state.plugins.mark_outdated(&changed);
+    running.extend(state.turn_ownership.held_sessions().await);
+    let (in_a_turn, idle): (Vec<_>, Vec<_>) = changed
+        .into_iter()
+        .partition(|session| running.contains(session));
+    state
+        .plugins
+        .outdated_after_turn
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend(in_a_turn);
     state.plugins.stop_outdated(idle);
 }
 
 /// Stop the processes of the sessions whose limits changed during a turn
 /// that has since ended.
 pub(crate) async fn stop_outdated(state: &AppState) {
+    // Marked before the turns are read, as in [`limits_changed`], and marked
+    // again: the turn may have started one since, under the limits it began
+    // with.
+    state.plugins.mark_outdated(
+        &*state
+            .plugins
+            .outdated_after_turn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
     let running = state.turn_ownership.held_sessions().await;
     let ended: Vec<Uuid> = state
         .plugins
