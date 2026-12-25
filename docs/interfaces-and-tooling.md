@@ -263,7 +263,8 @@ The curator cites where each fact came from as
 `(conversation <id>, message <n>)`, or as
 `(conversation <id>, branch <thread id>, message <n>)` for a message said on
 a branch. In a page opened on the Memory tab, each such citation is a link:
-it opens that conversation, on the branch where the citation names one,
+it opens that conversation, on the branch where the citation names one and
+on the main thread where it names none,
 scrolled to the message and outlined so you can find it. A fact that an
 instruction given in the Memory tab states is cited as
 `(settings instruction, <date>)`, the date the instruction was given; that
@@ -576,6 +577,26 @@ abandoned branch is marked as such. Where the message a branch was taken
 from no longer exists, or has no text, the entry shows the branch's number
 and creation time alone. Hover over the switcher to read the
 active thread's whole label where it is cut short.
+
+A conversation opens on the thread something last happened on: where a
+message was last said or a turn last started or ended, or, for a branch
+nothing has been said on yet, where the branch was made. That is the main
+thread when nothing newer happened on a branch. A branch you abandoned is
+never the one a conversation opens on; it stays in the thread switcher,
+and a link to it still opens it.
+
+Once a branch is shown, or you choose a thread in the switcher, the page's
+address says which thread it is: `?branch=<thread id>` for a branch and
+`?branch=main` for the main thread. A reload, a bookmark or a link you copy
+then comes back to that thread whatever has happened on another since. An
+address with no `?branch=` opens the conversation where something last
+happened, except that a link to one of the main thread's messages
+(`#message-<n>`) opens the main thread. Choosing the session that is already
+open leaves you on the thread you are reading.
+
+This decides only where a conversation is shown. A message sent to a
+conversation without naming a thread, through the HTTP API or from a channel
+or a schedule, goes to the main thread as before.
 
 ## A message until it is sent
 

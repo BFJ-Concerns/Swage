@@ -170,7 +170,7 @@
       const url = parsed ?? new URL(href, window.location.href);
       if (url.origin !== window.location.origin || url.protocol !== window.location.protocol) return href;
       const route = parseRoute(url.pathname + url.search);
-      if (!route.surfaceId || route.conversationId !== conversationInView || route.branchId !== null) return href;
+      if (!route.surfaceId || route.conversationId !== conversationInView || route.namesThread) return href;
       url.searchParams.set("branch", branch);
       return url.pathname + url.search + url.hash;
     } catch {
