@@ -654,6 +654,792 @@
         ],
         "type": "string"
       },
+      "BrowserPageDialog": {
+        "description": "A message a page is showing through the browser.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/BrowserPageDialogKind"
+          },
+          "message": {
+            "type": "string"
+          },
+          "suggestion": {
+            "description": "What the page suggests as the answer, for a `prompt`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "message"
+        ],
+        "type": "object"
+      },
+      "BrowserPageDialogKind": {
+        "oneOf": [
+          {
+            "const": "alert",
+            "description": "Says something and waits to be closed.",
+            "type": "string"
+          },
+          {
+            "const": "confirm",
+            "description": "Asks a question answered yes or no.",
+            "type": "string"
+          },
+          {
+            "const": "prompt",
+            "description": "Asks for a line of text.",
+            "type": "string"
+          },
+          {
+            "const": "leaving",
+            "description": "The page is being left with something on it unsent.",
+            "type": "string"
+          }
+        ]
+      },
+      "BrowserPageInput": {
+        "description": "One thing the person does on a page.",
+        "oneOf": [
+          {
+            "description": "The main button of a pointer, or a finger, at a point of the picture.",
+            "properties": {
+              "kind": {
+                "const": "pointer",
+                "type": "string"
+              },
+              "phase": {
+                "$ref": "#/components/schemas/BrowserPointerPhase"
+              },
+              "x": {
+                "format": "double",
+                "type": "number"
+              },
+              "y": {
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "kind",
+              "phase",
+              "x",
+              "y"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Turn a wheel at a point of the picture.",
+            "properties": {
+              "across": {
+                "format": "double",
+                "type": "number"
+              },
+              "down": {
+                "format": "double",
+                "type": "number"
+              },
+              "kind": {
+                "const": "scroll",
+                "type": "string"
+              },
+              "x": {
+                "format": "double",
+                "type": "number"
+              },
+              "y": {
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "kind",
+              "x",
+              "y",
+              "across",
+              "down"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Press a key that types nothing, such as `Enter` or `ArrowDown`, or a\ncombination such as Control with `a`, named as a keyboard event's\n`key` is.",
+            "properties": {
+              "alt": {
+                "default": false,
+                "type": "boolean"
+              },
+              "control": {
+                "default": false,
+                "type": "boolean"
+              },
+              "key": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "key",
+                "type": "string"
+              },
+              "meta": {
+                "default": false,
+                "type": "boolean"
+              },
+              "shift": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "key"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Type where the page's cursor is.",
+            "properties": {
+              "kind": {
+                "const": "text",
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Use a link, a button or a checkbox.",
+            "properties": {
+              "kind": {
+                "const": "press",
+                "type": "string"
+              },
+              "reference": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "reference"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Put `text` in a field in place of what is there.",
+            "properties": {
+              "kind": {
+                "const": "fill",
+                "type": "string"
+              },
+              "reference": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "reference",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Choose the entry at `position`, counted from 0, of a list.",
+            "properties": {
+              "kind": {
+                "const": "choose",
+                "type": "string"
+              },
+              "position": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reference": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "reference",
+              "position"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Open an address.",
+            "properties": {
+              "address": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "open",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "address"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "back",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "reload",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Close the window the page opened, back to the page.",
+            "properties": {
+              "kind": {
+                "const": "close_popup",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Answer the message the page is showing.",
+            "properties": {
+              "accept": {
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "answer_dialog",
+                "type": "string"
+              },
+              "text": {
+                "description": "The line of text a `prompt` asks for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "accept"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The size of the space the client shows the page in, so that the page\nlays itself out to fit.",
+            "properties": {
+              "height": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "resize",
+                "type": "string"
+              },
+              "scale": {
+                "description": "How many of the screen's pixels make one of `width`'s.",
+                "format": "double",
+                "type": "number"
+              },
+              "width": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "width",
+              "height",
+              "scale"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "BrowserPageInputRequest": {
+        "description": "Do things on a page, in order: `POST /api/browser-pages/{id}/input`.",
+        "properties": {
+          "inputs": {
+            "items": {
+              "$ref": "#/components/schemas/BrowserPageInput"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "inputs"
+        ],
+        "type": "object"
+      },
+      "BrowserPageListResponse": {
+        "description": "The pages the person has open, oldest first.",
+        "properties": {
+          "pages": {
+            "items": {
+              "$ref": "#/components/schemas/BrowserPageSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pages"
+        ],
+        "type": "object"
+      },
+      "BrowserPageOption": {
+        "properties": {
+          "chosen": {
+            "type": "boolean"
+          },
+          "disabled": {
+            "type": "boolean"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "chosen",
+          "disabled"
+        ],
+        "type": "object"
+      },
+      "BrowserPagePart": {
+        "description": "One part of a page. A `reference` names a control for the inputs that act\non it, and holds for as long as the control is on the page.",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "heading",
+                "type": "string"
+              },
+              "level": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "level",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "text",
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Text the page marks as news to announce, such as an error.",
+            "properties": {
+              "kind": {
+                "const": "alert",
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "link",
+                "type": "string"
+              },
+              "reference": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "reference",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "disabled": {
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "button",
+                "type": "string"
+              },
+              "reference": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "reference",
+              "text",
+              "disabled"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Something to type in.",
+            "properties": {
+              "autocomplete": {
+                "description": "What it is for, as HTML's `autocomplete` names it, such as\n`username` or `one-time-code`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "disabled": {
+                "type": "boolean"
+              },
+              "filled": {
+                "description": "Whether anything is in it, for one that hides what is typed.",
+                "type": "boolean"
+              },
+              "focused": {
+                "description": "Whether typing on the page goes to it now.",
+                "type": "boolean"
+              },
+              "hint": {
+                "description": "The page's own further description of the field.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "input_mode": {
+                "description": "The keyboard that suits it, as HTML's `inputmode` names it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "input_type": {
+                "description": "The kind of text it takes, as HTML's input types name it, such as\n`email`, `tel` or `text`.",
+                "type": "string"
+              },
+              "invalid": {
+                "description": "Whether the page says that what is in it is wrong.",
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "field",
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "multiline": {
+                "type": "boolean"
+              },
+              "reference": {
+                "type": "string"
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "secret": {
+                "description": "Whether it hides what is typed.",
+                "type": "boolean"
+              },
+              "value": {
+                "description": "What is in it. Absent for a field that hides what is typed.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "reference",
+              "label",
+              "filled",
+              "secret",
+              "input_type",
+              "multiline",
+              "required",
+              "disabled",
+              "invalid",
+              "focused"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Something that is on or off.",
+            "properties": {
+              "checked": {
+                "type": "boolean"
+              },
+              "disabled": {
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "check",
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "reference": {
+                "type": "string"
+              },
+              "single": {
+                "description": "Whether it is one of a group of which one is chosen.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "reference",
+              "label",
+              "checked",
+              "single",
+              "disabled"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A list one entry is chosen from.",
+            "properties": {
+              "disabled": {
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "choice",
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "options": {
+                "items": {
+                  "$ref": "#/components/schemas/BrowserPageOption"
+                },
+                "type": "array"
+              },
+              "reference": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "reference",
+              "label",
+              "options",
+              "disabled"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "BrowserPagePicture": {
+        "description": "The page as it is drawn, whole: a point at (`x`, `y`) of an input is that\nfar across and down it, measured in `width` by `height`.",
+        "properties": {
+          "height": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "jpeg_base64": {
+            "description": "A JPEG, in base 64.",
+            "type": "string"
+          },
+          "width": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "jpeg_base64",
+          "width",
+          "height"
+        ],
+        "type": "object"
+      },
+      "BrowserPageSummary": {
+        "description": "A page the person has open.",
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "opened_at": {
+            "description": "When the person opened it, ISO 8601.",
+            "type": "string"
+          },
+          "session_id": {
+            "description": "The conversation whose agent gets the page back.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "site": {
+            "description": "The origin of the page it was on when last looked at, such as\n`https://example.org`. Absent before a page of a website has opened.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "opened_at"
+        ],
+        "type": "object"
+      },
+      "BrowserPageView": {
+        "description": "What a page shows.",
+        "properties": {
+          "address": {
+            "description": "The address of the page shown.",
+            "type": "string"
+          },
+          "dialog": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BrowserPageDialog"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A message the page is showing, which waits for an answer before\nanything else on the page can be used."
+          },
+          "parts": {
+            "description": "The page's content and controls in reading order.",
+            "items": {
+              "$ref": "#/components/schemas/BrowserPagePart"
+            },
+            "type": "array"
+          },
+          "parts_missing": {
+            "description": "Whether part of the page is in the picture alone: a frame of another\nsite, whose content cannot be read, or the end of a very long page.",
+            "type": "boolean"
+          },
+          "picture": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BrowserPagePicture"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The page as a picture. Absent while it cannot be drawn, as when it is\nwaiting on a `dialog`."
+          },
+          "popup": {
+            "description": "Whether this is a window the page opened, over the page itself.",
+            "type": "boolean"
+          },
+          "problem": {
+            "description": "Why the last address asked for did not open.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stamp": {
+            "description": "Names this view: two with the same stamp show the same.",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "stamp",
+          "address",
+          "title",
+          "popup",
+          "parts",
+          "parts_missing"
+        ],
+        "type": "object"
+      },
+      "BrowserPageViewQuery": {
+        "description": "The query of `GET /api/browser-pages/{id}/view`.",
+        "properties": {
+          "seen": {
+            "description": "The `stamp` of the view the client has. The answer waits until the\npage looks different, and comes after some seconds in any case.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "BrowserPointerPhase": {
+        "enum": [
+          "down",
+          "move",
+          "up"
+        ],
+        "type": "string"
+      },
       "BrowserScreenshotPolicy": {
         "description": "Which browser actions keep a screenshot.",
         "enum": [
@@ -1070,6 +1856,19 @@
             "type": "object"
           }
         ]
+      },
+      "CloseBrowserPageRequest": {
+        "description": "The person is done with a page: `POST /api/browser-pages/{id}/close`.",
+        "properties": {
+          "finished": {
+            "description": "Whether they did what they opened the page for. The conversation's\nagent then has the page back as it stands. Otherwise the page closes\nand the agent is told that it was not done.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "finished"
+        ],
+        "type": "object"
       },
       "CommunicationConfig": {
         "additionalProperties": false,
@@ -5717,6 +6516,26 @@
         ],
         "type": "object"
       },
+      "OpenBrowserPageRequest": {
+        "description": "Show a page to the person: `POST /api/browser-pages`.\n\nWith `session_id`, the page is the one that conversation's agent uses,\nand the agent is kept from it until it is handed back. Without one, the\npage belongs to no conversation and closes when the person is done; the\nsite's sign-in stays in the browser either way.",
+        "properties": {
+          "address": {
+            "description": "Where to go when there is no page to show yet: always for a page of\nno conversation, and for a conversation whose browser has none open.\nA page that is already open is shown as it stands.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "OpeningAccount": {
         "description": "What a turn's requests held ahead of the conversation, and what the turn\nsaid had changed since that was first sent.",
         "properties": {
@@ -7791,6 +8610,30 @@
               "secret_id",
               "name",
               "site"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Using a page of the agent's browser themselves, to do something there\nthat is theirs alone to do, such as signing in. Allowing it says that\nit is done and gives the page back to the agent.",
+            "properties": {
+              "kind": {
+                "const": "sign_in",
+                "type": "string"
+              },
+              "session_id": {
+                "description": "The session whose page it is, which a client asks for the page by\n(`browser_page::OpenBrowserPageRequest`).",
+                "format": "uuid",
+                "type": "string"
+              },
+              "site": {
+                "description": "The origin of the page: its scheme, host and any port of its own,\nsuch as `https://example.org`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "site",
+              "session_id"
             ],
             "type": "object"
           },
@@ -18097,6 +18940,168 @@
           }
         },
         "summary": "Answer a waiting question: allow what it asks, with one of the scopes it offers, or refuse it."
+      }
+    },
+    "/api/browser-pages": {
+      "get": {
+        "operationId": "list_browser_pages",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserPageListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the pages of the browser the person has open."
+      },
+      "post": {
+        "operationId": "open_browser_page",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenBrowserPageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserPageSummary"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Show the person a page of the browser to use themselves: the one a conversation's agent has open, or one at an address. The agent is kept from it until it is closed."
+      }
+    },
+    "/api/browser-pages/{id}/close": {
+      "post": {
+        "operationId": "close_browser_page",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloseBrowserPageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Success, no body."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Finish with a page: hand it back to the conversation's agent, or close it undone."
+      }
+    },
+    "/api/browser-pages/{id}/input": {
+      "post": {
+        "operationId": "use_browser_page",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowserPageInputRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Success, no body."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Click, type and move about on a page the person has open."
+      }
+    },
+    "/api/browser-pages/{id}/view": {
+      "get": {
+        "operationId": "view_browser_page",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "seen",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserPageView"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read what a page the person has open shows. With `seen`, wait for it to change."
       }
     },
     "/api/capabilities": {

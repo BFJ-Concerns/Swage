@@ -29,4 +29,14 @@ name: string,
  * The site's origin: its scheme, host and any port of its own,
  * such as `https://example.org`.
  */
-site: string, } | { "kind": "unsandboxed" } | { "kind": "unrestricted" };
+site: string, } | { "kind": "sign_in",
+/**
+ * The origin of the page: its scheme, host and any port of its own,
+ * such as `https://example.org`.
+ */
+site: string,
+/**
+ * The session whose page it is, which a client asks for the page by
+ * (`browser_page::OpenBrowserPageRequest`).
+ */
+session_id: string, } | { "kind": "unsandboxed" } | { "kind": "unrestricted" };

@@ -244,12 +244,16 @@ pub enum BrowserPageInput {
     Key {
         key: String,
         #[serde(default)]
+        #[ts(optional, as = "Option<_>")]
         shift: bool,
         #[serde(default)]
+        #[ts(optional, as = "Option<_>")]
         control: bool,
         #[serde(default)]
+        #[ts(optional, as = "Option<_>")]
         alt: bool,
         #[serde(default)]
+        #[ts(optional, as = "Option<_>")]
         meta: bool,
     },
     /// Type where the page's cursor is.
