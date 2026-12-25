@@ -236,6 +236,7 @@ async fn operator_search_queries_sessions_messages_approvals_runs_and_deliveries
             gate: None,
             next_run_at: None,
             last_run_at: None,
+            limits_handed_on: None,
         })
         .await
         .unwrap();
@@ -381,6 +382,7 @@ async fn audit_trail_survives_restart_for_approvals_deliveries_and_runs() {
             gate: None,
             next_run_at: None,
             last_run_at: None,
+            limits_handed_on: None,
         })
         .await
         .unwrap();
@@ -526,6 +528,7 @@ async fn operator_usage_reports_run_level_and_aggregate_costs() {
             gate: None,
             next_run_at: None,
             last_run_at: None,
+            limits_handed_on: None,
         })
         .await
         .unwrap();

@@ -1186,7 +1186,8 @@ async fn step_failure_policy_ignores_an_unselected_failure_and_a_selected_step_t
 
 /// Whose work a fresh reply is stands on the record before the reply begins,
 /// so what it starts finds it, and an agent that stops waiting on its
-/// control takes nothing from the account.
+/// control takes nothing from the account. The reply keeps that agent's
+/// limits.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fresh_reply_an_agent_asked_for_is_its_work_before_it_begins() {
     use swage_storage::store::SessionStore;
@@ -1214,6 +1215,7 @@ async fn a_fresh_reply_an_agent_asked_for_is_its_work_before_it_begins() {
         agent_id: "gateway".into(),
         policy: None,
         turn_id: None,
+        access: None,
     }
     .into();
     let (events, mut heard) = mpsc::unbounded_channel();
@@ -1259,6 +1261,12 @@ async fn a_fresh_reply_an_agent_asked_for_is_its_work_before_it_begins() {
         .unwrap()
         .expect("kept before the reply begins");
     assert_eq!(behind.sessions, [agents_session]);
+    let turn = conversation.storage.get_turn(turn_id).await.unwrap();
+    assert_eq!(
+        turn.unwrap().attribution.limits_handed_on,
+        agent.limits().await.stored(),
+        "the reply is held to what the agent had"
+    );
     let acts: Vec<_> = conversation
         .storage
         .list_audit_events()

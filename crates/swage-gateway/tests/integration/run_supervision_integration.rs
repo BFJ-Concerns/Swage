@@ -325,6 +325,7 @@ async fn operator_runs_survive_restart_with_durable_history() {
             gate: None,
             next_run_at: None,
             last_run_at: None,
+            limits_handed_on: None,
         })
         .await
         .unwrap();
@@ -597,6 +598,7 @@ async fn a_loaded_schedule_run_survives_a_missing_topic_lookup() {
             gate: None,
             next_run_at: None,
             last_run_at: None,
+            limits_handed_on: None,
         })
         .await
         .unwrap();

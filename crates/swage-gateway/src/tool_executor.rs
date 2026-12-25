@@ -95,8 +95,8 @@ pub struct GatewayToolContext {
     /// plugin's brokered process): the sandbox its commands run in, or
     /// none where the turn runs without one.
     process_placement: Option<Arc<crate::plugin::process::ProcessPlacement>>,
-    /// What the turn may use, for a tool that opens something of its own to
-    /// the run: a site.
+    /// What the turn this call belongs to may use, for a tool that opens
+    /// something of its own to the run, as a site, or that hands on work.
     pub(crate) access: Option<Arc<crate::turn::TurnAccess>>,
     /// The places outside the turn's own that it took or was allowed, each
     /// open to the file tools for the access it was given for.
@@ -242,6 +242,16 @@ impl GatewayToolContext {
         self.invocation = Some(ToolInvocation::ReplyAction(action));
         self.base.turn_id = None;
         self
+    }
+
+    /// What the turn this call belongs to may use.
+    pub(crate) fn access(&self) -> Option<&Arc<crate::turn::TurnAccess>> {
+        self.access.as_ref()
+    }
+
+    /// The limits the call's work came with, where another run handed it on.
+    pub(crate) fn handed_on(&self) -> Option<&crate::turn::HandedOn> {
+        self.access.as_ref()?.handed_on()
     }
 
     pub(crate) fn invocation(&self) -> Option<&ToolInvocation> {
@@ -723,10 +733,22 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             python.boundary = PythonBoundary::Host;
         }
         let mut result = loop {
-            let refused = match self
-                .run_call(tool, tool_name, &params, ctx, &mut gateway_ctx, unconfined)
-                .await
-            {
+            let open = match (&self.access, call.here) {
+                (Some(access), true) => {
+                    access
+                        .check_writes(ctx.allowed_paths(), tool_name, &params, &gateway_ctx)
+                        .await
+                }
+                _ => Ok(()),
+            };
+            let ran = match open {
+                Ok(()) => {
+                    self.run_call(tool, tool_name, &params, ctx, &mut gateway_ctx, unconfined)
+                        .await
+                }
+                Err(shut) => Err(shut.before_execution()),
+            };
+            let refused = match ran {
                 Err(ToolError::RequiresLocationApproval { request }) => request,
                 settled => break settled?,
             };
@@ -814,6 +836,7 @@ impl GatewayExecutionStrategy {
     /// may read.
     async fn file_access_context(&self, ctx: &dyn ToolContext) -> GatewayToolContext {
         let mut gateway_ctx = self.gateway_context(ctx);
+        let known = gateway_ctx.base.allowed_paths.len();
         crate::turn::refresh_attachment_roots(
             &self.storage,
             ctx.session_id(),
@@ -821,7 +844,9 @@ impl GatewayExecutionStrategy {
         )
         .await;
         if let Some(access) = &self.access {
-            gateway_ctx.taken_places = access.taken_folders();
+            gateway_ctx.taken_places = access
+                .settle_places(&mut gateway_ctx.base.allowed_paths, known)
+                .await;
         }
         // A process started for the call runs where a command would now.
         if let Some(sandbox) = &self.turn_sandbox {

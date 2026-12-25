@@ -671,6 +671,7 @@ async fn dispatch_on_behalf_with(
                                 std::path::Path::new(&request.path),
                                 request.access,
                                 request.within_private.as_deref().map(std::path::Path::new),
+                                ctx.handed_on(),
                             )
                             .await
                         }
@@ -798,7 +799,7 @@ impl NestedToolRuntime {
                     let each_time =
                         self.dispatcher
                             .asks_each_time(&subject, &gated_name, &gated_arguments);
-                    if each_time || !self.answered(ctx, &subject).await {
+                    if each_time || !self.answered(&gateway_ctx, &subject).await {
                         let prompt = self
                             .dispatcher
                             .approval_prompt(
@@ -891,11 +892,16 @@ impl NestedToolRuntime {
     }
 
     /// Whether an answer the session keeps covers `subject`.
-    async fn answered(&self, ctx: &SerializableToolContext, subject: &QuestionSubject) -> bool {
+    async fn answered(
+        &self,
+        ctx: &crate::tool_executor::GatewayToolContext,
+        subject: &QuestionSubject,
+    ) -> bool {
         match (&self.app_state, Uuid::parse_str(ctx.session_id())) {
             (Some(state), Ok(session_id)) => {
                 crate::question::SessionAnswers::load(state, Some(session_id), None)
                     .await
+                    .within(ctx.handed_on())
                     .cover(subject)
             }
             _ => false,
@@ -928,6 +934,7 @@ impl NestedToolRuntime {
                 std::path::Path::new(path),
                 access,
                 within_private.as_deref().map(std::path::Path::new),
+                gateway_ctx.handed_on(),
             )
             .await
         {

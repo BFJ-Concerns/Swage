@@ -460,7 +460,7 @@ async fn exercise_detached_cancellation(via_session_stop: bool) {
         placement_fixture.path().join("swage-home"),
     )
     .with_worktree_root(placement_fixture.path().join("worker-worktrees"));
-    let handler = GatewayDelegationHandler::new(state.clone());
+    let handler = GatewayDelegationHandler::unlimited_for_tests(state.clone());
     let delegated_cwd = disposable().expect("delegated cwd");
     init_test_git_repository(delegated_cwd.path());
     storage
@@ -1269,7 +1269,7 @@ async fn exercise_nested_detached_ending(mode: DelegateCompletionMode) {
         None,
     );
 
-    let handler = GatewayDelegationHandler::new(state.clone());
+    let handler = GatewayDelegationHandler::unlimited_for_tests(state.clone());
     let delegation = tokio::spawn(async move {
         handler
             .handle_delegation(

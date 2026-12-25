@@ -746,6 +746,31 @@ asking. A conversation, topic or install that used it now runs with **Only
 what you gave it**, asking before changes, and `permission_preset = "read_only"` in a configuration file
 is read as those two lines.
 
+### Work an agent hands on
+
+Work an agent hands to another agent, a schedule, a workflow or another
+conversation keeps the limits of the agent that handed it on, however freely
+the one that does the work runs. An agent under **Only what you gave it** that
+delegates to one with **No limits** gets no more done by it than it could have
+done itself: the same folders are open, and the same things ask or are refused.
+The one that does the work keeps the folder Swage makes for it, and any limits
+of its own that are narrower still.
+
+- **Messages.** A message an agent sends to another conversation is answered
+  within the sender's limits. If that conversation is busy, the message waits
+  and is answered on its own afterwards. What you write in the same
+  conversation is answered as the conversation itself runs.
+- **Schedules.** Every run of a schedule an agent made keeps the limits that
+  agent had when it made it. If another agent changes, resumes or runs it, the
+  narrower of the two holds. Change the schedule yourself and it is yours:
+  its runs have no limits but those of the conversation they run in.
+- **Workflows.** A workflow an agent saves or starts holds every agent it
+  calls the same way, workflows it starts in turn included. One an agent saved
+  is held to that agent's limits even when you start it, until you save a
+  change to it yourself.
+
+A folder you attach or allow later does not reach work already handed on.
+
 ### Skipping questions
 
 Setting `dangerously_skip_permissions = true` in the session or gateway

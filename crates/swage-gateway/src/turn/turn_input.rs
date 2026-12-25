@@ -15,9 +15,10 @@ use swage_protocol::plugin::ReplyControlRequest;
 use swage_storage::MessageOrigin;
 
 use super::{
-    AppState, ContentPart, GatewayError, MessageAttachment, Uuid, apply_dispatch_bounds,
-    apply_dispatch_task_bounds, apply_task_definition, apply_workflow_call_tools,
-    conversation_model_config, load_agent_config, resolve_offered_model_key,
+    AppState, ContentPart, GatewayError, HandedOn, Limits, MessageAttachment, Uuid,
+    apply_dispatch_bounds, apply_dispatch_task_bounds, apply_task_definition,
+    apply_workflow_call_tools, conversation_model_config, load_agent_config,
+    resolve_offered_model_key,
 };
 
 /// What a caller submits for one turn: the message text, the content parts
@@ -292,6 +293,21 @@ pub(crate) async fn resolve_turn_admission_config(
     session: &swage_storage::Session,
     instructions: Option<&str>,
 ) -> Result<(swage_config::ResolvedConfig, bool), GatewayError> {
+    let (config, task_defines_output_retries, _) =
+        resolve_turn_config_within(state, scope, session, instructions, Limits::NONE).await?;
+    Ok((config, task_defines_output_retries))
+}
+
+/// The configuration [`resolve_turn_admission_config`] resolves, for a turn
+/// doing work that came with `limits`: held to them, with what the turn's
+/// own account keeps of them.
+pub(crate) async fn resolve_turn_config_within(
+    state: &AppState,
+    scope: &swage_core::ScopeLocation,
+    session: &swage_storage::Session,
+    instructions: Option<&str>,
+    limits: Limits,
+) -> Result<(swage_config::ResolvedConfig, bool, Option<HandedOn>), GatewayError> {
     let topic_id = session.topic_id;
     let session_id = session.id;
     // The session's topic and agent layers overlaid on the running
@@ -358,11 +374,12 @@ pub(crate) async fn resolve_turn_admission_config(
     )
     .await?;
     config.set_permission_choice(choice);
+    let handed_on = limits.hold(&mut config);
     // The unrestricted preset relaxes the sandbox for this session.
     config.sandbox.enabled =
         super::workspace::session_policy(&config, &state.config).requests_sandbox();
 
-    Ok((config, task_defines_output_retries))
+    Ok((config, task_defines_output_retries, handed_on))
 }
 
 /// Resolve the request's effective model and admit its attachments against

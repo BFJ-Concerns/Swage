@@ -42,6 +42,8 @@ pub(super) struct SandboxDegradationApprovalRequest<'a> {
     pub(super) prompt: String,
     pub(super) context: serde_json::Value,
     pub(super) cancel_token: &'a CancellationToken,
+    /// The limits the turn's work came with, where another run handed it on.
+    pub(super) handed_on: Option<&'a super::HandedOn>,
 }
 
 pub(super) async fn request_sandbox_degradation_approval(
@@ -57,6 +59,7 @@ pub(super) async fn request_sandbox_degradation_approval(
         prompt,
         context,
         cancel_token,
+        handed_on,
     } = request;
     let subject = QuestionSubject::Unsandboxed;
     // A question with no timer waits until it is answered or the turn is
@@ -77,6 +80,7 @@ pub(super) async fn request_sandbox_degradation_approval(
     // not put again.
     if crate::question::SessionAnswers::load(state, Some(session_id), None)
         .await
+        .within(handed_on)
         .cover(&subject)
     {
         return Ok(SandboxDegradationApproval::Approved);

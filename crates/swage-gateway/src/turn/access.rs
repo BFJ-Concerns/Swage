@@ -40,6 +40,7 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 use swage_core::ToolError;
+use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::question::{
     AnswerScope, LocationAccess, QuestionOwner, QuestionSubject,
 };
@@ -57,8 +58,9 @@ use super::dispatcher::{
     sandbox_path,
 };
 use super::{
-    AgentConfig, AppState, ToolRootSource, TrustedWorkspacePath, TrustedWorkspacePolicy, Uuid,
-    expand_require_approval_entries, load_workspace_attachment_access,
+    AgentConfig, AppState, HandedOn, Limits, ToolRootSource, TrustedWorkspacePath,
+    TrustedWorkspacePolicy, Uuid, expand_require_approval_entries,
+    load_workspace_attachment_access, recorded_placement,
 };
 
 /// What one turn may use.
@@ -70,9 +72,8 @@ pub(crate) struct TurnAccess {
     pub(super) topic_id: Option<Uuid>,
     pub(super) active_workspace_attachment_id: Option<Uuid>,
     pub(super) session_id: Option<Uuid>,
-    /// What the run that handed this turn its work could use, as it was kept
-    /// with the work (`RunAccess::hand_on`).
-    pub(super) handed_on: Option<RunAccess>,
+    /// The limits the turn's work came with, where another run handed it on.
+    pub(super) handed_on: Option<HandedOn>,
     pub(super) taken: SinceItBegan,
 }
 
@@ -86,6 +87,14 @@ pub(super) struct SinceItBegan {
     /// The sites a command was kept from since the last result was
     /// explained: the proxy sees the connection and not the call.
     sites_refused: Mutex<Vec<String>>,
+}
+
+impl std::fmt::Debug for TurnAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnAccess")
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The call that named something, for the question and the record.
@@ -169,27 +178,59 @@ impl TurnAccess {
         self.account(&policy, &answers)
     }
 
+    /// The limits to keep with work the turn hands on now.
+    pub(crate) async fn hand_on(&self) -> Limits {
+        let mut account = self.now().await;
+        if self.skips_questions() {
+            // Whatever waits for a yes here is had by naming it.
+            account.asks.clear();
+            if account.preset == PermissionPreset::Workspace {
+                account.preset = PermissionPreset::TakesWhatItNeeds;
+            }
+        }
+        Limits::of(account.hand_on())
+    }
+
+    /// The account to hold a call's own writes to, for a turn whose work came
+    /// with limits. The folders the turn's conversation gave it are among
+    /// the places a file tool works in, whatever the limits.
+    pub(crate) async fn held(&self) -> Option<RunAccess> {
+        match self.handed_on {
+            Some(_) => Some(self.now().await),
+            None => None,
+        }
+    }
+
+    /// The limits the turn's work came with, where another run handed it on.
+    pub(crate) fn handed_on(&self) -> Option<&HandedOn> {
+        self.handed_on.as_ref()
+    }
+
+    /// Of the places a call may work in, those opened since the turn began:
+    /// a yes the person gave the call itself is among them.
+    pub(crate) fn opened_since<'a>(&self, places: &'a [PathBuf]) -> &'a [PathBuf] {
+        places
+            .strip_prefix(self.agent_config.allowed_paths.as_slice())
+            .unwrap_or_default()
+    }
+
     /// The folders open to the turn as the record stands now, for the
-    /// sandbox policy: those it was given, those it took, and none past the
-    /// limits it was handed. The account they were worked out from comes
-    /// with them, for the rest of the policy.
+    /// sandbox policy: those it was given, those it took, those the run that
+    /// handed on its work had, and none past the limits it was handed. The
+    /// account they were worked out from comes with them, for the rest of
+    /// the policy.
     pub(super) async fn folders(&self) -> (TrustedWorkspacePolicy, RunAccess) {
         let (mut policy, answers) = self.given().await;
         let access = self.account(&policy, &answers);
         // What the turn was given and may not write, it may still read, as
         // it may read whatever is not private.
-        let writable = |path: &Path| {
-            path_text(&sandbox_path(path)).is_some_and(|path| {
-                access.standing(&Resource::folder(path, LocationAccess::Write)) == Standing::Has
-            })
-        };
         policy.changes_wait = access.holds_changes();
         for workspace in policy
             .active_workspace
             .iter_mut()
             .chain(&mut policy.attachments)
         {
-            if workspace.is_trusted && workspace.can_write && !writable(&workspace.path) {
+            if workspace.is_trusted && workspace.can_write && !writable(&access, &workspace.path) {
                 // Attached for reading alone, it would keep the turn from
                 // writing a folder inside it that the turn does have.
                 workspace.is_trusted = false;
@@ -199,11 +240,14 @@ impl TurnAccess {
             }
         }
         for (path, granted) in &mut policy.remembered_locations {
-            if !writable(path) {
+            if !writable(&access, path) {
                 *granted = LocationAccess::Read;
             }
         }
         policy.remembered_locations.extend(self.taken_folders());
+        policy
+            .remembered_locations
+            .extend(self.folders_handed_on(&access));
         let machine = Resource::folder("/", LocationAccess::Write);
         if access.standing(&machine) == Standing::Has {
             policy
@@ -213,15 +257,70 @@ impl TurnAccess {
         (policy, access)
     }
 
-    /// The folders the turn took or was allowed since it began.
-    pub(crate) fn taken_folders(&self) -> Vec<(PathBuf, LocationAccess)> {
-        self.taken()
-            .iter()
-            .filter_map(|resource| match &resource.item {
-                ResourceItem::Folder { path, access } => Some((PathBuf::from(path), *access)),
-                _ => None,
-            })
+    /// The folders the run that handed on the work had which are open to
+    /// this one too, by `access`, its account.
+    fn folders_handed_on(&self, access: &RunAccess) -> Vec<(PathBuf, LocationAccess)> {
+        let Some(handed_on) = &self.handed_on else {
+            return Vec::new();
+        };
+        let had = |level| handed_on.access.open_folders(level);
+        had(LocationAccess::Write)
+            .into_iter()
+            .chain(had(LocationAccess::Read))
+            .filter(|folder| access.standing(folder) == Standing::Has)
+            .filter_map(folder_of)
             .collect()
+    }
+
+    /// Settle the places a call may work in, which are open for writing, and
+    /// give the further ones open to it: what the turn took or was allowed,
+    /// and what the run that handed on its work had. Those from the one at
+    /// `known` on were attached to the conversation since the turn began, and
+    /// stay where the limits the turn was handed leave them open.
+    pub(crate) async fn settle_places(
+        &self,
+        places: &mut Vec<PathBuf>,
+        known: usize,
+    ) -> Vec<(PathBuf, LocationAccess)> {
+        let mut further = self.taken_folders();
+        if let Some(held) = self.held().await {
+            let mut at = 0..;
+            places.retain(|path| at.next() < Some(known) || writable(&held, path));
+            further.extend(self.folders_handed_on(&held));
+        }
+        further
+    }
+
+    /// Hold a file tool's writes to the limits the turn was handed, among
+    /// the places `opened_to` its call.
+    pub(crate) async fn check_writes(
+        &self,
+        opened_to: &[PathBuf],
+        tool_name: &str,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<(), ToolError> {
+        let Some(held) = self.held().await else {
+            return Ok(());
+        };
+        crate::tool::workspace::require_open_for_writing(
+            &held,
+            self.opened_since(opened_to),
+            tool_name,
+            params,
+            ctx,
+        )
+    }
+
+    /// The folders the turn took or was allowed since it began.
+    fn taken_folders(&self) -> Vec<(PathBuf, LocationAccess)> {
+        self.taken().iter().cloned().filter_map(folder_of).collect()
+    }
+
+    /// Whether what waits for a yes is had without one, as the person set the
+    /// gateway or the agent to run.
+    fn skips_questions(&self) -> bool {
+        super::session_policy(&self.config, &self.state.config).skip_questions
     }
 
     /// Have each of `needs` before `call` runs, or refuse the call with none
@@ -856,19 +955,34 @@ impl TurnAccess {
             .chain(listed_sites)
             .chain(listed_services)
             .collect();
+        // A worktree made for the worker is its own too.
+        let worktree = policy.active_workspace.as_ref().filter(|workspace| {
+            recorded_placement(self.session_metadata.as_ref())
+                .ok()
+                .flatten()
+                .is_some_and(|placement| {
+                    workspace.can_write && !placement.path.starts_with(&placement.authority_path)
+                })
+        });
         let own_directory = (self.agent_config.working_directory_source
             == Some(ToolRootSource::ManagedScratch))
         .then_some(&self.agent_config.working_directory);
         let own = own_directory
             .into_iter()
             .chain(&self.agent_config.tool_output_directory)
+            .chain(worktree.map(|workspace| &workspace.path))
             .filter_map(|path| folder(path, LocationAccess::Write))
             .chain(self.taken().iter().cloned())
             .collect();
         let deny = &self.config.runtime.tools.permissions.deny;
         let install_deny = &self.state.active_config().runtime.tools.permissions.deny;
         RunAccess {
-            preset: self.config.permission_preset,
+            preset: self
+                .handed_on
+                .as_ref()
+                .map_or(self.config.permission_preset, |handed_on| {
+                    handed_on.own_preset
+                }),
             asks_before_changes: self.config.ask_before_changes,
             refused: deny
                 .iter()
@@ -880,7 +994,10 @@ impl TurnAccess {
             held,
             own,
             home: home_folder(),
-            handed_on: self.handed_on.clone().map(Box::new),
+            handed_on: self
+                .handed_on
+                .as_ref()
+                .map(|handed_on| Box::new(handed_on.access.clone())),
         }
     }
 
@@ -949,6 +1066,20 @@ pub(crate) fn home_folder() -> Option<PathBuf> {
 
 fn tool_named(name: &str) -> Resource {
     Resource::here(ResourceItem::Tool { name: name.into() })
+}
+
+/// Whether a run may write to `path`, by `access`, its account.
+fn writable(access: &RunAccess, path: &Path) -> bool {
+    path_text(&sandbox_path(path)).is_some_and(|path| {
+        access.standing(&Resource::folder(path, LocationAccess::Write)) == Standing::Has
+    })
+}
+
+fn folder_of(resource: Resource) -> Option<(PathBuf, LocationAccess)> {
+    match resource.item {
+        ResourceItem::Folder { path, access } => Some((path.into(), access)),
+        _ => None,
+    }
 }
 
 fn path_text(path: &Path) -> Option<String> {

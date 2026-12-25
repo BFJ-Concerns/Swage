@@ -1392,7 +1392,8 @@ describe("ambient channel control path", () => {
     await sendDraft();
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-picked"));
     expect(createConversation).toHaveBeenCalledExactlyOnceWith(
-      topic.id, null, null, null, { preset: "unrestricted_but_asks", confirmed: false },
+      topic.id, null, null, null,
+      { preset: "unrestricted_but_asks", ask_before_changes: false, confirmed: false },
     );
 
     // The next session starts from its topic again.

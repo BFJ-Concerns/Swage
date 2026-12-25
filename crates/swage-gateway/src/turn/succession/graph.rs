@@ -415,6 +415,7 @@ impl SummaryExecutor<'_> {
                     input,
                     std::time::Duration::from_secs(120),
                     Some(visit.session_id),
+                    Some(visit.turn_id),
                     Some(visit.topic_id),
                     visit.model_key.clone(),
                     Some(&call.step.id),

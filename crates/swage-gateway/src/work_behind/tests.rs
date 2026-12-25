@@ -162,6 +162,7 @@ impl Installation {
             },
             "schedule",
             author,
+            crate::turn::Limits::NONE,
         )
         .await
         .map_err(GatewayError::from)
@@ -218,6 +219,7 @@ fn agent_in(session_id: Uuid) -> RouteCaller {
         agent_id: "reviewer".into(),
         policy: None,
         turn_id: None,
+        access: None,
     }
     .into()
 }
@@ -315,6 +317,7 @@ async fn what_a_schedule_fired_stays_the_work_of_each_agent_that_set_it_going() 
         },
         "schedule",
         Some(agent),
+        crate::turn::Limits::NONE,
     )
     .await
     .map_err(GatewayError::from)
@@ -329,10 +332,16 @@ async fn what_a_schedule_fired_stays_the_work_of_each_agent_that_set_it_going() 
     crate::schedule::pause_schedule(state, schedule)
         .await
         .expect("paused");
-    crate::schedule::resume_schedule_change(state, schedule, "schedule", Some(agent))
-        .await
-        .map_err(GatewayError::from)
-        .expect("resumed");
+    crate::schedule::resume_schedule_change(
+        state,
+        schedule,
+        "schedule",
+        Some(agent),
+        crate::turn::Limits::NONE,
+    )
+    .await
+    .map_err(GatewayError::from)
+    .expect("resumed");
     crate::schedule::trigger_schedule(state, schedule)
         .await
         .expect("fired");
@@ -410,6 +419,7 @@ async fn a_queued_firing_and_a_fresh_session_keep_whose_work_they_are() {
         },
         "schedule",
         Some(agent),
+        crate::turn::Limits::NONE,
     )
     .await
     .map_err(GatewayError::from)
@@ -460,6 +470,7 @@ async fn a_schedule_with_only_its_changes_recorded_is_read_from_them() {
             gate: None,
             next_run_at: None,
             last_run_at: None,
+            limits_handed_on: None,
         })
         .await
         .expect("a schedule");

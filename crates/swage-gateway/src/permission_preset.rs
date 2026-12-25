@@ -173,7 +173,9 @@ pub(crate) async fn admit_start(
     }
     let session = read_session(state, agent.session_id).await?;
     let own = session_choice(state, &session).await?;
-    if named.0.is_some_and(|preset| own.preset.is_narrower_than(preset))
+    if named
+        .0
+        .is_some_and(|preset| own.preset.is_narrower_than(preset))
         || (own.ask_before_changes && named.1 == Some(false))
     {
         return Err(ApiError::conflict(format!(
@@ -204,7 +206,10 @@ pub(crate) async fn finish_start(
     if chosen == (None, None) {
         return Ok(());
     }
-    if let Some(preset) = chosen.0.filter(|preset| *preset != started.permission_preset) {
+    if let Some(preset) = chosen
+        .0
+        .filter(|preset| *preset != started.permission_preset)
+    {
         let request = SwitchPermissionPresetRequest {
             preset,
             ask_before_changes: chosen.1,
@@ -1269,6 +1274,7 @@ mod tests {
             agent_id: "gateway".into(),
             policy: None,
             turn_id: None,
+            access: None,
         }
         .into()
     }

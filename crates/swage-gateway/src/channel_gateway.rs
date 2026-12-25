@@ -246,6 +246,7 @@ async fn handle_inbound(
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
                 targets,
                 found_holding,
+                crate::turn::Limits::NONE,
             )
             .await?;
             return Ok(ChannelInboundResponse {
@@ -600,6 +601,7 @@ async fn queue_channel_rows(
             attachments: Vec::new(),
             schedule_run_id: None,
             channel_message_ids: vec![row.id],
+            limits_handed_on: None,
         })
         .collect();
     let found_holding = state.turn_ownership.session(session_id).holder().await;
@@ -1978,6 +1980,7 @@ mod tests {
                 gate: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();

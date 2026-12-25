@@ -98,7 +98,7 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
         ]),
         None,
     );
-    let handler = GatewayDelegationHandler::new(state.clone());
+    let handler = GatewayDelegationHandler::unlimited_for_tests(state.clone());
     for call_id in ["first", "continue"] {
         let outcome = handler
             .handle_delegation(
@@ -291,7 +291,7 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
         ]),
         None,
     );
-    let handler = GatewayDelegationHandler::new(state.clone());
+    let handler = GatewayDelegationHandler::unlimited_for_tests(state.clone());
 
     handler
         .handle_delegation(
@@ -767,7 +767,7 @@ async fn continue_child_after_selection_change(invalid_pin: bool, registered: Op
         })
         .await
         .unwrap();
-    let handler = GatewayDelegationHandler::new(state.clone());
+    let handler = GatewayDelegationHandler::unlimited_for_tests(state.clone());
     handler
         .handle_delegation(
             "a",
@@ -1004,7 +1004,7 @@ async fn a_continued_named_child_runs_under_its_own_sessions_preset() {
         config,
     )
     .await;
-    let handler = GatewayDelegationHandler::new(state.clone());
+    let handler = GatewayDelegationHandler::unlimited_for_tests(state.clone());
     let delegate = |message: &'static str| {
         handler.handle_delegation(
             "a",
@@ -1210,7 +1210,7 @@ async fn delegated_turn_uses_its_own_catalogue_key_for_plugin_settings() {
         .await
         .unwrap();
     }
-    let outcome = GatewayDelegationHandler::new(state)
+    let outcome = GatewayDelegationHandler::unlimited_for_tests(state)
         .handle_delegation(
             "a",
             "Read my preferences",
@@ -1316,7 +1316,7 @@ async fn a_delegation_in_a_scope_with_every_model_switched_off_reaches_no_provid
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
-    let error = GatewayDelegationHandler::new(state)
+    let error = GatewayDelegationHandler::unlimited_for_tests(state)
         .handle_delegation(
             "gateway",
             "answer",
@@ -1381,7 +1381,7 @@ async fn a_detached_continuation_keeps_whose_message_set_it_going() {
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
-    let handler = GatewayDelegationHandler::new(state.clone());
+    let handler = GatewayDelegationHandler::unlimited_for_tests(state.clone());
     let mut continued = None;
     for (sent, mode) in [
         (false, DelegateCompletionMode::Wait),

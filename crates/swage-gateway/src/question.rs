@@ -103,13 +103,15 @@ pub(crate) async fn remember_answer(
 /// place holding the path, does not open it (`FilesystemAuthority`); the
 /// call's tool still checks each attachment's write limit itself. A placed
 /// worker's directory is its whole filesystem authority, so its session
-/// opens nothing this way. A store that cannot be read opens nothing.
+/// opens nothing this way. Work handed on is opened nothing past the limits
+/// it came with. A store that cannot be read opens nothing.
 pub(crate) async fn remembered_location_root(
     state: &AppState,
     session_id: Uuid,
     path: &Path,
     access: LocationAccess,
     within_private: Option<&Path>,
+    handed_on: Option<&crate::turn::HandedOn>,
 ) -> Option<PathBuf> {
     match state.storage.get_session(session_id).await {
         Ok(Some(session))
@@ -122,6 +124,7 @@ pub(crate) async fn remembered_location_root(
     }
     let remembered = SessionAnswers::load(state, Some(session_id), None)
         .await
+        .within(handed_on)
         .locations();
     let masked_paths: Vec<PathBuf> = within_private.map(Path::to_path_buf).into_iter().collect();
     let authority = swage_tool::filesystem_authority::FilesystemAuthority {
@@ -311,6 +314,15 @@ impl SessionAnswers {
                 .map(|answer| answer.subject)
                 .collect(),
         }
+    }
+
+    /// These answers less those that would open to a turn something the run
+    /// that handed on its work did not have.
+    pub(crate) fn within(mut self, handed_on: Option<&crate::turn::HandedOn>) -> Self {
+        if let Some(handed_on) = handed_on {
+            self.allowed.retain(|subject| handed_on.leaves(subject));
+        }
+        self
     }
 
     /// Whether the person has already allowed what `asked` asks about.

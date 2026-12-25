@@ -646,6 +646,54 @@ fn require_attachment_write_access(
     Ok(())
 }
 
+/// The paths a native file tool's call would write to, as it names them.
+fn native_write_paths<'a>(tool_name: &str, params: &'a Value) -> Result<Vec<&'a str>, ToolError> {
+    match tool_name {
+        "file_write" => Ok(params["path"].as_str().into_iter().collect()),
+        "file_edit" => params["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|change| super::file_edit::parse_change_path(change, tool_name))
+            .collect(),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Refuses a native file mutation in a folder `held`, the account of a run
+/// whose work came with limits, does not have for writing, as one outside
+/// every folder the call may work in is refused: by asking for it. `opened`
+/// are the folders opened to this call since the run began.
+pub(crate) fn require_open_for_writing(
+    held: &swage_tool::run_access::RunAccess,
+    opened: &[PathBuf],
+    tool_name: &str,
+    params: &Value,
+    ctx: &dyn ToolContext,
+) -> Result<(), ToolError> {
+    use swage_protocol::client::resource::{Resource, Standing};
+    for requested in native_write_paths(tool_name, params)? {
+        let Some(path) = resolve_request(ctx, requested) else {
+            // The tool says itself what is wrong with the path.
+            continue;
+        };
+        let open = opened.iter().any(|folder| path.starts_with(folder))
+            || path.to_str().is_some_and(|path| {
+                held.standing(&Resource::folder(path, LocationAccess::Write)) == Standing::Has
+            });
+        if !open {
+            return Err(location_approval_error(
+                tool_name,
+                ctx,
+                requested,
+                LocationAccess::Write,
+                false,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Checks attachment access before native file mutations leave the gateway.
 /// Device paths outside gateway attachments remain governed by the device.
 pub(crate) async fn require_native_file_write_access(
@@ -654,16 +702,7 @@ pub(crate) async fn require_native_file_write_access(
     ctx: &dyn ToolContext,
     device_owned: bool,
 ) -> Result<(), ToolError> {
-    let paths: Vec<&str> = match tool_name {
-        "file_write" => params["path"].as_str().into_iter().collect(),
-        "file_edit" => params["changes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|change| super::file_edit::parse_change_path(change, tool_name))
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => return Ok(()),
-    };
+    let paths = native_write_paths(tool_name, params)?;
     if paths.is_empty() {
         return Ok(());
     }

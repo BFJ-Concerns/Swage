@@ -498,6 +498,7 @@ async fn through_remembered_read(
         std::path::Path::new(&asked.path),
         LocationAccess::Read,
         asked.within_private.as_deref().map(std::path::Path::new),
+        gateway.handed_on(),
     )
     .await?;
     resolve_context_path(&gateway.clone().with_allowed_path(root), requested)

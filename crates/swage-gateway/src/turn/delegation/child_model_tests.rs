@@ -48,7 +48,7 @@ async fn delegate_to_a_marked(
     fixture: &DelegationBoundsFixture,
     light_work: bool,
 ) -> swage_storage::model::Session {
-    let result = GatewayDelegationHandler::new(fixture.state.clone())
+    let result = GatewayDelegationHandler::unlimited_for_tests(fixture.state.clone())
         .handle_delegation(
             "a",
             "first",
@@ -549,7 +549,7 @@ fn assert_own_generation_settings(body: &serde_json::Value) {
 async fn continue_named_child(
     fixture: &DelegationBoundsFixture,
 ) -> Result<swage_agent::DelegationOutcome, swage_agent::AgentError> {
-    GatewayDelegationHandler::new(fixture.state.clone())
+    GatewayDelegationHandler::unlimited_for_tests(fixture.state.clone())
         .handle_delegation(
             "a",
             "again",
@@ -653,7 +653,7 @@ async fn a_conversation_whose_model_is_switched_off_has_its_delegation_refused_b
     )
     .unwrap();
 
-    let refused = GatewayDelegationHandler::new(fixture.state.clone())
+    let refused = GatewayDelegationHandler::unlimited_for_tests(fixture.state.clone())
         .handle_delegation(
             "a",
             "first",

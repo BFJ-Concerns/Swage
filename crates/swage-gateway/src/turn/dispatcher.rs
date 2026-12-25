@@ -81,6 +81,8 @@ pub(crate) struct GatewayDispatcherBuild {
     /// What the session's commands may reach on this machine, or none where
     /// a remote device runs them.
     pub(super) reach: Option<Arc<dyn super::GrantedReach>>,
+    /// What the turn may use, for the work it hands on.
+    pub(crate) access: Arc<TurnAccess>,
     pub(crate) delegated_tools: Option<DelegatedTools>,
     /// The skill folders the build's calls and sandbox may read, which a
     /// caller that resolves the session's active skills after the build
@@ -219,6 +221,9 @@ pub(crate) struct GatewayDispatcherRequest<'a> {
     /// build assembles itself. A `tool_surface` passed in was bound with its
     /// own position, so this applies only when that field is `None`.
     pub(crate) conversation_position: Option<ConversationPosition>,
+    /// The limits the work came with, as the turn's configuration took them
+    /// up (`Limits::hold`). None where a person asked for the work.
+    pub(crate) handed_on: Option<super::HandedOn>,
 }
 
 pub(super) struct TurnSandboxBuild {
@@ -1645,6 +1650,7 @@ pub(crate) async fn build_gateway_dispatcher(
         turn_id,
         call_hook,
         conversation_position,
+        handed_on,
     } = request;
     #[cfg(test)]
     if state.take_dispatcher_build_failure() {
@@ -1653,8 +1659,9 @@ pub(crate) async fn build_gateway_dispatcher(
         });
     }
 
-    let remembered_answers =
-        crate::question::SessionAnswers::load(state, session_id, topic_id).await;
+    let remembered_answers = crate::question::SessionAnswers::load(state, session_id, topic_id)
+        .await
+        .within(handed_on.as_ref());
     let install_config = state.active_config();
 
     let SessionToolSurface {
@@ -1705,7 +1712,7 @@ pub(crate) async fn build_gateway_dispatcher(
         topic_id,
         active_workspace_attachment_id,
         session_id,
-        handed_on: None,
+        handed_on,
         taken: Default::default(),
     });
     // Where the person has put sandboxed commands behind the recording
@@ -1799,7 +1806,7 @@ pub(crate) async fn build_gateway_dispatcher(
         .then(|| Arc::clone(&turn_sandbox) as Arc<dyn super::GrantedReach>);
     let environment = Arc::new(DispatcherEnvironment {
         skill_files,
-        access,
+        access: Arc::clone(&access),
         call_policy,
         state: state.clone(),
         plugin_completion_config: Arc::new(config.clone()),
@@ -1828,6 +1835,7 @@ pub(crate) async fn build_gateway_dispatcher(
         sandbox_guard,
         isolation,
         reach,
+        access,
         delegated_tools,
         skill_files: environment_skill_files,
     })
@@ -2521,6 +2529,7 @@ mod tests {
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
                 conversation_position: None,
+                handed_on: None,
             },
         )
         .await
@@ -2647,6 +2656,7 @@ mod tests {
                 turn_id: Some(turn_id),
                 call_hook: None,
                 conversation_position: None,
+                handed_on: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), turn_id),
@@ -2734,6 +2744,7 @@ mod tests {
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
                 conversation_position: None,
+                handed_on: None,
             },
         )
         .await
@@ -2938,6 +2949,7 @@ mod tests {
                     turn_id: Some(turn_id),
                     call_hook: None,
                     conversation_position: None,
+                    handed_on: None,
                 },
             )
             .await
@@ -3379,6 +3391,7 @@ mod tests {
                 turn_id: Some(sender_turn),
                 call_hook: None,
                 conversation_position: None,
+                handed_on: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), sender_turn),
@@ -3431,6 +3444,7 @@ mod tests {
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
                 conversation_position: None,
+                handed_on: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), Uuid::new_v4()),

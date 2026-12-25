@@ -740,6 +740,7 @@ mod tests {
                 delivery_targets: vec![],
                 channel_message_ids: vec![],
                 schedule_run_id: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();

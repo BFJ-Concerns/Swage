@@ -165,6 +165,7 @@ pub async fn submit_turn(
         )
         .await?;
     }
+    let limits = caller.limits().await;
     let detail = serde_json::json!({
         "message": req.message,
         "thread_id": req.thread_id,
@@ -182,6 +183,7 @@ pub async fn submit_turn(
             req,
             submission_id,
             caller.agent().is_some(),
+            limits,
         )
             .await?;
         crate::stand_in::record(
@@ -207,11 +209,15 @@ pub async fn submit_turn(
     ))
 }
 
+/// Take a message into its conversation, as the turn `id`, now or once the
+/// work ahead of it has ended. That turn alone is held to `limits`, those of
+/// the agent that sent the message.
 pub(crate) async fn accept_submission(
     state: AppState,
     req: SubmitTurnRequest,
     id: Uuid,
     activate_named_skill: bool,
+    limits: crate::turn::Limits,
 ) -> Result<(SubmitTurnResponse, Uuid), ApiError> {
     use swage_storage::model::{NewQueuedTurnInput, NewTurn, TurnAttribution};
 
@@ -303,7 +309,10 @@ pub(crate) async fn accept_submission(
                         user_input: Some(req.message.clone()),
                         parent_turn_id: None,
                     },
-                    TurnAttribution::default(),
+                    TurnAttribution {
+                        limits_handed_on: limits.stored(),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .map(|turn| Some((turn, claim))),
@@ -346,6 +355,7 @@ pub(crate) async fn accept_submission(
                                 delivery_targets: Vec::new(),
                                 schedule_run_id: None,
                                 channel_message_ids: Vec::new(),
+                                limits_handed_on: limits.stored(),
                             },
                         )
                         .await

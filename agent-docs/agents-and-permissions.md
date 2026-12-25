@@ -1080,6 +1080,24 @@ own call is recorded the same way, against the tool. The decisions are:
 | `asked` | The person has been asked. What they said is an event of its own, so one with none after it is a question left waiting |
 | `allowed`, `refused` | What was decided |
 
+The limits go with the work an agent hands on. They are the handing turn's
+whole account at that moment (`TurnAccess::hand_on`), kept as JSON in a
+`limits_handed_on_json` column on what the work is until it runs and on the
+turn that does it: `turns`, `turn_queue`, `schedules`, `workflow_scripts` and
+`workflow_runs`. A conversation keeps none, so a person who writes in it is
+not held by them, and queued messages are drained into one turn only where
+their limits are the same. `Limits` (`swage-gateway/src/turn/handed_on.rs`) is
+the stored form and says how two accounts meet: the smaller of the two holds
+where more than one agent had a hand in the work, and a person who changes a
+schedule or a saved workflow lifts what it kept.
+
+`Limits::hold` is the one place a turn takes them up. It lowers the resolved
+configuration the turn's gates read (the preset, whether changes wait, the
+denied tools, the tools that ask, skipped questions), and the rest is decided by the turn's own
+account, which carries the handed one as `RunAccess::handed_on`. The session
+keeps its own preset. Code that starts a turn for an agent passes the caller's
+`Limits`; `AgentCaller::limits` gives them to a tool or a route.
+
 #### Refusing what acts as the person
 
 A sandboxed process is kept from the gateway's API and from Unix sockets
