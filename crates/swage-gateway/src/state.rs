@@ -511,7 +511,7 @@ pub struct GatewayState {
     restart_required: Arc<AtomicBool>,
     /// The program a restart runs, where this process is a gateway that can
     /// start itself again ([`crate::self_restart`]).
-    pub(crate) restart_program: Option<Arc<std::path::Path>>,
+    pub(crate) fresh_start: Option<Arc<crate::startup::FreshStart>>,
     /// Whether the stop under way is to be followed by a fresh start.
     restart_asked: Arc<AtomicBool>,
     /// The token gate on a binding beyond loopback; open until startup reads
@@ -761,7 +761,7 @@ impl AppState {
             telegram: None,
             recovery_exports: Arc::new(AsyncMutex::new(Vec::new())),
             restart_required: Arc::new(AtomicBool::new(false)),
-            restart_program: None,
+            fresh_start: None,
             restart_asked: Arc::new(AtomicBool::new(false)),
             access_gate: Arc::new(crate::access_gate::AccessGate::open()),
             host_sandbox_finding: Arc::default(),
@@ -832,7 +832,7 @@ impl AppState {
 
     /// Whether this gateway can start itself again.
     pub fn can_restart(&self) -> bool {
-        self.restart_program.is_some()
+        self.fresh_start.is_some()
     }
 
     /// Stop the gateway, and start it again afterwards where `restarting`.

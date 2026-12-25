@@ -2631,7 +2631,7 @@ pub fn restart_status(state: &AppState) -> RestartStatusResponse {
 /// first, so that a restart is refused, and the gateway goes on, where the
 /// fresh start would fail on it.
 pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, ApiError> {
-    let Some(program) = state.restart_program.clone() else {
+    let Some(fresh_start) = state.fresh_start.clone() else {
         return Err(ApiError::validation(
             "this gateway cannot start itself again; stop it and start it where it was started"
                 .to_owned(),
@@ -2640,7 +2640,7 @@ pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, 
     // A save under way finishes, and none begins before the stop.
     let _config_update = state.config_updates.lock().await;
     let root = state.config_root.clone();
-    tokio::task::spawn_blocking(move || crate::startup::check_fresh_start(&program, &root))
+    tokio::task::spawn_blocking(move || fresh_start.check(&root))
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
         .map_err(|reason| {
