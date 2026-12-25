@@ -121,6 +121,8 @@ const wsClient = {
 // the reads their subject makes, so it answers from here.
 vi.mock("../protocol/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../protocol/client")>()),
+  // The gateway names nothing for this browser to keep writing under.
+  accessStatus: vi.fn(async () => ({ gated: false, mode: "token", admitted: true })),
   hostSandbox: vi.fn(async () => ({ sandbox_enabled: true })),
   getPermissionPreset: vi.fn(async () => ({ status: "current", preset: "workspace" })),
   listReplyControls: vi.fn(async () => ({ controls: [] })),
@@ -131,6 +133,10 @@ let socketClient: () => WebSocketClient = () => wsClient;
 vi.mock("../api/websocket", () => ({
   createWebSocketClient: () => socketClient(),
 }));
+
+// What the browser kept from an earlier visit to the page: nothing, save
+// in the journeys that say what it held.
+vi.mock("../kept-in-browser", () => ({ openShelf: vi.fn(async () => null) }));
 
 vi.mock("../api/topics", () => ({
   listTopics: vi.fn(async () => [topic]),

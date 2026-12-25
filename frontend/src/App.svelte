@@ -4,7 +4,8 @@
   Startup sequence:
     1. Create stores (synchronous, no IO).
     2. Wire cross-store events: connection → streaming, reconnect → refresh.
-    3. onMount: load the topic list, then initialise the router (reads the
+    3. onMount: load the topic list, bring back what this browser kept of
+       the person's unsent writing, then initialise the router (reads the
        URL, selects any conversation referenced by the path — which brings
        that conversation's topic into scope).
     4. Render: loading splash → layout, or error screen if the gateway is unreachable.
@@ -22,6 +23,9 @@
   import PairingDialog from "./lib/components/PairingDialog.svelte";
   import Icon from "./lib/components/Icon.svelte";
   import { getConversation, stopConversationTurn } from "./lib/api/conversations";
+  import { accessStatus } from "./lib/protocol/client";
+  import { openShelf } from "./lib/kept-in-browser";
+  import { discardDraft, keepDrafts } from "./lib/stores/drafts";
   import { fetchSettings } from "./lib/api/settings";
   import { openSharedWorkSurfaceChannel } from "./lib/api/work-surface";
   import { listEffectiveAgentDefinitions } from "./lib/api/agent-definitions";
@@ -238,6 +242,15 @@
     }
   });
 
+  // Bring back what the person was writing here before the page was last
+  // closed or reloaded, and keep it in this browser from now on.
+  async function takeUpWhatWasKept(): Promise<void> {
+    const { kept_for: keptFor } = await accessStatus();
+    if (!keptFor) return;
+    const shelf = await openShelf(keptFor);
+    if (shelf) await keepDrafts(shelf);
+  }
+
   // Surfaces and session lists share the gateway’s page-wide signal channel.
   const surfacesStore = createSurfacesStore();
   onDestroy(() => surfacesStore.stopListening());
@@ -402,6 +415,8 @@
       actionError = describeActionError("Could not delete conversation", error);
       return;
     }
+    // What was being written in a session goes with the session the person deleted.
+    discardDraft(id);
     if (currentRoute.conversationId !== id) return;
 
     connectionStore.deselect?.();
@@ -775,7 +790,15 @@
         console.error("Failed to load model settings:", error);
       }
 
-      // 3. Open the session and its scope when the URL names one.
+      // 3. Bring back what the person had written and not sent. Without
+      //    it the page still works, keeping what is written while it is open.
+      try {
+        await takeUpWhatWasKept();
+      } catch (error) {
+        console.warn("Could not bring back what was written before:", error);
+      }
+
+      // 4. Open the session and its scope when the URL names one.
       await router.init();
       listenForDraftRoute = true;
       ensureDraft();

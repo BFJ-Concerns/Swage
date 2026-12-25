@@ -1653,6 +1653,94 @@ test("keeps a follow-up the gateway never received in view as not confirmed", as
   expect(detail.messages.map((message: { content: string }) => message.content)).not.toContain(followUp);
 });
 
+// ---- What a person has written, until it is sent ----
+
+const PICTURE = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+async function attachPicture(page: Page): Promise<void> {
+  await page.getByLabel("Attach images or files").setInputFiles({ name: "picture.png", mimeType: "image/png", buffer: PICTURE });
+  await expect(page.getByRole("list", { name: "Attachments" }).getByText("picture.png")).toBeVisible();
+}
+
+/** The session this journey opened: another journey may have opened one with the same words. */
+function latestSession(page: Page, opening: string): Locator {
+  return sessionRow(page, opening).first();
+}
+
+test("keeps what is being written for its session, pictures included, across other pages and a reload", async ({ page }) => {
+  await send(page, "a session with a draft");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  const pictures = page.getByRole("list", { name: "Attachments" }).getByRole("listitem");
+  await composer.fill("half a thought");
+  await attachPicture(page);
+
+  await place(page, "Settings").click();
+  await place(page, "Sessions").click();
+  await expect(composer).toHaveValue("half a thought");
+  await expect(pictures).toHaveCount(1);
+
+  // The session not yet started has a draft of its own.
+  await page.getByRole("button", { name: "New session", exact: true }).click();
+  await expect(composer).toHaveValue("");
+  await expect(pictures).toHaveCount(0);
+  await composer.fill("for a new session");
+  await latestSession(page, "a session with a draft").click();
+  await expect(composer).toHaveValue("half a thought");
+  await expect(pictures).toHaveCount(1);
+
+  await page.reload();
+  await expect(composer).toHaveValue("half a thought");
+  await expect(pictures).toHaveCount(1);
+  await page.getByRole("button", { name: "New session", exact: true }).click();
+  await expect(composer).toHaveValue("for a new session");
+
+  // What the person clears stays cleared.
+  await latestSession(page, "a session with a draft").click();
+  await expect(composer).toHaveValue("half a thought");
+  await composer.fill("");
+  await place(page, "Settings").click();
+  await place(page, "Sessions").click();
+  await expect(composer).toHaveValue("");
+  await page.reload();
+  await expect(page.getByLabel("Your message").getByText("a session with a draft", { exact: true })).toBeVisible();
+  await expect(composer).toHaveValue("");
+  await expect(pictures).toHaveCount(1);
+});
+
+test("keeps what was being written on a branch that is abandoned from elsewhere", async ({ page }) => {
+  await send(page, "a conversation to branch");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  const conversation = `/api${new URL(page.url()).pathname}`;
+  const detail = await (await page.request.get(conversation)).json();
+  const branch = await (await page.request.post(`${conversation}/branches`, {
+    data: { thread_id: detail.root_thread_id, from_message_id: detail.messages[0].id },
+  })).json();
+  await page.reload();
+  const threads = page.getByLabel("Active thread");
+  await threads.selectOption(branch.child_thread_id);
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  const pictures = page.getByRole("list", { name: "Attachments" }).getByRole("listitem");
+  await composer.fill("written on the branch");
+  await attachPicture(page);
+
+  // An agent, or the person in another tab, sets the branch aside.
+  expect((await page.request.post(`/api/threads/${branch.child_thread_id}/abandon`)).ok()).toBe(true);
+  await expect(page.getByText("This branch is abandoned and takes no more messages.")).toBeVisible();
+  await expect(page.getByText("What you wrote here is kept, and goes with you.")).toBeVisible();
+  await expect(composer).toHaveValue("written on the branch");
+  await expect(pictures).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeDisabled();
+
+  await threads.selectOption({ label: "Main thread" });
+  await expect(composer).toHaveValue("written on the branch");
+  await expect(pictures).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+});
+
 test("stops generating when reconnect recovers an output-limited reply", async ({ page }) => {
   const reconnect = await holdReconnect(page, (socket, gateway) => {
     gateway.onMessage((message) => {
