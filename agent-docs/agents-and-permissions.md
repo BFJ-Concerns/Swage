@@ -1795,6 +1795,8 @@ settles it for ordinary and delegated turns alike.
   tags that name it and, where its text does not hold that name, quote how the
   text it replaces begins (`opening::change_note`). The note is recorded in
   `turn_openings.told_text` and replayed with that message.
+  The beginning quoted is the text's first line, and as many more as set it
+  apart from every other text the model has been told.
 - A withdrawn tool keeps its definition in the request, is told as withdrawn,
   and is refused by the dispatcher as any tool not offered is.
 - A turn opens afresh, for the reason in the report's `opening.opened_for`:
