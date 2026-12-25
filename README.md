@@ -223,9 +223,11 @@ completion script.
 Use **Settings → Providers** to store a governed credential, or configure
 `api_key_secret_ref` with an existing secret reference. See
 [Provider credentials](docs/interfaces-and-tooling.md#provider-credentials)
-for secret backends, the labelled legacy `api_key_env` route and supported
-Codex-family API routes. [Codex auth store](docs/interfaces-and-tooling.md#codex-auth-store)
-gives the disabled integration's credential location.
+for secret backends, the labelled legacy `api_key_env` route and the providers
+that take no key: Codex, Antigravity and Claude Code run on the sign-in of the
+program installed on Swage's computer. [Codex auth
+store](docs/interfaces-and-tooling.md#codex-auth-store) says where Codex's
+sign-in is kept.
 
 ### Sandboxing and approvals
 
@@ -268,16 +270,19 @@ These register or work only when their prerequisite is present:
 | Browser tool | A Chromium or Chrome binary. Swage uses `binary_path` in `[tools.browser]` first, then `SWAGE_BROWSER_BIN`, then searches `PATH` for `chromium`, `google-chrome-stable` or `chromium-browser`. |
 | Python execution | A Python runtime: one named by `runtime_path` under `[tools.python_execute]`, a bundled runtime in a `python` directory beside the `swage` binary or at `~/.swage/python`, or else `python3` or `python` on `PATH`. Without one, the tool stays offered and refuses each call with the reason. |
 | Telegram channel | A BotFather token. In `[channels.telegram]`, set `bot_token_secret_ref` to a governed secret of kind `channel_token`, or use the legacy `bot_token_env` to name an environment variable. The secret reference takes precedence. |
-| Voice | An OpenAI-protocol provider that serves the audio APIs (below) |
+| Voice | A provider with OpenAI's audio API (below) |
 
 ### Voice
 
-Speech transcription and synthesis are optional. They need an
-OpenAI-protocol default provider whose endpoint serves the audio APIs, plus a
-model for each, set in `config.toml` or under **Settings → Voice**:
+Speech transcription and synthesis are optional. They need a provider with
+OpenAI's audio API, such as OpenAI or OpenRouter, plus a model for each, set in
+`config.toml` or under **Settings → Voice**. It need not be the provider of
+your default model. Where more than one of your providers could serve voice,
+name the one to use:
 
 ```toml
 [voice]
+provider = "openai"
 transcription_model = "whisper-1"
 speech_model = "tts-1"
 ```

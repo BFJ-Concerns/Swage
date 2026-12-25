@@ -371,9 +371,11 @@ and otherwise its tokens at the prices set for its model under
 `output_price_per_mtok`, and for input the cache served or stored,
 `cache_read_price_per_mtok`, `cache_write_price_per_mtok` and
 `cache_write_long_price_per_mtok`, each in microcents for a million tokens.
-A cache price left out prices that input as any other. A turn that ran in
-an installed program is costed the same way, from the tokens and cache use
-the program reported for each call it made in the turn. Codex and
+Where the price for writes kept longer is left out, they are charged at
+`cache_write_price_per_mtok`. Any other cache price left out prices that input
+as any other. A turn that ran in an installed program is costed the same way,
+from the tokens and cache use the program reported for each call it made in the
+turn. Codex and
 Antigravity do not say how long a write to the cache is kept, so the price
 for the longer lifetime applies to none of theirs.
 
@@ -395,9 +397,11 @@ keep their metadata whole, so an image in a tool result is stored there in
 full. An event is also kept whole when taking a payload out would leave its
 remaining text spelling a registered secret. Swage masks registered secrets
 in the metadata before storing it and restores the URLs when it serves the
-audit record. Deleting a conversation removes its audit events and any payloads
-those events held exclusively. Archived conversations retain their audit
-records.
+audit record. Deleting a conversation removes the audit events filed under it
+and any payloads those events held exclusively. What is filed under no
+conversation stays, the record of the deletion among it (see [What is
+recorded](agents-and-permissions.md#what-is-recorded)). Archived conversations
+retain their audit records.
 
 ### Prompt cache
 
@@ -456,8 +460,11 @@ total tokens and how long assembly took — and a table of elements, each with
 its source, an estimated token count and, where recorded, its full text.
 **Tool settings** is always shown: whether the turn's commands ran
 sandboxed, off by configuration or without the sandbox and why, and, where
-recorded, the turn's tool permissions and workspace root. Around them, these
-sections appear when there is something to show:
+recorded, the tools the model was sent, the turn's tool permissions and its
+workspace root. Tools the agent's definition names that the turn did not give
+it are listed there too, each with why (see [Tools a definition names but does
+not get](agents-and-permissions.md#tools-a-definition-names-but-does-not-get)).
+Around them, these sections appear when there is something to show:
 
 - **Effective request** — the selected model and provider, the attempt that
   served the turn and its endpoint, the effort requested and the level and
@@ -596,9 +603,9 @@ Open the folded line above a reply to see which skills the turn started
 with. A skill the agent loaded during the reply appears among its tool calls.
 Open the call to read the instructions it returned.
 
-**Settings → Skills** lists every skill with what it is for, and switches
-each one on or off for every topic. A skill switched off is offered to no
-agent, has no slash command, and its workflows do not start. Swage ships
+**Settings → Skills** lists every skill with what it is for, those only one
+agent has included, and switches each one on or off for every topic. A skill
+switched off is offered to no agent, has no slash command, and its workflows do not start. Swage ships
 `assembly`, `commission`, `maestro` and `shakedown`, which run the phases of
 one way of commissioning and building software, switched off; switch one on
 there, or ask an agent granted `skill` to. An install that had them before
@@ -692,7 +699,9 @@ matches your endpoint:
 | Anthropic | `anthropic` | Anthropic Messages |
 | Google | `google` | Google's generative language API |
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
-| Codex | `codex` | The Codex program installed on the computer Swage runs on, signed in to a ChatGPT account. It takes no address and no key: [Provider credentials](#provider-credentials) says what it does |
+| Codex | `codex` | The Codex program installed on the computer Swage runs on, signed in to a ChatGPT account |
+| Antigravity | `antigravity` | Google's Antigravity CLI (`agy`) installed on the computer Swage runs on, signed in to a Google account |
+| Claude subscription | `claude-subscription` | The Claude Code program installed on the computer Swage runs on, signed in to a Claude subscription |
 | Plugin adapter | `plugin` | An endpoint an installed plugin translates for; offered once a plugin declares an adapter (see [Model provider adapters](#model-provider-adapters)) |
 
 For **OpenAI compatible**, enter **Provider name** and **Base URL** in the
@@ -707,11 +716,15 @@ including any prefix such as `/v1`; Swage appends `/responses` or
 come before the `/v1/messages` and `/v1beta/models/...` paths their adapters
 append; do not copy an OpenAI `/v1` suffix into those routes.
 
-Then give the provider its key and choose a model. A Codex provider has a
-sign-in in place of the first step.
+Codex, Antigravity and Claude subscription run each turn in the installed
+program and take no address and no key. You sign in to Codex on its row in
+Settings → Providers, and to the other two in a terminal. [Provider
+credentials](#provider-credentials) says how, and what each program may do.
+
+For any other kind, give the provider its key. Then choose a model.
 
 1. Paste your key into **API key** and wait for the saved notice and the stored
-   credential indicator.
+   credential indicator. For an installed program, sign in instead.
 2. Let the provider's model listing load. Swage offers every chat model the
    listing names, so you need not add them one by one. **Read listing** reads
    it again now. For a model the listing does not name, enter its upstream ID
@@ -1136,8 +1149,9 @@ a topic's or an agent's own file can name another. These run on it:
 - a task that the delegating agent marks light in its `delegate` call;
 - a workflow's [wake gate](workflow-engine.md#wake-gate-evaluation) that
   names no model;
-- a workflow's model role marked `lightWork`, where the run names no model for
-  it (see [Choosing worker models](workflow-engine.md#choosing-worker-models)).
+- a workflow's model role marked `lightWork`, where neither the run nor the
+  role's `defaultModel` names a model for it (see [Choosing worker
+  models](workflow-engine.md#choosing-worker-models)).
 
 A model named for the work itself wins over the mark: by the task, by the
 agent's definition or its own `config.toml`, or by the workflow's call. With
@@ -1153,6 +1167,9 @@ again:
 
 - when Settings opens a saved provider's models, and on **Read listing**;
 - when an agent asks for a provider's models with the `settings` tool;
+- when a script calls `POST /api/settings/providers/{id}/models/refresh`, which
+  answers with the models, or with 502 and the reason where the provider
+  could not be read;
 - when the gateway starts, in the background, and every hour after that,
   for every provider but those that run their turns in an
   installed program (Codex, Antigravity and Claude subscription).
@@ -1322,9 +1339,10 @@ conversation and the session's tools. The session's permissions cover both:
   with the session's `shell` tool, which it is offered beside its own. Its
   commands have no network and are not given Swage's own
   environment variables. When it asks to run a command outside that sandbox,
-  an approval card is raised and the turn goes on by your answer, unless the
-  session asks nothing: its preset is unrestricted or its questions are
-  skipped.
+  an approval card is raised and the turn goes on by your answer. No card is
+  raised where the session asks nothing, because its preset is unrestricted
+  or its questions are skipped. Nor is one raised where its sandbox is turned
+  off, unless `shell` is on its `require_approval` list.
 - Codex's commands need the `shell` tool, its edits to existing files
   `file_edit`, and its creating, deleting or moving a file `file_write`. Each
   is granted for itself. Without `shell`, Codex has no commands. With `shell`
@@ -1379,6 +1397,11 @@ A Codex model serves conversations only. Work that asks a model for one
 completion, and an agent a conversation delegates to, is refused on it, so
 give those a model on another provider.
 
+Codex keeps a conversation of its own while Swage runs. After Swage restarts,
+or when the session's tools or settings change, the conversation goes on in a
+new one, which is given the conversation's messages but not the output of
+commands Codex ran earlier.
+
 Codex models can also be reached with an API key through another provider:
 use `openai-responses` for a GPT/Codex-family model served over Responses, or
 `openai` for an endpoint that serves it over Chat Completions. Add the
@@ -1416,11 +1439,12 @@ are billed to that project.
 
 Swage starts the program for each turn, hands it the conversation and serves
 it the session's tools while the turn runs. The program's own agent does the
-work from there and its reply becomes the turn's reply. Later turns go on in the
-conversation the program keeps, as long as the thread stays on that provider
-and the session's folders stay the same; otherwise the program is handed the
-whole conversation afresh. Text only: an image attached to a message is
-refused.
+work from there and its reply becomes the turn's reply. The next turn goes on
+in the conversation the program keeps, as long as the program finished the
+turn before it and the provider, its command and the session's folders are the
+same. Otherwise the program is handed the whole conversation afresh, as it is
+at every turn of a session on a paired remote device. Text only: an image
+attached to a message is refused.
 
 - Claude Code has no tools but the session's. Its commands, edits and reads
   are the session's own tool calls, with the same permissions, approval cards
@@ -1433,7 +1457,10 @@ refused.
   one as `file_edit`: what the session's permissions allow goes ahead, what
   they ask about raises an approval card, and the rest is declined. A command
   that Antigravity's sandbox would let reach further than the session may is
-  always asked about. A file outside the workspace, or in a part of it the
+  asked about too, or declined where nobody can be asked, such as in a
+  scheduled turn. It goes ahead unasked where the session asks nothing or its
+  sandbox is turned off, as a command Codex wants to run outside its sandbox
+  does. A file outside the workspace, or in a part of it the
   session may not touch, is declined without asking, and so is anything no
   tool of the session does, such as Antigravity's own web access. In a session
   whose commands run on another device, all of Antigravity's own actions are
@@ -1691,6 +1718,39 @@ says where the path leads now and has that place filled in. Then click
 **Use this path**. Relinking updates the
 path and clears the missing flag; the attachment's label, configured
 permissions, trust state, and default status are preserved.
+
+## Schedules
+
+A schedule gives an agent an instruction to carry out on a timetable. Make one
+on the **Schedules** page with **New schedule**, or ask an agent to do something
+later. **When** takes one of three timings:
+
+- **Every so often** repeats after a number of seconds, minutes, hours or days.
+- **At set times** takes a cron expression that starts with seconds. Its times
+  are in UTC, whatever your computer's time zone: `0 0 9 * * *` is 09:00 UTC
+  every day.
+- **Once** runs at one date and time, in your local time.
+
+Each run starts a new session, or continues one you choose, which lets every run
+see the ones before it. You cannot change that choice once the schedule is made.
+With **Check first**, a model you name decides before each run whether there is
+anything to do.
+
+**Run now** starts a run straight away. The page answers as soon as the run has
+begun, and the run goes on if you close the page. A run asked for while the one
+before is still going is recorded as skipped. **Show its runs** gives each run's
+outcome, with a link to its session.
+
+## Telegram
+
+Set up the bot's token first (see [Optional
+capabilities](../README.md#optional-capabilities)). Then open **Settings →
+Channels**, choose **Issue link code**, and send the bot the `/link` command the
+page shows, in a private chat. A code works once and lasts a day. The page says
+which topic new codes link chats to, and the chat talks to **Assistant** there.
+
+To move a chat to another topic, link it again with a new code from that topic.
+It starts a new session there. Swage reads text messages in private chats only.
 
 ## Delivery targets
 
@@ -2031,6 +2091,22 @@ database. Configuration and bind failures leave the original store
 available. Once the gateway commits a migration, a later failure leaves
 the migrated database in place. The launch diagnostic reports the outcome.
 
+### Restart from Settings
+
+Settings offers **Restart Swage** when the saved plugins around provider calls
+differ from the ones in force: beside the list under **Settings → Providers**,
+and in a notice on other Settings pages. It works however Swage was
+started, and ends every running turn.
+
+Before it stops anything, Swage checks that it could start again: its program,
+the store, the saved address and port, the configuration and the saved list.
+Where one of them would stop it, the page says why and Swage goes on running.
+Swage starts with the options and environment it had before, at the same address
+and port unless you have saved others for it since. It runs the program now at
+its path, so one you have replaced since takes over.
+
+A script can ask for the same restart with `POST /api/settings/restart`.
+
 ### Which directory is the data root
 
 A start opens the directory named by `SWAGE_HOME`, or `.swage` in your
@@ -2058,6 +2134,40 @@ turns that were waiting on a delegation, startup queues a continuation
 in the original conversation with the original turn's attendance. When
 the continuation runs, it adds the child's outcome to the parent's
 thread as a delegation notice.
+
+## Recovery exports
+
+A recovery export carries what you have set up in Swage to a fresh
+installation. Under **Settings → Recovery**, **Export now** captures one and
+**Download** saves it as `swage-recovery-<id>.json`. Swage keeps the last twenty
+in memory, until it restarts, so download one you want to keep. An agent granted
+`recovery_export` can capture and list them but never read one.
+
+An export holds your topics and their attached folders, your sessions, stored
+secrets, linked chats, devices and schedules. A session is carried with its
+agent and its topic but not its messages. Memory, the knowledge base,
+`config.toml` and the audit trail are not in it.
+
+> [!WARNING]
+> The file holds the value of every secret Swage stores itself, unencrypted.
+> Keep it as you would keep those keys.
+
+A secret read from an environment variable or a file is in the export by where
+it is read from, without its value, so the machine you move to needs that
+variable or file too.
+
+To import one, start Swage on the new machine and send it the file from there:
+
+```sh
+jq '{bundle: .}' swage-recovery-<id>.json |
+  curl -X POST http://127.0.0.1:3000/api/recovery/import \
+    -H 'Content-Type: application/json' --data-binary @-
+```
+
+Swage answers 202 once everything is in place. It takes an import only while it
+has no topics of its own, no sessions in General, and no linked chats, devices
+or schedules. Secrets keep their references, so a provider entry copied from the
+old `config.toml` finds its key. The Settings page has no import.
 
 ## API error contract
 
@@ -2605,13 +2715,8 @@ boundary the session's turn runs its commands under — the sandbox with its
 filesystem rules, the permitted fallback's rules alone, or none where the
 turn itself has none — with a clean environment, and speaks the
 plugin-process contract over the Unix socket named in
-`SWAGE_PLUGIN_SOCKET`: one JSON object per line — it announces its tools
-(`{"kind":"ready","tools":[…]}`), answers each `invoke` with a `result` or
-a `failure`, and asks the gateway for anything it needs with a `call`
-(`callTool`, `log`) that is answered under the plugin's grants exactly as
-the isolate's door is. The contract is the `plugin-process` schema under
-`crates/swage-protocol/schema/`; `crates/swage-plugin/src/bin/
-swage-plugin-fixture.rs` is a complete process written against it.
+`SWAGE_PLUGIN_SOCKET`, described under [Process
+messages](#process-messages).
 
 ```toml
 name = "driver"
@@ -2830,6 +2935,42 @@ swage.provide.tool("echo", async (params, context) => {
 A handler's return value is the tool's result. To hand the model an image,
 return it under `images`, as a file the call saved or as base64 `data` with
 its `media_type` (see [Images in tool results](#images-in-tool-results)).
+
+#### Process messages
+
+A plugin's process connects to the Unix socket named in `SWAGE_PLUGIN_SOCKET`.
+Both sides then send one JSON object to a line, of at most 16 MiB, and each
+object's `kind` says what it is. The process has 30 seconds from its start to
+connect and send `ready`.
+
+| From the process | Fields | Meaning |
+|---|---|---|
+| `ready` | `tools`: a list of names | Its first message. The start fails if a tool the manifest declares is missing |
+| `result` | `id`, `value` | The invocation succeeded. `value` is any JSON, and an object may list [images](#images-in-tool-results) |
+| `failure` | `id`, `name`, `message` | The invocation failed |
+| `call` | `id`, `invocation`, `name`, `payload` | A request to the gateway, made while serving the invocation whose `id` is in `invocation` |
+
+| From the gateway | Fields | Meaning |
+|---|---|---|
+| `invoke` | `id`, `tool`, `params`, `context` | Run a tool. `context` holds `sessionId`, `agentId`, `callId`, `workingDirectory` and, in a conversation, `conversationPosition` |
+| `reply` | `id`, `reply` | The answer to a `call`: `{ "ok": true, "value": … }` or `{ "ok": false, "error": { "name", "message" } }` |
+| `stop` | `reason` | The process is being stopped. It has five seconds to exit before it is signalled |
+
+A second `invoke` can arrive before the first is answered. A `call` names one of
+the gateway's functions, under the same grants as in a script:
+
+| `name` | `payload` | Grant |
+|---|---|---|
+| `callTool` | `{ "name", "arguments" }` | `tools` |
+| `complete` | What `swage.complete` takes | `model` |
+| `context` | What `swage.context` takes | `context` |
+| `model` | None | None needed |
+| `log` | A string | None needed |
+
+A process cannot read the plugin's declared secrets: only a script can. The
+messages are also published as the `plugin-process` schema under
+`crates/swage-protocol/schema/`, and
+`crates/swage-plugin/src/bin/swage-plugin-fixture.rs` is a complete process.
 
 #### Conversation position
 
@@ -3183,13 +3324,11 @@ the next start. To add, move or remove a wrapper, change the saved list
 under **Settings → Providers** and save it, or edit the file at the machine.
 A save replaces the whole file, comments included, is recorded in the audit
 trail, and refuses to add a wrapper that would stop every call. The page then
-says that the saved list waits for a restart and offers **Restart Swage**,
-which ends every running turn and works however Swage was started. Where
-Swage could not start again, it says why and goes on running.
-The page also shows where the file is and
-what is in force, in order, or that nothing is placed. For a wrapper that
-reads what a provider publishes, it lists each path read and how long the
-answer is kept.
+says that the saved list waits for a restart and offers **Restart Swage** (see
+[Restart from Settings](#restart-from-settings)). The page also shows where the
+file is and what is in force, in order, or that nothing is placed. For a
+wrapper that reads what a provider publishes, it lists each path read and how
+long the answer is kept.
 
 Each entry names the plugin revision it places. Installing another
 revision, removing the plugin or the plugin failing to load does not take

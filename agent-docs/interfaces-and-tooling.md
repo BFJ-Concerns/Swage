@@ -246,8 +246,10 @@ same transaction. It keeps an event inline instead when taking a body out
 would leave text the column's masking trigger would change. The schema's
 triggers (tool-call settlement and delivery included) insert into
 `audit_events` directly and stay inline whatever their size; the column's
-masking trigger covers them. Deleting a session removes its events, and the
-store removes a payload when its last event reference is deleted.
+masking trigger covers them. Deleting a session removes the events and
+`model_calls` rows filed under it; an event filed under no session stays (see
+[Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
+The store removes a payload when its last event reference is deleted.
 Archiving a session retains its events.
 
 A configuration change names each setting it altered (`changes`, a list of
@@ -376,7 +378,7 @@ The inspector panel displays:
 | Effective request | A model, effort, attempt or budget is recorded | Selected model and provider, serving attempt and endpoint, `provider_visible.effort` (requested, sent control, note), `budget`, `budget_remaining` |
 | Provider requests | Full requests are recorded | Each round's request, destination and divergences |
 | Provider attempts | `provider_attempts` is non-empty | Each attempt's error, endpoint and request |
-| Tool settings | Always | Sandbox status (`TurnIsolationView`, or not yet recorded); permissions and workspace root where recorded |
+| Tool settings | Always | Sandbox status (`TurnIsolationView`, or not yet recorded); where recorded, the tools the model was sent (`sent`), the tools the agent's definition names that the turn did not give it (`without_effect`, see [Tools a definition names without effect](agents-and-permissions.md#tools-a-definition-names-without-effect)), permissions and workspace root |
 | Elements | Always | Table: element name, source (with optional preview and `full_text`), token count |
 | Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, hooks available or skipped at setup, and branches |
 | Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, how long the pass took, each call's stage, model, usage, duration, stop or failure reason, request and reply |
@@ -636,7 +638,9 @@ key, else the first offered key in sort order. A save that names another
 **When a listing is read.** At start and hourly for every provider but those
 that run an installed program (Codex, Antigravity, Claude subscription), when
 Settings opens a saved provider's models, on **Read listing**, and
-by `settings`' `discover_provider_models`. No read changes an owner setting or
+by `settings`' `discover_provider_models`
+(`POST /api/settings/providers/{id}/models/refresh`; 502 `provider_error` where
+the provider cannot be read). No read changes an owner setting or
 `config.toml`. One that changes the saved listing is recorded as a
 `configuration_change` with action `follow_model_listing`. Its source is
 `settings`, with the calling session, for `discover_provider_models`, and
@@ -744,6 +748,8 @@ This tab autosaves; wait for the saved notice and stored-credential indicator
 before continuing.
 A new key becomes an encrypted managed `provider_key` secret and the saved
 provider entry receives its `api_key_secret_ref`. No shell export is needed.
+A Codex, Antigravity or Claude subscription provider takes no key and no
+address: the installed program holds the sign-in.
 
 | Settings kind | `protocol` | Endpoint contract |
 |---|---|---|
@@ -754,6 +760,8 @@ provider entry receives its `api_key_secret_ref`. No shell export is needed.
 | Google | `google` | Google generative language API |
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
 | Codex | `codex` | None: the gateway runs the installed Codex program on a ChatGPT sign-in. See [Provider credentials](#provider-credentials) |
+| Antigravity | `antigravity` | None: the gateway runs the installed `agy` on its Google sign-in. See [Provider credentials](#provider-credentials) |
+| Claude subscription | `claude-subscription` | None: the gateway runs the installed `claude` on its Claude subscription sign-in. See [Provider credentials](#provider-credentials) |
 | Plugin adapter | `plugin` | The endpoint an installed plugin translates for; offered once a plugin declares an adapter. See [Plugin model provider adapters](#plugin-model-provider-adapters) |
 
 The Responses adapter sends each tool with `"strict": false`. The API takes
@@ -795,8 +803,8 @@ the provider and endpoint instead of silently using another configured route.
 
 `models.light`, the **Light work model** in Settings → Providers, is the key
 of the model that work marked light runs on where nothing names a model for
-it: a `delegate` call or an agent definition with `light_work` set, and a
-wake gate. A topic's or an agent's configuration file overrides it. Empty, or
+it: a `delegate` call or an agent definition with `light_work` set, a wake
+gate, and a workflow's model role with `lightWork` set. A topic's or an agent's configuration file overrides it. Empty, or
 in a catalogue that does not offer the key, the mark changes nothing. A key
 that is switched off or names no model is a configuration problem on
 `models.light`.
@@ -1113,7 +1121,8 @@ take the paths of a native turn:
   questions included. Tools under `require_approval` are offered.
 - `item/commandExecution/requestApproval` is reviewed as a `shell` call that
   nothing confines, because Codex may run an accepted command outside its
-  sandbox. `item/fileChange/requestApproval` is reviewed as every file tool
+  sandbox. In an attended Workspace session it asks, unless the session's
+  sandbox is off and `shell` is not under `require_approval`. `item/fileChange/requestApproval` is reviewed as every file tool
   the patch amounts to, because Codex applies a patch whole: `file_edit` with
   the changes that alter an existing file's text, `file_write` with those that
   create, delete or move a file, and both for a move that also alters the
@@ -1188,8 +1197,9 @@ What Codex may do without a request is `Confinement`
 - Codex ignores `config` on a thread it has loaded, so a thread is resumed only
   while `threads.codex_thread_setup_json` (tools and settings) is unchanged
   and the app server that started it still runs
-  (`AppServerClient::has_started`); otherwise a new one is started, and is
-  handed the conversation. A resumed thread cannot be asked for the raw events
+  (`AppServerClient::has_started`); otherwise, as after a gateway restart, a
+  new one is started, and is handed the conversation's messages without the
+  output of commands Codex ran earlier. A resumed thread cannot be asked for the raw events
   the record needs (below). A response that does not name the `session`
   profile as active fails the turn before anything is sent to the model.
 - The profile is fixed for the turn, since Codex takes no narrower one while a
@@ -1250,7 +1260,8 @@ One process per prompt: the program's agent owns the model loop and
   thread before it began, which goes with the instructions of every turn that
   resumes it. A turn
   resumes it only when that is the thread's previous turn and the setup is
-  unchanged; a resume that fails before anything comes of it starts over once
+  unchanged, and never where the session's tools run on a paired remote
+  device (`kept_conversation`); a resume that fails before anything comes of it starts over once
   with the whole conversation. A call or an action the turn took up counts as
   something that came of it.
 - Sign-in: `GET` of the provider's sign-in state runs `agy login --status` or
@@ -1868,14 +1879,42 @@ stable until restart completes.
 `POST /api/settings/restart` (`settings::restart_gateway`, Settings' **Restart
 Swage** and the `settings` tool's `restart_gateway`) restarts the gateway from
 within, however it was started. `startup::check_fresh_start` first checks that
-the program is there and that the store, the configuration and the provider
-call placement can be read; a failure is refused and the gateway runs on. The
+the program is there and that the store, the saved bind defaults
+(`service.json`), the configuration and the provider call placement can be
+read; a failure is refused and the gateway runs on. The
 gateway then stops as at any stop, and `self_restart.rs` (`StartedAs`)
 replaces its process with the program at the same path, under the arguments
 and environment it was started with, keeping its PID and passing on its hold.
 A gateway set to port `0` listens again on the port it had, unless something
 else has taken it.
 A stop asked for meanwhile is a stop.
+
+## Recovery exports
+
+| Request | Body | Result |
+|---|---|---|
+| `POST /api/recovery/exports` | None | 201 `RecoveryExportSummary`: `id`, `created_at`, `size_bytes` and the counts `topics`, `workspaces`, `sessions`, `secrets`, `channel_links`, `devices`, `schedules` |
+| `GET /api/recovery/exports` | None | `{exports: [RecoveryExportSummary, ...]}`, newest first |
+| `GET /api/recovery/exports/{id}` | None | The bundle (`GatewayRecoveryBundle`); 404 once it is gone |
+| `POST /api/recovery/import` | `{"bundle": <the bundle>}` | 202 with no body |
+
+The gateway keeps the last 20 exports in memory and loses them at a restart.
+Settings → Recovery has **Export now**, **Download** and **Refresh**, and no
+import. The `recovery_export` tool captures and lists, and cannot read a bundle
+or import one.
+
+A bundle holds topics, attached folders (path, permissions, trust), sessions
+(agent and metadata, without messages), secrets, channel links, devices and
+schedules. A `managed` secret carries its value in clear; an `env` or `file`
+secret carries its reference alone. Messages, memory, the knowledge base,
+`config.toml` and the audit trail are not in it.
+
+An import is refused with 422 "gateway recovery import requires a fresh
+instance" where the gateway has a topic, a General session, a channel link, a
+device or a schedule. An import that fails part-way keeps the rows it had
+written, so a retry is refused too: start again on an empty data root. Secrets
+keep their ids and references, and a revoked one stays revoked; one owned by
+`agent` becomes `operator`'s. Topics, sessions and schedules get new ids.
 
 ## Wire error contract
 
@@ -2812,7 +2851,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped` or `failed` where it never began; `runs` lists the schedule's recorded runs. |
+| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped` or `failed` where it never began; `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
 | `wake_me_later` | Schedule a later wake for this session. |
 
 ### Definition authoring
@@ -2875,7 +2914,8 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 Contract (`swage-tool/src/result_images.rs`): a tool's JSON result object
 may carry `images`, an array of `{path}` or `{data, media_type?}` entries,
 defined once as `swage_protocol::plugin::ReturnedImage` and published in
-`plugin-process.json` as the `images` of a process's `result` value
+the source repository's `crates/swage-protocol/schema/plugin-process.json` as
+the `images` of a process's `result` value
 (`ToolResultValue`); the result's other fields stay open.
 
 - `GatewayExecutionStrategy::execute` (`tool_executor.rs`) builds the
@@ -3241,6 +3281,42 @@ revision implements. Omit it for a package with no shared functions.
 The location names are `tools.<name>`,
 `providers.<name>`, `reply_controls.<name>`, `slot.<slot>` or
 `hooks.<point>.<function>`. A session chooses independently at each location.
+
+### Plugin process messages
+
+The process connects to the Unix socket in `SWAGE_PLUGIN_SOCKET`. Each side
+sends one JSON object per line (16 MiB at most), tagged by `kind`
+(`swage_protocol::plugin::PluginProcessMessage`, `PluginProcessRequest`;
+schema `crates/swage-protocol/schema/plugin-process.json` in the source
+repository). Connecting and sending `ready` must take under 30 seconds.
+
+| Process sends | Fields |
+|---|---|
+| `ready` | `tools`: string array; first message. A declared tool missing from it fails the start |
+| `result` | `id` of the invoke, `value`: any JSON; an object may carry `images` ([Images in tool results](#images-in-tool-results)) |
+| `failure` | `id` of the invoke, `name`, `message` |
+| `call` | `id` of its own, `invocation` (the invoke's `id`), `name`, `payload` |
+
+| Gateway sends | Fields |
+|---|---|
+| `invoke` | `id`, `tool`, `params`, `context`: `{sessionId, agentId, callId (string or null), workingDirectory, conversationPosition?}`; see [Plugin conversation position](#plugin-conversation-position) |
+| `reply` | `id` of the call, `reply`: `{ok: true, value}` or `{ok: false, error: {name, message}}` |
+| `stop` | `reason` (`PluginProcessStopReason`); signalled after 5 seconds, killed 1 second later |
+
+Invokes overlap: answer each by its `id`. A line the process leaves unread for
+10 seconds ends it.
+
+| `call` `name` | `payload` | Grant |
+|---|---|---|
+| `callTool` | `{name, arguments}` | `tools` |
+| `complete` | as `swage.complete` | `model` |
+| `context` | as `swage.context` | `context` |
+| `model` | none | none |
+| `log` | string | none |
+
+Any other name, or one without its grant, answers `HostCapabilityError`. A
+`call` whose invocation has ended answers `HostUnavailableError`. `readSecret`
+is a script's alone.
 
 ### Plugin model provider adapters
 

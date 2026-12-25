@@ -170,7 +170,7 @@ parameters and body schema and runs nothing.
 | `session_effort` (in `session-authoring`, not in the `configuration` bundle) | `read`; `set`: see [The session's effort](#the-sessions-effort) | The calling session's chosen effort only |
 | `settings` | Route-made (`tool/resource/settings.rs`): `get_settings`, `change_settings`, `discover_provider_models`, `describe_provider_capabilities`, `get_provider_wrappers`, `save_provider_wrappers`, `get_restart_status`, `restart_gateway` | The install's Settings document, and the saved [provider call wrappers](interfaces-and-tooling.md#plugin-provider-call-wrappers). See [Settings from an agent](#settings-from-an-agent) |
 | `skill` | Route-made (`tool/resource/skill.rs`): `list_skills`, with `topic_id` in `query` to include a topic's, `agent_id` one agent's own, and `every_agent` those only an agent's directory holds; `switch_skill` | Whether a skill is on for the install, at once, the calling turn's later calls included |
-| `channel` | Route-made (`tool/resource/channel.rs`): `list_channel_statuses`, `list_channel_links`, `list_channel_link_codes`, `create_channel_link_code` | Link codes, for Telegram alone. `list_channel_link_codes` gives an agent each code as `[REDACTED]`. An agent's code with a `home_target` is refused, and `list_channel_links` gives an agent a link's `home_target` with its `url` cut to its origin |
+| `channel` | Route-made (`tool/resource/channel.rs`): `list_channel_statuses`, `list_channel_links`, `list_channel_link_codes`, `create_channel_link_code` | Link codes, for Telegram alone, each used once and lasting 24 hours. A chat that redeems a new code moves to that code's topic and agent, in a new session. `list_channel_link_codes` gives an agent each code as `[REDACTED]`. An agent's code with a `home_target` is refused, and `list_channel_links` gives an agent a link's `home_target` with its `url` cut to its origin |
 | `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `list_directories`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface`, `list_general_agent_definitions`, `list_topic_agent_definitions`, `set_default_agent` | Topics as the sidebar and a topic's settings page change them, through those routes' handlers. `update_topic` is recorded as a `configuration_change` against the calling session. `GET /api/topics` answers an agent without `security` or `security_error` on any topic, since a topic's checks are `security_settings`'s grant (`handlers/topics.rs::list_topics`); a person's listing always attempts the reading. Attaching, trusting and relinking a folder, and `set_default_agent` (`PUT /api/agent-definitions/default`, the installation's starting agent with no `topic_id`, a topic's with one, recorded under `agent_definition` against the calling session), are `CallEffect::Admit` (`ResourceRoutes::admits`): they widen what later turns reach outside their sandbox, so a session that reviews calls reviews each whether or not the turn is sandboxed. `list_directories` is one too, since it reads the gateway's machine outside the session's folders; a remembered answer to it covers every folder. The two agent listings (`GET /api/agent-definitions`, `GET /api/topics/{topic_id}/agent-definitions`) give the agents a starting agent is chosen from, by id and display name, with the current choice marked `is_default`, for any topic. `DELETE /api/topics/{id}` answers 409 to an agent whose own session is in that topic, and to anyone where the topic holds orientation cards, citations or curation assertions; it finds that out before it stops anything in the topic (`removal.rs::remove_topic`). |
 | `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model`, `get_conversation_effort`, `set_conversation_effort` | Conversations as the sidebar and the conversation view change them. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, by its catalogue key or an alias. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). `PUT /api/conversations/{id}/effort` sets any conversation's effort through `conversation_effort::set`, recorded as `session_effort` against the calling session; `session_effort` stays the calling session's own. Sending and reply controls are `conversation_turn`'s. No tool switches a session's preset (`THE_PERSONS_ALONE`, `tool/resource/catalogue.rs`). |
 | `secret` (not in the bundle; outside `*`) | Route-made (`tool/resource/secret.rs`): `list_secrets`, `get_secret`, `create_secret`, `generate_secret`, `rotate_secret`, `revoke_secret`, `restore_secret`, `validate_secret` | The secrets API. Handlers build `SecretManager::made_for(caller.config_change())`, so each management event (`created`, `generated`, `rotated`, `revoked`, `restored`) carries the calling session and `source`. For an agent, `create_secret` takes only `backend_kind` `managed` with `owner_kind` `agent` (`secret::AGENT_OWNER`), and `rotate_secret` only a managed secret and no `external_reference`: an `env` or `file` secret reads what the gateway's process can read, which the agent could then hand on. The owner `agent` is refused from anyone else (`validation_error`). A value written by anyone but an agent makes an agent-owned secret `operator`-owned (`PERSON_OWNER`) and deletes every plugin grant an agent made of it (`plugin_secret_grants.made_by_agent`), each recorded as `secret_revoked`, in the transaction that writes the value (`SecretStore::rotate_secret`). No answer to an agent carries a value: `create_secret`, `generate_secret` and `rotate_secret` leave out `revealed_value` for one (`SecretManager::answer_with`), so a generated value is shown to no one and is used by `id` or `secret://` reference. |
@@ -667,9 +667,13 @@ plugin and nested Python dispatchers:
   interception) — unsent until its host is configured or decided. While a
   browser tool call runs (`with_site_decisions` in `tool/browser.rs`) the
   held request is decided by that call as above and then goes on unchanged,
-  a POST with its body included, or fails. Every refused request fails as
-  aborted, so the page keeps the document it had loaded rather than
-  Chromium's error page; a `browser_navigate` waiting on it is ended by the
+  a POST with its body included, or fails. A refused request of the page's
+  own, or of a frame while a `browser_act` call runs, fails as aborted, so the
+  page keeps the document it had loaded. Any other request refused for being
+  to the gateway's own address, as from a frame of a page being opened, fails
+  as blocked, which leaves Chromium's error page in the frame and lets the page
+  finish loading (`Refusal`). A `browser_navigate` waiting on a refused request
+  is ended by the
   refusal (`SiteGate::refused`), and chromiumoxide's wait for that
   navigation is released (`release_abandoned_navigation`). Each refusal
   carries the call running when the page asked (`CallOnPage`): it fails
@@ -743,7 +747,9 @@ plugin and nested Python dispatchers:
   preset by the same review. Claude Code is started without tools of its own,
   so all it does is a call of the session's tools. Antigravity asks leave for
   each action of its own, which is judged as `shell`, `file_read`,
-  `file_write` or `file_edit` (`installed_program/requests.rs`). Its command
+  `file_write` or `file_edit` (`installed_program/requests.rs`). With the
+  session's sandbox off, a command that is not confined asks only where
+  `shell` is under `require_approval`. Its command
   counts as confined only where every root of the session is writable with
   nothing narrower inside it (`reach::holds_whole`) and the command does not
   ask to leave Antigravity's sandbox.
@@ -836,6 +842,31 @@ The resolved configuration's `allow` is that of the innermost layer that sets
 one: the agent's `config.toml`, else the topic's, else the install's
 (**Settings → Tools → Tool allow rules**).
 
+### Tools a definition names without effect
+
+A definition's `allow` list can name what another rule withholds. Each such name
+is a `ToolWithoutEffect` `{name, reason}`
+(`swage-protocol/src/client/context.rs`), listed once for every rule that has to
+change before the agent has the tool:
+
+| `reason` | Withheld by | Changed in |
+|---|---|---|
+| `not_allowed` | The installation's `allow` | Settings → Tools, **Tool allow rules** |
+| `denied` | The installation's `deny`, by name or pattern | Settings → Tools, **Tool deny rules** |
+| `withheld_by_file` | `[tools]` in the topic's or the agent's `config.toml` | That file |
+| `installation_bundle` | Nothing: the name is an installation bundle, which a definition does not read | The definition, naming the tools one by one |
+
+`*` is listed where it gives none of its tools. A name the definition itself
+denies is not listed, nor is anything for a definition without
+`tool_permissions`.
+
+| Where it is given | Field |
+|---|---|
+| `EffectiveAgentDefinitionResponse`, from the agent-definition list routes | `tools_without_effect`, omitted when empty |
+| `agent_definition`'s `create`, `update` and `list` | `tools_without_effect`; where not empty, also `tools_without_effect_note`, which says why, where to change it and to tell the person |
+| The turn's `EffectiveToolPermissions` in its context report | `without_effect`, omitted when empty |
+| The orientation of a turn run under the definition | The section *Tools your definition names that you were not given* |
+
 ### Effect of a restricted allow list
 
 When an agent definition sets `allow: ["tool_a", "tool_b"]`, the overlay
@@ -891,8 +922,12 @@ lists every acting tool; one whose sandbox is switched off in configuration
 does not.
 
 ```json
-{ "allow": [...], "deny": [...], "require_approval": [...] }
+{ "sent": [...], "without_effect": [...], "allow": [...], "deny": [...], "require_approval": [...] }
 ```
+
+`sent` lists the tools the turn's model was sent, by name, and
+`without_effect` the [tools the definition names without
+effect](#tools-a-definition-names-without-effect).
 
 This record is attached to the delegated assembly report
 (`DelegatedAssembly.report`) and emitted via the `ContextAssembled` server
