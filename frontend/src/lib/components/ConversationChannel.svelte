@@ -23,8 +23,11 @@
   import type { ConversationBranch, Topic } from "../types";
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
   import { momentWords } from "../schedule-words";
+  import { modelCallsPath } from "../router";
   import { messagePreview } from "../message-preview";
   import { isPersonsMessage } from "../message-authorship";
+  import { fromStore } from "svelte/store";
+  import { draftOf, drafts } from "../stores/drafts";
 
   interface Props {
     conversationStore: ConversationStore;
@@ -153,6 +156,13 @@
     confirmingDelete = false;
   }
 
+  // The record of every model call the session in view caused.
+  function openModelCalls(): void {
+    const id = activeConversation?.id;
+    closeMenu();
+    if (id) onNavigate?.(modelCallsPath(id));
+  }
+
   $effect(() => {
     // Another session in view never inherits an open menu.
     void activeConversation?.id;
@@ -192,6 +202,26 @@
   const activeBranch = $derived(branches[activeBranchIndex]);
   const activeBranchAbandoned = $derived(activeBranch?.state === "abandoned");
   const waitingQuestion = $derived(activeStream?.pendingApproval ?? streamingStore.pendingApproval);
+  // What the person had written when the branch in view was set aside, and
+  // any message of theirs it would not take, are still theirs: the composer
+  // stays to hold them, though nothing can be sent from it there.
+  const ABANDONED = "This branch is abandoned and takes no more messages.";
+  const heldDrafts = fromStore(drafts);
+  const writtenHere = $derived.by(() => {
+    if (!activeConversation) return false;
+    const draft = draftOf(heldDrafts.current, activeConversation.id);
+    return draft.text !== "" || draft.pictures.length > 0 ||
+      (activeStream?.refusedSends ?? []).some((send) => send.thread_id === activeThreadId);
+  });
+  // The composer held open on an abandoned branch stays while that branch
+  // is in view: clearing the field does not take it from under the person.
+  let heldOpenOn = $state<string | null>(null);
+  $effect(() => {
+    if (!activeBranchAbandoned) heldOpenOn = null;
+    else if (writtenHere) heldOpenOn = activeThreadId;
+    else if (heldOpenOn !== activeThreadId) heldOpenOn = null;
+  });
+  const composerShown = $derived(!activeBranchAbandoned || writtenHere || heldOpenOn === activeThreadId);
 
   let selectedThreadId = $state("");
   $effect(() => {
@@ -323,6 +353,14 @@
                 {#if scope}
                   <button type="button" class="menu-item" onclick={() => { closeMenu(); onOpenTopicSettings?.(); }}><Icon name="settings" /><span>Topic settings</span></button>
                 {/if}
+                {#if onNavigate}
+                  <button
+                    type="button"
+                    class="menu-item"
+                    title="Every call to a model this session caused, and what each was for"
+                    onclick={openModelCalls}
+                  ><Icon name="activity" /><span>Model calls</span></button>
+                {/if}
                 <button type="button" class="menu-item danger" onclick={() => (confirmingDelete = true)}><Icon name="trash" /><span>Delete session…</span></button>
               {/if}
             </div>
@@ -409,9 +447,13 @@
       </div>
     {/if}
     {#if activeBranchAbandoned}
-      <p class="thread-notice" role="status">This branch is abandoned and takes no more messages. Switch to the main thread or another branch to carry on.</p>
-    {:else}
-      <MessageInput bind:this={composer} topicId={activeConversation ? activeConversation.topic_id ?? null : currentTopic?.id ?? null} skillAgentId={composerAgent?.id ?? agentId} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} effortChoices={composerEffortChoices} sessionEffort={activeConversation?.effort ?? null} bind:selectedAgentId {onNavigate} />
+      <p class="thread-notice" role="status">
+        {ABANDONED} Switch to the main thread or another branch to carry on.
+        {#if composerShown}What you wrote here is kept, and goes with you.{/if}
+      </p>
+    {/if}
+    {#if composerShown}
+      <MessageInput bind:this={composer} closed={activeBranchAbandoned ? ABANDONED : null} topicId={activeConversation ? activeConversation.topic_id ?? null : currentTopic?.id ?? null} skillAgentId={composerAgent?.id ?? agentId} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} effortChoices={composerEffortChoices} sessionEffort={activeConversation?.effort ?? null} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>
 </section>

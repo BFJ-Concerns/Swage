@@ -394,11 +394,12 @@ impl LlmProvider for RetryProvider {
                 } {
                     match &chunk {
                         StreamChunk::Usage(usage) => {
-                            let total = attempt_record.usage.get_or_insert_with(Default::default);
-                            total.input_tokens =
-                                total.input_tokens.saturating_add(usage.input_tokens);
-                            total.output_tokens =
-                                total.output_tokens.saturating_add(usage.output_tokens);
+                            // The attempt's record keeps the cache counts
+                            // the provider reported with its tokens.
+                            attempt_record
+                                .usage
+                                .get_or_insert_with(Default::default)
+                                .add(usage);
                             if tx
                                 .send(StreamChunk::ProviderAttempt(attempt_record.clone()))
                                 .is_err()
@@ -1652,6 +1653,52 @@ mod tests {
                 .any(|c| matches!(c, StreamChunk::Delta { content } if content == "hello"))
         );
         assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+    }
+
+    /// An attempt's record carries the cache counts the provider reported
+    /// with its tokens, summed over the usage it reported in parts.
+    #[tokio::test]
+    async fn an_attempts_record_keeps_the_cache_counts_reported_with_its_usage() {
+        let retry = RetryProvider::new(
+            SequencedStreamProvider {
+                call_count: Arc::new(Mutex::new(0)),
+                attempts: Mutex::new(vec![vec![
+                    StreamChunk::Usage(TokenUsage::new(1000, 0).with_cache(
+                        Some(800),
+                        Some(150),
+                        Some(50),
+                    )),
+                    StreamChunk::Delta {
+                        content: "answer".into(),
+                    },
+                    StreamChunk::Usage(TokenUsage::new(0, 20)),
+                    StreamChunk::Done {
+                        finish_reason: None,
+                    },
+                ]]),
+            },
+            RetryConfig {
+                max_retries: 0,
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+            },
+        );
+
+        let chunks: Vec<_> = retry.stream(completion_req()).collect().await;
+
+        let settled = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::ProviderAttempt(record) => Some(record),
+                _ => None,
+            })
+            .next_back()
+            .expect("the attempt is recorded");
+        let usage = settled.usage.as_ref().expect("the attempt reported usage");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (1000, 20));
+        assert_eq!(usage.cache_read_input_tokens, Some(800));
+        assert_eq!(usage.cache_write_input_tokens, Some(150));
+        assert_eq!(usage.cache_write_long_input_tokens, Some(50));
     }
 
     #[tokio::test]

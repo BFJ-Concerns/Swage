@@ -373,6 +373,8 @@ impl Work<'_> {
             output: count(counted, "outputTokens").unwrap_or_default(),
             cache_read,
             cache_write,
+            // The program counts its cache's writes as one.
+            cache_write_long: None,
         };
         let before = std::mem::replace(&mut self.counted, now);
         if now == before {
@@ -386,6 +388,7 @@ impl Work<'_> {
             output: now.output.saturating_sub(before.output),
             cache_read: since(now.cache_read, before.cache_read),
             cache_write: since(now.cache_write, before.cache_write),
+            cache_write_long: None,
         })));
     }
 

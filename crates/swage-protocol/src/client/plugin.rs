@@ -388,8 +388,8 @@ pub struct PluginListResponse {
 }
 
 /// The wrappers placed around every call the install makes to a provider,
-/// as the gateway read them when it started. Nothing the gateway serves
-/// changes them: the person at the machine edits `file` and restarts.
+/// as the gateway read them when it started. A change saved since is among
+/// them after the next start.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS, JsonSchema)]
 pub struct ProviderCallPlacement {
     /// Where the placement is set: the file's path on the gateway's host.
@@ -429,6 +429,51 @@ pub struct PlacedWrapperEvidence {
     /// peer; zero where the path is read afresh for every call.
     #[ts(type = "number")]
     pub max_age_seconds: u64,
+}
+
+/// A provider wrapper named as a placement names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderWrapperChoice {
+    pub plugin: String,
+    pub wrapper: String,
+    /// The plugin revision placed; no other revision stands in for it.
+    pub revision: u32,
+}
+
+/// The saved list of wrappers around the install's provider calls, which
+/// the gateway takes up when it starts, and what can be added to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ProviderWrapperSettings {
+    /// The file the list is kept in, on the gateway's host.
+    pub file: String,
+    /// The saved wrappers, in the order a request passes them, each with
+    /// whether it could be met now.
+    pub saved: Vec<PlacedProviderWrapper>,
+    /// Why the file cannot be read as a list, so `saved` is empty and the
+    /// gateway would not start; absent where it can.
+    pub problem: Option<String>,
+    /// Whether the saved list differs from the one in force, which a
+    /// restart settles.
+    pub restart_required: bool,
+    /// Every wrapper an installed plugin is serving now, at the revision it
+    /// serves.
+    pub offered: Vec<ProviderWrapperChoice>,
+}
+
+/// Replaces the list of wrappers around the install's provider calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SaveProviderWrappersRequest {
+    /// The wrappers in the order a request passes them; its reply passes
+    /// them in reverse. An empty list places none.
+    pub wrappers: Vec<ProviderWrapperChoice>,
+    /// The saved list this one was made from, as it was read. Given, the
+    /// save is refused where another list has been saved since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub replaces: Option<Vec<ProviderWrapperChoice>>,
 }
 
 /// A turn-graph placement a plugin's manifest declares (its `[graph]`

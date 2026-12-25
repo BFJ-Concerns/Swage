@@ -111,10 +111,17 @@ found. Put the folder back and your next message uses it again, or
 
 Agents have the folder you attached and not wherever its path is later made
 to lead. If the folder, or one above it, is replaced by a link to somewhere
-else, the notice says where the path leads now, and agents have no access
-there until you accept that place in the topic's **Folders** tab, or approve
-an agent that asks to use it. An agent working where nobody can be asked, as
-on a schedule, cannot take the new place itself.
+else, the notice says where the path leads now, and the attachment gives
+agents no access there until you accept that place in the topic's **Folders**
+tab, or approve an agent that asks to use it. An agent working where nobody
+can be asked, as on a schedule, cannot take the new place itself.
+
+A folder that agents may only read stays read-only at the place its path leads
+to, before you accept that place and after. So if you move a project with such
+a folder inside it, leave a link and accept the project's new place, agents can
+change the project's files and still not that folder's. Without a link Swage
+cannot tell where the folder went: give the folder its new path under
+**Folders** as well.
 
 Attaching a folder trusts it. The attachment appears in the list, showing
 the directory path, a trust indicator and its configured read/write access.
@@ -126,7 +133,9 @@ global guidance in `~/.swage/AGENTS.md`.
 
 A read-only attachment still blocks writes unless a more specific trusted
 writable attachment governs the path. A remembered answer cannot override
-the read-only restriction.
+the read-only restriction, and neither can handing the work on: an agent
+given work in a folder has there what the nearest attached folder gives, in
+its commands and its file tools, whoever handed it the work.
 
 [Agents and permissions](agents-and-permissions.md#operator-guidance-agentsmd)
 explains how workspace guidance layers into the full instruction chain and

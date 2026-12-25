@@ -161,6 +161,8 @@ CREATE TABLE schedules (
     gate_model     TEXT,
     gate_criteria  TEXT,
     gate_observations TEXT,
+    -- The script each run starts with, as JSON, and NULL where there is none.
+    script_json    TEXT,
     next_run_at    TEXT,
     last_run_at    TEXT,
     created_at     TEXT NOT NULL,
@@ -185,6 +187,8 @@ CREATE TABLE schedule_runs (
     gate_model     TEXT,
     gate_verdict   TEXT,
     gate_reasoning TEXT,
+    -- The script as this run ran it and what came of it, as JSON.
+    script_json    TEXT,
     output_text    TEXT,
     error_message  TEXT,
     created_at     TEXT NOT NULL,
@@ -321,6 +325,12 @@ CREATE TABLE audit_events (
 CREATE INDEX idx_audit_events_session_id
         ON audit_events(session_id, created_at);
 
+-- A read of one kind of a session's events goes to them without walking the
+-- session's other events: a list of model calls reads the turns an installed
+-- program ran this way, among events that are mostly something else.
+CREATE INDEX idx_audit_events_session_kind
+        ON audit_events(session_id, event_kind);
+
 CREATE INDEX idx_audit_events_entity
         ON audit_events(entity_kind, entity_id, created_at);
 
@@ -363,6 +373,36 @@ CREATE TABLE prompt_cache_observations (
 
 CREATE INDEX idx_prompt_cache_observations_observed
         ON prompt_cache_observations(observed_at);
+
+-- A list of an installed program's turns reads what the program reported of
+-- the calls each made.
+CREATE INDEX idx_prompt_cache_observations_turn
+        ON prompt_cache_observations(turn_id);
+
+-- What a list of model calls shows of each call the gateway made. The call's
+-- `completion` audit event (`event_id`) holds everything the call was sent
+-- and returned; these few facts of it are kept apart, so that a list and its
+-- totals are read without that.
+CREATE TABLE model_calls (
+    event_id TEXT NOT NULL PRIMARY KEY REFERENCES audit_events(id) ON DELETE CASCADE,
+    session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    ended_at TEXT NOT NULL,
+    turn_id TEXT,
+    purpose TEXT,
+    model TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    input_tokens INTEGER CHECK (input_tokens >= 0),
+    output_tokens INTEGER CHECK (output_tokens >= 0),
+    cache_read_tokens INTEGER CHECK (cache_read_tokens >= 0),
+    cache_write_tokens INTEGER CHECK (cache_write_tokens >= 0),
+    cache_write_long_tokens INTEGER CHECK (cache_write_long_tokens >= 0),
+    cache_verdict TEXT,
+    cost_usd REAL,
+    duration_ms INTEGER CHECK (duration_ms >= 0)
+);
+
+CREATE INDEX idx_model_calls_session
+        ON model_calls(session_id, ended_at);
 
 CREATE TABLE audit_payloads (
     digest TEXT NOT NULL PRIMARY KEY,
@@ -484,6 +524,29 @@ CREATE TABLE context_snapshots (
     turn_id     TEXT NOT NULL PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
     report_json TEXT NOT NULL,
     created_at  TEXT NOT NULL
+);
+
+-- What a turn's requests opened with ahead of the conversation, where the
+-- turn sent it for the first time, and what the turn told the model had
+-- changed since. A conversation goes on opening as its latest `opening_json`
+-- says, with the changes told by that turn and the turns after it standing in
+-- its messages. A turn that did neither has no row.
+CREATE TABLE turn_openings (
+    turn_id      TEXT NOT NULL PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+    opening_json TEXT CHECK (json_valid(opening_json)),
+    -- Why the turn opened afresh.
+    opened_for   TEXT,
+    changes_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(changes_json)),
+    -- The words the changes were told in, sent again with the turn's message.
+    told_text    TEXT,
+    CHECK ((opening_json IS NULL) = (opened_for IS NULL))
+);
+
+-- Each definition of a tool that an opening sent, by the digest the opening
+-- names it by. Many conversations send the same one, so it is held once.
+CREATE TABLE sent_tool_definitions (
+    digest          TEXT NOT NULL PRIMARY KEY,
+    definition_json TEXT NOT NULL CHECK (json_valid(definition_json))
 );
 
 CREATE TABLE active_skills (

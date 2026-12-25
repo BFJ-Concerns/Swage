@@ -251,6 +251,9 @@ pub(super) struct RuntimeLaunch<'a> {
     /// the turn's captured graph carries the succession step.
     pub(super) compaction_summariser:
         Option<Arc<dyn swage_agent::compaction::CompactionSummariser>>,
+    /// What the runtime restates of the changes told in the conversation
+    /// when it compacts the context.
+    pub(super) standing_changes: Option<Arc<dyn swage_agent::compaction::StandingChanges>>,
     /// The steps after each model call, when the turn's captured graph
     /// adds any.
     pub(super) model_call_steps: Option<Arc<dyn swage_agent::model_call::ModelCallSteps>>,
@@ -290,6 +293,7 @@ pub(super) async fn launch_turn_runtime(
         user_message,
         assembled_messages,
         compaction_summariser,
+        standing_changes,
         model_call_steps,
         step_failures,
         agent_config,
@@ -330,6 +334,9 @@ pub(super) async fn launch_turn_runtime(
     }
     if let Some(summariser) = compaction_summariser {
         agent_builder = agent_builder.compaction_summariser(summariser);
+    }
+    if let Some(changes) = standing_changes {
+        agent_builder = agent_builder.standing_changes(changes);
     }
     if let Some(steps) = model_call_steps.clone() {
         agent_builder = agent_builder.model_call_steps(steps);
@@ -407,6 +414,16 @@ pub(super) async fn launch_turn_runtime(
         topic_id: Some(topic_id),
     };
     let handle = if let Some((provider_id, provider, program)) = installed_program(config) {
+        // A program sends its own requests to its model, so no model call of
+        // the turn will be recorded: the record says the turn ran in one.
+        crate::model_calls::record_installed_program_turn(
+            state,
+            session_id,
+            prepared_turn_id,
+            program.name(),
+            provider_id,
+        )
+        .await;
         let program_turn = crate::installed_program::ProgramTurn {
             turn: swage_agent::HostedTurn::new(
                 agent,
@@ -461,3 +478,63 @@ pub(super) async fn launch_turn_runtime(
 mod effort_tests;
 #[cfg(test)]
 mod provider_route_tests;
+
+#[cfg(test)]
+mod program_tests {
+    use super::installed_program;
+
+    fn config_on(protocol: swage_config::Protocol) -> swage_config::ResolvedConfig {
+        let mut config = swage_config::ResolvedConfig::default();
+        config.providers.entries.insert(
+            "plan".into(),
+            swage_config::ProviderEndpointConfig {
+                adapter: None,
+                display_name: None,
+                worker_staleness_threshold_ms: None,
+                protocol,
+                api_key_secret_ref: None,
+                api_key_env: None,
+                base_url: None,
+                command: None,
+                program_setup: false,
+                state_dir: None,
+                plaintext_credentials: Default::default(),
+            },
+        );
+        config.providers.default = "plan".into();
+        config.models.entries.insert(
+            "chosen".into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "plan".into(),
+                model_id: "upstream".into(),
+                ..Default::default()
+            },
+        );
+        config.models.default = "chosen".into();
+        config
+    }
+
+    /// A turn on a provider that runs an installed program is known by
+    /// that program's name and its provider; a turn the gateway calls a
+    /// model for is in no program.
+    #[test]
+    fn a_turn_is_known_by_the_installed_program_its_provider_runs() {
+        use swage_config::Protocol;
+
+        let known = |protocol| {
+            let config = config_on(protocol);
+            installed_program(&config)
+                .map(|(provider_id, _, program)| (provider_id.to_owned(), program.name()))
+        };
+        for (protocol, program) in [
+            (Protocol::Codex, "Codex"),
+            (Protocol::Antigravity, "Antigravity"),
+            (Protocol::ClaudeSubscription, "Claude Code"),
+        ] {
+            assert_eq!(known(protocol), Some(("plan".to_owned(), program)));
+        }
+        for protocol in [Protocol::OpenAi, Protocol::Anthropic, Protocol::Plugin] {
+            assert_eq!(known(protocol), None);
+        }
+    }
+}

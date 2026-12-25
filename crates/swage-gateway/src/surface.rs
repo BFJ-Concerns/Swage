@@ -480,6 +480,7 @@ pub async fn add_topic_default(
         .storage
         .add_topic_default_entry(topic_id, entry.id)
         .await?;
+    crate::service::topic::announce_topics_changed(state);
     state
         .storage
         .create_audit_event(NewAuditEvent {
@@ -518,6 +519,7 @@ pub async fn remove_topic_default(
             "library entry {entry_id} is not a default surface of topic {topic_id}"
         )));
     }
+    crate::service::topic::announce_topics_changed(state);
     state
         .storage
         .create_audit_event(NewAuditEvent {
@@ -2372,6 +2374,13 @@ mod tests {
             save_surface_to_library(&state, surface_id, save_request("Standup", &[]), "user")
                 .await
                 .unwrap();
+        // A topic's page open on its surfaces reads them again on the
+        // gateway's settings signal, whoever changed them.
+        let mut events = state.broadcast.subscribe();
+        let mut told_to_read_the_topic_again = || {
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, ServerEvent::SettingsChanged))
+        };
         let defaults = add_topic_default(
             &state,
             topic_id,
@@ -2383,6 +2392,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(defaults.entries.len(), 1);
+        assert!(told_to_read_the_topic_again());
+        topic_defaults(&state, topic_id).await.unwrap();
+        assert!(
+            !told_to_read_the_topic_again(),
+            "a reading changes nothing, and tells no view to read again"
+        );
 
         let service = crate::service::ConversationService::new(
             Arc::clone(&storage) as Arc<dyn Storage>,
@@ -2419,6 +2434,7 @@ mod tests {
         remove_topic_default(&state, topic_id, entry.id, "user")
             .await
             .unwrap();
+        assert!(told_to_read_the_topic_again());
         assert!(
             topic_defaults(&state, topic_id)
                 .await

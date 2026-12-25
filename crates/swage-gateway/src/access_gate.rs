@@ -21,6 +21,7 @@
 //! any other security relaxation and shown as relaxed.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -32,6 +33,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
 use rand::RngExt;
+use sha2::{Digest, Sha384};
 use swage_protocol::client::access::{
     AccessGateMode, AccessStatusResponse, PairClientRequest, PairClientResponse,
     PairingCodeResponse,
@@ -169,6 +171,20 @@ impl AccessGate {
         }
     }
 
+    /// The name a browser keeps a person's unsent writing under: it stands
+    /// for this install and its token together and gives neither away, and
+    /// a browser holding writing kept under another name removes it unread.
+    fn kept_for(&self) -> Option<String> {
+        let mut hasher = Sha384::new();
+        hasher.update(b"swage: what a browser keeps for a person\0");
+        hasher.update(self.token.as_ref()?.as_bytes());
+        let digest = hasher.finalize();
+        Some(digest[..16].iter().fold(String::new(), |mut name, byte| {
+            let _ = write!(name, "{byte:02x}");
+            name
+        }))
+    }
+
     /// Issue a one-time pairing code.
     pub fn issue_pairing_code(&self) -> PairingCodeResponse {
         let code = pairing_code();
@@ -255,12 +271,14 @@ pub async fn access_gate_middleware(
 pub fn access_status(state: &AppState, request: &Request<Body>) -> AccessStatusResponse {
     let gate = &state.access_gate;
     let mode = state.active_config().server.access;
+    let admitted = !gate.gated(mode)
+        || peer_is_local(gate, request)
+        || gate.admits(presented_token(request).as_deref());
     AccessStatusResponse {
         gated: gate.gated(mode),
         mode,
-        admitted: !gate.gated(mode)
-            || peer_is_local(gate, request)
-            || gate.admits(presented_token(request).as_deref()),
+        admitted,
+        kept_for: admitted.then(|| gate.kept_for()).flatten(),
     }
 }
 
@@ -464,6 +482,25 @@ mod tests {
         assert!(AccessGate::with_token("0.0.0.0", "t").gated(AccessGateMode::Token));
         assert!(AccessGate::with_token("192.168.1.20", "t").gated(AccessGateMode::Warn));
         assert!(!AccessGate::with_token("0.0.0.0", "t").gated(AccessGateMode::Off));
+    }
+
+    #[test]
+    fn what_a_browser_keeps_is_named_for_the_install_and_its_token() {
+        let kept_for = AccessGate::with_token("0.0.0.0", "the-token").kept_for();
+        // The same for every request to one install with one token, on
+        // whatever address, so a restart or a move of address keeps it.
+        assert_eq!(
+            kept_for,
+            AccessGate::with_token("127.0.0.1", "the-token").kept_for()
+        );
+        // Another install, or a token replaced, is another name.
+        assert_ne!(
+            kept_for,
+            AccessGate::with_token("0.0.0.0", "another-token").kept_for()
+        );
+        // The name is not the token, nor holds it.
+        assert!(!kept_for.unwrap().contains("the-token"));
+        assert_eq!(AccessGate::open().kept_for(), None);
     }
 
     #[test]

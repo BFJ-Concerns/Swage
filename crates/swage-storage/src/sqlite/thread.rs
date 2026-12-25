@@ -780,6 +780,14 @@ impl ThreadStore for SqliteStorage {
                         params![original_turn_id, &child_turn_id, keeps_activity],
                     )?;
 
+                    tx.execute(
+                        "INSERT INTO turn_openings
+                         (turn_id, opening_json, opened_for, changes_json, told_text)
+                         SELECT ?2, opening_json, opened_for, changes_json, told_text
+                         FROM turn_openings WHERE turn_id = ?1",
+                        params![original_turn_id, &child_turn_id],
+                    )?;
+
                     if keeps_activity {
                         copy_tool_calls_for_branch(&tx, original_turn_id, &child_turn_id, activity_cut)?;
                         copy_round_reasoning_for_branch(&tx, original_turn_id, &child_turn_id, activity_cut)?;

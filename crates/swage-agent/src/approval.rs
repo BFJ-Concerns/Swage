@@ -95,8 +95,8 @@ pub(crate) enum ApprovalGateOutcome {
     Rejected { feedback: String },
     /// Approval expired before execution and the policy interrupts the turn.
     TimedOut,
-    /// The gate, of this approval, was interrupted without a timeout decision.
-    Interrupted(Uuid),
+    /// The gate was interrupted without a timeout decision.
+    Interrupted,
 }
 
 /// Why a question was left unanswered when the work that raised it was

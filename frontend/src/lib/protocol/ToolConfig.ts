@@ -12,8 +12,8 @@ import type { SearchProviderConfig } from "./SearchProviderConfig";
  * `search` and `browser` overlay field by field. Settings edits
  * `search`, `allow`, `deny` and `bundles` with editors of their own, as
  * tables and rule lists the shared renderer has no control for; the
- * other fields have no Settings control, and a general save carries them
- * unchanged.
+ * fields without a label have no Settings control, and a general save
+ * carries them unchanged.
  */
 export type ToolConfig = {
 /**
@@ -21,7 +21,7 @@ export type ToolConfig = {
  */
 max_identical_failures: number,
 /**
- * Default time limit in seconds for shell commands. A call can override it with timeout_secs.
+ * Seconds a shell command may run before it is stopped, unless the agent's call asks for a limit of its own.
  */
 shell_timeout_secs: number,
 /**

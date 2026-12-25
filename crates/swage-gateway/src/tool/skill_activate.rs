@@ -2,21 +2,37 @@
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use swage_context::skills::CarriedBy;
 use swage_core::ToolError;
 use swage_tool::{context::ToolContext, session_policy::CallEffect, tool::ToolDisplayHints};
 
 use super::Tool;
+
+pub(crate) const SKILL_ACTIVATE_TOOL: &str = "skill_activate";
+
+/// What the tool answers in place of the instructions a model already has.
+/// Instruction text, read by the model that made the call.
+const ALREADY_ACTIVE_AHEAD: &str = "Already loaded and still in force. Its instructions are in \
+    the system prompt, where \"Active skill:\" gives its name. Go on from them.";
+const ALREADY_ACTIVE_ABOVE: &str = "Already loaded and still in force. Its instructions are \
+    earlier in this conversation, in the latest `skill_activate` result or platform note that \
+    gives them. Go on from them.";
 
 pub struct SkillActivateTool;
 
 #[async_trait]
 impl Tool for SkillActivateTool {
     fn name(&self) -> &str {
-        "skill_activate"
+        SKILL_ACTIVATE_TOOL
     }
 
     fn description(&self) -> &str {
-        "Load a skill's instructions and directory for use now and keep it active in this session. \
+        "Load a skill: returns its `instructions` to follow and the `directory` its bundled files \
+         are in. A loaded skill stays in force for the rest of the conversation, so one call is \
+         enough however many tasks it serves. Text beginning \"Active skill:\" is a skill already \
+         loaded for you, which needs no call. While you still have a skill's instructions, a call \
+         returns a `status` saying where they are instead of repeating them. Where a summary has \
+         taken their place, or the skill has been edited since, a call returns them whole.\n\n\
          Use the returned directory to read bundled files and run scripts with the session's tools. \
          The directory is read-only. To use a skill approval, run a bundled script in its own \
          shell call with its absolute path and literal arguments. Sandbox limits still apply."
@@ -105,11 +121,18 @@ impl Tool for SkillActivateTool {
             }
         })?;
         gateway.skill_files.activate(state, skill);
-        Ok(json!({
-            "name": name,
-            "directory": skill.source_path.parent(),
-            "instructions": skill.instructions,
-        }))
+        let skill = crate::turn::active_skill_from_definition(skill, 0);
+        Ok(match gateway.skill_files.carry(&skill) {
+            None => skill.activation_result(),
+            Some(place) => json!({
+                "name": name,
+                "directory": skill.source_directory,
+                "status": match place {
+                    CarriedBy::Opening => ALREADY_ACTIVE_AHEAD,
+                    CarriedBy::Conversation => ALREADY_ACTIVE_ABOVE,
+                },
+            }),
+        })
     }
 }
 
@@ -118,6 +141,7 @@ mod tests {
     use super::*;
     use crate::tool_executor::GatewayToolContext;
     use swage_tool::context::MockToolContext;
+    use swage_tool::dispatch::ToolExecutionStrategy;
 
     #[tokio::test]
     async fn skill_activation_reads_only_the_effective_definition_and_can_be_repeated() {
@@ -149,25 +173,42 @@ mod tests {
         std::fs::write(&reference, "sample").unwrap();
         let base = MockToolContext::new("gateway", session.to_string());
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let strategy = crate::tool_executor::GatewayExecutionStrategy::new(
+            None,
+            tx.clone(),
+            None,
+            state.secret_manager.clone(),
+            state.storage.clone(),
+            None,
+        );
         let context =
             GatewayToolContext::new(&base, tx, state.storage.clone()).with_app_state(Some(state));
+        let strategy = strategy.with_skill_files(context.skill_files.clone());
         let resolve =
             |path: &std::path::Path| resolve_context_path(&context, path.to_str().unwrap());
         assert!(resolve(&reference).is_err());
-        for _ in 0..2 {
-            let result = SkillActivateTool
-                .execute(json!({"name":"notes"}), &context)
-                .await
-                .unwrap();
-            assert_eq!(
-                result["instructions"].as_str().unwrap().trim(),
-                "Topic body"
-            );
-            assert_eq!(
-                result["directory"],
-                json!(root.path().join("general/skills/notes"))
-            );
-        }
+        let load = || SkillActivateTool.execute(json!({"name":"notes"}), &context);
+        let first = load().await.unwrap();
+        assert_eq!(first["instructions"].as_str().unwrap().trim(), "Topic body");
+        assert_eq!(first["directory"], json!(notes));
+        let again = load().await.unwrap();
+        assert_eq!(again.get("instructions"), None, "{again}");
+        assert_eq!(again["status"], ALREADY_ACTIVE_ABOVE);
+        assert_eq!(again["directory"], json!(notes));
+        // A summary takes the instructions with the conversation it replaces,
+        // and a skill rewritten since is not the one the model has.
+        strategy.conversation_compacted(&[]);
+        assert_eq!(load().await.unwrap(), first);
+        std::fs::write(
+            notes.join("SKILL.md"),
+            "---\ndescription: Notes\n---\nRewritten body\n",
+        )
+        .unwrap();
+        let rewritten = load().await.unwrap();
+        assert_eq!(
+            rewritten["instructions"].as_str().unwrap().trim(),
+            "Rewritten body"
+        );
         let own = SkillActivateTool
             .execute(json!({"name":"own"}), &context)
             .await

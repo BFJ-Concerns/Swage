@@ -43,6 +43,7 @@ use swage_agent::schema_contract::{output_correction, output_requirements};
 use swage_agent::{AgentError, AgentEvent, HostedTurn, OutboundMessage, ProviderRoundOutcome};
 use swage_core::{ChatMessage, EffortControl, FinishReason, ProviderError, ResolvedEffort, Role};
 use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
+use swage_protocol::client::runtime_settings::CachedInput;
 use swage_protocol::client::turn::TurnServingModel;
 use swage_storage::model::{
     AppendMessage, NewAuditEvent, ProgramConversation, ThreadState, TurnEnding, TurnState,
@@ -168,6 +169,21 @@ impl ProgramTurn {
         .to_string()
     }
 
+    /// Have the program stop what of the turn still goes on. The turn has
+    /// ended, so what was done meanwhile is in its record alone.
+    async fn leave(&self, state: &AppState, worker: &dyn Worker) {
+        for heard in worker.leave().await {
+            let (kind, item) = match heard {
+                Heard::Did { call, item, .. } => (call.tool, item),
+                Heard::Noted { kind, item } => (kind, item),
+                _ => continue,
+            };
+            if let Err(error) = note(state, self, &kind, item).await {
+                tracing::warn!(%error, "failed to record what a program did as its turn ended");
+            }
+        }
+    }
+
     /// The program's own conversation that holds this thread as it stands:
     /// one that served its last turn. Where another model answered since, or
     /// a turn ended short, what the program kept is not what was said.
@@ -193,7 +209,10 @@ impl ProgramTurn {
             .position(|id| *id == self.turn_id())
             .and_then(|at| at.checked_sub(1))
             .map(|at| turns[at]);
-        Ok((last == Some(kept.last_turn_id) && kept.setup == self.setup(worker)).then_some(kept))
+        let holds_it = last == Some(kept.last_turn_id)
+            && kept.setup == self.setup(worker)
+            && worker.still_has(&kept.id).await;
+        Ok(holds_it.then_some(kept))
     }
 }
 
@@ -295,6 +314,8 @@ fn instructions(context: &[ChatMessage], said_before: &str) -> String {
 /// The reply as far as it has got.
 struct ReplySoFar<'a> {
     turn: &'a HostedTurn,
+    /// The round it is in, from 1.
+    round: usize,
     /// The safe text of attempts whose shape was refused. A turn that ends
     /// without an accepted reply keeps it; a completed one shows only the
     /// accepted attempt.
@@ -367,6 +388,7 @@ pub(crate) async fn run_turn(
     let turn = &request.turn;
     let mut reply = ReplySoFar {
         turn,
+        round: 0,
         refused: String::new(),
         current: String::new(),
         message: String::new(),
@@ -388,13 +410,21 @@ pub(crate) async fn run_turn(
     let error = match ran {
         Ok(sent) => {
             if let Some(worker) = &worker {
-                worker.leave().await;
+                request.leave(&state, worker.as_ref()).await;
             }
             return Ok(sent);
         }
         Err(error) => error,
     };
     turn.stop();
+    // What was cut off is in the turn's record before its ending settles it.
+    if let Some(worker) = &worker {
+        for heard in worker.rest().await {
+            if let Err(error) = record_work(&state, &request, reply.round, heard).await {
+                tracing::warn!(%error, "failed to record what a program did as its turn ended");
+            }
+        }
+    }
     let shutdown = || state.turn_interruption.get().cloned();
     let mut failed = None;
     let ending = match &error {
@@ -435,10 +465,10 @@ pub(crate) async fn run_turn(
     if let Some(failed) = failed.filter(|_| ended == Some(TurnState::Failed)) {
         turn.send(failed);
     }
-    // The ending is written before the program is asked to stop what goes on
-    // without this turn: a shutdown does not wait on its answer.
+    // The ending is written before the program's answer to being stopped is
+    // waited on, which a shutdown does not do.
     if let Some(worker) = &worker {
-        worker.leave().await;
+        request.leave(&state, worker.as_ref()).await;
     }
     // A Stop that came before the failure is what the turn's views are told.
     Err(if ended == Some(TurnState::Cancelled) {
@@ -528,13 +558,15 @@ async fn run_model<'a>(
         worker,
         place: Place::of(request)?,
         calls: 0,
+        own_calls: HashSet::new(),
         usage: Some((0, 0)),
+        cached: CachedInput::default(),
     };
-    let mut round = 0;
     let mut attempt = 0;
     let structured_output = loop {
         reply.awaits_steps = request.serves_after();
-        round += 1;
+        reply.round += 1;
+        let round = reply.round;
         let kept = conversation.is_some() && attempt == 0;
         let ended = work.round(round, &handed, &mut conversation, reply).await;
         match ended {
@@ -630,6 +662,18 @@ async fn run_model<'a>(
         });
     };
 
+    // Before the turn reads as completed: what is still going is stopped with
+    // it.
+    for heard in worker.rest().await {
+        if let Heard::Began(call) | Heard::Did { call, .. } = &heard {
+            work.own_calls.insert(call.id.clone());
+        }
+        record_work(state, request, reply.round, heard).await?;
+    }
+    let settled = turn.settle_own_calls().await;
+    in_the_record(state, request, "tool_call", settled).await?;
+    let tool_calls = work.tool_calls();
+
     let response = turn.safe_reply(&reply.current);
     storage.update_response(turn_id, &response).await?;
     storage
@@ -675,7 +719,8 @@ async fn run_model<'a>(
         turn_id,
         input_tokens: work.usage.map(|(input, _)| input),
         output_tokens: work.usage.map(|(_, output)| output),
-        tool_calls_count: work.calls,
+        cached_input: work.cached,
+        tool_calls_count: tool_calls,
         structured_output: structured_output.clone(),
     });
     let (input_tokens, output_tokens) = work.usage.unwrap_or_default();
@@ -685,7 +730,7 @@ async fn run_model<'a>(
         turn_id,
         input_tokens,
         output_tokens,
-        tool_calls_count: work.calls,
+        tool_calls_count: tool_calls,
         structured_output,
     })
 }
@@ -705,12 +750,16 @@ struct Work<'a> {
     request: &'a ProgramTurn,
     worker: &'a dyn Worker,
     place: Place,
-    /// How many calls the turn has made: of the session's tools, and what
-    /// the program did itself.
+    /// How many calls the turn has made of the session's tools.
     calls: u32,
+    /// What the program has done itself, by its own ids.
+    own_calls: HashSet<String>,
     /// The tokens every model call took together; none once a round has
     /// passed that reported no use.
     usage: Option<(u32, u32)>,
+    /// Of what those calls read, what the program reported its maker's
+    /// prompt cache served and wrote.
+    cached: CachedInput,
 }
 
 /// What a round has come to while its program works.
@@ -728,7 +777,7 @@ struct Round {
     unreported: bool,
     /// What the call in hand is known to have taken so far.
     in_hand: Option<CallUsage>,
-    /// What the program has done itself, by its own ids.
+    /// What the program did itself in it, by its own ids.
     own_calls: HashSet<String>,
 }
 
@@ -810,6 +859,12 @@ impl<'a> Attempt<'a> {
 }
 
 impl Work<'_> {
+    /// How many calls the turn has made, the program's own included.
+    fn tool_calls(&self) -> u32 {
+        let own = u32::try_from(self.own_calls.len()).unwrap_or(u32::MAX);
+        self.calls.saturating_add(own)
+    }
+
     /// Have the program work on one prompt to its end, serving what it asks
     /// for. `conversation` is the program's own to go on with, and becomes
     /// the one it says the work is part of.
@@ -946,11 +1001,10 @@ impl Work<'_> {
         }
         closing.cancel();
         let rest = if served { Ok(()) } else { serving.await };
-        let calls = taken_up
-            .calls
-            .load(Ordering::Relaxed)
-            .saturating_add(u32::try_from(now.own_calls.len()).unwrap_or(u32::MAX));
+        let calls = taken_up.calls.load(Ordering::Relaxed);
         self.calls = self.calls.saturating_add(calls);
+        let calls = calls.saturating_add(u32::try_from(now.own_calls.len()).unwrap_or(u32::MAX));
+        self.own_calls.extend(std::mem::take(&mut now.own_calls));
         let outcome = match (outcome, rest) {
             (Ok(()), Err(error)) => Err(Ended::Turn(error)),
             (Err(Ended::Program { failure, .. }), _) => Err(Ended::Program {
@@ -988,6 +1042,8 @@ impl Work<'_> {
                     turn.1.saturating_add(round.output),
                 )
             });
+            let reported = now.usage.unwrap_or_default().reported();
+            self.cached.add(CachedInput::of(&reported));
         }
         // A round that failed or was stopped took its tokens all the same.
         match self.record_usage().await {
@@ -1101,19 +1157,12 @@ impl Round {
                     }
                 }
             }
-            Heard::Began(call) => {
-                self.began = true;
-                self.own_calls.insert(call.id.clone());
-                let recorded = turn.began_itself(&call, self.number).await;
-                in_the_record(state, request, "tool_call", recorded).await?;
-            }
-            Heard::Noted(item) => note(state, request, "item", item).await?,
-            Heard::Did { call, end, item } => {
-                self.began = true;
-                self.own_calls.insert(call.id.clone());
-                note(state, request, &call.tool, item).await?;
-                let recorded = turn.did_itself(&call, self.number, end).await;
-                in_the_record(state, request, "tool_call", recorded).await?;
+            heard => {
+                if let Heard::Began(call) | Heard::Did { call, .. } = &heard {
+                    self.began = true;
+                    self.own_calls.insert(call.id.clone());
+                }
+                record_work(state, request, self.number, heard).await?;
             }
         }
         Ok(())
@@ -1123,6 +1172,34 @@ impl Round {
     async fn count(&mut self, state: &AppState, request: &ProgramTurn, usage: CallUsage) {
         self.usage = Some(self.usage.unwrap_or_default().and(usage));
         record_cache_use(state, request, Some(usage), self.model.as_ref()).await;
+    }
+}
+
+/// Record and show what the program did itself in `round`, where `heard` is
+/// of that.
+async fn record_work(
+    state: &AppState,
+    request: &ProgramTurn,
+    round: usize,
+    heard: Heard,
+) -> Result<(), AgentError> {
+    match heard {
+        Heard::Began(call) => {
+            let recorded = request.turn.began_itself(&call, round).await;
+            in_the_record(state, request, "tool_call", recorded).await
+        }
+        Heard::Did { call, end, item } => {
+            note(state, request, &call.tool, item).await?;
+            let recorded = request.turn.did_itself(&call, round, end).await;
+            in_the_record(state, request, "tool_call", recorded).await
+        }
+        Heard::Noted { kind, item } => note(state, request, &kind, item).await,
+        Heard::Untold { what, why } => lacks(state, request, what, &why).await.map_err(|_| {
+            AgentError::RequiredStepFailed(
+                "Nothing could be written to this turn's record, so the turn was stopped.".into(),
+            )
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -1155,17 +1232,27 @@ async fn in_the_record(
     let Err(error) = recorded else {
         return Ok(());
     };
+    lacks(state, request, what, &error)
+        .await
+        .map_err(|_| error.into())
+}
+
+/// Have the turn's record say that it lacks `what`, and `why`.
+async fn lacks(
+    state: &AppState,
+    request: &ProgramTurn,
+    what: &'static str,
+    why: &(dyn std::fmt::Display + Send + Sync),
+) -> Result<(), swage_core::GatewayError> {
     let execution = request.turn.execution();
     crate::record_durability::record_reconstruction_gap(
         state.storage.as_ref(),
         Some(execution.session_id),
         execution.turn_id,
         what,
-        &error,
+        why,
     )
     .await
-    .map_err(|_| error)?;
-    Ok(())
 }
 
 /// Write one entry of the turn's audit record.
@@ -1211,7 +1298,7 @@ async fn record_cache_use(
         input_tokens: usage.map(|usage| usage.input),
         cache_read_tokens: reported.cache_read_input_tokens,
         cache_write_tokens: reported.cache_write_input_tokens,
-        cache_write_long_tokens: None,
+        cache_write_long_tokens: reported.cache_write_long_input_tokens,
         verdict: crate::prompt_cache::Judgement::alone(&reported).verdict,
         changed_at: None,
         wait_ms: None,

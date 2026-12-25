@@ -271,6 +271,7 @@ async fn a_fresh_schedule_runs_prompt_is_recorded_and_projected_as_the_schedules
             },
             routing: None,
             gate: None,
+            script: None,
         },
         ScheduleCreator::User,
     )

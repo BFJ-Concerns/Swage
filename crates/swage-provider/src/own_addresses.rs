@@ -10,9 +10,9 @@
 //!   ([`leads_here`]) A yes closes the address, so anything that might lead
 //!   here does.
 //!
-//! Whether a socket can be bound to an address answers neither. Linux binds
-//! one to nearly any address where `net.ipv4.ip_nonlocal_bind` or its IPv6
-//! twin is on, as fail-over and load-balancing set-ups have it.
+//! Whether a socket can be bound to an address answers neither by itself.
+//! Linux binds one to nearly any address where `net.ipv4.ip_nonlocal_bind` or
+//! its IPv6 twin is on, as fail-over and load-balancing set-ups have it.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -26,16 +26,23 @@ pub fn is_held(ip: IpAddr) -> io::Result<bool> {
 
 /// Whether a connection to `ip` reaches this machine: an address it holds,
 /// an unspecified one, which connects to loopback, or one of a range its
-/// routes deliver to itself. Every address does where the interfaces cannot
-/// be read.
-pub fn leads_here(ip: IpAddr) -> bool {
+/// routes deliver to itself. An error is an address that none of the rest
+/// settles where the interfaces cannot be read.
+pub fn leads_here(ip: IpAddr) -> io::Result<bool> {
     let ip = ip.to_canonical();
-    ip.is_unspecified()
+    Ok(ip.is_unspecified()
         || is_routed_to_itself(ip)
-        || is_held(ip).unwrap_or_else(|error| {
-            tracing::warn!(%error, %ip, "cannot read this machine's interfaces; the address is taken as this machine's own");
-            true
-        })
+        || is_bound_as_this_machines(ip)
+        || is_held(ip)?)
+}
+
+/// [`leads_here`], with an address that cannot be settled taken as this
+/// machine's own.
+pub fn may_lead_here(ip: IpAddr) -> bool {
+    leads_here(ip).unwrap_or_else(|error| {
+        tracing::warn!(%error, %ip, "cannot read this machine's interfaces; the address is taken as this machine's own");
+        true
+    })
 }
 
 /// `ip` and each address `read` gives are compared in their canonical form,
@@ -64,9 +71,114 @@ fn is_routed_to_itself(ip: IpAddr) -> bool {
         .is_ok_and(|from| from.ip().to_canonical() == ip)
 }
 
+/// Whether the system binds a socket to `ip` because its routes deliver `ip`
+/// to the machine, as a range's do whatever address the machine then sends
+/// from. Where it also binds one to an address that is no machine's, it binds
+/// them to any, and nothing is learnt.
+fn is_bound_as_this_machines(ip: IpAddr) -> bool {
+    // Set aside for documentation (RFC 5737, RFC 3849).
+    let no_machines: IpAddr = match ip {
+        IpAddr::V4(_) => Ipv4Addr::new(192, 0, 2, 1).into(),
+        IpAddr::V6(_) => Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
+    };
+    let binds = |ip: IpAddr| UdpSocket::bind((ip, 0)).is_ok();
+    binds(ip) && !binds(no_machines)
+}
+
 /// Every address this machine's interfaces hold now.
 #[cfg(unix)]
 pub fn interface_addresses() -> io::Result<Vec<IpAddr>> {
+    let listed = listed_addresses();
+    // `getifaddrs` asks over a netlink socket, which a service limited to
+    // named kinds of socket (systemd's `RestrictAddressFamilies=`) is often
+    // refused. The kernel gives the same list without one.
+    #[cfg(target_os = "linux")]
+    let listed = listed.or_else(|refused| {
+        addresses_without_netlink().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{refused}; and without a netlink socket: {error}"),
+            )
+        })
+    });
+    listed
+}
+
+#[cfg(target_os = "linux")]
+fn addresses_without_netlink() -> io::Result<Vec<IpAddr>> {
+    let mut addresses = ipv4_addresses_by_ioctl()?;
+    addresses.extend(ipv6_addresses_in_proc()?);
+    Ok(addresses)
+}
+
+/// Every IPv4 address an interface holds, which is all `SIOCGIFCONF` tells of.
+#[cfg(target_os = "linux")]
+fn ipv4_addresses_by_ioctl() -> io::Result<Vec<IpAddr>> {
+    use std::os::fd::AsRawFd as _;
+
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    let mut room = 64;
+    loop {
+        // SAFETY: an ifreq is plain C data, for which all zeroes is a value.
+        let mut entries: Vec<libc::ifreq> = vec![unsafe { std::mem::zeroed() }; room];
+        let bytes = std::mem::size_of_val(entries.as_slice());
+        let mut request = libc::ifconf {
+            ifc_len: libc::c_int::try_from(bytes).map_err(io::Error::other)?,
+            ifc_ifcu: libc::__c_anonymous_ifc_ifcu {
+                ifcu_req: entries.as_mut_ptr(),
+            },
+        };
+        // SAFETY: the kernel writes at most ifc_len bytes to the buffer, which
+        // is that long and outlives the call.
+        if unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFCONF as _, &raw mut request) } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let count = usize::try_from(request.ifc_len).map_err(io::Error::other)?
+            / std::mem::size_of::<libc::ifreq>();
+        // A full buffer may have left some out.
+        if count == room {
+            room *= 2;
+            continue;
+        }
+        entries.truncate(count);
+        return Ok(entries
+            .iter()
+            .map(|entry| {
+                // SAFETY: SIOCGIFCONF fills each entry's address, an AF_INET
+                // one: two bytes of port, then the four of the address.
+                let data = unsafe { entry.ifr_ifru.ifru_addr.sa_data };
+                let [_, _, address @ .., _, _, _, _, _, _, _, _] = data;
+                Ipv4Addr::from(address.map(|byte| byte as u8)).into()
+            })
+            .collect());
+    }
+}
+
+/// Every IPv6 address an interface holds: the first field of each line, in
+/// hexadecimal. A machine with IPv6 off has no such file.
+#[cfg(target_os = "linux")]
+fn ipv6_addresses_in_proc() -> io::Result<Vec<IpAddr>> {
+    let net = std::path::Path::new("/proc/self/net");
+    let listed = match std::fs::read_to_string(net.join("if_inet6")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && net.try_exists()? => {
+            return Ok(Vec::new());
+        }
+        listed => listed?,
+    };
+    listed
+        .lines()
+        .map(|line| {
+            let address = line.split_whitespace().next().unwrap_or_default();
+            u128::from_str_radix(address, 16)
+                .map(|address| Ipv6Addr::from(address).into())
+                .map_err(io::Error::other)
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn listed_addresses() -> io::Result<Vec<IpAddr>> {
     struct Interfaces(*mut libc::ifaddrs);
     impl Drop for Interfaces {
         fn drop(&mut self) {
@@ -154,16 +266,30 @@ mod tests {
         assert!(!held.is_empty());
         for ip in held {
             assert!(is_held(ip).unwrap(), "{ip}");
-            assert!(leads_here(ip), "{ip}");
+            assert!(leads_here(ip).unwrap(), "{ip}");
         }
         for ip in ["127.0.0.2", "0.0.0.0", "::"] {
-            assert!(leads_here(ip.parse().unwrap()), "{ip}");
+            assert!(leads_here(ip.parse().unwrap()).unwrap(), "{ip}");
         }
         // Addresses set aside for documentation, which no machine holds.
         for ip in ["203.0.113.7", "2001:db8::7"] {
             let ip = ip.parse().unwrap();
             assert!(!is_held(ip).unwrap(), "{ip}");
-            assert!(!leads_here(ip), "{ip}");
+            assert!(!leads_here(ip).unwrap(), "{ip}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_interfaces_give_the_same_addresses_without_a_netlink_socket() {
+        let sorted = |mut addresses: Vec<IpAddr>| {
+            addresses.sort();
+            addresses.dedup();
+            addresses
+        };
+        assert_eq!(
+            sorted(addresses_without_netlink().unwrap()),
+            sorted(listed_addresses().unwrap())
+        );
     }
 }

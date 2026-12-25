@@ -80,6 +80,10 @@ pub struct SandboxPolicy {
     /// groups: what listens on one runs outside the sandbox and can act as
     /// the person.
     pub reachable_sockets: Vec<PathBuf>,
+    /// Whether the sandbox has a `/dev` of its own, so that a terminal a
+    /// command opens there is the sandbox's and none is the host's. Set by
+    /// whatever builds the mounts; without it a command opens no terminal.
+    pub own_devices: bool,
     /// Host-selected environment inherited by sandboxed commands.
     pub environment: std::collections::BTreeMap<String, String>,
     /// Time to wait for graceful shutdown before SIGKILL.
@@ -261,6 +265,7 @@ impl SandboxPolicyBuilder {
             host_network: self.host_network,
             refused_ports: self.refused_ports,
             reachable_sockets: self.reachable_sockets,
+            own_devices: false,
             environment: std::collections::BTreeMap::new(),
             shutdown_grace_period: self.shutdown_grace_period,
             tool_call_timeout: self.tool_call_timeout,

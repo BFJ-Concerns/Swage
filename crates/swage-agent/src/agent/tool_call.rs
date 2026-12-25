@@ -283,7 +283,7 @@ impl Agent {
                                 ApprovalGateOutcome::TimedOut => {
                                     return Err(AgentError::ApprovalTimedOut);
                                 }
-                                ApprovalGateOutcome::Interrupted(_) => {
+                                ApprovalGateOutcome::Interrupted => {
                                     return Err(AgentError::Cancelled);
                                 }
                             }

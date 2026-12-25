@@ -14,8 +14,8 @@
   import { channelName } from "../channel-names";
   import { messagePreview } from "../message-preview";
   import { allowLabel } from "../question-words";
-  import { conversationPath } from "../router";
-  import { momentWords } from "../schedule-words";
+  import { conversationPath, type ModelCallsAddress } from "../router";
+  import { momentWords, scriptTrouble } from "../schedule-words";
   import { relativeTime } from "../utils/relative-time";
   import type { ApprovalSummary } from "../protocol/ApprovalSummary";
   import type { OperatorSessionSummary } from "../protocol/OperatorSessionSummary";
@@ -25,13 +25,20 @@
   import QuestionArguments from "./QuestionArguments.svelte";
   import StatusBadge, { type Register } from "./StatusBadge.svelte";
 
-  let { onNavigate, channelFactory = openSharedWorkSurfaceChannel }: {
+  let { onNavigate, modelCalls = null, channelFactory = openSharedWorkSurfaceChannel }: {
     onNavigate?: (path: string) => void;
+    // Set when the address asks for model calls, and whose.
+    modelCalls?: ModelCallsAddress | null;
     // The page's gateway signal channel; tests supply a fake.
     channelFactory?: () => WorkSurfaceChannel;
   } = $props();
 
   let view = $state<"now" | "record">("now");
+
+  // An address that asks for model calls opens the record, where they are.
+  $effect(() => {
+    if (modelCalls) view = "record";
+  });
   let overview = $state<OperatorOverview | null>(null);
   let isLoading = $state(true);
   // Why the overview could not be read; the next read replaces it.
@@ -170,7 +177,7 @@
     return "session_id" in approval ? approval.session_id : null;
   }
 
-  // What the gateway counts against its health, each with where to mend it.
+  // What is not working, each with where to mend it.
   const troubles = $derived.by(() => {
     if (!overview) return [];
     const found: { words: string; href: string; link: string }[] = [];
@@ -188,6 +195,17 @@
         words: `${failing.map((channel) => channelName(channel.integration)).join(", ")} ${failing.length === 1 ? "is" : "are"} not delivering.`,
         href: "/settings/channels",
         link: "Channels",
+      });
+    }
+    const stuck = overview.schedules.schedules.filter((schedule) => schedule.status !== "completed" && scriptTrouble(schedule) !== null);
+    if (stuck.length > 0) {
+      const name = messagePreview(stuck[0].message);
+      found.push({
+        words: stuck.length === 1
+          ? `The script for the schedule “${name.length > 80 ? `${name.slice(0, 79).trimEnd()}…` : name}” is failing.`
+          : `The scripts for ${stuck.length} schedules are failing.`,
+        href: "/schedules",
+        link: "Schedules",
       });
     }
     return found;
@@ -292,7 +310,7 @@
   </header>
 
   {#if view === "record"}
-    <ActivityRecord {onNavigate} />
+    <ActivityRecord {onNavigate} {modelCalls} />
   {:else}
     {#if actionError}
       <p class="notice error" role="alert"><span>{actionError}</span></p>

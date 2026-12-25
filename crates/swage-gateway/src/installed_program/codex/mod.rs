@@ -11,8 +11,9 @@ mod confinement;
 mod items;
 mod requests;
 mod turns;
+mod work;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -30,6 +31,7 @@ use tokio::sync::{Mutex, watch};
 
 use self::confinement::{APPROVALS_REVIEWER, Confinement, PROFILE};
 use self::turns::{CodexTurns, why};
+use self::work::Work;
 use super::program::{CallUsage, Failure, Heard, Task, Worker, count};
 use super::{ProgramTurn, record_audit};
 use crate::state::{AppState, codex_app_server};
@@ -218,9 +220,29 @@ struct Thread {
     /// What Codex said of the thread as it opened it.
     opened: Value,
     events: ThreadEvents,
-    /// Items by the thread that has them and their id. A request names the
-    /// item it is about, which was announced before it.
-    items: HashMap<(String, String), Value>,
+    work: Work,
+}
+
+impl Thread {
+    /// Take in what Codex has said and nobody has heard yet, now that the
+    /// turn answers it nothing more. Gives what it told of its work.
+    fn catch_up(&mut self, turns: &CodexTurns) -> Vec<Heard> {
+        let mut told = Vec::new();
+        while let Some(event) = self.events.unread() {
+            match event {
+                ThreadEvent::Notification(notification) => {
+                    // An agent Codex started just now is stopped with the
+                    // rest.
+                    turns.note(&notification);
+                    if turns.include(&notification.params) {
+                        told.extend(self.work.note(&notification).and_then(items::heard));
+                    }
+                }
+                ThreadEvent::Request(request) => self.client.refuse_stray(request),
+            }
+        }
+        told
+    }
 }
 
 async fn confinement(
@@ -297,7 +319,10 @@ impl<'a> Codex<'a> {
     ///
     /// A thread keeps the tools and settings it started with while Codex has
     /// it loaded, which is why it is gone on with only where they still
-    /// match ([`Worker::opens_with`]).
+    /// match ([`Worker::opens_with`]). Only starting a thread asks for its
+    /// raw events, and without them what its sandbox stopped is in no record
+    /// ([`work`]), which is why one is gone on with only where the process
+    /// that started it still runs ([`Worker::still_has`]).
     async fn open(&self, task: &Task<'_>) -> Result<Thread, Failure> {
         let client = client(self.state).await.map_err(Failure::NotStarted)?;
         let mut params = json!({
@@ -316,6 +341,7 @@ impl<'a> Codex<'a> {
                 params["cwd"] = json!(task.directory);
                 params["ephemeral"] = false.into();
                 params["dynamicTools"] = json!(dynamic_tools(task.tools));
+                params["experimentalRawEvents"] = true.into();
                 "thread/start"
             }
         };
@@ -334,13 +360,16 @@ impl<'a> Codex<'a> {
             })
             .ok_or_else(|| Failure::Failed("it named no conversation".to_owned()))?
             .to_owned();
+        if task.conversation.is_none() {
+            client.note_started(&id);
+        }
         let events = client.subscribe_thread(&id);
         Ok(Thread {
             client,
             id,
             opened,
             events,
-            items: HashMap::new(),
+            work: Work::default(),
         })
     }
 
@@ -381,6 +410,13 @@ impl<'a> Codex<'a> {
     }
 
     async fn work(&self, task: &Task<'_>, thread: &mut Thread) -> Result<(), Failure> {
+        let stopping = self.turns.stopped_if_dropped();
+        let done = self.work_to_the_end(task, thread).await;
+        stopping.ended_by_itself();
+        done
+    }
+
+    async fn work_to_the_end(&self, task: &Task<'_>, thread: &mut Thread) -> Result<(), Failure> {
         let turn_id = self.begin(task, thread).await.map_err(failure)?;
         task.hear(Heard::TookUp);
         let mut said = Said::on(thread, turn_id);
@@ -405,9 +441,9 @@ impl<'a> Codex<'a> {
                     if request.method == "item/tool/call" && said.is_this_turn(&request.params) {
                         said.served(task);
                     }
-                    let item =
-                        item_key(&request.params, "/itemId").and_then(|key| thread.items.get(&key));
-                    answers.push(requests::ask(task, &thread.client, request, item));
+                    // The item was announced before the request about it.
+                    let item = thread.work.asked_about(&request.params);
+                    answers.push(requests::ask(task, &thread.client, request, item.as_ref()));
                 }
                 Some(ThreadEvent::Notification(notification)) => {
                     self.turns.note(&notification);
@@ -416,7 +452,10 @@ impl<'a> Codex<'a> {
                         tracing::debug!(method = %notification.method, "ignoring a Codex notification of another turn");
                         continue;
                     }
-                    note_item(task, &mut thread.items, &notification.method, params);
+                    // Whichever of its agents did it.
+                    if let Some(heard) = thread.work.note(&notification).and_then(items::heard) {
+                        task.hear(heard);
+                    }
                     if said.is_this_turn(params)
                         && let Some(ended) = said.hear(task, &notification.method, params)
                     {
@@ -445,6 +484,13 @@ impl Worker for Codex<'_> {
 
     fn keeps_by_folder(&self) -> bool {
         false
+    }
+
+    async fn still_has(&self, conversation: &str) -> bool {
+        match client(self.state).await {
+            Ok(client) => client.has_started(conversation),
+            Err(_) => false,
+        }
     }
 
     async fn run(&self, task: &Task<'_>) -> Result<(), Failure> {
@@ -478,19 +524,35 @@ impl Worker for Codex<'_> {
         }
     }
 
-    async fn leave(&self) {
-        // An agent Codex started just now is stopped with the rest.
-        if let Some(thread) = self.thread.lock().await.as_mut() {
-            while let Some(event) = thread.events.unread() {
-                match event {
-                    ThreadEvent::Notification(notification) => self.turns.note(&notification),
-                    ThreadEvent::Request(request) => thread.client.refuse_stray(request),
-                }
-            }
+    async fn rest(&self) -> Vec<Heard> {
+        let mut thread = self.thread.lock().await;
+        let Some(thread) = thread.as_mut() else {
+            return Vec::new();
+        };
+        let mut rest = thread.catch_up(&self.turns);
+        rest.extend(thread.work.take_unfinished().iter().map(items::cut_off));
+        if thread.work.went_unheard() {
+            rest.push(Heard::Untold {
+                what: "commands_codex_s_sandbox_stopped",
+                why: "the installed Codex no longer says what passes between it and its model",
+            });
+        }
+        rest
+    }
+
+    async fn leave(&self) -> Vec<Heard> {
+        let mut thread = self.thread.lock().await;
+        let mut late = Vec::new();
+        if let Some(thread) = thread.as_mut() {
+            late.extend(thread.catch_up(&self.turns));
         }
         let going_on = self.turns.stop().await;
+        if let Some(thread) = thread.as_mut() {
+            late.extend(thread.catch_up(&self.turns));
+            late.extend(thread.work.take_unfinished().iter().map(items::cut_off));
+        }
         if going_on.is_empty() {
-            return;
+            return late;
         }
         // Nothing more can be done from here, so the record says what may
         // still be at work.
@@ -505,59 +567,7 @@ impl Worker for Codex<'_> {
         if let Err(error) = recorded {
             tracing::warn!(%error, "failed to record that Codex did not stop");
         }
-    }
-}
-
-/// An item by its thread and its own id, which `id_path` finds in `params`.
-fn item_key(params: &Value, id_path: &str) -> Option<(String, String)> {
-    Some((
-        params["threadId"].as_str()?.to_owned(),
-        params.pointer(id_path)?.as_str()?.to_owned(),
-    ))
-}
-
-/// Keep what is known of the items of Codex's work, and tell the turn of
-/// what Codex does itself, whichever of its agents does it.
-fn note_item(
-    task: &Task<'_>,
-    items: &mut HashMap<(String, String), Value>,
-    method: &str,
-    params: &Value,
-) {
-    let item = &params["item"];
-    match method {
-        "item/started" | "item/updated" => {
-            if let Some(key) = item_key(params, "/item/id") {
-                let known = items.insert(key, item.clone()).is_some();
-                if !known
-                    && items::is_told_whole(item)
-                    && let Some(call) = items::own_call(item)
-                {
-                    task.hear(Heard::Began(call));
-                }
-            }
-        }
-        "item/fileChange/patchUpdated" => {
-            if let Some(item) = item_key(params, "/itemId").and_then(|key| items.get_mut(&key)) {
-                item["changes"] = params["changes"].clone();
-            }
-        }
-        "item/completed" => {
-            let whole = json!({
-                "codex_thread_id": params["threadId"],
-                "codex_turn_id": params["turnId"],
-                "item": item,
-            });
-            task.hear(match items::own_call(item) {
-                Some(call) => Heard::Did {
-                    call,
-                    end: items::ended(item),
-                    item: whole,
-                },
-                None => Heard::Noted(whole),
-            });
-        }
-        _ => {}
+        late
     }
 }
 
@@ -689,6 +699,11 @@ impl Said {
                 }
                 return Some(Ok(()));
             }
+            // Taken in with the rest of Codex's work.
+            "item/started"
+            | "item/updated"
+            | "item/fileChange/patchUpdated"
+            | "rawResponseItem/completed" => {}
             _ => tracing::debug!(%method, "ignoring a Codex notification"),
         }
         None
@@ -702,6 +717,8 @@ fn call_usage(usage: &Value) -> Option<CallUsage> {
         output: count(usage, "outputTokens")?,
         cache_read: count(usage, "cachedInputTokens"),
         cache_write: count(usage, "cacheWriteInputTokens"),
+        // It says nothing of how long a write is kept.
+        cache_write_long: None,
     })
 }
 

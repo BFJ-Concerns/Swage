@@ -4,10 +4,16 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use swage_core::ToolError;
+use swage_core::{PermissionDeniedReason, ToolError};
+use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::turn_graph::{StepFiller, TurnGraph};
 use swage_storage::store::{SessionStore, Storage, TopicStore};
-use swage_tool::{context::MockToolContext, session_policy::CallEffect, tool::Tool};
+use swage_tool::{
+    context::MockToolContext,
+    permission::{PermissionCheckResult, PermissionConfig},
+    session_policy::{CallEffect, SessionPolicy, TurnAttendance},
+    tool::Tool,
+};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -64,6 +70,49 @@ pub(super) async fn sqlite_state_replying(reply: Vec<swage_core::StreamChunk>) -
         None,
     );
     (state, session.id)
+}
+
+/// Whether the gateway has told its open views, since `events` was last
+/// read, to read the settings and the topics again.
+pub(super) fn told_to_read_settings_again(
+    events: &mut tokio::sync::broadcast::Receiver<swage_protocol::client::websocket::ServerEvent>,
+) -> bool {
+    std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(
+            event,
+            swage_protocol::client::websocket::ServerEvent::SettingsChanged
+        )
+    })
+}
+
+/// Whether the gateway has told its open views, since `events` was last
+/// read, that `session_id` changed.
+pub(super) fn told_the_session_changed(
+    events: &mut tokio::sync::broadcast::Receiver<swage_protocol::client::websocket::ServerEvent>,
+    session_id: Uuid,
+) -> bool {
+    std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(
+            event,
+            swage_protocol::client::websocket::ServerEvent::SessionUpdated { session_id: told }
+                if told == session_id
+        )
+    })
+}
+
+/// Whether the gateway has told its open views, since `events` was last
+/// read, that the material attached to `session_id` changed.
+pub(super) fn told_the_sessions_material_changed(
+    events: &mut tokio::sync::broadcast::Receiver<swage_protocol::client::websocket::ServerEvent>,
+    session_id: Uuid,
+) -> bool {
+    std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(
+            event,
+            swage_protocol::client::websocket::ServerEvent::SessionMaterialsChanged { session_id: told }
+                if told == session_id
+        )
+    })
 }
 
 /// A conversation started as the sidebar starts one, with its first
@@ -137,6 +186,56 @@ fn an_operation_acts_or_observes_by_its_declared_effect_and_not_its_method() {
         tool.effect(&json!({"operation": "describe_provider_capabilities", "body": {}})),
         CallEffect::Observe
     );
+}
+
+#[test]
+fn placing_wrappers_is_asked_about_and_refused_in_a_read_only_session() {
+    asked_about_and_refused_when_read_only("settings", "save_provider_wrappers");
+}
+
+/// A sandboxed session that asks holds the operation for the person, and a
+/// read-only one refuses it and still explains it.
+pub(super) fn asked_about_and_refused_when_read_only(resource: &str, operation: &str) {
+    let tool = resource_tool(resource);
+    let grants = PermissionConfig {
+        allow: vec![resource.into()],
+        ..PermissionConfig::default()
+    };
+    let check = |preset, call: Value| {
+        SessionPolicy {
+            preset,
+            sandbox_enabled: true,
+            skip_questions: false,
+            allow_unanswered_unattended: false,
+        }
+        .check_call(
+            &grants,
+            tool.as_ref(),
+            &call,
+            TurnAttendance::Attended,
+            true,
+            |_| false,
+        )
+    };
+    let call = json!({"operation": operation});
+    assert!(matches!(
+        check(PermissionPreset::Workspace, call.clone()),
+        Ok(PermissionCheckResult::RequiresApproval { .. })
+    ));
+    assert!(matches!(
+        check(PermissionPreset::ReadOnly, call),
+        Err(ToolError::PermissionDenied {
+            reason: PermissionDeniedReason::ReadOnlySession,
+            ..
+        })
+    ));
+    assert!(matches!(
+        check(
+            PermissionPreset::ReadOnly,
+            json!({"operation": operation, "explain": true}),
+        ),
+        Ok(PermissionCheckResult::Allowed)
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -479,14 +578,8 @@ async fn an_agent_changes_how_the_persons_browsers_draw_swage() {
         "what the agent did not name stays unset"
     );
     assert_eq!(changes_by(&state, "settings").await.len(), 1);
-    let announced = std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
-        matches!(
-            event,
-            swage_protocol::client::websocket::ServerEvent::SettingsChanged
-        )
-    });
     assert!(
-        announced,
+        told_to_read_settings_again(&mut events),
         "every browser is told to read the settings again"
     );
 
@@ -1493,6 +1586,7 @@ async fn a_link_code_an_agent_issues_is_recorded_against_its_session_and_told_on
     // own are listed beside the agent's.
     assert_eq!(codes[0]["integration"], "telegram", "{codes}");
     assert_eq!(codes[0]["expires_at"], issued["expires_at"], "{codes}");
+    assert_eq!(codes[0]["topic_id"], Value::Null, "{codes}");
     assert!(
         !codes
             .to_string()
@@ -1510,6 +1604,40 @@ async fn a_link_code_an_agent_issues_is_recorded_against_its_session_and_told_on
             .contains(issued["link_code"].as_str().unwrap()),
         "the code itself is never in the record"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_reads_where_a_waiting_link_code_leads() {
+    let (state, session_id, _home) = sqlite_state().await;
+    let topic_id = state.topic_store.general_scope().await.unwrap().id;
+    crate::onboarding::create_channel_link_code(
+        &state,
+        serde_json::from_value(json!({
+            "integration": "telegram",
+            "topic_id": topic_id,
+            "agent_id": "gateway",
+            "home_target": {"kind": "webhook", "url": "https://hooks.example/path-token"},
+        }))
+        .unwrap(),
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+    )
+    .await
+    .expect("the person issues a code");
+
+    let codes = resource_tool("channel")
+        .execute(
+            json!({"operation": "list_channel_link_codes"}),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("a reading");
+    assert_eq!(codes[0]["topic_id"], json!(topic_id), "{codes}");
+    assert_eq!(codes[0]["agent_id"], "gateway", "{codes}");
+    assert_eq!(
+        codes[0]["home_target"]["url"], "https://hooks.example",
+        "{codes}"
+    );
+    assert!(!codes.to_string().contains("path-token"), "{codes}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

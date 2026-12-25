@@ -174,7 +174,7 @@ fn source_activity(source: &RecentSessionsSource) -> Option<DateTime<Utc>> {
     }
 }
 
-fn wire_origin(origin: &SessionOrigin) -> WireSessionOrigin {
+pub(crate) fn wire_origin(origin: &SessionOrigin) -> WireSessionOrigin {
     match origin {
         SessionOrigin::Direct => WireSessionOrigin::Direct,
         SessionOrigin::ScheduleRun { schedule_id } => WireSessionOrigin::ScheduleRun {
@@ -450,6 +450,7 @@ mod tests {
                 creator: ScheduleCreator::User,
                 delivery_routing: serde_json::json!({}),
                 gate: None,
+                script: None,
                 next_run_at: None,
                 last_run_at: None,
             })
@@ -730,6 +731,7 @@ mod tests {
                 },
                 delivery_routing: serde_json::json!({}),
                 gate: None,
+                script: None,
                 next_run_at: None,
                 last_run_at: None,
             })

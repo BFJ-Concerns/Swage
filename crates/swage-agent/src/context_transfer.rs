@@ -128,7 +128,13 @@ pub async fn evaluate_transfer_async(
                 tool_definitions: vec![],
             };
 
-            match provider.complete(request).await {
+            let summary = swage_provider::attribution::made_for(
+                swage_provider::attribution::MadeFor::purpose(
+                    swage_provider::attribution::ModelCallPurpose::DelegationBrief,
+                ),
+                provider.complete(request),
+            );
+            match summary.await {
                 // A reply that cannot stand in for the conversation — cut,
                 // refused, filtered or empty — is not handed on: the agent is
                 // told it has no summary, and why.

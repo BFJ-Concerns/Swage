@@ -25,7 +25,11 @@ const STOP_WAIT: Duration = Duration::from_millis(100);
 /// The Codex turns that have worked for one turn. Each copy is of the same
 /// account.
 #[derive(Clone, Default)]
-pub(super) struct CodexTurns(Arc<Mutex<Account>>);
+pub(super) struct CodexTurns {
+    account: Arc<Mutex<Account>>,
+    /// Held while Codex is asked to stop, so that it is asked once for each.
+    stopping: Arc<tokio::sync::Mutex<()>>,
+}
 
 #[derive(Default)]
 struct Account {
@@ -34,11 +38,22 @@ struct Account {
     client: Option<AppServerClient>,
     /// The turn Codex has been asked to start and may not have answered for.
     starting: Option<Starting>,
+    /// The threads whose commands have been stopped since a turn last began
+    /// on them.
+    cleared: BTreeSet<String>,
 }
 
 struct CodexTurn {
     thread_id: String,
-    running: bool,
+    stands: Stands,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stands {
+    Running,
+    /// Codex was asked to stop it and would not.
+    NotStopped,
+    Over,
 }
 
 /// The id of a turn Codex was asked to start, or why it did not start it.
@@ -67,14 +82,17 @@ impl Account {
             .entry(turn_id.to_owned())
             .or_insert_with(|| CodexTurn {
                 thread_id: thread_id.to_owned(),
-                running: true,
+                stands: Stands::Running,
             });
+        self.cleared.remove(thread_id);
     }
 }
 
 impl CodexTurns {
     fn account(&self) -> MutexGuard<'_, Account> {
-        self.0.lock().unwrap_or_else(|error| error.into_inner())
+        self.account
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     /// Ask Codex to start a turn on `thread_id`, and give its id. A turn
@@ -122,7 +140,7 @@ impl CodexTurns {
             }
             "turn/completed" => {
                 if let Some(turn) = turn_id(params).and_then(|id| account.turns.get_mut(id)) {
-                    turn.running = false;
+                    turn.stands = Stands::Over;
                 }
             }
             _ => {}
@@ -140,9 +158,10 @@ impl CodexTurns {
     /// Stop what is still going: every turn that has not ended, then every
     /// command left running on their threads, which an interrupted turn
     /// leaves behind it. Codex is asked for all of a kind at once, so one it
-    /// is slow to answer for holds up no other. Gives the turns it would not
-    /// stop.
+    /// is slow to answer for holds up no other. What it has been asked to
+    /// stop already it is not asked again. Gives the turns it would not stop.
     pub(super) async fn stop(&self) -> Vec<String> {
+        let _one_at_a_time = self.stopping.lock().await;
         let starting = self.account().starting.take();
         if let Some(starting) = starting {
             let _ = starting.await;
@@ -155,7 +174,7 @@ impl CodexTurns {
             let running: Vec<_> = account
                 .turns
                 .iter()
-                .filter(|(_, turn)| turn.running)
+                .filter(|(_, turn)| turn.stands == Stands::Running)
                 .map(|(id, turn)| (id.clone(), turn.thread_id.clone()))
                 .collect();
             (client, running)
@@ -165,20 +184,31 @@ impl CodexTurns {
             let stopped = interrupt(client, &thread_id, &id).await;
             (id, stopped)
         });
-        let mut refused = Vec::new();
         for (id, stopped) in futures::future::join_all(asked).await {
-            if !stopped {
-                refused.push(id);
-            } else if let Some(turn) = self.account().turns.get_mut(&id) {
-                turn.running = false;
+            let mut account = self.account();
+            // It may have ended by itself meanwhile.
+            if let Some(turn) = account.turns.get_mut(&id)
+                && turn.stands == Stands::Running
+            {
+                turn.stands = if stopped {
+                    Stands::Over
+                } else {
+                    Stands::NotStopped
+                };
             }
         }
-        let threads: BTreeSet<_> = self
-            .account()
-            .turns
-            .values()
-            .map(|turn| turn.thread_id.clone())
-            .collect();
+        let threads: Vec<_> = {
+            let mut account = self.account();
+            let of_these: BTreeSet<_> = account
+                .turns
+                .values()
+                .map(|turn| turn.thread_id.clone())
+                .collect();
+            of_these
+                .into_iter()
+                .filter(|thread| account.cleared.insert(thread.clone()))
+                .collect()
+        };
         futures::future::join_all(threads.into_iter().map(|thread_id| async move {
             let params = json!({ "threadId": thread_id });
             let cleaned = client
@@ -189,7 +219,36 @@ impl CodexTurns {
             }
         }))
         .await;
-        refused
+        self.account()
+            .turns
+            .iter()
+            .filter(|(_, turn)| turn.stands == Stands::NotStopped)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Has Codex stop these turns once what this gives is dropped, unless
+    /// that is told the work ended by itself.
+    pub(super) fn stopped_if_dropped(&self) -> StopsIfDropped {
+        StopsIfDropped(Some(self.clone()))
+    }
+}
+
+/// Has Codex stop the turns it holds, once dropped: at once, and with nobody
+/// waiting on Codex's answer.
+pub(super) struct StopsIfDropped(Option<CodexTurns>);
+
+impl StopsIfDropped {
+    pub(super) fn ended_by_itself(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StopsIfDropped {
+    fn drop(&mut self) {
+        if let Some(turns) = self.0.take() {
+            tokio::spawn(async move { turns.stop().await });
+        }
     }
 }
 

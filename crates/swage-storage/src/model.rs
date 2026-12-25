@@ -1000,6 +1000,14 @@ pub struct Material {
     pub archived_at: Option<DateTime<Utc>>,
 }
 
+/// A material as a list of what is attached names it: which it is and what
+/// it is called, without its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterialTitle {
+    pub id: Uuid,
+    pub title: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewMaterial {
     pub id: Uuid,
@@ -1351,6 +1359,102 @@ pub struct PromptCacheObservation {
     /// The lifetime the cache it could read was written for, where the
     /// provider said.
     pub stated_lifetime_seconds: Option<u64>,
+}
+
+/// A read of the model calls the record holds, newest first: those recorded
+/// under any of `sessions`, or with `sessions` absent those recorded under
+/// no session. `before` is the cursor the previous page handed back, and
+/// `limit` bounds the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCallFilter {
+    pub sessions: Option<Vec<Uuid>>,
+    pub before: Option<AuditCursor>,
+    pub limit: usize,
+}
+
+/// What a list of model calls shows of one call, recorded beside the call's
+/// `completion` event, which keeps what the call was sent and returned.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewModelCall {
+    pub turn_id: Option<Uuid>,
+    /// What the call was for, as whoever made it named it; absent where
+    /// nobody did.
+    pub purpose: Option<String>,
+    pub model: String,
+    pub outcome: String,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    /// Of the writes, those kept for the longer of the provider's two
+    /// lifetimes.
+    pub cache_write_long_tokens: Option<u64>,
+    /// How the call fared with the prompt cache it could expect.
+    pub cache_verdict: Option<swage_protocol::hosting::PromptCacheVerdict>,
+    /// The cost the provider reported, in US dollars.
+    pub cost_usd: Option<f64>,
+    pub duration_ms: Option<u64>,
+}
+
+/// One model call as a list shows it: what was recorded of it
+/// ([`NewModelCall`]), with its `completion` event, when it ended and the
+/// session it was recorded under.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelCallRecord {
+    /// The `completion` event's id.
+    pub id: String,
+    pub ended_at: DateTime<Utc>,
+    pub session_id: Option<Uuid>,
+    pub call: NewModelCall,
+}
+
+/// What every call a read covers came to, whichever page each is on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelCallTotals {
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+/// A page of model calls with the totals of every call the read covers.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelCallPage {
+    pub calls: Vec<ModelCallRecord>,
+    pub totals: ModelCallTotals,
+}
+
+/// The audit event kind recorded once for each turn that runs in a program
+/// installed on the gateway's machine. Such a program sends its own
+/// requests to its model, so the turn's model calls have no `completion`
+/// event and are in no list of model calls; the event's metadata names the
+/// program (`program`) and the provider it is configured as
+/// (`provider_id`).
+pub const INSTALLED_PROGRAM_TURN_EVENT: &str = "installed_program_turn";
+
+/// The turns among some sessions' that ran in one installed program, and
+/// what the program reported of the model calls it made in them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProgramTurnCalls {
+    /// What a person knows the program by, where the turns' record says.
+    pub program: Option<String>,
+    /// The provider the program is configured as.
+    pub provider_id: Option<String>,
+    pub turns: u64,
+    /// The model calls in those turns that the program reported the usage
+    /// of.
+    pub reported_calls: u64,
+    /// What those calls read in all; absent where it reported none.
+    pub input_tokens: Option<u64>,
+    /// What the model wrote in the `output_turns` of the turns that hold a
+    /// count of it for every call they reported; absent where none does.
+    pub output_tokens: Option<u64>,
+    pub output_turns: u64,
+    /// Of the input, what the program reported its prompt cache served
+    /// and wrote; absent where it said nothing of either.
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
 }
 
 /// A manually appended audit event.
@@ -2151,6 +2255,22 @@ pub struct ThreadBranch {
     pub created_at: DateTime<Utc>,
 }
 
+/// What a turn's requests opened with, where the turn opened afresh, and what
+/// it told the model had changed since.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnOpeningRecord {
+    pub turn_id: Uuid,
+    /// The text ahead of the conversation and the tools sent with it, in the
+    /// gateway's own form. `None` where the turn kept an earlier one.
+    pub opening: Option<serde_json::Value>,
+    /// Why the turn opened afresh; present with `opening`.
+    pub opened_for: Option<String>,
+    /// The changes the turn told, in the gateway's own form.
+    pub changes: serde_json::Value,
+    /// The words they were told in.
+    pub told_text: Option<String>,
+}
+
 /// A skill that is currently active for a session.
 ///
 /// Skills are activated by name and persist until explicitly deactivated or
@@ -2322,7 +2442,8 @@ pub fn plugin_settings_audit_state(
 // definition, stored as TEXT columns via their string forms.
 pub use swage_protocol::client::schedule::{
     GateConfig, GateDecision, GateObservation, GateVerdict, ScheduleCreator, ScheduleRunState,
-    ScheduleRunTrigger, ScheduleStatus, SessionPolicy, SkipReason,
+    ScheduleRunTrigger, ScheduleScript, ScheduleStatus, ScriptFollowUp, ScriptResult, ScriptRun,
+    SessionPolicy, SkipReason,
 };
 
 /// Canonical schedule kinds supported by the scheduler.
@@ -2380,6 +2501,8 @@ pub struct Schedule {
     /// Delivery routing configuration serialised as JSON.
     pub delivery_routing: serde_json::Value,
     pub gate: Option<GateConfig>,
+    /// What each run starts with, before the gate or the agent.
+    pub script: Option<ScheduleScript>,
     pub next_run_at: Option<DateTime<Utc>>,
     pub last_run_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -2388,9 +2511,9 @@ pub struct Schedule {
 
 /// A recorded execution of a schedule.
 ///
-/// Every due occurrence produces one of these — executed, gated out, or
-/// skipped for overlap — so the run history is the complete account of
-/// what the scheduler did and why.
+/// Every due occurrence produces one of these — executed, gated out,
+/// settled by its script, or skipped for overlap — so the run history is
+/// the complete account of what the scheduler did and why.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleRun {
     pub id: Uuid,
@@ -2406,6 +2529,8 @@ pub struct ScheduleRun {
     pub turn_id: Option<Uuid>,
     /// The gate's verdict and reasoning, when the schedule declares a gate.
     pub gate: Option<GateDecision>,
+    /// The schedule's script as this run ran it, when it has one.
+    pub script: Option<ScriptRun>,
     pub output_text: Option<String>,
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -2791,6 +2916,8 @@ pub struct NewSchedule {
     pub creator: ScheduleCreator,
     pub delivery_routing: serde_json::Value,
     pub gate: Option<GateConfig>,
+    /// What each run starts with, before the gate or the agent.
+    pub script: Option<ScheduleScript>,
     pub next_run_at: Option<DateTime<Utc>>,
     pub last_run_at: Option<DateTime<Utc>>,
 }
@@ -2808,6 +2935,8 @@ pub struct UpdateSchedule {
     pub delivery_routing: Option<serde_json::Value>,
     /// `Some(None)` removes the gate; `Some(Some(_))` replaces it.
     pub gate: Option<Option<GateConfig>>,
+    /// `Some(None)` removes the script; `Some(Some(_))` replaces it.
+    pub script: Option<Option<ScheduleScript>>,
     pub next_run_at: Option<Option<DateTime<Utc>>>,
     pub last_run_at: Option<Option<DateTime<Utc>>>,
 }
@@ -2879,6 +3008,9 @@ pub struct ScheduleRunUpdate {
     pub session_id: Option<Uuid>,
     pub turn_id: Option<Uuid>,
     pub gate: Option<GateDecision>,
+    /// Replaces what the run holds of its script: a script is recorded as
+    /// it starts and again as it ends.
+    pub script: Option<ScriptRun>,
     pub output_text: Option<String>,
     pub error_message: Option<String>,
 }

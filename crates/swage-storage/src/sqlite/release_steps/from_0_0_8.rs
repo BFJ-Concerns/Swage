@@ -72,8 +72,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_install_carried_from_an_earlier_release_keeps_its_shipped_skills_on() {
-        let kept_on =
-            ["assembly", "commission", "maestro", "shakedown"].map(|name| (name.to_owned(), true));
+        // Project Docs is kept on by the step from 0.1.0, which these take too.
+        let kept_on = [
+            "assembly",
+            "commission",
+            "maestro",
+            "project-docs",
+            "shakedown",
+        ]
+        .map(|name| (name.to_owned(), true));
         assert_eq!(switched_on("0.0.8").await, kept_on);
         assert_eq!(
             switched_on("0.0.7").await,

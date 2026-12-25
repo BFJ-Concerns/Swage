@@ -40,6 +40,7 @@ pub(super) const WORKFLOW_QUESTION: ResourceRoutes = ResourceRoutes {
         conversation, by a conversation that started it, by one it started or opened, or by a \
         turn that your message or reply control started in another conversation, or that a \
         schedule you made, changed, resumed or ran started there, nor a run you are working in. Every answer given here is recorded as yours, not as the person's.",
+    about_other_tools: &[],
     operations: &["answer_workflow_run_hold", "post_workflow_run_event"],
     admits: &["answer_workflow_run_hold", "post_workflow_run_event"],
 };

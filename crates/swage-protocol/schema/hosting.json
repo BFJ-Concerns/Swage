@@ -748,7 +748,7 @@
           ]
         },
         "scope_kind": {
-          "description": "What may use the secret: `global` for anything in the installation,\n`plugin` or `provider` for the one `scope_id` names, or `site` for the\none website it may be entered on.",
+          "description": "What the secret is for: `global` for anything in the installation,\n`plugin` for the one plugin `scope_id` names, `site` for the one\nwebsite it may be entered on, or `provider` for a model provider's\nkey, which is given to no plugin or website. `provider` does not hold\nthe key to the provider `scope_id` names: any provider the person's\nconfiguration points at the key sends it.",
           "type": "string"
         },
         "value": {
@@ -1158,6 +1158,17 @@
           ],
           "description": "The default effort the model's listing gives, where a turn on the\nmodel takes it when nothing else names one. Unset where the listing\ngives none, or gives a reasoning switch's on or off that the control\nserving the model does not take; a reader of the listing's own value\nwould otherwise show a level the listing never named."
         },
+        "served_default": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The effort a turn on the model is served where neither its caller\nnor its session names one: the model's own default, else its\nlisting's, as the model takes it. A level the model lacks is given\nas the level it is clamped to, and a reasoning switch's as the level\nasked, which reads as on unless it is `off`. Unset where no source\ngives a default or no request carries one, and the model then\nreasons as its provider has it reason."
+        },
         "switch_on": {
           "anyOf": [
             {
@@ -1318,7 +1329,7 @@
           ]
         },
         "scope_kind": {
-          "description": "What may use the secret: `global` for anything in the installation,\n`plugin` or `provider` for the one `scope_id` names, or `site` for the\none website it may be entered on.",
+          "description": "What the secret is for: `global` for anything in the installation,\n`plugin` for the one plugin `scope_id` names, `site` for the one\nwebsite it may be entered on, or `provider` for a model provider's\nkey, which is given to no plugin or website. `provider` does not hold\nthe key to the provider `scope_id` names: any provider the person's\nconfiguration points at the key sends it.",
           "type": "string"
         }
       },
@@ -1504,6 +1515,328 @@
       "required": [
         "status",
         "detail"
+      ],
+      "type": "object"
+    },
+    "ModelCallCursor": {
+      "description": "Where a page of model calls ended, handed back for the next request as\n`before` and `before_id`.",
+      "properties": {
+        "ended_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ended_at",
+        "id"
+      ],
+      "type": "object"
+    },
+    "ModelCallListResponse": {
+      "description": "A page of the model calls a session caused, or of those that belong to\nno session, newest first.",
+      "properties": {
+        "calls": {
+          "items": {
+            "$ref": "#/$defs/ModelCallView"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelCallCursor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Names the page after this one; absent when this page ends the list."
+        },
+        "program_turns": {
+          "description": "The turns of those sessions that ran in an installed program, by\nprogram, whose model calls are not among `calls` or in `totals`\nbecause the gateway never saw them. Empty where no such turn is\namong them, and for the calls of no session.",
+          "items": {
+            "$ref": "#/$defs/ProgramTurnCalls"
+          },
+          "type": "array"
+        },
+        "sessions": {
+          "description": "The sessions the calls were made in, the asked-about session first\nand then each session its work set going, whether or not this page\nholds a call of it. Empty for the calls of no session.",
+          "items": {
+            "$ref": "#/$defs/ModelCallSession"
+          },
+          "type": "array"
+        },
+        "totals": {
+          "$ref": "#/$defs/ModelCallTotals",
+          "description": "Every call the request covers, on this page or not."
+        }
+      },
+      "required": [
+        "calls",
+        "sessions",
+        "totals",
+        "program_turns"
+      ],
+      "type": "object"
+    },
+    "ModelCallPurpose": {
+      "description": "What a model call was made for, as whoever asked for it named it.",
+      "oneOf": [
+        {
+          "const": "reply",
+          "description": "A round of an agent's turn: the model reading the conversation and\nanswering, or asking for tools.",
+          "type": "string"
+        },
+        {
+          "const": "conversation_summary",
+          "description": "A summary of a conversation's earlier messages, written to stand in\nfor them once the conversation outgrows what its model can read.",
+          "type": "string"
+        },
+        {
+          "const": "stall_diagnosis",
+          "description": "A reading of a conversation that keeps failing, written from outside\nit: a report on one part of its history, or the account of what went\nwrong drawn from those reports.",
+          "type": "string"
+        },
+        {
+          "const": "delegation_brief",
+          "description": "A summary of a conversation handed to an agent it delegates to.",
+          "type": "string"
+        },
+        {
+          "const": "judge",
+          "description": "The judging model answering for a request a session's grants do not\ncover.",
+          "type": "string"
+        },
+        {
+          "const": "schedule_check",
+          "description": "A schedule's check of whether its run is worth starting.",
+          "type": "string"
+        },
+        {
+          "const": "workflow_wake_check",
+          "description": "A workflow run's check of whether its pending events are worth\nwaking its lead for.",
+          "type": "string"
+        },
+        {
+          "const": "plugin",
+          "description": "A call a plugin made for itself.",
+          "type": "string"
+        }
+      ]
+    },
+    "ModelCallQuery": {
+      "description": "`GET /api/operator/model-calls`: the model calls a session caused, its\nown and those of the work it set going, or with no `session_id` the\ncalls that belong to no session. Newest first; `before` and `before_id`\nare the cursor the previous page handed back.",
+      "properties": {
+        "before": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "before_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ModelCallSession": {
+      "description": "A session some of the listed calls were made in.",
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/$defs/SessionOrigin",
+          "description": "What opened the session: for work the asked-about session set going,\nthe delegation, workflow run or memory pass that led to it."
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "origin"
+      ],
+      "type": "object"
+    },
+    "ModelCallTotals": {
+      "description": "What a set of model calls came to.",
+      "properties": {
+        "cache_read_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_write_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "calls": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "input_tokens": {
+          "description": "The input of the calls whose provider reported their usage.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "calls",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens"
+      ],
+      "type": "object"
+    },
+    "ModelCallView": {
+      "description": "One model call the gateway made, as it was recorded beside the call's\n`completion` event in the audit record.",
+      "properties": {
+        "cache_read_tokens": {
+          "description": "Of `input_tokens`, those the provider's prompt cache served; absent\nwhere the provider said nothing of its cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cache_verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PromptCacheVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How the call fared with the cache it could expect."
+        },
+        "cache_write_tokens": {
+          "description": "Of `input_tokens`, those written to the provider's prompt cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost_microcents": {
+          "description": "What the call cost in microcents: the provider's own figure where\nit gave one, otherwise the tokens at the model's configured prices,\ncached input at its cached rates. Absent where neither is known.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ended_at": {
+          "description": "When the call ended.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "description": "The call's `completion` event, where everything it was sent and\neverything it returned is kept.",
+          "type": "string"
+        },
+        "input_tokens": {
+          "description": "Everything the model read, cached or not; absent where the provider\nreported no usage.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "The model that served the call.",
+          "type": "string"
+        },
+        "outcome": {
+          "description": "How the call ended, in the record's own words: `finished`, `asked\nfor tools`, `cut off at its length limit`, `refused`, `filtered`,\n`interrupted`, `failed` or `ended`.",
+          "type": "string"
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "purpose": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelCallPurpose"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the call was for; absent where whoever made it did not say, as\nfor a call recorded before purposes were."
+        },
+        "session_id": {
+          "description": "The session whose work the call was; absent for a call that belongs\nto none.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turn_id": {
+          "description": "The turn the call was made in, where it was made in one.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "ended_at",
+        "model",
+        "outcome"
       ],
       "type": "object"
     },
@@ -1951,6 +2284,85 @@
         "gateway",
         "clients",
         "devices"
+      ],
+      "type": "object"
+    },
+    "ProgramTurnCalls": {
+      "description": "Turns among the sessions a list of model calls covers that ran in a\nprogram installed on the gateway's machine (Codex, Antigravity, Claude\nCode). Such a program sends its own requests to its model, so the gateway\nnever sees them: the turns' model calls are in no list, and what is\nknown of them is what the program reported.",
+      "properties": {
+        "cache_read_tokens": {
+          "description": "Of the input, what the program reported its prompt cache served;\nabsent where it said nothing of its cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cache_write_tokens": {
+          "description": "Of the input, what the program reported writing to its prompt cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "input_tokens": {
+          "description": "What those calls read in all; absent where it reported none.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output_tokens": {
+          "description": "What the model wrote in the turns that hold a count of it for every\ncall they reported, which are `output_turns` of `turns`; absent\nwhere none does.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output_turns": {
+          "description": "How many of the turns `output_tokens` is the count of.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "program": {
+          "description": "What a person knows the program by; absent for turns recorded\nbefore their program was.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider_id": {
+          "description": "The provider the program is configured as.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reported_calls": {
+          "description": "How many model calls in them the program reported the usage of. A\nprogram may make calls it does not report.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turns": {
+          "description": "How many turns ran in the program.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "turns",
+        "reported_calls",
+        "output_turns"
       ],
       "type": "object"
     },
@@ -2746,6 +3158,10 @@
           },
           "type": "array"
         },
+        "own_devices": {
+          "description": "Whether the sandbox has a `/dev` of its own, so that a terminal a\ncommand opens there is the sandbox's and none is the host's. Set by\nwhatever builds the mounts; without it a command opens no terminal.",
+          "type": "boolean"
+        },
         "reachable_sockets": {
           "description": "Local sockets sandboxed commands may connect to, each a socket or a\ndirectory of them. Any other socket made outside the sandbox is\nrefused, but for the system's lookups of host names, users and\ngroups: what listens on one runs outside the sandbox and can act as\nthe person.",
           "items": {
@@ -2824,6 +3240,7 @@
         "host_network",
         "refused_ports",
         "reachable_sockets",
+        "own_devices",
         "environment",
         "shutdown_grace_period",
         "tool_call_timeout"
@@ -2869,6 +3286,17 @@
             "null"
           ]
         },
+        "last_script_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScriptRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The latest run of this schedule's script: when it ran, whether it\nfailed, and the opening of what it wrote. The run itself keeps the\nwhole."
+        },
         "message": {
           "type": "string"
         },
@@ -2881,6 +3309,16 @@
         },
         "routing": {
           "$ref": "#/$defs/DeliveryRoutingRequest"
+        },
+        "script": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScheduleScript"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "session": {
           "$ref": "#/$defs/SessionPolicy"
@@ -2997,6 +3435,16 @@
             "null"
           ]
         },
+        "script": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScriptRun"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "session_id": {
           "format": "uuid",
           "type": [
@@ -3050,6 +3498,33 @@
           "type": "string"
         }
       ]
+    },
+    "ScheduleScript": {
+      "description": "A script a schedule runs before anything else, with no model involved.\n\nIt runs as a command of the schedule's own agent would: in the folder,\nunder the permissions and in the sandbox that agent's shell has. A script\nthat does not end with exit status 0 fails its run and wakes nobody.",
+      "properties": {
+        "command": {
+          "description": "The script, as `sh` reads it.",
+          "type": "string"
+        },
+        "then": {
+          "$ref": "#/$defs/ScriptFollowUp",
+          "description": "What a script that ends well leads to."
+        },
+        "timeout_secs": {
+          "description": "How long the script may run, in seconds. Absent, it has as long as\nits agent's shell commands have.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "command",
+        "then"
+      ],
+      "type": "object"
     },
     "ScheduleSpec": {
       "description": "When a schedule fires.\n\n- `one_shot` — a single RFC 3339 instant.\n- `interval` — natural-language `\"every N seconds|minutes|hours|days\"`.\n- `cron` — a cron expression (seconds-resolution, as parsed by the\n  `cron` crate).",
@@ -3121,6 +3596,113 @@
         }
       ]
     },
+    "ScriptFollowUp": {
+      "description": "What a schedule does once its script has ended well.",
+      "oneOf": [
+        {
+          "const": "wake_agent",
+          "description": "Wake the agent with what the script wrote, unless the last line it\nwrote is `{\"wakeAgent\": false}`, which says there is nothing to do.",
+          "type": "string"
+        },
+        {
+          "const": "deliver_output",
+          "description": "The script is the whole job: what it wrote is delivered as it stands\nand no model runs. A script that wrote nothing delivers nothing.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScriptResult": {
+      "description": "What a schedule's script came to on one run.",
+      "oneOf": [
+        {
+          "const": "nothing_to_do",
+          "description": "It said there was nothing to do, so no agent was woken.",
+          "type": "string"
+        },
+        {
+          "const": "wake_agent",
+          "description": "It ended well and left the rest to the agent.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "It ended well and was the whole job.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "It ended badly, ran out of time, or could not be run.",
+          "type": "string"
+        },
+        {
+          "const": "stopped",
+          "description": "It was stopped before it ended: by a person or an agent, by the\ngateway stopping, or because what it belonged to was deleted or\nchanged under it.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScriptRun": {
+      "description": "A schedule's script as one run of the schedule ran it.",
+      "properties": {
+        "ended_at": {
+          "description": "Absent while the script runs. Where the gateway went down without\nending the script, this is when it was next started.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "errors": {
+          "description": "What it wrote to standard error.",
+          "type": "string"
+        },
+        "exit_code": {
+          "description": "Absent where the script did not end by itself.",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output": {
+          "description": "What it wrote to standard output.",
+          "type": "string"
+        },
+        "problem": {
+          "description": "Why it counts as failed, where it does.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScriptResult"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent exactly where `ended_at` is."
+        },
+        "script": {
+          "$ref": "#/$defs/ScheduleScript",
+          "description": "The script as it stood when it ran."
+        },
+        "started_at": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "script",
+        "started_at",
+        "output",
+        "errors"
+      ],
+      "type": "object"
+    },
     "SearchProviderConfig": {
       "additionalProperties": false,
       "description": "The web search backend. Unset, web search is off.",
@@ -3156,6 +3738,13 @@
         "managed_backend": {
           "$ref": "#/$defs/ManagedSecretEncryptionDiagnostics"
         },
+        "problems": {
+          "description": "The active secrets among them that need the person's attention.",
+          "items": {
+            "$ref": "#/$defs/SecretProblem"
+          },
+          "type": "array"
+        },
         "secrets": {
           "items": {
             "$ref": "#/$defs/SecretResponse"
@@ -3165,9 +3754,50 @@
       },
       "required": [
         "secrets",
+        "problems",
         "managed_backend"
       ],
       "type": "object"
+    },
+    "SecretProblem": {
+      "description": "A stored secret that cannot be used, or that Swage does not hide.",
+      "properties": {
+        "detail": {
+          "description": "What is wrong and what can be done about it, in words for the person.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/SecretProblemKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "secret_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "secret_id",
+        "name",
+        "kind",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "SecretProblemKind": {
+      "oneOf": [
+        {
+          "const": "unreadable",
+          "description": "Its value cannot be read, so what needs it may not work.",
+          "type": "string"
+        },
+        {
+          "const": "too_short_to_hide",
+          "description": "Its value is so short that it is left as it is wherever it appears.",
+          "type": "string"
+        }
+      ]
     },
     "SecretResponse": {
       "properties": {
@@ -3267,6 +3897,94 @@
       ],
       "type": "object"
     },
+    "SessionOrigin": {
+      "description": "What opened a session. A direct session is one a person opened; the\nother kinds are automation, and the recent-sessions list groups them\nbeneath their source instead of listing them at the top level.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "direct",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "schedule_run",
+              "type": "string"
+            },
+            "schedule_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "schedule_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "workflow_worker",
+              "type": "string"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "run_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "delegation",
+              "type": "string"
+            },
+            "parent_session_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "parent_session_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The platform's memory curator opened it, to curate the named\nconversation or (naming none) to apply an instruction from Settings.",
+          "properties": {
+            "attended_session_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "memory_curation",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "SessionPolicy": {
       "description": "Which session each run executes in.\n\n- `fresh` — every run creates a new session in the selected topic, or\n  the general scope when `topic_id` is absent, for\n  `agent_id`, with a deliberately assembled opening context (the\n  schedule's message plus the previous run's outcome).\n- `continuation` — every run continues the named session, executing as\n  whatever agent that session has at run time.",
       "oneOf": [
@@ -3350,6 +4068,11 @@
           "type": "string"
         },
         {
+          "const": "script",
+          "description": "The schedule's script said there was nothing to do.",
+          "type": "string"
+        },
+        {
           "const": "overlap",
           "description": "A previous run of this schedule (or another turn in the target\nsession) was still executing when this run came due.",
           "type": "string"
@@ -3374,7 +4097,7 @@
     },
     "ToolConfig": {
       "additionalProperties": false,
-      "description": "How tools run and which of them an agent may call. The permission\nrules (`allow`, `deny`, `bundles`, `require_approval`) sit at the top\nof this table and form `permissions` in Rust; `require_approval` is\nsaved through the Security settings. The tables `python_execute`,\n`search` and `browser` overlay field by field. Settings edits\n`search`, `allow`, `deny` and `bundles` with editors of their own, as\ntables and rule lists the shared renderer has no control for; the\nother fields have no Settings control, and a general save carries them\nunchanged.",
+      "description": "How tools run and which of them an agent may call. The permission\nrules (`allow`, `deny`, `bundles`, `require_approval`) sit at the top\nof this table and form `permissions` in Rust; `require_approval` is\nsaved through the Security settings. The tables `python_execute`,\n`search` and `browser` overlay field by field. Settings edits\n`search`, `allow`, `deny` and `bundles` with editors of their own, as\ntables and rule lists the shared renderer has no control for; the\nfields without a label have no Settings control, and a general save\ncarries them unchanged.",
       "properties": {
         "allow": {
           "description": "Tool names, bundle names, or `*` for every tool.",
@@ -3450,10 +4173,18 @@
           "description": "The web search backend. Unset, web search is off."
         },
         "shell_timeout_secs": {
-          "description": "Default time limit in seconds for shell commands. A call can override it with timeout_secs.",
+          "default": 300,
+          "description": "Seconds a shell command may run before it is stopped, unless the agent's call asks for a limit of its own.",
           "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+          "minimum": 1,
+          "title": "Shell command time limit",
+          "type": "integer",
+          "x-input-label": "Shell command time limit in seconds",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ]
         }
       },
       "required": [
@@ -3768,6 +4499,12 @@
     "knowledge_mirror": {
       "$ref": "#/$defs/KnowledgeMirrorRegenerateResponse"
     },
+    "model_call_query": {
+      "$ref": "#/$defs/ModelCallQuery"
+    },
+    "model_calls": {
+      "$ref": "#/$defs/ModelCallListResponse"
+    },
     "operator_history": {
       "$ref": "#/$defs/OperatorHistoryResponse"
     },
@@ -3835,6 +4572,8 @@
     "operator_usage",
     "prompt_cache_query",
     "prompt_cache_record",
+    "model_call_query",
+    "model_calls",
     "audit_events",
     "agent_definition_scope",
     "agent_definition_list",

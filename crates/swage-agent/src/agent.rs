@@ -658,6 +658,7 @@ mod approval_tests {
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
+            standing_changes: None,
             failure_explanation: None,
         };
         let execution = TurnExecutionContext {
@@ -723,7 +724,7 @@ mod approval_tests {
             (
                 matches!(
                     outcome,
-                    Ok(crate::approval::ApprovalGateOutcome::Interrupted(_))
+                    Ok(crate::approval::ApprovalGateOutcome::Interrupted)
                 ),
                 agent
                     .storage
@@ -1111,8 +1112,9 @@ mod approval_tests {
         }
     }
 
-    /// A waited child that answers with the error it ended on.
-    struct ErroredDelegation(String);
+    /// A waited child that answers with the error it ended on, and whether
+    /// a Stop is what ended it.
+    struct ErroredDelegation(String, bool);
 
     #[async_trait::async_trait]
     impl crate::delegation::DelegationHandler for ErroredDelegation {
@@ -1136,7 +1138,7 @@ mod approval_tests {
             _: bool,
         ) -> Result<crate::delegation::DelegationOutcome, AgentError> {
             Ok(crate::delegation::DelegationOutcome::Completed(
-                serde_json::json!({ "error": self.0 }),
+                serde_json::json!({ "error": self.0, "stopped": self.1 }),
             ))
         }
     }
@@ -1147,10 +1149,10 @@ mod approval_tests {
             ToolCompletion, ToolExecution, ToolExecutionStage, ToolOutcome,
         };
         use swage_storage::store::ToolCallStore;
-        let stopped = AgentError::Cancelled.to_string();
-        for (child_error, expected_status, expected_execution) in [
+        for (stopped, child_error, expected_status, expected_execution) in [
             (
-                stopped.as_str(),
+                true,
+                crate::STOPPED_DELEGATE,
                 "cancelled",
                 ToolExecution {
                     outcome: ToolOutcome::Cancelled,
@@ -1158,7 +1160,7 @@ mod approval_tests {
                     completion: ToolCompletion::Confirmed,
                 },
             ),
-            ("child failed", "error", ToolExecution::failed()),
+            (false, "child failed", "error", ToolExecution::failed()),
         ] {
             let storage = Arc::new(SqliteStorage::in_memory().unwrap());
             let topic = storage.general_scope().await.unwrap();
@@ -1215,9 +1217,13 @@ mod approval_tests {
                 model_call_steps: None,
                 required_step_failure: None,
                 interruption: None,
-                delegation_handler: Some(Arc::new(ErroredDelegation(child_error.to_owned()))),
+                delegation_handler: Some(Arc::new(ErroredDelegation(
+                    child_error.to_owned(),
+                    stopped,
+                ))),
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
                 compaction_summariser: None,
+                standing_changes: None,
                 failure_explanation: None,
             };
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1476,10 +1482,73 @@ mod compaction_caller_tests {
         }
     }
 
-    /// Whether a turn of an agent configured by `configure`, over
-    /// `messages`, compacts its context before the first request.
-    /// Whether a turn over `messages` compacts, and the requests it
-    /// streamed to its provider.
+    /// Notes whether it was told that the conversation was compacted.
+    #[derive(Default)]
+    struct NotesCompaction(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl swage_tool::dispatch::ToolExecutionStrategy for NotesCompaction {
+        fn conversation_compacted(&self, _: &[ChatMessage]) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        async fn execute(
+            &self,
+            _: &dyn swage_tool::tool::Tool,
+            _: &str,
+            _: &serde_json::Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, swage_core::ToolError> {
+            unreachable!("the turn calls no tool")
+        }
+    }
+
+    /// Restates one line on the message it is given, in place of the message
+    /// that told it.
+    struct RestatesOneLine;
+
+    impl crate::compaction::StandingChanges for RestatesOneLine {
+        fn restate(&self, messages: &mut [ChatMessage], on: usize) {
+            for message in messages.iter_mut() {
+                *message = message.clone().without_parts(
+                    |part| matches!(part, swage_core::ContentPart::Text { text } if text == "told"),
+                );
+            }
+            messages[on] = messages[on].clone().with_text_part("told");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_was_told_is_restated_once_on_the_message_every_tier_keeps() {
+        // The summary alone fits the first limit; the second takes a cut too.
+        for limit in [5, 2, 6] {
+            let mut messages: Vec<ChatMessage> = ["a", "b", "c", "d", "e", "f"]
+                .map(|text| ChatMessage::new(Role::User, text))
+                .to_vec();
+            messages[0] = messages[0].clone().with_text_part("told");
+            let (compacted, streamed) = turn_compacts(
+                |config| config.compaction_threshold = CompactionThreshold::MessageCount(limit),
+                messages,
+            )
+            .await;
+            assert_eq!(compacted, limit < 6);
+            let sent = &streamed[0].messages;
+            assert_eq!(
+                sent.iter().any(|message| message.role() == Role::System),
+                compacted,
+                "limit {limit}"
+            );
+            let told: Vec<usize> = (0..sent.len())
+                .filter(|&index| sent[index].text_content().contains("told"))
+                .collect();
+            let expected = if compacted { sent.len() - 1 } else { 0 };
+            assert_eq!(told, [expected], "limit {limit}");
+        }
+    }
+
+    /// Whether a turn over `messages`, of an agent configured by
+    /// `configure`, compacts its context before the first request, and the
+    /// requests it streamed to its provider.
     async fn turn_compacts(
         configure: impl FnOnce(&mut AgentConfig),
         messages: Vec<ChatMessage>,
@@ -1505,11 +1574,14 @@ mod compaction_caller_tests {
         let mut config = AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]);
         configure(&mut config);
         let provider = Arc::new(NoNativeCountingProvider::default());
+        let noting = Arc::new(NotesCompaction::default());
         let agent = Agent {
             config: Arc::new(config),
             provider: provider.clone(),
             storage: Arc::clone(&storage) as Arc<dyn Storage>,
-            tool_dispatcher: None,
+            tool_dispatcher: Some(
+                ToolDispatcher::allow_all(vec![]).with_execution_strategy(noting.clone()),
+            ),
             hook_registry: None,
             leak_detector: None,
             approval_registrar: None,
@@ -1520,6 +1592,7 @@ mod compaction_caller_tests {
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
+            standing_changes: Some(Arc::new(RestatesOneLine)),
             failure_explanation: None,
         };
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1550,6 +1623,11 @@ mod compaction_caller_tests {
         assert_eq!(outbound.response, "completed");
         let compacted = std::iter::from_fn(|| event_rx.try_recv().ok())
             .any(|event| matches!(event, AgentEvent::CompactionApplied { .. }));
+        assert_eq!(
+            noting.0.load(std::sync::atomic::Ordering::SeqCst),
+            compacted,
+            "the tools are told of a compacted conversation, and only then"
+        );
         let streamed = std::mem::take(&mut *provider.streamed.lock().unwrap());
         (compacted, streamed)
     }
@@ -1644,6 +1722,10 @@ pub(crate) struct TurnApprovalScope {
     refuses_reach: bool,
     unattended: bool,
     allowed: Vec<QuestionSubject>,
+    /// The question last left unanswered because what it was about was
+    /// stopped. A turn that goes on all the same takes it back from its
+    /// views.
+    interrupted: Option<Uuid>,
 }
 
 impl TurnApprovalScope {
@@ -1814,6 +1896,9 @@ pub struct Agent {
     /// the embedder serves summaries through its own step; otherwise the
     /// turn's provider writes it.
     pub(crate) compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
+    /// What the conversation has told the model of its instructions since
+    /// they were first sent, for a context that is compacted.
+    pub(crate) standing_changes: Option<Arc<dyn crate::compaction::StandingChanges>>,
     /// How a failed turn's explanation is worded where the embedder shows
     /// the person its own wording; otherwise the agent's own is recorded.
     pub(crate) failure_explanation: Option<Arc<dyn crate::failure_explanation::FailureExplanation>>,
@@ -1895,7 +1980,9 @@ impl Agent {
         event_tx: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<OutboundMessage, AgentError> {
         // Every completion the turn makes on this task is attributed to its
-        // session and turn in the gateway's record of completions.
+        // session and turn in the gateway's record of completions, as a
+        // round of the turn: whatever else the turn asks a model for on the
+        // way names its own purpose around its call.
         let attribution = swage_provider::attribution::CompletionAttribution {
             session_id: request.execution.session_id,
             turn_id: request.existing_turn_id,
@@ -1906,9 +1993,14 @@ impl Agent {
             .unwrap_or_else(|| request.cancellation_token.clone());
         Box::pin(swage_provider::attribution::COMPLETION_ATTRIBUTION.scope(
             attribution,
-            swage_provider::withdrawal::within(
-                withdrawal,
-                self.run_turn_streaming(request, event_tx),
+            swage_provider::attribution::made_for(
+                swage_provider::attribution::MadeFor::purpose(
+                    swage_provider::attribution::ModelCallPurpose::Reply,
+                ),
+                swage_provider::withdrawal::within(
+                    withdrawal,
+                    self.run_turn_streaming(request, event_tx),
+                ),
             ),
         ))
         .await
@@ -2006,8 +2098,9 @@ impl Agent {
         }
         // The compactor checks the threshold before it tries a summary.
         // Stop covers that first count and every subsequent tier together.
-        let prepare = crate::compaction::compact_with_model(
+        let prepare = crate::compaction::compact_restating(
             request.assembled_context,
+            self.standing_changes.as_deref(),
             &self.config.compaction_threshold,
             self.provider.as_ref(),
             self.storage.as_ref(),
@@ -2015,7 +2108,6 @@ impl Agent {
             compaction_focus.as_deref(),
             self.config.model_id.as_deref(),
             crate::compaction::SuppliedReasoning::for_model(self.config.accepts_supplied_reasoning),
-            false,
             self.compaction_summariser.as_deref(),
         );
         let prepared = crate::compaction::while_active(Some(&cancel_token), prepare).await;
@@ -2033,6 +2125,9 @@ impl Agent {
             }
             Some(Ok((context, record))) => {
                 if let Some(record) = record {
+                    if let Some(dispatcher) = &self.tool_dispatcher {
+                        dispatcher.conversation_compacted(&context);
+                    }
                     let _ = event_tx.send(AgentEvent::CompactionApplied {
                         turn_id: turn.id,
                         record,
@@ -2091,6 +2186,9 @@ impl Agent {
         let mut accumulated = String::new();
         let mut total_input_tokens: u32 = 0;
         let mut total_output_tokens: u32 = 0;
+        // Of the input, what the provider's prompt cache served and wrote,
+        // which the turn's cost prices at the cache's rates.
+        let mut cached_input = swage_protocol::client::runtime_settings::CachedInput::default();
         // Whether any provider round reported usage at all. A provider that
         // reports none leaves the turn's token columns unset rather than at
         // zero, so a reader can tell "spent nothing" from "cannot say".
@@ -2128,6 +2226,7 @@ impl Agent {
                     &accumulated,
                     &mut total_input_tokens,
                     &mut total_output_tokens,
+                    &mut cached_input,
                     &mut usage_reported,
                     true,
                     round,
@@ -2407,6 +2506,7 @@ impl Agent {
                         &prior_attempts,
                         &mut total_input_tokens,
                         &mut total_output_tokens,
+                        &mut cached_input,
                         &mut usage_reported,
                         false,
                         round + attempt as usize,
@@ -2551,6 +2651,7 @@ impl Agent {
             turn_id: turn.id,
             input_tokens: usage_reported.then_some(total_input_tokens),
             output_tokens: usage_reported.then_some(total_output_tokens),
+            cached_input,
             tool_calls_count: total_tool_calls,
             structured_output: structured_output.clone(),
         });
@@ -2578,6 +2679,7 @@ impl Agent {
         accumulated_prefix: &str,
         total_input_tokens: &mut u32,
         total_output_tokens: &mut u32,
+        cached_input: &mut swage_protocol::client::runtime_settings::CachedInput,
         usage_reported: &mut bool,
         collect_tool_calls: bool,
         round: usize,
@@ -2824,6 +2926,9 @@ impl Agent {
                             *usage_reported = true;
                             *total_input_tokens += usage.input_tokens;
                             *total_output_tokens += usage.output_tokens;
+                            cached_input.add(
+                                swage_protocol::client::runtime_settings::CachedInput::of(&usage),
+                            );
                             // Persist the first report immediately and coalesce
                             // rapid per-chunk updates from streaming-usage
                             // providers (flushing any remainder on round exit).
@@ -3944,7 +4049,7 @@ impl Agent {
                 Ok((feedback, true, "expired".to_string()).into())
             }
             ApprovalGateOutcome::TimedOut => Err(AgentError::ApprovalTimedOut),
-            ApprovalGateOutcome::Interrupted(_) => Err(AgentError::Cancelled),
+            ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
         }
     }
 
@@ -4484,7 +4589,7 @@ impl Agent {
                         Ok((feedback, true, "expired".to_string()).into())
                     }
                     ApprovalGateOutcome::TimedOut => Err(AgentError::ApprovalTimedOut),
-                    ApprovalGateOutcome::Interrupted(_) => Err(AgentError::Cancelled),
+                    ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
                 }
             }
             Err(swage_core::ToolError::RequiresLocationApproval { request }) => {
@@ -4668,9 +4773,10 @@ impl Agent {
                     .and_then(|v| v.as_str())
                     .map(str::to_owned);
                 // A child that ended in error answers with `error`
-                // in place of a response; one stopped answers with
-                // the cancellation's own error.
+                // in place of a response, and one stopped says that too.
                 let child_error = result.get("error").and_then(Value::as_str);
+                let cut_short = cancel_token.is_cancelled()
+                    || result.get("stopped").and_then(Value::as_bool) == Some(true);
                 let _ = event_tx.send(AgentEvent::DelegationCompleted {
                     incomplete_reason: incomplete_reason.clone(),
                     target_agent_id: target_agent_id.clone(),
@@ -4679,7 +4785,7 @@ impl Agent {
                 let result_str = serde_json::to_string(&result).unwrap_or_default();
                 let mut delivered: ToolDispatchResult = match child_error {
                     None => (result_str, false, "success".to_string()).into(),
-                    Some(error) if error == AgentError::Cancelled.to_string() => {
+                    Some(_) if cut_short => {
                         let mut cancelled: ToolDispatchResult = (
                             result_str,
                             true,
@@ -4796,7 +4902,7 @@ impl Agent {
         // The turn is ended by whoever holds its partial reply, in the same
         // write as that reply (`end_turn_with_reply`).
         Ok(if cancelled {
-            crate::approval::ApprovalGateOutcome::Interrupted(approval_id)
+            crate::approval::ApprovalGateOutcome::Interrupted
         } else {
             crate::approval::ApprovalGateOutcome::TimedOut
         })
@@ -5012,6 +5118,7 @@ impl Agent {
                 // of timeout policy. The approval becomes stale. Whoever
                 // stopped the turn may already have recorded why (a person's
                 // Stop does); this reason is kept only where nobody did.
+                approval_scope.interrupted = Some(approval.id);
                 self.interrupt_approval_gate(
                     approval.id,
                     crate::approval::WORK_STOPPED_REASON,
@@ -5029,7 +5136,7 @@ impl Agent {
                     )
                     .await?
                 {
-                    return Ok(ApprovalGateOutcome::Interrupted(approval.id));
+                    return Ok(ApprovalGateOutcome::Interrupted);
                 }
                 if !d.scope.is_once() && approval.subject == subject {
                     approval_scope.remember(subject);
@@ -5057,7 +5164,7 @@ impl Agent {
                     )
                     .await?
                 {
-                    return Ok(ApprovalGateOutcome::Interrupted(approval.id));
+                    return Ok(ApprovalGateOutcome::Interrupted);
                 }
                 let _ = event_tx.send(AgentEvent::ApprovalConfirmed {
                     approval_id: approval.id,
@@ -5091,7 +5198,7 @@ impl Agent {
                             )
                             .await?
                         {
-                            return Ok(ApprovalGateOutcome::Interrupted(approval.id));
+                            return Ok(ApprovalGateOutcome::Interrupted);
                         }
                         Ok(ApprovalGateOutcome::Expired {
                             feedback: "Tool call rejected: approval timed out".into(),
@@ -5730,6 +5837,7 @@ mod judge_seam_tests {
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
+            standing_changes: None,
             failure_explanation: None,
         };
         let execution = TurnExecutionContext {

@@ -20,7 +20,7 @@ import type { ServerEvent } from "../protocol/ServerEvent";
 
 vi.mock("../api/conversations");
 vi.mock("../api/skills");
-vi.mock("../api/materials", () => ({ listSessionMaterials: vi.fn(async () => []) }));
+vi.mock("../api/materials", () => ({ listAttachedMaterials: vi.fn(async () => []) }));
 
 type MountedComponent = ReturnType<typeof mount>;
 
@@ -93,6 +93,7 @@ describe("MessageInput", () => {
       sessionEffort?: Effort | null;
       followDefault?: boolean;
       openChannel?: () => WorkSurfaceChannel;
+      closed?: string | null;
     } = {},
   ): StreamingStore {
     const resolvedStore = store ?? makeStreamingStore();
@@ -120,6 +121,47 @@ describe("MessageInput", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
   }
+
+  it("has what was written in a conversation when the composer comes back to it", () => {
+    mountComponent(undefined, { sessionId: "first" });
+    setTextareaValue("not sent yet");
+
+    // The composer goes whenever the person looks at another page.
+    unmount(component!);
+    mountComponent(undefined, { sessionId: "second" });
+    expect(textarea().value).toBe("");
+    setTextareaValue("for the second conversation");
+
+    unmount(component!);
+    mountComponent(undefined, { sessionId: "first" });
+    expect(textarea().value).toBe("not sent yet");
+  });
+
+  it("keeps what is written for a session that has not started apart from a conversation's", () => {
+    mountComponent(undefined, { sessionId: null, modelOptions: ["model-a"], modelCatalogueReady: true });
+    setTextareaValue("for a new session");
+
+    unmount(component!);
+    mountComponent(undefined, { sessionId: "first" });
+    expect(textarea().value).toBe("");
+
+    unmount(component!);
+    mountComponent(undefined, { sessionId: null, modelOptions: ["model-a"], modelCatalogueReady: true });
+    expect(textarea().value).toBe("for a new session");
+  });
+
+  it("holds what is written and sends nothing where the composer is closed", () => {
+    const store = mountComponent(undefined, { sessionId: "first", closed: "This branch is abandoned and takes no more messages." });
+    setTextareaValue("written before the branch was set aside");
+
+    flushSync(() => {
+      textarea().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+
+    expect(button("Send")?.disabled).toBe(true);
+    expect(store.startTurn).not.toHaveBeenCalled();
+    expect(textarea().value).toBe("written before the branch was set aside");
+  });
 
   it("offers the scope’s commands and completes a choice without sending", async () => {
     // A switched-off skill has no command, so "assembly" is never offered.
@@ -582,7 +624,7 @@ describe("MessageInput", () => {
     expect(effort.closest("label")?.querySelector("span")?.textContent).toBe("Effort");
     expect(effort.closest("label")?.textContent).not.toContain("provider/model-a");
     expect(model.closest("label")?.querySelector("span")?.textContent).toBe("Model");
-    expect(effort.options[0].textContent).toBe("Model's default");
+    expect(effort.options[0].textContent).toBe("Model's default (not known)");
   });
 
   it("lets the named menus shrink and wrap within the field rather than run under Send", () => {
@@ -713,7 +755,60 @@ describe("MessageInput", () => {
 
     it("offers only the levels the chosen model takes", () => {
       mountEffort(undefined, { modelOptions: ["levels"], modelCatalogueReady: true, canSelectAgent: true, effortChoices: choices });
-      expect(offered()).toEqual([["", "Model's default"], ["off", "Reasoning off"], ["low", "Low"], ["high", "High"]]);
+      expect(offered()).toEqual([["", "Model's default (not known)"], ["off", "Reasoning off"], ["low", "Low"], ["high", "High"]]);
+    });
+
+    // A session nobody chose an effort for shows "Model's default", which
+    // tells the person how hard the model will reason only if it says what
+    // that default is.
+    it.each([
+      { served_default: "high" as const, levels: ["off", "low", "high"] as Effort[], words: "High" },
+      { served_default: "off" as const, levels: ["off", "low", "high"] as Effort[], words: "Reasoning off" },
+      { served_default: "low" as const, levels: ["off"] as Effort[], switch_on: "medium" as const, words: "On" },
+      { served_default: "off" as const, levels: ["off"] as Effort[], switch_on: "medium" as const, words: "Reasoning off" },
+      { levels: ["off"] as Effort[], switch_on: "medium" as const, words: "not known" },
+      { levels: ["low", "high"] as Effort[], words: "not known" },
+    ])("names what the model's default comes to: $words", ({ words, ...described }) => {
+      mountEffort(undefined, {
+        modelOptions: ["described"], selectedModelId: "described", modelCatalogueReady: true,
+        sessionId: "session", sessionEffort: null, effortChoices: { described },
+      });
+      expect(effortMenu()!.selectedOptions[0].textContent).toBe(`Model's default (${words})`);
+      const says = effortMenu()!.title.includes("Nothing says what this model's default is");
+      expect(says).toBe(words === "not known");
+    });
+
+    it("says that no effort is sent only while the menu stands on a default nothing names", () => {
+      mountEffort(undefined, {
+        modelOptions: ["described"], selectedModelId: "described", modelCatalogueReady: true,
+        sessionId: "session", sessionEffort: "high", effortChoices: { described: { levels: ["low", "high"] } },
+      });
+      // The person chose High, and each turn asks for it.
+      expect(effortMenu()!.selectedOptions[0].textContent).toBe("High");
+      expect(effortMenu()!.title).toBe("How hard the model reasons, from the next reply on");
+    });
+
+    it("names the default of the model chosen in the composer", () => {
+      mountEffort(undefined, {
+        modelOptions: ["own", "next"], selectedModelId: "own", modelCatalogueReady: true,
+        sessionId: "session", sessionEffort: "high",
+        effortChoices: {
+          own: { levels: ["low", "high"], served_default: "low" },
+          next: { levels: ["low", "high"], served_default: "high" },
+        },
+      });
+      expect(offered()[0]).toEqual(["", "Model's default (Low)"]);
+      choose(document.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!, "next");
+      expect(offered()[0]).toEqual(["", "Model's default (High)"]);
+    });
+
+    it("says a model that takes no effort setting has none, beside an effort the session still keeps", () => {
+      mountEffort(undefined, {
+        modelOptions: ["none"], selectedModelId: "none", modelCatalogueReady: true,
+        sessionId: "session", sessionEffort: "high", effortChoices: choices,
+      });
+      expect(offered()).toEqual([["", "Model's default (no effort setting)"]]);
+      expect(effortMenu()!.selectedOptions[0].textContent).toBe("High (not offered by this model)");
     });
 
     it("offers a reasoning switch as off and on, and shows a kept level as on", () => {
@@ -721,7 +816,7 @@ describe("MessageInput", () => {
         modelOptions: ["switch"], selectedModelId: "switch", modelCatalogueReady: true,
         sessionId: "session", sessionEffort: "high", effortChoices: choices,
       });
-      expect(offered()).toEqual([["", "Model's default"], ["off", "Reasoning off"], ["medium", "On"]]);
+      expect(offered()).toEqual([["", "Model's default (not known)"], ["off", "Reasoning off"], ["medium", "On"]]);
       expect(effortMenu()!.selectedOptions[0].textContent).toBe("On");
     });
 
@@ -842,7 +937,7 @@ describe("MessageInput", () => {
         modelOptions: ["unlisted"], selectedModelId: "unlisted", modelCatalogueReady: true,
         sessionId: "session", sessionEffort: "high", effortChoices: choices,
       });
-      expect(offered()).toEqual([["", "Model's default"]]);
+      expect(offered()).toEqual([["", "Model's default (not known)"]]);
       expect(effortMenu()!.selectedOptions[0].textContent).toBe("High (this model's levels are unknown)");
       choose(effortMenu()!, "");
       expect(conversationsApi.setConversationEffort).not.toHaveBeenCalled();

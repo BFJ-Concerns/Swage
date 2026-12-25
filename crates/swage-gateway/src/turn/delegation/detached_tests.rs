@@ -403,6 +403,156 @@ async fn detached_delegate_can_be_stopped_by_its_session() {
     exercise_detached_cancellation(true).await;
 }
 
+/// What cuts a delegated agent's work short.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CutShortBy {
+    /// The person's Stop, on the agent's own page.
+    StopOfTheAgent,
+    /// The person's Stop, in the conversation that asked for the work.
+    StopOfTheAsker,
+    /// A time limit on the asking turn, which cancels it and all it asked for.
+    TimeLimit,
+    /// The gateway shutting down.
+    Shutdown,
+}
+
+/// Only a Stop somebody pressed is called one in what the asking
+/// conversation is answered with, whichever of the two it was pressed in.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_pressed_stop_is_given_as_the_delegated_agents_ending() {
+    for cause in [
+        CutShortBy::StopOfTheAgent,
+        CutShortBy::StopOfTheAsker,
+        CutShortBy::TimeLimit,
+        CutShortBy::Shutdown,
+    ] {
+        let polled = Arc::new(Notify::new());
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(crate::test_support::EmptyPendingProvider {
+                stream_polled: polled.clone(),
+            }),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        register_test_agent(storage.as_ref(), "agent-b").await;
+        let topic_id = storage.general_scope().await.unwrap().id;
+        let session_id = storage
+            .create_session(new_session(topic_id))
+            .await
+            .unwrap()
+            .id;
+        let thread = ThreadStore::create(
+            &*storage,
+            NewThread {
+                session_id,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+        let asking = state
+            .storage
+            .create_turn(NewTurn {
+                thread_id: thread,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: Some("ask".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        let token = CancellationToken::new();
+        let _asker = state
+            .turn_ownership
+            .session(session_id)
+            .claim()
+            .await
+            .unwrap()
+            .start(asking, token.clone());
+
+        let answer = tokio::spawn({
+            let (state, token) = (state.clone(), token.clone());
+            async move {
+                GatewayDelegationHandler::new(state)
+                    .handle_delegation(
+                        "agent-b",
+                        "Look into it",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        DispatchContextComposition::default(),
+                        "cut-short",
+                        "gateway",
+                        asking,
+                        topic_id,
+                        token,
+                        DelegateCompletionMode::Wait,
+                        false,
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(HANG_BOUND, polled.notified())
+            .await
+            .expect("the agent is at work");
+        let child = state
+            .storage
+            .list_sessions_by_agent_id("agent-b")
+            .await
+            .unwrap()[0]
+            .id;
+        match cause {
+            CutShortBy::StopOfTheAgent => crate::turn::cancel_turn(&state, child).await.unwrap(),
+            CutShortBy::StopOfTheAsker => {
+                crate::turn::cancel_turn(&state, session_id).await.unwrap();
+            }
+            CutShortBy::TimeLimit => token.cancel(),
+            CutShortBy::Shutdown => {
+                let _ = state
+                    .turn_interruption
+                    .set(crate::shutdown::TURN_SHUTDOWN_REASON.to_owned());
+                token.cancel();
+            }
+        }
+
+        let answered = tokio::time::timeout(HANG_BOUND, answer)
+            .await
+            .expect("the asking turn is answered")
+            .unwrap()
+            .unwrap();
+        let DelegationOutcome::Completed(payload) = answered else {
+            panic!("a waited agent answers the call");
+        };
+        let pressed = matches!(
+            cause,
+            CutShortBy::StopOfTheAgent | CutShortBy::StopOfTheAsker
+        );
+        assert_eq!(
+            payload.get("stopped").is_some(),
+            pressed,
+            "{cause:?}: {payload}"
+        );
+        assert_eq!(
+            payload["error"],
+            match cause {
+                CutShortBy::Shutdown => crate::shutdown::TURN_SHUTDOWN_REASON,
+                CutShortBy::TimeLimit => "the delegated agent was ended before it finished",
+                _ => swage_agent::STOPPED_DELEGATE,
+            },
+            "{cause:?}"
+        );
+    }
+}
+
 async fn exercise_detached_cancellation(via_session_stop: bool) {
     let scratch_parent = std::env::var_os("SWAGE_TEST_SCRATCH_DIR")
         .map(std::path::PathBuf::from)
@@ -633,7 +783,7 @@ async fn exercise_detached_cancellation(via_session_stop: bool) {
             .expect("list correlated messages after cancellation");
         if result_messages
             .iter()
-            .any(|message| message.payload["error"] == "turn cancelled")
+            .any(|message| message.kind == swage_core::MessageKind::Result)
         {
             break;
         }
@@ -648,7 +798,13 @@ async fn exercise_detached_cancellation(via_session_stop: bool) {
         1,
         "expected one cancellation result"
     );
-    assert_eq!(cancellation_results[0].payload["error"], "turn cancelled");
+    // A message that cancels a delegation is no Stop anybody pressed.
+    assert_eq!(
+        cancellation_results[0].payload.get("stopped"),
+        via_session_stop.then_some(&serde_json::json!(true)),
+        "{}",
+        cancellation_results[0].payload
+    );
 
     for _ in 0..20 {
         if handler

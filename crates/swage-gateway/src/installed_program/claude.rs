@@ -294,6 +294,7 @@ fn call_usage(usage: &Value) -> CallUsage {
         output: count(usage, "output_tokens").unwrap_or_default(),
         cache_read,
         cache_write,
+        cache_write_long: count(&usage["cache_creation"], "ephemeral_1h_input_tokens"),
     }
 }
 

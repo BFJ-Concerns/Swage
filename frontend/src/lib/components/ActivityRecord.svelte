@@ -1,28 +1,40 @@
 <!--
   The record of what was done, read from the local audit trail: every event,
-  each change to a setting, which variant was chosen where, and the context
-  each turn was given. Nothing here can be changed.
+  the model calls a session caused, each change to a setting, which variant
+  was chosen where, and the context each turn was given. Nothing here can be
+  changed.
 -->
 <script lang="ts">
   import { onMount } from "svelte";
-  import { conversationPath } from "../router";
+  import { conversationPath, type ModelCallsAddress } from "../router";
   import { momentWords } from "../schedule-words";
   import { fetchAuditEvents, fetchOperatorHistory } from "../api/operator";
   import type { OperatorHistoryResponse } from "../protocol/OperatorHistoryResponse";
   import type { AuditEventView } from "../protocol/AuditEventView";
   import type { AuditEventCursor } from "../protocol/AuditEventCursor";
+  import ModelCalls from "./ModelCalls.svelte";
   import TurnContextInspectorTrigger from "./TurnContextInspectorTrigger.svelte";
 
-  let { onNavigate }: { onNavigate?: (path: string) => void } = $props();
+  let { onNavigate, modelCalls = null }: {
+    onNavigate?: (path: string) => void;
+    // Set when the address asks for model calls, and whose.
+    modelCalls?: ModelCallsAddress | null;
+  } = $props();
 
-  type RecordView = "events" | "settings" | "variants" | "context";
+  type RecordView = "events" | "calls" | "settings" | "variants" | "context";
   const VIEWS: readonly { id: RecordView; label: string }[] = [
     { id: "events", label: "Events" },
+    { id: "calls", label: "Model calls" },
     { id: "settings", label: "Setting changes" },
     { id: "variants", label: "Variants chosen" },
     { id: "context", label: "Turn context" },
   ];
   let view = $state<RecordView>("events");
+
+  // An address that asks for model calls opens their view.
+  $effect(() => {
+    if (modelCalls) view = "calls";
+  });
 
   let history = $state<OperatorHistoryResponse | null>(null);
   let errorMessage = $state<string | null>(null);
@@ -200,6 +212,8 @@
         <button type="button" class="btn small older" onclick={() => void loadOlderAudit()}>Show older events</button>
       {/if}
     {/if}
+  {:else if view === "calls"}
+    <ModelCalls sessionId={modelCalls?.sessionId ?? null} {onNavigate} />
   {:else if errorMessage}
     <p class="notice error" role="alert"><span>{errorMessage}</span></p>
   {:else if !history}

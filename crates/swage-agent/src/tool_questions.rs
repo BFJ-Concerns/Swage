@@ -98,7 +98,7 @@ impl Agent {
                 let _ = answer.send(Err(QuestionError::Expired));
                 return Err(AgentError::ToolQuestionTimedOut);
             }
-            ApprovalGateOutcome::Interrupted(_) => return Err(AgentError::Cancelled),
+            ApprovalGateOutcome::Interrupted => return Err(AgentError::Cancelled),
         };
         let _ = answer.send(result);
         Ok(())

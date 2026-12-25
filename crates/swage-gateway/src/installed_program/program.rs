@@ -122,6 +122,12 @@ pub(super) trait Worker: Send + Sync {
         true
     }
 
+    /// Whether the program can still go on with `conversation`, which it
+    /// kept, and be heard in full on it.
+    async fn still_has(&self, _conversation: &str) -> bool {
+        true
+    }
+
     /// Work on one prompt to its end. Dropped before that, it stops. Leave
     /// the program asked for and has not been given by its end is wanted no
     /// more.
@@ -133,9 +139,19 @@ pub(super) trait Worker: Send + Sync {
         std::future::pending().await
     }
 
+    /// What is left to tell of the turn's work now that the turn is ending:
+    /// what the program has said and nobody has heard yet, and what it began
+    /// and has not ended, as far as that got.
+    async fn rest(&self) -> Vec<Heard> {
+        Vec::new()
+    }
+
     /// Stop whatever of the turn's work still goes on, now that the turn has
-    /// ended and its ending is on the record.
-    async fn leave(&self) {}
+    /// ended and its ending is on the record. Gives what the program did
+    /// since [`Self::rest`] was asked.
+    async fn leave(&self) -> Vec<Heard> {
+        Vec::new()
+    }
 }
 
 /// One prompt for a program to work on.
@@ -206,8 +222,18 @@ pub(super) enum Heard {
         end: OwnCallEnd,
         item: Value,
     },
-    /// Something else of the program's work, for the record alone.
-    Noted(Value),
+    /// Something else of the program's work, for the record alone: what kind
+    /// of thing it is, and the thing as the program tells it.
+    Noted {
+        kind: String,
+        item: Value,
+    },
+    /// Something of the program's work it does not tell, so that the turn's
+    /// record lacks it: the name of what is missing, and why.
+    Untold {
+        what: &'static str,
+        why: &'static str,
+    },
 }
 
 /// The tokens one model call took, as the program reports them.
@@ -218,6 +244,9 @@ pub(super) struct CallUsage {
     pub(super) output: u32,
     pub(super) cache_read: Option<u32>,
     pub(super) cache_write: Option<u32>,
+    /// Of `cache_write`, what is kept for the longer of the maker's two
+    /// lifetimes, where the program tells the two apart.
+    pub(super) cache_write_long: Option<u32>,
 }
 
 impl CallUsage {
@@ -235,11 +264,16 @@ impl CallUsage {
             output: self.output.saturating_add(other.output),
             cache_read: both(self.cache_read, other.cache_read),
             cache_write: both(self.cache_write, other.cache_write),
+            cache_write_long: both(self.cache_write_long, other.cache_write_long),
         }
     }
 
     pub(super) fn reported(self) -> TokenUsage {
-        TokenUsage::new(self.input, self.output).with_cache(self.cache_read, self.cache_write, None)
+        TokenUsage::new(self.input, self.output).with_cache(
+            self.cache_read,
+            self.cache_write,
+            self.cache_write_long,
+        )
     }
 }
 

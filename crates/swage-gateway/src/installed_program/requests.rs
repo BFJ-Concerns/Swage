@@ -95,9 +95,9 @@ pub(super) struct TakenUp {
 }
 
 /// Serve the turn's requests one at a time in the order they were made,
-/// until `closing`. A call being served by then is seen to its end, and so is
-/// an action the program still waits on; any left after it was asked by a
-/// program that has gone. An error ends the turn.
+/// until `closing`. One being served by then is seen to its end where the
+/// program still waits on it, and stopped where it does not; any left after
+/// it was asked by a program that has gone. An error ends the turn.
 pub(super) async fn serve(
     state: &AppState,
     turn: &HostedTurn,
@@ -118,10 +118,10 @@ pub(super) async fn serve(
         };
         taken_up.any.store(true, Ordering::Relaxed);
         match next {
-            Asked::Call { call, answer } => {
+            Asked::Call { call, mut answer } => {
                 taken_up.calls.fetch_add(1, Ordering::Relaxed);
-                // The program may have given up on the call meanwhile.
-                let _ = answer.send(turn.call_tool(&call, round).await?);
+                let result = turn.call_tool(&call, round, answer.closed()).await?;
+                let _ = answer.send(result);
             }
             Asked::Action { action, mut answer } => {
                 let allowed = judge(state, turn, reach, action, answer.closed()).await?;

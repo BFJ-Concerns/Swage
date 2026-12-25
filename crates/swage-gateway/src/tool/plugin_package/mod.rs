@@ -29,6 +29,7 @@ use swage_protocol::client::question::LocationAccess;
 use swage_protocol::client::turn_graph::GraphPlacement;
 use swage_tool::{
     context::ToolContext, normalisation::without_ignored_arguments, session_policy::CallEffect,
+    tool::AboutOtherTools,
 };
 use uuid::Uuid;
 
@@ -107,6 +108,13 @@ impl super::Tool for PluginPackageTool {
 
     fn description(&self) -> &str {
         definition::DESCRIPTION
+    }
+
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        &[AboutOtherTools {
+            tools: &["secret"],
+            text: ", and a secret is stored with `secret`",
+        }]
     }
 
     fn parameters(&self) -> Value {

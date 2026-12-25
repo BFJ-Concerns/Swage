@@ -10,29 +10,33 @@ use crate::model::{
     ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
     DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
     InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryModule,
-    LibrarySeeding, Material, Message, MessageHistory, ModuleDelivery, ModuleSourceReplacement,
-    NewAgentDefinition, NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent,
-    NewBackgroundJob, NewChannelInboundMessage, NewChannelLink, NewCurationAssertion,
-    NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation, NewLibraryEntry,
-    NewLibraryEntryModule, NewMaterial, NewMessage, NewOrientationCard, NewPluginRevision,
-    NewSchedule, NewScheduleRun, NewSecretRecord, NewSession, NewSourceObservation, NewSurface,
-    NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic,
-    NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
-    NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
-    OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
-    PluginRevisionRecord, PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange,
-    PluginSettingsRecord, ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText,
-    QueuedInputAdmission, QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun,
-    ScheduleRunUpdate, SecretChangeMaker, SecretRecord, SecretRotation, Session, SessionActivity,
-    SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable, SkillSwitchRecord,
-    SourceCapture, SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation,
-    SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
-    TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState,
-    UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord,
-    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
-    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
+    LibrarySeeding, Material, MaterialTitle, Message, MessageHistory, ModuleDelivery,
+    ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage, NewApprovalRequest,
+    NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage, NewChannelLink,
+    NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation,
+    NewLibraryEntry, NewLibraryEntryModule, NewMaterial, NewMessage, NewOrientationCard,
+    NewPluginRevision, NewSchedule, NewScheduleRun, NewSecretRecord, NewSession,
+    NewSourceObservation, NewSurface, NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition,
+    NewThread, NewToolCall, NewTopic, NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent,
+    NewWorkflowRun, NewWorkflowRunEvent, NewWorkflowRunHold, NewWorkflowRunHoldRejection,
+    NewWorkflowScript, NewWorkspaceAttachment, OrientationCard, OrientationCardLifecycle,
+    PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord, PluginSecretDeclaration,
+    PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord, ProviderRoundReasoning,
+    ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission, QueuedMessageRefusal,
+    RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate, ScriptRun, SecretChangeMaker,
+    SecretRecord, SecretRotation, Session, SessionActivity, SessionDispatchBounds, SessionListing,
+    SessionRuntime, SessionVariable, SkillSwitchRecord, SourceCapture, SourceObservation,
+    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
+    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution,
+    TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule,
+    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
+    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
+    WorkflowScriptVersion, WorkspaceAttachment,
 };
-use crate::model::{NewQueuedTurnInput, PromptCacheObservation, QueuedTurnInput};
+use crate::model::{
+    ModelCallFilter, ModelCallPage, NewModelCall, NewQueuedTurnInput, ProgramTurnCalls,
+    PromptCacheObservation, QueuedTurnInput,
+};
 
 // ---------------------------------------------------------------------------
 // Store sub-traits
@@ -225,6 +229,15 @@ pub trait SessionStore: Send + Sync {
     /// List sessions belonging to an agent, ordered by updated_at DESC.
     async fn list_sessions_by_agent_id(&self, agent_id: &str)
     -> Result<Vec<Session>, StorageError>;
+    /// A session with every session its work set going, itself first and
+    /// the rest oldest first: the sessions a turn of it delegated to, the
+    /// memory passes attending it, the workers of each workflow run it
+    /// dispatched and of each run composed from one, and whatever those
+    /// sessions set going in turn. Empty where the session is not stored.
+    async fn list_sessions_set_going_by(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<Session>, StorageError>;
     /// Delete a session. Returns true if it existed and was removed.
     async fn delete_session(&self, id: Uuid) -> Result<bool, StorageError>;
     /// Bump the session's updated_at to now.
@@ -399,6 +412,32 @@ pub trait AuditStore: Send + Sync {
         &self,
         filter: AuditEventFilter,
     ) -> Result<Vec<AuditEvent>, StorageError>;
+    /// Record a model call the gateway made: its `completion` event,
+    /// `call` beside it for the lists that show the call without what it
+    /// was sent and returned, and the events of the same account in
+    /// `beside`. Every one of them is kept, or none is.
+    async fn record_model_call(
+        &self,
+        completion: NewAuditEvent,
+        call: NewModelCall,
+        beside: Vec<NewAuditEvent>,
+    ) -> Result<(), StorageError>;
+    /// One page of the model calls the record holds under a filter, newest
+    /// first, with the totals of every call the filter covers. It reads
+    /// what was recorded beside each call's `completion` event and nothing
+    /// of the event, however much the call was sent.
+    async fn list_model_calls(
+        &self,
+        filter: ModelCallFilter,
+    ) -> Result<ModelCallPage, StorageError>;
+    /// The turns of `sessions` that ran in an installed program
+    /// ([`INSTALLED_PROGRAM_TURN_EVENT`](crate::INSTALLED_PROGRAM_TURN_EVENT)),
+    /// by program, with what each program reported of the model calls it
+    /// made in them: calls no list of model calls holds.
+    async fn list_program_turn_calls(
+        &self,
+        sessions: Vec<Uuid>,
+    ) -> Result<Vec<ProgramTurnCalls>, StorageError>;
     /// Keep a provider call's use of its prompt cache.
     async fn record_prompt_cache_observation(
         &self,
@@ -809,6 +848,12 @@ pub trait MaterialStore: Send + Sync {
         &self,
         session_id: Uuid,
     ) -> Result<Vec<Material>, StorageError>;
+    /// The materials attached to a session now, oldest first, by title
+    /// alone: a list of them is read far more often than their text.
+    async fn list_attached_material_titles(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<MaterialTitle>, StorageError>;
     async fn list_materials_by_topic(&self, topic_id: Uuid) -> Result<Vec<Material>, StorageError>;
     async fn update_material_content(
         &self,
@@ -1493,6 +1538,33 @@ pub trait SkillSwitchStore: Send + Sync {
     ) -> Result<SkillSwitchRecord, StorageError>;
 }
 
+/// Store for what each conversation's requests open with, ahead of the
+/// conversation itself.
+#[async_trait]
+pub trait TurnOpeningStore: Send + Sync {
+    /// Record what a turn is about to open with or tell, replacing an
+    /// earlier record of the same turn. `definitions` are the tools'
+    /// definitions an opening names, by digest; one already held is left.
+    async fn record_turn_opening(
+        &self,
+        record: TurnOpeningRecord,
+        definitions: Vec<(String, serde_json::Value)>,
+    ) -> Result<(), StorageError>;
+
+    /// The thread's records in the order its turns were written, from the
+    /// latest that holds an opening on. Empty where none does.
+    async fn standing_turn_openings(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<Vec<TurnOpeningRecord>, StorageError>;
+
+    /// The definitions held under `digests`; one that is not held is absent.
+    async fn sent_tool_definitions(
+        &self,
+        digests: &[String],
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>, StorageError>;
+}
+
 /// Store for per-session skill activation state.
 ///
 /// Tracks which skills are currently active for a session. State survives
@@ -1892,6 +1964,16 @@ pub trait ScheduleStore: Send + Sync {
 
     async fn list_schedule_runs(&self, schedule_id: Uuid)
     -> Result<Vec<ScheduleRun>, StorageError>;
+
+    /// The schedule's script as its most recent run to have started one ran
+    /// it.
+    async fn latest_script_run(
+        &self,
+        schedule_id: Uuid,
+    ) -> Result<Option<ScriptRun>, StorageError> {
+        let runs = self.list_schedule_runs(schedule_id).await?;
+        Ok(runs.into_iter().rev().find_map(|run| run.script))
+    }
 
     async fn update_schedule_run(
         &self,
@@ -2540,6 +2622,7 @@ pub trait Storage:
     + MessageStore
     + ToolCallStore
     + ContextSnapshotStore
+    + TurnOpeningStore
     + SkillActivationStore
     + SkillSwitchStore
     + ApprovalStore
@@ -2582,6 +2665,7 @@ impl<T> Storage for T where
         + MessageStore
         + ToolCallStore
         + ContextSnapshotStore
+        + TurnOpeningStore
         + SkillActivationStore
         + SkillSwitchStore
         + ApprovalStore
@@ -2679,6 +2763,9 @@ mod tests {
             unimplemented!()
         }
         async fn list_sessions_by_agent_id(&self, _: &str) -> Result<Vec<Session>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_sessions_set_going_by(&self, _: Uuid) -> Result<Vec<Session>, StorageError> {
             unimplemented!()
         }
         async fn delete_session(&self, _: Uuid) -> Result<bool, StorageError> {
@@ -2958,6 +3045,26 @@ mod tests {
             &self,
             _: AuditEventFilter,
         ) -> Result<Vec<AuditEvent>, StorageError> {
+            unimplemented!()
+        }
+        async fn record_model_call(
+            &self,
+            _: NewAuditEvent,
+            _: NewModelCall,
+            _: Vec<NewAuditEvent>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn list_model_calls(
+            &self,
+            _: ModelCallFilter,
+        ) -> Result<ModelCallPage, StorageError> {
+            unimplemented!()
+        }
+        async fn list_program_turn_calls(
+            &self,
+            _: Vec<Uuid>,
+        ) -> Result<Vec<ProgramTurnCalls>, StorageError> {
             unimplemented!()
         }
         async fn record_prompt_cache_observation(
@@ -3452,6 +3559,13 @@ mod tests {
             unimplemented!()
         }
 
+        async fn list_attached_material_titles(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<MaterialTitle>, StorageError> {
+            unimplemented!()
+        }
+
         async fn list_materials_by_topic(&self, _: Uuid) -> Result<Vec<Material>, StorageError> {
             unimplemented!()
         }
@@ -3931,6 +4045,31 @@ mod tests {
             _: NewAuditEvent,
         ) -> Result<SkillSwitchRecord, StorageError> {
             Err(StorageError::QueryFailed("stub".into()))
+        }
+    }
+
+    #[async_trait]
+    impl TurnOpeningStore for StubStorage {
+        async fn record_turn_opening(
+            &self,
+            _: TurnOpeningRecord,
+            _: Vec<(String, serde_json::Value)>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+
+        async fn standing_turn_openings(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<TurnOpeningRecord>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn sent_tool_definitions(
+            &self,
+            _: &[String],
+        ) -> Result<std::collections::HashMap<String, serde_json::Value>, StorageError> {
+            unimplemented!()
         }
     }
 

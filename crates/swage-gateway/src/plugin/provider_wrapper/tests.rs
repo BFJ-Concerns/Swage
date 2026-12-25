@@ -801,6 +801,149 @@ async fn a_start_records_a_change_of_placement_with_the_prior_and_the_new() {
     assert_eq!(recorded[1].metadata["new_state"], json!({ "wrappers": [] }));
 }
 
+/// A save changes the file and the record and not what calls pass now, says
+/// a restart is due while the two differ, and refuses a wrapper that would
+/// stop every call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() {
+    use crate::config_change::{AgentCaller, RouteCaller};
+    use crate::plugin::provider_wrapper_settings::{read, save};
+    use swage_protocol::client::plugin::{ProviderWrapperChoice, SaveProviderWrappersRequest};
+
+    let (state, storage) = gateway(
+        "http://127.0.0.1:9/v1",
+        &[ATTESTED, SEALED],
+        vec![placed("attested-calls", "attested", 1)],
+    )
+    .await;
+    let choice = |plugin: &str, wrapper: &str, revision| ProviderWrapperChoice {
+        plugin: plugin.to_owned(),
+        wrapper: wrapper.to_owned(),
+        revision,
+    };
+    let attested = choice("attested-calls", "attested", 1);
+    let sealed = choice("sealed-calls", "sealed", 1);
+    let request = |wrappers: &[ProviderWrapperChoice]| SaveProviderWrappersRequest {
+        wrappers: wrappers.to_vec(),
+        replaces: None,
+    };
+    let person = RouteCaller::default();
+
+    // The file places nothing yet, unlike what this gateway started with.
+    let before = read(&state).await.unwrap();
+    assert!(before.saved.is_empty() && before.restart_required);
+    assert_eq!(before.offered, [attested.clone(), sealed.clone()]);
+
+    let saved = save(
+        &state,
+        request(std::slice::from_ref(&attested)),
+        person.config_change(),
+    )
+    .await
+    .unwrap();
+    assert!(!saved.restart_required, "what is saved is in force");
+    assert!(!state.restart_required().await.unwrap());
+
+    let topic = TopicStore::create(
+        storage.as_ref(),
+        NewTopic {
+            name: "wrapped".into(),
+            slug: "wrapped".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let agent = RouteCaller::from(AgentCaller {
+        tool: "settings",
+        session_id: session.id,
+        policy: None,
+        turn_id: None,
+        agent_id: "assistant".into(),
+    });
+    let both = [sealed.clone(), attested.clone()];
+    let saved = save(&state, request(&both), agent.config_change())
+        .await
+        .unwrap();
+    assert!(saved.restart_required && state.restart_required().await.unwrap());
+    assert_eq!(
+        saved
+            .saved
+            .iter()
+            .map(|placed| (placed.plugin.as_str(), placed.problem.as_deref()))
+            .collect::<Vec<_>>(),
+        [("sealed-calls", None), ("attested-calls", None)]
+    );
+    assert_eq!(
+        state.provider_calls.as_ref().unwrap().placement(),
+        [placed("attested-calls", "attested", 1)],
+        "calls go on passing what the gateway started with"
+    );
+
+    for refused in [
+        vec![choice("sealed-calls", "sealed", 2)],
+        vec![choice("absent", "sealed", 1)],
+        vec![sealed.clone(), sealed.clone()],
+    ] {
+        save(&state, request(&refused), person.config_change())
+            .await
+            .expect_err("a placement that would stop every call");
+    }
+    let kept = ProviderCallPlacement::load(&state.config_root).unwrap();
+    assert_eq!(
+        kept.wrappers,
+        [
+            placed("sealed-calls", "sealed", 1),
+            placed("attested-calls", "attested", 1)
+        ]
+    );
+
+    // A list made from one that another save has replaced does not undo it.
+    let stale = SaveProviderWrappersRequest {
+        wrappers: vec![],
+        replaces: Some(vec![attested.clone()]),
+    };
+    let refusal = save(&state, stale, person.config_change())
+        .await
+        .expect_err("a list made from an older one");
+    assert!(
+        refusal.to_string().contains("has changed since"),
+        "{refusal}"
+    );
+    assert_eq!(
+        ProviderCallPlacement::load(&state.config_root).unwrap(),
+        kept
+    );
+    // An edit to the file is told of as a save is.
+    ProviderCallPlacement {
+        wrappers: vec![placed("attested-calls", "attested", 1)],
+    }
+    .save(&state.config_root)
+    .unwrap();
+    assert!(!state.restart_required().await.unwrap());
+    kept.save(&state.config_root).unwrap();
+    assert!(state.restart_required().await.unwrap());
+
+    // The record holds each save under its author, and a start that reads
+    // the saved list adds nothing to it.
+    super::record_placement_read_at_start(storage.as_ref(), &kept).await;
+    let mut changes: Vec<_> = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.entity_kind == super::PLACEMENT_ENTITY)
+        .collect();
+    changes.sort_by_key(|event| event.created_at);
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].session_id, None);
+    assert_eq!(changes[1].session_id, agent.session_id());
+    assert_eq!(
+        changes[1].metadata["prior_state"],
+        changes[0].metadata["new_state"]
+    );
+}
+
 /// Keeps each call it is handed until it is told the call is over, and
 /// sends the list of how each earlier call ended under a header of its own.
 const CLOSING: (&str, &str) = (

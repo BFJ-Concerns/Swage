@@ -323,6 +323,21 @@ impl ChatMessage {
         self.0.tool_replay.as_deref()
     }
 
+    /// This message with the content of each tool result for which `replace`,
+    /// given the result's call id, returns another.
+    pub fn with_result_contents(mut self, mut replace: impl FnMut(&str) -> Option<String>) -> Self {
+        for part in self.0.tool_replay.iter_mut().flatten() {
+            if let ToolReplayPart::ToolResult {
+                call_id, content, ..
+            } = part
+                && let Some(replacement) = replace(call_id)
+            {
+                *content = replacement;
+            }
+        }
+        self
+    }
+
     /// This message's content, open to change.
     pub(crate) fn content_mut(&mut self) -> &mut Vec<ContentPart> {
         &mut self.0.content

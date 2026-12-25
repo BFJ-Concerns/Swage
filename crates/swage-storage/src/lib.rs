@@ -30,8 +30,8 @@ pub use model::{
     ContextSnapshotRecord, CurationAssertion, CurationAssertionKind, DeliveryRecord,
     DrainedTurnQueue, ExtractionDerivation, GateConfig, GateDecision, GateObservation, GateVerdict,
     InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryModule,
-    LibrarySeeding, Material, MaterialSourceKind, MaterialStatus, Message, MessageHistory,
-    MessageOrigin, ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage,
+    LibrarySeeding, Material, MaterialSourceKind, MaterialStatus, MaterialTitle, Message,
+    MessageHistory, MessageOrigin, ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage,
     NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage,
     NewChannelLink, NewCurationAssertion, NewDeliveryRecord, NewKnowledgeCitation, NewLibraryEntry,
     NewLibraryEntryModule, NewMaterial, NewMessage, NewOrientationCard, NewPluginRevision,
@@ -43,16 +43,17 @@ pub use model::{
     PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord, PluginSettingsRecord,
     ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission,
     QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleCreator, ScheduleKind,
-    ScheduleRun, ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleStatus,
-    SecretRecord, Session, SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin,
-    SessionPolicy, SessionRuntime, SessionTurnActivity, SessionVariable, SkipReason, SourceCapture,
+    ScheduleRun, ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleScript,
+    ScheduleStatus, ScriptFollowUp, ScriptResult, ScriptRun, SecretRecord, Session,
+    SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin, SessionPolicy,
+    SessionRuntime, SessionTurnActivity, SessionVariable, SkipReason, SourceCapture,
     SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
     TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,
-    TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowCatalogueScope,
-    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowModelIdentity, WorkflowRunEventRecord,
-    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
-    WorkflowRunModels, WorkflowRunRecord, WorkflowRunWorkerPlacement, WorkflowScriptRecord,
-    WorkflowScriptVersion, WorkspaceAttachment,
+    TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule,
+    WorkflowCatalogueScope, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowModelIdentity,
+    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    WorkflowRunHoldRejectionRecord, WorkflowRunModels, WorkflowRunRecord,
+    WorkflowRunWorkerPlacement, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };
 pub use sqlite::{CommittedStore, PreparedStore, SqliteStorage};
 pub use store::{
@@ -62,7 +63,7 @@ pub use store::{
     OrientationCardStore, PluginStore, ProviderRoundStore, ScheduleStore, SecretStore,
     SessionStore, SessionVariableStore, SkillActivationStore, Storage, SurfaceAnnotationStore,
     SurfaceStore, TaskDefinitionStore, ThreadStore, ToolCallStore, TopicDeletion, TopicStore,
-    TurnGraphStore, TurnStore, WorkflowStore, WorkspaceAttachmentStore,
+    TurnGraphStore, TurnOpeningStore, TurnStore, WorkflowStore, WorkspaceAttachmentStore,
 };
 
 // The turn queue: messages held behind a running turn.
@@ -70,5 +71,10 @@ pub use model::name_acted_on;
 pub use model::{
     NewQueuedTurnInput, PromptCacheObservation, QueuedApiRequest, QueuedTurnInput,
     QueuedTurnOptions,
+};
+// The model calls the audit record holds, as a list reads them.
+pub use model::{
+    INSTALLED_PROGRAM_TURN_EVENT, ModelCallFilter, ModelCallPage, ModelCallRecord, ModelCallTotals,
+    NewModelCall, ProgramTurnCalls,
 };
 pub use store::TurnQueueStore;
