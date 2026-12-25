@@ -113,7 +113,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_install_carried_from_an_earlier_release_keeps_its_shipped_skills_on() {
-        // Project Docs is kept on by the step from 0.1.0, which these take too.
+        // Project Docs is kept on by the step from 0.2.0, which these take too.
         let kept_on = [
             "assembly",
             "commission",

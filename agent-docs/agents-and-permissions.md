@@ -827,8 +827,9 @@ What an agent sets going is held to the preset the agent runs under.
 of work: the one that set it going, and those that held that one's own turn,
 so the limit carries to every depth. `permission_preset::limit_of` reads the
 narrowest of them as they stand now, or as recorded for a session since
-deleted (work 0.1.0 recorded names no holder; its nearest session holds it
-while it exists).
+deleted. Work that 0.2.0 or an earlier release recorded names no holder: its
+nearest session holds it, under the preset that session had at the upgrade once
+it is deleted (`release_steps/from_0_2_0.rs`).
 
 | Work | Preset |
 |---|---|
