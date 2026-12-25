@@ -1859,8 +1859,9 @@ A script that ends with an exit status other than 0, runs out of time or
 cannot be run fails its run, and no agent is woken. It is never taken for
 nothing to do. The schedule's card shows the failure and what the script
 wrote, the **Activity** page names the schedule, and a message goes where
-the schedule delivers. While the script goes on failing no further message
-is sent until it has worked again.
+the schedule delivers. Where the sandbox kept the script from writing in a
+folder, the failure names the folder and says how to allow it. While the
+script goes on failing no further message is sent until it has worked again.
 
 **Stop the script** ends a script that is running. It stands beside the
 script on the schedule's card and beside the run in **Show its runs**. The run

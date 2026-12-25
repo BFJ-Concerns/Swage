@@ -21,11 +21,13 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 use serde_json::Value;
 use swage_core::GatewayError;
+use swage_protocol::client::resource::{Resource, ResourceItem, ResourceRefusal};
 use swage_protocol::client::schedule::MAX_SCRIPT_TIMEOUT_SECS;
 use swage_storage::{
     NewAuditEvent, Schedule, ScheduleKind, ScheduleRunUpdate, ScheduleScript, ScriptFollowUp,
     ScriptResult, ScriptRun, SessionPolicy,
 };
+use swage_tool::run_access::REFUSED;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -386,7 +388,14 @@ fn judge(then: ScriptFollowUp, ending: Result<CommandEnding, GatewayError>) -> J
         exit_code,
         output: output.to_owned(),
         errors: errors.to_owned(),
-        problem: (result == ScriptResult::Failed).then(|| problem_words(&ran, exit_code)),
+        problem: (result == ScriptResult::Failed).then(|| {
+            let mut words = problem_words(&ran, exit_code);
+            if let Some(kept) = kept_from_words(&ran) {
+                words.push(' ');
+                words.push_str(&kept);
+            }
+            words
+        }),
     }
 }
 
@@ -419,6 +428,36 @@ fn problem_words(ran: &Value, exit_code: Option<i32>) -> String {
             .unwrap_or("How it ended is not known.")
             .to_owned(),
     }
+}
+
+/// What Swage kept a script from, and how a person opens a folder to it.
+/// Without this its own errors blame the machine. Saving the schedule is what
+/// lifts the limits of an agent that made it.
+fn kept_from_words(ran: &Value) -> Option<String> {
+    let refusal: ResourceRefusal = serde_json::from_value(ran.get(REFUSED)?.clone()).ok()?;
+    let (mut folders, mut others) = (Vec::new(), Vec::new());
+    for lacked in refusal.lacks {
+        match lacked.name.parse::<Resource>().map(|lacked| lacked.item) {
+            Ok(ResourceItem::Folder { path, .. }) => folders.push(path),
+            _ => others.push(lacked.name),
+        }
+    }
+    let mut said = Vec::new();
+    if !folders.is_empty() || others.is_empty() {
+        let (at, it) = match folders.len() {
+            0 => ("a folder its output does not name".to_owned(), "it"),
+            1 => (folders.remove(0), "it"),
+            _ => (folders.join(" and "), "them"),
+        };
+        said.push(format!(
+            "Swage kept it from writing in {at}. To allow {it}, attach {it} to the schedule's \
+             topic so that agents may change files there, then save the schedule again."
+        ));
+    }
+    if !others.is_empty() {
+        said.push(format!("Swage kept it from {}.", others.join(" and ")));
+    }
+    Some(said.join(" "))
 }
 
 /// What a script says on its last line about waking the agent, and what it

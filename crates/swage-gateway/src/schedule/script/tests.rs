@@ -101,6 +101,41 @@ fn a_scripts_failure_says_how_it_ended() {
     );
 }
 
+/// A sandboxed script's own errors blame the machine, and whoever reads of the
+/// failure has nothing else to go by.
+#[test]
+fn a_script_swage_kept_from_a_folder_says_so_and_how_to_allow_it() {
+    let failed = |lacks: &[&str]| {
+        let lacks: Vec<_> = lacks
+            .iter()
+            .map(|name| json!({ "name": name, "standing": "can_take" }))
+            .collect();
+        judge(
+            ScriptFollowUp::WakeAgent,
+            Ok(CommandEnding::Ran(json!({
+                "exit_code": 1,
+                "output": "stderr: touch: cannot touch '/srv/a/b': Read-only file system",
+                "refused": { "lacks": lacks, "open": [] },
+            }))),
+        )
+        .problem
+        .unwrap()
+    };
+    assert_eq!(
+        failed(&["folder:/srv/a"]),
+        "It ended with exit status 1. Swage kept it from writing in /srv/a. To allow it, attach \
+         it to the schedule's topic so that agents may change files there, then save the schedule \
+         again."
+    );
+    assert!(failed(&["folder:/srv/a", "folder:/srv/c"]).contains("/srv/a and /srv/c"));
+    assert!(failed(&[]).contains("a folder its output does not name"));
+    let site = failed(&["site:example.org"]);
+    assert!(
+        site.ends_with("Swage kept it from site:example.org."),
+        "{site}"
+    );
+}
+
 #[test]
 fn a_script_that_could_never_run_is_refused_when_it_is_given() {
     let script = |command: &str, timeout_secs| ScheduleScript {
