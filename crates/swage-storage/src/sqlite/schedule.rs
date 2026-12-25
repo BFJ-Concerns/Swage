@@ -716,55 +716,70 @@ impl ScheduleStore for SqliteStorage {
         let error_message = error_message.to_string();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            let now = Utc::now().to_rfc3339();
-            // Recovery owns both the settlement and its delivery account.
-            // Keep any account already written before the process stopped, and
-            // leave a run whose brief still waits in the turn queue to its drain.
-            let unaccounted_runs = {
-                let mut statement = tx.prepare(
-                    "SELECT id FROM schedule_runs
-                     WHERE state IN ('pending', 'running')
-                       AND NOT EXISTS (
-                           SELECT 1 FROM delivery_records
-                           WHERE run_id = schedule_runs.id
-                       )
-                       AND NOT EXISTS (
-                           SELECT 1 FROM turn_queue q
-                           WHERE q.schedule_run_id = schedule_runs.id
-                       )",
-                )?;
-                statement
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            for run_id in unaccounted_runs {
-                super::delivery::insert_delivery_record(
-                    &tx,
-                    NewDeliveryRecord {
-                        session_id: None,
-                        run_id: Some(parse_uuid(&run_id)?),
-                        turn_id: None,
-                        target: serde_json::json!({ "kind": "no_delivery" }),
-                        content: String::new(),
-                        status: "not_delivered".into(),
-                        error: Some(error_message.clone()),
-                    },
-                )?;
-            }
-            let changed = tx.execute(
-                "UPDATE schedule_runs
-                 SET state = 'failed',
-                     error_message = ?1,
-                     completed_at = ?2
-                 WHERE state IN ('pending', 'running')
-                   AND NOT EXISTS (SELECT 1 FROM turn_queue q WHERE q.schedule_run_id = schedule_runs.id)",
-                params![&error_message, now],
+            // A run whose brief still waits in the turn queue is left to its
+            // drain.
+            let ended = end_open_runs(
+                &tx,
+                "NOT EXISTS (SELECT 1 FROM turn_queue q WHERE q.schedule_run_id = schedule_runs.id)",
+                [],
+                &error_message,
             )?;
             tx.commit()?;
-            Ok(changed as u64)
+            Ok(ended)
         })
         .await
     }
+}
+
+/// Why a run ended whose conversation was deleted from under it.
+pub(super) const CONVERSATION_DELETED: &str =
+    "The conversation this run was working in was deleted.";
+
+/// Fail every open run `which` selects, for `reason`, and leave each the
+/// no-delivery entry its history owes, unless its deliveries already account
+/// for it. The caller's transaction holds both, so neither is there without
+/// the other. `which` is a condition on `schedule_runs`, and `by` its
+/// parameters. Returns how many runs it ended.
+pub(super) fn end_open_runs(
+    tx: &rusqlite::Transaction<'_>,
+    which: &str,
+    by: impl rusqlite::Params,
+    reason: &str,
+) -> rusqlite::Result<u64> {
+    let open = tx
+        .prepare(&format!(
+            "SELECT id, EXISTS (SELECT 1 FROM delivery_records WHERE run_id = schedule_runs.id)
+             FROM schedule_runs
+             WHERE state IN ('pending', 'running') AND {which}"
+        ))?
+        .query_map(by, |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let now = Utc::now().to_rfc3339();
+    for (run_id, accounted) in &open {
+        if !accounted {
+            super::delivery::insert_delivery_record(
+                tx,
+                NewDeliveryRecord {
+                    session_id: None,
+                    run_id: Some(parse_uuid(run_id)?),
+                    turn_id: None,
+                    target: serde_json::json!({ "kind": "no_delivery" }),
+                    content: String::new(),
+                    status: "not_delivered".into(),
+                    error: Some(reason.to_owned()),
+                },
+            )?;
+        }
+        tx.execute(
+            "UPDATE schedule_runs
+             SET state = 'failed', error_message = ?2, completed_at = ?3
+             WHERE id = ?1",
+            params![run_id, reason, now],
+        )?;
+    }
+    Ok(open.len() as u64)
 }
 
 #[cfg(test)]
@@ -1134,6 +1149,52 @@ mod tests {
             ))
             .await
             .expect("a new run inserts once the slot is free");
+    }
+
+    /// A schedule pointed elsewhere outlives the conversation its run was in,
+    /// and its history says what became of that run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_whose_conversation_is_deleted_is_accounted_for() {
+        let (storage, topic_id, session_id) = make_storage_with_session().await;
+        let schedule = storage
+            .create_schedule(fresh_schedule(topic_id))
+            .await
+            .unwrap();
+        let run = storage
+            .create_schedule_run(NewScheduleRun::pending(
+                schedule.id,
+                ScheduleRunTrigger::Manual,
+                None,
+            ))
+            .await
+            .unwrap();
+        storage
+            .update_schedule_run(
+                run.id,
+                ScheduleRunUpdate {
+                    session_id: Some(session_id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(storage.delete_session(session_id).await.unwrap());
+
+        let ended = storage.get_schedule_run(run.id).await.unwrap().unwrap();
+        assert_eq!(ended.state, ScheduleRunState::Failed);
+        assert!(ended.error_message.is_some());
+        let deliveries = crate::store::DeliveryStore::list_delivery_records(&storage)
+            .await
+            .unwrap();
+        assert_eq!(deliveries.len(), 1, "{deliveries:?}");
+        assert_eq!(deliveries[0].run_id, Some(run.id));
+        assert_eq!(deliveries[0].status, "not_delivered");
+        assert_eq!(
+            deliveries[0].target,
+            serde_json::json!({ "kind": "no_delivery" })
+        );
+        assert_eq!(deliveries[0].error, ended.error_message);
     }
 
     #[tokio::test(flavor = "multi_thread")]

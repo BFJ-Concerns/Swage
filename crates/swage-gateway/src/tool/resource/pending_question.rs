@@ -31,6 +31,7 @@ pub(super) const PENDING_QUESTION: ResourceRoutes = ResourceRoutes {
         have told you to refuse. They can allow a refused one later, from the conversation \
         that asked. What is asked about at all is changed with `security_settings`. A \
         question a workflow run is waiting on is answered with `workflow_question`.",
+    about_other_tools: &[],
     operations: &["list_pending_questions", "answer_pending_question"],
     admits: &[],
     limits: |_, _| false,

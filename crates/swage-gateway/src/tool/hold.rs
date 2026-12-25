@@ -9,6 +9,7 @@ use swage_tool::context::ToolContext;
 use crate::tool::Tool;
 use crate::tool_executor::GatewayToolContext;
 use crate::workflow::{RunEventSource, answer_run_hold, hold_projection};
+use swage_tool::tool::AboutOtherTools;
 
 pub struct WorkflowHoldTool;
 
@@ -40,6 +41,14 @@ impl Tool for WorkflowHoldTool {
          every open hold with its question and the verdicts it accepts, and action=answer with a \
          hold and one of that hold's verdicts to release the waiting run. An answer outside the \
          hold's accepted set is refused with feedback and the hold keeps waiting."
+    }
+
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        &[AboutOtherTools {
+            tools: &["workflow_question"],
+            text: "; `workflow_question` answers one in another topic in the person's place, \
+                   when they ask",
+        }]
     }
 
     fn parameters(&self) -> Value {

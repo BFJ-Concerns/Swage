@@ -104,7 +104,7 @@ use swage_tool::{
     configuration::ConfigurationResource,
     context::ToolContext,
     session_policy::CallEffect,
-    tool::{Tool, ToolDisplayHints},
+    tool::{AboutOtherTools, Tool, ToolDisplayHints},
 };
 
 use crate::config_change::AgentCaller;
@@ -118,6 +118,9 @@ pub(crate) struct ResourceRoutes {
     /// It opens the tool's description, ahead of the shared account of how
     /// the tool is called and the list of operations.
     pub(crate) about: &'static str,
+    /// The stretches of `about` that are only about other tools
+    /// ([`Tool::about_other_tools`]).
+    pub(crate) about_other_tools: &'static [AboutOtherTools],
     /// The `operation_id` of each manifest route the resource's screen
     /// calls, readings included.
     pub(crate) operations: &'static [&'static str],
@@ -136,6 +139,7 @@ pub(crate) struct ResourceRoutes {
 pub struct ResourceTool {
     kind: &'static str,
     description: String,
+    about_other_tools: &'static [AboutOtherTools],
     parameters: Value,
     operations: Vec<Route>,
     admits: &'static [&'static str],
@@ -184,6 +188,7 @@ impl ResourceTool {
         Self {
             kind: resource.resource.kind(),
             description: definition::description(resource.about, &operations),
+            about_other_tools: resource.about_other_tools,
             parameters: definition::parameters(&operations),
             operations,
             admits: resource.admits,
@@ -244,6 +249,10 @@ impl Tool for ResourceTool {
 
     fn description(&self) -> &str {
         &self.description
+    }
+
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        self.about_other_tools
     }
 
     fn parameters(&self) -> Value {

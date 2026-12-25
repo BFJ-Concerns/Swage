@@ -202,6 +202,19 @@ describe("SessionIndex", () => {
     expect(scheduled.querySelector(".state-words")?.textContent).toBe("Last response failed");
   });
 
+  it("says that a session was stopped without marking it as trouble", async () => {
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
+      conversationEntry(makeSession({ id: "stopped", message_preview: "Stopped reply", latest_turn_state: "cancelled" })),
+      conversationEntry(makeSession({ id: "failed", message_preview: "Failed reply", latest_turn_state: "failed" })),
+    ]);
+    component = mount(SessionIndex, { target: document.body });
+    await settle();
+    const stopped = sessionButton("Stopped reply");
+    expect(stopped.querySelector(".state-words")?.textContent).toBe("Stopped");
+    expect(stopped.querySelector(".trouble")).toBeNull();
+    expect(sessionButton("Failed reply").querySelector(".trouble")).not.toBeNull();
+  });
+
   it("updates the mounted list through failure, visibility restore and reconnect", async () => {
     vi.useFakeTimers();
     let hidden = false;

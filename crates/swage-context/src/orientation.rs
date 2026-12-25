@@ -24,6 +24,7 @@ use swage_core::{ChatMessage, Role};
 use swage_protocol::client::context::ToolWithoutEffect;
 
 use crate::element::{ContextElement, built_in_first_sentence_preview};
+use crate::opening::{OpeningPart, OpeningText};
 use crate::tokeniser::Tokeniser;
 use crate::tools_without_effect;
 
@@ -145,16 +146,20 @@ wherever a tool resolves one. The \"Registered secrets\" section says which \
 tools do. A reply, a file or a brief for another agent carries what you \
 wrote, so leave secret values out of them.
 
-Your tools are the ones offered with this request, and each description says \
-what its tool is for. A description may name another tool as the one a \
-neighbouring job belongs to; you have that tool only if it is itself offered \
-with this request. A call may be held until the operator approves or \
-rejects it, or refused outright because it reaches past what this session is \
-allowed. A rejection or a refusal is a decision about that action, not a \
-fault to retry: carry on with the task in a way that does not need the \
-action, or say what could not be done. Relative paths in tool \
-calls resolve against the directory \"Where you are\" names, unless a tool's \
-description says otherwise.";
+Swage may add a platform note to the end of a message, after its sender's \
+own words. Where a note says that something you were told here has changed, \
+what the note says holds from there on.
+
+Your tools are the ones listed with this request, less any that a platform \
+note has since withdrawn. Each description says what its tool is for. A \
+description may name another tool as the one a neighbouring job belongs to; \
+you have that tool only if it is itself one of yours. A call may be held \
+until the operator approves or rejects it, or refused outright because it \
+reaches past what this session is allowed. A rejection or a refusal is a \
+decision about that action, not a fault to retry: carry on with the task in a \
+way that does not need the action, or say what could not be done. Relative \
+paths in tool calls resolve against the directory \"Where you are\" names, \
+unless a tool's description says otherwise.";
 
 /// The registered-secrets section: how a secret is used (by reference) and
 /// which offered tools resolve one. Stated to every session, so a secret
@@ -184,7 +189,7 @@ fn secret_resolution_sentence(
             "Every other tool"
         };
     if secret_reference_parameters.is_empty() {
-        return format!("This turn, no tool resolves a reference, so every tool {SECRETS_CLOSING}");
+        return format!("None of your tools resolves a reference, so every tool {SECRETS_CLOSING}");
     }
     let resolvers = secret_reference_parameters
         .iter()
@@ -198,7 +203,7 @@ fn secret_resolution_sentence(
         })
         .collect::<Vec<_>>()
         .join("; ");
-    format!("This turn, {resolvers}. {others} {SECRETS_CLOSING}")
+    format!("Of your tools, {resolvers}. {others} {SECRETS_CLOSING}")
 }
 
 /// A preference between overlapping tools. It is stated only on a turn that
@@ -260,9 +265,8 @@ running commands belong to the file and shell tools where you have them.",
 const TOOLS_NOT_GIVEN_HEADING: &str = "## Tools your definition names that you were not given";
 const TOOLS_NOT_GIVEN_OPENING: &str = "\
 You are running as a saved agent, and its definition names tools for you \
-that this session was not given. They are not among the tools offered with \
-this request, so you cannot call them, even where your instructions rely on \
-them:";
+that this session was not given. You cannot call them, even where one is \
+listed with this request or your instructions rely on it:";
 const TOOLS_NOT_GIVEN_CLOSING: &str = "\
 Whether you are given one of these tools is the operator's decision, and \
 the lines say where it is changed. When the work needs one of them, say in \
@@ -522,8 +526,14 @@ impl OrientationElement {
         self
     }
 
-    fn render(&self) -> String {
-        let mut blocks = vec![IDENTITY.to_string()];
+    /// The blocks in reading order, each a part a conversation can be told
+    /// of alone when it changes.
+    fn blocks(&self) -> Vec<OpeningPart> {
+        let mut blocks = vec![OpeningPart::new(
+            "identity",
+            "What Swage is and how your tools work",
+            IDENTITY,
+        )];
 
         let mut preferences = vec![PREFERENCES_OPENING];
         preferences.extend(
@@ -532,15 +542,27 @@ impl OrientationElement {
                 .filter(|preference| self.offered_tools.contains(preference.tool))
                 .map(|preference| preference.sentence),
         );
-        blocks.push(preferences.join(" "));
+        blocks.push(OpeningPart::new(
+            "tool_preferences",
+            "Choosing between your tools",
+            preferences.join(" "),
+        ));
 
         if !self.tools_without_effect.is_empty() {
-            blocks.push(tools_not_given_section(&self.tools_without_effect));
+            blocks.push(OpeningPart::new(
+                "tools_not_given",
+                "Tools your definition names that you were not given",
+                tools_not_given_section(&self.tools_without_effect),
+            ));
         }
 
-        blocks.push(format!(
-            "{SECRETS_HEADING}\n{SECRETS_OPENING} {}",
-            secret_resolution_sentence(&self.offered_tools, &self.secret_reference_parameters)
+        blocks.push(OpeningPart::new(
+            "registered_secrets",
+            "Registered secrets",
+            format!(
+                "{SECRETS_HEADING}\n{SECRETS_OPENING} {}",
+                secret_resolution_sentence(&self.offered_tools, &self.secret_reference_parameters)
+            ),
         ));
 
         let mut place = String::from("## Where you are\n");
@@ -611,35 +633,57 @@ impl OrientationElement {
                 channel.channel_name, channel.constraints
             ));
         }
-        blocks.push(place.trim_end().to_string());
+        blocks.push(OpeningPart::new("place", "Where you are", place.trim_end()));
 
         if !self.environment.missing_workspaces.is_empty() {
-            blocks.push(missing_workspaces_guidance(
-                &self.environment.missing_workspaces,
-                &self.offered_tools,
+            blocks.push(OpeningPart::new(
+                "missing_workspaces",
+                "Missing workspaces",
+                missing_workspaces_guidance(
+                    &self.environment.missing_workspaces,
+                    &self.offered_tools,
+                ),
             ));
         }
 
         if let Some(agent) = self.environment.sandboxed_ssh {
-            blocks.push(sandboxed_ssh_section(agent));
+            blocks.push(OpeningPart::new(
+                "ssh",
+                "SSH from your commands",
+                sandboxed_ssh_section(agent),
+            ));
         }
 
         if !self.available_skills.is_empty() {
             let mut skills = String::from("## Skills available in this session\n");
             skills.push_str(if self.offered_tools.contains("skill_activate") {
-                "When a skill fits the task and its instructions are not already in context, \
-                 call `skill_activate` with its name. Resolve relative paths in the instructions \
-                 from the directory it returns.\n"
+                "Each line below gives a skill's name and what it is for, not its instructions. \
+                 When a skill fits the task and you cannot see its instructions, call \
+                 `skill_activate` with its name. You already have them where text beginning \
+                 \"Active skill:\" gives that name, or where the result of an earlier call holds \
+                 them; they stay in force for the whole conversation, so go on from them. Resolve \
+                 relative paths in a skill's instructions from the directory given with them.\n"
             } else {
                 "The operator can load a skill by typing a slash and its name.\n"
             });
             for skill in &self.available_skills {
                 skills.push_str(&format!("- {} — {}\n", skill.name, skill.trigger));
             }
-            blocks.push(skills.trim_end().to_string());
+            blocks.push(OpeningPart::new(
+                "available_skills",
+                "Skills available in this session",
+                skills.trim_end(),
+            ));
         }
 
-        blocks.join("\n\n")
+        blocks
+    }
+
+    fn text(&self) -> OpeningText {
+        OpeningText {
+            parts: self.blocks(),
+            separator: "\n\n",
+        }
     }
 }
 
@@ -655,7 +699,11 @@ impl ContextElement for OrientationElement {
     }
 
     fn content(&self) -> Vec<ChatMessage> {
-        vec![ChatMessage::new(Role::System, self.render())]
+        vec![ChatMessage::new(Role::System, self.text().joined())]
+    }
+
+    fn opening_text(&self) -> Option<OpeningText> {
+        Some(self.text())
     }
 
     fn token_count(&self, tokeniser: &dyn Tokeniser) -> usize {
@@ -810,7 +858,7 @@ mod tests {
         assert!(text.contains("## Registered secrets"), "{text}");
         assert!(text.contains(SECRETS_OPENING), "{text}");
         assert!(
-            text.contains("This turn, `browser` resolves one in `text`."),
+            text.contains("Of your tools, `browser` resolves one in `text`."),
             "{text}"
         );
         assert!(
@@ -829,7 +877,7 @@ mod tests {
         let text = none.content()[0].text_content();
         assert!(
             text.contains(&format!(
-                "This turn, no tool resolves a reference, so every tool {SECRETS_CLOSING}"
+                "None of your tools resolves a reference, so every tool {SECRETS_CLOSING}"
             )),
             "{text}"
         );

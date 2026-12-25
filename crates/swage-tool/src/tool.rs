@@ -79,6 +79,16 @@ pub struct SecretDestination {
     pub address: String,
 }
 
+/// A stretch of a tool's description that is only about other tools, such as
+/// which of them a neighbouring job belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AboutOtherTools {
+    pub tools: &'static [&'static str],
+    /// The stretch as the description holds it, with the space or
+    /// punctuation that goes when it does.
+    pub text: &'static str,
+}
+
 #[async_trait]
 pub trait Tool: Send + Sync {
     /// Unique name used to look up this tool in the registry.
@@ -86,6 +96,13 @@ pub trait Tool: Send + Sync {
 
     /// Human-readable description shown to the model.
     fn description(&self) -> &str;
+
+    /// The stretches of [`description`](Self::description) that serve a model
+    /// nothing where it has none of the tools they are about. A request that
+    /// lists none of those tools leaves the stretch out.
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        &[]
+    }
 
     /// The call's arguments in the form this tool reads them in: `params`
     /// without whatever the call's action never reads. The dispatcher calls

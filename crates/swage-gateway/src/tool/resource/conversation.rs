@@ -4,6 +4,7 @@
 //! controls, are `conversation_turn`'s.
 
 use swage_tool::configuration;
+use swage_tool::tool::AboutOtherTools;
 
 use super::ResourceRoutes;
 
@@ -77,6 +78,11 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         read; attaching it takes the text itself, so read a file first to attach what it \
         holds. Archiving material takes it out of the turns from then on; the file or folder \
         it came from is left as it is.",
+    about_other_tools: &[AboutOtherTools {
+        tools: &["conversation_turn"],
+        text: " Sending a message to one, and running a plugin's control on a \
+        reply, are `conversation_turn`'s.",
+    }],
     operations: &[
         "list_recent_sessions",
         "list_conversations",

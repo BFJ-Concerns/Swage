@@ -806,7 +806,7 @@ pub enum GatewayError {
     DeliveryFailed(String),
 
     /// Automated execution did not produce its required result (not retried).
-    #[error("runtime error: {0}")]
+    #[error("{0}")]
     RuntimeError(String),
 
     /// A dependency of the requested reply failed.

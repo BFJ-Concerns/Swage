@@ -23,7 +23,7 @@
   import { getContext, onDestroy, untrack } from "svelte";
   import AllowAfterAll from "./AllowAfterAll.svelte";
   import Icon from "./Icon.svelte";
-  import { childLeftIncomplete, displayedTool as toolRunAs, toolCallOutcome } from "../tool-call-outcome";
+  import { childLeftIncomplete, childWasStopped, displayedTool as toolRunAs, toolCallOutcome } from "../tool-call-outcome";
   import { durationWords } from "../tool-call-summary";
   import { REFUSED_QUESTIONS_CONTEXT, type RefusedQuestions } from "../refused-questions.svelte";
   import { resultAddress } from "../tool-result-links";
@@ -302,6 +302,8 @@
     <p class="outcome" role="status">The delegated agent's answer is incomplete.</p>
   {:else if outcomeText}
     <p class="outcome" role="status">{outcomeText}</p>
+  {:else if childWasStopped(toolCall)}
+    <p class="outcome stopped" role="status">The agent was stopped.</p>
   {/if}
   {#if refused && isFailed}
     <AllowAfterAll question={refusedQuestion} onAllowed={() => refused.read()} />
@@ -507,6 +509,10 @@
     margin: 0 0 0.2rem 1.45rem;
     color: var(--error);
     font-size: var(--font-label-md);
+  }
+
+  .outcome.stopped {
+    color: var(--ink-mute);
   }
 
   .detail {

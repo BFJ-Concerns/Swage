@@ -25,6 +25,7 @@ pub(super) const RECOVERY_EXPORT: ResourceRoutes = ResourceRoutes {
         downloaded before then.\n\n\
         It applies when the person asks for a recovery export or a way to move or restore \
         the installation, or asks which exports there are.",
+    about_other_tools: &[],
     operations: &["list_recovery_exports", "create_recovery_export"],
     admits: &[],
     limits: |_, _| false,

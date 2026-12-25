@@ -22,6 +22,7 @@ pub(super) const CHANNEL: ResourceRoutes = ResourceRoutes {
         issuing it, so issue another where one is lost.\n\n\
         It applies when the person asks to reach an agent from a messaging service, or asks \
         which chats are linked.",
+    about_other_tools: &[],
     operations: &[
         "list_channel_statuses",
         "list_channel_links",

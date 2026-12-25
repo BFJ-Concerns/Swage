@@ -266,6 +266,9 @@ pub(super) struct RuntimeLaunch<'a> {
     /// the turn's captured graph carries the succession step.
     pub(super) compaction_summariser:
         Option<Arc<dyn swage_agent::compaction::CompactionSummariser>>,
+    /// What the runtime restates of the changes told in the conversation
+    /// when it compacts the context.
+    pub(super) standing_changes: Option<Arc<dyn swage_agent::compaction::StandingChanges>>,
     /// The steps after each model call, when the turn's captured graph
     /// adds any.
     pub(super) model_call_steps: Option<Arc<dyn swage_agent::model_call::ModelCallSteps>>,
@@ -306,6 +309,7 @@ pub(super) async fn launch_turn_runtime(
         user_message,
         assembled_messages,
         compaction_summariser,
+        standing_changes,
         model_call_steps,
         step_failures,
         agent_config,
@@ -346,6 +350,9 @@ pub(super) async fn launch_turn_runtime(
     }
     if let Some(summariser) = compaction_summariser {
         agent_builder = agent_builder.compaction_summariser(summariser);
+    }
+    if let Some(changes) = standing_changes {
+        agent_builder = agent_builder.standing_changes(changes);
     }
     if let Some(steps) = model_call_steps.clone() {
         agent_builder = agent_builder.model_call_steps(steps);

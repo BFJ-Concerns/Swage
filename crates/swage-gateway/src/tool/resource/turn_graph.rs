@@ -36,6 +36,7 @@ pub(super) const TURN_GRAPH: ResourceRoutes = ResourceRoutes {
         plugin named in a proposal must be installed and switched on, which is \
         `plugin_package`'s to do, and a workflow must already be saved in the general scope: \
         one saved in a topic is not found.",
+    about_other_tools: &[],
     operations: &[
         "get_turn_graph",
         "get_turn_graph_revision",

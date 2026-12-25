@@ -11,7 +11,7 @@
   import { messagePreview } from "../message-preview";
   import { momentWords } from "../schedule-words";
   import { topicSettingsLabels as labels } from "../protocol/settings-labels";
-  import { sessionOutcomeLabel } from "../session-outcome";
+  import { sessionInTrouble, sessionOutcomeLabel } from "../session-outcome";
   import { untrack } from "svelte";
   import { watchGatewaySignals, watchSessionList } from "../gateway-signal-updates";
   import WorkspaceAccessOptions from "./WorkspaceAccessOptions.svelte";
@@ -735,7 +735,7 @@
                 <div class="record-text">
                   <strong>{session.message_preview ? messagePreview(session.message_preview) : "No messages yet"}</strong>
                   <span class="record-meta">
-                    {session.agent_id} · <time datetime={session.last_activity}>{momentWords(session.last_activity)}</time>{#if outcome} · <span class="outcome">{outcome}</span>{/if}
+                    {session.agent_id} · <time datetime={session.last_activity}>{momentWords(session.last_activity)}</time>{#if outcome} · <span class:outcome={sessionInTrouble(session.latest_turn_state)}>{outcome}</span>{/if}
                   </span>
                 </div>
                 {#if onNavigate}

@@ -338,8 +338,19 @@ async fn a_turn_tells_its_agent_which_named_tools_it_was_not_given() {
         .await
         .unwrap();
         let requests = captured.lock().unwrap();
-        let told = crate::test_support::system_text(requests.last().unwrap())
-            .contains("- `settings`: not granted by the installation's");
-        assert_eq!(told, !allowed, "allowed: {allowed}");
+        let request = requests.last().unwrap();
+        // Still in the opening once it is allowed, which the turn that finds
+        // it so takes back.
+        assert!(
+            crate::test_support::system_text(request)
+                .contains("- `settings`: not granted by the installation's")
+        );
+        let taken_back = request
+            .messages
+            .last()
+            .unwrap()
+            .text_content()
+            .contains("Tools your definition names that you were not given");
+        assert_eq!(taken_back, allowed);
     }
 }

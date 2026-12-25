@@ -174,6 +174,8 @@ mod tests {
             provider_attempts: Vec::new(),
             budget: Some(1000),
             budget_remaining: Some(958),
+            tool_definitions: Vec::new(),
+            opening: None,
             compaction_applied: vec![],
             loaded_skills: Vec::new(),
             declared_omissions: Vec::new(),
@@ -423,6 +425,8 @@ mod tests {
         let report = AssemblyReport {
             budget: Some(100),
             budget_remaining: Some(-50),
+            tool_definitions: Vec::new(),
+            opening: None,
             ..AssemblyReport::default()
         };
         assert_eq!(report.budget_remaining, Some(-50));

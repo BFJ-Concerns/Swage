@@ -38,6 +38,7 @@ pub mod tool_call;
 pub mod topic;
 pub mod turn;
 pub mod turn_graph;
+mod turn_opening;
 pub mod turn_queue;
 pub mod workflow;
 pub mod workspace_attachment;

@@ -704,10 +704,13 @@ async fn announce_ending_rows(
                     message,
                 }
             }
+            // A brief no person typed was shown as it was admitted, if it
+            // was, and still reads as running where no reply followed it.
             "user"
-                if message.origin == swage_storage::MessageOrigin::Platform
+                if message.origin != swage_storage::MessageOrigin::User
                     && (message.failure_message.is_some()
-                        || !message.step_failure_notices.is_empty()) =>
+                        || !message.step_failure_notices.is_empty()
+                        || (stopped && !replied)) =>
             {
                 ServerEvent::MessageAppended {
                     session_id,

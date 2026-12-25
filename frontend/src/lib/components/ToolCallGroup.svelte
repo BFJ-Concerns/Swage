@@ -13,7 +13,7 @@
   import Icon from "./Icon.svelte";
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
   import { displayedTool } from "../tool-call-outcome";
-  import { didNotRunWords, durationWords, summariseToolRun, timesWords, toolRunWords } from "../tool-call-summary";
+  import { didNotRunWords, durationWords, summariseToolRun, stoppedWords, timesWords, toolRunWords } from "../tool-call-summary";
   import { callsOf, type RunEntry } from "../message-parts";
   import ReasoningPassage from "./ReasoningPassage.svelte";
 
@@ -101,6 +101,7 @@
           {#if summary.settled === 1 && !summary.running && calls[0].summary && !calls[0].admitted_as}<span class="headline">{calls[0].summary}</span>{/if}
         </span>
       {/if}
+      {#if summary.stopped > 0}<span class="ran">{stoppedWords(summary)}</span>{/if}
       {#if summary.didNotRun.length}
         <span class="problems">
           <Icon name="alert" size={0.8} />

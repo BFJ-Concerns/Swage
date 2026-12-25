@@ -1521,3 +1521,69 @@ async fn an_admission_refusal_whose_reason_cannot_be_kept_is_not_read_as_failed(
 
     assert_never_failed_without_why(&storage, session_id).await;
 }
+
+/// A brief nobody typed, a delegated task or a schedule's, reads as running
+/// in a view that is open on it until that view is told how its turn ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_brief_is_sent_again_to_the_views_showing_it() {
+    for origin in [
+        swage_storage::MessageOrigin::Delegation,
+        swage_storage::MessageOrigin::Schedule,
+    ] {
+        let (state, session_id) = make_state_with_session(vec![]).await;
+        let thread = crate::thread_selection::resolve_thread_for_session(
+            state.storage.as_ref(),
+            session_id,
+            None,
+        )
+        .await
+        .unwrap();
+        let turn_id = crate::automated_turn::create_placeholder_turn(
+            &state,
+            session_id,
+            "gateway",
+            "Look into it",
+        )
+        .await
+        .unwrap();
+        state
+            .storage
+            .append_message_with_history(
+                swage_storage::model::AppendMessage {
+                    client_id: None,
+                    thread_id: thread.id,
+                    attachments: Vec::new(),
+                    turn_id: Some(turn_id),
+                    role: Role::User,
+                    origin,
+                    delivered: false,
+                    content: "Look into it".into(),
+                    agent_id: "gateway".into(),
+                },
+                swage_storage::MessageHistory::TranscriptOnly,
+            )
+            .await
+            .unwrap();
+        state
+            .storage
+            .update_turn_state(turn_id, TurnState::Cancelled)
+            .await
+            .unwrap();
+        let (listener, mut events) = mpsc::unbounded_channel();
+        state.listen_to_session(session_id, listener).await;
+
+        publish_recorded_ending(&state, session_id, turn_id, true).await;
+
+        let message = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                ServerEvent::MessageAppended { message, .. } => Some(message),
+                _ => None,
+            })
+            .expect("the open view learns that the turn was stopped");
+        assert_eq!(message.origin, origin);
+        assert_eq!(
+            message.turn_state,
+            Some(swage_protocol::client::conversation::TurnState::Cancelled)
+        );
+    }
+}
