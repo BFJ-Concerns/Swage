@@ -1696,6 +1696,11 @@ impl TurnApprovalScope {
         self.bypasses_permissions && !self.allowed.iter().any(|allowed| allowed.covers(asked))
     }
 
+    /// Whether something that waits for a yes can be put to the person.
+    fn asks_the_person(&self) -> bool {
+        !self.unattended && !self.bypasses_permissions
+    }
+
     fn mark_unattended(&mut self) {
         self.unattended = true;
     }
@@ -3575,8 +3580,7 @@ impl Agent {
     ) -> Result<Result<ToolOutput, swage_core::ToolError>, AgentError> {
         let (questions, mut requests) = crate::tool_questions::channel();
         let mut ctx = ctx.clone();
-        ctx.questions = (!approval_scope.unattended && !approval_scope.bypasses_permissions)
-            .then_some(questions);
+        ctx.questions = approval_scope.asks_the_person().then_some(questions);
         let stopped = {
             let dispatch = async {
                 if reviewed {
