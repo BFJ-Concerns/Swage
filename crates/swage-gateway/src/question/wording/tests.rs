@@ -47,6 +47,40 @@ async fn a_question_names_what_it_is_about_as_the_person_knows_it() {
     }
     assert!(!question.contains(&topic.id.to_string()), "{question}");
 
+    // Told nothing of what it is for, the route gives the folder for changing.
+    for (permissions, words) in [
+        (None, "to read and change"),
+        (Some(json!(["read"])), "to read?"),
+        (Some(json!([])), "to read?"),
+    ] {
+        let mut attach = json!({
+            "operation": "attach_topic_workspace",
+            "path": {"id": topic.id},
+            "body": {"path": "/srv/plants"},
+        });
+        if let Some(permissions) = permissions {
+            attach["body"]["permissions"] = permissions;
+        }
+        let question = asked(&gateway, tool("topic"), ("topic", attach)).await;
+        assert!(question.contains(words), "{question}");
+    }
+
+    let edits = |files: &[&str]| {
+        let changes: Vec<_> = files.iter().map(|path| json!({"path": path})).collect();
+        json!({ "changes": changes })
+    };
+    let one = edits(&["/srv/a.txt", "/srv/a.txt"]);
+    let question = asked(&gateway, tool("file_edit"), ("file_edit", one)).await;
+    assert!(
+        question.contains("change the file /srv/a.txt?"),
+        "{question}"
+    );
+    let two = edits(&["/srv/a.txt", "/srv/b.txt"]);
+    let question = asked(&gateway, tool("file_edit"), ("file_edit", two)).await;
+    for file in ["- /srv/a.txt", "- /srv/b.txt"] {
+        assert!(question.contains(file), "{question}");
+    }
+
     // A tool with no words of its own still names what its ids point at.
     let unknown = json!({"action": "tidy_up", "topic_id": topic.id});
     let question = asked(&gateway, tool("broom"), ("broom", unknown)).await;

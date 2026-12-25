@@ -19,6 +19,7 @@ use swage_protocol::client::question::{LocationAccess, QuestionSubject};
 use swage_protocol::client::resource::{Resource, ResourceItem, WaitsForYes};
 use swage_protocol::client::security_settings::SettingsScope;
 use swage_protocol::client::settings_labels::{self, SettingLabels};
+use swage_protocol::client::topic::default_workspace_permissions;
 use uuid::Uuid;
 
 use super::keep_change::Changed;
@@ -242,8 +243,24 @@ async fn call_words(state: &AppState, session_id: Uuid, tool: &str, arguments: &
             }
         }
         "file_edit" => {
-            if let Some(file) = arguments.pointer("/changes/0/path").and_then(Value::as_str) {
-                return format!("change the file {}", home_as_tilde(file));
+            let mut files: Vec<_> = arguments["changes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|change| change["path"].as_str())
+                .map(home_as_tilde)
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            files.retain(|file| seen.insert(file.clone()));
+            match files.as_slice() {
+                [] => {}
+                [file] => return format!("change the file {file}"),
+                files => {
+                    return format!(
+                        "change these files\n\n{}",
+                        each_on_a_line(files.iter().cloned())
+                    );
+                }
             }
         }
         "url_fetch" => {
@@ -315,9 +332,10 @@ async fn operation_words(
     };
     match operation {
         "attach_topic_workspace" => {
-            let writes = body["permissions"]
-                .as_array()
-                .is_some_and(|given| given.iter().any(|permission| permission == "write"));
+            // As the route reads them, which has its own rule for none given.
+            let permissions = serde_json::from_value::<Vec<String>>(body["permissions"].clone())
+                .unwrap_or_else(|_| default_workspace_permissions());
+            let writes = permissions.iter().any(|permission| permission == "write");
             format!(
                 "give every conversation in {} the folder {}, to {}",
                 in_topic().await,
