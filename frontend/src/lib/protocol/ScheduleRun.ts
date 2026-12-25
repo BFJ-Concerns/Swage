@@ -2,6 +2,7 @@
 import type { GateDecision } from "./GateDecision";
 import type { ScheduleRunState } from "./ScheduleRunState";
 import type { ScheduleRunTrigger } from "./ScheduleRunTrigger";
+import type { ScriptRun } from "./ScriptRun";
 import type { SkipReason } from "./SkipReason";
 
 /**
@@ -11,11 +12,12 @@ export type ScheduleRun = { id: string, schedule_id: string, trigger: ScheduleRu
 /**
  * The session the run executed in — created fresh or continued,
  * depending on the schedule's session policy. Absent when the run
- * never reached a session (gated out, or skipped for overlap).
+ * never reached a session (gated out, skipped for overlap, or settled
+ * by the schedule's script).
  */
 session_id?: string | null,
 /**
  * Whether that session has since been deleted, so that `session_id`
  * names nothing that can be opened.
  */
-session_deleted: boolean, turn_id?: string | null, gate?: GateDecision | null, output_text?: string | null, error_message?: string | null, created_at: string, started_at?: string | null, completed_at?: string | null, };
+session_deleted: boolean, turn_id?: string | null, gate?: GateDecision | null, script?: ScriptRun | null, output_text?: string | null, error_message?: string | null, created_at: string, started_at?: string | null, completed_at?: string | null, };

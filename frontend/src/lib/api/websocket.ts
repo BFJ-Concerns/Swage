@@ -35,10 +35,15 @@ import { gatewaySocketUrl } from "./gateway-socket";
 import { ApiError } from "./error";
 
 export type ServerEventHandler = (event: ServerEvent) => void;
+/**
+ * `writtenMessages` names, by the client id each was sent with, the messages
+ * that had waited for this connection and were written to it as it was
+ * admitted.
+ */
 export type StatusChangeHandler = (
   status: ConnectionStatus,
   message?: string,
-  sentPendingMessages?: boolean,
+  writtenMessages?: string[],
 ) => void;
 
 export interface WebSocketClient {
@@ -47,7 +52,11 @@ export interface WebSocketClient {
    * the same conversation goes on waiting.
    */
   connect(conversationId: string): void;
-  send(event: ClientEvent): void;
+  /**
+   * Send `event`. True where it was written to the connection now; false
+   * where it waits for one, or was reported unsent.
+   */
+  send(event: ClientEvent): boolean;
   /**
    * Give back every message still waiting for the connection, with `reason`,
    * so that none of them is sent.
@@ -188,8 +197,8 @@ export function createWebSocketClient(
 
   // ---- Helpers ----------------------------------------------------------------
 
-  function emitStatus(status: ConnectionStatus, message?: string, sentPendingMessages?: boolean): void {
-    for (const handler of statusHandlers) handler(status, message, sentPendingMessages);
+  function emitStatus(status: ConnectionStatus, message?: string, writtenMessages?: string[]): void {
+    for (const handler of statusHandlers) handler(status, message, writtenMessages);
   }
 
   // Reports a frame that was never sent. A message's report is the one the
@@ -395,7 +404,8 @@ export function createWebSocketClient(
           // the gateway has admitted.
           const frames = takeWaitingFrames();
           for (const frame of frames) socket.send(JSON.stringify(frame));
-          emitStatus("connected", undefined, frames.some((frame) => frame.type === "send_message"));
+          emitStatus("connected", undefined, frames.flatMap((frame) =>
+            frame.type === "send_message" && frame.client_id ? [frame.client_id] : []));
           if (ws !== socket) return;
           if (frames.length > 0) waitingOver();
           if (ws !== socket) return;
@@ -480,22 +490,22 @@ export function createWebSocketClient(
       attemptConnect();
     },
 
-    send(event: ClientEvent): void {
+    send(event: ClientEvent): boolean {
       // Callers should not need to track the connection themselves: an
       // admitted socket sends now, and while a connection is being made
       // the frame waits for it. Only where none is being made is the frame
       // reported unsent at once.
       if (ws !== null && ws.readyState === WebSocket.OPEN && ownershipConfirmed) {
         ws.send(JSON.stringify(event));
-        return;
+        return true;
       }
       if (conversationId === null) {
         reportUnsent(event, NOT_SENT_NOT_OPEN);
-        return;
+        return false;
       }
       if (cannotOpen !== null) {
         reportUnsent(event, `Your message was not sent. ${cannotOpen}`);
-        return;
+        return false;
       }
       waitForConnection(event);
       // The person is acting now: a dial that was waiting its turn goes at
@@ -504,6 +514,7 @@ export function createWebSocketClient(
         stopWaitingToDial();
         attemptConnect();
       }
+      return false;
     },
 
     takeBackMessages(reason: string): void {

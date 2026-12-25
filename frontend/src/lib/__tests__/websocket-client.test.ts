@@ -105,21 +105,22 @@ describe("connect", () => {
     expect(statuses).toEqual(["connected"]);
   });
 
-  it("says on connecting whether a message sent while the socket opened went with it", () => {
+  it("names on connecting each message that waited for the socket and went with it", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
-    const connected: (boolean | undefined)[] = [];
-    client.onStatusChange((status, _message, sentPendingMessages) => {
-      if (status === "connected") connected.push(sentPendingMessages);
+    const connected: (string[] | undefined)[] = [];
+    client.onStatusChange((status, _message, writtenMessages) => {
+      if (status === "connected") connected.push(writtenMessages);
     });
 
     client.connect("conv-abc");
-    client.send({ type: "send_message", content: "sent while opening" });
+    expect(client.send({ type: "send_message", content: "sent while opening", client_id: "first" })).toBe(false);
     latestWs().simulateAttached();
+    expect(client.send({ type: "send_message", content: "sent once open", client_id: "second" })).toBe(true);
     latestWs().simulateUnexpectedClose();
     vi.advanceTimersByTime(1_000);
     latestWs().simulateAttached();
 
-    expect(connected).toEqual([true, false]);
+    expect(connected).toEqual([["first"], []]);
   });
 
   it("replaces an existing connection when called again", () => {
@@ -951,7 +952,7 @@ describe("connection failure classification", () => {
 
     latestWs().simulateAttached();
     expect(sentFrames()).toEqual([{ type: "send_message", content: "First message", client_id: "opening-send" }]);
-    expect(onReconnect).toHaveBeenCalledWith("opening", true);
+    expect(onReconnect).toHaveBeenCalledWith("opening", ["opening-send"]);
 
     store.connectTo("opening");
     expect(MockWebSocket.instances).toHaveLength(3);
@@ -1127,7 +1128,7 @@ describe("connection failure classification", () => {
     latestWs().simulateAttached();
     expect(store.status).toBe("connected");
     expect(store.errorMessage).toBeNull();
-    expect(onReconnect).toHaveBeenCalledWith("conv-held", false);
+    expect(onReconnect).toHaveBeenCalledWith("conv-held", []);
   });
 
   it("waits for its page to be looked at before dialling a held conversation again", () => {

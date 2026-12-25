@@ -29,6 +29,7 @@ import {
   createStreamingStore,
   withConversationAutoCreate,
   type ConversationCreation,
+  type KeptSend,
 } from "../stores/streaming";
 import type { MessageView, ServerEvent } from "../types";
 import { drawingOf, type MessagePart } from "../message-parts";
@@ -1974,7 +1975,7 @@ describe("approval card", () => {
     }
     store.handleServerEvent(asked, "conv-1");
     store.reconcileAfterReconnect(generation, "conv-1", messages, [], true);
-    const flagged = appendOptimisticUserMessage.mock.calls.some(([message]) => Boolean(message.failure_message));
+    const flagged = store.streamFor("conv-1").waitingSends.some((send) => Boolean(send.unconfirmed));
     expect(flagged).toBe(!received);
     if (received || ("reply_action" in asked)) {
       expect(store.pendingApproval?.approval_id).toBe(asked.approval_id);
@@ -2089,7 +2090,7 @@ describe("a message sent while a turn runs", () => {
 
     store.reconcileWaitingSends("conv-1", null, idle, [], new Set([clientId]));
     expect(store.streamFor("conv-1").waitingSends).toEqual([expect.objectContaining({
-      content: "Follow-up", unconfirmed: "The gateway has no record of this message after reconnecting.",
+      content: "Follow-up", unconfirmed: "This message did not arrive: Swage has no record of it.",
     })]);
 
     store.reconcileWaitingSends("conv-1", null, [...idle, {
@@ -2127,5 +2128,228 @@ describe("a conversation deleted while work ran in it", () => {
     const kept = store.streamFor("conv-kept");
     expect(kept.isStreaming).toBe(true);
     expect(kept.streamedContent).toBe("partial");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A sent message, until the gateway answers for it
+// ---------------------------------------------------------------------------
+
+describe("a sent message, until the gateway answers for it", () => {
+  // A conversation whose connection takes a message only when `open`.
+  function conversation(open: boolean) {
+    const conv = createMockConversationStore();
+    const conversationStore = {
+      ...conv,
+      activeConversation: { ...conv.activeConversation, id: "conv-1" },
+      discardOptimisticRequest: vi.fn((clientId: string) => {
+        const rows = conv.activeConversation.messages as { client_id?: string }[];
+        rows.splice(rows.findIndex((row) => row.client_id === clientId), 1);
+      }),
+    };
+    const connection = {
+      sendMessage: vi.fn(() => open),
+      setStreamActive: vi.fn(),
+      setAwaitingAnswer: vi.fn(),
+    };
+    const kept = new Map<string, KeptSend>();
+    const store = createStreamingStore({
+      conversationStore,
+      connectionStore: connection,
+      keptSends: { put: (send) => kept.set(send.client_id, send), remove: (clientId) => kept.delete(clientId) },
+    });
+    const lastSent = () => (connection.sendMessage.mock.lastCall as unknown as unknown[])[5] as string;
+    return { store, conversationStore, connection, kept, lastSent };
+  }
+
+  it("is marked as not yet gone while it waits for its connection, and no longer once written", () => {
+    const { store, lastSent } = conversation(false);
+    store.startTurn("First message");
+    const clientId = lastSent();
+    const stream = store.streamFor("conv-1");
+    expect(stream.awaitingConnection).toEqual(new Set([clientId]));
+    expect(stream.unansweredRequest).toBe(clientId);
+
+    store.messagesWritten("conv-1", [clientId]);
+    expect(stream.awaitingConnection).toEqual(new Set());
+    // Written is not answered for: the gateway has yet to say anything.
+    expect(stream.unansweredRequest).toBe(clientId);
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: clientId }, "conv-1");
+    expect(stream.unansweredRequest).toBeNull();
+  });
+
+  it("is no longer marked as waiting once it has come back", () => {
+    const { store, lastSent } = conversation(false);
+    store.startTurn("First message");
+    store.handleServerEvent({
+      type: "message_refused", client_id: lastSent(), code: "not_connected", message: "Your message was not sent.",
+    }, "conv-1");
+    expect(store.streamFor("conv-1").awaitingConnection).toEqual(new Set());
+  });
+
+  it("holds its conversation's connection until the gateway has answered for it", () => {
+    const { store, connection, lastSent } = conversation(true);
+    store.startTurn("First request");
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: lastSent() }, "conv-1");
+    store.startTurn("Follow-up");
+    expect(connection.setAwaitingAnswer).toHaveBeenLastCalledWith("conv-1", true);
+
+    store.handleServerEvent({
+      type: "message_refused", client_id: lastSent(), code: "request_failed", message: "The chosen model is switched off.",
+    }, "conv-1");
+    expect(connection.setAwaitingAnswer).toHaveBeenLastCalledWith("conv-1", false);
+    expect(store.givenBackIn).toEqual([{ conversationId: "conv-1", threadId: null }]);
+  });
+
+  it("holds the connection for the turn a follow-up starts before letting go of it for the follow-up", () => {
+    const { store, connection, lastSent } = conversation(true);
+    store.startTurn("First request");
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: lastSent() }, "conv-1");
+    store.startTurn("Follow-up");
+    const followUp = lastSent();
+    // The first turn ends before the gateway has said anything of the follow-up.
+    store.handleServerEvent({ type: "turn_complete", turn_id: "turn-1" }, "conv-1");
+    expect(connection.setStreamActive).toHaveBeenLastCalledWith("conv-1", false);
+    expect(connection.setAwaitingAnswer).toHaveBeenLastCalledWith("conv-1", true);
+
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-2", thread_id: "root-1", client_id: followUp }, "conv-1");
+
+    expect(connection.setStreamActive).toHaveBeenLastCalledWith("conv-1", true);
+    expect(connection.setAwaitingAnswer).toHaveBeenLastCalledWith("conv-1", false);
+    // At no moment was the connection held by neither.
+    expect(connection.setStreamActive.mock.invocationCallOrder.at(-1)!)
+      .toBeLessThan(connection.setAwaitingAnswer.mock.invocationCallOrder.at(-1)!);
+  });
+
+  it("stands apart from the conversation as a message to send again where the record lacks it", () => {
+    const { store, conversationStore, lastSent } = conversation(true);
+    store.startTurn("Lost on the way");
+    const clientId = lastSent();
+    store.reconcileAfterReconnect(store.activeTurnGeneration, "conv-1", [], [], true);
+
+    const stream = store.streamFor("conv-1");
+    expect(stream.isStreaming).toBe(false);
+    expect(stream.turnError).toBeNull();
+    // No failed request is left in the conversation for it.
+    expect(conversationStore.discardOptimisticRequest).toHaveBeenCalledWith(clientId, "conv-1");
+    expect(conversationStore.appendOptimisticUserMessage).toHaveBeenCalledTimes(1);
+    expect(stream.waitingSends).toEqual([expect.objectContaining({
+      client_id: clientId, content: "Lost on the way", thread_id: null,
+      unconfirmed: "This message did not arrive: Swage has no record of it.",
+    })]);
+    expect(store.givenBackIn).toEqual([{ conversationId: "conv-1", threadId: null }]);
+
+    expect(store.clearUnconfirmedSend!(clientId)).toBe(true);
+    expect(store.givenBackIn).toEqual([]);
+  });
+
+  it("is shown again when its conversation's record is read without it", () => {
+    const { store, conversationStore, lastSent } = conversation(false);
+    store.startTurn("Sent while connecting");
+    const clientId = lastSent();
+    conversationStore.appendOptimisticUserMessage.mockClear();
+
+    // The person looked at another conversation and came back: the record
+    // read on their return knows nothing of a message that has not gone.
+    store.reconcileWaitingSends("conv-1", null, [], []);
+    expect(conversationStore.appendOptimisticUserMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ client_id: clientId, content: "Sent while connecting" }), "conv-1",
+    );
+
+    // Not on another thread, and not once the record has it.
+    conversationStore.appendOptimisticUserMessage.mockClear();
+    store.reconcileWaitingSends("conv-1", "branch-1", [], []);
+    store.reconcileWaitingSends("conv-1", null, [{
+      id: "request-1", client_id: clientId, role: "user", content: "Sent while connecting",
+      timestamp: "2026-12-25T00:00:00Z", turn_state: "pending",
+    }], []);
+    expect(conversationStore.appendOptimisticUserMessage).not.toHaveBeenCalled();
+  });
+
+  it("is kept in the browser from the send until the gateway answers for it", () => {
+    const { store, kept, lastSent } = conversation(false);
+    store.startTurn("First message");
+    const clientId = lastSent();
+    expect(kept.get(clientId)).toEqual(expect.objectContaining({
+      conversation_id: "conv-1", thread_id: null, content: "First message", state: "waiting",
+    }));
+
+    store.messagesWritten("conv-1", [clientId]);
+    expect(kept.get(clientId)?.state).toBe("written");
+
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: clientId }, "conv-1");
+    expect(kept.size).toBe(0);
+  });
+
+  it("is kept with its reason once given back, until the person has it in their draft again", () => {
+    const { store, kept, lastSent } = conversation(false);
+    store.startTurn("First message");
+    const clientId = lastSent();
+    store.handleServerEvent({
+      type: "message_refused", client_id: clientId, code: "not_connected", message: "Your message was not sent.",
+    }, "conv-1");
+    expect(kept.get(clientId)).toEqual(expect.objectContaining({ state: "returned", reason: "Your message was not sent." }));
+
+    store.takeRefusedSend!("conv-1", clientId);
+    expect(kept.size).toBe(0);
+  });
+
+  it("is taken up again when the page is opened after a reload", () => {
+    const { store, kept, connection } = conversation(true);
+    const send = { conversation_id: "conv-1", thread_id: null, timestamp: "2026-12-25T00:00:00Z" };
+    const mayHaveGone = store.takeUpKeptSends([
+      { ...send, client_id: "waited", content: "Never left the page", state: "waiting" },
+      { ...send, client_id: "written", content: "Written, and no word since", state: "written" },
+      { ...send, client_id: "returned", content: "Refused before the reload", state: "returned", reason: "The chosen model is switched off." },
+    ]);
+
+    const stream = store.streamFor("conv-1");
+    // One that had not gone was not sent behind the person's back.
+    expect(connection.sendMessage).not.toHaveBeenCalled();
+    expect(stream.refusedSends).toEqual([
+      expect.objectContaining({
+        client_id: "waited", content: "Never left the page",
+        reason: "Your message was not sent, because the page was closed or reloaded before it could be. Send it again.",
+      }),
+      expect.objectContaining({ client_id: "returned", reason: "The chosen model is switched off." }),
+    ]);
+    // One that may have gone waits for the record to say.
+    expect(stream.waitingSends).toEqual([expect.objectContaining({ client_id: "written" })]);
+    expect(mayHaveGone).toEqual(stream.waitingSends);
+    expect(kept.get("waited")).toEqual(expect.objectContaining({ state: "returned" }));
+
+    store.reconcileWaitingSends("conv-1", null, [], [], new Set(["written"]));
+    expect(stream.waitingSends).toEqual([expect.objectContaining({
+      client_id: "written", unconfirmed: "This message did not arrive: Swage has no record of it.",
+    })]);
+  });
+
+  it("is forgotten with its conversation", () => {
+    const { store, kept, lastSent } = conversation(false);
+    const send = { conversation_id: "conv-1", thread_id: null, timestamp: "2026-12-25T00:00:00Z" };
+    store.takeUpKeptSends([
+      { ...send, client_id: "written", content: "Written, and no word since", state: "written" },
+      { ...send, client_id: "returned", content: "Refused before the reload", state: "returned", reason: "The chosen model is switched off." },
+    ]);
+    kept.set("written", { ...send, client_id: "written", content: "Written, and no word since", state: "written" });
+    kept.set("returned", { ...send, client_id: "returned", content: "Refused before the reload", state: "returned" });
+    store.startTurn("Waiting for a connection");
+    expect(kept.has(lastSent())).toBe(true);
+    expect(store.givenBackIn).toEqual([{ conversationId: "conv-1", threadId: null }]);
+
+    store.forgetSends("conv-1");
+
+    const stream = store.streamFor("conv-1");
+    expect(stream.waitingSends).toEqual([]);
+    expect(stream.refusedSends).toEqual([]);
+    expect(store.givenBackIn).toEqual([]);
+    expect(kept.size).toBe(0);
+
+    // Nothing that happens to its stream afterwards is kept or offered back.
+    store.handleServerEvent({
+      type: "message_refused", client_id: lastSent(), code: "not_connected", message: "Your message was not sent.",
+    }, "conv-1");
+    expect(store.givenBackIn).toEqual([]);
+    expect(kept.size).toBe(0);
   });
 });

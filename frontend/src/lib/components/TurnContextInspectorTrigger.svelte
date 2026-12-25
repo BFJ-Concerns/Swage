@@ -52,7 +52,9 @@
       update: move,
       destroy() {
         if (originalParent && node.parentNode !== originalParent) {
-          originalParent.insertBefore(node, originalNextSibling);
+          // What it stood before may have been removed first; it then goes last.
+          const before = originalNextSibling?.parentNode === originalParent ? originalNextSibling : null;
+          originalParent.insertBefore(node, before);
         }
       },
     };

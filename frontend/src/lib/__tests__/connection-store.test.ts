@@ -28,7 +28,7 @@ import { createConnectionStore } from "../stores/connection";
 
 interface MockWsClient extends WebSocketClient {
   // Test helpers to drive callbacks registered by the store.
-  triggerStatus(s: ConnectionStatus, message?: string): void;
+  triggerStatus(s: ConnectionStatus, message?: string, writtenMessages?: string[]): void;
   triggerEvent(e: ServerEvent): void;
   triggerMissing(): void;
   // Introspection on what the store sent.
@@ -37,7 +37,7 @@ interface MockWsClient extends WebSocketClient {
 }
 
 function createMockWsClient(): MockWsClient {
-  let statusHandler: ((s: ConnectionStatus, message?: string) => void) | null = null;
+  let statusHandler: ((s: ConnectionStatus, message?: string, writtenMessages?: string[]) => void) | null = null;
   let eventHandler: ((e: ServerEvent) => void) | null = null;
   let missingHandler: (() => void) | null = null;
   const connected: string[] = [];
@@ -50,6 +50,7 @@ function createMockWsClient(): MockWsClient {
     disconnect: vi.fn(),
     send: vi.fn((event) => {
       sent.push(JSON.stringify(event));
+      return true;
     }),
     onEvent: vi.fn((handler) => {
       eventHandler = handler;
@@ -64,7 +65,7 @@ function createMockWsClient(): MockWsClient {
     }),
     takeBackMessages: vi.fn(),
 
-    triggerStatus: (s, message) => statusHandler?.(s, message),
+    triggerStatus: (s, message, writtenMessages) => statusHandler?.(s, message, writtenMessages),
     triggerEvent: (e) => eventHandler?.(e),
     triggerMissing: () => missingHandler?.(),
     sentEvents: () => [...sent],
@@ -401,7 +402,7 @@ describe("reconnect callback", () => {
     mock.triggerStatus("connected"); // reconnect succeeds
 
     expect(onReconnect).toHaveBeenCalledOnce();
-    expect(onReconnect).toHaveBeenCalledWith("conv-abc", false);
+    expect(onReconnect).toHaveBeenCalledWith("conv-abc", []);
   });
 
   it("reconciles the reconnected off-screen conversation", () => {
@@ -423,7 +424,7 @@ describe("reconnect callback", () => {
     a.triggerStatus("reconnecting");
     a.triggerStatus("connected");
 
-    expect(onReconnect).toHaveBeenCalledWith("conv-a", false);
+    expect(onReconnect).toHaveBeenCalledWith("conv-a", []);
     expect(store.status).toBe("connected");
   });
 
@@ -513,5 +514,94 @@ describe("connection explanations", () => {
     store.disconnect();
     expect(store.status).toBe("disconnected");
     expect(store.errorMessage).toBeNull();
+  });
+});
+
+describe("a conversation the person has left", () => {
+  function twoConversations() {
+    const clients = new Map<string, MockWsClient>();
+    const store = createConnectionStore({
+      wsClientFactory: () => {
+        const client = createMockWsClient();
+        vi.mocked(client.connect).mockImplementation((id: string) => { clients.set(id, client); });
+        return client;
+      },
+    });
+    store.connectTo("conv-a");
+    clients.get("conv-a")!.triggerStatus("connected");
+    return { store, clients };
+  }
+
+  it("keeps its connection while a message sent there has no word from the gateway", () => {
+    const { store, clients } = twoConversations();
+    store.setAwaitingAnswer!("conv-a", true);
+    store.connectTo("conv-b");
+    expect(clients.get("conv-a")!.disconnect).not.toHaveBeenCalled();
+
+    // The gateway's word reaches the page from the conversation left behind.
+    const heard: string[] = [];
+    store.onServerEvent((event, conversationId) => heard.push(`${conversationId}: ${event.type}`));
+    clients.get("conv-a")!.triggerEvent({
+      type: "message_refused", client_id: "send-1", code: "request_failed", message: "The chosen model is switched off.",
+    });
+    expect(heard).toEqual(["conv-a: message_refused"]);
+
+    store.setAwaitingAnswer!("conv-a", false);
+    expect(clients.get("conv-a")!.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it("lets its connection go where nothing sent there waits", () => {
+    const { store, clients } = twoConversations();
+    store.connectTo("conv-b");
+    expect(clients.get("conv-a")!.disconnect).toHaveBeenCalledOnce();
+  });
+});
+
+describe("what the connection has done so far", () => {
+  it("says whether a connection was ever made for the conversation in view", () => {
+    const mock = createMockWsClient();
+    const store = createConnectionStore({ wsClientFactory: () => mock });
+    store.connectTo("conv-abc");
+    mock.triggerStatus("reconnecting");
+    expect(store.hasConnected).toBe(false);
+
+    mock.triggerStatus("connected");
+    mock.triggerStatus("reconnecting");
+    expect(store.hasConnected).toBe(true);
+
+    store.disconnect();
+    expect(store.hasConnected).toBe(false);
+  });
+
+  it("names the messages written to a connection as it opened, before it reconciles", () => {
+    const calls: string[] = [];
+    const mock = createMockWsClient();
+    const store = createConnectionStore({
+      wsClientFactory: () => mock,
+      onMessagesWritten: (conversationId, clientIds) => calls.push(`written ${conversationId} ${clientIds.join(",")}`),
+      onReconnect: (conversationId, clientIds) => calls.push(`reconnect ${conversationId} ${clientIds.join(",")}`),
+    });
+    store.connectTo("conv-abc");
+    mock.triggerStatus("connected", undefined, ["first"]);
+    mock.triggerStatus("reconnecting");
+    mock.triggerStatus("connected", undefined, ["second"]);
+    mock.triggerStatus("reconnecting");
+    mock.triggerStatus("connected");
+
+    expect(calls).toEqual([
+      "written conv-abc first",
+      "written conv-abc second",
+      "reconnect conv-abc second",
+      "reconnect conv-abc ",
+    ]);
+  });
+
+  it("says whether a message was written at once", () => {
+    const mock = createMockWsClient();
+    const store = createConnectionStore({ wsClientFactory: () => mock });
+    store.connectTo("conv-abc");
+    expect(store.sendMessage("conv-abc", "Hello")).toBe(true);
+    vi.mocked(mock.send).mockReturnValueOnce(false);
+    expect(store.sendMessage("conv-abc", "Waits for its connection")).toBe(false);
   });
 });

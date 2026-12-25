@@ -1,16 +1,21 @@
 import { describe, expect, it } from "vitest";
 import { channelName } from "../channel-names";
 import type { ScheduleRun } from "../protocol/ScheduleRun";
+import type { ScriptRun } from "../protocol/ScriptRun";
 import {
   intervalParts,
   intervalText,
   momentWords,
+  runNowWords,
   runOutcomeWords,
   runRegister,
   runStateWords,
   runTriggerWords,
   scheduleRegister,
   scheduleStatusWords,
+  scriptRunWords,
+  scriptTrouble,
+  scriptWrote,
   whenWords,
 } from "../schedule-words";
 import { makeSchedule } from "./fixtures/schedules";
@@ -96,6 +101,53 @@ describe("schedule words", () => {
   });
 });
 
+const SCRIPT_RUN: ScriptRun = {
+  script: { command: "./check.sh", then: "wake_agent" },
+  started_at: AT,
+  ended_at: AT,
+  result: "nothing_to_do",
+  exit_code: 0,
+  output: "",
+  errors: "",
+};
+
+describe("script words", () => {
+  it.each([
+    ["nothing_to_do", "found nothing to do"],
+    ["wake_agent", "handed on to the agent"],
+    ["done", "did its job"],
+    ["failed", "failed"],
+    ["stopped", "was stopped before it finished"],
+    [null, "still running"],
+  ] as const)("says when a script last ran and that it came to %s", (result, words) => {
+    expect(scriptRunWords({ ...SCRIPT_RUN, result })).toBe(`${localMoment(AT)}, ${words}`);
+  });
+
+  it("puts what a script wrote and its errors together", () => {
+    expect(scriptWrote({ ...SCRIPT_RUN, output: "two new\n", errors: " slow \n" })).toBe("two new\nslow");
+    expect(scriptWrote(SCRIPT_RUN)).toBe("");
+  });
+
+  it("says why a script is failing until it is changed or works again", () => {
+    const script = SCRIPT_RUN.script;
+    const failed: ScriptRun = { ...SCRIPT_RUN, result: "failed", exit_code: 2, problem: "It ended with exit status 2." };
+
+    // The gateway sends an absent limit as null.
+    expect(scriptTrouble(makeSchedule({ script: { ...script, timeout_secs: null }, last_script_run: failed }))).toBe(
+      "It ended with exit status 2.",
+    );
+    for (const mended of [
+      makeSchedule({ script: { ...script, command: "./mended.sh" }, last_script_run: failed }),
+      makeSchedule({ script, last_script_run: SCRIPT_RUN }),
+      makeSchedule({ script, last_script_run: { ...failed, result: "stopped" } }),
+      makeSchedule({ script }),
+      makeSchedule({ script: null, last_script_run: failed }),
+    ]) {
+      expect(scriptTrouble(mended)).toBeNull();
+    }
+  });
+});
+
 describe("run words", () => {
   it.each([
     ["pending", "Waiting to start", "not-yet"],
@@ -154,6 +206,42 @@ describe("run words", () => {
     expect(runOutcomeWords({ ...RUN, state: "skipped", skip_reason: "overlap" })).toBe(
       "The run before it was still going.",
     );
+  });
+
+  it("explains a run whose script found nothing to do", () => {
+    expect(runOutcomeWords({ ...RUN, state: "skipped", skip_reason: "script", script: SCRIPT_RUN })).toBe(
+      "The script found nothing to do.",
+    );
+  });
+
+  it("does not speak of an agent where the script was the whole job", () => {
+    const script: ScriptRun = { ...SCRIPT_RUN, script: { command: "true", then: "deliver_output" }, result: "done" };
+
+    expect(runOutcomeWords({ ...RUN, state: "completed_empty", output_text: "", script })).toBe(
+      "The script wrote nothing, so nothing was sent.",
+    );
+  });
+
+  it("shows a run at its script as under way", () => {
+    const atItsScript = { ...RUN, script: { ...SCRIPT_RUN, ended_at: null, result: null } };
+
+    expect(runStateWords(atItsScript)).toBe("Running its script");
+    expect(runRegister(atItsScript)).toBe("in-motion");
+    expect(runStateWords({ ...RUN, script: { ...SCRIPT_RUN, result: "wake_agent" } })).toBe("Waiting to start");
+  });
+
+  it("shows a run whose script was stopped as stopped and not as trouble", () => {
+    const stopped = {
+      ...RUN,
+      state: "failed",
+      error_message: "You stopped the script before it finished.",
+      script: { ...SCRIPT_RUN, result: "stopped" },
+    } as const;
+
+    expect(runStateWords(stopped)).toBe("Stopped");
+    expect(runRegister(stopped)).toBe("not-yet");
+    expect(runOutcomeWords(stopped)).toBe("You stopped the script before it finished.");
+    expect(runNowWords(stopped)).toBe("You stopped the script before it finished.");
   });
 
   it("explains a run that finished without a reply", () => {

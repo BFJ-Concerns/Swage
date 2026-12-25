@@ -523,6 +523,7 @@ async fn a_schedule_that_ran_in_a_deleted_conversation_is_named() {
             creator: swage_storage::ScheduleCreator::User,
             delivery_routing: serde_json::json!({}),
             gate: None,
+            script: None,
             next_run_at: None,
             last_run_at: None,
         })
@@ -619,6 +620,7 @@ async fn a_schedules_run_says_that_its_conversation_was_deleted() {
             creator: swage_storage::ScheduleCreator::User,
             delivery_routing: serde_json::json!({}),
             gate: None,
+            script: None,
             next_run_at: None,
             last_run_at: None,
         })

@@ -390,6 +390,9 @@ pub struct GatewayState {
     /// Deliveries of detached delegations' results, one at a time per thread.
     pub(crate) thread_deliveries: Arc<crate::turn::ThreadDeliveries>,
     pub(crate) session_authority: Arc<crate::session_authority::SessionAuthority>,
+
+    /// The scripts schedules are running, to stop one by its schedule.
+    pub(crate) running_scripts: crate::schedule::RunningScripts,
     /// Makes each session's effort changes one at a time.
     pub(crate) effort_changes: Arc<crate::conversation_effort::EffortChanges>,
     /// Detached workflow runs addressable by run id for cancellation.
@@ -722,6 +725,7 @@ impl AppState {
             child_turn_ends: Arc::default(),
             thread_deliveries: Arc::default(),
             session_authority: Arc::default(),
+            running_scripts: Default::default(),
             effort_changes: Arc::default(),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             workflow_shutdown: CancellationToken::new(),

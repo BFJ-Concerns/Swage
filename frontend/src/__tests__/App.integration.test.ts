@@ -3526,6 +3526,25 @@ describe("App", () => {
     });
   });
 
+  it("keeps what the person was writing in a session deleted elsewhere, for the session about to start", async () => {
+    await withSignals(async (signal) => {
+      await openForReconnect(reconnectDetail({ messages: [earlierQuestion] }));
+      const written = "Half a thought, not sent";
+      flushSync(() => {
+        const textarea = document.querySelector<HTMLTextAreaElement>("textarea")!;
+        textarea.value = written;
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+
+      deleteAtGateway();
+      signal({ type: "session_updated", session_id: reconnectId });
+
+      await waitForText(DELETED_ELSEWHERE);
+      expect(sessionSection()?.querySelector("h1")?.textContent).toBe("New session");
+      await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe(written));
+    });
+  });
+
   it("shows the same after a gap in the gateway's signals", async () => {
     await withSignals(async (signal) => {
       await openWithReplyRunning();

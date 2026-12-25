@@ -685,6 +685,10 @@ fn api_routes() -> Router<AppState> {
             post(handlers::schedules::trigger_schedule),
         )
         .route(
+            "/api/schedules/{id}/script/stop",
+            post(handlers::schedules::stop_schedule_script),
+        )
+        .route(
             "/api/schedules/{id}/runs",
             get(handlers::schedules::list_schedule_runs),
         )
@@ -882,6 +886,20 @@ mod tests {
         let status_json: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
         assert_eq!(status_json["gated"], true);
         assert_eq!(status_json["admitted"], false);
+        // What a browser kept for a person is named only to one admitted.
+        assert!(status_json.get("kept_for").is_none());
+        let paired = send(
+            router.clone(),
+            "GET",
+            "/api/access",
+            vec![("x-swage-token", "the-token".to_owned())],
+            None,
+        )
+        .await;
+        let paired_body = to_bytes(paired.into_body(), usize::MAX).await.unwrap();
+        let paired_json: serde_json::Value = serde_json::from_slice(&paired_body).unwrap();
+        assert_eq!(paired_json["admitted"], true);
+        assert!(paired_json["kept_for"].is_string());
 
         // An unpaired request from beyond loopback is refused with the contract's code.
         let refused = send(router.clone(), "GET", "/api/topics", vec![], None).await;

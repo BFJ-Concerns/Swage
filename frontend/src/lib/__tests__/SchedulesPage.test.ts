@@ -11,6 +11,7 @@ import * as sessionsApi from "../api/sessions";
 import type { RecentSession } from "../protocol/RecentSession";
 import type { Schedule } from "../protocol/Schedule";
 import type { ScheduleRun } from "../protocol/ScheduleRun";
+import type { ScriptRun } from "../protocol/ScriptRun";
 import type { ServerEvent } from "../types";
 import { UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
 import { momentWords } from "../schedule-words";
@@ -37,6 +38,7 @@ vi.mock("../api/operator", () => ({
   triggerSchedule: vi.fn(),
   pauseSchedule: vi.fn(),
   resumeSchedule: vi.fn(),
+  stopScheduleScript: vi.fn(),
   fetchScheduleRuns: vi.fn(),
   updateSchedule: vi.fn(),
   deleteSchedule: vi.fn(),
@@ -719,6 +721,184 @@ describe("SchedulesPage", () => {
 
     expect(workflowApi.createSchedule).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain("Name the model that makes the check, or switch the check off.");
+  });
+
+  it("makes a schedule whose script can wake the agent or be the whole job", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [] });
+    vi.mocked(workflowApi.createSchedule).mockResolvedValue(SCHEDULE);
+    render();
+    await flushUi();
+
+    buttonContaining("New schedule").click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "Work the inbox.");
+    switchNamed("Check first").click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Model"), "cheap");
+    switchNamed("Run a script first").click();
+    await flushUi();
+    buttonContaining("Make the schedule").click();
+    await flushUi();
+    expect(workflowApi.createSchedule).not.toHaveBeenCalled();
+    expect(document.querySelector("form [role='alert']")?.textContent).toContain("Write the script, or switch it off.");
+
+    setFieldValue(fieldLabelled("Script"), "cd inbox\nls");
+    setFieldValue(fieldLabelled("Time limit in seconds"), "30");
+    buttonContaining("Make the schedule").click();
+    await flushUi();
+    expect(vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0]).toMatchObject({
+      script: { command: "cd inbox\nls", then: "wake_agent", timeout_secs: 30 },
+      gate: { model: "cheap" },
+    });
+
+    buttonContaining("New schedule").click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "Report the disk.");
+    switchNamed("Check first").click();
+    switchNamed("Run a script first").click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Script"), "df -h /");
+    buttonContaining("Send what it wrote").click();
+    await flushUi();
+    // No agent is woken, so there is nothing to check first.
+    expect(() => switchNamed("Check first")).toThrow();
+    buttonContaining("Make the schedule").click();
+    await flushUi();
+    expect(vi.mocked(workflowApi.createSchedule).mock.calls[1]?.[0]).toMatchObject({
+      script: { command: "df -h /", then: "deliver_output", timeout_secs: null },
+      gate: null,
+    });
+  });
+
+  it("says why a schedule was not saved and keeps what was written", async () => {
+    vi.mocked(workflowApi.createSchedule).mockRejectedValue(new Error("validation error: The script holds a stored secret."));
+    render();
+    await flushUi();
+
+    buttonContaining("New schedule").click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "Work the inbox.");
+    switchNamed("Run a script first").click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Script"), "login swordfish");
+    buttonContaining("Make the schedule").click();
+    await flushUi();
+
+    expect(document.querySelector("form [role='alert']")?.textContent).toBe("The script holds a stored secret.");
+    expect(fieldLabelled("Script").value).toBe("login swordfish");
+  });
+
+  it("changes a schedule's script, and drops the check when the script becomes the whole job", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+      schedules: [{ ...SCHEDULE, script: { command: "./check.sh", then: "wake_agent", timeout_secs: 20 } }],
+    });
+    render();
+    await flushUi();
+    const change = async () => {
+      buttonIn(scheduleItem(SCHEDULE.message), "Change")!.click();
+      await flushUi();
+    };
+
+    await change();
+    expect(fieldLabelled("Script").value).toBe("./check.sh");
+    expect(fieldLabelled("Time limit in seconds").value).toBe("20");
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).not.toHaveBeenCalled();
+
+    await change();
+    buttonContaining("Send what it wrote").click();
+    await flushUi();
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenLastCalledWith(SCHEDULE.id, {
+      gate: { action: "clear" },
+      script: { action: "set", command: "./check.sh", then: "deliver_output", timeout_secs: 20 },
+    });
+
+    await change();
+    switchNamed("Run a script first").click();
+    await flushUi();
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenLastCalledWith(SCHEDULE.id, { script: { action: "clear" } });
+  });
+
+  it("shows what a schedule's script is, when it last ran, what it wrote and that it failed", async () => {
+    const script = { command: "./check.sh --all", then: "wake_agent" } as const;
+    const failed: ScriptRun = {
+      script,
+      started_at: "2026-01-01T00:30:00Z",
+      ended_at: "2026-01-01T00:30:01Z",
+      result: "failed",
+      exit_code: 4,
+      output: "looking",
+      errors: "no such queue",
+      problem: "It ended with exit status 4.",
+    };
+    const scripted = { ...SCHEDULE, script, last_script_run: failed };
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [scripted] });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [{ ...RUN, state: "failed", session_id: null, output_text: null, error_message: "The schedule's script failed.", script: failed }],
+    });
+    render();
+    await flushUi();
+
+    const item = scheduleItem(SCHEDULE.message);
+    expect(fact(item, "Script last ran")).toBe(`${momentWords(failed.started_at)}, failed`);
+    expect(item.querySelector(".notice.error")?.textContent).toContain("It ended with exit status 4.");
+    const read = [...item.querySelectorAll("details")];
+    expect(read[0]?.querySelector("pre")?.textContent).toBe("./check.sh --all");
+    expect(read[1]?.open).toBe(true);
+    expect(read[1]?.querySelector("pre")?.textContent).toBe("looking\nno such queue");
+    buttonIn(item, "Show its runs")!.click();
+    await flushUi();
+    expect(item.querySelector("ol pre")?.textContent).toBe("looking\nno such queue");
+
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+      schedules: [{ ...scripted, last_script_run: { ...failed, result: "nothing_to_do", problem: null } }],
+    });
+    for (const signal of gatewaySignals) signal({ type: "schedules_changed" });
+    await flushUi();
+    expect(fact(item, "Script last ran")).toBe(`${momentWords(failed.started_at)}, found nothing to do`);
+    expect(item.querySelector(".notice.error")).toBeNull();
+  });
+
+  it("stops a running script from the schedule and from its run, and keeps the schedule", async () => {
+    const script = { command: "./long.sh", then: "deliver_output" } as const;
+    const running: ScriptRun = {
+      script, started_at: "2026-01-01T00:30:00Z", ended_at: null, result: null, exit_code: null, output: "", errors: "",
+    };
+    const stopped: ScriptRun = { ...running, ended_at: "2026-01-01T00:31:00Z", result: "stopped" };
+    const list = (last: ScriptRun, run: Partial<ScheduleRun>) => {
+      vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, script, last_script_run: last }] });
+      vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+        runs: [{ ...RUN, session_id: null, output_text: null, script: last, ...run }],
+      });
+    };
+    list(running, { state: "pending" });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Show its runs")!.click();
+    await flushUi();
+
+    const controls = () => [...item.querySelectorAll("button")].filter((button) => button.textContent?.trim() === "Stop the script");
+    expect(controls().map((button) => Boolean(button.closest("ol")))).toEqual([false, true]);
+    vi.mocked(operatorApi.stopScheduleScript).mockImplementation(async () => {
+      list(stopped, { state: "failed", error_message: "You stopped the script before it finished." });
+    });
+    controls()[1].click();
+    await flushUi();
+
+    expect(operatorApi.stopScheduleScript).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id);
+    expect(controls()).toEqual([]);
+    expect(document.querySelector("[role='status']")?.textContent).toContain("The schedule goes on as before");
+    const run = item.querySelector("ol li")!;
+    expect(run.textContent).toContain("Stopped");
+    expect(run.querySelector(".run-outcome")?.classList.contains("failed")).toBe(false);
+    expect(fact(item, "Script last ran")).toBe(`${momentWords(running.started_at)}, was stopped before it finished`);
+    expect(item.querySelector(".notice.error")).toBeNull();
   });
 
   it("leaves one-shot seconds and the gate alone when editing the instruction", async () => {
