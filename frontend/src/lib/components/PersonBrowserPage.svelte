@@ -59,6 +59,14 @@
     return queue.add(...inputs);
   }
 
+  // A page may ask something else as soon as it is answered. That is a new
+  // message, with none of the last answer in it.
+  let answers = $state(0);
+  async function answer(...inputs: BrowserPageInput[]): Promise<void> {
+    await act(...inputs);
+    if (!refused) answers += 1;
+  }
+
   $effect(() => {
     const id = pageId;
     view = null;
@@ -219,7 +227,9 @@
         <button type="button" class="btn small" onclick={() => void act({ kind: "close_popup" })}>Close the window</button>
       </p>
     {/if}
-    {#if view?.dialog}<BrowserPageMessage dialog={view.dialog} onInput={act} />{/if}
+    {#if view?.dialog}
+      {#key answers}<BrowserPageMessage dialog={view.dialog} onInput={answer} />{/key}
+    {/if}
 
     <BrowserPageScreen picture={view?.picture ?? null} title={view?.title ?? ""} onInput={act} />
     {#if view && !view.dialog}

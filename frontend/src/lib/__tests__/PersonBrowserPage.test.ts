@@ -173,6 +173,29 @@ describe("a page as controls", () => {
     button("OK").click();
     await vi.waitFor(() => expect(sent()).toEqual([{ kind: "answer_dialog", accept: true, text: null }]));
   });
+
+  it("asks a second question afresh, and keeps an answer that did not arrive", async () => {
+    const answer = () => document.querySelector<HTMLInputElement>("[aria-label='Your answer']")!;
+    const asks = (stamp: string, message: string, suggestion: string | null) =>
+      showing({ stamp, picture: null, dialog: { kind: "prompt", message, suggestion } });
+    await open(asks("s1", "Your name?", null));
+    vi.mocked(generated.useBrowserPage).mockRejectedValueOnce(new Error("offline"));
+    type(answer(), "Ada");
+    button("OK").click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("That did not reach the page."));
+    expect(answer().value).toBe("Ada");
+    // The next question is there before the first is known to be answered.
+    let taken = () => {};
+    vi.mocked(generated.useBrowserPage).mockReturnValueOnce(new Promise((resolve) => { taken = () => resolve(undefined as never); }));
+    button("OK").click();
+    give(asks("s2", "Your town?", "London"));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Your town?"));
+    taken();
+    await vi.waitFor(() => expect(answer().value).toBe("London"));
+    expect(document.activeElement?.getAttribute("role")).toBe("alertdialog");
+    button("OK").click();
+    await vi.waitFor(() => expect(sent().at(-1)).toEqual({ kind: "answer_dialog", accept: true, text: "London" }));
+  });
 });
 
 describe("a page as a picture", () => {

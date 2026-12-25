@@ -50,7 +50,7 @@
     {#if dialog.kind === "prompt"}
       <input
         class="input" type="text" aria-label="Your answer" autocomplete="off"
-        value={written ?? dialog.suggestion ?? ""}
+        value={written ?? dialog.suggestion ?? ""} readonly={answered}
         oninput={(event) => (written = event.currentTarget.value)}
       />
     {/if}
