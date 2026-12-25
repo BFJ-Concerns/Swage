@@ -321,22 +321,29 @@ mod approval_tests {
     fn asking_before_changes_skips_no_question_and_puts_no_judge_in_the_persons_place() {
         use swage_protocol::client::permission::PermissionPreset;
 
-        let scope = |ask_before_changes, attended| {
+        let scope_of = |preset, ask_before_changes, attended| {
             TurnApprovalScope::for_choice(
                 Vec::new(),
                 swage_protocol::client::permission::PermissionChoice {
-                    preset: PermissionPreset::Workspace,
+                    preset,
                     ask_before_changes,
                 },
                 true,
                 attended,
             )
         };
+        let scope = |ask, attended| scope_of(PermissionPreset::Workspace, ask, attended);
         assert!(scope(false, true).passes_review(&shell_question()));
         let attended = scope(true, true);
         assert!(!attended.passes_review(&shell_question()));
         assert!(!attended.refuses_reach, "the person is there to ask");
         assert!(scope(true, false).refuses_reach);
+
+        for preset in [PermissionPreset::Workspace, PermissionPreset::Unrestricted] {
+            assert!(scope_of(preset, true, true).asks_the_person());
+            assert!(!scope_of(preset, true, false).asks_the_person());
+            assert!(!scope_of(preset, false, true).asks_the_person());
+        }
     }
 
     #[tokio::test]
@@ -1744,6 +1751,9 @@ pub(crate) struct TurnApprovalScope {
     /// Nobody attends, and only the person answers in this session: reach
     /// nobody has answered for is refused, with no judge in their place.
     refuses_reach: bool,
+    /// The session asks before changes and somebody attends: they are asked,
+    /// however freely the session runs otherwise.
+    asks_before_changes: bool,
     unattended: bool,
     allowed: Vec<QuestionSubject>,
 }
@@ -1789,6 +1799,7 @@ impl TurnApprovalScope {
             | PermissionPreset::TakesWhatItNeeds
             | PermissionPreset::UnrestrictedButAsks => {}
         }
+        scope.asks_before_changes = attended && choice.ask_before_changes;
         if !attended && !scope.bypasses_permissions {
             scope.mark_unattended();
             if choice.ask_before_changes {
@@ -1806,7 +1817,7 @@ impl TurnApprovalScope {
 
     /// Whether something that waits for a yes can be put to the person.
     fn asks_the_person(&self) -> bool {
-        !self.unattended && !self.bypasses_permissions
+        self.asks_before_changes || (!self.unattended && !self.bypasses_permissions)
     }
 
     fn mark_unattended(&mut self) {

@@ -324,6 +324,47 @@ async fn an_unrestricted_session_is_asked_nothing() {
     assert_eq!(ran.decided().await, [had("unconfined".into())]);
 }
 
+/// One that asks before changes asks for a folder to write in though it has no
+/// other limit.
+#[tokio::test]
+async fn an_unrestricted_session_that_asks_before_changes_asks_for_a_folder() {
+    let choice = PermissionChoice {
+        preset: PermissionPreset::Unrestricted,
+        ask_before_changes: true,
+    };
+    let (_folder, notes) = notes();
+    let ran = Scripted {
+        dispatcher: dispatcher_for(
+            own_action_tools(),
+            permissions(&["*"], &[]),
+            choice,
+            TurnAttendance::Attended,
+        ),
+        config: AgentConfig {
+            permission_preset: choice.preset,
+            ask_before_changes: choice.ask_before_changes,
+            ..workspace_config()
+        },
+        answers: vec![(Approved, Once)],
+        ..Scripted::new(json!({"steps": [
+            opening(),
+            turn_sending(wants("more", &to_write(&notes))),
+            given("more", to_write(&notes), successful_turn_notifications()),
+        ]}))
+    }
+    .run()
+    .await;
+    ran.done();
+    let folder = format!("folder:{notes}");
+    assert_eq!(
+        ran.decided().await,
+        [
+            (folder.clone(), "asked".to_owned(), Value::Null),
+            (folder, "allowed".to_owned(), json!("once")),
+        ]
+    );
+}
+
 /// The network is not a folder's to bring: for the turn it is held back, and
 /// the folder named with it is given. For one command it waits for the yes
 /// that running outside the limits does.
