@@ -2,7 +2,7 @@
 //! the sidebar and the topic's settings page do it.
 
 use serde_json::{Value, json};
-use swage_core::{PermissionDeniedReason, ToolError};
+use swage_core::ToolError;
 use swage_protocol::client::permission::PermissionPreset;
 use swage_tool::{
     permission::{PermissionCheckResult, PermissionConfig},
@@ -10,7 +10,8 @@ use swage_tool::{
 };
 
 use super::super::tests::{
-    context, resource_tool, sqlite_state_with_session, told_to_read_settings_again,
+    asked_about_and_refused_when_read_only, context, resource_tool, sqlite_state_with_session,
+    told_to_read_settings_again,
 };
 
 #[test]
@@ -19,7 +20,7 @@ fn an_operation_that_goes_past_the_sandbox_admits() {
     let cases = [
         (json!({"operation": "list_topics"}), CallEffect::Observe),
         (json!({"operation": "create_topic"}), CallEffect::Act),
-        (json!({"operation": "list_directories"}), CallEffect::Act),
+        (json!({"operation": "list_directories"}), CallEffect::Admit),
         (
             json!({"operation": "list_directories", "explain": true}),
             CallEffect::Observe,
@@ -47,47 +48,8 @@ fn an_operation_that_goes_past_the_sandbox_admits() {
 }
 
 #[test]
-fn listing_folders_is_refused_in_a_read_only_session() {
-    let tool = resource_tool("topic");
-    let grants = PermissionConfig {
-        allow: vec!["topic".into()],
-        ..PermissionConfig::default()
-    };
-    let check = |preset, call: Value| {
-        SessionPolicy {
-            preset,
-            sandbox_enabled: true,
-            skip_questions: false,
-            allow_unanswered_unattended: false,
-        }
-        .check_call(
-            &grants,
-            tool.as_ref(),
-            &call,
-            TurnAttendance::Attended,
-            true,
-            |_| false,
-        )
-    };
-    let listing = json!({"operation": "list_directories"});
-    assert!(matches!(
-        check(PermissionPreset::Workspace, listing.clone()),
-        Ok(PermissionCheckResult::Allowed)
-    ));
-    assert!(matches!(
-        check(PermissionPreset::ReadOnly, listing),
-        Err(ToolError::PermissionDenied {
-            reason: PermissionDeniedReason::ReadOnlySession,
-            ..
-        })
-    ));
-    assert!(matches!(
-        check(
-            PermissionPreset::ReadOnly,
-            json!({"operation": "list_directories", "explain": true}),
-        ),
-        Ok(PermissionCheckResult::Allowed)
-    ));
+fn listing_folders_is_asked_about_and_refused_in_a_read_only_session() {
+    asked_about_and_refused_when_read_only("topic", "list_directories");
 }
 
 #[tokio::test(flavor = "multi_thread")]

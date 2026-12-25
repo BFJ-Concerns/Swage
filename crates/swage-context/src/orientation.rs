@@ -405,7 +405,7 @@ const MISSING_WORKING_DIRECTORY_RELINK: &str = "\
 You can also put this right with the `topic` tool: `list_directories` lists \
 the folders inside any one folder on this machine, for finding where it \
 went, and `relink_topic_workspace` points the topic at the place it is in \
-now. A relink waits for the operator's yes, except in a session that runs \
+now. Each waits for the operator's yes, except in a session that runs \
 unrestricted, where nobody is asked. A relinked folder keeps \
 the trust and access it had at the old path, and the listing shows no files, \
 so relink when the name, or what you have been told, settles that it is the \

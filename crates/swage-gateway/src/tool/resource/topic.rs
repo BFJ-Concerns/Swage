@@ -41,7 +41,8 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         be opened is refused with the reason. With `nearest` true in `query`, the nearest \
         folder above it that can be opened is listed instead and the answer's `path` says \
         which one that is, so a search for a missing folder can start from the path it had. \
-        The listing reads the gateway's machine outside this session's own folders.\n\n\
+        The listing reads the gateway's machine outside this session's own folders, so the \
+        person may be asked to approve a call, and a read-only session refuses it.\n\n\
         A folder attached to a topic is one its sessions may read, and change where its \
         permissions include `write`; a trusted folder's instruction files are also read into \
         every session's context. Attaching, trusting or relinking a folder therefore widens \
@@ -111,6 +112,7 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         "set_default_agent",
     ],
     admits: &[
+        "list_directories",
         "set_default_agent",
         "attach_topic_workspace",
         "update_topic_workspace_trust",
