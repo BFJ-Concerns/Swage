@@ -192,6 +192,7 @@ impl PersonPage {
             closed: CancellationToken::new(),
         });
         person.gate().with_person = true;
+        person.slot.free_with_browser(person.closed.clone());
         // A page that takes no commands is told as such by the first view.
         if let Err(error) = person.take_up(&person.page).await {
             debug!(%error, "a page could not be set up for the person");

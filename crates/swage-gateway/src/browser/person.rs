@@ -24,11 +24,12 @@ use swage_core::ToolError;
 use swage_core::secret_masking::mask_record_text;
 use swage_protocol::client::browser_page::BrowserPageSummary;
 use swage_storage::{NewAuditEvent, Storage};
+use tokio::sync::watch;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-pub(crate) use page::PersonPage;
-use page::{ClosedPage, web_address};
+use page::web_address;
+pub(crate) use page::{ClosedPage, PersonPage};
 
 use super::session_pages::PageUse;
 use super::{
@@ -222,7 +223,7 @@ impl BrowserHost {
 
     /// Close the pages the person left open and has not looked at for
     /// [`KEPT_UNSEEN`]. None goes back to an agent: nobody said it was done.
-    pub(super) async fn close_unseen_pages(&self, now: Instant) -> Vec<ClosedPage> {
+    pub(crate) async fn close_unseen_pages(&self, now: Instant) -> Vec<ClosedPage> {
         let left: Vec<Uuid> = {
             let mut pages = self.with_person.lock().await;
             pages.retain(|_, page| !page.browser_closed());
@@ -255,6 +256,8 @@ pub(crate) enum Taken {
 pub(crate) struct AskedPage {
     /// The origin of the page.
     pub(crate) site: String,
+    /// Whether the person has it now.
+    pub(crate) with_person: watch::Receiver<bool>,
     _open: PageUse,
 }
 
@@ -289,7 +292,11 @@ impl BrowserTurn {
             })
             .await
             .map_err(ToolError::before_execution)?;
-        Ok(AskedPage { site, _open: page })
+        Ok(AskedPage {
+            site,
+            with_person: page.with_person(),
+            _open: page,
+        })
     }
 }
 

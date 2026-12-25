@@ -57,8 +57,7 @@ pub(super) const NOT_DONE: &str = "The person was asked and the step was not tak
 
 /// The question's time ran out.
 pub(super) const UNANSWERED: &str = "The person was asked, and the time for an answer ran out before they said the step was \
-     done. The page is as you left it, unless they have it open, in which case the next \
-     browser call says so. Carry on without the step, or say what is left undone without it.";
+     done. The page is as you left it. Carry on without the step, or say what is left undone without it.";
 
 /// Any browser call, this tool's included, while the person has the page:
 /// because an agent asked, or because they took it unasked.

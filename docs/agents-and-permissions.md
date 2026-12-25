@@ -1321,7 +1321,8 @@ turn: it stays open across a restart unless its timer ran out meanwhile.
 
 Each kind of question can have a timer of its own, in a table named for the
 kind — `tool_call` (which also times questions about loading a skill, running
-its scripts, or typing a secret into a website), `location`, `site`,
+its scripts, or typing a secret into a website), `location`, `site` (which
+also times being asked to use a page yourself, and stops while you have it),
 `unsandboxed` or `unrestricted` (the confirmation of a switch to the
 unrestricted preset). A field the table leaves out is taken from `[hitl]`:
 

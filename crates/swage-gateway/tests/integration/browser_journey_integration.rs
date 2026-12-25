@@ -36,6 +36,7 @@ use tower::ServiceExt;
 
 use crate::support::{ProcessEnvGuard, start_live_server};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 static BROWSER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -2586,47 +2587,8 @@ async fn a_person_signs_in_for_an_agent_and_the_site_stays_signed_in() {
     let (router, addr, host) =
         start_browser_tool_server(temp.path(), provider, browser.clone(), Arc::clone(&storage))
             .await;
-    let (_, body) = http(&router, "POST", "/api/conversations").await;
-    let conversation = body["id"].as_str().expect("conversation id").to_owned();
-    let (mut ws_write, mut ws_read) = connect_ws(addr, &conversation).await;
-    ws_send(
-        &mut ws_write,
-        json!({"type": "subscribe", "channels": ["tools"]}),
-    )
-    .await;
-    ws_send(
-        &mut ws_write,
-        json!({"type": "send_message", "content": "Read my account"}),
-    )
-    .await;
-    for (round, call_id, name, arguments) in [
-        (
-            navigate,
-            "open-account",
-            "browser_navigate",
-            json!({"url": site.url("/account")}),
-        ),
-        (
-            hand_over,
-            "ask-person",
-            "browser_hand_over",
-            json!({"reason": "The site asks you to sign in."}),
-        ),
-    ] {
-        for chunk in [
-            StreamChunk::ToolUse {
-                call_id: call_id.into(),
-                name: name.into(),
-                arguments,
-            },
-            StreamChunk::Done {
-                finish_reason: Some(FinishReason::ToolUse),
-            },
-        ] {
-            round.send(chunk).await.expect("send the agent's call");
-        }
-    }
-
+    let (conversation, kept_up, mut ws_read) =
+        agent_asks_for_a_sign_in(&router, addr, &site, navigate, hand_over).await;
     let question = ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
     assert_eq!(
         question["subject"],
@@ -2752,12 +2714,16 @@ async fn a_person_signs_in_for_an_agent_and_the_site_stays_signed_in() {
         .await
         .expect("the agent has the page again");
 
-    finish
-        .send(StreamChunk::Done {
+    for chunk in [
+        StreamChunk::Delta {
+            content: "Your account is in order.".into(),
+        },
+        StreamChunk::Done {
             finish_reason: Some(FinishReason::Stop),
-        })
-        .await
-        .expect("finish the turn");
+        },
+    ] {
+        finish.send(chunk).await.expect("finish the turn");
+    }
     let completed = ws_recv_until(&mut ws_read, |event| event["type"] == "turn_complete").await;
     let turn_id = uuid::Uuid::parse_str(completed["turn_id"].as_str().unwrap()).unwrap();
     for call in storage.list_tool_calls_by_turn(turn_id).await.unwrap() {
@@ -2781,7 +2747,7 @@ async fn a_person_signs_in_for_an_agent_and_the_site_stays_signed_in() {
         of_page("browser_page_returned").metadata["handed_back"],
         true
     );
-    drop(ws_write);
+    drop(kept_up);
     host.shutdown().await;
 
     // Another gateway over the same root, with a browser of its own.
@@ -2802,6 +2768,140 @@ async fn a_person_signs_in_for_an_agent_and_the_site_stays_signed_in() {
         later.output
     );
     host.shutdown().await;
+}
+
+/// Send a message whose agent opens the site's account page and asks the
+/// person to sign in there.
+async fn agent_asks_for_a_sign_in(
+    router: &Router,
+    addr: SocketAddr,
+    site: &SignInSite,
+    navigate: tokio::sync::mpsc::Sender<StreamChunk>,
+    hand_over: tokio::sync::mpsc::Sender<StreamChunk>,
+) -> (String, AbortOnDropHandle<()>, WsStream) {
+    let (_, body) = http(router, "POST", "/api/conversations").await;
+    let conversation = body["id"].as_str().expect("conversation id").to_owned();
+    let (mut ws_write, ws_read) = connect_ws(addr, &conversation).await;
+    ws_send(
+        &mut ws_write,
+        json!({"type": "subscribe", "channels": ["tools"]}),
+    )
+    .await;
+    ws_send(
+        &mut ws_write,
+        json!({"type": "send_message", "content": "Read my account"}),
+    )
+    .await;
+    for (round, call_id, name, arguments) in [
+        (
+            navigate,
+            "open-account",
+            "browser_navigate",
+            json!({"url": site.url("/account")}),
+        ),
+        (
+            hand_over,
+            "ask-person",
+            "browser_hand_over",
+            json!({"reason": "The site asks you to sign in."}),
+        ),
+    ] {
+        for chunk in [
+            StreamChunk::ToolUse {
+                call_id: call_id.into(),
+                name: name.into(),
+                arguments,
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ] {
+            round.send(chunk).await.expect("send the agent's call");
+        }
+    }
+    // A view that answers none of the gateway's heartbeats is let go.
+    let kept_up = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            ws_send(&mut ws_write, json!({"type": "heartbeat"})).await;
+        }
+    });
+    (conversation, AbortOnDropHandle::new(kept_up), ws_read)
+}
+
+/// The time set for an answer stands still while the person has the page, and
+/// an agent whose page they leave lying is told that the step was not taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_waits_for_a_person_who_is_part_way_through_what_it_asks() {
+    const TIME_TO_ANSWER: std::time::Duration = std::time::Duration::from_secs(4);
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let site = SignInSite::spawn().await;
+    for finished in [true, false] {
+        let temp = TempDir::new().expect("tempdir");
+        let mut config = swage_config::ResolvedConfig::default();
+        config.runtime.tools.browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+        config.runtime.hitl.timeout = Some(TIME_TO_ANSWER.as_secs());
+        let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
+        let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
+        let (_finish, finish_round) = tokio::sync::mpsc::channel(4);
+        let state = browser_tool_state(
+            temp.path(),
+            ChannelProvider::new(
+                "browser-channel-model",
+                vec![navigate_round, hand_over_round, finish_round],
+            ),
+            config,
+            Arc::new(SqliteStorage::in_memory().expect("storage")),
+        );
+        let (router, addr, host) = serve_browser_tools(state.clone()).await;
+        let (conversation, _kept_up, mut ws_read) =
+            agent_asks_for_a_sign_in(&router, addr, &site, navigate, hand_over).await;
+        ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
+        let (status, page) = send_json(
+            &router,
+            "/api/browser-pages",
+            json!({"session_id": conversation}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let page = page["id"].as_str().expect("page id").to_owned();
+
+        tokio::time::sleep(TIME_TO_ANSWER * 2).await;
+        let (_, waiting) = http(&router, "GET", "/api/approvals").await;
+        assert!(waiting.to_string().contains("sign_in"), "{waiting}");
+        if finished {
+            let (status, body) = send_json(
+                &router,
+                &format!("/api/browser-pages/{page}/close"),
+                json!({"finished": true}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        } else {
+            let half_an_hour = std::time::Duration::from_secs(30 * 60);
+            swage_gateway::handlers::browser_pages::close_unseen_pages(
+                &state,
+                std::time::Instant::now() + half_an_hour,
+            )
+            .await;
+        }
+        let answered = ws_recv_until(&mut ws_read, |event| {
+            event["type"] == "tool_end" && event["call_id"] == "ask-person"
+        })
+        .await;
+        if finished {
+            assert_eq!(answered["status"], "success", "{answered}");
+        } else {
+            assert!(
+                answered.to_string().contains("the step was not taken"),
+                "{answered}"
+            );
+        }
+        host.shutdown().await;
+    }
 }
 
 /// A page drawn again and again for a phone that looks on lays itself out in
@@ -4010,6 +4110,16 @@ async fn start_browser_tool_server(
 ) -> (Router, SocketAddr, Arc<BrowserHost>) {
     let mut config = swage_config::ResolvedConfig::default();
     config.runtime.tools.browser = browser;
+    let state = browser_tool_state(root, provider, config, storage);
+    serve_browser_tools(state).await
+}
+
+fn browser_tool_state(
+    root: &std::path::Path,
+    provider: impl LlmProvider + 'static,
+    mut config: swage_config::ResolvedConfig,
+    storage: Arc<SqliteStorage>,
+) -> AppState {
     let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(
         swage_gateway::tool::browser::browser_tools(None),
     );
@@ -4018,7 +4128,7 @@ async fn start_browser_tool_server(
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "browser_act".to_string(),
         )];
-    let state = AppState::new_with_config_root(
+    AppState::new_with_config_root(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         Arc::new(provider),
@@ -4026,7 +4136,10 @@ async fn start_browser_tool_server(
         dispatcher,
         None,
         root.to_path_buf(),
-    );
+    )
+}
+
+async fn serve_browser_tools(state: AppState) -> (Router, SocketAddr, Arc<BrowserHost>) {
     let browser = state
         .browser_host_for_tests()
         .await

@@ -1617,8 +1617,10 @@ took a page and handed it back, with the website's address and nothing else
 of the page. Handing a page back also lets that session's agent read the
 website it is on.
 
-A page you leave open closes after thirty minutes without your looking at it,
-and its agent is not given it.
+A page you leave open closes after thirty minutes without your looking at it.
+Its agent is not given it, and is told that the step was not taken. If you
+have set a time limit on questions, it does not run while you have the page
+open.
 
 The browser runs on the gateway's machine, so a passkey kept on your phone or
 computer cannot be used there; choose another way to sign in. Nor can you

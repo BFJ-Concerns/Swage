@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use swage_tool::question::{AskQuestion, QuestionError, ToolQuestion};
+use swage_tool::question::{AskQuestion, QuestionClock, QuestionError, ToolQuestion};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -81,7 +81,7 @@ impl Agent {
                 None,
                 question.prompt,
                 question.context,
-                timer,
+                QuestionClock::new(timer, question.under_way),
                 event_tx,
                 cancel_token,
                 scope,

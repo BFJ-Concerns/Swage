@@ -219,6 +219,7 @@ async fn reach_site(
                 context: None,
                 timeout_secs: None,
                 timeout_policy: None,
+                under_way: None,
             },
         ))),
         Reach::Refuse(reason) => Err(ToolError::ExecutionFailed {
@@ -608,6 +609,7 @@ impl Tool for BrowserHandOverTool {
             context: None,
             timeout_secs: None,
             timeout_policy: None,
+            under_way: Some(page.with_person.clone()),
         };
         person.ask(question).await.map_err(|error| {
             refused(match error {

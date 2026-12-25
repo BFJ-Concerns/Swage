@@ -1842,6 +1842,14 @@ pub trait ApprovalStore: Send + Sync {
         reason: Option<&str>,
     ) -> Result<bool, StorageError>;
 
+    /// Move when a pending question's time runs out: `None` while its clock
+    /// stands still. A question already decided keeps the one it had.
+    async fn set_approval_deadline(
+        &self,
+        id: Uuid,
+        timeout_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<(), StorageError>;
+
     /// Record each question `turn_id` asked that is still pending as expired
     /// for `reason`. A question already answered or expired keeps its
     /// decision and reason. Returns how many questions were recorded.
@@ -4273,6 +4281,13 @@ mod tests {
             _: ApprovalState,
             _: Option<&str>,
         ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn set_approval_deadline(
+            &self,
+            _: Uuid,
+            _: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn record_turn_questions_stopped(

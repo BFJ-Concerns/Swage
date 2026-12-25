@@ -2868,7 +2868,10 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   Handing a page back adds its host to the session's decided sites.
 - Closing with `finished` hands a session's page back and allows the waiting
   `sign_in` question. Closing without it closes the page and refuses the
-  question. A page not viewed for 30 minutes is closed.
+  question. A page not viewed for 30 minutes is closed without finishing.
+- The timer of a `sign_in` question stands still while the person has the
+  page (`ToolQuestion::under_way`, `QuestionClock`), and its stored
+  `timeout_at` is null meanwhile. It runs on if the browser stops.
 - What was typed is held in memory only, as runs of four characters or more,
   and joins `SiteGate::typed_secrets` when the page is handed back; fields
   left filled are masked by element. The debug output of these requests names

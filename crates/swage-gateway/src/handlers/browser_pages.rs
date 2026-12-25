@@ -5,6 +5,8 @@
 //! nowhere: no answer is kept by a cache, and an input goes in a request's
 //! body, never in an address.
 
+use std::time::Instant;
+
 use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -18,7 +20,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::browser::BrowserHost;
-use crate::browser::person::{PersonPageError, Taken, record_closed, record_taken};
+use crate::browser::person::{ClosedPage, PersonPageError, Taken, record_closed, record_taken};
 use crate::error::{ApiError, Json, Path};
 use crate::stand_in::to_its_end;
 use crate::state::AppState;
@@ -131,14 +133,30 @@ pub async fn close_browser_page(
             .await?
             .close_person_page(id, request.finished)
             .await?;
-        record_closed(state.storage.as_ref(), &closed).await;
-        // The page is back where the agent finds it before the agent goes on.
-        if let Some(session_id) = closed.session_id {
-            answer_the_agent(&state, session_id, request.finished).await;
-        }
+        settle_closed(&state, &closed).await;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
+}
+
+/// Close the pages the person left open and has not looked at for a while.
+/// An agent waiting for one hears that the step was not taken.
+pub async fn close_unseen_pages(state: &AppState, now: Instant) {
+    let Some(browser) = state.browser_runtime.host().await else {
+        return;
+    };
+    for closed in browser.close_unseen_pages(now).await {
+        settle_closed(state, &closed).await;
+    }
+}
+
+/// Record a closed page and tell the agent that waits for it. The page is
+/// back where the agent finds it before the agent goes on.
+async fn settle_closed(state: &AppState, closed: &ClosedPage) {
+    record_closed(state.storage.as_ref(), closed).await;
+    if let Some(session_id) = closed.session_id {
+        answer_the_agent(state, session_id, closed.finished).await;
+    }
 }
 
 /// Answer the question in which `session_id`'s agent asked the person to use

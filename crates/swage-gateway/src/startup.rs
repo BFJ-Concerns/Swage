@@ -725,15 +725,20 @@ async fn run_admitted(
         )
     };
     let browser_idle_handle = {
-        let browser_runtime = Arc::clone(&state.browser_runtime);
+        let state = state.clone();
         crate::background_loop::spawn_periodic_loop(
             std::time::Duration::from_secs(30),
             background_shutdown.clone(),
             "browser idle sweep failed",
             move || {
-                let browser_runtime = Arc::clone(&browser_runtime);
+                let state = state.clone();
                 async move {
-                    browser_runtime.sweep_idle().await;
+                    crate::handlers::browser_pages::close_unseen_pages(
+                        &state,
+                        std::time::Instant::now(),
+                    )
+                    .await;
+                    state.browser_runtime.sweep_idle().await;
                     Ok(())
                 }
             },

@@ -123,9 +123,6 @@ impl BrowserRuntime {
 
     pub async fn sweep_idle(&self) {
         if let Some(host) = self.current.lock().await.clone() {
-            for page in host.close_unseen_pages(std::time::Instant::now()).await {
-                super::person::record_closed(self.storage.as_ref(), &page).await;
-            }
             host.sweep_idle().await;
         }
     }

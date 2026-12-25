@@ -5008,22 +5008,21 @@ impl Agent {
         hook_name: Option<String>,
         prompt: String,
         context: Option<serde_json::Value>,
-        timer: Option<swage_core::QuestionTimer>,
+        clock: impl Into<swage_tool::question::QuestionClock>,
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
     ) -> Result<crate::approval::ApprovalGateOutcome, AgentError> {
         use crate::approval::ApprovalGateOutcome;
         use swage_storage::model::{ApprovalState, NewApprovalRequest};
+        use swage_tool::question::ClockChange;
 
         // A question with no timer waits until it is answered or the turn
         // is stopped. A timer too long to end on a date is no timer.
-        let deadline = timer.as_ref().and_then(|timer| {
-            chrono::Utc::now().checked_add_signed(chrono::Duration::from_std(timer.after).ok()?)
-        });
-        let timer = timer.filter(|_| deadline.is_some());
-        let timeout_at = deadline;
-        let timeout_policy = timer
+        let mut clock = clock.into();
+        let timeout_at = clock.deadline();
+        let timeout_policy = clock
+            .timer
             .as_ref()
             .map(|timer| timer.policy.clone())
             .unwrap_or_default();
@@ -5102,7 +5101,7 @@ impl Agent {
             timeout_policy: timeout_policy.clone(),
         });
 
-        // 5. Race the oneshot receiver against the timeout and cancellation.
+        // 5. Race the oneshot receiver against the clock and cancellation.
         // Three outcomes: human decision arrives, timeout fires, or the turn
         // is cooperatively cancelled (e.g. inter-agent Cancel message).
         enum GateResult {
@@ -5111,22 +5110,27 @@ impl Agent {
             Cancelled,
         }
 
-        let gate_result = tokio::select! {
-            biased;
-            _ = cancel_token.cancelled() => GateResult::Cancelled,
-            result = &mut rx => {
-                match result {
+        let gate_result = loop {
+            tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => break GateResult::Cancelled,
+                result = &mut rx => break match result {
                     Ok(d) => GateResult::Decision(d),
                     // Sender dropped — treat as timeout (request abandoned).
                     Err(_) => GateResult::Timeout,
-                }
+                },
+                change = clock.change() => if change == ClockChange::RanOut {
+                    break GateResult::Timeout;
+                },
             }
-            _ = async {
-                match &timer {
-                    Some(timer) => tokio::time::sleep(timer.after).await,
-                    None => std::future::pending().await,
-                }
-            } => GateResult::Timeout,
+            // An answer is weighed against the stored deadline too.
+            if let Err(error) = self
+                .storage
+                .set_approval_deadline(approval.id, clock.deadline())
+                .await
+            {
+                tracing::warn!(approval_id = %approval.id, %error, "could not move a question's deadline");
+            }
         };
 
         // Expiry competes with the durable decision, not merely delivery on
