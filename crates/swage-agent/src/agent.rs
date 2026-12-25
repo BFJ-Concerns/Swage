@@ -5187,18 +5187,16 @@ impl Agent {
             } => GateResult::Timeout,
         };
 
-        // A wait whose sender was dropped may have been let go with its
-        // question still open: the question is the session's now, and the
-        // turn goes on without the answer.
-        if matches!(gate_result, GateResult::LetGo) {
-            let left_open = self
+        // A question left to the session is no longer the turn's, answered
+        // since or not: whatever is said to it is given to the session, and
+        // the turn goes on without the answer.
+        if matches!(gate_result, GateResult::Timeout | GateResult::LetGo) {
+            let left_to_the_session = self
                 .storage
                 .get_approval(approval.id)
                 .await?
-                .is_some_and(|record| {
-                    record.state == ApprovalState::Pending && record.owner.turn_id().is_none()
-                });
-            if left_open {
+                .is_some_and(|record| record.owner.turn_id().is_none());
+            if left_to_the_session {
                 self.storage
                     .update_turn_state(execution.turn_id, TurnState::Processing)
                     .await?;
@@ -5209,7 +5207,9 @@ impl Agent {
         }
         // Expiry competes with the durable decision, not merely delivery on
         // the channel. A client may commit its answer before its sender is
-        // polled again; that committed answer owns the gate.
+        // polled again; that committed answer owns the gate. A dropped sender
+        // has nothing more to deliver, and its receiver cannot be read twice.
+        let delivers = !matches!(gate_result, GateResult::LetGo);
         let gate_result = if matches!(gate_result, GateResult::Timeout | GateResult::LetGo)
             && !self
                 .storage
@@ -5227,15 +5227,25 @@ impl Agent {
                         ApprovalState::Approved | ApprovalState::Rejected
                     ) =>
                 {
+                    let recorded = crate::approval::ApprovalDecision {
+                        decision: if record.state == ApprovalState::Approved {
+                            crate::approval::ApprovalDecisionValue::Approved
+                        } else {
+                            crate::approval::ApprovalDecisionValue::Rejected
+                        },
+                        // A lost delivery cannot establish a retained grant.
+                        scope: crate::approval::AnswerScope::Once,
+                        reason: record.decision_reason,
+                    };
                     tokio::select! {
                         biased;
                         _ = cancel_token.cancelled() => GateResult::Cancelled,
-                        decision = &mut rx => GateResult::Decision(decision.unwrap_or(crate::approval::ApprovalDecision {
-                            decision: if record.state == ApprovalState::Approved { crate::approval::ApprovalDecisionValue::Approved } else { crate::approval::ApprovalDecisionValue::Rejected },
-                            // A lost delivery cannot establish a retained grant.
-                            scope: crate::approval::AnswerScope::Once,
-                            reason: record.decision_reason,
-                        })),
+                        decision = &mut rx, if delivers => {
+                            GateResult::Decision(decision.unwrap_or(recorded))
+                        }
+                        () = std::future::ready(()), if !delivers => {
+                            GateResult::Decision(recorded)
+                        }
                     }
                 }
                 _ => GateResult::Timeout,
