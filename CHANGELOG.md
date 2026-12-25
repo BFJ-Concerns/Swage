@@ -4,6 +4,327 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+## 0.2.0
+
+### Before upgrading
+
+- **Check plugins that an agent gave a stored secret.** The upgrade takes
+  back every grant an agent made of a secret that is yours. A secret an
+  agent stored counts as yours if you have rotated it, if it came from a
+  recovery import, or if the conversation it was stored in has been
+  deleted. Grants you made stay. If a plugin still needs a secret, grant
+  it again on the Plugins page. Activity records each one taken back as
+  `secret_revoked`, with the source `upgrade`.
+
+- **Accept the new place of a folder you moved and left a link to.** An
+  attached folder whose path is now a link gives agents no access until
+  you do. Open the topic's settings, choose **Folders** and click **Use
+  this path**. Accept folders attached inside a moved one in the same way.
+
+- **Shipped workflows no longer choose models by name.** If you gave a
+  model an alias such as `openai:gpt-6.1-sol` or
+  `anthropic:claude-opus-5-5` so that a shipped workflow would start, that
+  alias no longer has any effect on them. They run on the model of the
+  conversation that starts them, or on the topic's default model where
+  none does. To choose others, name them in the run's arguments, usually
+  under `models`. `teardown-audit` no longer reads `auditFamily`, and
+  `judgement-wave` uses `driverFamily` only to report whether its judges
+  were of another family. Workflows you wrote keep the `defaultModel` they
+  name.
+
+- **Give every `gate()` in your own workflows its `criteria`.** A gate
+  without them is now refused. It used to ask a model to judge the events
+  against nothing.
+
+- **Update skills or prompts that read `default` from `model_list`.** The
+  tool now returns `conversation_model`, the model the conversation is on,
+  in its place.
+
+- **Update scripts that use these API routes:**
+  - To read a saved provider's models, call
+    `POST /api/settings/providers/{id}/models/refresh` in place of
+    `GET /api/settings/providers/{id}/models`.
+  - To export for recovery, call `POST /api/recovery/exports`, then
+    `GET /api/recovery/exports/{id}` with the id it answers, in place of
+    `GET /api/recovery/export`.
+  - Treat 502 `provider_error` as a provider's failed model listing. It
+    used to be 422 `validation_error`.
+  - Send a valid `value` to `POST /api/secrets/{id}/rotate` for a managed
+    secret, and none for a secret read from an environment variable or a
+    file.
+  - Don't create a secret with the `owner_kind` `agent`; it is refused. A
+    secret you had given that owner now belongs to `operator`, and an
+    agent can no longer grant it to a plugin.
+  - Stop asking `POST /api/onboarding/channels/link-codes` for `dev_dm` or
+    `dev_thread` codes. Only `telegram` is accepted; nothing ever took the
+    others.
+
+- **If you wrote your own client:** in a workflow run's detail, a model
+  role can now be `null`, where it names no model. On the conversation
+  socket, take a single `already_connected` as no proof that another view
+  is open, and dial again before saying so. A new
+  `session_materials_changed` event says that a conversation's reference
+  material changed.
+
+### Removed
+
+- `SWAGE_MANAGED_GATEWAY` is no longer read. Swage can restart from its
+  own page without it.
+
+- Settings → Channels no longer offers link codes for anything but
+  Telegram.
+
+### Added
+
+- **See every model call a session caused.** **Activity → Record → Model
+  calls** lists a session's own calls and those of its delegated agents,
+  workflow runs and memory passes. Each shows what it was for, its model,
+  tokens, prompt-cache use, cost, how it ended and what was sent. **Model
+  calls** in a session's actions menu opens the list for that session.
+  Calls made inside Codex, Antigravity or Claude Code go out from those
+  programs, so the list gives only what the program reported. Calls
+  recorded before this release may lack their purpose or the request they
+  sent. Swage now keeps the request of every streamed call with its
+  record, so its store grows faster.
+
+- **Cache prices.** A model's prices under `[pricing.models.<model id>]`
+  can include `cache_read_price_per_mtok`, `cache_write_price_per_mtok`
+  and `cache_write_long_price_per_mtok`, in microcents for a million
+  tokens. A price you leave out changes nothing.
+
+- **Passwords for one website.** Settings → Security → **Website
+  passwords** stores a password that the browser types on that site and
+  nowhere else. Give an agent the reference shown beside it to have the
+  agent sign in.
+
+- **Local sockets and hosts in Settings.** Settings → Security lists the
+  sockets sandboxed commands may connect to, for the whole installation or
+  a topic. **Hosts reached without asking** appears there where the
+  sandbox's network is `proxy`. An agent granted `security_settings` can
+  change both. If a listed folder is one the sandbox hides, commands see
+  only its sockets.
+
+- **Provider wrappers in Settings.** Settings → Providers changes the
+  plugins that stand around every provider call. The change takes effect
+  after a restart, which the page offers. An agent granted `settings` can
+  do this too, and in a Workspace session you are asked first. An agent
+  working on a handed-on task, or in a turn nobody attends, is not held
+  for your answer.
+
+- **Restart from the page.** Swage can restart itself however it was
+  started. If its checks find that it could not start again, it says why
+  and keeps running. They can't tell whether another program has taken its
+  port.
+
+- **Shell command time limit**, under Settings → Tools, for commands where
+  the agent asks for no limit of its own.
+
+- **Stored secrets that need attention.** Settings → Security names each
+  secret Swage can't read, says why, and lets you enter its value again.
+
+- **Workflow roles without a named model.** A role may leave out
+  `defaultModel`, and may be marked `lightWork` to use the Light work
+  model first. `workerFamily(role)` tells a script which vendor's model a
+  role runs on.
+
+- Settings → Channels says which topic each unused link code leads to.
+  Settings → Skills lists skills that only one agent has, so you can
+  switch them off.
+
+### Changed
+
+- The Effort menu says what **Model's default** comes to, as in "Model's
+  default (High)", or that it isn't known.
+
+- A number typed in Settings → Tools or Settings → Generation is saved
+  when you leave the field or press Enter, not while you are typing.
+
+- In a session that reviews actions, an agent that changes which agent new
+  conversations start as now asks you first through `agent_definition` as
+  well as `topic`. Answers you had Swage remember for `agent_definition`
+  are asked again once, and now cover a single action.
+
+- A stored secret shorter than four characters is no longer hidden in
+  records, because hiding it made the text unreadable. Settings → Security
+  names any such secret.
+
+- An agent granted `channel` sees that a link code is unused and where it
+  leads, but not the code itself. It still gets a code it issues.
+
+- After Swage restarts, a conversation on a Codex model continues in a new
+  Codex thread. The thread is given the conversation's messages, but not
+  the output of commands Codex ran earlier.
+
+- An agent can no longer clear your choice of Python interpreter, browser
+  program or extra browser hosts.
+
+### Changed in what agents are told
+
+This wording has not been tried against a model.
+
+- **Missing folders.** An agent whose attached folder is gone is told that
+  it has probably moved and is not to be taken for empty. It is told not
+  to start the project again unless you ask for that knowing the folder is
+  missing, and to say that it is missing. If the folder's path now leads
+  elsewhere, the agent is told not to work there on its own account and to
+  tell you. With the `topic` tool, it is told how to point the topic at
+  the right place.
+
+- **Sandbox refusals.** When the sandbox keeps a command from a socket, a
+  host or Swage's own port, the result says so. For a socket, it says what
+  you can change.
+
+- **Which model work runs on.** `model_list`, the workflow-authoring skill
+  and the shipped build skills say that work naming no model runs on the
+  conversation's model. They also say how to name a model from another
+  family for an independent check.
+
+- **Tool descriptions.** Those for settings, security settings, secrets,
+  plugins, channels, topics, schedules, remembered answers, recovery
+  exports, model providers, agent definitions and session effort have been
+  corrected to match what the tools do.
+
+### Fixed
+
+**Security**
+
+- The browser an agent drives can no longer open Swage itself. Listing
+  `localhost` as an allowed host used to let an agent reach Swage's pages
+  and answer its own approvals. Other ports on that host still open. A
+  page also can't preload Swage, or a site you haven't allowed, ahead of a
+  click.
+
+- One stored secret that can't be read no longer stops the others from
+  being hidden. If you have had such a secret, consider changing the
+  others: anything already recorded is not rewritten.
+
+- Secrets restored from a recovery bundle are hidden from records at once.
+
+- An agent that stores, generates or rotates a secret is no longer sent
+  its value.
+
+- Giving an agent's secret a value of your own takes back that agent's
+  grants of it to plugins.
+
+- An attached folder replaced by a link no longer gives agents wherever
+  the link leads.
+
+- An agent handed work inside a read-only folder can no longer change its
+  files with commands.
+
+- A page on another site can no longer make Swage save a model listing or
+  capture a recovery export.
+
+**Conversations**
+
+- A message sent while a conversation is connecting waits and is sent
+  once. If it can't be sent, it returns to the message box with the
+  reason. **Stop** also takes back a message that has not been sent yet.
+
+- "Open in another tab" appears only when another tab has answered.
+
+- An answer given the moment a question appears is no longer refused.
+
+- Topics, folders, default surfaces, reference material and branches
+  changed by an agent or another browser show in open pages without a
+  reload.
+
+- Choosing a conversation's model through the API accepts an alias, and
+  the model and its effort are saved together.
+
+**Folders and topics**
+
+- A project folder you moved or renamed is reported gone. Swage used to
+  make an empty one in its place.
+
+- The first folder attached to a topic becomes its default, whoever
+  attaches it.
+
+- Deleting a conversation or topic first stops what is running in it. A
+  topic that can't be deleted says why, and nothing in it is stopped.
+
+**Codex and sandboxed commands**
+
+- Codex works on computers that keep AWS or Kubernetes credentials, where
+  every turn used to fail.
+
+- Every command Codex starts is recorded, including those its sandbox
+  stopped. A Codex turn's tokens and cost count every model call it made.
+
+- Sandboxed commands can create local sockets and named pipes in their
+  workspace, so `tmux`, test databases and `mkfifo` work.
+
+- With the sandbox's network set to `proxy`, plugin processes can reach
+  the network through the recording proxy while a turn that called them
+  runs. They had no network at all.
+
+**Workflows, schedules and delegated work**
+
+- Every shipped workflow starts whatever your models are called, even with
+  only one.
+
+- A failed run's page shows the call it failed in and the events still
+  waiting.
+
+- An agent that lists or reads workflows sees the ones it would start.
+
+- **Run now** answers as soon as the run begins, and the run continues if
+  you close the page. An agent is told about the run it started.
+
+- A scheduled run that fails as it begins no longer leaves its
+  conversation busy.
+
+- Work delegated to an agent whose own models are all off runs on the
+  conversation's model.
+
+**Settings, secrets and channels**
+
+- An agent's change to Settings is refused if any part of it would do
+  nothing. It used to be told that the change had saved.
+
+- An agent can switch the compaction threshold between tokens and
+  messages.
+
+- A local provider or search service stays reachable when an agent changes
+  only the path of its address.
+
+- **Trust this address** beside web search trusts the saved address, not
+  one you are still typing.
+
+- Replacing a secret with an empty or unsuitable value is refused, and the
+  working one stays.
+
+- Quick changes to Appearance and Accessibility end on the last choice you
+  made.
+
+- A Telegram chat linked again moves to the topic and agent its new code
+  names.
+
+- Stopping an agent that is waiting to remove a plugin leaves the plugin
+  installed.
+
+**Records and the gateway**
+
+- What an agent does in your place is recorded as that agent's.
+
+- Related work is still known as related after a session between is
+  deleted. Sessions opened by 0.1.0 or earlier don't have this.
+
+- A change of the sandbox's network is recorded as what it was and what it
+  became.
+
+- `swage gateway pair` works on a gateway bound to one address, such as
+  Docker's `172.17.0.1`.
+
+### Connections Swage doesn't secure itself
+
+- The desktop app's connection to its gateway uses Electron's own TLS, so
+  it doesn't follow Swage's TLS rules.
+
+- Programs Swage starts use their own TLS. These include git, Codex,
+  Antigravity, Claude Code, the browser that browser tools drive, and any
+  command or plugin process.
+
 ## 0.1.0
 
 ### Before upgrading

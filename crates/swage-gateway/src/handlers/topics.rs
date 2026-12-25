@@ -82,7 +82,10 @@ pub async fn update_topic(
 
 /// `DELETE /api/topics/:id` — delete a topic.
 ///
-/// Returns 204 No Content on success, 404 if not found, or 409 if refusing
+/// Answers with what the deletion did besides removing the topic and its
+/// conversations: what was stopped, which schedules went with it, and what
+/// became of the folders Swage made for those conversations. 404 if not
+/// found, or 409 if refusing
 /// to delete the general scope, a topic holding knowledge that is never
 /// deleted, or the topic an agent asking for the deletion is running in,
 /// which would delete its own session. Also 409 where a workflow run in the
@@ -92,7 +95,7 @@ pub async fn delete_topic(
     State(state): State<AppState>,
     caller: RouteCaller,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Json<swage_protocol::client::topic::TopicDeletionResponse>, ApiError> {
     if let Some(session_id) = caller.session_id() {
         let session = state
             .storage
@@ -108,8 +111,9 @@ pub async fn delete_topic(
         }
     }
     stand_in::to_its_end(async move {
-        crate::service::topic::delete_topic(&state, id, &caller).await?;
-        Ok(StatusCode::NO_CONTENT)
+        Ok(Json(
+            crate::service::topic::delete_topic(&state, id, &caller).await?,
+        ))
     })
     .await
 }

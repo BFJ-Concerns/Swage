@@ -31,6 +31,15 @@ fn row_to_opening(row: &Row<'_>) -> rusqlite::Result<TurnOpeningRecord> {
         opened_for: row.get("opened_for")?,
         changes: json(row, "changes_json")?.unwrap_or_default(),
         told_text: row.get("told_text")?,
+        lent: serde_json::from_value(json(row, "lent_json")?.unwrap_or_default()).map_err(
+            |error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            },
+        )?,
     })
 }
 
@@ -52,17 +61,19 @@ impl TurnOpeningStore for SqliteStorage {
             }
             transaction.execute(
                 "INSERT INTO turn_openings
-                 (turn_id, opening_json, opened_for, changes_json, told_text)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 (turn_id, opening_json, opened_for, changes_json, told_text, lent_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (turn_id) DO UPDATE SET
                      opening_json = excluded.opening_json, opened_for = excluded.opened_for,
-                     changes_json = excluded.changes_json, told_text = excluded.told_text",
+                     changes_json = excluded.changes_json, told_text = excluded.told_text,
+                     lent_json = excluded.lent_json",
                 params![
                     record.turn_id.to_string(),
                     record.opening.map(|opening| opening.to_string()),
                     record.opened_for,
                     record.changes.to_string(),
                     record.told_text,
+                    serde_json::json!(record.lent).to_string(),
                 ],
             )?;
             transaction.commit()
@@ -132,6 +143,7 @@ mod tests {
             opened_for: Some("first".into()),
             changes: json!([]),
             told_text: None,
+            lent: vec!["/work".into()],
         }
     }
 
@@ -142,6 +154,7 @@ mod tests {
             opened_for: None,
             changes: json!([{ "key": text }]),
             told_text: Some(text.into()),
+            lent: vec!["/work".into(), "/more".into()],
         }
     }
 
@@ -244,13 +257,13 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .map(|record| (record.opening, record.told_text))
+            .map(|record| (record.opening, record.told_text, record.lent.len()))
             .collect();
         assert_eq!(
             carried,
             [
-                (Some(json!({ "says": "one" })), None),
-                (None, Some("a change".to_owned())),
+                (Some(json!({ "says": "one" })), None, 1),
+                (None, Some("a change".to_owned()), 2),
             ]
         );
     }

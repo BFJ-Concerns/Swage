@@ -167,12 +167,30 @@ pub struct OpeningChange {
     pub earlier: Option<String>,
 }
 
-/// The first line of `text`, by which a model finds it where `label` is not
-/// in that line. It is given whole and as it stands: a secret is masked in
-/// a record by its value, so a line cut short or escaped could leave one there.
-fn placed_by(text: &str, label: &str) -> Option<String> {
-    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    (!line.contains(label)).then(|| line.to_owned())
+/// How `text` begins, by which a model finds it where `label` is not in its
+/// first line: that line, and as many after it as set the text apart from
+/// each of the `others`, since two files can open with one heading. The lines
+/// are given whole and as they stand: a secret is masked in a record by its
+/// value, so a line cut short or escaped could leave one there.
+fn placed_by<'a>(text: &str, label: &str, others: impl Iterator<Item = &'a str>) -> Option<String> {
+    let text = text.trim();
+    let first = text.lines().next()?;
+    if first.contains(label) {
+        return None;
+    }
+    // Nothing sets a text apart from another that says the same.
+    let others: Vec<&str> = others
+        .map(str::trim)
+        .filter(|other| *other != text)
+        .collect();
+    let mut ends = text
+        .match_indices('\n')
+        .map(|(at, _)| at)
+        .chain([text.len()])
+        .map(|end| text[..end].trim_end());
+    ends.find(|beginning| !others.iter().any(|other| other.starts_with(beginning)))
+        .or(Some(text))
+        .map(str::to_owned)
 }
 
 /// What the model has been told, by element and part: the kept elements,
@@ -211,6 +229,18 @@ impl Told {
             .get(&(element.to_owned(), key.to_owned()))
             .map(|(_, text)| text.as_deref())
     }
+
+    /// How the part's text begins, where a note has to say which text it is.
+    fn placed_by(&self, element: &str, key: &str) -> Option<String> {
+        let at = (element.to_owned(), key.to_owned());
+        let (label, text) = self.parts.get(&at)?;
+        let others = self
+            .parts
+            .iter()
+            .filter(|(other, _)| **other != at)
+            .filter_map(|(_, (_, text))| text.as_deref());
+        placed_by(text.as_deref()?, label, others)
+    }
 }
 
 /// What `now` says that the model has not been told, in reading order, then
@@ -226,7 +256,7 @@ pub fn changes(told: &Told, now: &[KeptElement]) -> Vec<OpeningChange> {
                     key: part.key.clone(),
                     label: part.label.clone(),
                     text: Some(part.text.trim_end().to_owned()),
-                    earlier: known.and_then(|known| placed_by(known, &part.label)),
+                    earlier: told.placed_by(&element.name, &part.key),
                 });
             }
         }
@@ -243,7 +273,7 @@ pub fn changes(told: &Told, now: &[KeptElement]) -> Vec<OpeningChange> {
                 key: key.clone(),
                 label: label.clone(),
                 text: None,
-                earlier: text.as_deref().and_then(|text| placed_by(text, label)),
+                earlier: told.placed_by(element, key),
             });
         }
     }
@@ -351,11 +381,15 @@ pub fn noted(message: ChatMessage, note: &str) -> ChatMessage {
     }
 }
 
-/// Tell `note` on `messages[on]`, in place of every note `messages` carry.
-pub fn restated(messages: &mut [ChatMessage], on: usize, note: Option<&str>) {
+/// Tell `note` on `messages[on]`, in place of the notes in `told` wherever
+/// `messages` carry them. A person's own words that read as a note does are
+/// theirs, and stay.
+pub fn restated(messages: &mut [ChatMessage], on: usize, told: &[String], note: Option<&str>) {
     for (index, message) in messages.iter_mut().enumerate() {
-        let told =
-            |part: &ContentPart| matches!(part, ContentPart::Text { text } if is_change_note(text));
+        let told = |part: &ContentPart| {
+            matches!(part, ContentPart::Text { text }
+                if told.iter().any(|note| note.trim() == text.trim()))
+        };
         if message.role() == Role::User && message.content().iter().any(told) {
             *message = message.clone().without_parts(told);
         }
@@ -432,10 +466,43 @@ mod tests {
 
     #[test]
     fn a_text_is_placed_by_its_first_line_unless_that_names_it() {
-        let placed = |text: &str| placed_by(text, "Where you are");
+        let placed = |text: &str| placed_by(text, "Where you are", std::iter::empty());
         assert_eq!(placed("\n Be brief. \nMore."), Some("Be brief.".into()));
         assert_eq!(placed("## Where you are\nHere."), None);
         assert_eq!(placed(""), None);
+    }
+
+    #[test]
+    fn a_text_is_placed_by_as_much_as_sets_it_apart() {
+        let placed =
+            |text: &str, others: &[&str]| placed_by(text, "The file", others.iter().copied());
+        let heading = "# Guidance\n\nUse tabs.\nSign off.";
+        assert_eq!(placed(heading, &["# Other"]), Some("# Guidance".into()));
+        assert_eq!(
+            placed(heading, &["# Guidance\n\nUse spaces."]),
+            Some("# Guidance\n\nUse tabs.".into())
+        );
+        assert_eq!(placed(heading, &[heading]), Some("# Guidance".into()));
+    }
+
+    #[test]
+    fn a_persons_words_that_open_as_a_note_does_are_kept() {
+        let note = change_note(&[OpeningChange {
+            element: "skills".into(),
+            key: "filing".into(),
+            label: "The skill filing".into(),
+            text: None,
+            earlier: None,
+        }])
+        .unwrap();
+        let pasted = format!("{CHANGED}\n\nWhat does this mean?");
+        let mut messages = [
+            noted(ChatMessage::new(Role::User, "Hello"), &note),
+            ChatMessage::new(Role::User, pasted.as_str()),
+        ];
+        restated(&mut messages, 1, &[note], None);
+        assert_eq!(messages[0].text_content(), "Hello");
+        assert_eq!(messages[1].text_content(), pasted);
     }
 
     #[test]

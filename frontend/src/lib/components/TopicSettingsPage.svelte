@@ -17,7 +17,7 @@
   import WorkspaceAccessOptions from "./WorkspaceAccessOptions.svelte";
   import {
     attachTopicWorkspace,
-    deleteTopic,
+    deleteTopic as deleteTopicAtGateway,
     detachTopicWorkspace,
     listTopicSessions,
     listTopicWorkspaces,
@@ -43,9 +43,13 @@
     // The topic's description changed or the topic was deleted: the parent
     // reloads its topic list.
     onTopicsChanged?: () => void | Promise<void>;
+    // How the topic is deleted. The page's owner deletes it in a way that
+    // also tells the person what the gateway says went with it or was kept,
+    // since this page is left as soon as the topic is gone.
+    deleteTopic?: (topicId: string) => Promise<unknown>;
   }
 
-  let { topic, tab = "overview", onNavigate, onTopicsChanged }: Props = $props();
+  let { topic, tab = "overview", onNavigate, onTopicsChanged, deleteTopic = deleteTopicAtGateway }: Props = $props();
 
   const tabs: { id: TopicSettingsTab; label: string }[] = [
     { id: "overview", label: "About" },
@@ -532,7 +536,7 @@
       {#if !topic.isGeneral}
         <section class="settings-group">
           <h2>Delete this topic</h2>
-          <p class="settings-group-lead">Deleting a topic deletes its sessions and their surfaces. Surfaces saved from it to the library are kept.</p>
+          <p class="settings-group-lead">Deleting a topic deletes its sessions and their surfaces, and stops any work running in them. The folder Swage made for a session's agent to keep files in is deleted with the session, unless something else uses it. Schedules that run in this topic are deleted. Folders you attached stay as they are, and surfaces saved from the topic to the library are kept.</p>
           {#if pendingDelete}
             <div class="row-actions">
               <button type="button" class="btn danger" disabled={isMutating} onclick={() => void removeTopic()}>Delete {topic.name}</button>

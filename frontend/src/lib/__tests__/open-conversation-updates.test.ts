@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { ApiError } from "../api/error";
 import type { WorkSurfaceChannel } from "../api/work-surface";
 import { watchOpenConversation } from "../open-conversation-updates";
 import type { ServerEvent } from "../types";
@@ -21,6 +22,10 @@ function fakeChannel() {
   };
 }
 
+// What each watch below is told when its conversation is gone.
+const deleted = vi.fn();
+beforeEach(() => deleted.mockClear());
+
 describe("watchOpenConversation", () => {
   it("re-reads the open conversation on its session signal when another tab holds its socket", async () => {
     const fake = fakeChannel();
@@ -28,7 +33,7 @@ describe("watchOpenConversation", () => {
     const refreshBranches = vi.fn(async () => {});
     let holdsSocket = false;
     const stop = watchOpenConversation(
-      { openConversationId: () => "conv-a", openingConversationId: () => null, holdsSocket: () => holdsSocket, refresh, refreshBranches },
+      { openConversationId: () => "conv-a", openingConversationId: () => null, holdsSocket: () => holdsSocket, refresh, refreshBranches, deleted },
       () => fake.channel,
     );
 
@@ -60,7 +65,7 @@ describe("watchOpenConversation", () => {
     const refreshBranches = vi.fn(() => new Promise<void>((resolve) => { answer = resolve; }));
     let open: string | null = "conv-a";
     watchOpenConversation(
-      { openConversationId: () => open, openingConversationId: () => null, holdsSocket: () => true, refresh: async () => {}, refreshBranches },
+      { openConversationId: () => open, openingConversationId: () => null, holdsSocket: () => true, refresh: async () => {}, refreshBranches, deleted },
       () => fake.channel,
     );
     fake.signal({ type: "session_updated", session_id: "conv-b" });
@@ -85,7 +90,7 @@ describe("watchOpenConversation", () => {
     const refreshBranches = vi.fn(async () => {});
     let opening: string | null = "conv-b";
     watchOpenConversation(
-      { openConversationId: () => "conv-a", openingConversationId: () => opening, holdsSocket: () => false, refresh, refreshBranches },
+      { openConversationId: () => "conv-a", openingConversationId: () => opening, holdsSocket: () => false, refresh, refreshBranches, deleted },
       () => fake.channel,
     );
 
@@ -107,7 +112,7 @@ describe("watchOpenConversation", () => {
     const refresh = vi.fn(async () => {});
     const refreshBranches = vi.fn(async () => {});
     watchOpenConversation(
-      { openConversationId: () => null, openingConversationId: () => "conv-b", holdsSocket: () => false, refresh, refreshBranches },
+      { openConversationId: () => null, openingConversationId: () => "conv-b", holdsSocket: () => false, refresh, refreshBranches, deleted },
       () => fake.channel,
     );
     fake.signal({ type: "lagged", dropped: 2 });
@@ -119,12 +124,73 @@ describe("watchOpenConversation", () => {
     const fake = fakeChannel();
     const refresh = vi.fn(async () => {});
     watchOpenConversation(
-      { openConversationId: () => "conv-a", openingConversationId: () => null, holdsSocket: () => false, refresh, refreshBranches: async () => {} },
+      { openConversationId: () => "conv-a", openingConversationId: () => null, holdsSocket: () => false, refresh, refreshBranches: async () => {}, deleted },
       () => fake.channel,
     );
     fake.signal({ type: "lagged", dropped: 2 });
     await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
     fake.reconnect();
     await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+  });
+
+  it.each([
+    ["its session signal", (fake: ReturnType<typeof fakeChannel>) => fake.signal({ type: "session_updated", session_id: "conv-a" })],
+    ["dropped signals", (fake: ReturnType<typeof fakeChannel>) => fake.signal({ type: "lagged", dropped: 2 })],
+    ["a reconnect", (fake: ReturnType<typeof fakeChannel>) => fake.reconnect()],
+  ])("says the open conversation was deleted when a read after %s finds it gone", async (_cause, announce) => {
+    const fake = fakeChannel();
+    const gone = () => Promise.reject(new ApiError(404, "not_found", "conversation conv-a not found"));
+    // The tab that holds the socket reads only the branches, and learns of it there.
+    watchOpenConversation(
+      { openConversationId: () => "conv-a", openingConversationId: () => null, holdsSocket: () => true, refresh: async () => {}, refreshBranches: gone, deleted },
+      () => fake.channel,
+    );
+
+    announce(fake);
+
+    await vi.waitFor(() => expect(deleted).toHaveBeenCalledExactlyOnceWith("conv-a"));
+  });
+
+  it("learns of the deletion from the transcript read where another tab holds the socket", async () => {
+    const fake = fakeChannel();
+    watchOpenConversation(
+      {
+        openConversationId: () => "conv-a", openingConversationId: () => null, holdsSocket: () => false,
+        refresh: () => Promise.reject(new ApiError(404, "not_found", "conversation conv-a not found")),
+        refreshBranches: async () => {}, deleted,
+      },
+      () => fake.channel,
+    );
+
+    fake.signal({ type: "session_updated", session_id: "conv-a" });
+
+    await vi.waitFor(() => expect(deleted).toHaveBeenCalledExactlyOnceWith("conv-a"));
+  });
+
+  it("keeps a conversation whose read failed for any other reason, or that has left the view", async () => {
+    const fake = fakeChannel();
+    let open: string | null = "conv-a";
+    let failure: Error = new ApiError(503, null, "HTTP 503 from GET /api/conversations/conv-a/branches");
+    const refreshBranches = vi.fn(() => Promise.reject(failure));
+    watchOpenConversation(
+      { openConversationId: () => open, openingConversationId: () => null, holdsSocket: () => true, refresh: async () => {}, refreshBranches, deleted },
+      () => fake.channel,
+    );
+
+    fake.signal({ type: "session_updated", session_id: "conv-a" });
+    await vi.waitFor(() => expect(refreshBranches).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(deleted).not.toHaveBeenCalled();
+
+    // The person moved on while the read was on its way.
+    failure = new ApiError(404, "not_found", "conversation conv-a not found");
+    refreshBranches.mockImplementationOnce(() => {
+      open = "conv-b";
+      return Promise.reject(failure);
+    });
+    fake.signal({ type: "session_updated", session_id: "conv-a" });
+    await vi.waitFor(() => expect(refreshBranches).toHaveBeenCalledTimes(2));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(deleted).not.toHaveBeenCalled();
   });
 });

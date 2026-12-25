@@ -68,13 +68,17 @@ export interface Route {
   // Set with the providers settings tab when the URL's `?provider=` names
   // the provider to bring into view — the target of a failed turn's link.
   settingsProvider: string | null;
-  // Set when a conversation ID from the URL was not found in the gateway.
-  // The route falls back to "/" and the UI shows a "not found" notice.
+  // Set when a conversation the URL named, or one open on this page, is not
+  // in the gateway. The route falls back to "/" where the URL named it, and
+  // the UI shows a notice.
   notFound: boolean;
+  // Set with `notFound` when that conversation had been open on this page,
+  // which therefore knows what became of it: it was deleted.
+  deleted: boolean;
 }
 
 // The route every pattern starts from: the front door, nothing selected.
-function rootRoute(pathname = "/", notFound = false): Route {
+function rootRoute(pathname = "/", notFound = false, deleted = false): Route {
   return {
     path: pathname,
     conversationId: null,
@@ -90,6 +94,7 @@ function rootRoute(pathname = "/", notFound = false): Route {
     settingsMemoryPage: null,
     settingsProvider: null,
     notFound,
+    deleted,
   };
 }
 
@@ -97,6 +102,10 @@ export interface Router {
   readonly currentRoute: Route;
   replaceConversationThread(conversationId: string, branchId: string | null): void;
   navigate(path: string, options?: { keepPreviousOnMissing?: boolean; replace?: boolean }): Promise<void>;
+  // The conversation open on this page was deleted somewhere else: another
+  // tab, or an agent. It leaves the view as a conversation a URL named and
+  // the gateway no longer has does, with the route saying it was deleted.
+  conversationDeleted(conversationId: string): void;
   // Parse the initial URL, attach popstate listener, and select any
   // conversation referenced by the URL. Returns a Promise so callers
   // (App.svelte) can await initial selection before rendering.
@@ -340,8 +349,9 @@ export function createRouter(options?: RouterOptions): Router {
           }
           // The ID in the URL is stale (conversation deleted or never existed).
           // Fall back to the root and flag the not-found state so the UI
-          // can show an appropriate notice.
-          updateRoute(rootRoute("/", true));
+          // can show an appropriate notice. One that was open here existed
+          // until now, so it was deleted.
+          updateRoute(rootRoute("/", true, isActiveConversation));
           window.history.replaceState(null, "", "/");
         } else if (isActiveConversation) {
           // The transcript in view survives a transient failure to read
@@ -402,6 +412,22 @@ export function createRouter(options?: RouterOptions): Router {
       } else {
         // A new session is already installed when its URL is published.
         updateRoute(route);
+      }
+    },
+
+    conversationDeleted(conversationId) {
+      const addressed = currentRoute.conversationId === conversationId;
+      if (store?.activeConversationId !== conversationId && !addressed) return;
+      // Whatever was being opened or switched to in it has nothing to open.
+      navigationGeneration += 1;
+      if (store?.activeConversationId === conversationId) store.clearActiveConversation();
+      if (addressed) {
+        window.history.replaceState(null, "", "/");
+        updateRoute(rootRoute("/", true, true));
+      } else {
+        // Another place is in view, a settings page say: it stays, and the
+        // notice is shown over it.
+        updateRoute({ ...currentRoute, notFound: true, deleted: true });
       }
     },
 

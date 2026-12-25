@@ -135,6 +135,161 @@ async fn a_continued_worker_uses_the_dispatching_conversations_current_preset() 
     task.await.unwrap();
 }
 
+/// A worker whose own conversation the person has switched keeps their
+/// choice, whatever the conversation that dispatched it runs under.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_the_person_switched_keeps_their_choice() {
+    use swage_protocol::client::permission::{PermissionPreset, SwitchPermissionPresetRequest};
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.unwrap();
+    let (state, _) = scripted_state(
+        &storage,
+        vec![
+            scripted_text_output("first"),
+            scripted_text_output("second"),
+        ],
+    );
+    let parent = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    storage
+        .set_session_permission_preset(parent.id, PermissionPreset::Unrestricted)
+        .await
+        .unwrap();
+    let run = storage
+        .create_workflow_run(NewWorkflowRun {
+            dispatching_session_id: Some(parent.id),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .unwrap();
+    let (tx, task) = spawn_worker_call_host(state.clone(), &run);
+    let first = send_worker_call(&tx, worker_call_request("first"), None)
+        .await
+        .unwrap();
+    let session_id = first.session_id.unwrap();
+
+    crate::permission_preset::switch(
+        &state,
+        session_id,
+        SwitchPermissionPresetRequest {
+            preset: PermissionPreset::ReadOnly,
+        },
+    )
+    .await
+    .map(drop)
+    .expect("switched");
+    send_worker_call(
+        &tx,
+        AgentCallRequest {
+            session: Some(AgentSessionRef {
+                session_id,
+                thread_id: first.thread_id.unwrap(),
+            }),
+            ..swage_workflow::fixtures::agent_call_request("second".into())
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .permission_preset,
+        Some(PermissionPreset::ReadOnly),
+    );
+    drop(tx);
+    task.await.unwrap();
+}
+
+/// A run dispatched by a turn that is itself held to another agent's preset
+/// gives its workers that preset, not the freer one of the conversation the
+/// turn ran in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_is_held_to_what_the_dispatching_turn_was_held_to() {
+    use swage_protocol::client::permission::PermissionPreset;
+    use swage_storage::{NewThread, NewTurn, TurnState};
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.unwrap();
+    let (state, _) = scripted_state(&storage, vec![scripted_text_output("first")]);
+    let mut sessions = Vec::new();
+    for preset in [PermissionPreset::ReadOnly, PermissionPreset::Unrestricted] {
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        storage
+            .set_session_permission_preset(session.id, preset)
+            .await
+            .unwrap();
+        sessions.push(session);
+    }
+    let [sender, dispatching] = sessions.as_slice() else {
+        unreachable!("two conversations");
+    };
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: dispatching.id,
+            agent_id: dispatching.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: dispatching.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let sent = crate::work_behind::of_session(&state, sender.id)
+        .await
+        .unwrap();
+    crate::work_behind::keep(
+        &state,
+        Some(dispatching.id),
+        crate::work_behind::TURN,
+        turn.id,
+        &sent,
+    )
+    .await
+    .unwrap();
+    let run = storage
+        .create_workflow_run(NewWorkflowRun {
+            dispatching_session_id: Some(dispatching.id),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .unwrap();
+    crate::work_behind::keep_as_dispatched(&state, &run).await;
+
+    let (tx, task) = spawn_worker_call_host(state, &run);
+    let first = send_worker_call(&tx, worker_call_request("first"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage
+            .get_session(first.session_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .permission_preset,
+        Some(PermissionPreset::ReadOnly),
+    );
+    drop(tx);
+    task.await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn schema_exhaustion_masks_the_whole_final_reply_before_taking_its_suffix() {
     let secret = "final-credential-0123456789";

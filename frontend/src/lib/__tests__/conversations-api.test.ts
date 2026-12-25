@@ -211,10 +211,15 @@ describe("getConversation", () => {
 // ---------------------------------------------------------------------------
 
 describe("deleteConversation", () => {
-  it("sends DELETE /api/conversations/:id and returns undefined", async () => {
+  it("sends DELETE /api/conversations/:id and returns what the gateway says went with it", async () => {
     const fetchMock = vi.mocked(fetch);
-    // Gateway returns 204 No Content on successful delete.
-    fetchMock.mockResolvedValueOnce(mockResponse(null, 204));
+    const answer = {
+      stopped_work: true,
+      folders_removed: ["/data/workspaces/conv-99"],
+      folders_kept: [{ path: "/data/workspaces/shared", because: "another session was given it to work in" }],
+      schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }],
+    };
+    fetchMock.mockResolvedValueOnce(mockResponse(answer));
 
     const result = await deleteConversation("conv-99");
 
@@ -222,7 +227,7 @@ describe("deleteConversation", () => {
       method: "DELETE",
       headers: { "x-swage-page-request": "1" },
     });
-    expect(result).toBeUndefined();
+    expect(result).toEqual(answer);
   });
 
   it("throws on non-2xx response", async () => {

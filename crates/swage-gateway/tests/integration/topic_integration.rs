@@ -1130,7 +1130,7 @@ async fn deleting_topic_does_not_affect_other_topics() {
         None,
     )
     .await;
-    assert_eq!(del_status, StatusCode::NO_CONTENT);
+    assert_eq!(del_status, StatusCode::OK);
 
     // Topic A's session should still be there.
     let (list_status, list_body) = http_json(

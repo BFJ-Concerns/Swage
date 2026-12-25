@@ -30,12 +30,6 @@
 //! person's creations and grants, so its secrets and grants are all carried
 //! as the person's.
 //!
-//! The next form also keeps with each secret when it was last used, which
-//! 0.1.0 left to the audit trail, so it is read from there. What else it keeps
-//! with a secret 0.1.0 never asked for, and is left empty: a secret carried
-//! has no purpose or user name noted, is open to any agent as far as the
-//! agent's own permissions go, and is kept until it is removed.
-//!
 //! 0.1.0 shipped the `project-docs` skill switched on. The next form ships
 //! it off, with the other skills that serve people who keep a repository.
 //! An install that has it on keeps it, by a row a person can switch off
@@ -77,15 +71,6 @@ pub(super) const STEP: Step = Step {
                       AND event.event_kind = 'rotated' AND event.session_id IS NULL
                 ) THEN 'agent'
                 ELSE 'operator' END",
-        },
-        ColumnValue {
-            table: "secrets",
-            column: "last_used_at",
-            value: "(
-                SELECT MAX(event.created_at) FROM previous.audit_events AS event
-                WHERE event.entity_kind = 'secret' AND event.entity_id = secrets.id
-                  AND event.event_kind = 'accessed'
-            )",
         },
         ColumnValue {
             table: "plugin_secret_grants",
@@ -373,38 +358,6 @@ mod tests {
                 "labelled-then-rotated",
                 "rotated-by-person",
                 "session-deleted"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_carried_secret_keeps_its_last_use_and_no_limit_nobody_set() {
-        let rows = [
-            secret("used", "operator"),
-            secret_event("used", "accessed", Some("session")),
-            secret("unused", "operator"),
-            secret_event("unused", "created", None),
-        ]
-        .concat();
-        let (_directory, store) = carried("0.1.0", &rows);
-        let kept: Vec<(String, Option<String>, bool, bool)> = store
-            .prepare(
-                "SELECT id, last_used_at, waits_for_yes,
-                        COALESCE(agents_json, purpose, username, kept_until) IS NULL
-                 FROM secrets ORDER BY id",
-            )
-            .unwrap()
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(
-            kept,
-            [
-                ("unused".to_owned(), None, false, true),
-                ("used".to_owned(), Some("now".to_owned()), false, true),
             ]
         );
     }

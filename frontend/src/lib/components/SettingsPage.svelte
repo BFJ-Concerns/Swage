@@ -676,7 +676,7 @@
     {:else if tab === "logins" && settings}
       <LoginsPanel bind:settings {refusals} />
     {:else if tab === "security"}
-      <SecuritySettingsPanel onSaved={securitySaved} />
+      <SecuritySettingsPanel onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}
       <AgentDefinitionsPanel topicId={scopeTopicId} />
     {:else if tab === "commands"}

@@ -528,6 +528,9 @@ pub(crate) async fn redact_report_texts(
         }
         None => *text = REDACTED_SECRET.into(),
     };
+    if let Some(opening) = &mut report.opening {
+        opening.told.iter_mut().for_each(redact);
+    }
     for record in &mut report.compaction_applied {
         record.failure_reason.iter_mut().for_each(redact);
         for call in &mut record.calls {

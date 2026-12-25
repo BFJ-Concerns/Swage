@@ -524,6 +524,9 @@ pub struct ConversationService {
     /// The work the conversations this service creates are opened in:
     /// nothing where the person opens them.
     opened_in: crate::work_behind::Behind,
+    /// The permission preset the conversations this service creates are held
+    /// to: that of the work that opens them.
+    held_to: Option<swage_protocol::client::permission::PermissionPreset>,
     /// The agent making or setting aside a branch through this service,
     /// where it is not the person.
     made_by: Option<swage_storage::ActingAgent>,
@@ -539,6 +542,7 @@ impl ConversationService {
             broadcast,
             turns: None,
             opened_in: crate::work_behind::Behind::NOTHING,
+            held_to: None,
             made_by: None,
         }
     }
@@ -547,6 +551,17 @@ impl ConversationService {
     /// ([`crate::work_behind`]).
     pub(crate) fn opened_in(mut self, work: crate::work_behind::Behind) -> Self {
         self.opened_in = work;
+        self
+    }
+
+    /// Start each conversation created under no freer a permission preset
+    /// than `limit`, that of the work that opens it
+    /// ([`crate::permission_preset::limit_of`]).
+    pub(crate) fn held_to(
+        mut self,
+        limit: Option<swage_protocol::client::permission::PermissionPreset>,
+    ) -> Self {
+        self.held_to = limit;
         self
     }
 
@@ -1271,6 +1286,9 @@ impl ConversationService {
         default_preset: swage_protocol::client::permission::PermissionPreset,
         open_surfaces: bool,
     ) -> Result<swage_protocol::client::permission::PermissionPreset, GatewayError> {
+        let default_preset = self
+            .held_to
+            .map_or(default_preset, |limit| default_preset.narrower(limit));
         let finished = async {
             let preset =
                 crate::permission_preset::settle(self.storage.as_ref(), session, default_preset)

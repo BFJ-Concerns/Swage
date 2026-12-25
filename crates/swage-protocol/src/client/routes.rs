@@ -33,11 +33,11 @@ use super::{
     },
     context::TurnContextResponse,
     conversation::{
-        ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
-        ConversationEffortResponse, ConversationListResponse, ConversationModelResponse,
-        ConversationResponse, ConversationThreadDetail, CreateConversationBranchRequest,
-        CreateConversationRequest, RecentSessionsQuery, RecentSessionsResponse,
-        SetConversationEffortRequest, SetConversationModelRequest,
+        ConversationBranchListResponse, ConversationBranchResponse, ConversationDeletionResponse,
+        ConversationDetail, ConversationEffortResponse, ConversationListResponse,
+        ConversationModelResponse, ConversationResponse, ConversationThreadDetail,
+        CreateConversationBranchRequest, CreateConversationRequest, RecentSessionsQuery,
+        RecentSessionsResponse, SetConversationEffortRequest, SetConversationModelRequest,
     },
     docs::{DocumentListResponse, DocumentResponse},
     host::{HostSandboxResponse, WorkflowCapabilitiesResponse},
@@ -78,9 +78,9 @@ use super::{
     },
     topic::{
         CreateTopicRequest, CreateWorkspaceAttachmentRequest, DirectoryListing, DirectoryQuery,
-        RelinkWorkspaceAttachmentRequest, SetDefaultAgentRequest, TopicListResponse, TopicResponse,
-        UpdateTopicRequest, UpdateWorkspaceTrustRequest, WorkspaceAttachmentListResponse,
-        WorkspaceAttachmentResponse,
+        RelinkWorkspaceAttachmentRequest, SetDefaultAgentRequest, TopicDeletionResponse,
+        TopicListResponse, TopicResponse, UpdateTopicRequest, UpdateWorkspaceTrustRequest,
+        WorkspaceAttachmentListResponse, WorkspaceAttachmentResponse,
     },
     turn::{
         SubmitTurnRequest, SubmitTurnResponse, TurnListQuery, TurnListResponse, TurnPollResponse,
@@ -568,13 +568,13 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Delete a topic.",
+            summary: "Delete a topic with its conversations, and say what was stopped and what became of their folders.",
             request_optional: false,
 
             request: None,
             response: Response {
-                status: 204,
-                body: None,
+                status: 200,
+                body: schema::<TopicDeletionResponse>(),
             },
         },
         Route {
@@ -972,13 +972,13 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Delete a conversation.",
+            summary: "Delete a conversation, and say what was stopped and what became of its folder.",
             request_optional: false,
 
             request: None,
             response: Response {
-                status: 204,
-                body: None,
+                status: 200,
+                body: schema::<ConversationDeletionResponse>(),
             },
         },
         Route {

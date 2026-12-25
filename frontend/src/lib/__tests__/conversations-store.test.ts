@@ -385,6 +385,22 @@ describe("createConversation", () => {
 // ---------------------------------------------------------------------------
 
 describe("deleteConversation", () => {
+  // The gateway's answer for a deletion that took nothing else with it.
+  const nothingBesides = { stopped_work: false, folders_removed: [], folders_kept: [], schedules_deleted: [] };
+
+  it("gives back what the gateway says went with the conversation", async () => {
+    const store = createConversationStore();
+    const answer = {
+      stopped_work: true,
+      folders_removed: [],
+      folders_kept: [{ path: "/data/workspaces/shared", because: "another session was given it to work in" }],
+      schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }],
+    };
+    vi.mocked(api.deleteConversation).mockResolvedValueOnce(answer);
+
+    await expect(store.deleteConversation("conv-1")).resolves.toEqual(answer);
+  });
+
   it("removes the conversation from the list", async () => {
     const store = createConversationStore();
     vi.mocked(api.listConversations).mockResolvedValueOnce([
@@ -392,7 +408,7 @@ describe("deleteConversation", () => {
       makeSummary("conv-2", "2026-01-01T00:00:00Z"),
     ]);
     await store.loadConversations("proj-1");
-    vi.mocked(api.deleteConversation).mockResolvedValueOnce(undefined);
+    vi.mocked(api.deleteConversation).mockResolvedValueOnce(nothingBesides);
 
     await store.deleteConversation("conv-2");
 
@@ -411,7 +427,7 @@ describe("deleteConversation", () => {
     vi.mocked(api.getConversation).mockResolvedValueOnce(makeDetail("conv-1"));
     await store.selectConversation("conv-1");
 
-    vi.mocked(api.deleteConversation).mockResolvedValueOnce(undefined);
+    vi.mocked(api.deleteConversation).mockResolvedValueOnce(nothingBesides);
     await store.deleteConversation("conv-1");
 
     expect(store.activeConversation).toBeNull();
@@ -426,7 +442,7 @@ describe("deleteConversation", () => {
     vi.mocked(api.getConversation).mockResolvedValueOnce(makeDetail("conv-1"));
     await store.selectConversation("conv-1");
 
-    vi.mocked(api.deleteConversation).mockResolvedValueOnce(undefined);
+    vi.mocked(api.deleteConversation).mockResolvedValueOnce(nothingBesides);
     await store.deleteConversation("conv-1");
 
     expect(store.activeConversation).toBeNull();
@@ -444,7 +460,7 @@ describe("deleteConversation", () => {
     vi.mocked(api.getConversation).mockResolvedValueOnce(makeDetail("conv-1"));
     await store.selectConversation("conv-1");
 
-    vi.mocked(api.deleteConversation).mockResolvedValueOnce(undefined);
+    vi.mocked(api.deleteConversation).mockResolvedValueOnce(nothingBesides);
     await store.deleteConversation("conv-2");
 
     expect(store.activeConversation?.id).toBe("conv-1");

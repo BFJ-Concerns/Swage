@@ -390,30 +390,8 @@ impl TurnSandbox {
         let (Some(_), Some(turn_id)) = (&self.egress, self.source.turn_id) else {
             return Vec::new();
         };
-        let recorded = self
-            .source
-            .access
-            .state
-            .storage
-            .list_audit_events_filtered(swage_storage::AuditEventFilter {
-                entity_kind: Some("turn".into()),
-                entity_id: Some(turn_id.to_string()),
-                event_kind: Some(crate::egress::CONNECTION_EVENT.into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "the turn's refused connections could not be read");
-                Vec::new()
-            });
-        let mut refused: Vec<_> = recorded
-            .iter()
-            .filter(|event| event.created_at >= since)
-            .filter_map(|event| crate::egress::refused_destination(&event.metadata))
-            .collect();
-        refused.sort();
-        refused.dedup();
-        refused
+        let storage = &self.source.access.state.storage;
+        crate::egress::hosts_refused_since(storage.as_ref(), turn_id, since).await
     }
 
     /// Whether the turn's tool calls run in a sandbox process, and so

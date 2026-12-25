@@ -81,6 +81,27 @@ the topic's trusted default is used. Otherwise the session uses
 `scratch/topics/<slug>/sessions/<session_id>` under the data root.
 Renaming a topic preserves its slug and data directory.
 
+Deleting a session removes the folders that are its own
+(`removal/folders.rs`): that scratch directory, and the `delegation-<id>`
+directory a delegated session's tool output went to. Both deletes read them
+before the rows go and remove them after, and answer with
+`folders_removed` and `folders_kept`, each kept folder with its reason. A
+folder stays where a topic's attachment is inside it or holds it, where a
+remaining session's worker placement names a place in it, where a remembered
+answer not scoped to a deleted session allows a location in it, where a link
+stands in its place, or where something is mounted in it, which on Linux is
+read from `/proc/self/mountinfo` so that a folder bound from the same
+filesystem counts. A link
+inside a removed folder is unlinked and never followed. The folder a
+session's helpers work in is named for the delegating turn, is not the
+session's own, and stays. A topic's own directory `topics/<slug>` stays too.
+
+Each deleted session is announced with `session_updated` once its row is
+gone, for a topic's deletion as for a session's own. A page open on one reads
+it again on that signal, is answered 404 and leaves it
+(`open-conversation-updates.ts`); `settings_changed` from a topic's deletion
+moves a session not yet started in that topic to the general scope.
+
 Whether an attached folder is at its path is looked at as each turn begins
 (`turn/workspace.rs`, `load_workspace_attachment_access`); the attachment's
 stored `is_missing` is what the workspaces route last recorded and decides

@@ -1468,3 +1468,113 @@ async fn a_detached_continuation_keeps_whose_message_set_it_going() {
     let opened = crate::work_behind::opened_in(&opened).expect("the child keeps what opened it");
     assert_eq!(opened.sessions, vec![session.id]);
 }
+
+/// A continued child opens afresh, as any conversation does, where a folder
+/// it was sent guidance from is no longer trusted or what it was sent holds
+/// a value stored as a secret since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_child_is_not_sent_again_what_was_taken_away() {
+    const TOKEN: &str = "tok-5f1e0c9a77";
+    let _swage_home = SwageHomeGuard::isolate();
+    let _key = crate::secret::tests::with_secret_env().await;
+    let fixture = delegation_bounds_state(
+        (0..5).map(|_| delegation_answer()).collect(),
+        swage_config::ResolvedConfig::default(),
+    )
+    .await;
+    let folder = tempfile::tempdir().unwrap();
+    let guidance = folder.path().join("AGENTS.md");
+    std::fs::write(&guidance, format!("Release with {TOKEN}.")).unwrap();
+    let attachment = swage_storage::store::WorkspaceAttachmentStore::create_workspace_attachment(
+        &*fixture.storage,
+        swage_storage::NewWorkspaceAttachment {
+            topic_id: fixture.topic,
+            label: "Project".into(),
+            path: folder
+                .path()
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            permissions: vec!["read".into(), "write".into()],
+            is_trusted: true,
+        },
+    )
+    .await
+    .unwrap();
+    let handler = GatewayDelegationHandler::new(fixture.state.clone());
+    let delegate = async |call_id: &str| {
+        let outcome = handler
+            .handle_delegation(
+                "a",
+                "Report the findings.",
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("reader"),
+                DispatchContextComposition::default(),
+                call_id,
+                "root",
+                fixture.parent_turn,
+                fixture.topic,
+                CancellationToken::new(),
+                DelegateCompletionMode::Wait,
+                false,
+            )
+            .await
+            .expect("the child completes");
+        assert!(matches!(outcome, DelegationOutcome::Completed(_)));
+    };
+    delegate("first").await;
+    delegate("unchanged").await;
+    fixture
+        .state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Release token".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "service".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "plugin".into(),
+            scope_id: Some("release".into()),
+            metadata: None,
+            value: Some(TOKEN.into()),
+            external_reference: None,
+            details: Default::default(),
+        })
+        .await
+        .unwrap();
+    std::fs::write(&guidance, "Release with the stored token.").unwrap();
+    delegate("stored").await;
+    delegate("goes on").await;
+    swage_storage::store::WorkspaceAttachmentStore::set_workspace_trust(
+        &*fixture.storage,
+        attachment.id,
+        false,
+    )
+    .await
+    .unwrap();
+    delegate("distrusted").await;
+
+    let requests: Vec<String> = fixture
+        .captured
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::to_string(&request.messages).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 5);
+    let holds = |text: &str| -> Vec<bool> {
+        requests
+            .iter()
+            .map(|request| request.contains(text))
+            .collect()
+    };
+    assert_eq!(holds(TOKEN), [true, true, false, false, false]);
+    assert_eq!(
+        holds("Release with the stored token."),
+        [false, false, true, true, false]
+    );
+}

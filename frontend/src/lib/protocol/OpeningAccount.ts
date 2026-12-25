@@ -16,7 +16,8 @@ first_sent_by: string,
  */
 opened_for: OpeningReason,
 /**
- * What had changed since, each by what it is about, that this turn told
- * the model after the conversation so far.
+ * What had changed, each by what it is about, that this turn told the
+ * model after the conversation so far. A turn that opened afresh tells
+ * only of a skill loaded in the conversation and since switched off.
  */
 told?: Array<string>, };
