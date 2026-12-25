@@ -6,21 +6,38 @@
 //! workflow the turn comes from. A conversation keeps none, so what a person
 //! writes in the same conversation is not held by them.
 //!
-//! [`Limits`] is what is kept and [`Limits::hold`] is where a turn takes them
-//! up, once for each turn, when its configuration is resolved.
+//! [`Limits`] is what is kept. A turn takes them up once, when its
+//! configuration is resolved ([`HandedWork::take_up`]), and there they meet
+//! what the person has decided since: a conversation that holds the work and
+//! was tightened holds it to that, and one the person switched themselves is
+//! freed from what started it. Whose conversations those are is kept beside
+//! the limits ([`crate::work_behind`]).
 
 use serde_json::Value;
 use swage_core::GatewayError;
 use swage_protocol::client::{
-    permission::PermissionPreset,
+    permission::{PermissionChoice, PermissionPreset},
     question::QuestionSubject,
     resource::{Resource, ResourceItem, Standing},
 };
+use swage_storage::Session;
 use swage_tool::run_access::RunAccess;
+
+use crate::permission_preset::{self, holding, narrowest};
+use crate::state::AppState;
+use crate::work_behind::Behind;
 
 /// The limits kept with a piece of work: none where a person asked for it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Limits(Option<Box<RunAccess>>);
+
+/// A piece of work as whoever does it takes it up: the limits it came with,
+/// and the work behind it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HandedWork {
+    pub(crate) limits: Limits,
+    pub(crate) behind: Behind,
+}
 
 /// What a turn doing work handed to it is held by.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,10 +97,40 @@ impl Limits {
         }
     }
 
+    /// These limits, run no more freely than `choice` says.
+    fn narrowed_to(self, choice: PermissionChoice) -> Self {
+        self.running(|account| account.narrower(choice))
+    }
+
+    /// These limits, run as freely as `choice` says.
+    fn running_as(self, choice: PermissionChoice) -> Self {
+        self.running(|_| choice)
+    }
+
+    fn running(mut self, choose: impl Fn(PermissionChoice) -> PermissionChoice) -> Self {
+        if let Some(access) = &mut self.0 {
+            let choice = choose(PermissionChoice {
+                preset: access.preset,
+                ask_before_changes: access.asks_before_changes,
+            });
+            access.preset = choice.preset;
+            access.asks_before_changes = choice.ask_before_changes;
+        }
+        self
+    }
+
+    /// Whether the run that handed on the work was asked about nothing: what
+    /// waits for a yes is then nothing at all.
+    fn ask_nothing(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|access| access.asks.is_empty() && !access.asks_before_changes)
+    }
+
     /// Hold a turn's resolved `config` to these limits, in every setting the
     /// turn's gates read, and give what the turn's own account keeps of them.
     /// `None` where there are none.
-    pub(crate) fn hold(self, config: &mut swage_config::ResolvedConfig) -> Option<HandedOn> {
+    pub(super) fn hold(self, config: &mut swage_config::ResolvedConfig) -> Option<HandedOn> {
         let access = *self.0?;
         let own_preset = config.permission_preset;
         if access.preset.is_narrower_than(own_preset) {
@@ -113,6 +160,64 @@ impl Limits {
             config.dangerously_skip_permissions = false;
         }
         Some(HandedOn { access, own_preset })
+    }
+}
+
+impl HandedWork {
+    /// Work a person asked for.
+    pub(crate) const BY_THE_PERSON: Self = Self {
+        limits: Limits::NONE,
+        behind: Behind::NOTHING,
+    };
+
+    /// Hold `config`, which says how `session` or, outside one, its scope
+    /// runs of itself, to what this work may use now, and settle whether it
+    /// then runs in the sandbox, which the unrestricted preset does without.
+    /// Gives what the turn's own account keeps of the limits.
+    ///
+    /// The work runs no more freely than it could when it was handed on, nor
+    /// than the conversations that hold it are set to now. Where the person
+    /// has switched `session` themselves, that stands in place of what it was
+    /// started from, and what they ruled out there is still ruled out.
+    pub(crate) async fn take_up(
+        &self,
+        state: &AppState,
+        session: Option<&Session>,
+        config: &mut swage_config::ResolvedConfig,
+    ) -> Result<Option<HandedOn>, GatewayError> {
+        let own = config.permission_choice();
+        let held = match session {
+            Some(session) => holding(state, session, &self.behind).await?,
+            None => permission_preset::Held {
+                by: self.behind.held_by(),
+                freed: false,
+            },
+        };
+        let now = held.limit(state).await?;
+        let limits = self.limits.clone();
+        let limits = if held.freed {
+            limits.running_as(narrowest(now, held.limit_recorded()).unwrap_or(own))
+        } else if let Some(mut now) = now {
+            // Where questions are switched off, a run asks about nothing
+            // however little it was given, and names what it needs instead.
+            if now.preset == PermissionPreset::Workspace
+                && limits.ask_nothing()
+                && super::session_policy(config, &state.config).skip_questions
+            {
+                now.preset = PermissionPreset::TakesWhatItNeeds;
+            }
+            limits.narrowed_to(now)
+        } else {
+            limits
+        };
+        let handed_on = limits.hold(config);
+        // Work from a release that kept no limits with it is held by whose
+        // it is alone.
+        if let Some(now) = now {
+            config.set_permission_choice(config.permission_choice().narrower(now));
+        }
+        config.sandbox.enabled = super::session_policy(config, &state.config).requests_sandbox();
+        Ok(handed_on)
     }
 }
 

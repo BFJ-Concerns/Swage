@@ -5,14 +5,15 @@ use swage_core::{CompletionRequest, FinishReason, StreamChunk};
 use swage_protocol::client::schedule as wire;
 use swage_storage::{
     AuditStore, DeliveryStore, GateConfig, ScheduleCreator, ScheduleRunState, ScheduleStore,
-    SecretStore, SkipReason, SqliteStorage, Storage, TopicStore,
+    SecretStore, SessionStore, SkipReason, SqliteStorage, Storage, TopicStore,
 };
 
-use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
 use swage_tool::run_access::RunAccess;
 
 use super::*;
-use crate::test_support::CapturingMultiRoundProvider;
+use crate::test_support::{ASKS_BEFORE_CHANGES, CapturingMultiRoundProvider};
+use crate::turn::Limits;
 
 /// What the shell tool gives for a script that ended by itself.
 fn ended(code: i32, output: &str) -> Result<CommandEnding, GatewayError> {
@@ -528,6 +529,148 @@ async fn a_script_is_held_to_the_limits_its_run_came_with() {
             if let Some(problem) = problem {
                 assert!(problem.contains("Its agent"), "{case}: {problem}");
             }
+        }
+    }
+}
+
+/// A script an agent has a schedule run may do no more than the agent may in
+/// the conversation it did that from, whether the schedule opens a
+/// conversation each time or continues one that may do more. An agent that
+/// runs somebody else's schedule holds that run in the same way, and the
+/// person's own runs are held by nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_keeps_to_the_permissions_of_the_conversation_it_came_from() {
+    use swage_protocol::client::permission::PermissionPreset::{Unrestricted, Workspace};
+
+    let fixture = fixture(0, |config| config.permission_preset = Unrestricted).await;
+    let topic = fixture.storage.general_scope().await.unwrap().id;
+    let conversation = async |choice: PermissionChoice| {
+        let id = fixture
+            .storage
+            .create_session(swage_storage::NewSession {
+                agent_id: "gateway".into(),
+                ..swage_storage::fixtures::new_session(topic)
+            })
+            .await
+            .unwrap()
+            .id;
+        fixture
+            .storage
+            .set_session_permission_preset(id, choice)
+            .await
+            .unwrap();
+        id
+    };
+    let held = conversation(ASKS_BEFORE_CHANGES).await;
+    let freer = conversation(Unrestricted.into()).await;
+    let agent_in = |session_id, choice| -> RouteCaller {
+        crate::config_change::AgentCaller {
+            tool: "schedule",
+            session_id,
+            agent_id: "gateway".into(),
+            policy: None,
+            turn_id: None,
+            access: Some(Arc::new(crate::turn::TurnAccess::for_tests(
+                &fixture.state,
+                session_id,
+                choice,
+            ))),
+        }
+        .into()
+    };
+    let agent = || agent_in(held, ASKS_BEFORE_CHANGES);
+    let marks = tempfile::tempdir().unwrap();
+    let fresh = SessionPolicy::Fresh {
+        topic_id: None,
+        agent_id: "gateway".into(),
+    };
+    let continuing = SessionPolicy::Continuation { session_id: freer };
+
+    for (case, session, made_by, fired_by, runs) in [
+        ("fresh", fresh.clone(), Some(agent()), None, false),
+        ("continuing", continuing.clone(), Some(agent()), None, false),
+        ("fired", fresh.clone(), None, Some(agent()), false),
+        (
+            "fired-continuing",
+            continuing.clone(),
+            None,
+            Some(agent()),
+            false,
+        ),
+        (
+            "freer",
+            fresh.clone(),
+            Some(agent_in(freer, Unrestricted.into())),
+            None,
+            true,
+        ),
+        ("persons", fresh, None, None, true),
+        ("persons-continuing", continuing, None, None, true),
+    ] {
+        let ran = marks.path().join(case);
+        let made_by = made_by.unwrap_or_default();
+        let creator = match made_by.agent() {
+            Some(_) => ScheduleCreator::Agent {
+                agent_id: "gateway".into(),
+            },
+            None => ScheduleCreator::User,
+        };
+        let schedule = crate::schedule::create_schedule_change(
+            &fixture.state,
+            wire::CreateScheduleRequest {
+                session,
+                ..request(
+                    &format!("touch '{}'", ran.display()),
+                    ScriptFollowUp::DeliverOutput,
+                )
+            },
+            creator,
+            "schedule",
+            made_by.session_id(),
+            made_by.limits().await,
+        )
+        .await
+        .map_err(GatewayError::from)
+        .unwrap()
+        .id;
+
+        let run = crate::schedule::fire_now(&fixture.state, schedule, fired_by.unwrap_or_default())
+            .await
+            .unwrap()
+            .begun()
+            .await
+            .unwrap();
+
+        assert_eq!(ran.exists(), runs, "{case}: {run:?}");
+        let recorded = fixture
+            .storage
+            .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                entity_kind: Some("schedule_run".into()),
+                event_kind: Some("permission_preset_held".into()),
+                limit: 100,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.entity_id == run.id.to_string())
+            .map(|event| event.metadata)
+            .collect::<Vec<_>>();
+        if runs {
+            assert_eq!(run.state, ScheduleRunState::CompletedEmpty, "{case}");
+            assert!(recorded.is_empty(), "{case}: {recorded:?}");
+        } else {
+            assert_eq!(run.state, ScheduleRunState::Failed, "{case}");
+            assert_eq!(
+                recorded,
+                [json!({
+                    "session_preset": Unrestricted,
+                    "session_asks_before_changes": false,
+                    "preset": Workspace,
+                    "asks_before_changes": true,
+                })],
+                "{case}"
+            );
         }
     }
 }

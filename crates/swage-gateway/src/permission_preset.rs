@@ -13,6 +13,16 @@
 //! answer covers it, and an agent answering questions in the person's place
 //! may not allow that one ([`refuse_agents_switch`]). Applied switches are
 //! recorded with what the session ran under before and after.
+//!
+//! What an agent sets going is held to what the agent runs under: a session
+//! it opens starts under the narrower of its scope's default and that
+//! ([`for_session_opened_by`]), and a turn it starts in a session that
+//! exists runs under the narrower of the session's own and that
+//! ([`limit_in`]). Whose choice that is, is kept with the work
+//! ([`crate::work_behind`]), so the rule holds at every depth and is read
+//! afresh each time something starts. Work that is already running keeps
+//! what it started under. It is one part of the limits work is handed on
+//! with, which a turn takes up all at once (`crate::turn::Limits`).
 
 use swage_config::QuestionTimers;
 use swage_core::GatewayError;
@@ -31,8 +41,11 @@ use uuid::Uuid;
 
 use crate::config_change::{ConfigChange, ConfigChangeCaller, RouteCaller, record_config_change};
 use crate::error::ApiError;
+use crate::plugin::process::{LimitsChangedFor, limits_changed};
 use crate::question::{SessionAnswers, deadline, question_place};
 use crate::state::AppState;
+use crate::turn::BuildAuditOwner;
+use crate::work_behind::{Behind, HeldBy};
 
 /// Resolve what the session runs under. When the snapshot has no preset, initialise
 /// it only if storage still has none and use the value returned by storage.
@@ -69,6 +82,163 @@ pub(crate) async fn session_choice(
             })?;
     let config = crate::turn::load_session_config(state, &topic.location(), &session.agent_id)?;
     settle(state.storage.as_ref(), session, config.permission_choice()).await
+}
+
+/// How freely the work `behind` may run at most, as the sessions that hold
+/// it are set now. `None` for the person's own work, which nothing holds.
+pub(crate) async fn limit_of(
+    state: &AppState,
+    behind: &Behind,
+) -> Result<Option<PermissionChoice>, GatewayError> {
+    Held {
+        by: behind.held_by(),
+        freed: false,
+    }
+    .limit(state)
+    .await
+}
+
+/// How freely `session` may do the work `behind` at most, whatever its own
+/// choice.
+pub(crate) async fn limit_in(
+    state: &AppState,
+    session: &Session,
+    behind: &Behind,
+) -> Result<Option<PermissionChoice>, GatewayError> {
+    holding(state, session, behind).await?.limit(state).await
+}
+
+/// What holds a piece of work where one session does it.
+pub(crate) struct Held {
+    /// The sessions other than that one which hold it.
+    pub(crate) by: Vec<HeldBy>,
+    /// Whether the person's own switch of that session freed the work from
+    /// any of the sessions that hold it elsewhere.
+    pub(crate) freed: bool,
+}
+
+impl Held {
+    /// The narrowest of the holders' choices, each as it stands now, or as
+    /// it stood when the work was recorded where the session has been
+    /// deleted.
+    pub(crate) async fn limit(
+        &self,
+        state: &AppState,
+    ) -> Result<Option<PermissionChoice>, GatewayError> {
+        let mut limit = None;
+        for holder in &self.by {
+            let choice = match state.storage.get_session(holder.session).await? {
+                Some(session) => Some(session_choice(state, &session).await?),
+                None => holder.recorded(),
+            };
+            limit = narrowest(limit, choice);
+        }
+        Ok(limit)
+    }
+
+    /// The narrowest of the holders' choices as the work was recorded.
+    pub(crate) fn limit_recorded(&self) -> Option<PermissionChoice> {
+        self.by.iter().map(HeldBy::recorded).fold(None, narrowest)
+    }
+}
+
+/// The narrower of two limits, where either is one.
+pub(crate) fn narrowest(
+    one: Option<PermissionChoice>,
+    other: Option<PermissionChoice>,
+) -> Option<PermissionChoice> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(one.narrower(other)),
+        (one, other) => one.or(other),
+    }
+}
+
+/// How a new session runs where the work `behind` opens it: as its scope's
+/// default says, or as freely as that work may if that is less.
+pub(crate) async fn for_session_opened_by(
+    state: &AppState,
+    default: PermissionChoice,
+    behind: &Behind,
+) -> Result<PermissionChoice, GatewayError> {
+    Ok(limit_of(state, behind)
+        .await?
+        .map_or(default, |limit| default.narrower(limit)))
+}
+
+/// What holds the work `behind` where `session` does it.
+///
+/// Once the person has switched `session`, their choice stands in place of
+/// the sessions it was started from. It says nothing of any other session:
+/// what an agent elsewhere may do is not widened by handing the work to a
+/// session the person has freed for its own.
+pub(crate) async fn holding(
+    state: &AppState,
+    session: &Session,
+    behind: &Behind,
+) -> Result<Held, GatewayError> {
+    let mut by = behind.held_by();
+    by.retain(|holder| holder.session != session.id);
+    if by.is_empty() || !switched_by_the_person(state, session.id).await? {
+        return Ok(Held { by, freed: false });
+    }
+    let started_from = crate::work_behind::started_from(state, session).await?;
+    let held_by = by.len();
+    by.retain(|holder| !started_from.contains(&holder.session));
+    let freed = by.len() < held_by;
+    Ok(Held { by, freed })
+}
+
+async fn switched_by_the_person(state: &AppState, session_id: Uuid) -> Result<bool, GatewayError> {
+    // What a conversation was started under is recorded here too, and an
+    // agent may have chosen that.
+    Ok(state
+        .storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            session_id: Some(session_id),
+            entity_kind: Some(ENTITY_KIND.into()),
+            event_kind: Some("configuration_change".into()),
+            limit: usize::MAX,
+            ..Default::default()
+        })
+        .await?
+        .iter()
+        .any(|event| event.metadata["action"] == SWITCHED))
+}
+
+/// Record that a turn, or a command run outside one, is held to less than
+/// the session or scope it runs in, where it is.
+pub(crate) async fn record_held(
+    state: &AppState,
+    owner: BuildAuditOwner,
+    own: PermissionChoice,
+    held: PermissionChoice,
+) -> Result<(), GatewayError> {
+    if own == held {
+        return Ok(());
+    }
+    let (entity_kind, entity_id) = owner.entity();
+    state
+        .storage
+        .create_audit_event(swage_storage::NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: owner.session_id,
+            entity_kind: entity_kind.into(),
+            entity_id,
+            event_kind: "permission_preset_held".into(),
+            summary: format!(
+                "ran with {}, as the work that started it does, and not with its own {}",
+                held.describe(),
+                own.describe()
+            ),
+            metadata: serde_json::json!({
+                "session_preset": own.preset,
+                "session_asks_before_changes": own.ask_before_changes,
+                "preset": held.preset,
+                "asks_before_changes": held.ask_before_changes,
+            }),
+        })
+        .await?;
+    Ok(())
 }
 
 pub(crate) async fn read_session(state: &AppState, session_id: Uuid) -> Result<Session, ApiError> {
@@ -203,8 +373,13 @@ pub(crate) async fn admit_start(
     if named == (None, None) {
         return Ok(());
     }
-    let session = read_session(state, agent.session_id).await?;
-    let own = session_choice(state, &session).await?;
+    // A turn of this conversation may itself be held to less than the
+    // conversation is.
+    let work = crate::work_behind::of_session(state, agent.session_id).await?;
+    let own = match limit_of(state, &work).await? {
+        Some(limit) => limit,
+        None => session_choice(state, &read_session(state, agent.session_id).await?).await?,
+    };
     if named
         .0
         .is_some_and(|preset| own.preset.is_narrower_than(preset))
@@ -240,6 +415,8 @@ pub(crate) async fn finish_start(
     if let Some(preset) = chosen
         .0
         .filter(|preset| *preset != started.permission_preset)
+        // An agent's is under what the agent is held to, whatever it named.
+        .filter(|_| caller.agent().is_none())
     {
         let request = SwitchPermissionPresetRequest {
             preset,
@@ -542,6 +719,9 @@ fn confirmation_required(
 /// What the audit trail calls the setting a session keeps.
 const ENTITY_KIND: &str = "session_permission_preset";
 
+/// What the record of the person's switch calls it.
+const SWITCHED: &str = "switch_permission_preset";
+
 /// Publish the committed switch and record the answer that confirmed it.
 async fn publish_switch(
     state: &AppState,
@@ -555,13 +735,15 @@ async fn publish_switch(
     if let Some(browser) = state.browser_runtime.host().await {
         browser.forget_sites(&session_id.to_string());
     }
+    // Nor may a plugin's process keep what the old one let it reach.
+    limits_changed(state, LimitsChangedFor::Session(session_id)).await;
     let (source, _) = ConfigChangeCaller::OPERATOR_HTTP.audit_fields();
     record_config_change(
         state,
         ConfigChange {
             entity_kind: ENTITY_KIND,
             entity_id: &session_id.to_string(),
-            action: "switch_permission_preset",
+            action: SWITCHED,
             source,
             session_id: Some(session_id),
             summary: &format!(
@@ -584,6 +766,9 @@ async fn publish_switch(
     .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod handed_on_tests;
 
 #[cfg(test)]
 mod tests {

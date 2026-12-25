@@ -699,7 +699,8 @@ about to start too. Each switch, each refusal, and each start under a way
 chosen for that session is recorded in the audit trail. After a switch, a
 browser page the session left open is held to the new choice: a site it
 opened under the old one is decided again, unless the browser's allowed sites
-or a remembered answer cover it.
+or a remembered answer cover it. A process a plugin kept for the session
+stops, and starts under the new choice when it is next needed.
 
 An agent cannot raise its own level. One that starts a conversation for you
 can name a way of running for it no freer than its own, and no agent switches
@@ -761,8 +762,12 @@ the one that does the work runs. An agent under **Only what you gave it** that
 delegates to one with **No limits** gets no more done by it than it could have
 done itself: the same folders are open, and the same things ask or are refused.
 The one that does the work keeps the folder Swage makes for it, and any limits
-of its own that are narrower still.
+of its own that are narrower still. So does whatever that one hands on in
+turn.
 
+- **Helpers.** A helper, or a conversation an agent opens, starts as its topic
+  says or as the agent runs, whichever allows less. A helper the agent
+  continues later is held to the agent's limits as they are then.
 - **Messages.** A message an agent sends to another conversation is answered
   within the sender's limits. If that conversation is busy, the message waits
   and is answered on its own afterwards. What you write in the same
@@ -770,14 +775,23 @@ of its own that are narrower still.
 - **Schedules.** Every run of a schedule an agent made keeps the limits that
   agent had when it made it, and so does the script a run starts with. If
   another agent changes, resumes or runs it, the narrower of the two holds.
-  Change the schedule yourself and it is yours: its runs have no limits but
-  those of the conversation they run in.
+  Change what the schedule does yourself and it is yours: its runs have no
+  limits but those of the conversation they run in.
 - **Workflows.** A workflow an agent saves or starts holds every agent it
   calls the same way, workflows it starts in turn included. One an agent saved
   is held to that agent's limits even when you start it, until you save a
   change to it yourself.
 
-A folder you attach or allow later does not reach work already handed on.
+Tighten the way a conversation runs and whatever its agent handed on is held
+to that too, from the next turn, helper or scheduled run to start. Work
+already under way finishes as it began; to end it sooner, stop it. Loosening
+the way a conversation runs, and a folder you attach or allow later, does not
+reach work already handed on.
+
+Switch a helper's own conversation yourself, from its **Permissions** menu,
+and it runs as you chose, whatever started it runs under. What you denied the
+agent that started it stays denied for that agent's work. Another agent that
+sends work there still has it done within its own limits.
 
 ### Skipping questions
 
@@ -913,6 +927,8 @@ When an agent delegates work to a child — through a workflow dispatch or any
 other delegation path — the child's effective permissions are confined to
 what every agent in the dispatch chain was itself permitted. Permissions can
 only narrow as the chain grows; a child never gains access its parent lacked.
+Its [permission preset](#permission-presets) is held to its parent's in the
+same way.
 
 ### How the lineage builds
 

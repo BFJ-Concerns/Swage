@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use swage_core::{ApprovalTimeoutPolicy, FinishReason, StreamChunk};
+use swage_protocol::client::permission::{PermissionPresetResponse, SwitchPermissionPresetRequest};
 use swage_protocol::client::question::{LocationAccess, RememberedFor};
 use swage_storage::model::{NewThread, SessionOrigin, Turn, TurnState};
 use swage_storage::store::{AuditStore, SessionStore, ThreadStore, TopicStore, TurnStore};
@@ -259,8 +260,9 @@ async fn conversation(storage: &SqliteStorage, topic_id: Uuid) -> Uuid {
 }
 
 /// The first helper hands the work to a second. Neither has more than the
-/// strict agent that began it, and the person's own message in the first
-/// helper's conversation is held by nothing.
+/// strict agent that began it, and each conversation runs as strictly until
+/// the person switches it, after which their own message in it is held by
+/// nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_helper_and_its_own_helper_keep_the_limits_of_the_agent_that_began() {
     let gateway = Gateway::answering(|notes| {
@@ -290,13 +292,19 @@ async fn a_helper_and_its_own_helper_keep_the_limits_of_the_agent_that_began() {
     for turn in [helper_turn.id, second_turn.id] {
         assert!(refused.contains(&(turn, true)), "{refused:?}");
     }
-    // The limits are the turn's. The conversation runs as any other would.
     for session in [&helper, &second] {
-        assert_eq!(
-            session.permission_preset,
-            Some(PermissionPreset::Unrestricted)
-        );
+        assert_eq!(session.permission_preset, Some(PermissionPreset::Workspace));
     }
+
+    let freer = SwitchPermissionPresetRequest {
+        preset: PermissionPreset::TakesWhatItNeeds,
+        ask_before_changes: None,
+    };
+    let switched = crate::permission_preset::switch(&gateway.state, helper.id, freer).await;
+    assert!(matches!(
+        switched,
+        Ok(PermissionPresetResponse::Current { .. })
+    ));
 
     gateway.person_writes_in(helper.id).await;
     assert!(gateway.wrote("person"));

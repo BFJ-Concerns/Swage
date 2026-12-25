@@ -155,15 +155,15 @@ impl RecordedCall {
 
 impl TurnAccess {
     /// What a turn of `session_id` may use under the installed
-    /// configuration, run as `preset` says.
+    /// configuration, run as `choice` says.
     #[cfg(test)]
     pub(crate) fn for_tests(
         state: &AppState,
         session_id: Uuid,
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: impl Into<swage_protocol::client::permission::PermissionChoice>,
     ) -> Self {
         let mut config = state.active_config();
-        config.permission_preset = preset;
+        config.set_permission_choice(choice.into());
         Self {
             state: state.clone(),
             config,
@@ -200,6 +200,11 @@ impl TurnAccess {
             handed_on: None,
             taken: Default::default(),
         }
+    }
+
+    /// How freely the turn runs, held to what its work came with.
+    pub(crate) fn permission_choice(&self) -> swage_protocol::client::permission::PermissionChoice {
+        self.config.permission_choice()
     }
 
     /// What the turn may use as the record stands now.

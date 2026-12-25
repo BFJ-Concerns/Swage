@@ -1791,6 +1791,12 @@ pub(crate) async fn build_gateway_dispatcher(
     } else {
         None
     };
+    // What a process kept from an earlier turn may reach is what this turn
+    // may, from the turn's start and not from its first call to the plugin.
+    if let (Some(session_id), Some(_)) = (session_id, turn_id) {
+        let placement = Arc::new(turn_sandbox.process_placement().await?);
+        state.plugins.hold_to(session_id, &placement).await;
+    }
     let sandbox: Option<Arc<dyn Sandbox>> = turn_sandbox
         .runs_tools()
         .then(|| Arc::clone(&turn_sandbox) as Arc<dyn Sandbox>);
@@ -1920,6 +1926,13 @@ impl DelegatedTools {
         call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
         admission: Option<Arc<crate::session_authority::Admission>>,
     ) -> Result<ToolDispatcher, swage_core::SandboxError> {
+        // The build had no session to hold to its placement; this is it.
+        let placement = Arc::new(self.environment.turn_sandbox.process_placement().await?);
+        self.environment
+            .state
+            .plugins
+            .hold_to(session.id, &placement)
+            .await;
         let mut registry = self.base_registry.for_agent(
             &session.agent_id,
             crate::turn::is_person_conversation(&session.origin),
@@ -2148,7 +2161,7 @@ impl BuildAuditOwner {
         }
     }
 
-    fn entity(self) -> (&'static str, String) {
+    pub(crate) fn entity(self) -> (&'static str, String) {
         match self.subject {
             BuildAuditSubject::Turn(id) => ("turn", id.to_string()),
             BuildAuditSubject::AgentMessage(id) => ("agent_message", id.to_string()),

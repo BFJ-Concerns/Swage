@@ -33,9 +33,18 @@ pub(super) async fn read(
     };
     let failure = |error| configuration_call_error(NAME, error);
     let session = read_session(state, session_id).await.map_err(failure)?;
-    let choice = session_choice(state, &session)
-        .await
-        .map_err(|error| failure(error.into()))?;
+    // The turn that asks may be held to less than its conversation is, so the
+    // answer is what the turn runs under.
+    let of_turn = context
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+        .and_then(|context| context.access())
+        .map(|access| access.permission_choice());
+    let choice = match of_turn {
+        Some(choice) => Ok(choice),
+        None => session_choice(state, &session).await,
+    }
+    .map_err(|error| failure(error.into()))?;
     Ok(json!({
         "permission_preset": choice.preset,
         "ask_before_changes": choice.ask_before_changes,

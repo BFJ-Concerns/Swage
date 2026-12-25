@@ -525,6 +525,9 @@ pub struct ConversationService {
     /// The work the conversations this service creates are opened in:
     /// nothing where the person opens them.
     opened_in: crate::work_behind::Behind,
+    /// How freely the conversations this service creates may start at most:
+    /// as the work that opens them runs.
+    held_to: Option<PermissionChoice>,
     /// The agent making or setting aside a branch through this service,
     /// where it is not the person.
     made_by: Option<swage_storage::ActingAgent>,
@@ -540,6 +543,7 @@ impl ConversationService {
             broadcast,
             turns: None,
             opened_in: crate::work_behind::Behind::NOTHING,
+            held_to: None,
             made_by: None,
         }
     }
@@ -548,6 +552,13 @@ impl ConversationService {
     /// ([`crate::work_behind`]).
     pub(crate) fn opened_in(mut self, work: crate::work_behind::Behind) -> Self {
         self.opened_in = work;
+        self
+    }
+
+    /// Start each conversation created no freer than `limit`, that of the
+    /// work that opens it ([`crate::permission_preset::limit_of`]).
+    pub(crate) fn held_to(mut self, limit: Option<PermissionChoice>) -> Self {
+        self.held_to = limit;
         self
     }
 
@@ -1308,6 +1319,9 @@ impl ConversationService {
         starts_under: PermissionChoice,
         open_surfaces: bool,
     ) -> Result<PermissionChoice, GatewayError> {
+        let starts_under = self
+            .held_to
+            .map_or(starts_under, |limit| starts_under.narrower(limit));
         let finished = async {
             let permission =
                 crate::permission_preset::settle(self.storage.as_ref(), session, starts_under)

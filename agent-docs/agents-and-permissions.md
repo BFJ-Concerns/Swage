@@ -864,6 +864,39 @@ confirming `approval_id`. `ask_before_changes` is optional on the `PUT`,
 and absent means off after the switch; both responses carry it, and turning it
 on stops the session's running work as a narrower preset does.
 
+What an agent sets going is held to the choice, preset and
+`ask_before_changes` both, that the agent runs under now. It is one half of
+the limits that go with work; the other is the agent's whole account as it
+handed the work on ([What a run may use](#what-a-run-may-use)),
+and `HandedWork::take_up` (`turn/handed_on.rs`) is where the two meet, taking
+the narrower. `work_behind::Behind::held_by` names the sessions whose choices
+hold a piece of work: the one that set it going, and those that held that
+one's own turn, so the limit carries to every depth.
+`permission_preset::limit_of` reads the narrowest of them as they stand now,
+or as recorded for a session since deleted (work 0.1.0 recorded names no
+holder; its nearest session holds it while it exists). Loosening a session
+gives nothing more to work it has already handed on.
+
+| Work | Choice |
+|---|---|
+| A new delegated child, a conversation an agent opens, a schedule's fresh session | Scope default narrowed to the limit, and stored (`for_session_opened_by`) |
+| A schedule's script | As the session its schedule would open or continue (`turn::run_unattended_command`), and not stored |
+| A continued named child, a message to another conversation, a schedule's continuation, a reply control an agent runs | The session's own narrowed to the limit for that turn or call, and not stored (`limit_in`) |
+| A workflow worker | The limit itself, set again at every call |
+
+A helper's session the person has switched keeps their choice against the
+sessions it was started from (`holding`, `work_behind::started_from`), and so
+does what it sets going. The switch settles how freely the helper runs; what
+the starter was refused stays refused. Only a switch made on the session
+counts, not the choice an agent opened it with. Work any other session hands
+it is still held to that session's choice. A person who changes a schedule
+lifts what an agent's hand in it held. A turn that runs
+under less than its session's own choice is recorded as
+`permission_preset_held` against the turn, with `session_preset`,
+`session_asks_before_changes`, `preset` and `asks_before_changes`; a
+schedule's script so held is recorded against its `schedule_run`. A turn
+already running keeps the choice it was admitted under.
+
 ### Skipping questions
 
 `dangerously_skip_permissions = true` is a top-level key of `config.toml`,
@@ -1187,7 +1220,9 @@ the stored form and says how two accounts meet: the smaller of the two holds
 where more than one agent had a hand in the work, and a person who changes a
 schedule or a saved workflow lifts what it kept.
 
-`Limits::hold` is the one place a turn takes them up. It lowers the resolved
+`HandedWork::take_up` is the one place a turn takes them up, and there they
+meet what the sessions that hold the work are set to now
+([Permission presets](#permission-presets)). It lowers the resolved
 configuration the turn's gates read (the preset, whether changes wait, the
 denied tools, the tools that ask, skipped questions), and the rest is decided by the turn's own
 account, which carries the handed one as `RunAccess::handed_on`. The session

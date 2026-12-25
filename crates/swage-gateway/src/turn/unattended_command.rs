@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use swage_core::{PermissionDeniedReason, ToolError};
+use swage_protocol::client::permission::PermissionChoice;
 use swage_protocol::client::question::QuestionKind;
 use swage_protocol::client::resource::{LackedResource, Standing};
 use swage_protocol::device::{SerializableToolContext, ToolOutputLocation};
@@ -19,11 +20,11 @@ use swage_tool::call_stop::CallStop;
 use super::configuration::worker_placement_path;
 use super::{
     AgentConfig, AppState, Arc, BuildAuditOwner, BuildAuditSubject, CancellationToken,
-    GatewayDispatcherRequest, GatewayError, HandedOn, Limits, ResolvedToolRoot, Uuid,
+    GatewayDispatcherRequest, GatewayError, HandedOn, HandedWork, ResolvedToolRoot, Uuid,
     build_agent_config_for_topic_workspace, build_gateway_dispatcher_for_unattended_execution,
     load_active_skills_for_agent, load_agent_config, mpsc, reauthorise_worker_placement_for_turn,
     resolve_swage_root, resolve_turn_config_within, session_tool_output_directory,
-    shutdown_sandbox_guard, turn_input::settle_limits,
+    shutdown_sandbox_guard,
 };
 use crate::tool_executor::GatewayToolContext;
 
@@ -49,10 +50,20 @@ pub(crate) struct UnattendedCommand<'a> {
     pub(crate) timeout_secs: Option<u64>,
     /// The schedule run it is part of, for the audit trail.
     pub(crate) schedule_run: Uuid,
-    /// The limits its work came with, where an agent handed it on.
-    pub(crate) limits: Limits,
+    /// The work it is part of, whose limits hold it.
+    pub(crate) work: &'a HandedWork,
     /// What it is, as the audit trail says it.
     pub(crate) called: &'static str,
+}
+
+impl UnattendedCommand<'_> {
+    /// Whose record what is done for the command belongs to.
+    fn audited_to(&self, session_id: Option<Uuid>) -> BuildAuditOwner {
+        BuildAuditOwner {
+            session_id,
+            subject: BuildAuditSubject::ScheduleRun(self.schedule_run),
+        }
+    }
 }
 
 /// How a command came to its end.
@@ -104,7 +115,7 @@ pub(crate) async fn run_unattended_command(
         config,
         mut agent_config,
         handed_on,
-    } = resolve(state, place, command.limits).await?;
+    } = resolve(state, place, &command).await?;
     let session_id = session.as_ref().map(|session| session.id);
     // An unattended turn lets through the calls its agent would otherwise ask
     // about. A command does not run on that leave: it is reviewed as an
@@ -142,10 +153,7 @@ pub(crate) async fn run_unattended_command(
             handed_on,
         },
         command.called,
-        BuildAuditOwner {
-            session_id,
-            subject: BuildAuditSubject::ScheduleRun(command.schedule_run),
-        },
+        command.audited_to(session_id),
     )
     .await?;
 
@@ -229,7 +237,7 @@ pub(crate) async fn run_unattended_command(
 async fn resolve(
     state: &AppState,
     place: CommandPlace,
-    limits: Limits,
+    command: &UnattendedCommand<'_>,
 ) -> Result<Resolved, GatewayError> {
     match place {
         CommandPlace::Session(session_id) => {
@@ -241,8 +249,12 @@ async fn resolve(
             reauthorise_worker_placement_for_turn(state, &mut session).await?;
             let topic = topic(state, session.topic_id).await?;
             let (config, _, handed_on) =
-                resolve_turn_config_within(state, &topic.location(), &session, None, limits)
+                resolve_turn_config_within(state, &topic.location(), &session, None, command.work)
                     .await?;
+            // As for a turn, the first use of a session settles its preset.
+            if let Some(own) = session.permission_choice() {
+                record_held(state, command.audited_to(Some(session.id)), own, &config).await?;
+            }
             let (mut agent_config, _) = build_agent_config_for_topic_workspace(
                 state,
                 session.agent_id.clone(),
@@ -279,7 +291,9 @@ async fn resolve(
             let topic = topic(state, topic_id).await?;
             let mut config =
                 load_agent_config(state, &topic.location(), &agent_id, topic_id, None).await?;
-            let handed_on = settle_limits(state, &mut config, limits);
+            let own = config.permission_choice();
+            let handed_on = command.work.take_up(state, None, &mut config).await?;
+            record_held(state, command.audited_to(None), own, &config).await?;
             let (agent_config, _) = build_agent_config_for_topic_workspace(
                 state, agent_id, &config, None, &topic, folder, None,
             )
@@ -294,6 +308,16 @@ async fn resolve(
             })
         }
     }
+}
+
+/// Record that a command runs under less than its place does, where it does.
+async fn record_held(
+    state: &AppState,
+    owner: BuildAuditOwner,
+    own: PermissionChoice,
+    config: &swage_config::ResolvedConfig,
+) -> Result<(), GatewayError> {
+    crate::permission_preset::record_held(state, owner, own, config.permission_choice()).await
 }
 
 async fn topic(

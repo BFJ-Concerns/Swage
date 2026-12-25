@@ -42,7 +42,7 @@ use crate::channel_gateway::{
 use crate::config_change::{ConfigChange, RouteCaller, config_change_event, write_change};
 use crate::service::ConversationService;
 use crate::state::AppState;
-use crate::turn::Limits;
+use crate::turn::{HandedWork, Limits};
 use crate::work_behind::Behind;
 pub(crate) use script::RunningScripts;
 use script::ScriptOutcome;
@@ -1665,7 +1665,10 @@ async fn run_body(
     // schedule may be gone before that has finished.
     let mut behind = crate::work_behind::of_schedule(state, schedule).await?;
     behind.add(fired_in);
-    let limits = schedule_limits(schedule)?.within(limits);
+    let work = HandedWork {
+        limits: schedule_limits(schedule)?.within(limits),
+        behind,
+    };
     // Stored schedules also need admission before a script can run in their
     // target or a gate observe it. A continuation resolves its agent again after the gate.
     validate_session_policy(state, &schedule.session_policy).await?;
@@ -1676,7 +1679,7 @@ async fn run_body(
     // what it wrote is something for the gate to go by.
     let script_output = match &schedule.script {
         None => None,
-        Some(script) => match script::run_script(state, schedule, script, run.id, &limits).await? {
+        Some(script) => match script::run_script(state, schedule, script, run.id, &work).await? {
             ScriptOutcome::Wake { output } => Some(output),
             ScriptOutcome::NothingToDo => {
                 return Ok(RunOutcome::Skipped {
@@ -1738,7 +1741,8 @@ async fn run_body(
         SessionPolicy::Fresh { topic_id, agent_id } => {
             let service =
                 ConversationService::new(state.storage.clone(), state.topic_store.clone())
-                    .with_config(state.active_config(), state.config_root.clone());
+                    .with_config(state.active_config(), state.config_root.clone())
+                    .held_to(crate::permission_preset::limit_of(state, &work.behind).await?);
             let conversation = service
                 .create_session_in_topic_for_agent(
                     topic_id.expect("stored fresh policy has a scope id"),
@@ -1754,7 +1758,7 @@ async fn run_body(
                 Some(conversation.id),
                 "session",
                 conversation.id,
-                &behind,
+                &work.behind,
             )
             .await?;
             let input = compose_fresh_opening(
@@ -1792,7 +1796,11 @@ async fn run_body(
         Err(GatewayError::TurnInProgress { session_id })
     } else {
         crate::automated_turn::create_placeholder_turn_within(
-            state, session_id, &agent_id, &input, &limits,
+            state,
+            session_id,
+            &agent_id,
+            &input,
+            &work.limits,
         )
         .await
     };
@@ -1809,8 +1817,14 @@ async fn run_body(
                 None,
             )
             .await?;
-            crate::work_behind::keep(state, Some(session_id), "schedule_run", run.id, &behind)
-                .await?;
+            crate::work_behind::keep(
+                state,
+                Some(session_id),
+                "schedule_run",
+                run.id,
+                &work.behind,
+            )
+            .await?;
             crate::turn_queue::queue_input_with_attribution(
                 state,
                 session_id,
@@ -1823,7 +1837,7 @@ async fn run_body(
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
                 Vec::new(),
                 found_holding,
-                limits,
+                work.limits,
             )
             .await?;
             return Ok(RunOutcome::Queued);
@@ -1851,7 +1865,7 @@ async fn run_body(
         Some(session_id),
         crate::work_behind::TURN,
         turn_id,
-        &behind,
+        &work.behind,
     )
     .await?;
     let _ = begun.send(fetch_run(state, run.id).await?);

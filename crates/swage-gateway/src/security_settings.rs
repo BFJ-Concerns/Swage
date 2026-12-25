@@ -109,6 +109,7 @@ pub async fn save_security_settings(
     {
         return Ok(current.response);
     }
+    hold_kept_processes(state, &file.scope, &prior, &current).await;
     let (source, session_id) = caller.audit_fields();
     record_config_change(
         state,
@@ -129,6 +130,41 @@ pub async fn save_security_settings(
     )
     .await?;
     Ok(current.response)
+}
+
+/// Hold the plugin processes kept for the scope's sessions to its settings,
+/// where the change is to what such a process may reach.
+async fn hold_kept_processes(
+    state: &AppState,
+    scope: &SettingsScope,
+    prior: &Reading,
+    current: &Reading,
+) {
+    use crate::plugin::process::{LimitsChangedFor, limits_changed};
+
+    let reach = |reading: &Reading| {
+        let checks = &reading.response.effective;
+        (
+            checks.sandbox_enabled,
+            checks.sandbox_network,
+            checks.local_sockets.clone(),
+            checks.egress_hosts.clone(),
+        )
+    };
+    if reach(prior) == reach(current) {
+        return;
+    }
+    let whose = match scope {
+        SettingsScope::Topic { topic_id }
+        | SettingsScope::Agent {
+            topic_id: Some(topic_id),
+            ..
+        } => LimitsChangedFor::Topic(*topic_id),
+        SettingsScope::Install | SettingsScope::Agent { topic_id: None, .. } => {
+            LimitsChangedFor::Everywhere
+        }
+    };
+    limits_changed(state, whose).await;
 }
 
 /// Record, once, a change to the scopes a turn runs under that the audit
@@ -200,6 +236,7 @@ async fn record_file_change(state: &AppState, resolved: &ResolvedScope) -> Resul
     if recorded_settings(&prior)? == recorded_settings(&current)? {
         return Ok(());
     }
+    hold_kept_processes(state, &resolved.file().scope, &prior, &current).await;
     record_config_change(
         state,
         ConfigChange {

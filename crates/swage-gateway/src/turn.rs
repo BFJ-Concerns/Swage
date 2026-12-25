@@ -104,7 +104,7 @@ pub(crate) use dispatcher::*;
 use dispatcher_settlement::{DispatcherSettlement, SettledDispatcher, settle_turn_dispatcher};
 pub use entry_points::process_turn;
 pub(crate) use entry_points::*;
-pub(crate) use handed_on::{HandedOn, Limits};
+pub(crate) use handed_on::{HandedOn, HandedWork, Limits};
 pub(crate) use inbound_hooks::*;
 pub(crate) use operator_guidance::*;
 use projection::{ProjectedTurn, TurnProjection, project_agent_events};
@@ -753,21 +753,23 @@ async fn coordinate_turn(
             .await?;
     }
 
-    // Every workflow call takes the dispatching conversation's current
-    // preset, including calls that continue a worker it already created.
+    // Every workflow call takes the preset the work that dispatched the run
+    // now runs under, including calls that continue a worker it already
+    // created, unless the person has switched that worker's session.
     if let Some(run_id) = workflow_run_id
         && let Some(run) = state.storage.get_workflow_run(run_id).await?
         && let Some(dispatching_id) = crate::workflow::dispatching_session(state, &run).await?
     {
-        let dispatching = state
-            .storage
-            .get_session(dispatching_id)
-            .await?
-            .ok_or(GatewayError::ConversationNotFound { id: dispatching_id })?;
+        if state.storage.get_session(dispatching_id).await?.is_none() {
+            return Err(GatewayError::ConversationNotFound { id: dispatching_id });
+        }
+        let work = crate::work_behind::of_workers_run(state, run_id).await?;
         let choice =
-            heap_future::build(|| crate::permission_preset::session_choice(state, &dispatching))
+            heap_future::build(|| crate::permission_preset::limit_in(state, &session, &work))
                 .await?;
-        if session.permission_choice() != Some(choice) {
+        if let Some(choice) = choice
+            && session.permission_choice() != Some(choice)
+        {
             session = state
                 .storage
                 .set_session_permission_preset(session_id, choice)
@@ -807,6 +809,18 @@ async fn coordinate_turn(
         .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
     let scope = topic.location();
 
+    // What an agent set this turn going for, kept before the turn began or,
+    // for a workflow's, with its run.
+    let behind = match (existing_turn_id, workflow_run_id) {
+        (Some(turn_id), _) => {
+            crate::work_behind::kept(state, crate::work_behind::TURN, turn_id).await?
+        }
+        (None, Some(run_id)) => Some(crate::work_behind::of_workers_run(state, run_id).await?),
+        (None, None) => None,
+    }
+    .unwrap_or(crate::work_behind::Behind::NOTHING);
+    let work = HandedWork { limits, behind };
+
     // Placement identity is durable, but filesystem authority is not. Check
     // the recorded authority root against today's attachment/location grants
     // and replace the cached write bit before assembly or sandbox creation.
@@ -830,7 +844,7 @@ async fn coordinate_turn(
             &scope,
             &session,
             instructions.as_deref(),
-            limits,
+            &work,
         )
         .await?;
         // The person's choice of model, sent with this message, becomes the
@@ -982,6 +996,20 @@ async fn coordinate_turn(
         || cancel_token.clone(),
         |owned| owned.provider_withdrawal().clone(),
     );
+
+    // A session settles its preset at its first turn, which this one is
+    // where the copy read above has none.
+    if let Some(own) = session.permission_choice() {
+        heap_future::build(|| {
+            crate::permission_preset::record_held(
+                state,
+                BuildAuditOwner::turn(Some(session_id), prepared_turn_id),
+                own,
+                config.permission_choice(),
+            )
+        })
+        .await?;
+    }
 
     if session.dispatch_bounds.task_definition_id.is_some()
         && let Err(error) = crate::experimentation::select_session_variant(
@@ -1768,7 +1796,7 @@ async fn coordinate_turn(
 
     // Orientation describes what commands can actually reach. A sandbox
     // request alone cannot tell us whether this turn will run isolated.
-    let dispatcher_build = match heap_future::build(|| {
+    let settled = heap_future::build(|| {
         settle_turn_dispatcher(
             state,
             DispatcherSettlement {
@@ -1790,8 +1818,13 @@ async fn coordinate_turn(
             },
         )
     })
-    .await?
-    {
+    .await;
+    // A turn that may not run gives the session's plugins nowhere to keep a
+    // process either.
+    if !matches!(settled, Ok(SettledDispatcher::Ready(_))) {
+        state.plugins.stop_kept(session_id);
+    }
+    let dispatcher_build = match settled? {
         SettledDispatcher::Ready(build) => *build,
         SettledDispatcher::Ended => return Ok(()),
     };

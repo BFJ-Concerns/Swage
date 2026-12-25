@@ -2,7 +2,8 @@
 //!
 //! The script is a shell command of the schedule's own agent
 //! ([`run_unattended_command`]): it has that agent's folder, permissions and
-//! sandbox, and no others. What it comes to is decided here.
+//! sandbox, and no others, and is held to the permission presets of the work
+//! behind its run as the woken agent is. What it comes to is decided here.
 //!
 //! Only two endings keep a woken agent from following. A script that ends
 //! with exit status 0 and says, on the last line it writes, that there is
@@ -35,7 +36,9 @@ use crate::channel_gateway::{DeliveryAttribution, ScheduleRunAttribution};
 use crate::config_change::RouteCaller;
 use crate::state::AppState;
 use crate::tool::program_output::split_streams;
-use crate::turn::{CommandEnding, CommandPlace, Limits, UnattendedCommand, run_unattended_command};
+use crate::turn::{
+    CommandEnding, CommandPlace, HandedWork, UnattendedCommand, run_unattended_command,
+};
 
 /// The longest script kept. The shell takes a command as one argument, which
 /// Linux holds to 128 KiB.
@@ -186,15 +189,15 @@ impl RunningScripts {
     }
 }
 
-/// Run the schedule's script for `run_id`, held to the run's `limits`, record
-/// it, and say what it came to. An error here is a record that could not be
+/// Run the schedule's script for `run_id`, held to the limits of the run's
+/// `work`, record it, and say what it came to. An error here is a record that could not be
 /// written: a script that went wrong is an outcome.
 pub(super) async fn run_script(
     state: &AppState,
     schedule: &Schedule,
     script: &ScheduleScript,
     run_id: Uuid,
-    limits: &Limits,
+    work: &HandedWork,
 ) -> Result<ScriptOutcome, GatewayError> {
     let mut record = ScriptRun {
         script: script.clone(),
@@ -219,7 +222,7 @@ pub(super) async fn run_script(
     keep(state, run_id, &record).await?;
     super::notify_schedules_changed(state);
 
-    let ending = run_to_its_end(state, schedule, script, &running, limits).await;
+    let ending = run_to_its_end(state, schedule, script, &running, work).await;
     drop(entered);
     let mut judged = judge(script.then, ending);
     // Whoever stopped it was told so, and it may have ended that same moment.
@@ -301,7 +304,7 @@ async fn run_to_its_end(
     schedule: &Schedule,
     script: &ScheduleScript,
     running: &RunningScript,
-    limits: &Limits,
+    work: &HandedWork,
 ) -> Result<CommandEnding, GatewayError> {
     let RunningScript { run_id, stop, .. } = running;
     let place = match &schedule.session_policy {
@@ -320,7 +323,7 @@ async fn run_to_its_end(
                 command: &script.command,
                 timeout_secs: script.timeout_secs,
                 schedule_run: *run_id,
-                limits: limits.clone(),
+                work,
                 called: "scheduled script",
             },
             stop,

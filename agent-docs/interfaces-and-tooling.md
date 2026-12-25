@@ -3397,11 +3397,18 @@ terminated, recorded as `plugin_terminated` (metadata `serving`, `reason`; a rep
 `await swage.readSecret(name)`. The gateway tells a
 process why it stops (`PluginProcessStopReason`): `session_closed`,
 `idle`, `gateway_stopping`, `superseded` (a newer revision installed),
-`removed` (the plugin removed) or `boundary_changed` (checked in
-`ProcessPlugin::invoke_tool`: at the next tool call, a serving process
-whose boundary differs from the call's is stopped and one is started under
-the call's boundary). Under `sandbox.network = "proxy"` its connections end
-with the turn that last called it (`ProcessLauncher::egress`).
+`removed` (the plugin removed) or `boundary_changed`. A serving process
+whose boundary differs from the turn's is stopped as a turn of its session
+starts and again at each tool call, which starts one under the call's
+boundary (`ProcessPlugin::hold_to`). `plugin::process::limits_changed`
+stops it without waiting for a turn when the sandbox, its network, sockets or
+hosts change in a saved or hand-edited configuration, and when the session's
+preset is switched, a remembered location or leave to run without the sandbox
+is forgotten, or a workspace attachment changes. A turn that may not run,
+because its sandbox cannot start, stops its session's processes too. If the session is in a turn, its process goes at the
+first idle sweep after the turn ends (`stop_outdated`). Under
+`sandbox.network = "proxy"` its connections end with the turn that last
+called it (`ProcessLauncher::egress`).
 
 Host grants (`HostGrant`) and the functions they add to `swage`; a function
 whose grant is absent is not defined:

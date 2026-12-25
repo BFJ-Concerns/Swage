@@ -2377,6 +2377,45 @@ async fn a_run_an_agents_control_starts_is_that_agents() {
         assert_eq!(act.metadata["agent_session_id"], json!(agents_session));
         assert_eq!(act.metadata["detail"]["control"], "run-starter/start_run");
     }
+
+    // The control does no more for an agent than the agent may do itself:
+    // what it changes waits for the person where the agent's own calls do.
+    fixture
+        .storage
+        .set_session_permission_preset(agents_session, crate::test_support::ASKS_BEFORE_CHANGES)
+        .await
+        .unwrap();
+    let agent: RouteCaller = crate::config_change::AgentCaller {
+        access: Some(Arc::new(crate::turn::TurnAccess::for_tests(
+            state,
+            agents_session,
+            crate::test_support::ASKS_BEFORE_CHANGES,
+        ))),
+        ..agent.agent().unwrap().clone()
+    }
+    .into();
+    let start = || call_for(&fixture, fixture.reply_id, "start_run", 1, None);
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    state.listen_to_session(fixture.session_id, events).await;
+    let says_no = async {
+        let (approval_id, ..) = super::tests::next_question(&mut listened).await;
+        super::tests::answer_question(
+            &fixture,
+            approval_id,
+            swage_protocol::client::approval::ApprovalDecisionValue::Rejected,
+            swage_protocol::client::question::AnswerScope::Once,
+        )
+        .await;
+    };
+    let within = std::time::Duration::from_secs(30);
+    let asked = async { tokio::join!(invoke(state, &agent, start()), says_no) };
+    let (refused, ()) = Box::pin(tokio::time::timeout(within, asked))
+        .await
+        .expect("the person is asked about the agent's run");
+    refused.expect_err("the person did not let the agent start a run");
+    invoke(state, &person, start())
+        .await
+        .expect("the person's own press does as before");
 }
 
 /// An agent stopped while its control waits stops the control with it, and

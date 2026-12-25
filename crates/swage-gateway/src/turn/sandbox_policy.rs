@@ -444,7 +444,12 @@ impl TurnSandbox {
         let (Some(_), Some(turn_id)) = (&self.egress, self.source.turn_id) else {
             return Vec::new();
         };
-        crate::egress::hosts_refused_since(self.source.access.state.storage.as_ref(), turn_id, since).await
+        crate::egress::hosts_refused_since(
+            self.source.access.state.storage.as_ref(),
+            turn_id,
+            since,
+        )
+        .await
     }
 
     /// Whether the turn's tool calls run in a sandbox process, and so

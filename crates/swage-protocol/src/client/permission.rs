@@ -54,6 +54,15 @@ impl PermissionPreset {
         }
     }
 
+    /// The one of the two that lets an agent do less.
+    pub fn narrower(self, other: Self) -> Self {
+        if other.is_narrower_than(self) {
+            other
+        } else {
+            self
+        }
+    }
+
     /// Whether this way holds an agent to less than `other` does: what a
     /// session is moved to with its work stopped first, and which of two
     /// ways work handed from one agent to another runs under.
@@ -129,6 +138,15 @@ impl PermissionChoice {
         }
     }
 
+    /// What holds an agent to both: the narrower way of the two, asking
+    /// before changes where either does.
+    pub fn narrower(self, other: Self) -> Self {
+        Self {
+            preset: self.preset.narrower(other.preset),
+            ask_before_changes: self.ask_before_changes || other.ask_before_changes,
+        }
+    }
+
     /// Whether moving to this from `other` holds an agent to less in either
     /// respect: a session is moved so with its work stopped first.
     pub fn narrows(self, other: Self) -> bool {
@@ -197,4 +215,39 @@ pub enum PermissionPresetResponse {
         offered: Vec<AnswerScope>,
         prompt: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PermissionChoice;
+    use super::PermissionPreset::{TakesWhatItNeeds, Unrestricted, UnrestrictedButAsks, Workspace};
+
+    #[test]
+    fn the_narrower_preset_is_the_one_that_lets_an_agent_do_less() {
+        for (one, other, narrower) in [
+            (Workspace, TakesWhatItNeeds, Workspace),
+            (Workspace, Unrestricted, Workspace),
+            (TakesWhatItNeeds, UnrestrictedButAsks, TakesWhatItNeeds),
+            (UnrestrictedButAsks, Unrestricted, UnrestrictedButAsks),
+            (Unrestricted, Unrestricted, Unrestricted),
+        ] {
+            assert_eq!(one.narrower(other), narrower);
+            assert_eq!(other.narrower(one), narrower);
+        }
+    }
+
+    /// Neither of two choices need hold an agent to less in both respects.
+    #[test]
+    fn two_choices_together_hold_an_agent_to_the_less_of_each() {
+        let asking = PermissionChoice {
+            preset: Unrestricted,
+            ask_before_changes: true,
+        };
+        let both = PermissionChoice {
+            preset: Workspace,
+            ask_before_changes: true,
+        };
+        assert_eq!(asking.narrower(Workspace.into()), both);
+        assert_eq!(PermissionChoice::from(Workspace).narrower(asking), both);
+    }
 }

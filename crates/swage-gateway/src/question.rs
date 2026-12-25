@@ -26,7 +26,7 @@ use swage_protocol::client::resource::Standing;
 use swage_storage::model::ApprovalRequest;
 use uuid::Uuid;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{error::ApiError, plugin::process::limits_changed, state::AppState};
 
 /// Where a session's questions are asked: the session, and its topic where
 /// it runs under one. A session started without a topic belongs to the
@@ -210,16 +210,28 @@ pub(crate) async fn forget_remembered_answer(
     // each looks again before its next command, as it does when an answer is
     // kept.
     state.sandbox_grants.changed();
-    // The browser keeps the sites it has decided.
-    if let QuestionSubject::Site { host } = answer.subject
-        && let Some(browser) = state.browser_runtime.host().await
-    {
-        let session = match answer.remembered_for {
-            RememberedFor::Session { session_id } => Some(session_id.to_string()),
-            // Site questions offer session and install scopes.
-            RememberedFor::Topic { .. } | RememberedFor::Everywhere => None,
-        };
-        browser.forget_site(&host, session.as_deref());
+    match answer.subject {
+        // A plugin's process keeps the reach it was started with.
+        QuestionSubject::Location { .. }
+        | QuestionSubject::Unsandboxed
+        | QuestionSubject::Resource { .. } => {
+            limits_changed(&state, answer.remembered_for.into()).await;
+        }
+        // The browser keeps the sites it has decided.
+        QuestionSubject::Site { host } => {
+            if let Some(browser) = state.browser_runtime.host().await {
+                let session = match answer.remembered_for {
+                    RememberedFor::Session { session_id } => Some(session_id.to_string()),
+                    // Site questions offer session and install scopes.
+                    RememberedFor::Topic { .. } | RememberedFor::Everywhere => None,
+                };
+                browser.forget_site(&host, session.as_deref());
+            }
+        }
+        QuestionSubject::ToolCall { .. }
+        | QuestionSubject::Skill { .. }
+        | QuestionSubject::Secret { .. }
+        | QuestionSubject::Unrestricted => {}
     }
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
