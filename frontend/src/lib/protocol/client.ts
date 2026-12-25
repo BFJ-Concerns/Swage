@@ -3,6 +3,7 @@
 // change the manifest and regenerate.
 
 import type { AccessStatusResponse } from "./AccessStatusResponse";
+import type { AllowStoredLoginRequest } from "./AllowStoredLoginRequest";
 import type { AnswerWorkflowRunHoldRequest } from "./AnswerWorkflowRunHoldRequest";
 import type { AnswerWorkflowRunHoldResponse } from "./AnswerWorkflowRunHoldResponse";
 import type { ApprovalDecisionRequest } from "./ApprovalDecisionRequest";
@@ -710,7 +711,12 @@ export async function storeRequestedLogin(id: string, body: StoreRequestedLoginR
   return request<LoginRequest>("POST", `/api/login-requests/${encodeURIComponent(id)}/store`, body);
 }
 
-/** Decline to store a login an agent asked for. */
+/** Let the agent that asked for a login use the one of that name the person already has. */
+export async function allowStoredLogin(id: string, body: AllowStoredLoginRequest): Promise<LoginRequest> {
+  return request<LoginRequest>("POST", `/api/login-requests/${encodeURIComponent(id)}/allow`, body);
+}
+
+/** Decline to give an agent the login it asked for. */
 export async function declineLoginRequest(id: string): Promise<LoginRequest> {
   return request<LoginRequest>("POST", `/api/login-requests/${encodeURIComponent(id)}/decline`);
 }

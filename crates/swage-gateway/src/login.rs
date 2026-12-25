@@ -72,20 +72,25 @@ pub(crate) fn resource(record: &SecretRecord) -> Resource {
     })
 }
 
+/// Whether the person lets the agent `agent_id` use `login`, as far as the
+/// agent's own permissions go.
+fn admits(login: &SecretRecord, agent_id: &str) -> bool {
+    let named = login.details.agents.as_ref();
+    named.is_none_or(|agents| agents.iter().any(|agent| agent == agent_id))
+}
+
 /// Tell `access` what the person decided about each of `logins` for the agent
 /// `agent_id`.
 pub(crate) fn add_to(access: &mut RunAccess, logins: &[SecretRecord], agent_id: &str) {
     for login in logins {
-        let named = login
-            .details
-            .agents
-            .as_ref()
-            .map(|agents| agents.iter().any(|agent| agent == agent_id));
-        let list = match (named, login.details.waits_for_yes) {
-            (Some(false), _) => &mut access.refused,
-            (_, true) => &mut access.asks,
-            (Some(true), false) => &mut access.held,
-            (None, false) => continue,
+        let list = if !admits(login, agent_id) {
+            &mut access.refused
+        } else if login.details.waits_for_yes {
+            &mut access.asks
+        } else if login.details.agents.is_some() {
+            &mut access.held
+        } else {
+            continue;
         };
         list.push(resource(login));
     }

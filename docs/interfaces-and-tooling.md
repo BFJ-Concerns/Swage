@@ -1663,13 +1663,18 @@ restore it.
 
 #### When an agent asks for a login
 
-An agent that needs a login it lacks can ask you to store one. A box opens
-over the foot of the conversation, saying what the login is for. What you
-type there goes to your logins and is not part of the conversation: no model
-sees it, and it is not sent to a linked chat app. The agent is then told that
-the login is there, by its name, and goes on. **Don't store it** tells the
-agent no. **Later** puts the box away, and the request waits under Settings →
-Logins too.
+An agent that needs a login it lacks can ask you to store one. A box opens over
+the foot of the conversation, saying what the login is for. What you type there
+goes to your logins and is not part of the conversation: no model sees it, and
+it is not sent to a linked chat app. The agent is then told that the login is
+there, by its name, and goes on. Its next reply goes where the last one went, a
+linked chat app included. **Don't store it** tells the agent no. **Later** puts
+the box away, and the request waits under Settings → Logins too.
+
+You may already have a login of the name the agent asked for that it may not
+use. The box then shows you that login. **Let … use it** opens it to the agent
+that asked. **Enter a different login** stores another under a name of its
+own. The agent is not told that you have one it may not use.
 
 If you talk to the agent by voice or from a linked chat app such as Telegram,
 open Swage to enter the login. A password you say or send as a message reaches
@@ -1697,8 +1702,8 @@ agent sees, finds the same login.
 `swage-login` works only for a program that belongs to an agent's run on the
 machine Swage runs on, in the sandbox or out of it, whether you are in the
 conversation or a schedule started the run. It gives a login only where the
-agent may use it. Where a login waits for your yes, the agent names it with
-the command, and you are asked before the command starts. A login kept for one
+agent may use it. Where a login waits for your yes, the agent names it with the
+command, and you are asked before the command starts. A login kept for one
 website is typed there and given to no program. Each fetch is in the audit
 trail and counts as the login's last use. What a program prints has the login
 blanked before the model reads it. A one-time code is blanked for ten minutes,

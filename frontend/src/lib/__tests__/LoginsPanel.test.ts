@@ -8,7 +8,7 @@ import { emptySettings } from "./fixtures/settings";
 vi.mock("../protocol/client", () => ({
   listSecrets: vi.fn(), createSecret: vi.fn(), changeSecret: vi.fn(), rotateSecret: vi.fn(), revokeSecret: vi.fn(),
   restoreSecret: vi.fn(), removeSecret: vi.fn(), listLoginRequests: vi.fn(), storeRequestedLogin: vi.fn(),
-  declineLoginRequest: vi.fn(),
+  declineLoginRequest: vi.fn(), allowStoredLogin: vi.fn(),
 }));
 vi.mock("../api/agent-definitions", () => ({
   listEffectiveAgentDefinitions: vi.fn(async () => [{ id: "writer", display_name: "Writer" }]),
@@ -183,6 +183,24 @@ it("takes the login an agent waits for, and tells the agent no", async () => {
   button("Don’t store bank").click();
   await settle();
   expect(generated.declineLoginRequest).toHaveBeenCalledWith("r2");
+});
+
+it("lets the agent that asked use the login the person has", async () => {
+  asks({
+    id: "r1", session_id: "s1", agent_id: "writer", name: "library card", purpose: "To renew a book",
+    material_kind: "password", state: "waiting", created_at: "2026-12-01T00:00:00Z",
+    already_stored: secret({ details: { agents: ["tidier"] } }),
+  });
+  vi.mocked(generated.allowStoredLogin).mockResolvedValue({} as never);
+  await open();
+  const waiting = document.querySelector('[aria-label="Logins agents are waiting for"]')!;
+  expect(waiting.textContent).toContain("You already have a login called Library card");
+  expect(waiting.textContent).toContain("Tidier only");
+  asks();
+  button("Let Writer use it").click();
+  await settle();
+  expect(generated.allowStoredLogin).toHaveBeenCalledWith("r1", { secret_id: "l1" });
+  expect(document.body.textContent).toContain("Writer can use Library card.");
 });
 
 it("says where the value of a removed login still is", async () => {

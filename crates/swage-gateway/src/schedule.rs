@@ -2042,6 +2042,18 @@ async fn deliver_run_output(
     .await
 }
 
+/// Where the runs of a schedule send their output: nowhere, once it is
+/// deleted.
+pub(crate) async fn output_targets(
+    state: &AppState,
+    schedule_id: Uuid,
+) -> Result<Vec<DeliveryTarget>, GatewayError> {
+    match state.storage.get_schedule(schedule_id).await? {
+        Some(schedule) => schedule_targets(&schedule),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// Where a schedule's stored routing sends what its runs produce.
 fn schedule_targets(schedule: &Schedule) -> Result<Vec<DeliveryTarget>, GatewayError> {
     let routing: DeliveryRoutingRequest = serde_json::from_value(schedule.delivery_routing.clone())

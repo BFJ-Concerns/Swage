@@ -7,6 +7,7 @@ import type { ServerEvent } from "../types";
 
 vi.mock("../protocol/client", () => ({
   listLoginRequests: vi.fn(), storeRequestedLogin: vi.fn(), declineLoginRequest: vi.fn(), createSecret: vi.fn(),
+  allowStoredLogin: vi.fn(),
 }));
 
 const request = (over: object = {}) => ({
@@ -76,6 +77,31 @@ it("can be put away and brought back, and takes no for an answer", async () => {
   button("Don’t store it").click();
   await settle();
   expect(generated.declineLoginRequest).toHaveBeenCalledWith("r1");
+  expect(document.querySelector("[role=dialog]")).toBeNull();
+});
+
+it("offers the login the person has of that name, or to enter another", async () => {
+  const already_stored = {
+    id: "l1", name: "Mail", material_kind: "password", scope_kind: "global", details: { username: "ada", agents: ["diary"] },
+  };
+  asks(request({ already_stored }));
+  vi.mocked(generated.allowStoredLogin).mockResolvedValue(request({ state: "stored" }) as never);
+  await show();
+  const box = document.querySelector("[role=dialog]")!;
+  expect(box.textContent).toContain("You already have a login called Mail. Writer may not use it");
+  expect(box.textContent).toContain("diary only");
+  expect(value()).toBeNull();
+  button("Enter a different login").click();
+  await settle();
+  expect(value()).not.toBeNull();
+  expect(document.querySelector<HTMLInputElement>('input[placeholder="Work mail"]')!.value).toBe("");
+
+  unmount(component);
+  await show();
+  button("Let Writer use it").click();
+  await settle();
+  expect(generated.allowStoredLogin).toHaveBeenCalledWith("r1", { secret_id: "l1" });
+  expect(generated.storeRequestedLogin).not.toHaveBeenCalled();
   expect(document.querySelector("[role=dialog]")).toBeNull();
 });
 

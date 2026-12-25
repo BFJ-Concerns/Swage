@@ -591,6 +591,10 @@ fn api_routes() -> Router<AppState> {
             post(handlers::secrets::store_requested_login),
         )
         .route(
+            "/api/login-requests/{id}/allow",
+            post(handlers::secrets::allow_stored_login),
+        )
+        .route(
             "/api/login-requests/{id}/decline",
             post(handlers::secrets::decline_login_request),
         )

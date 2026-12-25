@@ -9,6 +9,8 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::test_support::make_state_with_session;
+use swage_storage::MessageOrigin;
+use swage_storage::fixtures::FIXTURE_AGENT_ID as ASKER;
 
 const VALUE: &str = "a-stored-password-51c2";
 
@@ -16,7 +18,7 @@ fn mail(session_id: Uuid) -> NewLoginRequest {
     NewLoginRequest {
         session_id,
         turn_id: None,
-        agent_id: "post".into(),
+        agent_id: ASKER.into(),
         name: "mail".into(),
         purpose: "fetching your mail".into(),
         material_kind: "password".into(),
@@ -96,7 +98,7 @@ async fn a_login_entered_for_a_request_is_kept_for_its_agent_and_the_conversatio
     assert_eq!(logins[0].name, "work mail");
     assert_eq!(
         logins[0].details.agents.as_deref(),
-        Some(&["diary".to_owned(), "post".to_owned()][..]),
+        Some(&["diary".to_owned(), ASKER.to_owned()][..]),
         "the agent that asked may use it"
     );
     let heard = told(&state, session_id).await;
@@ -150,14 +152,151 @@ async fn a_request_can_be_declined_and_is_met_by_a_login_stored_in_settings() {
     );
     let heard = told(&state, session_id).await;
     assert_eq!(heard.len(), 2, "{heard:?}");
-    assert!(heard[0].contains("chose not to store"), "{heard:?}");
+    assert!(heard[0].contains("chose not to give you"), "{heard:?}");
     assert!(heard[1].contains("login:Mail"), "{heard:?}");
 
     // What is stored is not asked for again.
     let refused = ask(&state, mail(session_id)).await.unwrap_err();
     let refused = refused.to_string();
     assert!(refused.contains("already stored"), "{refused}");
-    assert!(refused.contains("Settings, under Logins"), "{refused}");
+}
+
+async fn stored(state: &AppState, name: &str, details: Value) -> Value {
+    let request = json!({
+        "name": name,
+        "material_kind": "password",
+        "owner_kind": "operator",
+        "backend_kind": "managed",
+        "scope_kind": "global",
+        "scope_id": null,
+        "value": VALUE,
+        "external_reference": null,
+        "details": details,
+    });
+    let (status, created) = call(state, "POST", "/api/secrets", request).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    created
+}
+
+async fn waiting_with(state: &AppState) -> Value {
+    let (status, listed) = call(state, "GET", "/api/login-requests", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    listed["requests"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_that_leaves_the_asking_agent_out_settles_nothing_until_the_person_lets_it_in() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = make_state_with_session(Vec::new()).await;
+    state
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
+    let first = ask(&state, mail(session_id)).await.unwrap();
+    // The person stores one of that name for another agent alone, in Settings.
+    let login = stored(&state, "Mail", json!({ "agents": ["diary"] })).await;
+    let waiting = waiting_with(&state).await;
+    assert_eq!(waiting[0]["id"], first.id.to_string());
+    assert_eq!(waiting[0]["already_stored"]["id"], login["id"]);
+    assert!(told(&state, session_id).await.is_empty());
+
+    // Asked again, the agent learns no more than it did the first time.
+    assert_eq!(ask(&state, mail(session_id)).await.unwrap().id, first.id);
+
+    let uri = format!("/api/login-requests/{}/allow", first.id);
+    let other = json!({ "secret_id": Uuid::new_v4() });
+    let (status, refused) = call(&state, "POST", &uri, other).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+
+    let shown = json!({ "secret_id": login["id"] });
+    let (status, settled) = call(&state, "POST", &uri, shown).await;
+    assert_eq!(status, StatusCode::OK, "{settled}");
+    assert_eq!(settled["state"], "stored");
+    assert_eq!(settled["secret_id"], login["id"]);
+    let kept = state.secret_manager.usable_logins().await.unwrap();
+    assert_eq!(kept.len(), 1, "no second login was made");
+    assert_eq!(
+        kept[0].details.agents.as_deref(),
+        Some(&["diary".to_owned(), ASKER.to_owned()][..])
+    );
+    let heard = told(&state, session_id).await;
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    assert!(heard[0].contains("login:Mail"), "{heard:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_met_when_a_login_is_opened_to_its_agent_or_restored() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = make_state_with_session(Vec::new()).await;
+    state
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
+    let login = stored(&state, "mail", json!({ "agents": [] })).await;
+    ask(&state, mail(session_id)).await.unwrap();
+    let uri = format!("/api/secrets/{}/details", login["id"].as_str().unwrap());
+    let open = json!({ "name": "mail", "details": { "agents": null } });
+    let (status, changed) = call(&state, "PUT", &uri, open).await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(told(&state, session_id).await.len(), 1);
+
+    let bank = stored(&state, "bank", json!({ "agents": ["diary"] })).await;
+    let mut wanted = mail(session_id);
+    wanted.name = "bank".into();
+    ask(&state, wanted.clone()).await.unwrap();
+    let uri = format!("/api/secrets/{}", bank["id"].as_str().unwrap());
+    for (method, uri, body) in [
+        ("POST", format!("{uri}/revoke"), Value::Null),
+        (
+            "PUT",
+            format!("{uri}/details"),
+            json!({ "name": "bank", "details": {} }),
+        ),
+    ] {
+        let (status, changed) = call(&state, method, &uri, body).await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        assert_eq!(told(&state, session_id).await.len(), 1, "still revoked");
+    }
+    // An agent that asks for a login that is stored and revoked is told so.
+    wanted.agent_id = "diary".into();
+    let refused = ask(&state, wanted).await.unwrap_err().to_string();
+    assert!(refused.contains("cannot be used"), "{refused}");
+    let (status, restored) = call(&state, "POST", &format!("{uri}/restore"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(told(&state, session_id).await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_helper_asks_for_is_heard_of_by_the_conversation_that_set_it_to_work() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = make_state_with_session(Vec::new()).await;
+    state
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
+    let topic_id = state
+        .storage
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+    let mut helper = swage_storage::fixtures::new_session(topic_id);
+    helper.agent_id = "post".into();
+    helper.origin = swage_storage::SessionOrigin::Delegation {
+        parent_session_id: session_id,
+    };
+    let helper = state.storage.create_session(helper).await.unwrap();
+    let own = ask(&state, mail(session_id)).await.unwrap();
+    let mut wanted = mail(helper.id);
+    wanted.agent_id = "post".into();
+    let request = ask(&state, wanted).await.unwrap();
+    assert_eq!(request.session_id, session_id, "where the person looks");
+    assert_ne!(request.id, own.id, "each agent's request is its own");
+
+    let uri = format!("/api/login-requests/{}/decline", request.id);
+    let (status, declined) = call(&state, "POST", &uri, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{declined}");
+    let heard = told(&state, session_id).await;
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    assert!(heard[0].contains("the agent `post`"), "{heard:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

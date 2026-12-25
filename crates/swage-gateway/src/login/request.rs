@@ -6,20 +6,31 @@
 //! asked and in Settings under Logins, and the box sends it straight to the
 //! list every login is kept in. The value is in no message, so no model, no
 //! linked channel and no record of the conversation has it. The conversation
-//! is then told that the login is there, or that the person would not store
-//! it, and the agent goes on from that. A request waits through a restart
-//! until somebody settles it.
+//! is then told that the login is there, or that the person said no, and the
+//! agent goes on from that (`crate::resumption`). A request waits through a
+//! restart until somebody settles it.
+//!
+//! A request is met by a stored login of its name that the asking agent may
+//! use, however that login came to be there. The person may have one of that
+//! name that leaves the agent out. The agent is not told of it, and the box
+//! shows it to the person, who can let the agent use it ([`allow`]) or enter
+//! another.
 
 use uuid::Uuid;
 
 use swage_core::GatewayError;
-use swage_protocol::hosting::{CreateSecretRequest, LoginRequest, StoreRequestedLoginRequest};
-use swage_storage::{MessageOrigin, NewAuditEvent, NewLoginRequest};
+use swage_protocol::hosting::{
+    ChangeSecretRequest, CreateSecretRequest, LoginRequest, StoreRequestedLoginRequest,
+    WaitingLoginRequest,
+};
+use swage_storage::{NewAuditEvent, NewLoginRequest, SecretRecord};
+
+use super::admits;
 
 use crate::config_change::ConfigChangeCaller;
 use crate::secret::{
-    GLOBAL_SCOPE, MANAGED_BACKEND, PERSON_OWNER, SITE_SCOPE, SecretManager, presented_by_swage,
-    same_login_name, site_scope_origin,
+    GLOBAL_SCOPE, MANAGED_BACKEND, PERSON_OWNER, SITE_SCOPE, SecretManager, is_login,
+    presented_by_swage, same_login_name, secret_response, site_scope_origin,
 };
 use crate::service::announce_session_updated;
 use crate::state::AppState;
@@ -27,8 +38,17 @@ use crate::state::AppState;
 const ALREADY_SETTLED: &str =
     "That login has already been stored, or the request for it declined. Nothing was changed.";
 
-/// Ask the person to store a login. Asking again for one that is still waiting
-/// in the same conversation is the same request.
+/// The login called `name` that an agent could be allowed to use, among those
+/// that can be used now. One kept for a provider or a plugin is for no agent.
+fn openable<'a>(usable: &'a [SecretRecord], name: &str) -> Option<&'a SecretRecord> {
+    usable.iter().find(|login| {
+        [GLOBAL_SCOPE, SITE_SCOPE].contains(&login.scope_kind.as_str())
+            && same_login_name(&login.name, name)
+    })
+}
+
+/// Ask the person to store a login. An agent that asks again for one that is
+/// still waiting in the same conversation makes the same request.
 pub(crate) async fn ask(
     state: &AppState,
     mut wanted: NewLoginRequest,
@@ -48,31 +68,65 @@ pub(crate) async fn ask(
         Some(site) => Some(site_scope_origin(Some(site))?),
         None => None,
     };
-    let stored = state.storage.list_secrets().await?;
-    if let Some(login) = stored
+    let usable = state.secret_manager.usable_logins().await?;
+    if let Some(login) = openable(&usable, &wanted.name) {
+        // One that leaves this agent out is the person's to open to it, and
+        // the box they answer in offers that.
+        if admits(login, &wanted.agent_id) {
+            return invalid(format!(
+                "a login called \"{}\" is already stored, and `list` shows how you may use it",
+                login.name
+            ));
+        }
+    } else if let Some(login) = state
+        .storage
+        .list_secrets()
+        .await?
         .iter()
-        .find(|login| crate::secret::is_login(login) && same_login_name(&login.name, &wanted.name))
+        .find(|login| is_login(login) && same_login_name(&login.name, &wanted.name))
     {
         return invalid(format!(
-            "a login called \"{}\" is already stored; the person chooses which agents may use it \
-             in Settings, under Logins",
+            "a login called \"{}\" is stored but cannot be used as it stands; the person can \
+             change that in Settings, under Logins",
             login.name
         ));
     }
+    wanted.session_id = crate::resumption::conversation_of(state, wanted.session_id).await?;
     let waiting = state
         .storage
         .waiting_login_requests(Some(wanted.session_id))
         .await?;
-    if let Some(waiting) = waiting
-        .into_iter()
-        .find(|request| same_login_name(&request.name, &wanted.name))
-    {
+    if let Some(waiting) = waiting.into_iter().find(|request| {
+        request.agent_id == wanted.agent_id && same_login_name(&request.name, &wanted.name)
+    }) {
         return Ok(waiting);
     }
     let request = state.storage.create_login_request(wanted).await?;
     record(state, &request, "asked", None).await?;
     announce_session_updated(&state.broadcast, request.session_id);
     Ok(request)
+}
+
+/// The requests waiting for the person, in one conversation or in all, each
+/// with the login of its name they already have, where that leaves out the
+/// agent that asked.
+pub(crate) async fn list_waiting(
+    state: &AppState,
+    session_id: Option<Uuid>,
+) -> Result<Vec<WaitingLoginRequest>, GatewayError> {
+    let requests = state.storage.waiting_login_requests(session_id).await?;
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let usable = state.secret_manager.usable_logins().await?;
+    Ok(requests
+        .into_iter()
+        .map(|request| WaitingLoginRequest {
+            already_stored: openable(&usable, &request.name)
+                .map(|login| secret_response(login.clone(), None)),
+            request,
+        })
+        .collect())
 }
 
 /// Store the login the person entered for a request, for `caller`.
@@ -120,11 +174,54 @@ pub(crate) async fn store(
     };
     carry_on(state, &settled, &login.name).await;
     // Another conversation may be waiting for the same login.
-    settle_with(state, login.id, &login.name).await?;
+    settle_met(state).await?;
     Ok(settled)
 }
 
-/// Decline to store a login.
+/// Let the agent that asked use `login_id`, the login of that name the person
+/// already has, for `caller`.
+pub(crate) async fn allow(
+    state: &AppState,
+    caller: ConfigChangeCaller<'_>,
+    id: Uuid,
+    login_id: Uuid,
+) -> Result<LoginRequest, GatewayError> {
+    let request = waiting(state, id).await?;
+    let usable = state.secret_manager.usable_logins().await?;
+    let login = openable(&usable, &request.name)
+        .filter(|login| login.id == login_id)
+        .ok_or_else(|| {
+            GatewayError::ValidationError(format!(
+                "The login called \"{}\" has changed since you were shown it. Nothing was changed. \
+                 Look at it again in Settings, under Logins.",
+                request.name
+            ))
+        })?;
+    if !admits(login, &request.agent_id) {
+        let mut details = login.details.clone();
+        details
+            .agents
+            .get_or_insert_default()
+            .push(request.agent_id.clone());
+        SecretManager::for_changes(state, caller)
+            .change_secret(
+                login.id,
+                ChangeSecretRequest {
+                    name: login.name.clone(),
+                    details,
+                },
+            )
+            .await?;
+    }
+    settle_met(state).await?;
+    Ok(state
+        .storage
+        .get_login_request(id)
+        .await?
+        .unwrap_or(request))
+}
+
+/// Decline to give an agent the login it asked for.
 pub(crate) async fn decline(state: &AppState, id: Uuid) -> Result<LoginRequest, GatewayError> {
     waiting(state, id).await?;
     let declined = state
@@ -136,21 +233,24 @@ pub(crate) async fn decline(state: &AppState, id: Uuid) -> Result<LoginRequest, 
     Ok(declined)
 }
 
-/// Settle every request still waiting for a login of this name, once the
-/// person has stored one, whether in Settings or for one of the requests.
-pub(crate) async fn settle_with(
-    state: &AppState,
-    login_id: Uuid,
-    name: &str,
-) -> Result<(), GatewayError> {
-    for request in state.storage.waiting_login_requests(None).await? {
-        if same_login_name(&request.name, name)
+/// Settle every request that a stored login now meets: one of its name that
+/// the agent that asked may use. Called whenever a login has been stored,
+/// opened to an agent or made usable again.
+pub(crate) async fn settle_met(state: &AppState) -> Result<(), GatewayError> {
+    let requests = state.storage.waiting_login_requests(None).await?;
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let usable = state.secret_manager.usable_logins().await?;
+    for request in requests {
+        if let Some(login) = openable(&usable, &request.name)
+            && admits(login, &request.agent_id)
             && let Some(settled) = state
                 .storage
-                .settle_login_request(request.id, Some(login_id))
+                .settle_login_request(request.id, Some(login.id))
                 .await?
         {
-            carry_on(state, &settled, name).await;
+            carry_on(state, &settled, &login.name).await;
         }
     }
     Ok(())
@@ -184,51 +284,33 @@ async fn carry_on(state: &AppState, request: &LoginRequest, name: &str) {
 async fn tell(state: &AppState, request: &LoginRequest, name: &str) -> Result<(), GatewayError> {
     record(state, request, request.state.as_str(), Some(name)).await?;
     announce_session_updated(&state.broadcast, request.session_id);
-    let told = if request.secret_id.is_some() {
-        format!(
-            "The login you asked for as \"{}\" is now stored in Swage as `login:{name}`. `list` in \
-             the `login` tool shows how you may use it. Carry on with what you needed it for.",
-            request.name
-        )
-    } else {
-        format!(
-            "The person chose not to store the login you asked for as \"{}\". Do what you can \
-             without it and say what is left undone. Ask for it again only if they bring it up.",
-            request.name
-        )
+    let conversation = state.storage.get_session(request.session_id).await?;
+    // A helper's request is taken up by the agent that gave it its work.
+    let own = conversation.is_none_or(|session| session.agent_id == request.agent_id);
+    let (asked_as, agent) = (&request.name, &request.agent_id);
+    let told = match (request.secret_id.is_some(), own) {
+        (true, true) => format!(
+            "The login you asked for as \"{asked_as}\" is now stored in Swage as `login:{name}`. \
+             `list` in the `login` tool shows how you may use it. Carry on with what you needed it \
+             for."
+        ),
+        (true, false) => format!(
+            "The login that the agent `{agent}`, working for this conversation, asked for as \
+             \"{asked_as}\" is now stored in Swage as `login:{name}`, and that agent may use it. \
+             Carry on with what it was needed for."
+        ),
+        (false, true) => format!(
+            "The person chose not to give you the login you asked for as \"{asked_as}\". Do what \
+             you can without it and say what is left undone. Ask for it again only if they bring \
+             it up."
+        ),
+        (false, false) => format!(
+            "The person chose not to give the agent `{agent}`, working for this conversation, the \
+             login it asked for as \"{asked_as}\". Do what you can without it and say what is \
+             left undone. Ask for it again only if they bring it up."
+        ),
     };
-    let asked_in = match request.turn_id {
-        Some(turn_id) => state.storage.get_turn(turn_id).await?,
-        None => None,
-    }
-    .map(|turn| turn.thread_id);
-    let in_thread = |thread_id| {
-        crate::thread_selection::resolve_thread_for_session(
-            state.storage.as_ref(),
-            request.session_id,
-            thread_id,
-        )
-    };
-    // A branch abandoned since takes no more turns, so the word of it goes to
-    // the main thread.
-    let thread = match in_thread(asked_in).await {
-        Err(_) if asked_in.is_some() => in_thread(None).await,
-        found => found,
-    }?;
-    let found_holding = state
-        .turn_ownership
-        .session(request.session_id)
-        .holder()
-        .await;
-    crate::turn_queue::queue_input(
-        state,
-        request.session_id,
-        thread.id,
-        crate::turn::TurnInput::text(&told).with_origin(MessageOrigin::Platform),
-        found_holding,
-    )
-    .await?;
-    Ok(())
+    crate::resumption::take_up(state, request.session_id, request.turn_id, &told).await
 }
 
 async fn record(

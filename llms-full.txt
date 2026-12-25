@@ -3719,12 +3719,26 @@ one-time code is registered for ten minutes from when it is given.
 which holds the name, purpose, kind, user name and site and never a value, and
 returns at once. `GET /api/login-requests?session_id=` lists those waiting.
 `POST /api/login-requests/{id}/store` creates the login, adding the asking
-agent to `agents` where that is a list, and
-`POST /api/login-requests/{id}/decline` declines. Neither is offered to an
-agent (`THE_PERSONS_ALONE`). Storing a login of the same name in any other way
-settles the request too, as storing one for another conversation's request
-does. The conversation is then queued a message of platform
-origin with the login's name, or word that it was declined. A settled request
+agent to `agents` where that is a list.
+`POST /api/login-requests/{id}/decline` declines. None of these is offered to an
+agent (`THE_PERSONS_ALONE`).
+
+A request is met by a usable login of its name, at the `global` or `site`
+scope, that the asking agent may use. `request::settle_met` settles every
+request so met whenever a login is created, generated, changed or restored,
+through whatever route. A login of the name that leaves the agent out meets
+nothing: the list gives it to the person as `already_stored`,
+`POST /api/login-requests/{id}/allow` adds the agent to it, and no answer to the
+agent mentions it. The same agent asking again in the same conversation makes
+the same request.
+
+The conversation is then queued a message of platform origin with the login's
+name, or word that it was declined (`resumption::take_up`). The message
+carries the destinations of the turn that asked, so the reply goes to the
+chats that turn answered, while they are still linked to the conversation, and
+to where its schedule sends output. A request made by a delegated agent or a
+workflow's worker belongs to the conversation that handed the work on
+(`resumption::conversation_of`). A settled request
 answers `validation_error`. Audit events: `login_request_asked`,
 `login_request_stored`, `login_request_declined`.
 

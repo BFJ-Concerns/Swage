@@ -311,6 +311,7 @@ fn typescript_bindings_are_regenerated() {
     hosting::LoginRequestQuery::export_all(&cfg).expect("export login request query");
     hosting::LoginRequestListResponse::export_all(&cfg).expect("export login requests");
     hosting::StoreRequestedLoginRequest::export_all(&cfg).expect("export requested login");
+    hosting::AllowStoredLoginRequest::export_all(&cfg).expect("export allowed login");
     hosting::SecretValidationResponse::export_all(&cfg).expect("export secret validation response");
     hosting::SecretListResponse::export_all(&cfg).expect("export governed secret choices");
     hosting::PresenceSnapshotResponse::export_all(&cfg).expect("export hosting presence");

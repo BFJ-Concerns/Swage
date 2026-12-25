@@ -10,9 +10,11 @@
 <script lang="ts">
   import * as generated from "../protocol/client";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
-  import { answer, creation, draftFor, emptyDraft, type LoginAgent, type LoginDraft } from "../logins";
-  import type { LoginRequest } from "../protocol/LoginRequest";
+  import { answer, creation, draftBeside, draftFor, emptyDraft, type LoginAgent, type LoginDraft } from "../logins";
+  import type { SecretResponse } from "../protocol/SecretResponse";
+  import type { WaitingLoginRequest } from "../protocol/WaitingLoginRequest";
   import LoginForm from "./LoginForm.svelte";
+  import StoredLoginOffer from "./StoredLoginOffer.svelte";
 
   interface Props {
     sessionId: string;
@@ -28,10 +30,12 @@
     sessionId, agentId, agents, showing = $bindable(false), openChannel = openSharedWorkSurfaceChannel,
   }: Props = $props();
 
-  let waiting = $state<LoginRequest[]>([]);
+  let waiting = $state<WaitingLoginRequest[]>([]);
   // The requests the person put away for now, by id.
   let putAway = $state<string[]>([]);
   let adding = $state(false);
+  // The request the person enters another login for, though they have one of its name.
+  let another = $state<string | null>(null);
 
   const request = $derived(waiting.find((asked) => !putAway.includes(asked.id)));
   const more = $derived(waiting.filter((asked) => !putAway.includes(asked.id)).length - 1);
@@ -82,12 +86,17 @@
     waiting = waiting.filter((other) => other.id !== id);
   }
 
-  async function store(asked: LoginRequest, draft: LoginDraft): Promise<void> {
+  async function store(asked: WaitingLoginRequest, draft: LoginDraft): Promise<void> {
     await generated.storeRequestedLogin(asked.id, answer(draft));
     settled(asked.id);
   }
 
-  async function decline(asked: LoginRequest): Promise<void> {
+  async function allow(asked: WaitingLoginRequest, login: SecretResponse): Promise<void> {
+    await generated.allowStoredLogin(asked.id, { secret_id: login.id });
+    settled(asked.id);
+  }
+
+  async function decline(asked: WaitingLoginRequest): Promise<void> {
     await generated.declineLoginRequest(asked.id);
     settled(asked.id);
   }
@@ -126,12 +135,20 @@
         <button type="button" class="btn small quiet" title="Put this away. It stays in Settings, under Logins, until you answer it." onclick={() => (putAway = [...putAway, request.id])}>Later</button>
       </header>
       <p class="purpose">{request.purpose}</p>
-      {@render privacy()}
-      <LoginForm
-        start={draftFor(request)} {agents} askedBy={request.agent_id} compact
-        saveLabel="Store login" save={(draft) => store(request, draft)}
-        leaveLabel="Don’t store it" leave={() => decline(request)}
-      />
+      {#if request.already_stored && another !== request.id}
+        {@const login = request.already_stored}
+        <StoredLoginOffer
+          {login} agent={nameOf(request.agent_id)} {agents} allow={() => allow(request, login)}
+          another={() => { another = request.id; }} decline={() => decline(request)}
+        />
+      {:else}
+        {@render privacy()}
+        <LoginForm
+          start={request.already_stored ? draftBeside(request) : draftFor(request)} {agents} askedBy={request.agent_id} compact
+          saveLabel="Store login" save={(draft) => store(request, draft)}
+          leaveLabel="Don’t store it" leave={() => decline(request)}
+        />
+      {/if}
       {#if more > 0}<p class="lead">{more === 1 ? "One more login is" : `${more} more logins are`} asked for after this.</p>{/if}
     </div>
   {/key}

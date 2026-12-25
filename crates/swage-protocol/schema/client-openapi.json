@@ -62,6 +62,20 @@
         ],
         "type": "object"
       },
+      "AllowStoredLoginRequest": {
+        "description": "Let the agent that asked for a login use one the person already has.",
+        "properties": {
+          "secret_id": {
+            "description": "The login the person was shown with the request, as `already_stored`.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "secret_id"
+        ],
+        "type": "object"
+      },
       "AnswerScope": {
         "description": "How far an allowing answer reaches, narrowest first.",
         "oneOf": [
@@ -4798,7 +4812,7 @@
         "properties": {
           "requests": {
             "items": {
-              "$ref": "#/components/schemas/LoginRequest"
+              "$ref": "#/components/schemas/WaitingLoginRequest"
             },
             "type": "array"
           }
@@ -15543,6 +15557,99 @@
         "x-settings-panel": "voice",
         "x-settings-save-route": "general"
       },
+      "WaitingLoginRequest": {
+        "description": "A login an agent is waiting for, as the person is asked about it.",
+        "properties": {
+          "agent_id": {
+            "description": "The agent that asked, which is among those that may use the login once\nit is stored.",
+            "type": "string"
+          },
+          "already_stored": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretResponse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The login of the same name the person already has, which the agent that\nasked may not use. The agent is not told of it. `allow_stored_login`\nlets the agent use it."
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "material_kind": {
+            "description": "The kind of login it asked for, as `material_kind` names one.",
+            "type": "string"
+          },
+          "name": {
+            "description": "What the agent would have the login listed as.",
+            "type": "string"
+          },
+          "purpose": {
+            "description": "What the agent said it is for.",
+            "type": "string"
+          },
+          "secret_id": {
+            "description": "The stored login, while it is kept.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "settled_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "site": {
+            "description": "The one website it is for, where the agent named one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/LoginRequestState"
+          },
+          "turn_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "session_id",
+          "agent_id",
+          "name",
+          "purpose",
+          "material_kind",
+          "state",
+          "created_at"
+        ],
+        "type": "object"
+      },
       "WorkerIsolation": {
         "description": "Runtime-managed isolation requested for a dispatched worker.",
         "enum": [
@@ -19837,6 +19944,48 @@
         "summary": "List the logins agents are waiting for the person to store, in one conversation or in all."
       }
     },
+    "/api/login-requests/{id}/allow": {
+      "post": {
+        "operationId": "allow_stored_login",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AllowStoredLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginRequest"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Let the agent that asked for a login use the one of that name the person already has."
+      }
+    },
     "/api/login-requests/{id}/decline": {
       "post": {
         "operationId": "decline_login_request",
@@ -19866,7 +20015,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Decline to store a login an agent asked for."
+        "summary": "Decline to give an agent the login it asked for."
       }
     },
     "/api/login-requests/{id}/store": {

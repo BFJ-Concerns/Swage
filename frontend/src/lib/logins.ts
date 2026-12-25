@@ -77,6 +77,11 @@ export function draftFor(request: LoginRequest): LoginDraft {
   });
 }
 
+/** The same, where the person has another login of the name asked for, so that this one is given its own. */
+export function draftBeside(request: LoginRequest): LoginDraft {
+  return { ...draftFor(request), name: "" };
+}
+
 /** A stored login's details, to be changed. Its value is never among them. */
 export function draftOf(login: SecretResponse): LoginDraft {
   const { details } = login;

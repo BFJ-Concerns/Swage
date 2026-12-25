@@ -118,6 +118,20 @@
       },
       "type": "object"
     },
+    "AllowStoredLoginRequest": {
+      "description": "Let the agent that asked for a login use one the person already has.",
+      "properties": {
+        "secret_id": {
+          "description": "The login the person was shown with the request, as `already_stored`.",
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "secret_id"
+      ],
+      "type": "object"
+    },
     "AnswerScope": {
       "description": "How far an allowing answer reaches, narrowest first.",
       "oneOf": [
@@ -1706,94 +1720,12 @@
         }
       ]
     },
-    "LoginRequest": {
-      "description": "A login an agent asked the person to store. It holds what the agent said\nof the login and never the login's value.",
-      "properties": {
-        "agent_id": {
-          "description": "The agent that asked, which is among those that may use the login once\nit is stored.",
-          "type": "string"
-        },
-        "created_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "id": {
-          "format": "uuid",
-          "type": "string"
-        },
-        "material_kind": {
-          "description": "The kind of login it asked for, as `material_kind` names one.",
-          "type": "string"
-        },
-        "name": {
-          "description": "What the agent would have the login listed as.",
-          "type": "string"
-        },
-        "purpose": {
-          "description": "What the agent said it is for.",
-          "type": "string"
-        },
-        "secret_id": {
-          "description": "The stored login, while it is kept.",
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "session_id": {
-          "format": "uuid",
-          "type": "string"
-        },
-        "settled_at": {
-          "format": "date-time",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "site": {
-          "description": "The one website it is for, where the agent named one.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "state": {
-          "$ref": "#/$defs/LoginRequestState"
-        },
-        "turn_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "username": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "id",
-        "session_id",
-        "agent_id",
-        "name",
-        "purpose",
-        "material_kind",
-        "state",
-        "created_at"
-      ],
-      "type": "object"
-    },
     "LoginRequestListResponse": {
       "description": "The logins agents are waiting for the person to store, oldest first.",
       "properties": {
         "requests": {
           "items": {
-            "$ref": "#/$defs/LoginRequest"
+            "$ref": "#/$defs/WaitingLoginRequest"
           },
           "type": "array"
         }
@@ -5026,6 +4958,99 @@
         "recorded_at"
       ],
       "type": "object"
+    },
+    "WaitingLoginRequest": {
+      "description": "A login an agent is waiting for, as the person is asked about it.",
+      "properties": {
+        "agent_id": {
+          "description": "The agent that asked, which is among those that may use the login once\nit is stored.",
+          "type": "string"
+        },
+        "already_stored": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretResponse"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The login of the same name the person already has, which the agent that\nasked may not use. The agent is not told of it. `allow_stored_login`\nlets the agent use it."
+        },
+        "created_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "material_kind": {
+          "description": "The kind of login it asked for, as `material_kind` names one.",
+          "type": "string"
+        },
+        "name": {
+          "description": "What the agent would have the login listed as.",
+          "type": "string"
+        },
+        "purpose": {
+          "description": "What the agent said it is for.",
+          "type": "string"
+        },
+        "secret_id": {
+          "description": "The stored login, while it is kept.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "settled_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "site": {
+          "description": "The one website it is for, where the agent named one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/LoginRequestState"
+        },
+        "turn_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "username": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "session_id",
+        "agent_id",
+        "name",
+        "purpose",
+        "material_kind",
+        "state",
+        "created_at"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -5044,6 +5069,9 @@
     },
     "agent_definition_update": {
       "$ref": "#/$defs/UpdateAgentDefinitionRequest"
+    },
+    "allow_stored_login": {
+      "$ref": "#/$defs/AllowStoredLoginRequest"
     },
     "approval_decision": {
       "$ref": "#/$defs/ApprovalDecisionRequest"
@@ -5165,6 +5193,7 @@
     "secret_removal",
     "login_requests",
     "store_requested_login",
+    "allow_stored_login",
     "login_fetch_request",
     "login_fetch_response",
     "secret_validation",

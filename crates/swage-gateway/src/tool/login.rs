@@ -17,7 +17,7 @@ const TOOL: &str = "login";
 
 /// Where the person enters a login an agent asked for, which the agent tells
 /// them.
-const WHERE_TO_ENTER_IT: &str = "In Swage itself: in the box this conversation now shows there, \
+const WHERE_TO_ENTER_IT: &str = "In Swage itself: in the box the conversation now shows there, \
      or in Settings, under Logins. Tell the person so in your reply, and that they should not say \
      it or send it to you, because it would then stay in the conversation. If they are speaking \
      to you or writing from a linked chat app, they need to open Swage to enter it.";
@@ -73,10 +73,10 @@ impl Tool for LoginTool {
          `purpose` you give and enters the login in Swage, where no model sees it. `entered_at` \
          says where that is, and they may not be looking at it, so tell them. The request waits \
          until they answer, so it can be made with nobody there. A later message in this \
-         conversation says that the login is stored, and under what name, or that they chose not \
-         to store it. Meanwhile do other work, or end your turn: asking or listing again brings \
-         the answer no sooner. A `name` that a stored login already has is refused, whether or \
-         not that login is listed for you."
+         conversation, or in the one that handed you this work, says that the login is stored, \
+         and under what name, or that they chose not to give it to you. Meanwhile do other work, \
+         or end your turn: asking or listing again brings the answer no sooner. A `name` that a \
+         login you may use already has is refused."
     }
 
     fn parameters(&self) -> Value {

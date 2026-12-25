@@ -1011,6 +1011,7 @@ pub struct HostingSurface {
     secret_removal: SecretRemovalResponse,
     login_requests: LoginRequestListResponse,
     store_requested_login: StoreRequestedLoginRequest,
+    allow_stored_login: AllowStoredLoginRequest,
     pub login_fetch_request: LoginFetchRequest,
     pub login_fetch_response: LoginFetchResponse,
     secret_validation: SecretValidationResponse,
@@ -1253,7 +1254,26 @@ pub struct LoginRequestQuery {
 /// The logins agents are waiting for the person to store, oldest first.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 pub struct LoginRequestListResponse {
-    pub requests: Vec<LoginRequest>,
+    pub requests: Vec<WaitingLoginRequest>,
+}
+
+/// A login an agent is waiting for, as the person is asked about it.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct WaitingLoginRequest {
+    #[serde(flatten)]
+    pub request: LoginRequest,
+    /// The login of the same name the person already has, which the agent that
+    /// asked may not use. The agent is not told of it. `allow_stored_login`
+    /// lets the agent use it.
+    pub already_stored: Option<SecretResponse>,
+}
+
+/// Let the agent that asked for a login use one the person already has.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct AllowStoredLoginRequest {
+    /// The login the person was shown with the request, as `already_stored`.
+    pub secret_id: Uuid,
 }
 
 /// The login the person entered for an agent's request.

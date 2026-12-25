@@ -590,30 +590,12 @@ async fn drain_claimed(
         }
     }
     if settled.state == TurnState::Completed {
-        let mut targets = answered_targets
-            .into_iter()
-            .map(serde_json::from_value)
-            .collect::<Result<Vec<crate::channel_gateway::DeliveryTarget>, _>>()
-            .map_err(|error| GatewayError::ValidationError(error.to_string()))?;
-        let mut origins: Vec<swage_storage::PendingChannelOrigin> = Vec::new();
-        for row in state
-            .storage
-            .list_channel_messages_by_turn(settled.id)
-            .await?
-            .into_iter()
-            .filter(|row| answered_channel_messages.contains(&row.id))
+        let mut targets = crate::channel_gateway::named_targets(answered_targets)?;
+        for chat in
+            crate::channel_gateway::chats_answered(state, settled.id, &answered_channel_messages)
+                .await?
         {
-            let origin = swage_storage::PendingChannelOrigin {
-                integration: row.integration,
-                account: row.account,
-                conversation: row.conversation,
-            };
-            if !origins.contains(&origin) {
-                origins.push(origin);
-            }
-        }
-        for origin in origins {
-            targets.extend(crate::channel_gateway::queued_response_targets(state, origin).await?);
+            targets.extend(crate::channel_gateway::queued_response_targets(state, chat).await?);
         }
         let mut unique = Vec::new();
         for target in targets {

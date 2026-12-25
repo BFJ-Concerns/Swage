@@ -49,6 +49,20 @@
       ],
       "type": "object"
     },
+    "AllowStoredLoginRequest": {
+      "description": "Let the agent that asked for a login use one the person already has.",
+      "properties": {
+        "secret_id": {
+          "description": "The login the person was shown with the request, as `already_stored`.",
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "secret_id"
+      ],
+      "type": "object"
+    },
     "AnswerScope": {
       "description": "How far an allowing answer reaches, narrowest first.",
       "oneOf": [
@@ -4785,7 +4799,7 @@
       "properties": {
         "requests": {
           "items": {
-            "$ref": "#/$defs/LoginRequest"
+            "$ref": "#/$defs/WaitingLoginRequest"
           },
           "type": "array"
         }
@@ -15530,6 +15544,99 @@
       "x-settings-panel": "voice",
       "x-settings-save-route": "general"
     },
+    "WaitingLoginRequest": {
+      "description": "A login an agent is waiting for, as the person is asked about it.",
+      "properties": {
+        "agent_id": {
+          "description": "The agent that asked, which is among those that may use the login once\nit is stored.",
+          "type": "string"
+        },
+        "already_stored": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretResponse"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The login of the same name the person already has, which the agent that\nasked may not use. The agent is not told of it. `allow_stored_login`\nlets the agent use it."
+        },
+        "created_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "material_kind": {
+          "description": "The kind of login it asked for, as `material_kind` names one.",
+          "type": "string"
+        },
+        "name": {
+          "description": "What the agent would have the login listed as.",
+          "type": "string"
+        },
+        "purpose": {
+          "description": "What the agent said it is for.",
+          "type": "string"
+        },
+        "secret_id": {
+          "description": "The stored login, while it is kept.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "settled_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "site": {
+          "description": "The one website it is for, where the agent named one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/LoginRequestState"
+        },
+        "turn_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "username": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "session_id",
+        "agent_id",
+        "name",
+        "purpose",
+        "material_kind",
+        "state",
+        "created_at"
+      ],
+      "type": "object"
+    },
     "WorkerIsolation": {
       "description": "Runtime-managed isolation requested for a dispatched worker.",
       "enum": [
@@ -18886,6 +18993,9 @@
     "access_status": {
       "$ref": "#/$defs/AccessStatusResponse"
     },
+    "allow_stored_login_request": {
+      "$ref": "#/$defs/AllowStoredLoginRequest"
+    },
     "answer_pending_question": {
       "$ref": "#/$defs/ApprovalDecisionRequest"
     },
@@ -19038,6 +19148,9 @@
     },
     "library_list": {
       "$ref": "#/$defs/LibraryListResponse"
+    },
+    "login_request": {
+      "$ref": "#/$defs/LoginRequest"
     },
     "login_request_list": {
       "$ref": "#/$defs/LoginRequestListResponse"
@@ -19414,8 +19527,10 @@
     "create_secret_request",
     "change_secret_request",
     "secret_removal",
+    "login_request",
     "login_request_list",
     "store_requested_login_request",
+    "allow_stored_login_request",
     "rotate_secret_request",
     "generate_secret_request",
     "secret_validation",

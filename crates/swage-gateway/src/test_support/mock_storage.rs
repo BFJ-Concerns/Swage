@@ -2236,6 +2236,15 @@ impl ScheduleStore for MockStorage {
         Ok(self.db.lock().await.schedule_runs.get(&id).cloned())
     }
 
+    async fn schedule_runs_of_turn(&self, turn_id: Uuid) -> Result<Vec<ScheduleRun>, StorageError> {
+        let db = self.db.lock().await;
+        let runs = db.schedule_runs.values();
+        Ok(runs
+            .filter(|run| run.turn_id == Some(turn_id))
+            .cloned()
+            .collect())
+    }
+
     async fn list_schedule_runs(
         &self,
         schedule_id: Uuid,

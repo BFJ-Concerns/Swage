@@ -2033,6 +2033,9 @@ pub trait ScheduleStore: Send + Sync {
 
     async fn get_schedule_run(&self, id: Uuid) -> Result<Option<ScheduleRun>, StorageError>;
 
+    /// The runs whose briefs the turn carried out.
+    async fn schedule_runs_of_turn(&self, turn_id: Uuid) -> Result<Vec<ScheduleRun>, StorageError>;
+
     async fn list_schedule_runs(&self, schedule_id: Uuid)
     -> Result<Vec<ScheduleRun>, StorageError>;
 
@@ -4440,6 +4443,9 @@ mod tests {
             unimplemented!()
         }
         async fn get_schedule_run(&self, _: Uuid) -> Result<Option<ScheduleRun>, StorageError> {
+            unimplemented!()
+        }
+        async fn schedule_runs_of_turn(&self, _: Uuid) -> Result<Vec<ScheduleRun>, StorageError> {
             unimplemented!()
         }
         async fn list_schedule_runs(&self, _: Uuid) -> Result<Vec<ScheduleRun>, StorageError> {

@@ -627,6 +627,38 @@ async fn queue_channel_rows(
     Ok(())
 }
 
+/// The destinations inputs of a shared turn named for its reply, as they are
+/// stored.
+pub(crate) fn named_targets(
+    named: Vec<serde_json::Value>,
+) -> Result<Vec<DeliveryTarget>, GatewayError> {
+    named
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect::<Result<_, _>>()
+        .map_err(|error| GatewayError::ValidationError(error.to_string()))
+}
+
+/// The chats whose messages, among `messages`, the turn `turn_id` answers.
+pub(crate) async fn chats_answered(
+    state: &AppState,
+    turn_id: Uuid,
+    messages: &[Uuid],
+) -> Result<Vec<PendingChannelOrigin>, GatewayError> {
+    let mut chats: Vec<PendingChannelOrigin> = Vec::new();
+    for row in state.storage.list_channel_messages_by_turn(turn_id).await? {
+        let chat = PendingChannelOrigin {
+            integration: row.integration,
+            account: row.account,
+            conversation: row.conversation,
+        };
+        if messages.contains(&row.id) && !chats.contains(&chat) {
+            chats.push(chat);
+        }
+    }
+    Ok(chats)
+}
+
 /// Resolve the shared turn's destinations for an originating chat.
 pub(crate) async fn queued_response_targets(
     state: &AppState,

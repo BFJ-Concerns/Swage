@@ -92,6 +92,7 @@ pub mod recent_sessions;
 pub mod record_durability;
 mod removal;
 pub mod request_judge;
+mod resumption;
 pub mod same_origin;
 pub mod schedule;
 mod scope_config;

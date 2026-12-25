@@ -18,11 +18,11 @@ use std::borrow::Cow;
 use schemars::JsonSchema;
 
 use crate::hosting::{
-    ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalListQuery, ApprovalListResponse,
-    ChangeSecretRequest, CreateSecretRequest, EffectiveAgentDefinitionListResponse,
-    GenerateSecretRequest, LoginRequest, LoginRequestListResponse, LoginRequestQuery,
-    RotateSecretRequest, SecretListResponse, SecretRemovalResponse, SecretResponse,
-    SecretValidationResponse, StoreRequestedLoginRequest,
+    AllowStoredLoginRequest, ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalListQuery,
+    ApprovalListResponse, ChangeSecretRequest, CreateSecretRequest,
+    EffectiveAgentDefinitionListResponse, GenerateSecretRequest, LoginRequest,
+    LoginRequestListResponse, LoginRequestQuery, RotateSecretRequest, SecretListResponse,
+    SecretRemovalResponse, SecretResponse, SecretValidationResponse, StoreRequestedLoginRequest,
 };
 
 use super::{
@@ -2136,6 +2136,23 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "allow_stored_login",
+            method: Method::Post,
+            path: "/api/login-requests/{id}/allow",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Let the agent that asked for a login use the one of that name the person already has.",
+            request_optional: false,
+            request: schema::<AllowStoredLoginRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<LoginRequest>(),
+            },
+        },
+        Route {
             operation_id: "decline_login_request",
             method: Method::Post,
             path: "/api/login-requests/{id}/decline",
@@ -2144,7 +2161,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Decline to store a login an agent asked for.",
+            summary: "Decline to give an agent the login it asked for.",
             request_optional: false,
             request: None,
             response: Response {

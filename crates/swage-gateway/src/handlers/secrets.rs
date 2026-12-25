@@ -16,7 +16,8 @@ use axum::{
 use uuid::Uuid;
 
 use swage_protocol::hosting::{
-    LoginRequest, LoginRequestListResponse, LoginRequestQuery, StoreRequestedLoginRequest,
+    AllowStoredLoginRequest, LoginRequest, LoginRequestListResponse, LoginRequestQuery,
+    StoreRequestedLoginRequest,
 };
 
 use crate::{
@@ -56,10 +57,7 @@ pub async fn create_secret(
 ) -> Result<(StatusCode, Json<SecretResponse>), ApiError> {
     let secrets = SecretManager::for_changes(&state, caller.config_change());
     let created = secrets.create_secret(req).await?;
-    // An agent may be waiting for this login, whose box shows elsewhere.
-    if created.presented_by_swage.is_none() {
-        crate::login::request::settle_with(&state, created.id, &created.name).await?;
-    }
+    settle_requests_met_by(&state, &created).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -70,10 +68,9 @@ pub async fn generate_secret(
     Json(req): Json<GenerateSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretResponse>), ApiError> {
     let secrets = SecretManager::for_changes(&state, caller.config_change());
-    Ok((
-        StatusCode::CREATED,
-        Json(secrets.generate_secret(req).await?),
-    ))
+    let generated = secrets.generate_secret(req).await?;
+    settle_requests_met_by(&state, &generated).await?;
+    Ok((StatusCode::CREATED, Json(generated)))
 }
 
 /// `GET /api/secrets/:id` — inspect one governed secret without revealing its value.
@@ -93,7 +90,9 @@ pub async fn change_secret(
     Json(req): Json<ChangeSecretRequest>,
 ) -> Result<Json<SecretResponse>, ApiError> {
     let secrets = SecretManager::for_changes(&state, caller.config_change());
-    Ok(Json(secrets.change_secret(id, req).await?))
+    let changed = secrets.change_secret(id, req).await?;
+    settle_requests_met_by(&state, &changed).await?;
+    Ok(Json(changed))
 }
 
 /// `DELETE /api/secrets/:id` — remove a secret and its value for good.
@@ -154,15 +153,16 @@ pub async fn restore_secret(
     caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SecretResponse>, ApiError> {
-    Ok(Json(
+    let restored =
         crate::provider_keys::rebuild_for_secret(&state, id, move |secrets| async move {
             secrets
                 .made_for(caller.config_change())
                 .restore_secret(id)
                 .await
         })
-        .await?,
-    ))
+        .await?;
+    settle_requests_met_by(&state, &restored).await?;
+    Ok(Json(restored))
 }
 
 /// `POST /api/secrets/:id/validate` — resolve and validate a governed secret.
@@ -182,11 +182,7 @@ pub async fn list_login_requests(
     State(state): State<AppState>,
     Query(query): Query<LoginRequestQuery>,
 ) -> Result<Json<LoginRequestListResponse>, ApiError> {
-    let requests = state
-        .storage
-        .waiting_login_requests(query.session_id)
-        .await
-        .map_err(swage_core::GatewayError::from)?;
+    let requests = crate::login::request::list_waiting(&state, query.session_id).await?;
     Ok(Json(LoginRequestListResponse { requests }))
 }
 
@@ -203,7 +199,20 @@ pub async fn store_requested_login(
     ))
 }
 
-/// `POST /api/login-requests/:id/decline` — decline to store a login an agent
+/// `POST /api/login-requests/:id/allow` — let the agent that asked use the
+/// login of that name the person already has.
+pub async fn allow_stored_login(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path(id): Path<Uuid>,
+    Json(req): Json<AllowStoredLoginRequest>,
+) -> Result<Json<LoginRequest>, ApiError> {
+    Ok(Json(
+        crate::login::request::allow(&state, caller.config_change(), id, req.secret_id).await?,
+    ))
+}
+
+/// `POST /api/login-requests/:id/decline` — decline to give an agent the login it
 /// asked for.
 pub async fn decline_login_request(
     State(state): State<AppState>,

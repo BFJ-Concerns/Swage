@@ -61,6 +61,11 @@ const THE_PERSONS_ALONE: &[(&str, &str)] = &[
          An agent with the value in hand stores it with `create_secret`.",
     ),
     (
+        "allow_stored_login",
+        "Which agents may use a login is the person's to say, and this opens one to an agent \
+         that asked for it.",
+    ),
+    (
         "decline_login_request",
         "It is the person's answer to an agent that asked them for a login.",
     ),

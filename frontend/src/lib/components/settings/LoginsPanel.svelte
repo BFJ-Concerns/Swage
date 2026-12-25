@@ -14,19 +14,20 @@
   import { listSchedules } from "../../api/operator";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../../api/work-surface";
   import {
-    answer, creation, draftDetails, draftFor, draftName, draftOf, emptyDraft, endWords, fetchCommand, kindWords,
+    answer, creation, draftBeside, draftDetails, draftFor, draftName, draftOf, emptyDraft, endWords, fetchCommand, kindWords,
     LOGIN_KINDS, removalWords, whoWords, type LoginAgent, type LoginDraft,
   } from "../../logins";
   import { messagePreview } from "../../message-preview";
   import * as generated from "../../protocol/client";
-  import type { LoginRequest } from "../../protocol/LoginRequest";
   import type { Schedule } from "../../protocol/Schedule";
   import type { SecretProblem } from "../../protocol/SecretProblem";
   import type { SecretResponse } from "../../protocol/SecretResponse";
+  import type { WaitingLoginRequest } from "../../protocol/WaitingLoginRequest";
   import type { RuntimeRefusals } from "../../runtime-settings";
   import { momentWords } from "../../schedule-words";
   import type { SettingsResponse } from "../../types";
   import LoginForm from "../LoginForm.svelte";
+  import StoredLoginOffer from "../StoredLoginOffer.svelte";
   import RuntimeSettingsFields from "./RuntimeSettingsFields.svelte";
   import StoredSecretProblems from "./StoredSecretProblems.svelte";
 
@@ -40,7 +41,7 @@
 
   let kept = $state<SecretResponse[] | null>(null);
   let problems = $state<SecretProblem[]>([]);
-  let waiting = $state<LoginRequest[]>([]);
+  let waiting = $state<WaitingLoginRequest[]>([]);
   let agents = $state<LoginAgent[]>([]);
   let schedules = $state<Schedule[]>([]);
   /** What is open below a login, and which login that is. */
@@ -185,7 +186,17 @@
             <span>{request.purpose}</span>
             <small>{agentName(request.agent_id)} asked for this {momentWords(request.created_at)}</small>
           </div>
-          {#if answering !== request.id}
+          {#if request.already_stored && answering !== request.id}
+            {@const login = request.already_stored}
+            <div class="below">
+              <StoredLoginOffer
+                {login} agent={agentName(request.agent_id)} {agents}
+                allow={() => saved(generated.allowStoredLogin(request.id, { secret_id: login.id }), `${agentName(request.agent_id)} can use ${login.name}.`)}
+                another={() => (answering = request.id)}
+                decline={() => saved(generated.declineLoginRequest(request.id), `${agentName(request.agent_id)} is told that you said no.`)}
+              />
+            </div>
+          {:else if answering !== request.id}
             <div class="actions">
               <button type="button" class="btn small primary" aria-label={`Enter ${request.name}`} onclick={() => (answering = request.id)}>Enter it</button>
               <button
@@ -196,7 +207,7 @@
           {:else}
             <div class="below">
               <LoginForm
-                start={draftFor(request)} {agents} {schedules} askedBy={request.agent_id} saveLabel="Store login"
+                start={request.already_stored ? draftBeside(request) : draftFor(request)} {agents} {schedules} askedBy={request.agent_id} saveLabel="Store login"
                 save={(draft) => saved(generated.storeRequestedLogin(request.id, answer(draft)), `${draftName(draft)} is stored.`)}
                 leave={() => { answering = null; }}
               />

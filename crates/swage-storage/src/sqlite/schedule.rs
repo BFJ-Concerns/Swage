@@ -616,6 +616,18 @@ impl ScheduleStore for SqliteStorage {
         .await
     }
 
+    async fn schedule_runs_of_turn(&self, turn_id: Uuid) -> Result<Vec<ScheduleRun>, StorageError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SCHEDULE_RUN_COLUMNS} FROM schedule_runs
+                 WHERE turn_id = ?1 ORDER BY created_at ASC"
+            ))?;
+            let rows = stmt.query_map(params![turn_id.to_string()], row_to_schedule_run)?;
+            rows.collect()
+        })
+        .await
+    }
+
     async fn list_schedule_runs(
         &self,
         schedule_id: Uuid,
