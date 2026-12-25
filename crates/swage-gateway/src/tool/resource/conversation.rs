@@ -21,9 +21,10 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         be set aside, a running conversation to be stopped, a conversation to be deleted, \
         moved to another model or run with more or less reasoning, or text to be attached to \
         one or taken out of it. Starting a \
-        conversation here makes an empty one, on the agent, model and effort given or the \
-        topic's defaults. Sending a message to one, and running a plugin's control on a \
-        reply, are `conversation_turn`'s. Its permission preset is the \
+        conversation here makes an empty one, on the agent, model, effort and permission \
+        preset given or the topic's defaults. The preset may be no freer than this \
+        conversation's. Sending a message to one, and running a plugin's control on a \
+        reply, are `conversation_turn`'s. Once started, its permission preset is the \
         person's to change, from the Permissions menu in the conversation.\n\n\
         A branch copies its thread's messages up to the message it is taken from, or up to \
         the one before it where `before` is true, and continues separately from there; the \

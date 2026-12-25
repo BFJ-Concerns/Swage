@@ -48,8 +48,11 @@ pub async fn create_conversation(
         .with_broadcast(state.broadcast.clone())
         .with_config(config, state.config_root.clone())
         .opened_in(crate::work_behind::of_caller(&state, &caller).await?);
-    let request = payload.map(|Json(request)| request).unwrap_or_default();
-    let resp: ConversationResponse = svc.create_conversation_from_request(request).await?;
+    let mut request = payload.map(|Json(request)| request).unwrap_or_default();
+    crate::permission_preset::admit_start(&state, &caller, &mut request).await?;
+    let chosen = request.permission_preset;
+    let mut resp: ConversationResponse = svc.create_conversation_from_request(request).await?;
+    crate::permission_preset::finish_start(&state, &caller, chosen, &mut resp).await?;
     Ok((
         StatusCode::CREATED,
         typed_response(state.storage.as_ref(), resp, mask_conversation_created),
@@ -205,10 +208,13 @@ pub async fn create_topic_session(
         .with_broadcast(state.broadcast.clone())
         .with_config(config, state.config_root.clone())
         .opened_in(crate::work_behind::of_caller(&state, &caller).await?);
-    let request = payload.map(|Json(request)| request).unwrap_or_default();
-    let resp = svc
+    let mut request = payload.map(|Json(request)| request).unwrap_or_default();
+    crate::permission_preset::admit_start(&state, &caller, &mut request).await?;
+    let chosen = request.permission_preset;
+    let mut resp = svc
         .create_session_in_topic_from_request(topic_id, request)
         .await?;
+    crate::permission_preset::finish_start(&state, &caller, chosen, &mut resp).await?;
     Ok((
         StatusCode::CREATED,
         typed_response(state.storage.as_ref(), resp, mask_conversation_created),

@@ -104,6 +104,8 @@ fn typescript_bindings_are_regenerated() {
     client::permission::SwitchPermissionPresetRequest::export_all(&cfg)
         .expect("export preset switch");
     client::permission::PermissionPresetResponse::export_all(&cfg).expect("export preset");
+    client::permission::SetupResponse::export_all(&cfg).expect("export setup");
+    client::permission::AnswerSetupRequest::export_all(&cfg).expect("export setup answer");
     client::resource::ResourceRefusal::export_all(&cfg).expect("export refusal");
     client::conversation::SetConversationEffortRequest::export_all(&cfg)
         .expect("export conversation effort request");

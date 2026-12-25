@@ -614,6 +614,7 @@ describe("App", () => {
       null,
       null,
       null,
+      null,
     );
     expect(window.location.pathname).toBe("/conversations/conv-general");
     expect(websocketHarness.client.connect).toHaveBeenCalledWith(
@@ -675,6 +676,7 @@ describe("App", () => {
 
     expect(conversationsApi.createConversation).toHaveBeenCalledExactlyOnceWith(
       topic.id, null, agent.id, null,
+      null,
     );
     expect(window.location.pathname).toBe("/conversations/conv-topic-reviewer");
     expect(document.querySelector('[aria-label="Session agent"]')?.textContent).toBe(agent.display_name);
@@ -707,6 +709,7 @@ describe("App", () => {
     await settleUi();
     expect(conversationsApi.createConversation).toHaveBeenCalledWith(
       topic.id,
+      null,
       null,
       null,
       null,
@@ -782,6 +785,7 @@ describe("App", () => {
     await settleUi();
     expect(conversationsApi.createConversation).toHaveBeenCalledExactlyOnceWith(
       created.id, null, null, null,
+      null,
     );
     expect(window.location.pathname).toBe("/conversations/conv-tides");
   });
@@ -1264,6 +1268,7 @@ describe("App", () => {
       null,
       null,
       null,
+      null,
     );
     expect(
       websocketHarness.clientFor(replacementConversation.id)?.connect,
@@ -1715,7 +1720,7 @@ describe("App", () => {
     });
     flushSync(() => (document.querySelector(".action.send") as HTMLButtonElement).click());
     await settleUi();
-    expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, null, null, null);
+    expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, null, null, null, null);
   });
 
   const NO_MODEL_GUIDANCE = "No chat models are available.";
@@ -1772,7 +1777,7 @@ describe("App", () => {
     flushSync(() => send.click());
     flushSync(() => textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
     await settleUi();
-    if (model) expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, null, null, null);
+    if (model) expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, null, null, null, null);
     else expect(conversationsApi.createConversation).not.toHaveBeenCalled();
   });
 
@@ -1814,7 +1819,7 @@ describe("App", () => {
     });
     flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
     await settleUi();
-    expect(conversationsApi.createConversation).toHaveBeenCalledWith(topic.id, null, null, null);
+    expect(conversationsApi.createConversation).toHaveBeenCalledWith(topic.id, null, null, null, null);
   });
 
   function sendDraft() {
@@ -1878,6 +1883,7 @@ describe("App", () => {
     await vi.waitFor(() => {
       expect(conversationsApi.createConversation).toHaveBeenCalledExactlyOnceWith(
         topic.id, "chosen-model", null, "high",
+        null,
       );
       expect(window.location.pathname).toBe("/conversations/conv-with-overrides");
     });
@@ -1929,6 +1935,7 @@ describe("App", () => {
     await settleUi();
     expect(conversationsApi.createConversation).toHaveBeenCalledWith(
       defaultTopic.id, null, null, null,
+      null,
     );
     expect(websocketHarness.client.connect).toHaveBeenCalledTimes(1);
     expect(websocketHarness.client.connect).toHaveBeenCalledWith("conv-new");
@@ -1999,7 +2006,7 @@ describe("App", () => {
       await settleUi();
       expect(conversationsApi.createConversation).toHaveBeenCalledTimes(index + 1);
       expect(conversationsApi.createConversation).toHaveBeenLastCalledWith(
-        defaultTopic.id, null, "picker-witness", null,
+        defaultTopic.id, null, "picker-witness", null, null,
       );
       expect(window.location.pathname).toBe(
         `/conversations/${[createdFromChannel, createdFromSidebar][index]!.id}`,
@@ -2110,6 +2117,7 @@ describe("App", () => {
       defaultTopic.id,
       null,
       "reviewer",
+      null,
       null,
     );
     expect(window.location.pathname).toBe("/conversations/conv-agent");

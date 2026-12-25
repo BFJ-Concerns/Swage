@@ -3,6 +3,7 @@
 // change the manifest and regenerate.
 
 import type { AccessStatusResponse } from "./AccessStatusResponse";
+import type { AnswerSetupRequest } from "./AnswerSetupRequest";
 import type { AnswerWorkflowRunHoldRequest } from "./AnswerWorkflowRunHoldRequest";
 import type { AnswerWorkflowRunHoldResponse } from "./AnswerWorkflowRunHoldResponse";
 import type { ApprovalDecisionRequest } from "./ApprovalDecisionRequest";
@@ -92,6 +93,7 @@ import type { SetDefaultAgentRequest } from "./SetDefaultAgentRequest";
 import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
 import type { SettingsChangeRequest } from "./SettingsChangeRequest";
 import type { SettingsResponse } from "./SettingsResponse";
+import type { SetupResponse } from "./SetupResponse";
 import type { SkillListResponse } from "./SkillListResponse";
 import type { SkillSwitchRequest } from "./SkillSwitchRequest";
 import type { SkillSwitchResponse } from "./SkillSwitchResponse";
@@ -724,6 +726,16 @@ export async function accessStatus(): Promise<AccessStatusResponse> {
 /** Whether this machine can run the per-turn sandbox, as the gateway found when it started, and whether the install asks for it. */
 export async function hostSandbox(): Promise<HostSandboxResponse> {
   return request<HostSandboxResponse>("GET", `/api/host/sandbox`);
+}
+
+/** Whether a new install still waits for the person to say how its agents run, and which way is offered first. */
+export async function getSetup(): Promise<SetupResponse> {
+  return request<SetupResponse>("GET", `/api/setup`);
+}
+
+/** Write how a new install's agents run into its configuration, as the person chose or as offered where they skipped the question. Refused once it has been answered. */
+export async function answerSetup(body: AnswerSetupRequest): Promise<SetupResponse> {
+  return request<SetupResponse>("POST", `/api/setup`, body);
 }
 
 /** Issue a one-time pairing code; from the gateway's own machine only, over loopback or from its bound address. */

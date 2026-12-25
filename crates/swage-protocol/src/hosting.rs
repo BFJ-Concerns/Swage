@@ -961,7 +961,21 @@ pub struct EffectiveAgentDefinitionResponse {
     #[ts(optional, as = "Option<_>")]
     pub is_default: bool,
     pub model_catalogue: Option<ConversationModelCatalogue>,
+    /// How a session started as this agent here runs. Absent where its
+    /// configuration cannot be read.
+    pub session_start: Option<SessionStart>,
     pub source_scope: EffectiveAgentDefinitionSourceScope,
+}
+
+/// What a new session takes from the install's, its topic's and its agent's
+/// configuration that decides how freely its agent runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct SessionStart {
+    /// The preset it starts under where the request names none.
+    pub permission_preset: crate::client::permission::PermissionPreset,
+    /// Whether its commands are to run in the sandbox. A preset holds
+    /// commands to no limit where they do not.
+    pub sandbox_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

@@ -73,6 +73,13 @@ pub async fn save_security_settings(
     request: SaveSecuritySettingsRequest,
     caller: ConfigChangeCaller<'_>,
 ) -> Result<SecuritySettingsResponse, ApiError> {
+    if request.browser_hosts.is_some() && caller.made_by_an_agent() {
+        return Err(ApiError::validation(
+            "An agent cannot change `browser_hosts`: the browser opens the sites on it without \
+             asking, private addresses included. The person sets it in Settings, under Security."
+                .into(),
+        ));
+    }
     validate_overrides(&scope, &request)?;
     let _config_update = state.config_updates.lock().await;
     let resolved = ResolvedScope::resolve(state, &scope).await?;
@@ -231,12 +238,17 @@ async fn last_record(
 }
 
 /// A reading as a record holds it. Records are never rewritten, and those
-/// release 0.1.0 made say nothing of what commands may reach or are given:
-/// each such list reads as empty, so one the configuration already sets is
+/// release 0.1.0 made say nothing of what commands may reach or are given,
+/// nor of the sites the browser opens without asking: each such list reads as empty, so one the configuration already sets is
 /// recorded as the gateway first starts with it.
 fn read_record(mut recorded: serde_json::Value) -> Result<RecordedReading, ApiError> {
     if let Some(effective) = recorded["effective"].as_object_mut() {
-        for list in ["local_sockets", "egress_hosts", "environment_passthrough"] {
+        for list in [
+            "local_sockets",
+            "egress_hosts",
+            "browser_hosts",
+            "environment_passthrough",
+        ] {
             effective
                 .entry(list)
                 .or_insert_with(|| serde_json::json!([]));
@@ -502,6 +514,7 @@ impl ResolvedScope {
                 || state.config.dangerously_skip_permissions,
             local_sockets: config.sandbox.local_sockets.clone(),
             egress_hosts: config.sandbox.egress_hosts.clone(),
+            browser_hosts: config.runtime.tools.browser.allow_hosts.clone(),
             environment_passthrough: config.sandbox.environment_passthrough.clone(),
         };
         let gated_tools = gated_tools(&config, &effective, &registered_tools(state));
@@ -659,6 +672,10 @@ impl ResolvedScope {
                 .egress_hosts
                 .clone()
                 .unwrap_or_else(|| base.egress_hosts.clone()),
+            browser_hosts: overrides
+                .browser_hosts
+                .clone()
+                .unwrap_or_else(|| base.browser_hosts.clone()),
             // The install's alone, as the access gate is.
             environment_passthrough: base.environment_passthrough.clone(),
         };
@@ -708,6 +725,7 @@ fn shipped_defaults() -> EffectiveSecurityChecks {
         questions_skipped: false,
         local_sockets: sandbox.local_sockets,
         egress_hosts: sandbox.egress_hosts,
+        browser_hosts: swage_config::BrowserToolConfig::default().allow_hosts,
         environment_passthrough: sandbox.environment_passthrough,
     }
 }
@@ -775,13 +793,14 @@ fn relaxations(
             ),
         });
     }
-    if effective.permission_preset == PermissionPreset::Unrestricted {
+    if PermissionPreset::NEW_INSTALL.is_narrower_than(effective.permission_preset) {
         relaxed.push(RelaxedCheck {
             check: SecurityCheck::SessionPreset,
             relaxed_by: relaxed_by(|overrides| overrides.permission_preset.is_some()),
-            detail: "New sessions start unrestricted: they ask nothing and run without the \
-                     sandbox."
-                .into(),
+            detail: format!(
+                "New sessions start with “{}”.",
+                effective.permission_preset.describe()
+            ),
         });
     }
     if defaults.access_gate == AccessGateMode::Token
@@ -830,11 +849,22 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
         let (before, after) = (find(prior), find(current));
         let movement = match check {
             SecurityCheck::SessionPreset => {
-                if let Some(movement) = relaxation_movement(before, after, || None) {
+                let by_freedom = || {
+                    let (prior, current) = (
+                        prior.effective.permission_preset,
+                        current.effective.permission_preset,
+                    );
+                    Some(if prior.is_narrower_than(current) {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    })
+                };
+                if let Some(movement) = relaxation_movement(before, after, by_freedom) {
                     movement
                 } else if prior.effective.permission_preset != current.effective.permission_preset {
                     return Some(format!(
-                        "{} changed from {} to {}",
+                        "{} changed from “{}” to “{}”",
                         check_name(check),
                         prior.effective.permission_preset.describe(),
                         current.effective.permission_preset.describe()
@@ -913,6 +943,11 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
                 "hosts reached without asking",
                 &before.egress_hosts,
                 &after.egress_hosts,
+            ),
+            (
+                "sites the browser opens without asking",
+                &before.browser_hosts,
+                &after.browser_hosts,
             ),
             (
                 "variables passed to commands",
@@ -1013,6 +1048,11 @@ fn overrides_from_partial(partial: &swage_config::PartialConfig) -> SecurityOver
             .sandbox
             .as_ref()
             .and_then(|sandbox| sandbox.egress_hosts.clone()),
+        browser_hosts: partial
+            .runtime
+            .tools
+            .as_ref()
+            .and_then(|tools| tools.browser.as_ref()?.allow_hosts.clone()),
     }
 }
 
@@ -1058,6 +1098,15 @@ fn apply_overrides(
             .permissions
             .require_approval = entries.clone();
     }
+    if let Some(hosts) = &overrides.browser_hosts {
+        partial
+            .runtime
+            .tools
+            .get_or_insert_with(Default::default)
+            .browser
+            .get_or_insert_with(Default::default)
+            .allow_hosts = hosts.clone();
+    }
     if let Some(preset) = overrides.permission_preset {
         partial.permission_preset = preset;
     }
@@ -1091,6 +1140,12 @@ fn apply_to_active_config(state: &AppState, partial: &swage_config::PartialConfi
         .as_ref()
         .and_then(|tools| tools.permissions.require_approval.clone())
         .unwrap_or_else(|| swage_config::ToolPermissionConfig::default().require_approval);
+    config.runtime.tools.browser.allow_hosts = partial
+        .runtime
+        .tools
+        .as_ref()
+        .and_then(|tools| tools.browser.as_ref()?.allow_hosts.clone())
+        .unwrap_or_else(|| swage_config::BrowserToolConfig::default().allow_hosts);
     config.permission_preset = partial.permission_preset.unwrap_or_default();
     config.server.access = partial
         .server
@@ -1128,6 +1183,9 @@ fn validate_overrides(
     for host in overrides.egress_hosts.iter().flatten().flatten() {
         check_egress_host(host)?;
     }
+    for host in overrides.browser_hosts.iter().flatten().flatten() {
+        check_browser_host(host)?;
+    }
     Ok(())
 }
 
@@ -1152,6 +1210,20 @@ fn check_egress_host(entry: &str) -> Result<(), ApiError> {
     {
         return Err(ApiError::validation(format!(
             "a reachable host is a host name such as github.com, or *.github.com for it and every name beneath it, with no scheme, port or path, not {entry:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// The browser compares an entry with the whole host of the address it is
+/// opening, so one an address could not hold would match nothing.
+fn check_browser_host(entry: &str) -> Result<(), ApiError> {
+    let as_an_address_holds_it = url::Host::parse(entry).map(|host| host.to_string());
+    if entry.contains('*')
+        || !as_an_address_holds_it.is_ok_and(|host| host.eq_ignore_ascii_case(entry))
+    {
+        return Err(ApiError::validation(format!(
+            "a site the browser opens is one whole host, such as wiki.example.com or 192.168.1.20, with no scheme, port, path or *, not {entry:?}"
         )));
     }
     Ok(())
@@ -1518,6 +1590,7 @@ mod tests {
             && overrides.permission_preset.is_none()
             && overrides.local_sockets.is_none()
             && overrides.egress_hosts.is_none()
+            && overrides.browser_hosts.is_none()
     }
 
     /// The lists of what a command may reach are saved, applied and recorded
@@ -2241,7 +2314,7 @@ mod tests {
         assert!(
             event
                 .summary
-                .contains("changed from read-only to workspace")
+                .contains("changed from “Read-only” to “Only what you gave it”")
         );
         assert_eq!(
             event.metadata["prior_state"]["effective"]["questions_skipped"],
@@ -2258,11 +2331,13 @@ mod tests {
                 .iter()
                 .any(|change| change["label"] == "Questions" && change["new"] == true)
         );
-        assert!(changes.iter().any(
-            |change| change["label"] == "Preset new sessions start under"
-                && change["prior"] == "read_only"
-                && change["new"] == "workspace"
-        ));
+        assert!(
+            changes
+                .iter()
+                .any(|change| change["label"] == "How agents run in new sessions"
+                    && change["prior"] == "read_only"
+                    && change["new"] == "workspace")
+        );
     }
 
     /// Turning the sandbox off relaxes the sandbox alone: it records no
@@ -2789,5 +2864,150 @@ mod tests {
             .await
             .expect("topic read");
         assert_eq!(in_topic.relaxed[0].relaxed_by, SettingsScope::Install);
+    }
+    /// The sites the browser opens without asking are a list like the
+    /// others: applied at once, a topic's in place of the install's, and
+    /// recorded by what moved.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_saved_list_of_browser_sites_applies_at_once_and_is_recorded() {
+        let (state, storage, _root) = fixture().await;
+        let topic = TopicStore::create(
+            storage.as_ref(),
+            NewTopic {
+                name: "Juniper".into(),
+                slug: "juniper".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let sites = |hosts: &[&str]| SaveSecuritySettingsRequest {
+            browser_hosts: Some(Some(hosts.iter().map(|host| (*host).to_owned()).collect())),
+            ..Default::default()
+        };
+        save_security_settings(
+            &state,
+            SettingsScope::Install,
+            sites(&["wiki.example.org", "[::1]"]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state.active_config().runtime.tools.browser.allow_hosts,
+            ["wiki.example.org", "[::1]"]
+        );
+        let scope = SettingsScope::Topic { topic_id: topic.id };
+        let inherited = read_security_settings(&state, scope.clone()).await.unwrap();
+        assert_eq!(
+            inherited.effective.browser_hosts,
+            ["wiki.example.org", "[::1]"]
+        );
+        let own = save_security_settings(&state, scope, sites(&["192.168.1.20"]))
+            .await
+            .unwrap();
+        assert_eq!(own.effective.browser_hosts, ["192.168.1.20"]);
+        assert_eq!(
+            security_summaries(&storage).await,
+            [
+                "security settings saved for the install: sites the browser opens without asking added wiki.example.org and [::1]",
+                "security settings saved for topic Juniper: sites the browser opens without asking added 192.168.1.20 and removed wiki.example.org and [::1]",
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_browser_site_no_address_could_name_is_refused() {
+        let (state, _, _root) = fixture().await;
+        for entry in [
+            "",
+            "https://wiki.example.org",
+            "wiki.example.org:8443",
+            "wiki.example.org/start",
+            "*.example.org",
+            "::1",
+        ] {
+            save_security_settings(
+                &state,
+                SettingsScope::Install,
+                SaveSecuritySettingsRequest {
+                    browser_hosts: Some(Some(vec![entry.to_owned()])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err(entry);
+        }
+    }
+
+    /// An agent's request for the list is refused, whichever way it arrives:
+    /// the browser would then reach a private address nobody allowed it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_changes_no_browser_site() {
+        let (state, storage, _root) = fixture().await;
+        let agent: crate::config_change::RouteCaller = crate::config_change::AgentCaller {
+            tool: "security_settings",
+            session_id: uuid::Uuid::new_v4(),
+            agent_id: "gateway".into(),
+            policy: None,
+            turn_id: None,
+        }
+        .into();
+        for hosts in [Some(vec!["localhost".to_owned()]), None] {
+            super::save_security_settings(
+                &state,
+                SettingsScope::Install,
+                SaveSecuritySettingsRequest {
+                    browser_hosts: Some(hosts),
+                    ..Default::default()
+                },
+                agent.config_change(),
+            )
+            .await
+            .expect_err("only the person changes the browser's sites");
+        }
+        assert!(security_summaries(&storage).await.is_empty());
+    }
+
+    /// Any way freer than a new install's is a relaxation, and moving
+    /// between two of them says which way it went.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_freer_starting_preset_is_a_relaxation_ordered_by_its_freedom() {
+        let (state, storage, _root) = fixture().await;
+        for preset in [
+            PermissionPreset::UnrestrictedButAsks,
+            PermissionPreset::Unrestricted,
+            PermissionPreset::UnrestrictedButAsks,
+            PermissionPreset::NEW_INSTALL,
+        ] {
+            let saved = save_security_settings(
+                &state,
+                SettingsScope::Install,
+                SaveSecuritySettingsRequest {
+                    permission_preset: Some(Some(preset)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                saved
+                    .relaxed
+                    .iter()
+                    .any(|check| check.check == SecurityCheck::SessionPreset),
+                preset != PermissionPreset::NEW_INSTALL
+            );
+        }
+        let movements: Vec<String> = security_summaries(&storage)
+            .await
+            .into_iter()
+            .filter_map(|summary| {
+                summary
+                    .split_once("session preset ")
+                    .map(|(_, m)| m.to_owned())
+            })
+            .collect();
+        assert_eq!(
+            movements,
+            ["relaxed", "relaxed further", "partly restored", "restored"]
+        );
     }
 }

@@ -22,7 +22,8 @@ pub(super) const DESCRIPTION: &str = "Read or change the security settings of th
      whose preset has since been switched asks and is confined as its own preset says. \
      `effective` also holds `environment_passthrough`, the names of the gateway's environment \
      variables that commands are given too, which is set in the installation's `config.toml` \
-     and cannot be saved here.\n\n\
+     and cannot be saved here, and `browser_hosts`, the sites the browser opens without \
+     asking, which only the person changes, in Settings.\n\n\
      It applies when the person asks what sessions may do without asking, or asks for a \
      check to be relaxed, tightened or restored for a topic or for the whole installation, \
      which includes letting commands use a service on this machine through its local socket. \

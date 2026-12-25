@@ -302,3 +302,10 @@ export type ServerEvent = WireServerEvent;
 // -------------------------------------------------------------------------
 
 export type ConnectionStatus = "connected" | "disconnected" | "reconnecting" | "error";
+
+/** How the person chose that a session about to start will run. */
+export interface ChosenPermissions {
+  preset: PermissionPreset;
+  /** Whether they confirmed it where starting so has to be confirmed. */
+  confirmed: boolean;
+}

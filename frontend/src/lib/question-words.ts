@@ -87,7 +87,7 @@ export function allowedWords(subject: QuestionSubject): string {
     case "unsandboxed":
       return "Run commands without the sandbox";
     case "unrestricted":
-      return "Switch a session to unrestricted without confirming";
+      return "Switch a session to no limits without confirming";
   }
 }
 

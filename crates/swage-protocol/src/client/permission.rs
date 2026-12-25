@@ -47,14 +47,15 @@ impl PermissionPreset {
         topic.unwrap_or(install)
     }
 
-    /// The preset's name as the person reads it.
+    /// The way's name as the person reads it, on the page
+    /// (`ways-of-running.ts` in the frontend) and in a record.
     pub fn describe(self) -> &'static str {
         match self {
-            Self::Workspace => "workspace",
-            Self::ReadOnly => "read-only",
-            Self::TakesWhatItNeeds => "takes-what-it-needs",
-            Self::UnrestrictedButAsks => "unrestricted-but-asks",
-            Self::Unrestricted => "unrestricted",
+            Self::Workspace => "Only what you gave it",
+            Self::ReadOnly => "Read-only",
+            Self::TakesWhatItNeeds => "Gets what it needs",
+            Self::UnrestrictedButAsks => "No limits, but asks about the short list",
+            Self::Unrestricted => "No limits",
         }
     }
 
@@ -85,6 +86,29 @@ impl PermissionPreset {
     pub fn needs_switch_confirmation(self, next: Self) -> bool {
         self != next && next == Self::Unrestricted
     }
+}
+
+/// Whether a new install still waits for the person to say how its agents
+/// run, and what is offered them first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SetupResponse {
+    /// Whether nobody has answered yet. Never so for an install that was in
+    /// use before it was upgraded, or whose configuration already says.
+    pub waiting: bool,
+    /// Offered first and already chosen, and what skipping the question
+    /// writes ([`PermissionPreset::NEW_INSTALL`]).
+    pub offered_first: PermissionPreset,
+}
+
+/// The person's answer to what a new install asks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct AnswerSetupRequest {
+    /// How agents run in new sessions from now on. Absent where the person
+    /// skipped the question, which writes what was offered first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_preset: Option<PermissionPreset>,
 }
 
 /// Switch a session's preset. A switch to unrestricted that no remembered

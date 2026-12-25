@@ -1,6 +1,6 @@
 <!--
   The session's permission preset, shown where the session is and switched
-  from here in one step. A switch to unrestricted waits on a question the
+  from here in one step. A switch to no limits waits on a question the
   gateway keeps for the session, answered through the same question card
   every other question uses; the gateway says when the person has already
   chosen not to be asked again. A switch or an answer given anywhere else
@@ -13,25 +13,19 @@
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import type { PermissionPreset } from "../protocol/PermissionPreset";
   import type { PermissionPresetResponse } from "../protocol/PermissionPresetResponse";
+  import PermissionSelect from "./PermissionSelect.svelte";
 
   interface Props {
     sessionId: string;
     /** The preset the conversation's detail carried, where it did. */
     initial?: PermissionPreset;
+    /** Whether the settings the session runs under turn the sandbox on. */
+    sandboxEnabled?: boolean;
     /** The gateway's session signal; the shared one unless a test supplies its own. */
     openChannel?: () => WorkSurfaceChannel;
   }
 
-  let { sessionId, initial, openChannel = openSharedWorkSurfaceChannel }: Props = $props();
-
-  const LABELS: Record<PermissionPreset, string> = {
-    workspace: "Workspace",
-    read_only: "Read-only",
-    takes_what_it_needs: "Gets what it needs",
-    unrestricted_but_asks: "No limits, but the list asks",
-    unrestricted: "Unrestricted",
-  };
-  const OFFERED: PermissionPreset[] = ["workspace", "read_only", "unrestricted"];
+  let { sessionId, initial, sandboxEnabled = true, openChannel = openSharedWorkSurfaceChannel }: Props = $props();
 
   let preset = $state<PermissionPreset | null>(null);
   let pending = $state<Extract<PermissionPresetResponse, { status: "confirmation_required" }> | null>(null);
@@ -107,7 +101,7 @@
       if (isCurrent(id, version)) settle(response);
     } catch (err) {
       if (isCurrent(id, version)) {
-        error = err instanceof Error ? err.message : "Could not switch the preset.";
+        error = err instanceof Error ? err.message : "The permissions could not be changed.";
         refreshAfterSwitch = true;
       }
     } finally {
@@ -122,27 +116,12 @@
   }
 </script>
 
-<label class="preset" title="What this session may read and change without asking you first">
-  <span class="preset-label">Permissions</span>
-  <select
-    class="input"
-    aria-label="Permission preset"
-    value={preset ?? "workspace"}
-    disabled={preset === null || pending !== null}
-    onchange={(event) => {
-      const control = event.currentTarget;
-      const next = control.value as PermissionPreset;
-      control.value = preset ?? "workspace";
-      void request(next);
-    }}
-  >
-    {#each Object.keys(LABELS) as PermissionPreset[] as value (value)}
-      {#if OFFERED.includes(value) || value === preset}
-        <option {value}>{LABELS[value]}</option>
-      {/if}
-    {/each}
-  </select>
-</label>
+<PermissionSelect
+  {preset}
+  {sandboxEnabled}
+  disabled={pending !== null}
+  onChoose={(next) => void request(next)}
+/>
 {#if error}<p class="preset-error" role="alert">{error}</p>{/if}
 {#if pending}
   <div class="preset-question">
@@ -160,38 +139,17 @@
 {/if}
 
 <style>
-  .preset {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    color: var(--ink-mute);
-    font-size: var(--font-label-md);
-  }
-
-  select {
-    width: auto;
-    min-height: 1.75rem;
-    padding-block: 0.15rem;
-    font-size: var(--font-label-md);
-  }
-
   .preset-error {
     color: var(--error);
     font-size: var(--font-label-md);
   }
 
-  /* The question a switch to unrestricted waits on hangs below the header. */
+  /* The question a switch to no limits waits on hangs below the header. */
   .preset-question {
     position: absolute;
     z-index: 15;
     left: 0;
     right: 0;
     top: 100%;
-  }
-
-  @media (max-width: 640px) {
-    .preset-label {
-      display: none;
-    }
   }
 </style>

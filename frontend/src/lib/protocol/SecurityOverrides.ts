@@ -21,4 +21,8 @@ local_sockets?: Array<string> | null,
 /**
  * Replaces the list the scope beneath gives.
  */
-egress_hosts?: Array<string> | null, };
+egress_hosts?: Array<string> | null,
+/**
+ * Replaces the list the scope beneath gives.
+ */
+browser_hosts?: Array<string> | null, };

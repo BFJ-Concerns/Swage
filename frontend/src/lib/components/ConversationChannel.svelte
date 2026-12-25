@@ -4,8 +4,8 @@
   The header says what the session is and where it runs: its opening words,
   its topic (linked to that topic's settings), its agent, what it may do
   without asking, and which thread is in view. A session that has not started
-  shows the one choice that must be made before its first message: the topic
-  it belongs to.
+  shows what is chosen before its first message: the topic it belongs to and
+  how its agent will run.
 -->
 <script lang="ts">
   import ApprovalCard from "./ApprovalCard.svelte";
@@ -13,6 +13,7 @@
   import ConnectionIndicator from "./ConnectionIndicator.svelte";
   import MessageDisplay from "./MessageDisplay.svelte";
   import MessageInput from "./MessageInput.svelte";
+  import DraftPermissionControl from "./DraftPermissionControl.svelte";
   import PermissionPresetControl from "./PermissionPresetControl.svelte";
   import type { DisplayPreferences } from "../display-preferences";
   import type { EffortChoices } from "../protocol/EffortChoices";
@@ -20,7 +21,7 @@
   import type { ConversationStore } from "../stores/conversations";
   import type { StreamingStore } from "../stores/streaming";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
-  import type { ConversationBranch, Topic } from "../types";
+  import type { ChosenPermissions, ConversationBranch, Topic } from "../types";
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
   import { momentWords } from "../schedule-words";
   import { modelCallsPath } from "../router";
@@ -55,6 +56,9 @@
     onChooseDraftTopic?: (topicId: string | null) => void;
     /** Creates a topic and moves the unstarted session into it. */
     onCreateTopic?: (name: string) => Promise<void>;
+    /** How the person chose an unstarted session will run; null while it follows its topic. */
+    draftPermissions?: ChosenPermissions | null;
+    onChooseDraftPermissions?: (chosen: ChosenPermissions) => void;
     onOpenTopicSettings?: () => void;
     /** The session's surfaces, named on the cards that open them. */
     surfaces?: SurfaceSummary[];
@@ -86,6 +90,8 @@
     general = null,
     onChooseDraftTopic,
     onCreateTopic,
+    draftPermissions = null,
+    onChooseDraftPermissions,
     onOpenTopicSettings,
     surfaces = [],
     surfacesOpen = false,
@@ -231,6 +237,8 @@
     ? agentDefinitions.find((definition) => definition.id === agentId)
     : agentDefinitions.find((definition) => definition.is_default)
       ?? agentDefinitions.find((definition) => definition.is_builtin && definition.selectable));
+  // How a session with this agent starts here; absent until its settings are read.
+  const sessionStart = $derived(composerAgent?.session_start ?? null);
   const catalogue = $derived(composerAgent?.model_catalogue);
   const offeredModels = $derived(scopedCatalogueError ? [] : catalogue ? Object.keys(catalogue.offered) : modelOptions);
   const composerModelNames = $derived(catalogue?.offered ?? modelNames);
@@ -296,8 +304,8 @@
     </div>
 
     {#if activeConversation}
-      <div class="controls">
-        <PermissionPresetControl sessionId={activeConversation.id} initial={activeConversation.permission_preset} />
+      <div class="controls in-session">
+        <PermissionPresetControl sessionId={activeConversation.id} initial={activeConversation.permission_preset} sandboxEnabled={sessionStart?.sandbox_enabled} />
         {#if onSetSurfacesOpen}
           <button
             type="button"
@@ -344,6 +352,15 @@
             </div>
           {/if}
         </div>
+      </div>
+    {:else if onChooseDraftPermissions}
+      <div class="controls">
+        <DraftPermissionControl
+          given={sessionStart?.permission_preset ?? null}
+          sandboxEnabled={sessionStart?.sandbox_enabled ?? true}
+          chosen={draftPermissions}
+          onChoose={onChooseDraftPermissions}
+        />
       </div>
     {/if}
   </header>
@@ -447,21 +464,14 @@
     position: relative;
     flex: none;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-4);
+    gap: var(--space-2) var(--space-4);
     min-height: 3.5rem;
     padding: var(--space-2) var(--space-5);
     border-bottom: var(--border);
     background: var(--ground);
     container: session-header / inline-size;
-  }
-
-  /* Where the header is short of room its controls give up their words and keep their marks. */
-  @container session-header (max-width: 36rem) {
-    .controls :global(.preset-label),
-    .controls .btn span {
-      display: none;
-    }
   }
 
   .identity {
@@ -521,10 +531,24 @@
   }
 
   .controls {
-    flex: none;
     display: flex;
     align-items: center;
     gap: var(--space-2);
+    min-width: 0;
+  }
+
+  /* Where the header is short of room its controls take a line of their own,
+     and a session's give up their words and keep their marks. */
+  @container session-header (max-width: 36rem) {
+    .identity,
+    .controls {
+      flex: 1 1 100%;
+    }
+
+    .in-session :global(.preset-label),
+    .in-session .btn span {
+      display: none;
+    }
   }
 
   .controls .btn[aria-pressed="true"] {
@@ -651,7 +675,6 @@
 
   @media (max-width: 640px) {
     .session-header {
-      flex-wrap: wrap;
       padding-inline: var(--space-3);
     }
 

@@ -80,6 +80,24 @@
           }
         ]
       },
+      "AnswerSetupRequest": {
+        "additionalProperties": false,
+        "description": "The person's answer to what a new install asks.",
+        "properties": {
+          "permission_preset": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PermissionPreset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How agents run in new sessions from now on. Absent where the person\nskipped the question, which writes what was offered first."
+          }
+        },
+        "type": "object"
+      },
       "AnswerWorkflowRunHoldRequest": {
         "properties": {
           "hold_id": {
@@ -1937,7 +1955,7 @@
       },
       "CreateConversationRequest": {
         "additionalProperties": false,
-        "description": "Request body for the conversation and topic-session creation endpoints.\n\nEvery field is optional and the body itself may be omitted: an absent\n`agent_id` selects the installation's configured default agent, and an absent\n`selected_model_id` leaves the session's model unselected. A named\n`agent_id` must be `\"gateway\"` or an agent definition visible to the\ntarget topic; the gateway rejects anything else with a validation error.",
+        "description": "Request body for the conversation and topic-session creation endpoints.\n\nEvery field is optional and the body itself may be omitted: an absent\n`agent_id` selects the installation's configured default agent, and an absent\n`selected_model_id` leaves the session's model unselected. A named\n`agent_id` must be `\"gateway\"` or an agent definition visible to the\ntarget topic; the gateway rejects anything else with a validation error.\n\nAn absent `permission_preset` starts the session under the one its topic,\nor the install, gives. An agent may name one no freer than its own.",
         "properties": {
           "agent_id": {
             "type": [
@@ -1954,6 +1972,21 @@
                 "type": "null"
               }
             ]
+          },
+          "permission_preset": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PermissionPreset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How freely the session's agent runs, from its first turn."
+          },
+          "permission_preset_confirmed": {
+            "description": "Whether the person has confirmed a `permission_preset` that a switch\nwould ask them to confirm. Without it the session starts under its\ntopic's or the install's, and the change waits on the question a\nswitch asks.\nNot read from an agent, which can name none that asks.",
+            "type": "boolean"
           },
           "selected_model_id": {
             "type": [
@@ -2946,6 +2979,17 @@
             "description": "Whether the picker offers it for a new session; a platform agent that\nruns only where the platform runs it is listed but not offered.",
             "type": "boolean"
           },
+          "session_start": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionStart"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How a session started as this agent here runs. Absent where its\nconfiguration cannot be read."
+          },
           "skills": {
             "items": {
               "type": "string"
@@ -3017,6 +3061,13 @@
             "$ref": "#/components/schemas/AccessGateMode",
             "description": "How a binding beyond loopback gates requests; loopback is never gated."
           },
+          "browser_hosts": {
+            "description": "The sites an agent's browser opens without the person being asked,\neach a host exactly as an address names it, on a private network or\nthis machine included. The gateway's own address is refused whatever\nis listed.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "egress_hosts": {
             "description": "The hosts a sandboxed command reaches without the request judge being\nasked, each an exact host or `*.suffix`. Read only while\n`sandbox_network` is `proxy`.",
             "items": {
@@ -3070,6 +3121,7 @@
           "questions_skipped",
           "local_sockets",
           "egress_hosts",
+          "browser_hosts",
           "environment_passthrough"
         ],
         "type": "object"
@@ -8951,6 +9003,16 @@
             ],
             "description": "Install scope only; a topic's request carrying it is refused."
           },
+          "browser_hosts": {
+            "description": "The person's alone to change: a request an agent makes with it is\nrefused.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "egress_hosts": {
             "items": {
               "type": "string"
@@ -9788,7 +9850,7 @@
           },
           {
             "const": "session_preset",
-            "description": "The preset a new session starts under: workspace asks at the\nboundary and runs sandboxed.",
+            "description": "The preset a new session starts under, relaxed where it is freer than\nthe one a new install starts on.",
             "type": "string"
           }
         ]
@@ -9807,6 +9869,16 @@
               }
             ],
             "description": "Install scope only; a topic's request carrying it is refused."
+          },
+          "browser_hosts": {
+            "description": "Replaces the list the scope beneath gives.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "egress_hosts": {
             "description": "Replaces the list the scope beneath gives.",
@@ -11574,6 +11646,24 @@
           }
         ]
       },
+      "SessionStart": {
+        "description": "What a new session takes from the install's, its topic's and its agent's\nconfiguration that decides how freely its agent runs.",
+        "properties": {
+          "permission_preset": {
+            "$ref": "#/components/schemas/PermissionPreset",
+            "description": "The preset it starts under where the request names none."
+          },
+          "sandbox_enabled": {
+            "description": "Whether its commands are to run in the sandbox. A preset holds\ncommands to no limit where they do not.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "permission_preset",
+          "sandbox_enabled"
+        ],
+        "type": "object"
+      },
       "SessionsConfig": {
         "additionalProperties": false,
         "description": "Session list housekeeping and delegation bounds.",
@@ -11953,6 +12043,24 @@
             "type": "object"
           }
         ]
+      },
+      "SetupResponse": {
+        "description": "Whether a new install still waits for the person to say how its agents\nrun, and what is offered them first.",
+        "properties": {
+          "offered_first": {
+            "$ref": "#/components/schemas/PermissionPreset",
+            "description": "Offered first and already chosen, and what skipping the question\nwrites ([`PermissionPreset::NEW_INSTALL`])."
+          },
+          "waiting": {
+            "description": "Whether nobody has answered yet. Never so for an install that was in\nuse before it was upgraded, or whose configuration already says.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "waiting",
+          "offered_first"
+        ],
+        "type": "object"
       },
       "SignInMethod": {
         "enum": [
@@ -20437,6 +20545,58 @@
           }
         },
         "summary": "Replace the install's security overrides."
+      }
+    },
+    "/api/setup": {
+      "get": {
+        "operationId": "get_setup",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Whether a new install still waits for the person to say how its agents run, and which way is offered first."
+      },
+      "post": {
+        "operationId": "answer_setup",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnswerSetupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Write how a new install's agents run into its configuration, as the person chose or as offered where they skipped the question. Refused once it has been answered."
       }
     },
     "/api/skills": {

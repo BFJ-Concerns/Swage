@@ -283,6 +283,7 @@ describe("createConversation", () => {
       undefined,
       undefined,
       undefined,
+      undefined,
     );
     expect(store.conversations).toHaveLength(1);
     expect(store.conversations[0].id).toBe("new-conv");
@@ -376,6 +377,7 @@ describe("createConversation", () => {
       "small-model",
       "researcher",
       "high",
+      undefined,
     );
   });
 });
@@ -892,6 +894,7 @@ describe("createConversation (topic-scoped)", () => {
 
     expect(api.createConversation).toHaveBeenCalledWith(
       "proj-1",
+      undefined,
       undefined,
       undefined,
       undefined,

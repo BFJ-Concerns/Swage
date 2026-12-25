@@ -104,6 +104,7 @@ pub mod session_archive;
 mod session_authority;
 mod session_lineage;
 pub mod settings;
+mod setup;
 pub mod shipped_docs;
 mod shipped_plugins;
 mod shipped_skill_projection;
