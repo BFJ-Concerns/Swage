@@ -1020,6 +1020,7 @@ impl InvocationEffect for QuestionWait {
             )
             .await;
         crate::service::announce_session_updated(&state.broadcast, session_id);
+        crate::question::chats::tell_of(&state, approval.id);
 
         let after = self.timer.as_ref().map(|timer| timer.after);
         let decision = tokio::select! {

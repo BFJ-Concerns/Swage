@@ -9,7 +9,7 @@
 
 use swage_core::GatewayError;
 use swage_protocol::client::question::{AnswerScope, QuestionOwner, QuestionSubject};
-use swage_storage::ApprovalRequest;
+use swage_storage::{ApprovalRequest, ApprovalState};
 use uuid::Uuid;
 
 use super::in_words::{self, Answer, Answered};
@@ -44,6 +44,17 @@ pub(crate) async fn chats_for(
         .collect()
 }
 
+/// [`tell`], apart from the work that asks: a chat that is slow to take the
+/// question holds nothing up there.
+pub(crate) fn tell_of(state: &AppState, question: Uuid) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Ok(Some(question)) = state.storage.get_approval(question).await {
+            tell(&state, &question).await;
+        }
+    });
+}
+
 /// Put `question` in the chats it goes to. A chat that cannot be reached
 /// takes nothing from the question, which is on the page as well.
 pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
@@ -57,6 +68,13 @@ pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
     let (Some(session_id), false) = (question.session_id, targets.is_empty()) else {
         return;
     };
+    // Work that has stopped meanwhile took its question with it.
+    if !matches!(
+        state.storage.get_approval(question.id).await,
+        Ok(Some(now)) if now.state == ApprovalState::Pending
+    ) {
+        return;
+    }
     let attribution = DeliveryAttribution {
         turn_id: question.owner.turn_id(),
         ..Default::default()
@@ -130,8 +148,36 @@ fn as_text(question: &ApprovalRequest) -> String {
             reaches(*plain),
             others.join(", ")
         ));
+        if let Some(more) = allowed_for_longer(&question.subject) {
+            text.push_str(&format!(
+                " Unless it is just this once, a yes also allows {more}."
+            ));
+        }
     }
     text
+}
+
+/// What a yes for longer than once allows that the question, which shows one
+/// call, does not.
+fn allowed_for_longer(subject: &QuestionSubject) -> Option<String> {
+    match subject {
+        QuestionSubject::ToolCall { tool, action: None } => Some(format!(
+            "every later call of `{tool}` there, whatever it does"
+        )),
+        QuestionSubject::ToolCall {
+            tool,
+            action: Some(action),
+        } => Some(format!("every later `{action}` by `{tool}` there")),
+        QuestionSubject::Skill { .. }
+        | QuestionSubject::Location { .. }
+        | QuestionSubject::Site { .. }
+        | QuestionSubject::Secret { .. }
+        | QuestionSubject::Resource { .. }
+        | QuestionSubject::ScheduleNeeds { .. }
+        | QuestionSubject::Unsandboxed
+        | QuestionSubject::Unrestricted
+        | QuestionSubject::KeepChange { .. } => None,
+    }
 }
 
 /// What the person says after "allow" to give a yes this far.
@@ -163,7 +209,7 @@ pub(crate) fn reaches(scope: AnswerScope) -> &'static str {
 /// Read a chat's message, which would go to `session_id`, as the answer to a
 /// question put in that chat. The conversation's own questions come before
 /// those of work that is nobody's conversation, and a bare "yes" answers none
-/// of either that was put before its agent asked something itself.
+/// of either while the conversation's agent waits for one itself.
 pub(crate) async fn answer(
     state: &AppState,
     chat: &ChannelOrigin,
@@ -174,31 +220,23 @@ pub(crate) async fn answer(
         return Ok(None);
     };
     let open = in_words::open_in(state, session_id).await?;
-    if let Some(answer) = in_words::answer_to(state, said, open).await? {
+    if let Some(answer) = in_words::answer_to(state, said, session_id, None, open).await? {
         return Ok(Some(answer));
     }
     let mut elsewhere = Vec::new();
-    for question in state.storage.list_all_pending().await? {
-        if question.session_id != Some(session_id)
+    for question in state.storage.list_approvals().await? {
+        if matches!(
+            question.state,
+            ApprovalState::Pending | ApprovalState::Expired
+        ) && question.session_id != Some(session_id)
             && matches!(question.owner, QuestionOwner::Session(_))
             && chats_for(state, &question).await?.contains(chat)
         {
             elsewhere.push(question);
         }
     }
-    let mut elsewhere = super::deadline::pending_questions(state, elsewhere)
-        .await
-        .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
-    if said.bare && !elsewhere.is_empty() {
-        let storage = state.storage.as_ref();
-        let thread =
-            crate::thread_selection::resolve_thread_for_session(storage, session_id, None).await?;
-        if let Some(asked) = in_words::when_the_agent_asked(state, thread.id).await? {
-            elsewhere.retain(|question| question.created_at >= asked);
-        }
-    }
-    elsewhere.sort_by_key(|question| question.created_at);
-    in_words::answer_to(state, said, elsewhere).await
+    let elsewhere = in_words::before_the_person(state, elsewhere).await?;
+    in_words::answer_to(state, said, session_id, None, elsewhere).await
 }
 
 /// Say in the chat how its answer was taken.

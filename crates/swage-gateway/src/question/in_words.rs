@@ -8,16 +8,20 @@
 //! message arrives come here, so no agent's words can be an answer.
 //!
 //! "Yes" is also what a person says to the agent. Where the agent has asked
-//! something itself since the question was put, a bare yes or no goes to the
-//! agent, and the question is answered with the words it was put with:
-//! "allow" or "don't allow".
+//! something itself, in the branch the person writes in, and waits for them
+//! to answer it, a bare yes or no goes to the agent. The question is then
+//! answered with the words it was put with: "allow" or "don't allow".
+//!
+//! An answer goes to the question the person had in front of them. One whose
+//! time ran out as they answered is still that question, so they are told so
+//! and no other question takes the answer.
 
-use chrono::{DateTime, Utc};
+use chrono::{Duration, Utc};
 use swage_core::GatewayError;
 use swage_protocol::client::approval::{ApprovalDecision, ApprovalDecisionValue};
 use swage_protocol::client::error::ErrorCode;
-use swage_protocol::client::question::{AnswerScope, QuestionOwner, QuestionSubject};
-use swage_storage::ApprovalRequest;
+use swage_protocol::client::question::{AnswerScope, QuestionSubject};
+use swage_storage::{ApprovalRequest, ApprovalState, MessageOrigin};
 use uuid::Uuid;
 
 use super::deadline;
@@ -30,7 +34,7 @@ pub(crate) struct Said {
     /// Whom the yes is for, where the person said.
     scope: Option<AnswerScope>,
     /// Whether it could as well be said to the agent.
-    pub(super) bare: bool,
+    bare: bool,
     /// Whether it speaks of a change that was made, and so answers only a
     /// question whether to keep one.
     of_a_change: bool,
@@ -154,6 +158,19 @@ pub(crate) fn read(message: &str) -> Option<Said> {
     if message.len() > 80 {
         return None;
     }
+    // A slash calls a skill, and other signs beside the words make them
+    // something else than an answer: a question, a name, a quotation.
+    let ordinary = |character: char| {
+        character.is_alphanumeric()
+            || character.is_whitespace()
+            || matches!(
+                character,
+                '.' | ',' | ';' | ':' | '!' | '-' | '–' | '—' | '\'' | '’' | '…'
+            )
+    };
+    if !message.chars().all(ordinary) {
+        return None;
+    }
     let words = message
         .to_lowercase()
         .replace(['\'', '’'], "")
@@ -251,11 +268,22 @@ pub(crate) struct Answer {
     decision: ApprovalDecision,
 }
 
+/// How long after a question's time ran out words may still be meant for it.
+const JUST_NOW: Duration = Duration::seconds(10);
+
+/// What a person is told of an answer that came too late, whatever closed
+/// the question.
+pub(crate) const TOO_LATE: &str =
+    "That question is no longer open, so your answer changed nothing.";
+
 impl Answer {
     /// Give the question its answer. `None` where it was answered on the page
     /// or ran out meanwhile: nothing else is answered in its place.
     pub(crate) async fn give(self, state: &AppState) -> Result<Option<Answered>, GatewayError> {
         let Self { question, decision } = self;
+        if question.state == ApprovalState::Expired {
+            return Ok(None);
+        }
         let (allowed, scope) = (
             decision.decision == ApprovalDecisionValue::Approved,
             decision.scope,
@@ -277,55 +305,98 @@ impl Answer {
     }
 }
 
-/// Take the person's `message` in `session_id` as the answer to the question
-/// open there. `None` where it is no answer, or there is nothing for it to
-/// answer: it then goes to the agent.
+/// Take the person's `message`, written in `thread_id` of `session_id` or in
+/// its main thread, as the answer to the question open there. `None` where it
+/// is no answer, or there is nothing for it to answer: it then goes to the
+/// agent. An answer that came too late is refused, so that the person hears.
 pub(crate) async fn answer(
     state: &AppState,
     session_id: Uuid,
+    thread_id: Option<Uuid>,
     message: &str,
 ) -> Result<Option<Answered>, GatewayError> {
     let Some(said) = read(message) else {
         return Ok(None);
     };
     let open = open_in(state, session_id).await?;
-    match answer_to(state, said, open).await? {
-        Some(answer) => answer.give(state).await,
-        None => Ok(None),
+    let Some(answer) = answer_to(state, said, session_id, thread_id, open).await? else {
+        return Ok(None);
+    };
+    match answer.give(state).await? {
+        Some(answered) => Ok(Some(answered)),
+        None => Err(GatewayError::RuntimeError(TOO_LATE.into())),
     }
 }
 
-/// The questions open in `session_id`, the first asked first.
+/// The questions the person can have before them in `session_id`, the first
+/// asked first.
 pub(crate) async fn open_in(
     state: &AppState,
     session_id: Uuid,
 ) -> Result<Vec<ApprovalRequest>, GatewayError> {
-    let mut open = deadline::pending_questions(
-        state,
-        state.storage.list_pending_by_session(session_id).await?,
-    )
-    .await
-    .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
-    // One a turn waits on holds work up; it was also the last to be put.
-    open.sort_by_key(|question| (question.owner.turn_id().is_none(), question.created_at));
-    Ok(open)
+    let asked = state.storage.list_session_approvals(session_id).await?;
+    before_the_person(state, asked).await
 }
 
-/// What was `said` as the answer to the first of `open` that takes it.
+/// Those of `asked` that are open, and those whose time ran out just now, the
+/// first asked first.
+pub(super) async fn before_the_person(
+    state: &AppState,
+    asked: Vec<ApprovalRequest>,
+) -> Result<Vec<ApprovalRequest>, GatewayError> {
+    let (pending, settled): (Vec<_>, Vec<_>) = asked
+        .into_iter()
+        .partition(|question| question.state == ApprovalState::Pending);
+    let mut before_them: Vec<_> = settled
+        .into_iter()
+        .filter(|question| question.state == ApprovalState::Expired && ran_out_just_now(question))
+        .collect();
+    let mut open = deadline::pending_questions(state, pending.clone())
+        .await
+        .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
+    before_them.extend(
+        pending
+            .into_iter()
+            .filter(ran_out_just_now)
+            .filter(|question| !open.iter().any(|open| open.id == question.id))
+            .map(|question| ApprovalRequest {
+                state: ApprovalState::Expired,
+                ..question
+            }),
+    );
+    before_them.append(&mut open);
+    // One a turn waits on holds work up; it was also the last to be put.
+    before_them.sort_by_key(|question| (question.owner.turn_id().is_none(), question.created_at));
+    Ok(before_them)
+}
+
+fn ran_out_just_now(question: &ApprovalRequest) -> bool {
+    let now = Utc::now();
+    question
+        .timeout_at
+        .is_some_and(|at| at <= now && at > now - JUST_NOW)
+}
+
+/// What was `said` in `thread_id` of `session_id`, or in its main thread, as
+/// the answer to the first of `open` that takes it.
 pub(crate) async fn answer_to(
     state: &AppState,
     said: Said,
+    session_id: Uuid,
+    thread_id: Option<Uuid>,
     open: Vec<ApprovalRequest>,
 ) -> Result<Option<Answer>, GatewayError> {
+    let to_the_agent = if said.bare && !open.is_empty() {
+        waiting_agent(state, session_id, thread_id).await?
+    } else {
+        None
+    };
     for question in open {
-        if said.bare
-            && let QuestionOwner::Session(session_id) = question.owner
+        // A turn that waits here has gone on since anything its agent said.
+        if let Some(thread_id) = to_the_agent
+            && !waits_in(state, &question, thread_id).await?
         {
-            let thread = super::waiting::thread_of(state, session_id, &question).await?;
-            let agent_asked = when_the_agent_asked(state, thread.id).await?;
-            if agent_asked.is_some_and(|at| at > question.created_at) {
-                continue;
-            }
+            continue;
         }
         if let Some(decision) = said.to(&question) {
             return Ok(Some(Answer { question, decision }));
@@ -334,75 +405,58 @@ pub(crate) async fn answer_to(
     Ok(None)
 }
 
-/// When the agent asked something of its own in `thread_id`, where its latest
-/// reply there ends by doing so. A bare "yes" to a question put before then
-/// is the agent's.
-pub(super) async fn when_the_agent_asked(
+/// Whether the turn that waits on `question` is one of `thread_id`.
+async fn waits_in(
     state: &AppState,
+    question: &ApprovalRequest,
     thread_id: Uuid,
-) -> Result<Option<DateTime<Utc>>, GatewayError> {
-    let messages = state.storage.list_messages_by_thread(thread_id).await?;
-    let latest = messages.iter().rev().find(|message| {
-        message.role == swage_core::Role::Assistant && !message.content.trim().is_empty()
-    });
-    Ok(latest
-        .filter(|reply| {
-            reply
+) -> Result<bool, GatewayError> {
+    let Some(turn_id) = question.owner.turn_id() else {
+        return Ok(false);
+    };
+    let turn = state.storage.get_turn(turn_id).await?;
+    Ok(turn.is_some_and(|turn| turn.thread_id == thread_id))
+}
+
+/// The thread the person writes in, `thread_id` or the main one, where its
+/// agent waits for them: its latest reply there ends by asking something, and
+/// they have written nothing since. A bare "yes" there is the agent's.
+async fn waiting_agent(
+    state: &AppState,
+    session_id: Uuid,
+    thread_id: Option<Uuid>,
+) -> Result<Option<Uuid>, GatewayError> {
+    let storage = state.storage.as_ref();
+    let thread =
+        crate::thread_selection::resolve_thread_for_session(storage, session_id, thread_id).await?;
+    let written = storage.list_queued_turn_inputs(session_id).await?;
+    if written
+        .iter()
+        .any(|input| input.thread_id == thread.id && input.origin == MessageOrigin::User)
+    {
+        return Ok(None);
+    }
+    let messages = storage.list_messages_by_thread(thread.id).await?;
+    let latest = messages
+        .iter()
+        .rev()
+        .filter(|message| !message.content.trim().is_empty())
+        .find(|message| {
+            matches!(
+                message.origin,
+                MessageOrigin::User | MessageOrigin::Assistant
+            )
+        });
+    let asks = latest.is_some_and(|latest| {
+        latest.origin == MessageOrigin::Assistant
+            && latest
                 .content
                 .trim_end()
                 .trim_end_matches(['*', '_', ')', '"', '”'])
                 .ends_with('?')
-        })
-        .map(|reply| reply.created_at))
+    });
+    Ok(asks.then_some(thread.id))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_message_that_only_says_yes_or_no_is_an_answer() {
-        for (message, allows, scope, bare) in [
-            ("Keep it.", true, None, false),
-            ("Put it back!", false, None, false),
-            ("Yes.", true, None, true),
-            ("OK!", true, None, true),
-            ("allow it", true, None, false),
-            ("Yes, always", true, Some(AnswerScope::Everywhere), false),
-            (
-                "yes, for this schedule.",
-                true,
-                Some(AnswerScope::Schedule),
-                false,
-            ),
-            ("Allow just this once", true, Some(AnswerScope::Once), false),
-            ("Yes for this agent", true, Some(AnswerScope::Agent), false),
-            ("no", false, None, true),
-            ("Don’t allow it", false, None, false),
-            ("Do not allow", false, None, false),
-        ] {
-            let of_a_change = message.contains(" it") && !message.contains("llow");
-            let said = Said {
-                allows,
-                scope,
-                bare,
-                of_a_change,
-            };
-            assert_eq!(read(message), Some(said), "{message}");
-        }
-    }
-
-    #[test]
-    fn a_message_that_says_anything_more_is_the_agents() {
-        for message in [
-            "yes, and rename the file too",
-            "no, use the other folder",
-            "always",
-            "allow me to explain",
-            "ok so what about the invoice",
-            "",
-        ] {
-            assert_eq!(read(message), None, "{message}");
-        }
-    }
-}
+mod tests;

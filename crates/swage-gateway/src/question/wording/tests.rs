@@ -262,3 +262,17 @@ fn a_long_name_is_cut_and_a_path_in_the_home_folder_is_short() {
     assert_eq!(home_as_tilde(&format!("{home}/notes")), "~/notes");
     assert_eq!(home_as_tilde("/srv/notes"), "/srv/notes");
 }
+
+/// Taking away every limit is said as what it gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_an_agents_limits_says_that_it_gives_every_tool() {
+    let gateway = started().await;
+    let clear = json!({"action": "update", "id": "assistant", "tool_permissions": null});
+    let limits = QuestionSubject::for_resource(&Resource::the_limits());
+    let question = asked(&gateway, limits, ("agent_definition", clear)).await;
+    assert!(
+        question.contains("every tool your settings allow"),
+        "{question}"
+    );
+    assert!(!question.contains("otherwise"), "{question}");
+}

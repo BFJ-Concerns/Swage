@@ -101,19 +101,18 @@ pub(crate) async fn activate_named_skills(
 }
 
 /// Take a message the person sends as the answer to a question open in the
-/// conversation. One that answers nothing is theirs to the agent, and a turn
-/// waiting on a question goes on without its answer, which can still be
-/// given.
+/// conversation. One that answers nothing is theirs to the agent.
 async fn answered_in_words(
     state: &AppState,
     session_id: Uuid,
+    thread_id: Option<Uuid>,
     client_id: Option<Uuid>,
     content: &str,
     attachments: &[swage_protocol::client::turn::MessageAttachment],
 ) -> Result<Option<ServerEvent>, GatewayError> {
     if attachments.is_empty()
         && let Some(answered) =
-            crate::question::in_words::answer(state, session_id, content).await?
+            crate::question::in_words::answer(state, session_id, thread_id, content).await?
     {
         return Ok(Some(ServerEvent::MessageAnswered {
             client_id,
@@ -122,7 +121,6 @@ async fn answered_in_words(
             scope: answered.scope,
         }));
     }
-    crate::question::waiting::let_go(state, session_id).await?;
     Ok(None)
 }
 
@@ -133,7 +131,8 @@ async fn answered_in_words(
 /// ActivateSkill and DeactivateSkill delegate to [`crate::skill::SkillManager`].
 /// Run a person's message as a turn on its own task. A message that finds a
 /// turn already running is not an error to the person: it is queued for the
-/// next turn and announced as queued.
+/// next turn and announced as queued. A turn that waits for an answer then
+/// goes on without it, and the question can still be answered.
 async fn submit_person_turn(
     state: &AppState,
     session_id: Uuid,
@@ -196,7 +195,10 @@ async fn submit_person_turn(
     if let Err(error) =
         crate::turn_queue::queue_input(state, session_id, thread.id, input, found_holding).await
     {
-        send_failed(error);
+        return send_failed(error);
+    }
+    if let Err(error) = crate::question::waiting::let_go(state, session_id).await {
+        tracing::warn!(%session_id, %error, "a turn waits for an answer still, with a message behind it");
     }
 }
 
@@ -274,7 +276,15 @@ pub(crate) async fn dispatch_client_message(
             thread_id,
             selected_model_id,
         } => {
-            match answered_in_words(state, session_id, client_id, &content, &attachments).await {
+            let answered = answered_in_words(
+                state,
+                session_id,
+                thread_id,
+                client_id,
+                &content,
+                &attachments,
+            );
+            match answered.await {
                 Ok(Some(event)) => {
                     let _ = tx.send(event);
                     return;

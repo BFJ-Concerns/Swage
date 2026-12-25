@@ -256,6 +256,7 @@ async fn handle_inbound(
                 found_holding,
             )
             .await?;
+            crate::question::waiting::let_go(state, session_id).await?;
             return Ok(ChannelInboundResponse {
                 session_id,
                 queued: Some(queued),
@@ -557,7 +558,7 @@ pub(crate) fn origin_of_link(
 
 /// Take a message from `origin` as the person's answer to a question put in
 /// that chat, and say in the chat how it was taken. `None` is a message for
-/// the agent, which a turn waiting there for an answer is let go for.
+/// the agent.
 ///
 /// `kept` is the message's place in the inbox. It leaves the inbox before the
 /// answer is given, so that a gateway stopped between the two gives it to no
@@ -571,7 +572,6 @@ async fn answer_question(
 ) -> Result<Option<String>, GatewayError> {
     let Some(answer) = crate::question::chats::answer(state, origin, session_id, text).await?
     else {
-        crate::question::waiting::let_go(state, session_id).await?;
         return Ok(None);
     };
     if let Some(message_id) = kept {
@@ -582,7 +582,7 @@ async fn answer_question(
     }
     let taken = match answer.give(state).await {
         Ok(Some(answered)) => crate::question::chats::taken(&answered),
-        Ok(None) => "That question is no longer open, so your answer changed nothing.".to_owned(),
+        Ok(None) => crate::question::in_words::TOO_LATE.to_owned(),
         Err(error) if kept.is_some() => {
             tracing::warn!(%session_id, %error, "an answer from a chat could not be taken");
             "Something went wrong while your answer was being taken. Open Swage to see whether \
@@ -703,7 +703,9 @@ async fn queue_channel_rows(
         }
         Err(error) => return Err(error),
     }
-    Ok(())
+    // A turn that waits for an answer goes on, now that they said something
+    // else.
+    crate::question::waiting::let_go(state, session_id).await
 }
 
 /// Resolve the shared turn's destinations for an originating chat.

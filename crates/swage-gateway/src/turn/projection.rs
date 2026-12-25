@@ -804,13 +804,7 @@ pub(super) async fn project_agent_events<T>(
             | AgentEvent::ApprovalConfirmed { .. }
             | AgentEvent::ApprovalExpired { .. }) => {
                 if let AgentEvent::ApprovalRequired { approval_id, .. } = &event {
-                    let (state, approval_id) = (state.clone(), *approval_id);
-                    // A chat that is slow to take it holds nothing up here.
-                    tokio::spawn(async move {
-                        if let Ok(Some(question)) = state.storage.get_approval(approval_id).await {
-                            crate::question::chats::tell(&state, &question).await;
-                        }
-                    });
+                    crate::question::chats::tell_of(state, *approval_id);
                 }
                 route_approval_agent_event(event, ws_tx);
                 // A request waiting on the person, or its answer, changes what

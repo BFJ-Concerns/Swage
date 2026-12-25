@@ -219,17 +219,29 @@ async fn a_bare_yes_to_the_chats_own_agent_allows_no_schedule_anything() {
         .await
         .unwrap();
     assert_eq!(bare().await, None, "the agent asked since");
-    let own_question = put(&gateway).await;
-    assert_eq!(
-        bare().await,
-        Some(own_question.id),
-        "put after the agent asked"
-    );
+    put(&gateway).await;
+    assert_eq!(bare().await, None, "the agent still waits for its answer");
     gateway.say("don't allow").await;
-    assert_eq!(bare().await, None);
+    put_for(&gateway, runs.id).await;
+    assert_eq!(bare().await, None, "a schedule asked after the agent did");
     let named = answer(&gateway.state, &own, gateway.session_id, "allow")
         .await
         .unwrap()
         .unwrap();
     assert_eq!(named.question.id, schedules.id, "said in its own words");
+}
+
+/// A yes for longer than once to a call is one to every later call of that
+/// tool, and the chat says so before it is given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_is_told_how_much_a_longer_yes_allows() {
+    let gateway = started().await;
+    let mut question = put(&gateway).await;
+    question.subject = QuestionSubject::ToolCall {
+        tool: "shell".into(),
+        action: None,
+    };
+    question.prompt = "Let the assistant run `date`?".into();
+    let text = as_text(&question);
+    assert!(text.contains("every later"), "{text}");
 }

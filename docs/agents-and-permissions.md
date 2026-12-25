@@ -1270,8 +1270,10 @@ writes the question and only you can allow it; no agent can answer for you.
 Answer with the buttons, or say it, typed or spoken, in the conversation or in
 a chat linked to it: "allow", "allow for this topic", "don't allow". A plain
 "yes" or "no" does as well, unless the agent has asked you something itself
-since, and then it goes to the agent. A message that says anything more is a
-message like any other.
+in the branch you are writing in and you have not answered it: then it goes to
+the agent. A message that says anything more is a message like any other, and so
+is one that starts with a slash. If a question runs out just as you answer it,
+Swage says that your answer changed nothing.
 
 A question about a schedule's or a helper's work goes to the conversation the
 work belongs to and, where that is nobody's conversation, to every linked
@@ -1307,7 +1309,9 @@ chat.
 A question offers the ones that make sense for it. "This topic", "this
 schedule" and "this task" are offered only for work that has one. In a
 schedule's run a yes is for the schedule unless you say otherwise, so a
-schedule asks once and not again. A site is never allowed for one time alone.
+schedule asks once and not again. A yes that is for more than this once allows
+every later call of the tool there, whatever it does, and a question sent to a
+chat says so. A site is never allowed for one time alone.
 Each change to how freely agents run or to the list is asked about by itself,
 and a yes to one says nothing about the next. Running without the sandbox is
 answered for the conversation; running a topic or the whole install without it

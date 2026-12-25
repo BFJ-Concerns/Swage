@@ -130,6 +130,7 @@ pub(super) async fn request_sandbox_degradation_approval(
         timeout_policy: timeout_policy.to_string(),
     });
     crate::service::announce_session_updated(&state.broadcast, session_id);
+    crate::question::chats::tell_of(state, approval.id);
 
     enum ApprovalWait {
         Decision(swage_agent::ApprovalDecision),

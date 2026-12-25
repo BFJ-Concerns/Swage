@@ -104,7 +104,7 @@ impl Fixture {
 
     /// Answer the one question that waits.
     pub(crate) async fn say(&self, words: &str) {
-        let answered = super::in_words::answer(&self.state, self.session_id, words)
+        let answered = super::in_words::answer(&self.state, self.session_id, None, words)
             .await
             .unwrap();
         assert!(answered.is_some(), "nothing took {words:?} as its answer");
@@ -127,5 +127,144 @@ impl Fixture {
             .into_iter()
             .map(|message| message.content)
             .collect()
+    }
+
+    /// The conversation's main thread and a branch of it.
+    pub(crate) async fn branched(&self) -> (Uuid, Uuid) {
+        let main = crate::thread_selection::resolve_thread_for_session(
+            self.state.storage.as_ref(),
+            self.session_id,
+            None,
+        )
+        .await
+        .unwrap();
+        let start = self
+            .state
+            .storage
+            .append_message(swage_storage::fixtures::append_message(
+                main.id,
+                swage_core::Role::User,
+                "Where the branch starts.",
+            ))
+            .await
+            .unwrap();
+        let branch = self
+            .state
+            .storage
+            .create_branch(main.id, start.id, false)
+            .await
+            .unwrap()
+            .child_thread_id;
+        (main.id, branch)
+    }
+
+    /// Have the question run out at `at`.
+    pub(crate) async fn runs_out_at(&self, question: Uuid, at: chrono::DateTime<chrono::Utc>) {
+        self.storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE approval_requests SET timeout_at = ?1 WHERE id = ?2",
+                    rusqlite::params![at.to_rfc3339(), question.to_string()],
+                )
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A turn of the conversation that waits for an answer about `subject`:
+    /// the question, and where the answer is heard.
+    pub(crate) async fn waits_in_a_turn(
+        &self,
+        subject: swage_protocol::client::question::QuestionSubject,
+    ) -> (
+        Uuid,
+        tokio::sync::oneshot::Receiver<swage_agent::ApprovalDecision>,
+    ) {
+        use swage_storage::TurnStore;
+        let thread = crate::thread_selection::resolve_thread_for_session(
+            self.state.storage.as_ref(),
+            self.session_id,
+            None,
+        )
+        .await
+        .unwrap();
+        let turn = self
+            .storage
+            .create_turn(swage_storage::model::NewTurn {
+                thread_id: thread.id,
+                agent_id: self.agent_id.clone(),
+                state: swage_storage::TurnState::AwaitingApproval,
+                user_input: None,
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let place = swage_protocol::client::question::QuestionPlace {
+            turn_id: Some(turn.id),
+            ..super::question_place(&self.state, self.session_id)
+                .await
+                .unwrap()
+        };
+        let question = self
+            .state
+            .storage
+            .create_approval(swage_storage::NewApprovalRequest {
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn.id),
+                agent_id: self.agent_id.clone(),
+                offered: subject.offered_scopes(&place),
+                subject,
+                tool_name: Some("browser_navigate".into()),
+                tool_arguments: Some(json!({})),
+                hook_name: None,
+                prompt: "Let the assistant do this?".into(),
+                context: None,
+                timeout_at: None,
+                timeout_policy: Default::default(),
+                place: Some(place),
+            })
+            .await
+            .unwrap();
+        let (answer, heard) = tokio::sync::oneshot::channel();
+        self.state
+            .approval_channels
+            .lock()
+            .unwrap()
+            .insert(question.id, answer.into());
+        (question.id, heard)
+    }
+
+    /// How often Swage has said that work goes on, or that it does not, with
+    /// `words`: told in the conversation, or waiting for its next turn.
+    pub(crate) async fn work_told(&self, words: &str) -> usize {
+        let waiting = self
+            .state
+            .storage
+            .list_queued_turn_inputs(self.session_id)
+            .await
+            .unwrap();
+        let told = self.told().await;
+        told.iter()
+            .chain(waiting.iter().map(|input| &input.content))
+            .filter(|text| text.contains(words))
+            .count()
+    }
+
+    /// Start the gateway's timers again, as it does when it starts.
+    pub(crate) async fn started_again(&self) {
+        crate::shutdown::recover_expired_approvals(self.storage.as_ref())
+            .await
+            .unwrap();
+        super::deadline::restore_timers(&self.state).await.unwrap();
+    }
+
+    /// Whether `is` comes to hold within a few seconds.
+    pub(crate) async fn comes_to<F: Future<Output = bool>>(&self, is: impl Fn() -> F) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !is().await {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok()
     }
 }

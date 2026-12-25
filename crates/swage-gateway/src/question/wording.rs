@@ -576,9 +576,11 @@ async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> O
         "set_default" => format!("start {place} with {agent}"),
         "update" if arguments.get("tool_permissions").is_some() => format!(
             "change which tools {agent} may use\n\n{}",
-            setting_lines(
-                &settings_labels::FIELD_NAMES,
-                &arguments["tool_permissions"]
+            tool_lines(
+                DefinedTools(
+                    Some(arguments["tool_permissions"].clone()).filter(|tools| !tools.is_null())
+                ),
+                "every tool your settings allow"
             )
         ),
         "update" => format!("change the agent {agent}"),
