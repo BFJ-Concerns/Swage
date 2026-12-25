@@ -736,9 +736,10 @@ plugin and nested Python dispatchers:
   granted, each for itself (`codex/confinement.rs`; the table is under the
   Codex provider in `interfaces-and-tooling.md`). Read-only gives it no
   commands and declines every file change. No preset starts it without its
-  sandbox, but a command it was given leave to run may run outside it. The
-  commands and file changes it asks to make are judged as calls of those tools
-  (`ToolDispatcher::review_action`), and raise the same questions.
+  sandbox, which under unrestricted holds nothing back. The commands and file
+  changes it asks to make are judged as calls of those tools
+  (`ToolDispatcher::review_action`), and what they need besides by
+  [what a run may use](#what-a-run-may-use).
 - Turns in Antigravity and Claude Code (`installed_program/`) follow the
   preset by the same review. Claude Code is started without tools of its own,
   so all it does is a call of the session's tools. Antigravity asks leave for
@@ -746,7 +747,7 @@ plugin and nested Python dispatchers:
   `file_write` or `file_edit` (`installed_program/requests.rs`). Its command
   counts as confined only where every root of the session is writable with
   nothing narrower inside it (`reach::holds_whole`) and the command does not
-  ask to leave Antigravity's sandbox.
+  ask to leave Antigravity's sandbox. Any other needs `unconfined`.
 
 `GET`/`PUT /api/conversations/{id}/permission-preset` reads and switches it.
 The switch is the person's alone: no tool offers the `PUT`, and an agent
@@ -994,9 +995,13 @@ is a call's error or part of the result of a command that was stopped
 (`TurnAccess::explain`).
 
 Folders named beside a `shell` call are held this way, and the sandbox policy
-is derived from them. The file tools, the dispatcher's grants and review, the
-browser's sites, local sockets, a plugin's process and the programs that run a
-turn still decide by the rules under
+is derived from them. So is what a program that runs the turn's model needs
+for its own commands and changes: its adapter turns what the program says into
+resources and settles them through `ProgramAction`
+(`turn/access/program.rs`). Only such a program can be given `unconfined`, and
+a yes to one action leaves nothing for the next. The file tools, the
+dispatcher's grants and review, the browser's sites, local sockets and a
+plugin's process still decide by the rules under
 [permission presets](#permission-presets).
 
 #### Refusing what acts as the person
