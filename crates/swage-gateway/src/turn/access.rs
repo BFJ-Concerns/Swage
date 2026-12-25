@@ -1153,7 +1153,7 @@ pub(crate) fn home_folder() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| sandbox_path(Path::new(&home)))
 }
 
-fn tool_named(name: &str) -> Resource {
+pub(super) fn tool_named(name: &str) -> Resource {
     Resource::here(ResourceItem::Tool { name: name.into() })
 }
 

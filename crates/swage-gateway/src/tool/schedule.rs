@@ -950,15 +950,21 @@ fn build_script(
             })
         })
         .transpose()?;
-    if command.is_none() && then.is_none() && timeout_secs.is_none() {
+    let needs = given("script_needs")
+        .map(|needs| {
+            serde_json::from_value::<Vec<String>>(needs.clone())
+                .map_err(|_| invalid(SCHEDULE_TOOL, "'script_needs' is a list of names"))
+        })
+        .transpose()?;
+    if command.is_none() && then.is_none() && timeout_secs.is_none() && needs.is_none() {
         return Ok(None);
     }
     let Some(command) = command.or_else(|| existing.as_ref().map(|script| script.command.clone()))
     else {
         return Err(invalid(
             SCHEDULE_TOOL,
-            "script_then and script_timeout_secs say how a script runs, and the schedule has \
-             none: give one as 'script'",
+            "script_then, script_timeout_secs and script_needs say how a script runs, and the \
+             schedule has none: give one as 'script'",
         ));
     };
     Ok(Some(wire::ScheduleScript {
@@ -966,7 +972,10 @@ fn build_script(
         then: then
             .or(existing.as_ref().map(|script| script.then))
             .unwrap_or(wire::ScriptFollowUp::WakeAgent),
-        timeout_secs: timeout_secs.or(existing.and_then(|script| script.timeout_secs)),
+        timeout_secs: timeout_secs.or(existing.as_ref().and_then(|script| script.timeout_secs)),
+        needs: needs
+            .or(existing.map(|script| script.needs))
+            .unwrap_or_default(),
     }))
 }
 
@@ -1154,15 +1163,19 @@ mod tests {
 
     #[test]
     fn a_scripts_parameters_are_read_and_an_update_keeps_what_it_does_not_name() {
-        let script = build_script(&json!({ "script": "./check.sh" }), None)
-            .unwrap()
-            .expect("a script");
+        let script = build_script(
+            &json!({ "script": "./check.sh", "script_needs": ["folder:~/notes"] }),
+            None,
+        )
+        .unwrap()
+        .expect("a script");
         assert_eq!(
             script,
             wire::ScheduleScript {
                 command: "./check.sh".into(),
                 then: wire::ScriptFollowUp::WakeAgent,
                 timeout_secs: None,
+                needs: vec!["folder:~/notes".into()],
             }
         );
 
@@ -1178,6 +1191,7 @@ mod tests {
                 command: "./check.sh".into(),
                 then: wire::ScriptFollowUp::DeliverOutput,
                 timeout_secs: Some(20),
+                needs: vec!["folder:~/notes".into()],
             }
         );
 
@@ -1191,6 +1205,7 @@ mod tests {
             json!({ "script": 7 }),
             json!({ "script": "true", "script_then": "both" }),
             json!({ "script": "true", "script_timeout_secs": -1 }),
+            json!({ "script": "true", "script_needs": "folder:~/notes" }),
             json!({ "script_then": "deliver_output" }),
         ] {
             build_script(&refused, None).expect_err(&refused.to_string());

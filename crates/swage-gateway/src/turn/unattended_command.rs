@@ -13,10 +13,12 @@ use serde_json::{Value, json};
 use swage_core::{PermissionDeniedReason, ToolError};
 use swage_protocol::client::permission::PermissionChoice;
 use swage_protocol::client::question::QuestionKind;
-use swage_protocol::client::resource::{LackedResource, Standing};
+use swage_protocol::client::resource::{LackedResource, RefusedBecause, Standing};
 use swage_protocol::device::{SerializableToolContext, ToolOutputLocation};
 use swage_tool::call_stop::CallStop;
+use swage_tool::run_access::NEEDS;
 
+use super::access::tool_named;
 use super::configuration::worker_placement_path;
 use super::{
     AgentConfig, AppState, Arc, BuildAuditOwner, BuildAuditSubject, CancellationToken,
@@ -48,6 +50,8 @@ pub(crate) struct UnattendedCommand<'a> {
     pub(crate) command: &'a str,
     /// How long it may run; the agent's own shell limit where absent.
     pub(crate) timeout_secs: Option<u64>,
+    /// What it needs that its agent does not have, by name.
+    pub(crate) needs: &'a [String],
     /// The schedule run it is part of, for the audit trail.
     pub(crate) schedule_run: Uuid,
     /// The work it is part of, whose limits hold it.
@@ -178,6 +182,9 @@ pub(crate) async fn run_unattended_command(
         let mut arguments = json!({ "command": command.command });
         if let Some(seconds) = command.timeout_secs {
             arguments["timeout_secs"] = json!(seconds);
+        }
+        if !command.needs.is_empty() {
+            arguments[NEEDS] = json!(command.needs);
         }
         let call_stop = CallStop::default();
         let context = GatewayToolContext::new(
@@ -418,14 +425,17 @@ fn refusal_words(error: &ToolError) -> String {
             reason: PermissionDeniedReason::NotAllowed | PermissionDeniedReason::ExplicitlyDenied,
             ..
         } => NOT_ALLOWED.into(),
-        // A script names nothing it lacks, so what was refused before it ran
-        // is the shell itself.
         ToolError::ResourceRefused { refusal, .. } => {
-            let waits = |lacked: &LackedResource| lacked.standing == Standing::MustAsk;
-            if refusal.lacks.iter().any(waits) {
-                HAS_TO_ASK.into()
-            } else {
-                NOT_ALLOWED.into()
+            let shell = tool_named("shell").to_string();
+            match refusal.lacks.iter().find(|lacked| lacked.name == shell) {
+                Some(lacked) if lacked.standing == Standing::MustAsk => HAS_TO_ASK.into(),
+                Some(_) => NOT_ALLOWED.into(),
+                None => refusal
+                    .lacks
+                    .iter()
+                    .map(need_words)
+                    .collect::<Vec<_>>()
+                    .join(" "),
             }
         }
         ToolError::NotFound { .. } => "Its agent has no shell to run it in.".into(),
@@ -434,5 +444,24 @@ fn refusal_words(error: &ToolError) -> String {
             None => "It was refused before it ran.".into(),
         },
         other => format!("It could not be run: {other}"),
+    }
+}
+
+/// Why what a command named among its needs could not be had, so that none of
+/// the command ran.
+fn need_words(lacked: &LackedResource) -> String {
+    let name = &lacked.name;
+    match (lacked.because, lacked.standing) {
+        (Some(RefusedBecause::NotFound), _) => {
+            format!("It needs {name}, and there is nothing here by that name.")
+        }
+        (Some(RefusedBecause::NotOffered), _) => {
+            format!("It needs {name}, which cannot be had by naming it.")
+        }
+        (_, Standing::MustAsk) => format!(
+            "It needs {name}, which waits for your yes, and nobody is there to give it when a \
+             schedule runs a command."
+        ),
+        _ => format!("It needs {name}, which its agent is not allowed."),
     }
 }

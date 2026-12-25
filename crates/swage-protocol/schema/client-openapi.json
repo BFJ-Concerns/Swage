@@ -9928,6 +9928,13 @@
             "description": "The script, as `sh` reads it.",
             "type": "string"
           },
+          "needs": {
+            "description": "What the script needs that its agent does not have, each thing by its\nname, such as `folder:/srv/notes`. A script has no model behind it to\nname what it lacks, so it is named here once, and each run asks for it\nbefore the script starts. A run that cannot have one of them fails\nwith none of the script run.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "then": {
             "$ref": "#/components/schemas/ScriptFollowUp",
             "description": "What a script that ends well leads to."

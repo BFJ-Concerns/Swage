@@ -3569,6 +3569,7 @@ mod tests {
             command: "cat inbox/todo.txt".into(),
             then: ScriptFollowUp::WakeAgent,
             timeout_secs: None,
+            needs: Vec::new(),
         };
         assert!(gate_declaration_warnings(&blind, Some(&script)).is_empty());
         let no_criteria = GateConfig {

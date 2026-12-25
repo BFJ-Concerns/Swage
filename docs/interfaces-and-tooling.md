@@ -1897,6 +1897,15 @@ Swage would blank the value out and leave a script that can only fail. Have
 the script read the value as it runs, for instance from a file its agent can
 read.
 
+List what the script uses that its agent was not given under **What it
+needs**, one to a line: `folder:~/notes` for a folder to write in,
+`site:example.org` for a website, `service:` and the path of a local service's
+socket, or `unconfined` where it has to run outside the sandbox. An agent that
+writes the script lists them for it. Each run gets them as the agent itself
+would, before the script starts. Nobody is there to give a yes, so where one
+of them waits for yours, or the agent may not have it, none of the script runs
+and the run fails, naming it.
+
 The script runs with `sh` as a command of the schedule's own agent: in the
 same workspace, under the same permissions and in the same sandbox. Where an
 agent made the schedule, its script is held to that agent's permission preset

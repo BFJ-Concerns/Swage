@@ -99,6 +99,11 @@ pub(super) fn validate_script(script: &ScheduleScript) -> Result<(), GatewayErro
              run, not {seconds}"
         ));
     }
+    for name in &script.needs {
+        name.parse::<Resource>().map_err(|error| {
+            GatewayError::ValidationError(format!("what the schedule's script needs: {error}"))
+        })?;
+    }
     Ok(())
 }
 
@@ -327,6 +332,7 @@ async fn run_to_its_end(
             UnattendedCommand {
                 command: &script.command,
                 timeout_secs: script.timeout_secs,
+                needs: &script.needs,
                 schedule_run: *run_id,
                 work,
                 called: "scheduled script",

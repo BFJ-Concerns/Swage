@@ -744,10 +744,16 @@ describe("SchedulesPage", () => {
 
     setFieldValue(fieldLabelled("Script"), "cd inbox\nls");
     setFieldValue(fieldLabelled("Time limit in seconds"), "30");
+    setFieldValue(fieldLabelled("What it needs"), " folder:~/letters\n\nsite:example.org\n");
     buttonContaining("Make the schedule").click();
     await flushUi();
     expect(vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0]).toMatchObject({
-      script: { command: "cd inbox\nls", then: "wake_agent", timeout_secs: 30 },
+      script: {
+        command: "cd inbox\nls",
+        then: "wake_agent",
+        timeout_secs: 30,
+        needs: ["folder:~/letters", "site:example.org"],
+      },
       gate: { model: "cheap" },
     });
 
@@ -765,7 +771,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Make the schedule").click();
     await flushUi();
     expect(vi.mocked(workflowApi.createSchedule).mock.calls[1]?.[0]).toMatchObject({
-      script: { command: "df -h /", then: "deliver_output", timeout_secs: null },
+      script: { command: "df -h /", then: "deliver_output", timeout_secs: null, needs: [] },
       gate: null,
     });
   });
@@ -790,10 +796,16 @@ describe("SchedulesPage", () => {
 
   it("changes a schedule's script, and drops the check when the script becomes the whole job", async () => {
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({
-      schedules: [{ ...SCHEDULE, script: { command: "./check.sh", then: "wake_agent", timeout_secs: 20 } }],
+      schedules: [
+        {
+          ...SCHEDULE,
+          script: { command: "./check.sh", then: "wake_agent", timeout_secs: 20, needs: ["folder:~/letters"] },
+        },
+      ],
     });
     render();
     await flushUi();
+    expect(scheduleItem(SCHEDULE.message).textContent).toContain("It needs folder:~/letters.");
     const change = async () => {
       buttonIn(scheduleItem(SCHEDULE.message), "Change")!.click();
       await flushUi();
@@ -802,6 +814,7 @@ describe("SchedulesPage", () => {
     await change();
     expect(fieldLabelled("Script").value).toBe("./check.sh");
     expect(fieldLabelled("Time limit in seconds").value).toBe("20");
+    expect(fieldLabelled("What it needs").value).toBe("folder:~/letters");
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).not.toHaveBeenCalled();
@@ -813,7 +826,13 @@ describe("SchedulesPage", () => {
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenLastCalledWith(SCHEDULE.id, {
       gate: { action: "clear" },
-      script: { action: "set", command: "./check.sh", then: "deliver_output", timeout_secs: 20 },
+      script: {
+        action: "set",
+        command: "./check.sh",
+        then: "deliver_output",
+        timeout_secs: 20,
+        needs: ["folder:~/letters"],
+      },
     });
 
     await change();

@@ -143,6 +143,7 @@ fn a_script_that_could_never_run_is_refused_when_it_is_given() {
         command: command.into(),
         then: ScriptFollowUp::WakeAgent,
         timeout_secs,
+        needs: Vec::new(),
     };
     validate_script(&script("true", None)).unwrap();
     validate_script(&script("true", Some(MAX_SCRIPT_TIMEOUT_SECS))).unwrap();
@@ -154,6 +155,56 @@ fn a_script_that_could_never_run_is_refused_when_it_is_given() {
         script("true", Some(MAX_SCRIPT_TIMEOUT_SECS + 1)),
     ] {
         validate_script(&refused).unwrap_err();
+    }
+    let needing = |name: &str| ScheduleScript {
+        needs: vec![name.into()],
+        ..script("true", None)
+    };
+    validate_script(&needing("folder:~/notes")).unwrap();
+    let error = validate_script(&needing("/srv/notes")).unwrap_err();
+    assert!(error.to_string().contains("/srv/notes"), "{error}");
+}
+
+/// A script has no model behind it to name what it lacks, so its schedule
+/// names that for it, and a run that cannot have it says what it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_has_what_its_schedule_names_or_none_of_it_runs() {
+    use PermissionPreset::{TakesWhatItNeeds, Workspace};
+
+    let notes = tempfile::tempdir().unwrap();
+    let mark = notes.path().join("ran");
+    let folder = format!("folder:{}", notes.path().canonicalize().unwrap().display());
+    for (preset, name, problem) in [
+        (Workspace, folder.as_str(), Some("waits for your yes")),
+        (
+            TakesWhatItNeeds,
+            "folder:/no/such/folder",
+            Some("nothing here by that name"),
+        ),
+        (TakesWhatItNeeds, folder.as_str(), None),
+    ] {
+        let fixture = fixture(0, |config| config.permission_preset = preset).await;
+        let mut request = request(
+            &format!("touch '{}'", mark.display()),
+            ScriptFollowUp::DeliverOutput,
+        );
+        request.script.as_mut().unwrap().needs = vec![name.into()];
+        let schedule =
+            crate::schedule::create_schedule(&fixture.state, request, ScheduleCreator::User)
+                .await
+                .unwrap();
+
+        let run = fixture.run(schedule.id).await;
+
+        assert_eq!(mark.exists(), problem.is_none(), "{run:?}");
+        let said = run.script.expect("the run keeps its script").problem;
+        match problem {
+            Some(problem) => {
+                let said = said.expect("why it did not run");
+                assert!(said.contains(name) && said.contains(problem), "{said}");
+            }
+            None => assert_eq!(said, None),
+        }
     }
 }
 
@@ -250,6 +301,7 @@ fn request(command: &str, then: ScriptFollowUp) -> wire::CreateScheduleRequest {
             command: command.into(),
             then,
             timeout_secs: None,
+            needs: Vec::new(),
         }),
     }
 }
@@ -817,6 +869,7 @@ impl Fixture {
                     ),
                     then: ScriptFollowUp::DeliverOutput,
                     timeout_secs: None,
+                    needs: Vec::new(),
                 })),
                 ..Default::default()
             },

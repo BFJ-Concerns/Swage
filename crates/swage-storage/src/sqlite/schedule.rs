@@ -928,6 +928,7 @@ mod tests {
             command: command.into(),
             then: ScriptFollowUp::WakeAgent,
             timeout_secs: Some(30),
+            needs: Vec::new(),
         };
         let gate = GateConfig {
             model: "small".into(),
@@ -1001,6 +1002,7 @@ mod tests {
                 command: "./check.sh".into(),
                 then: ScriptFollowUp::WakeAgent,
                 timeout_secs: None,
+                needs: Vec::new(),
             },
             started_at: Utc::now(),
             ended_at: None,

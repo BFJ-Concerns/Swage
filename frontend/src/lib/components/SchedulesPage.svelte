@@ -277,6 +277,8 @@
   let scriptThen = $state<ScriptFollowUp>("wake_agent");
   // Empty for the time the agent's own commands have.
   let scriptLimit = $state<number | null>(null);
+  // One name to a line, as the script's needs are listed.
+  let scriptNeeds = $state("");
   // With a script that is the whole job there is no agent to wake, so
   // nothing to check first either.
   const wakesAgent = $derived(!scriptEnabled || scriptThen === "wake_agent");
@@ -376,6 +378,7 @@
     scriptCommand = script?.command ?? "";
     scriptThen = script?.then ?? "wake_agent";
     scriptLimit = script?.timeout_secs ?? null;
+    scriptNeeds = (script?.needs ?? []).join("\n");
   }
 
   function timingFields(): string {
@@ -388,8 +391,12 @@
     return gateEnabled && wakesAgent ? JSON.stringify([gateModel, gateCriteria, gateFiles]) : "";
   }
 
+  function namedNeeds(): string[] {
+    return scriptNeeds.split("\n").map((name) => name.trim()).filter(Boolean);
+  }
+
   function scriptFields(): string {
-    return scriptEnabled ? JSON.stringify([scriptCommand, scriptThen, scriptLimit ?? null]) : "";
+    return scriptEnabled ? JSON.stringify([scriptCommand, scriptThen, scriptLimit ?? null, namedNeeds()]) : "";
   }
 
   let initialTiming = "";
@@ -484,7 +491,7 @@
     if (limit !== null && (!Number.isInteger(limit) || limit < 1)) {
       throw new Error("Give the script's time limit as a whole number of seconds, or leave it empty.");
     }
-    return { command: scriptCommand, then: scriptThen, timeout_secs: limit };
+    return { command: scriptCommand, then: scriptThen, timeout_secs: limit, needs: namedNeeds() };
   }
 
   async function save(event: SubmitEvent): Promise<void> {
@@ -689,6 +696,15 @@
               <textarea class="input script" rows="6" bind:value={scriptCommand} placeholder="./check-inbox.sh" spellcheck="false"></textarea>
               <small>It runs as a command of the agent, and can do only what the agent may do without asking.</small>
             </label>
+            <label class="under">
+              <span>What it needs</span>
+              <textarea class="input script" rows="2" bind:value={scriptNeeds} placeholder="folder:~/notes" spellcheck="false"></textarea>
+              <small>
+                What the script uses that its agent was not given, one to a line: a folder to write in as
+                <code>folder:~/notes</code>, a site as <code>site:example.org</code>. If the agent may not have one of
+                them, the script does not run and the failure says which.
+              </small>
+            </label>
             <div class="segmented" role="group" aria-label="After the script">
               <button type="button" aria-pressed={scriptThen === "wake_agent"} onclick={() => (scriptThen = "wake_agent")}>Wake the agent</button>
               <button type="button" aria-pressed={scriptThen === "deliver_output"} onclick={() => (scriptThen = "deliver_output")}>Send what it wrote</button>
@@ -828,6 +844,9 @@
               <details>
                 <summary>Read the script</summary>
                 <pre>{schedule.script.command}</pre>
+                {#if schedule.script.needs?.length}
+                  <p>It needs {#each schedule.script.needs as need, at (need)}{at ? ", " : ""}<code>{need}</code>{/each}.</p>
+                {/if}
               </details>
               {#if lastScript && scriptWrote(lastScript)}
                 <details open={trouble !== null}>
