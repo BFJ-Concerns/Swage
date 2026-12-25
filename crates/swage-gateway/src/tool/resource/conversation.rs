@@ -31,10 +31,8 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         - `read_only`: it reads, searches and browses, and changes nothing.\n\
         - `workspace`, called strict: it has what the person gave it, and asks for anything \
         else.\n\
-        - `takes_what_it_needs`: it also takes whatever else its work needs, and asks only for \
-        what is on the person's list of things that wait for their yes.\n\
-        - `unrestricted_but_asks`: it has everything, and still asks for what is on that list.\n\
-        - `unrestricted`: it has everything, asks for nothing on the list, and runs commands \
+        - `unrestricted`: it has everything, asks for nothing on the person's list of things \
+        that wait for their yes, and runs commands \
         outside the sandbox.\n\
         `switch_permission_preset` changes it when the person asks for that, and only then: \
         do not suggest a freer one as a way past a question or a refusal. The call puts the \

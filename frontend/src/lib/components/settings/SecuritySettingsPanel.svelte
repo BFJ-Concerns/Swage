@@ -49,6 +49,7 @@
     unrestricted_but_asks: "No limits — asks only for what is on the list",
     unrestricted: "Unrestricted — asks nothing, no sandbox",
   };
+  const OFFERED: PermissionPreset[] = ["workspace", "read_only", "unrestricted"];
   // The list of hosts does nothing under any other network.
   const proxied = $derived(security?.effective.sandbox_network === "proxy");
   const scopeLabel = $derived(topicId ? "this topic" : "the install");
@@ -207,7 +208,9 @@
             <select id="security-preset" class="input" aria-label={`Preset new sessions start under in ${scopeLabel}`} bind:value={presetDefault} onchange={() => edited.add("permission_preset")}>
               <option value="inherit">{topicId ? "Follow the install" : "Use shipped default (workspace)"}</option>
               {#each Object.keys(PRESET_LABELS) as PermissionPreset[] as value (value)}
-                <option {value}>{PRESET_LABELS[value]}</option>
+                {#if OFFERED.includes(value) || value === presetDefault}
+                  <option {value}>{PRESET_LABELS[value]}</option>
+                {/if}
               {/each}
             </select>
           </div>
