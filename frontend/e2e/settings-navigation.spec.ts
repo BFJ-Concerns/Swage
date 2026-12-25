@@ -211,8 +211,13 @@ test("keeps explicit null metadata through an invalid edit, another save and rel
     if (new URL(response.url()).pathname !== "/api/settings" || response.request().method() !== "PUT") return false;
     return (response.request().postDataJSON() as SaveSettingsRequest).generation_presets["preset-1"]?.max_tokens === 2048;
   });
-  await page.getByRole("spinbutton").first().fill("2048");
+  // A number is saved once it is finished: Enter says so without leaving
+  // the field.
+  const tokens = page.getByRole("spinbutton").first();
+  await tokens.fill("2048");
+  await tokens.press("Enter");
   expect((await updated).ok()).toBe(true);
+  await expect(tokens).toBeFocused();
   await expect.poll(savedMetadata).toBeNull();
   await expect(metadata).toHaveValue("2e");
   await page.reload();
