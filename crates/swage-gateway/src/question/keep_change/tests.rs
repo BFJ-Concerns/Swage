@@ -116,6 +116,105 @@ async fn a_voice_and_a_default_model_go_back_with_every_other_setting_left() {
     assert_eq!(now.runtime.sessions.archive_after_days, 12);
 }
 
+/// The model and the voice are kept apart: the person's own choice of one
+/// stands, and the other still goes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_person_chose_since_stands_and_the_rest_goes_back() {
+    let both = json!({
+        "voice": {"speech_model": "new-voice"},
+        "default_model": "local:second",
+    });
+    let voice_again = json!({"voice": {"speech_model": "newer-voice"}});
+    for changes in [vec![both.clone()], vec![both, voice_again]] {
+        let gateway = started().await;
+        for change in changes {
+            change_settings(&gateway, gateway.agent("settings"), change).await;
+        }
+        change_settings(
+            &gateway,
+            RouteCaller::PERSON,
+            json!({"default_model": "local:third"}),
+        )
+        .await;
+        runs_out(&gateway).await;
+        let now = gateway.state.active_config();
+        assert_eq!(now.models.default, "local:third");
+        assert_eq!(now.runtime.voice.speech_model, None);
+        let told = gateway.told().await;
+        let told = told.last().unwrap();
+        assert!(!told.contains("local:"), "only the voice went back: {told}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_goes_back_no_further_than_what_the_person_chose() {
+    let gateway = started().await;
+    choose(&gateway, gateway.agent("conversation"), "local:second").await;
+    choose(&gateway, RouteCaller::PERSON, "local:third").await;
+    choose(&gateway, gateway.agent("conversation"), "local:first").await;
+    runs_out(&gateway).await;
+    assert_eq!(model_of(&gateway).await.as_deref(), Some("local:third"));
+
+    for (caller, model) in [
+        (gateway.agent("settings"), "local:second"),
+        (RouteCaller::PERSON, "local:third"),
+        (gateway.agent("settings"), "local:first"),
+    ] {
+        change_settings(&gateway, caller, json!({"default_model": model})).await;
+    }
+    runs_out(&gateway).await;
+    assert_eq!(gateway.state.active_config().models.default, "local:third");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_the_agent_took_back_itself_leaves_nothing_to_ask() {
+    let gateway = started().await;
+    choose(&gateway, RouteCaller::PERSON, "local:first").await;
+    for model in ["local:second", "local:first"] {
+        choose(&gateway, gateway.agent("conversation"), model).await;
+        change_settings(
+            &gateway,
+            gateway.agent("settings"),
+            json!({"default_model": model}),
+        )
+        .await;
+    }
+    assert!(gateway.waiting().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_whose_time_ran_out_while_the_gateway_was_down_goes_back() {
+    let gateway = started().await;
+    choose(&gateway, gateway.agent("conversation"), "local:second").await;
+    let [question] = gateway.waiting().await.try_into().unwrap();
+    let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    gateway
+        .storage
+        .with_conn(move |conn| {
+            conn.execute(
+                "UPDATE approval_requests SET timeout_at = ?1 WHERE id = ?2",
+                rusqlite::params![past, question.id.to_string()],
+            )
+        })
+        .await
+        .unwrap();
+
+    crate::shutdown::recover_expired_approvals(gateway.storage.as_ref())
+        .await
+        .unwrap();
+    crate::question::deadline::restore_timers(&gateway.state)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while gateway.told().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the person is told that the change was undone");
+    assert_eq!(model_of(&gateway).await.as_deref(), Some("local:first"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_is_asked_of_the_persons_own_change_or_of_another_setting() {
     let gateway = started().await;

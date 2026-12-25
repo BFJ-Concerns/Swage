@@ -1517,7 +1517,8 @@ An agent that changes a schedule's message leaves its answers standing, and
 settings (`keep_change::ways_in`) before and after an agent's change;
 `set_conversation_model` asks the same for a conversation's own model. What
 was changed is kept in the question's `context`, so the deadline undoes it
-after a restart too. A value the person has changed since is left alone.
+after a restart too. The default model and the voice each go back by themselves,
+and one the person has changed since is left alone (`keep_change::still_there`).
 
 ### Timeout and rejection
 

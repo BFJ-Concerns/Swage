@@ -565,9 +565,6 @@ async fn run_admitted(
     if let Err(error) = crate::device::restore_registered_devices(&state).await {
         return Err(format!("Failed to restore devices: {error}"));
     }
-    if let Err(error) = crate::question::deadline::restore_timers(&state).await {
-        return Err(format!("Failed to restore question timers: {error}"));
-    }
     // Publish shipped resources only once the gateway has passed its
     // admission and recovery checks.
     if let Err(error) = crate::shipped_plugins::regenerate(&state.config_root).await {
@@ -624,6 +621,11 @@ async fn run_admitted(
     state.note_voice_key_built(built.voice);
     if let Err(error) = crate::shipped_skill_projection::regenerate(&state.config_root).await {
         warn!(%error, "failed to regenerate shipped skill resources");
+    }
+    // A question that ran out while the gateway was down is settled at once,
+    // which can put a model or a voice back, so every provider is there first.
+    if let Err(error) = crate::question::deadline::restore_timers(&state).await {
+        return Err(format!("Failed to restore question timers: {error}"));
     }
     let bound_addr = listener.local_addr().map_err(|error| error.to_string())?;
     let mut connect_addr = bound_addr;

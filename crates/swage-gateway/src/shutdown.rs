@@ -604,7 +604,9 @@ pub struct ApprovalRecoveryCounts {
 
 /// Expire questions whose turn or reply action stopped with the gateway,
 /// interrupt any waiting turn and clean up questions whose parent was lost.
-/// A session question remains pending across a restart until its deadline.
+/// A session question is left as it is, also past its deadline: the timers
+/// [`crate::question::deadline::restore_timers`] starts settle it, with what
+/// follows from its running out.
 ///
 /// Errors during individual approval/turn updates are logged and skipped
 /// (fail-open) — a single storage problem should not prevent the rest of
@@ -622,22 +624,7 @@ pub async fn recover_expired_approvals(
 
     for approval in pending {
         let timed_out = approval.timeout_at.is_some_and(|deadline| deadline <= now);
-        if let QuestionOwner::Session(session_id) = approval.owner {
-            match storage
-                .refresh_session_question(session_id, approval.id)
-                .await
-            {
-                Ok(swage_storage::model::SessionQuestionResult::ExpiredNow) => {
-                    match approval.timeout_policy {
-                        ApprovalTimeoutPolicy::Reject => counts.rejected_by_timeout += 1,
-                        ApprovalTimeoutPolicy::Interrupt => counts.interrupted_by_timeout += 1,
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    warn!(approval_id = %approval.id, %error, "failed to expire a session question during startup recovery")
-                }
-            }
+        if matches!(approval.owner, QuestionOwner::Session(_)) {
             continue;
         }
         let reason = if timed_out {

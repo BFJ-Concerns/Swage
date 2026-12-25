@@ -52,6 +52,11 @@ pub(crate) enum Changed {
     },
 }
 
+/// The settings [`ways_in`] reads, by the way in they are together. Each way
+/// goes back by itself, and whole: a person who has changed part of one since
+/// has it as they want it.
+const WAYS: [&[&str]; 2] = [&["default_model", "default_model_automatic"], &["voice"]];
+
 /// The settings the person reaches Swage through, as they stand.
 pub(crate) fn ways_in(state: &AppState) -> Map<String, Value> {
     let config = state.active_config();
@@ -134,7 +139,9 @@ pub(crate) async fn ask(
         // Another conversation, and the person still has this one.
         return Ok(());
     }
-    let changed = taking_over(state, changed).await?;
+    let Some(changed) = taking_over(state, changed).await? else {
+        return Ok(());
+    };
     let subject = QuestionSubject::KeepChange {
         change: wording::change_words(&changed),
     };
@@ -175,8 +182,8 @@ pub(crate) async fn ask_after_settings(
 
 /// `changed`, going back past an earlier change of the same thing that the
 /// person has not answered for. The earlier question is closed: there is one
-/// thing to keep or not.
-async fn taking_over(state: &AppState, changed: Changed) -> Result<Changed, GatewayError> {
+/// thing to keep or not, and none where this change undid the earlier one.
+async fn taking_over(state: &AppState, changed: Changed) -> Result<Option<Changed>, GatewayError> {
     let mut changed = changed;
     for question in state.storage.list_all_pending().await? {
         let (QuestionOwner::Session(session_id), Some(earlier)) =
@@ -184,9 +191,9 @@ async fn taking_over(state: &AppState, changed: Changed) -> Result<Changed, Gate
         else {
             continue;
         };
-        let Some(both) = changed.since(earlier) else {
+        if !changed.is_of_the_same_as(&earlier) {
             continue;
-        };
+        }
         state
             .storage
             .decide_session_question(
@@ -198,46 +205,91 @@ async fn taking_over(state: &AppState, changed: Changed) -> Result<Changed, Gate
             )
             .await?;
         super::deadline::announce_closed(state, session_id, &question).await;
+        let Some(both) = changed.since(earlier, &ways_in(state)) else {
+            return Ok(None);
+        };
         changed = both;
     }
-    Ok(changed)
+    Ok(Some(changed))
 }
 
 impl Changed {
-    /// This change and `earlier` as one, where they changed the same thing.
-    fn since(&self, earlier: Self) -> Option<Self> {
+    fn is_of_the_same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Settings { before, .. }, Self::Settings { before: other, .. }) => {
+                other.keys().any(|name| before.contains_key(name))
+            }
+            (
+                Self::ConversationModel { session_id, .. },
+                Self::ConversationModel {
+                    session_id: other, ..
+                },
+            ) => session_id == other,
+            _ => false,
+        }
+    }
+
+    /// This change, just made, and `earlier` as one, or none where the two
+    /// together changed nothing. `now` is [`ways_in`] with both made. What
+    /// was changed between them was the person's own choice, and this change
+    /// goes back to that.
+    fn since(self, earlier: Self, now: &Map<String, Value>) -> Option<Self> {
         match (self, earlier) {
             (
-                Self::Settings { before, after },
+                Self::Settings { before, .. },
                 Self::Settings {
                     before: first,
-                    after: _,
+                    after: made,
                 },
-            ) if first.keys().any(|name| before.contains_key(name)) => {
-                let mut was = before.clone();
-                take(&mut was, first);
-                Some(Self::Settings {
-                    before: was,
-                    after: after.clone(),
-                })
+            ) => {
+                let mut was = now.clone();
+                take(&mut was, before);
+                let stood = still_there(&first, &made, &was);
+                take(&mut was, stood);
+                settings_changed(&was, now)
             }
             (
                 Self::ConversationModel {
-                    session_id, after, ..
+                    session_id,
+                    before,
+                    after,
                 },
                 Self::ConversationModel {
-                    session_id: same,
-                    before,
+                    before: first,
+                    after: made,
                     ..
                 },
-            ) if *session_id == same => Some(Self::ConversationModel {
-                session_id: same,
-                before,
-                after: after.clone(),
-            }),
-            _ => None,
+            ) => {
+                let before = if before == made { first } else { before };
+                (before != after).then_some(Self::ConversationModel {
+                    session_id,
+                    before,
+                    after,
+                })
+            }
+            (changed, _) => Some(changed),
         }
     }
+}
+
+/// The values of `before` a change to `after` can still go back to: those of
+/// each way in that `now` has as the change made it.
+fn still_there(
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+    now: &Map<String, Value>,
+) -> Map<String, Value> {
+    WAYS.iter()
+        .filter(|way| {
+            way.iter().all(|name| {
+                after
+                    .get(*name)
+                    .is_none_or(|made| holds(now.get(*name).unwrap_or(&Value::Null), made))
+            })
+        })
+        .flat_map(|way| way.iter())
+        .filter_map(|name| Some(((*name).to_owned(), before.get(*name)?.clone())))
+        .collect()
 }
 
 /// Give `values` every value of `others`, a value of null included.
@@ -267,9 +319,9 @@ pub(crate) async fn undo(state: &AppState, question: &ApprovalRequest) {
         return;
     };
     let said = match put_back(state, &changed).await {
-        Ok(true) => wording::undone(&changed),
+        Ok(Some(undone)) => wording::undone(&undone),
         // Somebody has changed it since, and theirs stands.
-        Ok(false) => return,
+        Ok(None) => return,
         Err(error) => {
             tracing::error!(approval_id = %question.id, %error, "a change nobody said to keep could not be undone");
             wording::not_undone(&changed, &error.to_string())
@@ -280,14 +332,14 @@ pub(crate) async fn undo(state: &AppState, question: &ApprovalRequest) {
     }
 }
 
-/// Put back what was there before, unless it is no longer what the change
-/// made it. Returns whether it was put back.
-async fn put_back(state: &AppState, changed: &Changed) -> Result<bool, ApiError> {
+/// Put back what was there before, but for what is no longer as the change
+/// made it. Returns what was put back.
+async fn put_back(state: &AppState, changed: &Changed) -> Result<Option<Changed>, ApiError> {
     match changed {
         Changed::Settings { before, after } => {
-            let now = Value::Object(ways_in(state));
-            if !holds(&now, &Value::Object(after.clone())) {
-                return Ok(false);
+            let before = still_there(before, after, &ways_in(state));
+            if before.is_empty() {
+                return Ok(None);
             }
             let mut change = before.clone();
             if change.get("default_model_automatic") == Some(&json!(true)) {
@@ -302,7 +354,10 @@ async fn put_back(state: &AppState, changed: &Changed) -> Result<bool, ApiError>
                 change,
             )
             .await?;
-            Ok(true)
+            Ok(Some(Changed::Settings {
+                before,
+                after: after.clone(),
+            }))
         }
         Changed::ConversationModel {
             session_id,
@@ -316,7 +371,7 @@ async fn put_back(state: &AppState, changed: &Changed) -> Result<bool, ApiError>
                 .map_err(|error| ApiError::internal(error.to_string()))?
                 .and_then(|session| session.selected_model_id);
             if now.as_ref() != Some(after) {
-                return Ok(false);
+                return Ok(None);
             }
             crate::conversation_model::select(
                 state,
@@ -325,7 +380,7 @@ async fn put_back(state: &AppState, changed: &Changed) -> Result<bool, ApiError>
                 ConfigChangeCaller::NOT_KEPT,
             )
             .await?;
-            Ok(true)
+            Ok(Some(changed.clone()))
         }
     }
 }
