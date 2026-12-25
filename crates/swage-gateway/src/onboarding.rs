@@ -9,6 +9,7 @@ use swage_protocol::client::channel::{
     ChannelLinkCodeListResponse, ChannelLinkCodeResponse, CreateChannelLinkCodeRequest,
 };
 pub use swage_protocol::client::channel::{ChannelLinkListResponse, ChannelLinkResponse};
+use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
 use swage_storage::{
     ChannelLink, GateConfig, NewChannelLink, NewSchedule, NewSession, NewThread,
     NewWorkspaceAttachment, ScheduleCreator, ScheduleKind, ScheduleStatus, SessionPolicy,
@@ -105,6 +106,11 @@ pub struct RecoverySessionRecord {
     pub agent_id: String,
     pub metadata: Option<serde_json::Value>,
     pub active_workspace_attachment_id: Option<Uuid>,
+    /// How the session runs; absent where it was never settled.
+    #[serde(default)]
+    pub permission_preset: Option<PermissionPreset>,
+    #[serde(default)]
+    pub ask_before_changes: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +164,10 @@ pub struct RecoveryScheduleRecord {
     pub gate: Option<GateConfig>,
     pub next_run_at: Option<DateTime<Utc>>,
     pub last_run_at: Option<DateTime<Utc>>,
+    /// What the run that left the schedule could use, as it is stored; absent
+    /// where a person made it.
+    #[serde(default)]
+    pub limits_handed_on: Option<serde_json::Value>,
 }
 
 fn default_attached_device_kind() -> String {
@@ -475,6 +485,8 @@ async fn gateway_recovery_bundle(state: &AppState) -> Result<GatewayRecoveryBund
                 agent_id: session.agent_id,
                 metadata: session.metadata,
                 active_workspace_attachment_id: session.active_workspace_attachment_id,
+                permission_preset: session.permission_preset,
+                ask_before_changes: session.ask_before_changes,
             })
             .collect(),
         secrets: {
@@ -545,6 +557,7 @@ async fn gateway_recovery_bundle(state: &AppState) -> Result<GatewayRecoveryBund
                 gate: schedule.gate,
                 next_run_at: schedule.next_run_at,
                 last_run_at: schedule.last_run_at,
+                limits_handed_on: schedule.limits_handed_on,
             })
             .collect(),
     };
@@ -682,6 +695,16 @@ pub async fn import_gateway_recovery_bundle(
                 active_workspace_attachment_id: None,
             })
             .await?;
+        if let Some(preset) = session.permission_preset {
+            let choice = PermissionChoice {
+                preset,
+                ask_before_changes: session.ask_before_changes,
+            };
+            state
+                .storage
+                .initialise_session_permission_preset(imported.id, choice)
+                .await?;
+        }
         state
             .storage
             .create(NewThread {
@@ -792,7 +815,7 @@ pub async fn import_gateway_recovery_bundle(
             gate: schedule.gate,
             next_run_at: schedule.next_run_at,
             last_run_at: schedule.last_run_at,
-            limits_handed_on: None,
+            limits_handed_on: schedule.limits_handed_on,
         };
         let schedule_id = imported.id;
         let summary = format!(

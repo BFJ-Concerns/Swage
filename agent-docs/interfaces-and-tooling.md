@@ -2005,8 +2005,9 @@ import. The `recovery_export` tool captures and lists, and cannot read a bundle
 or import one.
 
 A bundle holds topics, attached folders (path, permissions, trust), sessions
-(agent and metadata, without messages), secrets, channel links, devices and
-schedules. A `managed` secret carries its value in clear; an `env` or `file`
+(agent, metadata, `permission_preset` and `ask_before_changes`, without
+messages), secrets, channel links, devices and schedules (with
+`limits_handed_on`). A `managed` secret carries its value in clear; an `env` or `file`
 secret carries its reference alone. Messages, memory, the knowledge base,
 `config.toml` and the audit trail are not in it.
 

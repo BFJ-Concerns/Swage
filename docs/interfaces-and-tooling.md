@@ -2193,7 +2193,8 @@ in memory, until it restarts, so download one you want to keep. An agent granted
 
 An export holds your topics and their attached folders, your sessions, stored
 secrets, linked chats, devices and schedules. A session is carried with its
-agent and its topic but not its messages. Memory, the knowledge base,
+agent, its topic and its permissions but not its messages. A schedule an agent
+left keeps that agent's limits. Memory, the knowledge base,
 `config.toml` and the audit trail are not in it.
 
 > [!WARNING]
