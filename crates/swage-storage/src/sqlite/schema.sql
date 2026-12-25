@@ -169,6 +169,8 @@ CREATE TABLE schedules (
     gate_criteria  TEXT,
     gate_observations TEXT,
     limits_handed_on_json TEXT,
+    -- The script each run starts with, as JSON, and NULL where there is none.
+    script_json    TEXT,
     next_run_at    TEXT,
     last_run_at    TEXT,
     created_at     TEXT NOT NULL,
@@ -193,6 +195,8 @@ CREATE TABLE schedule_runs (
     gate_model     TEXT,
     gate_verdict   TEXT,
     gate_reasoning TEXT,
+    -- The script as this run ran it and what came of it, as JSON.
+    script_json    TEXT,
     output_text    TEXT,
     error_message  TEXT,
     created_at     TEXT NOT NULL,

@@ -230,6 +230,7 @@ mod tests {
                 creator: ScheduleCreator::User,
                 delivery_routing: json!({"store_local_output": true}),
                 gate: None,
+                script: None,
                 next_run_at: Some(Utc::now()),
                 last_run_at: None,
                 limits_handed_on: None,

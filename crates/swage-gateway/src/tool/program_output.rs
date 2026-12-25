@@ -378,14 +378,48 @@ pub(super) async fn report_streams(
     let (out, err) = share_output_limit(stdout.total_bytes, stderr.total_bytes, cap);
     let mut output = stdout.report(ctx, "stdout", out, result).await;
     let errors = stderr.report(ctx, "stderr", err, result).await;
+    let mislabelled = labelled_lines(&output);
+    if mislabelled > 0 {
+        result[STDOUT_LINES_LABELLED] = json!(mislabelled);
+    }
     if !errors.is_empty() {
         if !output.is_empty() && !output.ends_with('\n') {
             output.push('\n');
         }
-        output.push_str("stderr: ");
+        output.push_str(STDERR_LABEL);
         output.push_str(&errors);
     }
     result["output"] = Value::String(output);
+}
+
+/// What stands before a command's errors in the one text of its two streams.
+const STDERR_LABEL: &str = "stderr: ";
+
+/// The result field that says how many lines of a command's ordinary output
+/// begin as its errors do. Absent where none does.
+const STDOUT_LINES_LABELLED: &str = "stdout_lines_starting_stderr";
+
+/// Where each line of `text` that begins with [`STDERR_LABEL`] starts.
+fn labelled_line_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    text.match_indices(STDERR_LABEL)
+        .map(|(at, _)| at)
+        .filter(|&at| at == 0 || text.as_bytes()[at - 1] == b'\n')
+}
+
+fn labelled_lines(text: &str) -> usize {
+    labelled_line_starts(text).count()
+}
+
+/// What a command wrote to each stream, from the result [`report_streams`]
+/// filled in. The errors begin at the first labelled line that is not one of
+/// the command's own.
+pub(crate) fn split_streams(result: &Value) -> (&str, &str) {
+    let output = result["output"].as_str().unwrap_or_default();
+    let own = result[STDOUT_LINES_LABELLED].as_u64().unwrap_or(0);
+    match labelled_line_starts(output).nth(own as usize) {
+        Some(at) => (&output[..at], &output[at + STDERR_LABEL.len()..]),
+        None => (output, ""),
+    }
 }
 
 /// How many bytes of each stream fit under `cap` together. Both are kept
@@ -409,6 +443,32 @@ pub(super) fn share_output_limit(stdout: usize, stderr: usize, cap: usize) -> (u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_commands_two_streams_are_read_back_from_its_one_output() {
+        let ctx = swage_tool::context::MockToolContext::new("agent-test", "sess-test");
+        for (written, errors) in [
+            ("", ""),
+            ("two\nlines\n", ""),
+            ("", "only this"),
+            ("said\n", "went wrong\nbadly"),
+            ("one stderr: in a line\n", ""),
+            // Lines of its own that begin as its errors do.
+            ("stderr: 3 warnings\nall sent\n", ""),
+            ("stderr: 3\nstderr: 4\n", "stderr: and a real one"),
+        ] {
+            let mut streams = Vec::new();
+            for text in [written, errors] {
+                let mut capture = Capture::sharing(1_000, "stream.txt");
+                capture.read(&ctx, text.as_bytes()).await.unwrap();
+                streams.push(capture);
+            }
+            let (stderr, stdout) = (streams.pop().unwrap(), streams.pop().unwrap());
+            let mut result = json!({});
+            report_streams(&ctx, stdout, stderr, 1_000, &mut result).await;
+            assert_eq!(split_streams(&result), (written, errors), "{result}");
+        }
+    }
 
     #[tokio::test]
     async fn a_pipe_still_open_at_the_drain_deadline_keeps_its_saved_prefix() {

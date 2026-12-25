@@ -308,6 +308,54 @@ completion can carry a session ID with no turn ID. **What it returned**
 shows tool results and completion content or tool calls, when present.
 A completion error appears in a separate **Error** paragraph.
 
+### Schedule scripts
+
+A schedule's `script` (`ScheduleScript`: `command`, `then` one of
+`wake_agent` and `deliver_output`, `timeout_secs`) runs in `run_body`
+(`crates/swage-gateway/src/schedule.rs`) after the session policy is
+validated and before the gate. `schedule/script.rs` decides what it came to
+(`ScriptResult`), and `turn/unattended_command.rs` runs it: one `shell` call
+through the dispatcher an unattended execution of the schedule's agent gets,
+so its workspace, permissions, hooks and sandbox are resolved where that
+agent's turns resolve them. Unlike an unattended turn, which passes tool review
+without asking, the call is reviewed as an attended one: where it would need a
+person's yes, the script does not run and `problem` says so. With no workspace, a
+`fresh` schedule's script works in the managed folder named by the schedule's
+id, and the session it opens in the one named by its own.
+
+Exit status 0 with a last output line of `{"wakeAgent": false}` is
+`nothing_to_do` (run `skipped`, `skip_reason` `script`). Any other exit
+status 0 is `wake_agent`, or `done` for `deliver_output`. Everything else is
+`failed`, except `stopped`, for a script ended by hand, by the gateway
+stopping, by its schedule being deleted or by its session's permissions
+narrowing. Both of those fail the run.
+
+`POST /api/schedules/{id}/script/stop` ends the script the schedule is running
+through `AppState.running_scripts`, answers `202` with the run, and refuses
+with `validation_error` where none is running. The `script_ended` event's
+`stopped_by` names who asked: `user` or an agent's id.
+
+The value of a stored secret in `command` is refused on create and update
+(`refuse_stored_secret`), since the store would mask it. A run's record masks
+one that was stored after the script was saved.
+
+A script's two streams come back from `shell` as one text (`split_streams` in
+`tool/program_output.rs`). `stdout_lines_starting_stderr` in the result, present only
+where it is not nought, says how many lines of ordinary output begin with the
+label that marks the errors.
+
+Run supervision counts an unfinished run as `stuck` from the end of its
+script's time limit while the script runs, and from the script's end after it.
+
+`schedule_runs.script_json` holds a `ScriptRun`, written as the script
+starts and again as it ends; the run stays `pending` in between.
+`recover_incomplete_schedule_runs` marks one the process went down with as
+`stopped`. An ending also writes a `script_ended` audit event on the
+`schedule_run`. `Schedule.last_script_run` is the newest of them, its output
+cut to an opening. A failure notice goes to the schedule's delivery targets
+for the first `failed` result after one that was not, `stopped` left out of
+the count.
+
 ### Prompt cache
 
 What each request asks of the provider's prompt cache, by protocol:
@@ -478,6 +526,40 @@ a branch is taken from (`from_message_id` in the branch request).
 ### Audit
 
 Both branching and abandoning land in the session's audit trail.
+
+## A message until it is sent
+
+The web client keeps what a person has written and not sent, and what they
+have sent that the gateway has not answered for, in the browser's IndexedDB
+(database `swage-kept`, `frontend/src/lib/kept-in-browser.ts`). The gateway
+stores none of it.
+
+`GET /api/access` (`AccessStatusResponse`) carries `kept_for` on an
+admitted request: a name for the install and its token together, derived
+one way from the token (SHA-384, `AccessGate::kept_for`). The page opens
+its store under that name and clears a store kept under another before
+reading it, so a browser shows what it kept only to the install and pairing
+it was written under. Redeeming a pairing code in the page deletes the
+store. Absent `kept_for`, or where the browser refuses storage, the page
+keeps the same things in memory until it is closed.
+
+- **Drafts** (`frontend/src/lib/stores/drafts.ts`): one for each
+  conversation, shared by its threads, and one for the session not yet
+  started, as `draft-text:<conversation>` and `draft-pictures:<conversation>`.
+  A component that takes a secret does not use this store.
+- **Sent messages** (`KeptSend`, `sent:<client_id>`): each `send_message`
+  from the send until a frame naming its `client_id` accounts for it. Its
+  `state` is `waiting` before it is written to a socket, `written` after,
+  and `returned` once it is given back with a reason. On load, `waiting`
+  becomes a returned message and is not sent; `written` is looked for by
+  `client_id` in its thread's record, and shown as not sent where an idle
+  record lacks it.
+
+The conversation socket client reports on admission which waiting
+`send_message` frames it wrote. A reconnect reads the record for every
+message sent before that connection and not among them, and the page keeps
+a conversation's socket open after the person leaves it while a message
+written there has no answer.
 
 ## Image attachments
 

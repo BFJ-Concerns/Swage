@@ -162,6 +162,9 @@ pub struct RecoveryScheduleRecord {
     pub creator: ScheduleCreator,
     pub delivery_routing: serde_json::Value,
     pub gate: Option<GateConfig>,
+    /// Absent from a bundle made before schedules could run one.
+    #[serde(default)]
+    pub script: Option<swage_storage::ScheduleScript>,
     pub next_run_at: Option<DateTime<Utc>>,
     pub last_run_at: Option<DateTime<Utc>>,
     /// What the run that left the schedule could use, as it is stored; absent
@@ -555,6 +558,7 @@ async fn gateway_recovery_bundle(state: &AppState) -> Result<GatewayRecoveryBund
                 creator: schedule.creator,
                 delivery_routing: schedule.delivery_routing,
                 gate: schedule.gate,
+                script: schedule.script,
                 next_run_at: schedule.next_run_at,
                 last_run_at: schedule.last_run_at,
                 limits_handed_on: schedule.limits_handed_on,
@@ -813,6 +817,7 @@ pub async fn import_gateway_recovery_bundle(
             creator: schedule.creator,
             delivery_routing: schedule.delivery_routing,
             gate: schedule.gate,
+            script: schedule.script,
             next_run_at: schedule.next_run_at,
             last_run_at: schedule.last_run_at,
             limits_handed_on: schedule.limits_handed_on,

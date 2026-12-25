@@ -2,8 +2,9 @@
 //!
 //! A schedule carries when to run (spec), what to ask (message), which
 //! agent runs it and in what kind of session (session policy), where the
-//! output goes (routing), and optionally a cheap-model gate that can decide
-//! "no work needed" before the main model wakes.
+//! output goes (routing), and optionally what runs before the agent wakes: a
+//! script, which wakes it only when there is something to do or is the whole
+//! job by itself, and a cheap-model gate that can decide "no work needed".
 
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -135,6 +136,92 @@ pub enum ScheduleGateUpdate {
     Clear,
 }
 
+/// The longest a schedule's script may be given to run, in seconds.
+pub const MAX_SCRIPT_TIMEOUT_SECS: u64 = 3600;
+
+/// A script a schedule runs before anything else, with no model involved.
+///
+/// It runs as a command of the schedule's own agent would: in the folder,
+/// under the permissions and in the sandbox that agent's shell has. A script
+/// that does not end with exit status 0 fails its run and wakes nobody.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ScheduleScript {
+    /// The script, as `sh` reads it.
+    pub command: String,
+    /// What a script that ends well leads to.
+    pub then: ScriptFollowUp,
+    /// How long the script may run, in seconds. Absent, it has as long as
+    /// its agent's shell commands have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number | null")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// What a schedule does once its script has ended well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptFollowUp {
+    /// Wake the agent with what the script wrote, unless the last line it
+    /// wrote is `{"wakeAgent": false}`, which says there is nothing to do.
+    WakeAgent,
+    /// The script is the whole job: what it wrote is delivered as it stands
+    /// and no model runs. A script that wrote nothing delivers nothing.
+    DeliverOutput,
+}
+
+/// How an update touches a schedule's script. Absent on an update leaves
+/// the script as it stands, as with [`ScheduleGateUpdate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case")]
+#[ts(optional_fields = nullable)]
+pub enum ScheduleScriptUpdate {
+    /// Install this script, replacing any existing one.
+    Set(ScheduleScript),
+    /// Remove the script entirely.
+    Clear,
+}
+
+/// What a schedule's script came to on one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptResult {
+    /// It said there was nothing to do, so no agent was woken.
+    NothingToDo,
+    /// It ended well and left the rest to the agent.
+    WakeAgent,
+    /// It ended well and was the whole job.
+    Done,
+    /// It ended badly, ran out of time, or could not be run.
+    Failed,
+    /// It was stopped before it ended: by a person or an agent, by the
+    /// gateway stopping, or because what it belonged to was deleted or
+    /// changed under it.
+    Stopped,
+}
+
+/// A schedule's script as one run of the schedule ran it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ScriptRun {
+    /// The script as it stood when it ran.
+    pub script: ScheduleScript,
+    pub started_at: DateTime<Utc>,
+    /// Absent while the script runs. Where the gateway went down without
+    /// ending the script, this is when it was next started.
+    pub ended_at: Option<DateTime<Utc>>,
+    /// Absent exactly where `ended_at` is.
+    pub result: Option<ScriptResult>,
+    /// Absent where the script did not end by itself.
+    pub exit_code: Option<i32>,
+    /// What it wrote to standard output.
+    pub output: String,
+    /// What it wrote to standard error.
+    pub errors: String,
+    /// Why it counts as failed, where it does.
+    pub problem: Option<String>,
+}
+
 /// Lifecycle status of a schedule definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -176,6 +263,8 @@ pub enum ScheduleRunState {
 pub enum SkipReason {
     /// The gate model decided no work was needed.
     Gate,
+    /// The schedule's script said there was nothing to do.
+    Script,
     /// A previous run of this schedule (or another turn in the target
     /// session) was still executing when this run came due.
     Overlap,
@@ -250,6 +339,7 @@ string_round_trip!(ScheduleRunState {
 
 string_round_trip!(SkipReason {
     Gate => "gate",
+    Script => "script",
     Overlap => "overlap",
 });
 
@@ -273,6 +363,10 @@ pub struct CreateScheduleRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub gate: Option<GateConfig>,
+    /// A script to run before the agent wakes, or in its place.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub script: Option<ScheduleScript>,
 }
 
 /// Partially update a schedule.
@@ -300,6 +394,10 @@ pub struct UpdateScheduleRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub gate: Option<ScheduleGateUpdate>,
+    /// Set or clear the script. Absent leaves the existing script untouched.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub script: Option<ScheduleScriptUpdate>,
 }
 
 /// A schedule as returned by the API.
@@ -320,6 +418,11 @@ pub struct Schedule {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub gate_warnings: Vec<GateWarning>,
+    pub script: Option<ScheduleScript>,
+    /// The latest run of this schedule's script: when it ran, whether it
+    /// failed, and the opening of what it wrote. The run itself keeps the
+    /// whole.
+    pub last_script_run: Option<ScriptRun>,
     pub next_run_at: Option<DateTime<Utc>>,
     pub last_run_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -338,10 +441,12 @@ pub struct ScheduleRun {
     pub scheduled_for: Option<DateTime<Utc>>,
     /// The session the run executed in — created fresh or continued,
     /// depending on the schedule's session policy. Absent when the run
-    /// never reached a session (gated out, or skipped for overlap).
+    /// never reached a session (gated out, skipped for overlap, or settled
+    /// by the schedule's script).
     pub session_id: Option<Uuid>,
     pub turn_id: Option<Uuid>,
     pub gate: Option<GateDecision>,
+    pub script: Option<ScriptRun>,
     pub output_text: Option<String>,
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,

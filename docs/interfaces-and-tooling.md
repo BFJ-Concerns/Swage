@@ -560,6 +560,47 @@ from no longer exists, or has no text, the entry shows the branch's number
 and creation time alone. Hover over the switcher to read the
 active thread's whole label where it is cut short.
 
+## A message until it is sent
+
+What you type in the message box is yours until you send it or clear it.
+Each session keeps its own draft, the text and any pictures attached to it,
+and so does the new session that has not started. The draft is still there
+when you look at another session or at Settings and come back, when the
+page is reloaded, and when the browser or the gateway is restarted. It is
+kept in the browser you typed it in and nowhere else: another browser or
+device does not show it, and neither does the gateway's record.
+
+Where a branch is abandoned while you are writing on it, by an agent or
+from another tab, the message box stays with what you wrote in it. Sending
+is off there, since the branch takes no more messages, and the draft goes
+with you to the main thread or another branch of the same session.
+
+A browser keeps drafts for one install and one pairing. Pairing a browser
+again, or opening another install at the same address, removes what it
+kept before showing anything. A private window keeps a draft for as long
+as it stays open. The boxes that take a secret, such as a provider's API
+key, are never kept.
+
+A message you have sent is kept the same way until Swage has answered for
+it:
+
+- **not sent yet** beside a message means it is waiting for the page's
+  connection to the gateway. It goes as soon as it can. **Stop** takes a
+  first message back, and a message that cannot go within twenty seconds
+  comes back by itself.
+- A message that comes back returns to the message box with the reason
+  beneath it. Where you have typed something else since, it is shown by
+  the box with **Add to draft**.
+- **not sent** beside a message means it was written to a connection that
+  was lost, and Swage has no record of it. **Send again** sends it, and
+  **Clear** removes it.
+- Where this happens in a session you have since left, a notice says that
+  a message there did not go, and **Open the session** takes you to it.
+
+After a reload, a message that had not gone is back in the message box
+with the reason, and is not sent for you. One that may have gone is looked
+for in the session's record, which says whether it arrived.
+
 ## Commands and skills
 
 Type `/` at the start of a word anywhere in a message to see the skills
@@ -1783,6 +1824,72 @@ begun, and the run goes on if you close the page. A run asked for while the one
 before is still going is recorded as skipped. **Show its runs** gives each run's
 outcome, with a link to its session.
 
+### Scripts in schedules
+
+A schedule can start each run with a shell script, before any model is
+called. A schedule that looks for something every few minutes then costs
+nothing while there is nothing to find. Set one under **Run a script
+first** when you make or change a schedule on the **Schedules** page, or ask
+an agent for the schedule and have it write the script.
+
+Choose what follows a script that ends without an error:
+
+- **Wake the agent** gives the agent the schedule's instruction and what the
+  script wrote. When the last line the script writes is
+  `{"wakeAgent": false}`, the agent is not woken and the run is recorded as
+  skipped. Any other ending wakes it, one that wrote nothing included.
+- **Send what it wrote** makes the script the whole job. Its output goes
+  where the schedule delivers, with no model called. A script that writes
+  nothing sends nothing.
+
+This script wakes the agent only when the inbox folder holds a file. Its first
+line ends it with an error where the folder cannot be read, so that a folder
+that has gone is not taken for an empty one:
+
+```sh
+files=$(ls inbox) || exit 1
+if [ -z "$files" ]; then
+  echo '{"wakeAgent": false}'
+else
+  echo "$files"
+fi
+```
+
+A script that ends with an exit status other than 0, runs out of time or
+cannot be run fails its run, and no agent is woken. It is never taken for
+nothing to do. The schedule's card shows the failure and what the script
+wrote, the **Activity** page names the schedule, and a message goes where
+the schedule delivers. While the script goes on failing no further message
+is sent until it has worked again.
+
+**Stop the script** ends a script that is running. It stands beside the
+script on the schedule's card and beside the run in **Show its runs**. The run
+is recorded as stopped, no agent is woken, nothing is sent, and the schedule
+keeps its timing. A script that was running when Swage stopped or lost power is
+ended too. When Swage starts again its run is recorded as stopped and is not
+repeated: the script next runs at the schedule's next time, or when you choose
+**Run now** or **Run again**. Whatever it had already changed stays changed.
+
+A script that holds the value of a [secret stored in
+Swage](#secret-manager-and-backends) is refused when you save it, because
+Swage would blank the value out and leave a script that can only fail. Have
+the script read the value as it runs, for instance from a file its agent can
+read.
+
+The script runs with `sh` as a command of the schedule's own agent: in the
+same workspace, under the same permissions and in the same sandbox. Nobody is
+there to answer a question, so an agent that has to ask before it runs a
+command cannot run a script, and the run fails saying so. A schedule that
+starts a new session each time and has no workspace gives its script a
+folder of its own, which it keeps from one run to the next. The agent it
+wakes works in another folder, so have the script write out what a file
+holds and not only its name. The time limit is the one the agent's commands
+have unless you set another, up to an hour.
+
+A small model can still check before each run, with or without a script. It
+runs after the script and is shown the opening of what the script wrote. A
+script that is the whole job has no agent to wake, so it takes no check.
+
 ## Telegram
 
 Set up the bot's token first (see [Optional
@@ -1814,11 +1921,15 @@ defaults it to `true`, and a schedule has no originating channel. The
 ### No-delivery records
 
 When a schedule run produces no output delivery, the gateway records a
-no-delivery entry so the run history accounts for every tick. Four
+no-delivery entry so the run history accounts for every tick. These
 outcomes produce this record:
 
 - **Gate skip** — the gate model decided no work was needed. The run is
   marked `skipped` with skip reason `gate`.
+- **Script skip** — the schedule's script said there was nothing to do. The
+  run is marked `skipped` with skip reason `script`.
+- **Nothing written** — a script that is the whole job wrote nothing. The
+  run is marked `completed_empty`.
 - **Overlap skip** — a previous run was still executing when this run came
   due. The run is marked `skipped` with skip reason `overlap`.
 - **Failure before delivery** — the run failed before delivery was

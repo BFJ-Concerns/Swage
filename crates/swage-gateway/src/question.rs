@@ -397,7 +397,7 @@ pub(crate) async fn record_unanswered_reach(
         .create_audit_event(
             swage_storage::ResourceDecision {
                 session_id,
-                owner,
+                owner: owner.into(),
                 tool,
                 call_id,
                 resource: subject.resource().as_ref(),

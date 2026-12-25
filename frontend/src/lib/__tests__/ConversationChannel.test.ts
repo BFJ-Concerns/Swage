@@ -12,6 +12,7 @@ import type { PermissionPreset } from "../protocol/PermissionPreset";
 import { conversationPath, modelCallsPath } from "../router";
 import type { ConnectionStore } from "../stores/connection";
 import type { ConversationStore } from "../stores/conversations";
+import { addDraftPictures, writeDraftText } from "../stores/drafts";
 import { createStreamingStore, type StreamingStore } from "../stores/streaming";
 import type { ConversationBranch, Topic } from "../types";
 import { makeConversationDetail, makeConversationSummary } from "./fixtures/conversations";
@@ -281,6 +282,44 @@ describe("ConversationChannel thread controls", () => {
     expect(document.querySelector('button[aria-label="Abandon branch"]')).toBeNull();
     expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull();
     expect(document.querySelector('[role="status"]')?.textContent).toContain("abandoned");
+  });
+
+  it("keeps what was being written when the branch in view is set aside, and sends nothing from there", () => {
+    const store = makeConversationStore([makeBranch({ state: "abandoned" })], "branch-1");
+    writeDraftText(store.activeConversation!.id, "written before the branch was set aside");
+    addDraftPictures(store.activeConversation!.id, [{ name: "chart.png", url: "data:image/png;base64,Y2hhcnQ=" }]);
+    component = mountChannel(store);
+
+    const field = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]');
+    expect(field?.value).toBe("written before the branch was set aside");
+    expect(document.querySelector('[aria-label="Attachments"]')?.textContent).toContain("chart.png");
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("What you wrote here is kept");
+    expect(buttonWithText("Send")?.disabled).toBe(true);
+
+    // Clearing the field does not take it from under the person.
+    flushSync(() => {
+      field!.value = "";
+      field!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Remove chart.png"]')!.click());
+    expect(document.querySelector('textarea[aria-label="Message"]')).not.toBeNull();
+  });
+
+  it("shows a message an abandoned branch would not take, so that it can be taken elsewhere", () => {
+    const store = makeConversationStore([makeBranch({ state: "abandoned" })], "branch-1");
+    const sendMessage = vi.fn();
+    const streaming = createStreamingStore({ conversationStore: store, connectionStore: { sendMessage } });
+    streaming.startTurn("first send");
+    streaming.startTurn("sent as the branch was set aside");
+    streaming.handleServerEvent({
+      type: "message_refused", client_id: sendMessage.mock.lastCall![5],
+      code: "request_failed", message: "This branch takes no more messages.",
+    }, store.activeConversation!.id);
+    component = mountChannel(store, streaming);
+
+    expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')?.value)
+      .toBe("sent as the branch was set aside");
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("This branch takes no more messages.");
   });
 
   it("shows a reply control's waiting question on an abandoned branch", () => {

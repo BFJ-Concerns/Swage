@@ -7,8 +7,8 @@ use swage_core::StorageError;
 
 use crate::model::{
     GateConfig, GateDecision, NewDeliveryRecord, NewSchedule, NewScheduleRun, Schedule,
-    ScheduleCreator, ScheduleRun, ScheduleRunState, ScheduleRunUpdate, SessionPolicy,
-    UpdateSchedule,
+    ScheduleCreator, ScheduleRun, ScheduleRunState, ScheduleRunUpdate, ScheduleScript, ScriptRun,
+    SessionPolicy, UpdateSchedule,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::ScheduleStore;
@@ -189,10 +189,36 @@ fn gate_decision_from_columns(
     }
 }
 
+/// A value kept whole as JSON in one optional column.
+fn json_from_column<T: serde::de::DeserializeOwned>(
+    column: usize,
+    json: Option<String>,
+) -> rusqlite::Result<Option<T>> {
+    json.map(|json| {
+        serde_json::from_str(&json).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                column,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
+    })
+    .transpose()
+}
+
+fn json_column<T: serde::Serialize>(value: Option<&T>) -> Result<Option<String>, StorageError> {
+    value
+        .map(|value| {
+            serde_json::to_string(value)
+                .map_err(|error| StorageError::QueryFailed(error.to_string()))
+        })
+        .transpose()
+}
+
 const SCHEDULE_COLUMNS: &str = "id, message, status, kind, expression, session_policy, topic_id, \
      agent_id, session_id, delivery_json, gate_model, gate_criteria, next_run_at, last_run_at, \
      created_at, updated_at, creator_kind, creator_agent_id, gate_observations, \
-     limits_handed_on_json";
+     limits_handed_on_json, script_json";
 
 fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
     let id: String = row.get(0)?;
@@ -214,6 +240,7 @@ fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
     let creator_kind: String = row.get(16)?;
     let creator_agent_id: Option<String> = row.get(17)?;
     let gate_observations: Option<String> = row.get(18)?;
+    let script: Option<String> = row.get(20)?;
 
     Ok(Schedule {
         id: parse_uuid(&id)?,
@@ -232,6 +259,7 @@ fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
         })?,
         gate: gate_from_columns(gate_model, gate_criteria, gate_observations)?,
         limits_handed_on: super::optional_json(row, 19)?,
+        script: json_from_column(20, script)?,
         next_run_at: parse_optional_dt(next_run_at)?,
         last_run_at: parse_optional_dt(last_run_at)?,
         created_at: parse_dt(&created_at)?,
@@ -241,7 +269,7 @@ fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
 
 const SCHEDULE_RUN_COLUMNS: &str = "id, schedule_id, trigger_kind, state, skip_reason, \
      scheduled_for, session_id, turn_id, gate_model, gate_verdict, gate_reasoning, output_text, \
-     error_message, created_at, started_at, completed_at";
+     error_message, created_at, started_at, completed_at, script_json";
 
 fn row_to_schedule_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRun> {
     let id: String = row.get(0)?;
@@ -260,6 +288,7 @@ fn row_to_schedule_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRun>
     let created_at: String = row.get(13)?;
     let started_at: Option<String> = row.get(14)?;
     let completed_at: Option<String> = row.get(15)?;
+    let script: Option<String> = row.get(16)?;
 
     Ok(ScheduleRun {
         id: parse_uuid(&id)?,
@@ -274,12 +303,23 @@ fn row_to_schedule_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRun>
         session_id: session_id.as_deref().map(parse_uuid).transpose()?,
         turn_id: turn_id.as_deref().map(parse_uuid).transpose()?,
         gate: gate_decision_from_columns(9, gate_model, gate_verdict, gate_reasoning)?,
+        script: json_from_column(16, script)?,
         output_text,
         error_message,
         created_at: parse_dt(&created_at)?,
         started_at: parse_optional_dt(started_at)?,
         completed_at: parse_optional_dt(completed_at)?,
     })
+}
+
+impl SqliteStorage {
+    /// Mask what a script holds of a registered secret, as a schedule's
+    /// message is masked.
+    fn mask_script(&self, script: Option<&mut ScheduleScript>) {
+        if let Some(script) = script {
+            self.mask(&mut script.command);
+        }
+    }
 }
 
 fn serialise_json(value: &serde_json::Value) -> Result<String, StorageError> {
@@ -294,6 +334,8 @@ fn serialise_optional_dt(value: Option<DateTime<Utc>>) -> Option<String> {
 impl ScheduleStore for SqliteStorage {
     async fn create_schedule(&self, mut schedule: NewSchedule) -> Result<Schedule, StorageError> {
         self.mask(&mut schedule.message);
+        self.mask_script(schedule.script.as_mut());
+        let script_json = json_column(schedule.script.as_ref())?;
         let delivery_json = serialise_json(&schedule.delivery_routing)?;
         self.with_conn(move |conn| {
             let id = schedule.id;
@@ -312,9 +354,9 @@ impl ScheduleStore for SqliteStorage {
                  (id, message, status, kind, expression, session_policy, topic_id, agent_id,
                   session_id, creator_kind, creator_agent_id, delivery_json, gate_model,
                   gate_criteria, next_run_at, last_run_at, created_at, updated_at,
-                  gate_observations, limits_handed_on_json)
+                  gate_observations, limits_handed_on_json, script_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                  ?17, ?17, ?18, ?19)",
+                  ?17, ?17, ?18, ?19, ?20)",
                 params![
                     id.to_string(),
                     &schedule.message,
@@ -335,6 +377,7 @@ impl ScheduleStore for SqliteStorage {
                     &now_str,
                     &gate_observations,
                     super::json_text(schedule.limits_handed_on.as_ref()),
+                    &script_json,
                 ],
             )?;
 
@@ -349,6 +392,7 @@ impl ScheduleStore for SqliteStorage {
                 delivery_routing: schedule.delivery_routing,
                 gate: schedule.gate,
                 limits_handed_on: schedule.limits_handed_on,
+                script: schedule.script,
                 next_run_at: schedule.next_run_at,
                 last_run_at: schedule.last_run_at,
                 created_at: now,
@@ -401,6 +445,9 @@ impl ScheduleStore for SqliteStorage {
         mut update: UpdateSchedule,
     ) -> Result<Schedule, StorageError> {
         self.mask_option(&mut update.message);
+        if let Some(script) = &mut update.script {
+            self.mask_script(script.as_mut());
+        }
         // Apply only the fields the caller supplied. Expanding a partial
         // update from a previously-read row would let an operator edit write
         // stale lifecycle values over a scheduler tick that landed between
@@ -411,6 +458,7 @@ impl ScheduleStore for SqliteStorage {
         let expression_set = update.expression.is_some();
         let delivery_set = update.delivery_routing.is_some();
         let gate_set = update.gate.is_some();
+        let script_set = update.script.is_some();
         let next_run_set = update.next_run_at.is_some();
         let last_run_set = update.last_run_at.is_some();
 
@@ -427,6 +475,7 @@ impl ScheduleStore for SqliteStorage {
         let (gate_model, gate_criteria, gate_observations) = gate_columns(gate.as_ref());
         let limits_set = update.limits_handed_on.is_some();
         let limits = super::json_text(update.limits_handed_on.flatten().as_ref());
+        let script_json = json_column(update.script.flatten().as_ref())?;
         let next_run_at = update.next_run_at.map(serialise_optional_dt);
         let last_run_at = update.last_run_at.map(serialise_optional_dt);
         let updated_at = Utc::now().to_rfc3339();
@@ -445,6 +494,7 @@ impl ScheduleStore for SqliteStorage {
                      gate_criteria = CASE WHEN ?11 THEN ?13 ELSE gate_criteria END,
                      gate_observations = CASE WHEN ?11 THEN ?20 ELSE gate_observations END,
                      limits_handed_on_json = CASE WHEN ?21 THEN ?22 ELSE limits_handed_on_json END,
+                     script_json = CASE WHEN ?23 THEN ?24 ELSE script_json END,
                      next_run_at = CASE WHEN ?14 THEN ?15 ELSE next_run_at END,
                      last_run_at = CASE WHEN ?16 THEN ?17 ELSE last_run_at END,
                      updated_at = ?18
@@ -472,6 +522,8 @@ impl ScheduleStore for SqliteStorage {
                         &gate_observations,
                         limits_set,
                         &limits,
+                        script_set,
+                        &script_json,
                     ],
                 )
             })
@@ -549,6 +601,7 @@ impl ScheduleStore for SqliteStorage {
                 session_id: None,
                 turn_id: None,
                 gate: None,
+                script: None,
                 output_text: None,
                 error_message: run.error_message,
                 created_at: now,
@@ -586,11 +639,33 @@ impl ScheduleStore for SqliteStorage {
         .await
     }
 
+    async fn latest_script_run(
+        &self,
+        schedule_id: Uuid,
+    ) -> Result<Option<ScriptRun>, StorageError> {
+        self.with_conn(move |conn| {
+            let script = conn
+                .query_row(
+                    "SELECT script_json FROM schedule_runs
+                     WHERE schedule_id = ?1 AND script_json IS NOT NULL
+                     ORDER BY created_at DESC LIMIT 1",
+                    params![schedule_id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            json_from_column(0, script)
+        })
+        .await
+    }
+
     async fn update_schedule_run(
         &self,
         id: Uuid,
-        update: ScheduleRunUpdate,
+        mut update: ScheduleRunUpdate,
     ) -> Result<(), StorageError> {
+        // A secret may have been stored since the schedule was saved.
+        self.mask_script(update.script.as_mut().map(|run| &mut run.script));
+        let script_json = json_column(update.script.as_ref())?;
         self.with_conn(move |conn| {
             let now = Utc::now().to_rfc3339();
             let state = update.state.map(|state| state.to_string());
@@ -632,7 +707,8 @@ impl ScheduleStore for SqliteStorage {
                      output_text = COALESCE(?8, output_text),
                      error_message = COALESCE(?9, error_message),
                      started_at = COALESCE(?10, started_at),
-                     completed_at = COALESCE(?11, completed_at)
+                     completed_at = COALESCE(?11, completed_at),
+                     script_json = COALESCE(?13, script_json)
                  WHERE id = ?12",
                 params![
                     &state,
@@ -646,7 +722,8 @@ impl ScheduleStore for SqliteStorage {
                     &update.error_message,
                     &started_at,
                     &completed_at,
-                    id.to_string()
+                    id.to_string(),
+                    &script_json,
                 ],
             )?;
             Ok(())
@@ -759,7 +836,14 @@ pub(super) fn end_open_runs(
         }
         tx.execute(
             "UPDATE schedule_runs
-             SET state = 'failed', error_message = ?2, completed_at = ?3
+             SET state = 'failed', error_message = ?2, completed_at = ?3,
+                 -- A script still running for the run ends with it.
+                 script_json = CASE
+                     WHEN script_json IS NOT NULL
+                          AND json_extract(script_json, '$.result') IS NULL
+                     THEN json_set(script_json, '$.result', 'stopped', '$.ended_at', ?3)
+                     ELSE script_json
+                 END
              WHERE id = ?1",
             params![run_id, reason, now],
         )?;
@@ -771,7 +855,7 @@ pub(super) fn end_open_runs(
 mod tests {
     use crate::model::{
         GateObservation, GateVerdict, NewTopic, ScheduleKind, ScheduleRunTrigger, ScheduleStatus,
-        SkipReason,
+        ScriptFollowUp, ScriptResult, SkipReason,
     };
     use crate::store::{SessionStore, TopicStore};
 
@@ -801,6 +885,7 @@ mod tests {
                         path: "inbox/todo.txt".into(),
                     }],
                 }),
+                script: None,
                 next_run_at: None,
                 last_run_at: None,
                 limits_handed_on: None,
@@ -836,6 +921,153 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_script_is_stored_replaced_and_cleared_without_touching_the_gate() {
+        let (storage, topic_id, _) = make_storage_with_session().await;
+        let script = |command: &str| ScheduleScript {
+            command: command.into(),
+            then: ScriptFollowUp::WakeAgent,
+            timeout_secs: Some(30),
+        };
+        let gate = GateConfig {
+            model: "small".into(),
+            criteria: None,
+            observations: Vec::new(),
+        };
+        let id = storage
+            .create_schedule(NewSchedule {
+                gate: Some(gate.clone()),
+                script: Some(script("./check.sh")),
+                ..fresh_schedule(topic_id)
+            })
+            .await
+            .unwrap()
+            .id;
+        let stored = || async { storage.get_schedule(id).await.unwrap().unwrap() };
+        assert_eq!(stored().await.script, Some(script("./check.sh")));
+
+        // An update that says nothing of the script leaves it.
+        let update = |update: UpdateSchedule| storage.update_schedule(id, update);
+        update(UpdateSchedule {
+            message: Some("another instruction".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(stored().await.script, Some(script("./check.sh")));
+
+        update(UpdateSchedule {
+            script: Some(Some(script("./other.sh"))),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(stored().await.script, Some(script("./other.sh")));
+
+        update(UpdateSchedule {
+            script: Some(None),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(stored().await.script, None);
+        assert_eq!(stored().await.gate, Some(gate));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_runs_script_is_recorded_as_it_starts_and_again_as_it_ends() {
+        let (storage, topic_id, _) = make_storage_with_session().await;
+        let schedule = storage
+            .create_schedule(fresh_schedule(topic_id))
+            .await
+            .unwrap();
+        assert_eq!(storage.latest_script_run(schedule.id).await.unwrap(), None);
+
+        let run = |state| {
+            let storage = &storage;
+            async move {
+                storage
+                    .create_schedule_run(NewScheduleRun {
+                        state,
+                        ..NewScheduleRun::pending(schedule.id, ScheduleRunTrigger::Tick, None)
+                    })
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        let started = ScriptRun {
+            script: ScheduleScript {
+                command: "./check.sh".into(),
+                then: ScriptFollowUp::WakeAgent,
+                timeout_secs: None,
+            },
+            started_at: Utc::now(),
+            ended_at: None,
+            result: None,
+            exit_code: None,
+            output: String::new(),
+            errors: String::new(),
+            problem: None,
+        };
+        let ended = ScriptRun {
+            ended_at: Some(Utc::now()),
+            result: Some(ScriptResult::NothingToDo),
+            exit_code: Some(0),
+            output: "nothing new".into(),
+            ..started.clone()
+        };
+        let scripted = run(ScheduleRunState::Pending).await;
+        for (record, state) in [(&started, None), (&ended, Some(ScheduleRunState::Skipped))] {
+            storage
+                .update_schedule_run(
+                    scripted,
+                    ScheduleRunUpdate {
+                        state,
+                        script: Some(record.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let kept = storage.get_schedule_run(scripted).await.unwrap().unwrap();
+            assert_eq!(kept.script.as_ref(), Some(record));
+        }
+
+        // A later run with no script of its own is not the latest script run.
+        run(ScheduleRunState::Skipped).await;
+        assert_eq!(
+            storage.latest_script_run(schedule.id).await.unwrap(),
+            Some(ended)
+        );
+
+        // A script still running when the process went down is not running
+        // any more once the next one has recovered its run.
+        let cut_off = run(ScheduleRunState::Pending).await;
+        storage
+            .update_schedule_run(
+                cut_off,
+                ScheduleRunUpdate {
+                    script: Some(started.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .recover_incomplete_schedule_runs("gateway stopped")
+            .await
+            .unwrap();
+        let recovered = storage
+            .latest_script_run(schedule.id)
+            .await
+            .unwrap()
+            .expect("the script that was cut off");
+        assert_eq!(recovered.result, Some(ScriptResult::Stopped));
+        assert!(recovered.ended_at.is_some());
+        assert_eq!(recovered.script, started.script);
+    }
+
     async fn make_storage_with_session() -> (SqliteStorage, Uuid, Uuid) {
         let storage = SqliteStorage::in_memory().unwrap();
         let topic = storage
@@ -868,6 +1100,7 @@ mod tests {
             creator: ScheduleCreator::User,
             delivery_routing: serde_json::json!({"store_local_output": true}),
             gate: None,
+            script: None,
             next_run_at: Some(Utc::now()),
             last_run_at: None,
             limits_handed_on: None,

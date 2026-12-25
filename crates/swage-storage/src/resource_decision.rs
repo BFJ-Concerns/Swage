@@ -5,6 +5,7 @@
 //! opens, a review of a tool's call, a program that runs the turn. So what a
 //! run had, took, was refused or waits for is read from one kind of event.
 
+use serde::Serialize;
 use swage_protocol::client::{
     permission::PermissionChoice,
     question::{AnswerScope, QuestionOwner},
@@ -34,11 +35,28 @@ pub enum Decision {
     Refused(Option<RefusedBecause>),
 }
 
+/// Whose call a decision was made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum DecidedFor {
+    /// One of those a question can be put to the person for.
+    Asker(QuestionOwner),
+    /// The script a schedule's run starts with, which nobody attends and
+    /// which has a session only where its schedule continues one.
+    ScheduleRun { schedule_run_id: Uuid },
+}
+
+impl From<QuestionOwner> for DecidedFor {
+    fn from(owner: QuestionOwner) -> Self {
+        Self::Asker(owner)
+    }
+}
+
 /// One decision, with the call it was made for.
 #[derive(Debug, Clone)]
 pub struct ResourceDecision<'a> {
     pub session_id: Option<Uuid>,
-    pub owner: QuestionOwner,
+    pub owner: DecidedFor,
     pub tool: &'a str,
     pub call_id: Option<&'a str>,
     /// `None` where a command was stopped and what it says does not tell at
@@ -66,9 +84,12 @@ impl From<ResourceDecision<'_>> for NewAuditEvent {
             Decision::Refused(because) => ("refused", None, *because),
         };
         let (entity_kind, entity_id) = match &record.owner {
-            QuestionOwner::Turn(id) => ("turn", id),
-            QuestionOwner::ReplyAction(action) => ("reply_action", &action.invocation_id),
-            QuestionOwner::Session(id) => ("session", id),
+            DecidedFor::Asker(QuestionOwner::Turn(id)) => ("turn", id),
+            DecidedFor::Asker(QuestionOwner::ReplyAction(action)) => {
+                ("reply_action", &action.invocation_id)
+            }
+            DecidedFor::Asker(QuestionOwner::Session(id)) => ("session", id),
+            DecidedFor::ScheduleRun { schedule_run_id } => ("schedule_run", schedule_run_id),
         };
         Self {
             id: format!("resource-decided-{}", Uuid::new_v4()),

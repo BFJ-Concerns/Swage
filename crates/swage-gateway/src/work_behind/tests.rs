@@ -153,6 +153,7 @@ impl Installation {
                 session,
                 routing: None,
                 gate: None,
+                script: None,
             },
             match author {
                 Some(_) => ScheduleCreator::Agent {
@@ -468,6 +469,7 @@ async fn a_schedule_with_only_its_changes_recorded_is_read_from_them() {
             },
             delivery_routing: serde_json::json!({}),
             gate: None,
+            script: None,
             next_run_at: None,
             last_run_at: None,
             limits_handed_on: None,

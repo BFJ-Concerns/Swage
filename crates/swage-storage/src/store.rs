@@ -23,7 +23,7 @@ use crate::model::{
     PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord, PluginSecretDeclaration,
     PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord, ProviderRoundReasoning,
     ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission, QueuedMessageRefusal,
-    RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate, SecretChangeMaker,
+    RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate, ScriptRun, SecretChangeMaker,
     SecretRecord, SecretRotation, Session, SessionActivity, SessionDispatchBounds, SessionListing,
     SessionRuntime, SessionVariable, SkillSwitchRecord, SourceCapture, SourceObservation,
     StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
@@ -1997,6 +1997,16 @@ pub trait ScheduleStore: Send + Sync {
 
     async fn list_schedule_runs(&self, schedule_id: Uuid)
     -> Result<Vec<ScheduleRun>, StorageError>;
+
+    /// The schedule's script as its most recent run to have started one ran
+    /// it.
+    async fn latest_script_run(
+        &self,
+        schedule_id: Uuid,
+    ) -> Result<Option<ScriptRun>, StorageError> {
+        let runs = self.list_schedule_runs(schedule_id).await?;
+        Ok(runs.into_iter().rev().find_map(|run| run.script))
+    }
 
     async fn update_schedule_run(
         &self,

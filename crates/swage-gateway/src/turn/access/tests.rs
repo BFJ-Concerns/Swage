@@ -1135,7 +1135,7 @@ async fn what_a_run_has_is_on_the_record_before_any_call_uses_it() {
     let call = RecordedCall {
         tool: "shell".into(),
         session_id: session_id.to_string(),
-        owner: QuestionOwner::Turn(Uuid::new_v4()),
+        owner: QuestionOwner::Turn(Uuid::new_v4()).into(),
         call_id: None,
     };
     let note = || access.note_had(&account, &site, &call);

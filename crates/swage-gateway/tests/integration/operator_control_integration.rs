@@ -525,6 +525,7 @@ async fn operator_overview_lists_sessions_jobs_approvals_channels_and_devices() 
             session: SessionPolicy::Continuation { session_id },
             routing: None,
             gate: None,
+            script: None,
         },
         ScheduleCreator::User,
     )
@@ -665,6 +666,7 @@ async fn operator_controls_manage_approvals_and_schedules_without_full_restart()
             session: SessionPolicy::Continuation { session_id },
             routing: None,
             gate: None,
+            script: None,
         },
         ScheduleCreator::User,
     )

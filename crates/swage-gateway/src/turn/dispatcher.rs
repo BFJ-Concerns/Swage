@@ -2128,6 +2128,9 @@ pub(crate) enum BuildAuditSubject {
     /// The session itself, for a build no turn or message asked for: a
     /// plugin reply control's tools.
     Session(Uuid),
+    /// The schedule run whose script the build runs, which has a session
+    /// only where its schedule continues one.
+    ScheduleRun(Uuid),
 }
 
 impl BuildAuditOwner {
@@ -2150,6 +2153,7 @@ impl BuildAuditOwner {
             BuildAuditSubject::Turn(id) => ("turn", id.to_string()),
             BuildAuditSubject::AgentMessage(id) => ("agent_message", id.to_string()),
             BuildAuditSubject::Session(id) => ("session", id.to_string()),
+            BuildAuditSubject::ScheduleRun(id) => ("schedule_run", id.to_string()),
         }
     }
 }
@@ -2374,8 +2378,12 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     let topic_id = request.topic_id;
     let agent_id = request.agent_config.agent_id.clone();
     // A delegated child resolves its hooks when its own session and turn
-    // exist, using the same graph revision as its context program.
-    let request = if request.call_hook.is_none() && session_id.is_some() {
+    // exist, using the same graph revision as its context program. A
+    // schedule's script may have no session, now or later, and its command
+    // passes the hooks its agent's commands pass.
+    let resolves_hooks_here =
+        session_id.is_some() || matches!(audit_owner.subject, BuildAuditSubject::ScheduleRun(_));
+    let request = if request.call_hook.is_none() && resolves_hooks_here {
         let graph = state.turn_graph.served(topic_id).await;
         let provider =
             crate::startup::conversation_completion_provider(state, request.config).await;

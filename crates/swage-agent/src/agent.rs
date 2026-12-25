@@ -3937,7 +3937,7 @@ impl Agent {
             .create_audit_event(
                 swage_storage::ResourceDecision {
                     session_id: Some(execution.session_id),
-                    owner: QuestionOwner::Turn(execution.turn_id),
+                    owner: QuestionOwner::Turn(execution.turn_id).into(),
                     tool,
                     call_id,
                     resource: Some(&resource),

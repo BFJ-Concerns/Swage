@@ -4,7 +4,8 @@
   Startup sequence:
     1. Create stores (synchronous, no IO).
     2. Wire cross-store events: connection → streaming, reconnect → refresh.
-    3. onMount: load the topic list, then initialise the router (reads the
+    3. onMount: load the topic list, bring back what this browser kept of
+       the person's unsent writing, then initialise the router (reads the
        URL, selects any conversation referenced by the path — which brings
        that conversation's topic into scope).
     4. Render: loading splash → layout, or error screen if the gateway is unreachable.
@@ -22,7 +23,10 @@
   import PairingDialog from "./lib/components/PairingDialog.svelte";
   import SetupDialog from "./lib/components/SetupDialog.svelte";
   import Icon from "./lib/components/Icon.svelte";
-  import { getConversation, stopConversationTurn } from "./lib/api/conversations";
+  import { getConversation, getThread, stopConversationTurn } from "./lib/api/conversations";
+  import { accessStatus } from "./lib/protocol/client";
+  import { openShelf, type Shelf } from "./lib/kept-in-browser";
+  import { discardDraft, keepDrafts } from "./lib/stores/drafts";
   import { fetchSettings } from "./lib/api/settings";
   import { openSharedWorkSurfaceChannel } from "./lib/api/work-surface";
   import { listEffectiveAgentDefinitions } from "./lib/api/agent-definitions";
@@ -37,6 +41,7 @@
   import { createSurfacesStore } from "./lib/stores/surfaces";
   import {
     createStreamingStore,
+    isKeptSend,
     withConversationAutoCreate,
     type ConversationCreation,
     type WaitingSend,
@@ -149,23 +154,24 @@
   const connectionStore = createConnectionStore({
     // The gateway offers every waiting question when a connection opens.
     onConnected: (conversationId) => streamingStore.awaitQuestionReplay(conversationId),
-    onReconnect: (conversationId, sentPendingMessages) => {
+    onMessagesWritten: (conversationId, clientIds) => streamingStore.messagesWritten(conversationId, clientIds),
+    onReconnect: (conversationId, writtenMessages) => {
       streamingStore.clearConnectionError(conversationId);
       const stream = streamingStore.streamFor(conversationId);
-      // Frames flushed on reconnect may still be on their way. Keep earlier
-      // sends eligible for later reads if the first read fails or finds a turn running.
-      if (!sentPendingMessages) {
-        for (const send of stream.waitingSends) {
-          if (!send.unconfirmed) waitingSendsBeforeReconnect.add(send);
-        }
+      // A message written to this connection as it opened may still be on
+      // its way when the record is read, and the gateway answers for it
+      // here. Each one sent before that went to a connection now gone: the
+      // record says whether it arrived, at this read or a later one where
+      // this fails or finds a turn running.
+      const written = new Set(writtenMessages);
+      for (const send of stream.waitingSends) {
+        if (!send.unconfirmed && !written.has(send.client_id)) waitingSendsBeforeReconnect.add(send);
       }
       if (connectionStore.hasLocalStream(conversationId)) {
         recoveringTurns.set(conversationId, {
           generation: stream.activeTurnGeneration,
           threadId: stream.threadId,
-          // A frame sent on this socket may still be on its way when the
-          // HTTP read completes. Wait for the gateway to account for it.
-          reportMissingRequest: !sentPendingMessages,
+          reportMissingRequest: !stream.unansweredRequest || !written.has(stream.unansweredRequest),
         });
       }
       const recovery = recoveringTurn(conversationId);
@@ -192,9 +198,18 @@
     },
   });
 
+  // What this browser keeps for the person between visits to the page:
+  // opened at startup, and null until then and where it keeps nothing.
+  let shelf: Shelf | null = null;
+  const KEPT_SEND = "sent:";
+
   streamingStore = createStreamingStore({
     conversationStore,
     connectionStore,
+    keptSends: {
+      put: (send) => shelf?.put(KEPT_SEND + send.client_id, send),
+      remove: (clientId) => shelf?.remove(KEPT_SEND + clientId),
+    },
     stopTurn: async (id) => {
       const stream = streamingStore.streamFor(id);
       const generation = stream.activeTurnGeneration;
@@ -219,15 +234,22 @@
     if (fromGateway && conversationStore.activeConversation?.id === conversationId) {
       void refreshScopeModels();
     }
+    // A turn's ending may leave its thread idle, and only an idle thread's
+    // record says that a message sent before a reconnect did not arrive.
+    const turnEnded = event.type === "turn_complete" || event.type === "output_schema_failed" ||
+      event.type === "cancelled" || event.type === "turn_failed" || event.type === "turn_interrupted";
+    if (turnEnded) {
+      for (const send of streamingStore.streamFor(conversationId).waitingSends) {
+        if (!send.unconfirmed && waitingSendsBeforeReconnect.has(send)) void lookForSend(conversationId, send);
+      }
+    }
     if (recordedEnding && (
       !connectionStore.hasLocalStream(conversationId) ||
       streamingStore.streamFor(conversationId).activeTurnGeneration !== recovery.generation
     )) {
       // Settle the live controls immediately. A second read includes the
       // recorded ending and retires any read that began while it was running.
-      const turnId = event.type === "turn_complete" || event.type === "output_schema_failed" ||
-        event.type === "cancelled" || event.type === "turn_failed" || event.type === "turn_interrupted"
-        ? event.turn_id : undefined;
+      const turnId = turnEnded ? event.turn_id : undefined;
       const active = conversationStore.activeConversation;
       recovery.ending = {
         accepts: (record) => recordedEnding(record.messages, turnId),
@@ -239,6 +261,67 @@
       void refreshRecoveringTurn(conversationId, recovery);
     }
   });
+
+  // Bring back what the person wrote here before the page was last closed
+  // or reloaded: each conversation's draft, and each message sent that the
+  // gateway had not answered for. One that may have gone is looked for in
+  // its conversation's record, which says whether it arrived.
+  async function takeUpWhatWasKept(): Promise<void> {
+    const { kept_for: keptFor } = await accessStatus();
+    if (!keptFor) return;
+    shelf = await openShelf(keptFor);
+    if (!shelf) return;
+    await keepDrafts(shelf);
+    const kept = [...await shelf.entries()].flatMap(([key, value]) =>
+      key.startsWith(KEPT_SEND) && isKeptSend(value) ? [value] : []);
+    // A conversation deleted since, here or from elsewhere, has taken what
+    // was sent there with it: nothing is offered back for it.
+    const records = new Map<string, ConversationDetail | null>();
+    await Promise.all([...new Set(kept.map((send) => send.conversation_id))].map(async (id) => {
+      try {
+        records.set(id, await getConversation(id));
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) records.set(id, null);
+        else console.warn("Could not read the record of a conversation with a message kept for it:", error);
+      }
+    }));
+    const sends = kept.filter((send) => {
+      const gone = records.get(send.conversation_id) === null;
+      if (gone) shelf?.remove(KEPT_SEND + send.client_id);
+      return !gone;
+    });
+    const mayHaveGone = streamingStore.takeUpKeptSends(sends);
+    const sentOn = new Map(sends.map((send) => [send.client_id, send.conversation_id]));
+    for (const send of mayHaveGone) {
+      // Looked for again whenever its thread's record is read in the page.
+      waitingSendsBeforeReconnect.add(send);
+      const conversationId = sentOn.get(send.client_id)!;
+      void lookForSend(conversationId, send, records.get(conversationId) ?? undefined);
+    }
+  }
+
+  // Whether a message written to a connection now gone arrived is in its
+  // thread's record, read here whichever session the page shows.
+  async function lookForSend(conversationId: string, send: WaitingSend, read?: ConversationDetail): Promise<void> {
+    try {
+      const record = read ?? await getConversation(conversationId);
+      const messages = send.thread_id === null ? record.messages : (await getThread(send.thread_id)).messages;
+      streamingStore.reconcileWaitingSends(
+        conversationId, send.thread_id, messages, record.queued, new Set([send.client_id]),
+      );
+    } catch (error) {
+      // Its conversation is gone, and the message with it. Any other
+      // failure leaves it to be looked for when the conversation is opened.
+      if (error instanceof ApiError && error.status === 404) streamingStore.forgetSends(conversationId);
+      else console.warn("Could not look for a sent message in its conversation's record:", error);
+    }
+  }
+
+  // A message that did not go, in a session the person is not looking at.
+  let dismissedUnsent = $state<readonly string[]>([]);
+  const unsentElsewhere = $derived(streamingStore.givenBackIn.find((place) =>
+    place.conversationId !== conversationStore.activeConversation?.id &&
+    !dismissedUnsent.includes(place.conversationId)));
 
   // Surfaces and session lists share the gateway’s page-wide signal channel.
   const surfacesStore = createSurfacesStore();
@@ -405,6 +488,10 @@
       actionError = describeActionError("Could not delete conversation", error);
       return;
     }
+    // What was being written in a session, and what was sent there and
+    // did not go, goes with the session the person deleted.
+    discardDraft(id);
+    streamingStore.forgetSends(id);
     if (currentRoute.conversationId !== id) return;
 
     connectionStore.deselect?.();
@@ -792,7 +879,15 @@
         console.error("Failed to load model settings:", error);
       }
 
-      // 3. Open the session and its scope when the URL names one.
+      // 3. Bring back what the person had written and not sent. Without
+      //    it the page still works, keeping what is written while it is open.
+      try {
+        await takeUpWhatWasKept();
+      } catch (error) {
+        console.warn("Could not bring back what was written before:", error);
+      }
+
+      // 4. Open the session and its scope when the URL names one.
       await router.init();
       listenForDraftRoute = true;
       ensureDraft();
@@ -868,6 +963,17 @@
       <div class="toast float" role="alert">
         <span>{actionError}</span>
         <button class="icon-btn" aria-label="Dismiss error" onclick={() => (actionError = null)}><Icon name="close" /></button>
+      </div>
+    {/if}
+
+    {#if unsentElsewhere}
+      <div class="toast float" role="alert">
+        <span>A message you sent in another session did not go. It is kept there for you to send again.</span>
+        <button class="text-btn" onclick={() => navigate(
+          conversationThreadPath(unsentElsewhere.conversationId, unsentElsewhere.threadId),
+        )}>Open the session</button>
+        <button class="icon-btn" aria-label="Dismiss notice"
+          onclick={() => (dismissedUnsent = [...dismissedUnsent, unsentElsewhere.conversationId])}><Icon name="close" /></button>
       </div>
     {/if}
 

@@ -340,6 +340,7 @@ async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
                 creator: ScheduleCreator::User,
                 delivery_routing: serde_json::json!({}),
                 gate: None,
+                script: None,
                 next_run_at: None,
                 last_run_at: None,
                 limits_handed_on: None,

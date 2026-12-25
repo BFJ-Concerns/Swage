@@ -50,7 +50,7 @@ use swage_protocol::client::question::{
 use swage_protocol::client::resource::{
     LackedResource, RefusedBecause, Resource, ResourceItem, ResourceRefusal, Standing,
 };
-use swage_storage::{Decision, ResourceDecision};
+use swage_storage::{DecidedFor, Decision, ResourceDecision};
 use swage_tool::context::ToolContext;
 use swage_tool::question::{QuestionError, ToolQuestion};
 use swage_tool::run_access::{
@@ -123,7 +123,7 @@ impl NamingCall<'_> {
 pub(crate) struct RecordedCall {
     pub(crate) tool: String,
     pub(crate) session_id: String,
-    pub(crate) owner: QuestionOwner,
+    pub(crate) owner: DecidedFor,
     pub(crate) call_id: Option<String>,
 }
 
@@ -133,12 +133,15 @@ impl RecordedCall {
         let host = ctx.as_any().downcast_ref::<GatewayToolContext>();
         let owner = match host.and_then(GatewayToolContext::invocation) {
             Some(ToolInvocation::ReplyAction(action)) => {
-                QuestionOwner::ReplyAction(action.reference)
+                QuestionOwner::ReplyAction(action.reference).into()
             }
-            Some(ToolInvocation::Turn(id)) => QuestionOwner::Turn(*id),
+            Some(ToolInvocation::Turn(id)) => QuestionOwner::Turn(*id).into(),
+            Some(ToolInvocation::ScheduleRun(id)) => DecidedFor::ScheduleRun {
+                schedule_run_id: *id,
+            },
             None => match ctx.turn_id() {
-                Some(id) => QuestionOwner::Turn(id),
-                None => QuestionOwner::Session(ctx.session_id().parse().unwrap_or_default()),
+                Some(id) => QuestionOwner::Turn(id).into(),
+                None => QuestionOwner::Session(ctx.session_id().parse().unwrap_or_default()).into(),
             },
         };
         Self {
@@ -789,7 +792,12 @@ impl TurnAccess {
             .storage
             .create_audit_event(
                 ResourceDecision {
-                    session_id: call.session_id.parse().ok(),
+                    session_id: match call.owner {
+                        // The call may stand in a folder of its own, with no
+                        // session to put the record in.
+                        DecidedFor::ScheduleRun { .. } => self.session_id,
+                        DecidedFor::Asker(_) => call.session_id.parse().ok(),
+                    },
                     owner: call.owner,
                     tool: &call.tool,
                     call_id: call.call_id.as_deref(),

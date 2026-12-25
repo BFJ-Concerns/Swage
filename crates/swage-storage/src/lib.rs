@@ -11,7 +11,7 @@ pub use message_attachments::mask_message_attachments;
 pub mod fixtures;
 pub mod model;
 mod resource_decision;
-pub use resource_decision::{Decision, ResourceDecision};
+pub use resource_decision::{DecidedFor, Decision, ResourceDecision};
 mod session_selection;
 pub use session_selection::{
     DelegatedModelSource, DelegatedSelection, ModelProviderScope, SelectionReason, VariantDecision,
@@ -45,9 +45,10 @@ pub use model::{
     PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord, PluginSettingsRecord,
     ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission,
     QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleCreator, ScheduleKind,
-    ScheduleRun, ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleStatus,
-    SecretRecord, Session, SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin,
-    SessionPolicy, SessionRuntime, SessionTurnActivity, SessionVariable, SkipReason, SourceCapture,
+    ScheduleRun, ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleScript,
+    ScheduleStatus, ScriptFollowUp, ScriptResult, ScriptRun, SecretRecord, Session,
+    SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin, SessionPolicy,
+    SessionRuntime, SessionTurnActivity, SessionVariable, SkipReason, SourceCapture,
     SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
     TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,
     TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule,

@@ -197,7 +197,7 @@ impl Tool for PythonExecuteTool {
                 *turn_id,
                 parent_call_id.to_string(),
             )),
-            None => {
+            Some(ToolInvocation::ScheduleRun(_)) | None => {
                 return Err(ToolError::ExecutionFailed {
                     name: self.name().to_owned(),
                     message: "python_execute runs within a turn or a reply action".to_string(),

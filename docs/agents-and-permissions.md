@@ -766,9 +766,10 @@ of its own that are narrower still.
   and is answered on its own afterwards. What you write in the same
   conversation is answered as the conversation itself runs.
 - **Schedules.** Every run of a schedule an agent made keeps the limits that
-  agent had when it made it. If another agent changes, resumes or runs it, the
-  narrower of the two holds. Change the schedule yourself and it is yours:
-  its runs have no limits but those of the conversation they run in.
+  agent had when it made it, and so does the script a run starts with. If
+  another agent changes, resumes or runs it, the narrower of the two holds.
+  Change the schedule yourself and it is yours: its runs have no limits but
+  those of the conversation they run in.
 - **Workflows.** A workflow an agent saves or starts holds every agent it
   calls the same way, workflows it starts in turn included. One an agent saved
   is held to that agent's limits even when you start it, until you save a
@@ -805,7 +806,9 @@ an attended session pauses each call until you approve or reject it. A Python
 program's own calls through the `swage` module meet the same review: a call
 that needs one asks its own question, apart from the answer given for the
 `python_execute` call. A turn nobody attends, or one that skips questions,
-reviews neither. This default is defined in `ToolPermissionConfig::default()`;
+reviews neither. A [schedule's
+script](interfaces-and-tooling.md#scripts-in-schedules) that would meet a review
+does not run at all. This default is defined in `ToolPermissionConfig::default()`;
 a `require_approval` list in a global, topic or agent config file replaces it
 rather than adding to it. An agent definition's permission overlay narrows
 grants only; an explicit `require_approval` field is refused before saving.

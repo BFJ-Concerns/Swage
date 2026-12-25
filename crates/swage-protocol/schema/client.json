@@ -31,6 +31,13 @@
           "description": "Whether the gate applies to this gateway's binding at all.",
           "type": "boolean"
         },
+        "kept_for": {
+          "description": "The name the web UI keeps a person's unsent writing under in their\nbrowser: one for this install and the sign-in it gives, changing\nwhen either does, so a browser shows what it kept only to the\ninstall and sign-in it was written under. Absent from a request that\nis not admitted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "mode": {
           "$ref": "#/$defs/AccessGateMode"
         }
@@ -2124,6 +2131,18 @@
           ],
           "default": null,
           "description": "Defaults to local-record-only routing when omitted."
+        },
+        "script": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScheduleScript"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A script to run before the agent wakes, or in its place."
         },
         "session": {
           "$ref": "#/$defs/SessionPolicy"
@@ -9508,6 +9527,17 @@
             "null"
           ]
         },
+        "last_script_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScriptRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The latest run of this schedule's script: when it ran, whether it\nfailed, and the opening of what it wrote. The run itself keeps the\nwhole."
+        },
         "message": {
           "type": "string"
         },
@@ -9520,6 +9550,16 @@
         },
         "routing": {
           "$ref": "#/$defs/DeliveryRoutingRequest"
+        },
+        "script": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScheduleScript"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "session": {
           "$ref": "#/$defs/SessionPolicy"
@@ -9680,8 +9720,18 @@
             "null"
           ]
         },
+        "script": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScriptRun"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "session_id": {
-          "description": "The session the run executed in — created fresh or continued,\ndepending on the schedule's session policy. Absent when the run\nnever reached a session (gated out, or skipped for overlap).",
+          "description": "The session the run executed in — created fresh or continued,\ndepending on the schedule's session policy. Absent when the run\nnever reached a session (gated out, skipped for overlap, or settled\nby the schedule's script).",
           "format": "uuid",
           "type": [
             "string",
@@ -9781,6 +9831,65 @@
         }
       ]
     },
+    "ScheduleScript": {
+      "description": "A script a schedule runs before anything else, with no model involved.\n\nIt runs as a command of the schedule's own agent would: in the folder,\nunder the permissions and in the sandbox that agent's shell has. A script\nthat does not end with exit status 0 fails its run and wakes nobody.",
+      "properties": {
+        "command": {
+          "description": "The script, as `sh` reads it.",
+          "type": "string"
+        },
+        "then": {
+          "$ref": "#/$defs/ScriptFollowUp",
+          "description": "What a script that ends well leads to."
+        },
+        "timeout_secs": {
+          "description": "How long the script may run, in seconds. Absent, it has as long as\nits agent's shell commands have.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "command",
+        "then"
+      ],
+      "type": "object"
+    },
+    "ScheduleScriptUpdate": {
+      "description": "How an update touches a schedule's script. Absent on an update leaves\nthe script as it stands, as with [`ScheduleGateUpdate`].",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ScheduleScript",
+          "description": "Install this script, replacing any existing one.",
+          "properties": {
+            "action": {
+              "const": "set",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Remove the script entirely.",
+          "properties": {
+            "action": {
+              "const": "clear",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "ScheduleSpec": {
       "description": "When a schedule fires.\n\n- `one_shot` — a single RFC 3339 instant.\n- `interval` — natural-language `\"every N seconds|minutes|hours|days\"`.\n- `cron` — a cron expression (seconds-resolution, as parsed by the\n  `cron` crate).",
       "oneOf": [
@@ -9866,6 +9975,113 @@
       "required": [
         "path",
         "message"
+      ],
+      "type": "object"
+    },
+    "ScriptFollowUp": {
+      "description": "What a schedule does once its script has ended well.",
+      "oneOf": [
+        {
+          "const": "wake_agent",
+          "description": "Wake the agent with what the script wrote, unless the last line it\nwrote is `{\"wakeAgent\": false}`, which says there is nothing to do.",
+          "type": "string"
+        },
+        {
+          "const": "deliver_output",
+          "description": "The script is the whole job: what it wrote is delivered as it stands\nand no model runs. A script that wrote nothing delivers nothing.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScriptResult": {
+      "description": "What a schedule's script came to on one run.",
+      "oneOf": [
+        {
+          "const": "nothing_to_do",
+          "description": "It said there was nothing to do, so no agent was woken.",
+          "type": "string"
+        },
+        {
+          "const": "wake_agent",
+          "description": "It ended well and left the rest to the agent.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "It ended well and was the whole job.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "It ended badly, ran out of time, or could not be run.",
+          "type": "string"
+        },
+        {
+          "const": "stopped",
+          "description": "It was stopped before it ended: by a person or an agent, by the\ngateway stopping, or because what it belonged to was deleted or\nchanged under it.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScriptRun": {
+      "description": "A schedule's script as one run of the schedule ran it.",
+      "properties": {
+        "ended_at": {
+          "description": "Absent while the script runs. Where the gateway went down without\nending the script, this is when it was next started.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "errors": {
+          "description": "What it wrote to standard error.",
+          "type": "string"
+        },
+        "exit_code": {
+          "description": "Absent where the script did not end by itself.",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output": {
+          "description": "What it wrote to standard output.",
+          "type": "string"
+        },
+        "problem": {
+          "description": "Why it counts as failed, where it does.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScriptResult"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent exactly where `ended_at` is."
+        },
+        "script": {
+          "$ref": "#/$defs/ScheduleScript",
+          "description": "The script as it stood when it ran."
+        },
+        "started_at": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "script",
+        "started_at",
+        "output",
+        "errors"
       ],
       "type": "object"
     },
@@ -12489,6 +12705,11 @@
           "type": "string"
         },
         {
+          "const": "script",
+          "description": "The schedule's script said there was nothing to do.",
+          "type": "string"
+        },
+        {
           "const": "overlap",
           "description": "A previous run of this schedule (or another turn in the target\nsession) was still executing when this run came due.",
           "type": "string"
@@ -14892,6 +15113,18 @@
             }
           ],
           "default": null
+        },
+        "script": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScheduleScriptUpdate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Set or clear the script. Absent leaves the existing script untouched."
         },
         "spec": {
           "anyOf": [

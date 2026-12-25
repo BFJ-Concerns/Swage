@@ -2153,6 +2153,7 @@ describe("message link navigation", () => {
         store: { ...store, activeThreadId: "alternative" },
         streamingStore: live ? { ...streamingStore, streamFor: () => ({
           ...streamingStore, threadId: "alternative", stopRequested: false, waitingSends: [], refusedSends: [],
+          awaitingConnection: new Set<string>(), unansweredRequest: null,
         }) } : undefined,
         onNavigate,
       },

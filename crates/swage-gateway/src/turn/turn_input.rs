@@ -374,12 +374,23 @@ pub(crate) async fn resolve_turn_config_within(
     )
     .await?;
     config.set_permission_choice(choice);
-    let handed_on = limits.hold(&mut config);
-    // The unrestricted preset relaxes the sandbox for this session.
-    config.sandbox.enabled =
-        super::workspace::session_policy(&config, &state.config).requests_sandbox();
+    let handed_on = settle_limits(state, &mut config, limits);
 
     Ok((config, task_defines_output_retries, handed_on))
+}
+
+/// Hold `config`, whose permissions are settled, to the `limits` the work
+/// came with, and settle whether it then runs in the sandbox, which the
+/// unrestricted preset does without.
+pub(super) fn settle_limits(
+    state: &AppState,
+    config: &mut swage_config::ResolvedConfig,
+    limits: Limits,
+) -> Option<HandedOn> {
+    let handed_on = limits.hold(config);
+    config.sandbox.enabled =
+        super::workspace::session_policy(config, &state.config).requests_sandbox();
+    handed_on
 }
 
 /// Resolve the request's effective model and admit its attachments against

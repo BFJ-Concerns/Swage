@@ -64,6 +64,8 @@ pub struct PythonExecution {
 pub(crate) enum ToolInvocation {
     Turn(uuid::Uuid),
     ReplyAction(Arc<ReplyAction>),
+    /// The script a schedule's run starts with.
+    ScheduleRun(uuid::Uuid),
 }
 
 #[derive(Clone)]
@@ -241,6 +243,11 @@ impl GatewayToolContext {
     pub(crate) fn for_reply_action(mut self, action: Arc<ReplyAction>) -> Self {
         self.invocation = Some(ToolInvocation::ReplyAction(action));
         self.base.turn_id = None;
+        self
+    }
+
+    pub(crate) fn for_schedule_run(mut self, run_id: uuid::Uuid) -> Self {
+        self.invocation = Some(ToolInvocation::ScheduleRun(run_id));
         self
     }
 
