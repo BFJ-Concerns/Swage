@@ -71,6 +71,9 @@ parameters = {{ type = "object", properties = {{ text = {{ type = "string" }} }}
 ''',
 }
 SECONDS_FOR_SHELL = 45
+# A skill every release ships switched on, for a person to have switched off.
+# Every other skill is left as the release has it.
+SWITCHED_OFF = "research"
 
 
 class Failed(Exception):
@@ -334,6 +337,13 @@ def messages(gateway, conversation):
     return [(message["role"], message["content"]) for message in read["messages"]]
 
 
+def skills(gateway):
+    """Whether each skill is switched on. Release 0.0.8 and those before it
+    switch none, and say nothing of it."""
+    return {skill["name"]: skill.get("switched_on", True)
+            for skill in gateway.call("GET", "/api/skills")["skills"]}
+
+
 def pair(gateway):
     code = gateway.call("POST", "/api/pair/codes")["pairing_code"]
     return gateway.call("POST", "/api/pair", {"pairing_code": code})["token"]
@@ -357,7 +367,10 @@ def use(gateway, work):
     gateway.call("POST", "/api/plugins", {"source_path": str(package)})
     # The install keeps a copy of its own.
     shutil.rmtree(package)
+    with contextlib.suppress(NoSuchRoute):
+        gateway.call("PUT", f"/api/skills/{SWITCHED_OFF}/switch", {"switched_on": False})
     return {"topic": topic, "conversation": conversation, "secret": secret,
+            "skills": skills(gateway),
             "messages": messages(gateway, conversation), "token": pair(gateway)}
 
 
@@ -393,6 +406,15 @@ def found(gateway, kept):
         take_turn(gateway, kept["conversation"], PLUGIN_QUESTION)
         read = call("GET", f"/api/conversations/{kept['conversation']}")
         return f"Plugin: {PLUGIN_SAYS}" in json.dumps(read["messages"][-2:])
+
+    def each_skill():
+        now = skills(gateway)
+        changed = [f"{name} was {'on' if on else 'off'} and is "
+                   + {True: "on", False: "off", None: "gone"}[now.get(name)]
+                   for name, on in kept["skills"].items() if now.get(name) != on]
+        if changed:
+            raise Failed("; ".join(changed))
+        return True
 
     def paired_client():
         # With the token it was given before the upgrade, carried each way a
@@ -433,6 +455,7 @@ def found(gateway, kept):
         "the memory entry": memory,
         "the stored secret, which still opens": secret,
         "the installed plugin, by running it": plugin,
+        "each skill, on or off as it was": each_skill,
         "the paired client, served without pairing again": paired_client,
         "a new turn in the same conversation": another_turn,
     }.items():
