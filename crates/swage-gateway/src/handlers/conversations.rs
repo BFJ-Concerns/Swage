@@ -32,6 +32,24 @@ pub use swage_protocol::client::conversation::{
     ConversationListResponse, CreateConversationRequest, RecentSessionsQuery,
 };
 
+/// The service that opens a conversation for `caller`. One an agent opens
+/// keeps the work it was opened in ([`crate::work_behind`]) and starts under
+/// no freer a permission preset than that work runs under.
+async fn service_opening_for(
+    state: &AppState,
+    caller: &RouteCaller,
+) -> Result<ConversationService, ApiError> {
+    let work = crate::work_behind::of_caller(state, caller).await?;
+    let limit = crate::permission_preset::limit_of(state, &work).await?;
+    Ok(
+        ConversationService::new(state.storage.clone(), state.topic_store.clone())
+            .with_broadcast(state.broadcast.clone())
+            .with_config(state.active_config(), state.config_root.clone())
+            .opened_in(work)
+            .held_to(limit),
+    )
+}
+
 /// `POST /api/conversations` — create a new conversation.
 ///
 /// Returns 201 Created with the new conversation's metadata.
@@ -43,11 +61,7 @@ pub async fn create_conversation(
     caller: RouteCaller,
     payload: Option<Json<CreateConversationRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let config = state.active_config();
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
-        .with_broadcast(state.broadcast.clone())
-        .with_config(config, state.config_root.clone())
-        .opened_in(crate::work_behind::of_caller(&state, &caller).await?);
+    let svc = service_opening_for(&state, &caller).await?;
     let request = payload.map(|Json(request)| request).unwrap_or_default();
     let resp: ConversationResponse = svc.create_conversation_from_request(request).await?;
     Ok((
@@ -210,11 +224,7 @@ pub async fn create_topic_session(
     Path(topic_id): Path<Uuid>,
     payload: Option<Json<CreateConversationRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let config = state.active_config();
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
-        .with_broadcast(state.broadcast.clone())
-        .with_config(config, state.config_root.clone())
-        .opened_in(crate::work_behind::of_caller(&state, &caller).await?);
+    let svc = service_opening_for(&state, &caller).await?;
     let request = payload.map(|Json(request)| request).unwrap_or_default();
     let resp = svc
         .create_session_in_topic_from_request(topic_id, request)

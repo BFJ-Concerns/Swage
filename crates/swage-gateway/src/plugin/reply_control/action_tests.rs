@@ -2289,6 +2289,24 @@ async fn a_run_an_agents_control_starts_is_that_agents() {
         assert_eq!(act.metadata["agent_session_id"], json!(agents_session));
         assert_eq!(act.metadata["detail"]["control"], "run-starter/start_run");
     }
+
+    // The control does no more for an agent than the agent may do itself.
+    fixture
+        .storage
+        .set_session_permission_preset(
+            agents_session,
+            swage_protocol::client::permission::PermissionPreset::ReadOnly,
+        )
+        .await
+        .unwrap();
+    let start = || call_for(&fixture, fixture.reply_id, "start_run", 1, None);
+    let refused = invoke(state, &agent, start())
+        .await
+        .expect_err("a read-only agent starts no run");
+    assert!(format!("{refused:?}").contains("read-only"), "{refused:?}");
+    invoke(state, &person, start())
+        .await
+        .expect("the person's own press does as before");
 }
 
 /// An agent stopped while its control waits stops the control with it, and

@@ -102,11 +102,6 @@ async fn runs_as(
     session_id: Uuid,
     schedule: &Schedule,
 ) -> Result<(QuestionPlace, RunAccess), GatewayError> {
-    let maker = state
-        .storage
-        .get_session(session_id)
-        .await?
-        .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
     let (topic_id, agent_id, continued) = match &schedule.session_policy {
         SessionPolicy::Fresh { topic_id, agent_id } => {
             let topic_id = match topic_id {
@@ -134,12 +129,10 @@ async fn runs_as(
         Some(session) => crate::permission_preset::session_preset(state, session).await?,
         None => config.permission_preset,
     };
-    let makers = crate::permission_preset::session_preset(state, &maker).await?;
-    let preset = if makers.is_narrower_than(theirs) {
-        makers
-    } else {
-        theirs
-    };
+    // Its runs are held to the conversation that makes it and to whatever
+    // holds that one (`crate::permission_preset::limit_of`).
+    let behind = crate::work_behind::of_session(state, session_id).await?;
+    let preset = crate::permission_preset::for_session_opened_by(state, theirs, &behind).await?;
     let place = QuestionPlace {
         // A run opens a session of its own; until there is one, the question
         // is the maker's.

@@ -6,7 +6,7 @@ use swage_tool::context::ToolContext;
 
 use super::NAME;
 use crate::config_change::ConfigChangeCaller;
-use crate::permission_preset::{read_session, session_preset};
+use crate::permission_preset::{held_to, read_session, session_preset};
 use crate::state::AppState;
 use crate::tool::{configuration_call_error, invalid_configuration_call};
 
@@ -30,7 +30,15 @@ pub(super) async fn read(
     };
     let failure = |error| configuration_call_error(NAME, error);
     let session = read_session(state, session_id).await.map_err(failure)?;
-    let preset = session_preset(state, &session)
+    // The turn that asks may be held to the preset of the work that started
+    // it, so the answer is what this turn runs under.
+    let work = crate::work_behind::of_session(state, session_id)
+        .await
+        .map_err(|error| failure(error.into()))?;
+    let own = session_preset(state, &session)
+        .await
+        .map_err(|error| failure(error.into()))?;
+    let preset = held_to(state, &session, own, &work)
         .await
         .map_err(|error| failure(error.into()))?;
     Ok(json!({"permission_preset": preset}))

@@ -77,8 +77,14 @@ async fn next_admission(
             .ok_or(GatewayError::TopicNotFound {
                 id: session.topic_id,
             })?;
-    let (config, _) =
-        turn::resolve_turn_admission_config(state, &topic.location(), &session, None).await?;
+    let (config, _) = turn::resolve_turn_admission_config(
+        state,
+        &topic.location(),
+        &session,
+        None,
+        &crate::work_behind::Behind::NOTHING,
+    )
+    .await?;
     Ok((session, config))
 }
 

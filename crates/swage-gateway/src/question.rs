@@ -34,7 +34,7 @@ use swage_protocol::client::question::{
 use swage_storage::model::{ApprovalRequest, StoredRememberedAnswer};
 use uuid::Uuid;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{error::ApiError, plugin::process::limits_changed, state::AppState};
 
 /// Where a session's questions are asked: the session, its topic where it
 /// runs under one, the schedule it is at work for, the task it works under and
@@ -252,7 +252,13 @@ pub(crate) async fn forget_remembered_answer(
         .ok_or_else(|| ApiError::not_found("remembered answer", id))?;
 
     match answer.subject {
-        QuestionSubject::Location { .. } => state.sandbox_grants.changed(),
+        QuestionSubject::Location { .. } => {
+            state.sandbox_grants.changed();
+            limits_changed(&state, answer.remembered_for.into()).await;
+        }
+        QuestionSubject::Unsandboxed => {
+            limits_changed(&state, answer.remembered_for.into()).await;
+        }
         QuestionSubject::Site { host } => {
             if let Some(browser) = state.browser_runtime.host().await {
                 let session = match answer.remembered_for {
@@ -267,7 +273,6 @@ pub(crate) async fn forget_remembered_answer(
         | QuestionSubject::Secret { .. }
         | QuestionSubject::Resource { .. }
         | QuestionSubject::ScheduleNeeds { .. }
-        | QuestionSubject::Unsandboxed
         | QuestionSubject::Unrestricted
         | QuestionSubject::KeepChange { .. } => {}
     }

@@ -240,10 +240,15 @@ pub(crate) async fn accept_submission(
                 id: session.topic_id,
             })
         })?;
-    let (config, _) =
-        crate::turn::resolve_turn_admission_config(&state, &topic.location(), &session, None)
-            .await
-            .map_err(ApiError::from)?;
+    let (config, _) = crate::turn::resolve_turn_admission_config(
+        &state,
+        &topic.location(),
+        &session,
+        None,
+        &crate::work_behind::Behind::NOTHING,
+    )
+    .await
+    .map_err(ApiError::from)?;
 
     // The name the caller sent resolves to its catalogue key here, once:
     // the turn, at once or from the queue, runs on that key, so a name that

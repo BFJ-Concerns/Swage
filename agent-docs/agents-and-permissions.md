@@ -812,6 +812,29 @@ change, and a switch to another preset meanwhile withdraws it. Each switch
 is recorded with entity kind `session_permission_preset`, carrying the
 confirming `approval_id`.
 
+What an agent sets going is held to the preset the agent runs under.
+`work_behind::Behind::held_by` names the sessions whose presets hold a piece
+of work: the one that set it going, and those that held that one's own turn,
+so the limit carries to every depth. `permission_preset::limit_of` reads the
+narrowest of them as they stand now, or as recorded for a session since
+deleted (work 0.1.0 recorded names no holder; its nearest session holds it
+while it exists).
+
+| Work | Preset |
+|---|---|
+| A new delegated child, a conversation an agent opens, a schedule's fresh session | Scope default narrowed to the limit, and stored (`for_session_opened_by`) |
+| A schedule's script | As the session its schedule would open or continue (`turn::run_unattended_command`), and not stored |
+| A continued named child, a message to another conversation, a schedule's continuation, a reply control an agent runs | The session's own narrowed to the limit for that turn or call, and not stored (`held_to`) |
+| A workflow worker | The limit itself, set again at every call |
+
+A helper's session the person has switched keeps their choice against the
+sessions it was started from (`holding`, `work_behind::started_from`), and so
+does what it sets going. Work any other session hands it is still held to
+that session's preset. A turn that runs
+under less than its session's own preset is recorded as
+`permission_preset_held` against the turn, with `session_preset` and
+`preset`; a schedule's script so held is recorded against its `schedule_run`. A turn already running keeps the preset it was admitted under.
+
 ### Skipping questions
 
 `dangerously_skip_permissions = true` is a top-level key of `config.toml`,

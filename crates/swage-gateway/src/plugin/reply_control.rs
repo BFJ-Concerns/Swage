@@ -45,6 +45,7 @@ use super::{
 use crate::config_change::RouteCaller;
 use crate::state::AppState;
 use crate::tool_executor::GatewayToolContext;
+use crate::work_behind::Behind;
 
 /// The audit event that keeps a control's start, before its handler can act.
 const STARTED_EVENT_KIND: &str = "plugin_reply_control_started";
@@ -175,7 +176,7 @@ pub async fn list_offered(
     if candidates.is_empty() {
         return Ok(ReplyControlOffers { controls });
     }
-    let SessionConfig { config, .. } = session_config(state, &session).await?;
+    let SessionConfig { config, .. } = session_config(state, &session, &Behind::NOTHING).await?;
     for function in &candidates {
         if let Ok(Some(binding)) = functions
             .select(
@@ -283,7 +284,10 @@ async fn invoke_control(
             "a reply control acts on an assistant reply".to_owned(),
         ));
     }
-    let (settled, browser) = session_config_with_browser(state, &session).await?;
+    let work = crate::work_behind::of_caller(state, caller)
+        .await
+        .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
+    let (settled, browser) = session_config_with_browser(state, &session, &work).await?;
     let scope = SessionScope::build(state, &session, settled, browser).await;
     let operation = admission.operation();
     let (plugin, target) = match admission {
@@ -365,9 +369,6 @@ async fn invoke_control(
     ));
     let invocation_id = action.reference.invocation_id;
     let caller = caller.clone();
-    let work = crate::work_behind::of_caller(state, &caller)
-        .await
-        .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
     let context = InvocationContext {
         session_id: session.id.to_string(),
         agent_id: session.agent_id.clone(),
@@ -699,7 +700,7 @@ async fn record_agents(
     state: &AppState,
     caller: &RouteCaller,
     operation: &'static str,
-    work: &crate::work_behind::Behind,
+    work: &Behind,
     invocation: &ReplyActionRef,
     session_id: Uuid,
     plugin: &str,
@@ -786,6 +787,7 @@ fn configuration_error(error: GatewayError) -> ReplyControlError {
 async fn session_config(
     state: &AppState,
     session: &swage_storage::Session,
+    work: &Behind,
 ) -> Result<SessionConfig, ReplyControlError> {
     let topic = state
         .topic_store
@@ -796,9 +798,10 @@ async fn session_config(
     // The configuration a turn of the session runs under: the file
     // layers, the session agent's stored definition, and every bound a
     // dispatching context placed on it, so a control's calls are held to
-    // the grants and denials the session's own calls meet.
+    // the grants and denials the session's own calls meet. One an agent runs
+    // is held to that agent's permission preset too.
     let (config, _) =
-        crate::turn::resolve_turn_admission_config(state, &topic.location(), session, None)
+        crate::turn::resolve_turn_admission_config(state, &topic.location(), session, None, work)
             .await
             .map_err(configuration_error)?;
     // A conversation whose model has gone keeps that model as its default,
@@ -826,9 +829,10 @@ async fn session_config(
 async fn session_config_with_browser(
     state: &AppState,
     session: &swage_storage::Session,
+    work: &Behind,
 ) -> Result<(SessionConfig, Arc<crate::browser::BrowserTurn>), ReplyControlError> {
     let _settings = state.config_updates.lock().await;
-    let settled = session_config(state, session).await?;
+    let settled = session_config(state, session, work).await?;
     let browser = state
         .browser_runtime
         .for_turn(session.id.to_string(), &settled.config)
@@ -843,7 +847,8 @@ impl SessionScope {
         state: &AppState,
         session: &swage_storage::Session,
     ) -> Result<Self, ReplyControlError> {
-        let (settled, browser) = session_config_with_browser(state, session).await?;
+        let (settled, browser) =
+            session_config_with_browser(state, session, &Behind::NOTHING).await?;
         Ok(Self::build(state, session, settled, browser).await)
     }
 

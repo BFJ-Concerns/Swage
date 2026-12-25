@@ -56,10 +56,18 @@ impl PermissionPreset {
     }
 
     /// Whether this way holds an agent to less than `other` does: what a
-    /// session is moved to with its work stopped first, and which of two
-    /// ways work handed from one agent to another runs under.
+    /// session is moved to with its work stopped first.
     pub fn is_narrower_than(self, other: Self) -> bool {
         self.freedom() < other.freedom()
+    }
+
+    /// The one of the two that lets an agent do less.
+    pub fn narrower(self, other: Self) -> Self {
+        if other.is_narrower_than(self) {
+            other
+        } else {
+            self
+        }
     }
 
     fn freedom(self) -> u8 {
@@ -112,4 +120,22 @@ pub enum PermissionPresetResponse {
         offered: Vec<AnswerScope>,
         prompt: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PermissionPreset::{ReadOnly, Unrestricted, Workspace};
+
+    #[test]
+    fn the_narrower_preset_is_the_one_that_lets_an_agent_do_less() {
+        for (one, other, narrower) in [
+            (ReadOnly, Workspace, ReadOnly),
+            (ReadOnly, Unrestricted, ReadOnly),
+            (Workspace, Unrestricted, Workspace),
+            (Unrestricted, Unrestricted, Unrestricted),
+        ] {
+            assert_eq!(one.narrower(other), narrower);
+            assert_eq!(other.narrower(one), narrower);
+        }
+    }
 }

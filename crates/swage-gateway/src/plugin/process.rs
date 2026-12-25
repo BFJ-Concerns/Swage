@@ -13,11 +13,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use swage_plugin::{PlainLauncher, PluginError, ProcessLauncher, ProcessObserver, ProcessSpec};
+use swage_protocol::client::question::RememberedFor;
 use swage_protocol::plugin::{PLUGIN_SOCKET_ENV, PluginProcessStopReason};
 use swage_sandbox::{SandboxConfig, TurnEgress};
 use swage_storage::model::NewAuditEvent;
 use swage_storage::store::Storage;
 use uuid::Uuid;
+
+use crate::state::AppState;
 
 /// Where a session's turn places the processes started on its behalf: the
 /// boundary its own commands run under.
@@ -55,6 +58,100 @@ impl ProcessPlacement {
     pub fn fallback(config: SandboxConfig, egress: Option<TurnEgress>) -> Self {
         Self::Fallback(SandboxedPlacement { config, egress })
     }
+}
+
+/// The sessions a change to what processes may reach applies to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LimitsChangedFor {
+    Everywhere,
+    Topic(Uuid),
+    Session(Uuid),
+}
+
+impl From<RememberedFor> for LimitsChangedFor {
+    fn from(remembered_for: RememberedFor) -> Self {
+        match remembered_for {
+            RememberedFor::Session { session_id } => Self::Session(session_id),
+            RememberedFor::Topic { topic_id } => Self::Topic(topic_id),
+            // Which sessions work for a schedule, a task or an agent is not
+            // told by their ids, so every process is looked at again.
+            RememberedFor::Schedule { .. }
+            | RememberedFor::Task { .. }
+            | RememberedFor::Agent { .. }
+            | RememberedFor::Everywhere => Self::Everywhere,
+        }
+    }
+}
+
+impl LimitsChangedFor {
+    async fn includes(self, state: &AppState, session_id: Uuid) -> bool {
+        match self {
+            Self::Everywhere => true,
+            Self::Session(id) => id == session_id,
+            // A session that cannot be read is taken to be the topic's: its
+            // next call starts another process.
+            Self::Topic(id) => match state.storage.get_session(session_id).await {
+                Ok(Some(session)) => session.topic_id == id,
+                Ok(None) => true,
+                Err(error) => {
+                    tracing::warn!(%session_id, %error, "cannot read which topic a plugin's process serves; it is stopped");
+                    true
+                }
+            },
+        }
+    }
+}
+
+/// What the processes of `whose` sessions may reach has changed in the
+/// record: stop each one kept from before. A turn that is running keeps the
+/// limits it started with, so the processes of its session go once it has
+/// ended ([`stop_outdated`]). Call it after the change is written.
+pub(crate) async fn limits_changed(state: &AppState, whose: LimitsChangedFor) {
+    let mut running = state.turn_ownership.held_sessions().await;
+    let mut changed = Vec::new();
+    for session in state.plugins.sessions_with_processes().union(&running) {
+        if whose.includes(state, *session).await {
+            changed.push(*session);
+        }
+    }
+    // Marked before the turns are read again: one that started meanwhile is
+    // either seen running here, or takes the mark off a process it can use.
+    state.plugins.mark_outdated(&changed);
+    running.extend(state.turn_ownership.held_sessions().await);
+    let (in_a_turn, idle): (Vec<_>, Vec<_>) = changed
+        .into_iter()
+        .partition(|session| running.contains(session));
+    state
+        .plugins
+        .outdated_after_turn
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend(in_a_turn);
+    state.plugins.stop_outdated(idle);
+}
+
+/// Stop the processes of the sessions whose limits changed during a turn
+/// that has since ended.
+pub(crate) async fn stop_outdated(state: &AppState) {
+    // Marked before the turns are read, as in [`limits_changed`], and marked
+    // again: the turn may have started one since, under the limits it began
+    // with.
+    state.plugins.mark_outdated(
+        &*state
+            .plugins
+            .outdated_after_turn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let running = state.turn_ownership.held_sessions().await;
+    let ended: Vec<Uuid> = state
+        .plugins
+        .outdated_after_turn
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extract_if(|session| !running.contains(session))
+        .collect();
+    state.plugins.stop_outdated(ended);
 }
 
 /// Places a plugin's process where the turn's placement says.

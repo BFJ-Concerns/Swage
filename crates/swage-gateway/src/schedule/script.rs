@@ -2,7 +2,8 @@
 //!
 //! The script is a shell command of the schedule's own agent
 //! ([`run_unattended_command`]): it has that agent's folder, permissions and
-//! sandbox, and no others. What it comes to is decided here.
+//! sandbox, and no others, and is held to the permission presets of the work
+//! behind its run as the woken agent is. What it comes to is decided here.
 //!
 //! Only two endings keep a woken agent from following. A script that ends
 //! with exit status 0 and says, on the last line it writes, that there is
@@ -36,6 +37,7 @@ use crate::tool::program_output::split_streams;
 use crate::turn::{
     BuildAuditSubject, CommandEnding, CommandPlace, UnattendedCommand, run_unattended_command,
 };
+use crate::work_behind::Behind;
 
 /// The longest script kept. The shell takes a command as one argument, which
 /// Linux holds to 128 KiB.
@@ -194,6 +196,7 @@ pub(super) async fn run_script(
     schedule: &Schedule,
     script: &ScheduleScript,
     run_id: Uuid,
+    behind: &Behind,
 ) -> Result<ScriptOutcome, GatewayError> {
     let mut record = ScriptRun {
         script: script.clone(),
@@ -218,7 +221,7 @@ pub(super) async fn run_script(
     keep(state, run_id, &record).await?;
     super::notify_schedules_changed(state);
 
-    let ending = run_to_its_end(state, schedule, script, &running).await;
+    let ending = run_to_its_end(state, schedule, script, &running, behind).await;
     drop(entered);
     let mut judged = judge(script.then, ending);
     // Whoever stopped it was told so, and it may have ended that same moment.
@@ -300,6 +303,7 @@ async fn run_to_its_end(
     schedule: &Schedule,
     script: &ScheduleScript,
     running: &RunningScript,
+    behind: &Behind,
 ) -> Result<CommandEnding, GatewayError> {
     let RunningScript { run_id, stop, .. } = running;
     let place = match &schedule.session_policy {
@@ -318,6 +322,7 @@ async fn run_to_its_end(
                 command: &script.command,
                 timeout_secs: script.timeout_secs,
                 asked_for_by: BuildAuditSubject::ScheduleRun(*run_id),
+                behind,
                 called: "scheduled script",
             },
             stop,

@@ -715,8 +715,8 @@ async fn run_admitted(
         background_shutdown.clone(),
     );
     // A plugin's brokered process that has sat idle for its manifest's
-    // period is stopped here; session close and gateway stop are the other
-    // two ends.
+    // period is stopped here, and so is one whose limits changed during a
+    // turn that has ended.
     let plugin_idle_handle = {
         let state = state.clone();
         crate::background_loop::spawn_periodic_loop(
@@ -726,6 +726,7 @@ async fn run_admitted(
             move || {
                 let state = state.clone();
                 async move {
+                    crate::plugin::process::stop_outdated(&state).await;
                     state.plugins.sweep_idle().await;
                     Ok(())
                 }
