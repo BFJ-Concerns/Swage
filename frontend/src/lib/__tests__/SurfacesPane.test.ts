@@ -9,11 +9,10 @@
 import { describe, it, expect, afterEach, onTestFinished, vi } from "vitest";
 import { mount, unmount, flushSync } from "svelte";
 import { fromStore, writable } from "svelte/store";
-import { compile } from "svelte/compiler";
 import SurfaceLibrary from "../components/SurfaceLibrary.svelte";
 import MessageDisplay from "../components/MessageDisplay.svelte";
 import messageDisplaySource from "../components/MessageDisplay.svelte?raw";
-import { renderedStyles } from "./rendered-styles";
+import { componentStyles, renderedStyles } from "./rendered-styles";
 import { createConversationStore } from "../stores/conversations";
 import * as conversationApi from "../api/conversations";
 import * as pluginApi from "../api/plugins";
@@ -110,6 +109,9 @@ function tableStyles(componentCss = ""): HTMLStyleElement {
   );
   return style;
 }
+
+const messageDisplayStyles = componentStyles(messageDisplaySource, "MessageDisplay.svelte");
+const surfacesPaneStyles = componentStyles(surfacesPaneSource, "SurfacesPane.svelte");
 
 describe("SurfacesPane module controls", () => {
   let component: MountedComponent | undefined;
@@ -417,7 +419,9 @@ describe("SurfacesPane module controls", () => {
     expect(document.querySelector("article textarea")).toBeNull();
   });
 
-  it("updates conversation and surface cells through one shared table rule", async () => {
+  // The first styles jsdom works out in a file are its slowest, and slower
+  // still while other work shares the machine.
+  it("updates conversation and surface cells through one shared table rule", { timeout: 15_000 }, async () => {
     const source = "| Name | Shift |\n| --- | --- |\n| Priya | Morning |";
     const conversations = createConversationStore();
     vi.spyOn(conversationApi, "getConversation").mockResolvedValue({
@@ -436,15 +440,10 @@ describe("SurfacesPane module controls", () => {
       props: { store: fakeStore(surface([module("m-1", source, 0)])), sessionId: SESSION_ID },
     });
     flushSync();
-    const componentStyles = [
-      [messageDisplaySource, ".message-display", "MessageDisplay.svelte"],
-      [surfacesPaneSource, ".module-content", "SurfacesPane.svelte"],
-    ].map(([source, root, filename]) => {
-      const scope = [...document.querySelector(root)!.classList].find((name) => name.startsWith("svelte-")) ?? "svelte-unstyled";
-      const { css } = compile(source, { filename, css: "external", cssHash: () => scope });
-      return css!.code;
-    });
-    const shared = tableStyles(componentStyles.join("\n"));
+    const shared = tableStyles([
+      messageDisplayStyles(document.querySelector(".message-display")!),
+      surfacesPaneStyles(document.querySelector(".module-content")!),
+    ].join("\n"));
     onTestFinished(() => shared.remove());
     const conversationCells = document.querySelectorAll(".message-display table :is(th, td)");
     const surfaceCells = document.querySelectorAll('section[aria-label="Surface"] table :is(th, td)');
@@ -484,10 +483,7 @@ describe("SurfacesPane module controls", () => {
 
     // Apply the shared rules and the pane's scoped stylesheet, as the
     // application does. Vitest does not apply either of them by default.
-    const scope = Array.from(content!.classList).find((name) => name.startsWith("svelte-")) ??
-      "svelte-unstyled";
-    const { css } = compile(surfacesPaneSource, { filename: "SurfacesPane.svelte", css: "external", cssHash: () => scope });
-    const style = tableStyles(css?.code ?? "");
+    const style = tableStyles(surfacesPaneStyles(content!));
     try {
       for (const cell of table!.querySelectorAll("th, td")) {
         const computed = getComputedStyle(cell);
