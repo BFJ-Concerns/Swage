@@ -232,10 +232,10 @@ async fn no_answer_gives_an_agent_a_generated_value_and_its_records_are_masked()
     assert!(state.storage.registered_secret_values().mask(&mut value));
 }
 
-/// One stored secret that cannot be read stops the read of every value that
-/// follows a change, and the change's own value is masked all the same.
+/// One stored secret that cannot be read is named in the listing, and every
+/// other value is masked, one stored before this run began included.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_value_is_masked_though_another_secret_cannot_be_read() {
+async fn every_other_value_is_masked_though_one_secret_cannot_be_read() {
     let _key = crate::secret::tests::with_secret_env().await;
     let (state, session_id) = sqlite_state_with_session().await;
     let tool = resource_tool("secret");
@@ -257,12 +257,26 @@ async fn a_new_value_is_masked_though_another_secret_cannot_be_read() {
         })
         .await
         .unwrap();
-    assert!(state.secret_manager.known_values().await.is_err());
-
-    let stored = tool
-        .execute(creation(MANAGED_BACKEND, AGENT_OWNER), &context)
+    tool.execute(creation(MANAGED_BACKEND, AGENT_OWNER), &context)
         .await
         .unwrap();
+    // A gateway starts with nothing masked until it has read the values.
+    state.storage.registered_secret_values().replace(vec![]);
+    assert_eq!(
+        state.secret_manager.known_values().await.unwrap(),
+        ["a-value-the-agent-gives"]
+    );
+    let listed = tool
+        .execute(json!({"operation": "list_secrets"}), &context)
+        .await
+        .unwrap();
+    assert_eq!(listed["problems"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["problems"][0]["name"], "unreadable");
+    assert_eq!(listed["problems"][0]["kind"], "unreadable");
+
+    let mut another = creation(MANAGED_BACKEND, AGENT_OWNER);
+    another["body"]["name"] = json!("another-token");
+    let stored = tool.execute(another, &context).await.unwrap();
     tool.execute(
         json!({"operation": "rotate_secret", "path": {"id": stored["id"]}, "body": {"value": "a-rotated-value"}}),
         &context,

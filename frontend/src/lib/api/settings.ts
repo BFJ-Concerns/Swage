@@ -14,6 +14,8 @@ import type { StartProviderSignInResponse } from "../protocol/StartProviderSignI
 import type { SaveProviderSettings } from "../protocol/SaveProviderSettings";
 import type { SaveSecuritySettingsRequest } from "../protocol/SaveSecuritySettingsRequest";
 import type { SecuritySettingsResponse } from "../protocol/SecuritySettingsResponse";
+import type { ProviderWrapperChoice } from "../protocol/ProviderWrapperChoice";
+import type { ProviderWrapperSettings } from "../protocol/ProviderWrapperSettings";
 import * as generated from "../protocol/client";
 import { savedInstallSecurity, securityRequestOrder, topicSecuritySaves } from "../stores/install-security";
 
@@ -59,6 +61,21 @@ export async function fetchRestartStatus(): Promise<RestartStatusResponse> {
 
 export async function restartGateway(): Promise<RestartStatusResponse> {
   return generated.restartGateway();
+}
+
+// The wrappers saved to stand around every provider call, which the gateway
+// takes up when it starts, and those the installed plugins offer.
+export async function fetchProviderWrappers(): Promise<ProviderWrapperSettings> {
+  return generated.getProviderWrappers();
+}
+
+// Saves `wrappers` in place of `replaces`, the list as it was read here, and
+// is refused where another has been saved since.
+export async function saveProviderWrappers(
+  wrappers: ProviderWrapperChoice[],
+  replaces: ProviderWrapperChoice[],
+): Promise<ProviderWrapperSettings> {
+  return generated.saveProviderWrappers({ wrappers, replaces });
 }
 
 // Security checks per scope (C69): what sessions in the install or in one

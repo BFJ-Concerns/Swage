@@ -9,6 +9,7 @@ use swage_tool::context::ToolContext;
 use crate::error::ApiError;
 use crate::tool::Tool;
 use crate::workflow::{RunEventSource, post_external_run_event};
+use swage_tool::tool::AboutOtherTools;
 
 #[cfg(test)]
 use crate::tool_executor::GatewayToolContext;
@@ -46,6 +47,13 @@ impl Tool for RunEventPostTool {
          event is recorded as posted by this agent, session and turn, whatever its payload \
          says. It is untrusted data for the workflow to inspect; it is never injected as \
          instructions and never starts a lead turn."
+    }
+
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        &[AboutOtherTools {
+            tools: &["workflow_question"],
+            text: "; `workflow_question` answers one in the person's place, when they ask",
+        }]
     }
 
     fn parameters(&self) -> Value {

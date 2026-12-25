@@ -16,9 +16,7 @@
 //! read is kept in memory, so that it goes on being blanked from what Swage
 //! records.
 
-use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use swage_core::GatewayError;
@@ -30,28 +28,6 @@ use uuid::Uuid;
 /// How long a store's command may take. It is long enough for a person to
 /// unlock the store when it asks.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
-
-/// The value each command-backed secret last gave this process. It is shared
-/// by every secret manager, which each keep nothing of their own.
-static LAST_READ: LazyLock<Mutex<HashMap<Uuid, String>>> = LazyLock::new(Mutex::default);
-
-fn last_read() -> std::sync::MutexGuard<'static, HashMap<Uuid, String>> {
-    LAST_READ.lock().unwrap_or_else(|error| error.into_inner())
-}
-
-/// The value the secret last gave, where it has been read since the gateway
-/// started.
-pub(super) fn last_value(id: Uuid) -> Option<String> {
-    last_read().get(&id).cloned()
-}
-
-pub(super) fn keep_last_value(id: Uuid, value: &str) {
-    last_read().insert(id, value.to_owned());
-}
-
-pub(super) fn forget_last_value(id: Uuid) {
-    last_read().remove(&id);
-}
 
 /// Whether `[logins]` names a store of the person's own.
 pub(super) fn is_set(store: &LoginsConfig) -> bool {
@@ -81,9 +57,7 @@ pub(super) async fn read(record: &SecretRecord) -> Result<String, GatewayError> 
             ))
         })?;
     let value = run(command, record.id, &record.name, None, "read").await?;
-    let value = value.trim_end_matches(['\r', '\n']).to_owned();
-    keep_last_value(record.id, &value);
-    Ok(value)
+    Ok(value.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 /// Save a login's value in the store, replacing the one it has.
@@ -94,14 +68,12 @@ pub(super) async fn save(
     value: &str,
 ) -> Result<(), GatewayError> {
     run(&store.save_command, id, name, Some(value), "save").await?;
-    keep_last_value(id, value);
     Ok(())
 }
 
 /// Remove a login from the store.
 pub(super) async fn remove(store: &LoginsConfig, id: Uuid, name: &str) -> Result<(), GatewayError> {
     run(&store.remove_command, id, name, None, "remove").await?;
-    forget_last_value(id);
     Ok(())
 }
 

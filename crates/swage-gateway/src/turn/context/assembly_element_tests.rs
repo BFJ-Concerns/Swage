@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
+use swage_context::history::HistoryElement;
 use swage_context::tokeniser::TiktokenTokeniser;
-use swage_core::Role;
+use swage_core::{ChatMessage, Role};
 use swage_storage::fixtures::new_session;
 use swage_storage::store::{SessionStore, TopicStore};
 
@@ -141,23 +142,26 @@ fn test_environment() -> swage_context::orientation::SessionEnvironment {
     }
 }
 
+/// The elements as an assembly takes them.
+fn boxed(elements: Vec<Arc<dyn ContextElement>>) -> Vec<Box<dyn ContextElement>> {
+    elements
+        .into_iter()
+        .map(|element| Box::new(element) as Box<dyn ContextElement>)
+        .collect()
+}
+
 /// The build_assembly_elements helper constructs the correct elements for
 /// the turn's context assembly. This function is tested directly to verify
 /// the wiring before it's used in process_turn.
 #[test]
-fn named_assembly_elements_include_prompts_skills_memory_and_history() {
+fn named_assembly_elements_include_prompts_skills_and_memory() {
     let instructions = "Be helpful.";
-    let history = vec![
-        ChatMessage::new(Role::User, "Hi"),
-        ChatMessage::new(Role::Assistant, "Hello!"),
-    ];
 
     let elements = build_assembly_elements(
         instructions,
         &[],
         vec![],
         vec![],
-        history,
         Some(MemoryIndexElement::new(
             None,
             Vec::new(),
@@ -174,8 +178,8 @@ fn named_assembly_elements_include_prompts_skills_memory_and_history() {
         None,
     );
 
-    // Baseline, working norms, prompts, skills, memory, and history.
-    assert_eq!(elements.len(), 6);
+    // Baseline, working norms, prompts, skills, and memory.
+    assert_eq!(elements.len(), 5);
     let names: Vec<&str> = elements.iter().map(|e| e.name()).collect();
     assert!(
         names.contains(&"orientation"),
@@ -186,12 +190,11 @@ fn named_assembly_elements_include_prompts_skills_memory_and_history() {
     assert!(names.contains(&"prompts"), "should include prompts element");
     assert!(names.contains(&"skills"), "should include skills element");
     assert!(names.contains(&"memory"), "should include memory element");
-    assert!(names.contains(&"history"), "should include history element");
 }
 
 /// When instructions are empty, build_assembly_elements still includes the
-/// prompts element (which will produce no system message), the skills element,
-/// and history. A session that does not carry memory — a workflow worker —
+/// prompts element (which will produce no system message) and the skills
+/// element. A session that does not carry memory — a workflow worker —
 /// gets no memory element.
 #[test]
 fn elements_built_without_memory_omit_the_memory_element() {
@@ -200,7 +203,6 @@ fn elements_built_without_memory_omit_the_memory_element() {
         &[],
         vec![],
         vec![],
-        vec![ChatMessage::new(Role::User, "Hello")],
         None,
         None,
         test_environment(),
@@ -213,7 +215,7 @@ fn elements_built_without_memory_omit_the_memory_element() {
         None,
     );
 
-    assert_eq!(elements.len(), 5);
+    assert_eq!(elements.len(), 4);
     // PromptsElement with empty rules produces no messages; the orientation
     // baseline is what keeps an unconfigured session's context non-empty.
     let orientation = elements.iter().find(|e| e.name() == "orientation").unwrap();
@@ -259,10 +261,9 @@ fn named_assembly_composes_the_memory_element_like_any_other() {
         Vec::new(),
         swage_context::memory::MemoryReach::EntriesByReference,
     );
-    let elements = build_assembly_elements(
+    let elements = boxed(build_assembly_elements(
         "Be helpful.",
         &[],
-        vec![],
         vec![],
         vec![],
         Some(memory),
@@ -275,7 +276,7 @@ fn named_assembly_composes_the_memory_element_like_any_other() {
         swage_context::working_norms::WorkingNormsScaffold::Native,
         &[],
         None,
-    );
+    ));
 
     let dir = tempfile::tempdir().unwrap();
     let assembly_path = dir.path().join("memory-aware.js");
@@ -338,7 +339,6 @@ fn build_assembly_elements_memory_element_contains_provided_content() {
     let elements = build_assembly_elements(
         "Be helpful.",
         &[],
-        vec![],
         vec![],
         vec![],
         Some(MemoryIndexElement::new(
@@ -450,7 +450,6 @@ fn instruction_provenance_counts_configured_files_at_their_own_levels() {
             &config.instruction_sources,
             vec![],
             vec![],
-            vec![],
             None,
             None,
             test_environment(),
@@ -463,7 +462,7 @@ fn instruction_provenance_counts_configured_files_at_their_own_levels() {
             None,
         );
         let output = swage_context::assembly::assemble(
-            &elements,
+            &boxed(elements),
             &config.runtime.context,
             &swage_context::tokeniser::TiktokenTokeniser::new("gpt-test-model"),
         );
@@ -504,7 +503,6 @@ fn assembly_elements_layer_operator_guidance_after_instructions() {
         "BASELINE INSTRUCTIONS",
         &[],
         guidance,
-        vec![],
         vec![],
         None,
         None,
@@ -783,7 +781,6 @@ mod reference_materials {
             &[],
             vec![],
             vec![],
-            vec![],
             Some(MemoryIndexElement::new(
                 None,
                 Vec::new(),
@@ -808,7 +805,6 @@ mod reference_materials {
         let without = build_assembly_elements(
             "Be helpful.",
             &[],
-            vec![],
             vec![],
             vec![],
             None,

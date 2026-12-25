@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use swage_config::skill::SkillDefinition;
-use swage_context::skills::ActiveSkill;
+use swage_context::skills::{ActiveSkill, CarriedBy};
+use swage_core::ChatMessage;
 
 use crate::state::AppState;
 
@@ -17,6 +18,9 @@ type Snapshots = BTreeMap<(PathBuf, String), tempfile::TempDir>;
 pub(crate) struct TurnSkillFiles {
     pub(super) active: Arc<RwLock<BTreeMap<String, PathBuf>>>,
     pub(super) snapshots: Arc<RwLock<Snapshots>>,
+    /// The skills whose instructions the model has before it, as it was
+    /// given them, and where they are.
+    carried: Arc<RwLock<BTreeMap<String, (serde_json::Value, CarriedBy)>>>,
 }
 
 impl TurnSkillFiles {
@@ -34,6 +38,46 @@ impl TurnSkillFiles {
         }
         *dirs = next;
         true
+    }
+
+    /// Note which of the `active` skills `messages`, the turn's first
+    /// request, carry whole.
+    pub(crate) fn set_carried(&self, active: &[ActiveSkill], messages: &[ChatMessage]) {
+        *self.carried.write().expect("carried skills lock poisoned") = active
+            .iter()
+            .filter_map(|skill| {
+                let place = skill.carried_by(messages)?;
+                Some((skill.name.clone(), (skill.activation_result(), place)))
+            })
+            .collect();
+    }
+
+    /// Note that a call has just answered with `skill`'s instructions.
+    /// Returns where the model already had them, as they now stand, in which
+    /// case the call has no need to repeat them.
+    pub(crate) fn carry(&self, skill: &ActiveSkill) -> Option<CarriedBy> {
+        let result = skill.activation_result();
+        let mut carried = self.carried.write().expect("carried skills lock poisoned");
+        if let Some((held, place)) = carried.get(&skill.name)
+            && *held == result
+        {
+            return Some(*place);
+        }
+        carried.insert(skill.name.clone(), (result, CarriedBy::Conversation));
+        None
+    }
+
+    /// The conversation was cut or summarised to `messages`, which may no
+    /// longer hold the instructions that stood in it.
+    pub(crate) fn conversation_compacted(&self, messages: &[ChatMessage]) {
+        self.carried
+            .write()
+            .expect("carried skills lock poisoned")
+            .retain(|_, (result, place)| {
+                let now = swage_context::skills::carried_by(result, messages);
+                *place = now.unwrap_or(*place);
+                now.is_some()
+            });
     }
 
     pub(crate) fn activate(&self, state: &AppState, skill: &SkillDefinition) {

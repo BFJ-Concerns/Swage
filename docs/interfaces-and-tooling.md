@@ -1,5 +1,5 @@
 ---
-description: Provider setup and credentials, protocol selection, network access, Settings, turn inspection, conversations, surfaces, devices, gateway lifecycle, API reference, voice and tools
+description: Provider setup and credentials, protocol selection, network access, Settings, turn inspection, conversations, surfaces, devices, schedules, Telegram, gateway lifecycle, recovery exports, API reference, voice, tools and plugins
 ---
 
 # Interfaces and tooling
@@ -8,18 +8,22 @@ Use this reference to configure gateway access and providers, operate
 sessions, workspaces and devices, or look up the API and plugin interfaces.
 
 - **Setting up:** [network binding and pairing](#network-binding),
-  [providers and models](#provider-setup), [keys and other
+  [providers and models](#provider-setup), [Codex, Antigravity and Claude
+  subscription](#providers-that-run-an-installed-program), [keys and other
   credentials](#provider-credentials), [voice](#voice-capabilities).
 - **Working in the web UI:** [sessions](#recent-sessions),
   [branches](#conversation-branching), [commands and
   skills](#commands-and-skills), [images](#image-attachments), [reference
-  material](#reference-material), [surfaces](#surfaces), [the memory
+  material](#reference-material), [surfaces](#surfaces), [a workspace whose
+  folder has moved](#workspace-relinking), [the memory
   tab](#settings-memory-view).
+- **Working while you are away:** [schedules](#schedules),
+  [Telegram](#telegram), [delivery targets](#delivery-targets).
 - **Seeing what happened:** [the record](#the-record), [a turn's
   context](#turn-context-inspector), [how turns
   end](#turn-completion-states).
 - **Running a gateway:** [lifecycle](#gateway-lifecycle),
-  [devices](#devices), [delivery targets](#delivery-targets), [outbound
+  [devices](#devices), [recovery exports](#recovery-exports), [outbound
   connections](#outbound-connections).
 - **Building on Swage:** [running a prompt from the command
   line](#run-a-prompt-from-the-command-line), [the
@@ -229,21 +233,7 @@ Two kinds of connection keep their own TLS and are not covered:
   browser tools drive, and any other command an agent runs or plugin
   process Swage starts. Each uses the TLS it was built with.
 
-To see which key exchange and certificate the gateway's HTTPS connections
-use against servers of each kind, `just secured-connection-peers` starts
-four local servers with OpenSSL — one offering only post-quantum
-cryptography, one offering post-quantum and classical together, one
-offering classical with P-384, one classical with neither P-384 nor
-P-521 — and has a gateway on a fresh data root read a model listing from
-each, printing what each server recorded of the handshake. It runs the
-`swage` binary already built, so run `just build-dev` first. It drives model
-listings only, not a secure WebSocket link. It fails unless every server
-the machine's OpenSSL can provide served its whole listing and, for the
-first three, recorded one handshake with the exchange and certificate that
-server is there to show; a server the OpenSSL cannot provide is named and
-skipped.
-
-`just data-root-algorithms <data root>` names the algorithm of each hash
+From a source checkout, `just data-root-algorithms <data root>` names the algorithm of each hash
 and key Swage keeps in a data root that protects something, and fails on
 one other than SHA-384 or SHA-512 for a hash. A key or certificate of your
 own under the data root's `secrets` directory keeps the algorithm you chose:
@@ -338,8 +328,46 @@ filters for session, entity and event kind. Recorded tool calls
 (`completion`) show the model, stop reason, token usage and returned content,
 including responses that hit the output limit. Both name the session they
 ran in. An entry with returned content shows it under **What it returned**.
-**Setting changes**, **Variants chosen** and **Turn context** are the
-record's other views.
+**Model calls**, **Setting changes**, **Variants chosen** and **Turn
+context** are the record's other views.
+
+**Model calls** lists every call to a model that a session caused: its own
+and those of the agents it delegated to, the workflow runs it started and
+the memory passes that read it. **Model calls** in a session's actions menu
+opens the list for that session. Each call shows whose work it was, what it
+was for (an agent's turn, a summary of earlier conversation, the judge
+answering for a request, a schedule's or a workflow run's check, and so on),
+its model, its tokens, what the provider's prompt cache served and wrote,
+its cost and how it ended; **Everything sent** opens the call's whole
+record. With the session field left empty the list is of the calls that
+belong to no session. A call recorded before purposes were says **Not
+recorded**.
+
+A turn that runs in a program installed on Swage's computer (Codex,
+Antigravity, or Claude Code on a Claude subscription) is the one kind whose
+model calls the list cannot hold: the program sends its own requests to its
+model, and Swage never sees them. Where such a turn is among what a list
+covers, the page says so above the calls: how many turns ran in which
+program, and what the program reported of the calls it made in them (how
+many, the tokens they read, and what its prompt cache served and wrote). The
+tokens the model wrote are counted by the turn, and are given for the turns
+that hold a count of them for every call. Those figures are the program's
+own account and are not in the list's totals. Each such turn is also in the
+record under **Events**, as the event `installed_program_turn`.
+
+A call's cost is the provider's own figure where it gave one,
+and otherwise its tokens at the prices set for its model under
+`[pricing.models.<model id>]` in `config.toml`: `input_price_per_mtok` and
+`output_price_per_mtok`, and for input the cache served or stored,
+`cache_read_price_per_mtok`, `cache_write_price_per_mtok` and
+`cache_write_long_price_per_mtok`, each in microcents for a million tokens.
+Where the price for writes kept longer is left out, they are charged at
+`cache_write_price_per_mtok`. Any other cache price left out prices that input
+as any other. A turn that ran in an installed program is costed the same way,
+from the tokens and cache use the program reported for each call it made in the
+turn. Codex and
+Antigravity do not say how long a write to the cache is kept, so the price
+for the longer lifetime applies to none of theirs.
 
 Each entry under **Setting changes** names the settings that changed, in the
 words Settings uses for them, with their prior and new values. A setting of
@@ -359,9 +387,11 @@ keep their metadata whole, so an image in a tool result is stored there in
 full. An event is also kept whole when taking a payload out would leave its
 remaining text spelling a registered secret. Swage masks registered secrets
 in the metadata before storing it and restores the URLs when it serves the
-audit record. Deleting a conversation removes its audit events and any payloads
-those events held exclusively. Archived conversations retain their audit
-records.
+audit record. Deleting a conversation removes the audit events filed under it
+and any payloads those events held exclusively. What is filed under no
+conversation stays, the record of the deletion among it (see [What is
+recorded](agents-and-permissions.md#what-is-recorded)). Archived conversations
+retain their audit records.
 
 ### Prompt cache
 
@@ -417,12 +447,21 @@ running.
 
 The panel opens with a summary line — the assembly's name, the request's
 total tokens and how long assembly took — and a table of elements, each with
-its source, an estimated token count and, where recorded, its full text.
+its source, an estimated token count and, where recorded, its full text. The
+last row is what the tools' definitions add to each request; open it for each
+tool's own size.
 **Tool settings** is always shown: whether the turn's commands ran
 sandboxed, off by configuration or without the sandbox and why, and, where
-recorded, the turn's tool permissions and workspace root. Around them, these
-sections appear when there is something to show:
+recorded, the tools the model was sent, the turn's tool permissions and its
+workspace root. Tools the agent's definition names that the turn did not give
+it are listed there too, each with why (see [Tools a definition names but does
+not get](agents-and-permissions.md#tools-a-definition-names-but-does-not-get)).
+Around them, these sections appear when there is something to show:
 
+- **Opening** — whether the turn sent what an earlier turn did ahead of the
+  conversation, or why it was sent afresh, and what the turn told the model
+  had changed: see [What a conversation opens
+  with](agents-and-permissions.md#what-a-conversation-opens-with).
 - **Effective request** — the selected model and provider, the attempt that
   served the turn and its endpoint, the effort requested and the level and
   control sent (with any note on a clamp), and the configured and remaining
@@ -431,7 +470,7 @@ sections appear when there is something to show:
   and how it differed from what was asked.
 - **Provider attempts** — each attempt, with its error, endpoint and request.
 - **Turn graph** — the revision, the context programme and succession
-  fillers and fallbacks, and hooks that were available or skipped at setup.
+  implementations and fallbacks, and hooks that were available or skipped at setup.
 - **Compaction** — each compacted element, the strategy used, the token
   count before and after, how long the pass took where it was recorded, and
   each model call compaction made: its stage, model, token usage, how long
@@ -465,7 +504,8 @@ stays beside the open session. Narrow it to one topic with the **All
 topics** filter, or choose **Show archived** to find sessions hidden after
 inactivity. Select an entry to reopen it with its surfaces. Automated
 sessions are folded under their source until you open the group, or while
-one of them is running or waiting on you.
+one of them is running or waiting on you. A session whose latest turn ended
+early says so: **Stopped**, **Interrupted** or **Last response failed**.
 
 Sessions nobody has spoken in for seven days leave the recent list. The
 delay is set under **Settings → Tools → Session archiving**. A session with
@@ -495,7 +535,8 @@ recorded message has a branch action, a thread switcher shows when branches
 exist, and the composer sends on whichever thread is active. A branch can be
 abandoned — a terminal state that keeps its history and lineage but takes no
 further turns. Both branching and abandoning are recorded in the session's
-audit trail.
+audit trail, and a branch that an agent or another browser makes or abandons
+shows in a conversation already open.
 
 Two actions branch and send in one step, while no reply is streaming:
 
@@ -518,6 +559,47 @@ abandoned branch is marked as such. Where the message a branch was taken
 from no longer exists, or has no text, the entry shows the branch's number
 and creation time alone. Hover over the switcher to read the
 active thread's whole label where it is cut short.
+
+## A message until it is sent
+
+What you type in the message box is yours until you send it or clear it.
+Each session keeps its own draft, the text and any pictures attached to it,
+and so does the new session that has not started. The draft is still there
+when you look at another session or at Settings and come back, when the
+page is reloaded, and when the browser or the gateway is restarted. It is
+kept in the browser you typed it in and nowhere else: another browser or
+device does not show it, and neither does the gateway's record.
+
+Where a branch is abandoned while you are writing on it, by an agent or
+from another tab, the message box stays with what you wrote in it. Sending
+is off there, since the branch takes no more messages, and the draft goes
+with you to the main thread or another branch of the same session.
+
+A browser keeps drafts for one install and one pairing. Pairing a browser
+again, or opening another install at the same address, removes what it
+kept before showing anything. A private window keeps a draft for as long
+as it stays open. The boxes that take a secret, such as a provider's API
+key, are never kept.
+
+A message you have sent is kept the same way until Swage has answered for
+it:
+
+- **not sent yet** beside a message means it is waiting for the page's
+  connection to the gateway. It goes as soon as it can. **Stop** takes a
+  first message back, and a message that cannot go within twenty seconds
+  comes back by itself.
+- A message that comes back returns to the message box with the reason
+  beneath it. Where you have typed something else since, it is shown by
+  the box with **Add to draft**.
+- **not sent** beside a message means it was written to a connection that
+  was lost, and Swage has no record of it. **Send again** sends it, and
+  **Clear** removes it.
+- Where this happens in a session you have since left, a notice says that
+  a message there did not go, and **Open the session** takes you to it.
+
+After a reload, a message that had not gone is back in the message box
+with the reason, and is not sent for you. One that may have gone is looked
+for in the session's record, which says whether it arrived.
 
 ## Commands and skills
 
@@ -560,13 +642,14 @@ Open the folded line above a reply to see which skills the turn started
 with. A skill the agent loaded during the reply appears among its tool calls.
 Open the call to read the instructions it returned.
 
-**Settings → Skills** lists every skill with what it is for, and switches
-each one on or off for every topic. A skill switched off is offered to no
-agent, has no slash command, and its workflows do not start. Swage ships
-`assembly`, `commission`, `maestro` and `shakedown`, which run the phases of
-one way of commissioning and building software, switched off; switch one on
-there, or ask an agent granted `skill` to. An install that had them before
-keeps them on.
+**Settings → Skills** lists every skill with what it is for, those only one
+agent has included, and switches each one on or off for every topic. A skill
+switched off is offered to no agent, has no slash command, and its workflows
+do not start. Swage ships five switched off: `assembly`, `commission`,
+`maestro` and `shakedown`, which run the phases of one way of commissioning
+and building software, and `project-docs`, which writes and checks a
+repository's documentation. Switch one on there, or ask an agent granted
+`skill` to. An install that had them before keeps them on.
 
 ## Image attachments
 
@@ -626,7 +709,8 @@ attachments: choose those with **Attach files** instead. It rejects the whole
 folder if more than 500 files remain, before checking their size or content.
 For an accepted folder it skips empty files, files over 1 MiB and decoded
 files containing a NUL character. The list under the message field shows the
-session's active material, and **Remove** archives one.
+session's active material, kept current when an agent or another browser
+attaches or removes some, and **Remove** archives one.
 
 Each turn's context carries the active material of its session and, inside a
 topic, of that topic: one entry per material with its title, type, size and
@@ -656,7 +740,9 @@ matches your endpoint:
 | Anthropic | `anthropic` | Anthropic Messages |
 | Google | `google` | Google's generative language API |
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
-| Codex | `codex` | The Codex program installed on the computer Swage runs on, signed in to a ChatGPT account. It takes no address and no key: [Provider credentials](#provider-credentials) says what it does |
+| Codex | `codex` | The Codex program installed on the computer Swage runs on, signed in to a ChatGPT account |
+| Antigravity | `antigravity` | Google's Antigravity CLI (`agy`) installed on the computer Swage runs on, signed in to a Google account |
+| Claude subscription | `claude-subscription` | The Claude Code program installed on the computer Swage runs on, signed in to a Claude subscription |
 | Plugin adapter | `plugin` | An endpoint an installed plugin translates for; offered once a plugin declares an adapter (see [Model provider adapters](#model-provider-adapters)) |
 
 For **OpenAI compatible**, enter **Provider name** and **Base URL** in the
@@ -671,11 +757,16 @@ including any prefix such as `/v1`; Swage appends `/responses` or
 come before the `/v1/messages` and `/v1beta/models/...` paths their adapters
 append; do not copy an OpenAI `/v1` suffix into those routes.
 
-Then give the provider its key and choose a model. A Codex provider has a
-sign-in in place of the first step.
+Codex, Antigravity and Claude subscription run each turn in the installed
+program and take no address and no key. You sign in to Codex on its row in
+Settings → Providers, and to the other two in a terminal. [Providers that run an
+installed program](#providers-that-run-an-installed-program) says how, and what
+each program may do.
+
+For any other kind, give the provider its key. Then choose a model.
 
 1. Paste your key into **API key** and wait for the saved notice and the stored
-   credential indicator.
+   credential indicator. For an installed program, sign in instead.
 2. Let the provider's model listing load. Swage offers every chat model the
    listing names, so you need not add them one by one. **Read listing** reads
    it again now. For a model the listing does not name, enter its upstream ID
@@ -1100,8 +1191,9 @@ a topic's or an agent's own file can name another. These run on it:
 - a task that the delegating agent marks light in its `delegate` call;
 - a workflow's [wake gate](workflow-engine.md#wake-gate-evaluation) that
   names no model;
-- a workflow's model role marked `lightWork`, where the run names no model for
-  it (see [Choosing worker models](workflow-engine.md#choosing-worker-models)).
+- a workflow's model role marked `lightWork`, where neither the run nor the
+  role's `defaultModel` names a model for it (see [Choosing worker
+  models](workflow-engine.md#choosing-worker-models)).
 
 A model named for the work itself wins over the mark: by the task, by the
 agent's definition or its own `config.toml`, or by the workflow's call. With
@@ -1117,6 +1209,9 @@ again:
 
 - when Settings opens a saved provider's models, and on **Read listing**;
 - when an agent asks for a provider's models with the `settings` tool;
+- when a script calls `POST /api/settings/providers/{id}/models/refresh`, which
+  answers with the models, or with 502 and the reason where the provider
+  could not be read;
 - when the gateway starts, in the background, and every hour after that,
   for every provider but those that run their turns in an
   installed program (Codex, Antigravity and Claude subscription).
@@ -1216,6 +1311,168 @@ control the record gives (a switched-off model with a switch field is sent
 only the switch, for instance), and a level the model names no field for
 goes in `reasoning_effort`.
 
+## Providers that run an installed program
+
+[Codex](#codex), and [Antigravity and Claude
+subscription](#antigravity-and-claude-subscription), take no address and no key.
+Each turn runs in a program installed on Swage's computer, on the account signed
+in to that program. This section says how to sign in, what each program may do
+and what it cannot serve.
+
+### Codex
+
+A Codex provider (`protocol = "codex"`) runs the Codex program installed on
+the computer Swage runs on, on a ChatGPT sign-in, so it takes no address and
+no key. Add it in Settings → Providers, sign in there, then add a model.
+Codex runs the model and its own commands and file edits; Swage supplies the
+conversation and the session's tools. The session's permissions cover both:
+
+- Codex works inside its own sandbox, which reaches what the session's own
+  commands may reach: it writes in the workspace, but not in a folder you
+  attached for reading only, and does not see the private files Swage hides
+  from commands. It sees less than they do in one way: a file or folder they
+  may only read inside a hidden place, such as `~/.ssh/config` or the files of
+  the skills Swage ships, is hidden from Codex's own commands. It can read one
+  with the session's `shell` tool, which it is offered beside its own. Its
+  commands have no network and are not given Swage's own
+  environment variables. When it asks to run a command outside that sandbox,
+  an approval card is raised and the turn goes on by your answer. No card is
+  raised where the session asks nothing, because its preset is unrestricted
+  or its questions are skipped. Nor is one raised where its sandbox is turned
+  off, unless `shell` is on its `require_approval` list.
+- Codex's commands need the `shell` tool, its edits to existing files
+  `file_edit`, and its creating, deleting or moving a file `file_write`. Each
+  is granted for itself. Without `shell`, Codex has no commands. With `shell`
+  but not both of the others, a file change is made only where its own tool is
+  granted, and the sandbox is read-only unless each command is checked with
+  you first (see the next point), so a command that has to write asks to leave
+  it. Codex makes a change to several files whole or not at all, so one that
+  edits a file and also creates, deletes or moves one needs both tools, and
+  may raise a card for each.
+- With `shell`, `file_write` or `file_edit` on the session's
+  `require_approval` list, every command and file change Codex wants to make
+  is checked against the list first, and one that needs a review raises a
+  card. While any of the three is listed, each command raises one too,
+  because Codex may run a command it was allowed outside its sandbox. A
+  session that asks nothing raises no card for any of these.
+- An answer you chose to have remembered covers later requests, and Codex's
+  requests are put to you one at a time.
+- A plugin or hook that checks the session's tool calls also checks what
+  Codex asks to do, and one that would change a request declines it. It does
+  not see the commands and edits Codex makes inside its sandbox without
+  asking.
+- A file change that reaches outside the workspace, or into a folder attached
+  for reading only, is declined without asking, and so is a request for
+  network access or a wider sandbox.
+- A single file you allowed to be written, rather than its folder, can only be
+  read by Codex's commands, or is hidden from them where it lies inside a
+  hidden place. Codex asks before it changes one.
+- Under the read-only preset, Codex runs no commands and changes no files.
+- A turn with nobody to ask, such as a scheduled one, runs commands and edits
+  inside Codex's sandbox as its grants allow. A request to run a command
+  outside that sandbox is declined unless the session's preset is
+  unrestricted, its questions are skipped, or its sandbox is turned off.
+- Codex's own web search, and the apps and plugins of its account, are
+  switched off. It searches with the session's `web_search` where that is
+  granted.
+- In a session on a paired remote device, Codex runs no commands and changes
+  no files itself, because it could only do so on the computer Swage runs on.
+  The session's tools work on the device as usual.
+
+When a turn ends or you stop it, the commands and agents Codex still has
+running for it are stopped too. If you take away access that Codex's commands
+could use while it is working, its turn is stopped, and the next one works
+within the access that is left. Access you add reaches Codex's sandbox at its
+next turn; a file change it asks to make is checked against the grants as they
+stand at that moment. If Swage says the installed Codex did not take the
+session's permissions, update Codex.
+
+Swage runs one Codex, on one sign-in. A second Codex provider that names
+another program or sign-in folder in the configuration file is refused.
+
+A Codex model serves conversations only. Work that asks a model for one
+completion, and an agent a conversation delegates to, is refused on it, so
+give those a model on another provider.
+
+Codex keeps a conversation of its own while Swage runs. After Swage restarts,
+or when the session's tools or settings change, the conversation goes on in a
+new one, which is given the conversation's messages but not the output of
+commands Codex ran earlier.
+
+Codex models can also be reached with an API key through another provider:
+use `openai-responses` for a GPT/Codex-family model served over Responses, or
+`openai` for an endpoint that serves it over Chat Completions. Add the
+upstream model ID to that provider and choose **Make default** on its row. A
+Codex sign-in supplies no credential for these routes.
+
+### Antigravity and Claude subscription
+
+These two run each turn in a program installed on the computer Swage runs on,
+on the subscription of whoever is signed in to it:
+
+| Kind | Protocol | Program | Sign in with |
+|---|---|---|---|
+| Antigravity | `antigravity` | `agy` | `agy login` |
+| Claude subscription | `claude-subscription` | Claude Code (`claude`) | `claude auth login` |
+
+Neither takes an address or a key. Install the program, sign in to it in a
+terminal on that computer, as the user Swage runs as, then add the provider in
+Settings → Providers. Its row says whether the program is signed in, and
+**Check now** asks again; once it is, the program's own list of models appears
+beside the row. Swage asks the program where the sign-in stands and which
+models it offers, and never reads, keeps or passes on the sign-in itself. To
+sign out, use the program. A program that is not on Swage's path can be named
+by its full path in the provider's command.
+
+Both programs can also work on an API key, a cloud account or a gateway, and
+bill you there. Swage therefore asks the program what it is signed in with
+before each turn, and runs the turn only on a Claude subscription, or for
+Antigravity on a Google sign-in. Otherwise the turn fails, saying what the
+program would have used, and the provider's row says **Not on a
+subscription**. Variables you list in `sandbox.environment_passthrough` are
+not given to either program, nor to the commands Antigravity runs itself, so a
+key listed there for your agents' commands is never used for a turn. Swage
+does not check what a Google sign-in is billed to: if you chose to pay by use
+through a Google Cloud project when you signed in to Antigravity, its turns
+are billed to that project.
+
+Swage starts the program for each turn, hands it the conversation and serves
+it the session's tools while the turn runs. The program's own agent does the
+work from there and its reply becomes the turn's reply. The next turn goes on
+in the conversation the program keeps, as long as the program finished the
+turn before it and the provider, its command and the session's folders are the
+same. Otherwise the program is handed the whole conversation afresh, as it is
+at every turn of a session on a paired remote device. Text only: an image
+attached to a message is refused.
+
+- Claude Code has no tools but the session's. Its commands, edits and reads
+  are the session's own tool calls, with the same permissions, approval cards
+  and sandbox as on any other model. Swage gives it the session's
+  instructions, and it reads none of your own Claude Code settings, memory or
+  `CLAUDE.md` files.
+- Antigravity keeps tools of its own for commands and files beside the
+  session's, and asks before using one. A command is checked as `shell`, a
+  read as `file_read`, a new or rewritten file as `file_write` and a change to
+  one as `file_edit`: what the session's permissions allow goes ahead, what
+  they ask about raises an approval card, and the rest is declined. A command
+  that Antigravity's sandbox would let reach further than the session may is
+  asked about too, or declined where nobody can be asked, such as in a
+  scheduled turn. It goes ahead unasked where the session asks nothing or its
+  sandbox is turned off, as a command Codex wants to run outside its sandbox
+  does. A file outside the workspace, or in a part of it the
+  session may not touch, is declined without asking, and so is anything no
+  tool of the session does, such as Antigravity's own web access. In a session
+  whose commands run on another device, all of Antigravity's own actions are
+  declined and it works through the session's tools. The one exception, in any
+  session, is the program's own files on Swage's computer: its notes on the
+  conversation, and the descriptions it keeps of the session's tools.
+- Antigravity loads the skills, rules and tool servers you have set up for it,
+  as it does in a terminal. Its calls to those servers are declined.
+
+Like a Codex model, a model on either provider serves conversations only. To
+use a Google or Claude model with an API key, add it to a `google` or
+`anthropic` provider, where Swage runs the turn itself.
+
 ## Provider credentials
 
 A provider entry has two credential fields, checked in order:
@@ -1271,144 +1528,21 @@ route named for a deployment or a model, such as `deployments/gpt-4o-mini`,
 carries none. The voice provider follows
 the setting of the provider that serves voice.
 
-A Codex provider (`protocol = "codex"`) runs the Codex program installed on
-the computer Swage runs on, on a ChatGPT sign-in, so it takes no address and
-no key. Add it in Settings → Providers, sign in there, then add a model.
-Codex runs the model and its own commands and file edits; Swage supplies the
-conversation and the session's tools. The session's permissions cover both:
-
-- Codex works inside its own sandbox, which reaches what the session's own
-  commands may reach: it writes in the workspace, but not in a folder you
-  attached for reading only, and does not see the private files Swage hides
-  from commands. Its commands have no network and are not given Swage's own
-  environment variables. When it asks to run a command outside that sandbox,
-  an approval card is raised and the turn goes on by your answer, unless the
-  session asks nothing: its preset is unrestricted or its questions are
-  skipped.
-- Codex's commands need the `shell` tool, its edits to existing files
-  `file_edit`, and its creating, deleting or moving a file `file_write`. Each
-  is granted for itself. Without `shell`, Codex has no commands. With `shell`
-  but not both of the others, a file change is made only where its own tool is
-  granted, and the sandbox is read-only unless each command is checked with
-  you first (see the next point), so a command that has to write asks to leave
-  it. Codex makes a change to several files whole or not at all, so one that
-  edits a file and also creates, deletes or moves one needs both tools, and
-  may raise a card for each.
-- With `shell`, `file_write` or `file_edit` on the session's
-  `require_approval` list, every command and file change Codex wants to make
-  is checked against the list first, and one that needs a review raises a
-  card. While any of the three is listed, each command raises one too,
-  because Codex may run a command it was allowed outside its sandbox. A
-  session that asks nothing raises no card for any of these.
-- An answer you chose to have remembered covers later requests, and Codex's
-  requests are put to you one at a time.
-- A plugin or hook that checks the session's tool calls also checks what
-  Codex asks to do, and one that would change a request declines it. It does
-  not see the commands and edits Codex makes inside its sandbox without
-  asking.
-- A file change that reaches outside the workspace, or into a folder attached
-  for reading only, is declined without asking, and so is a request for
-  network access or a wider sandbox.
-- Under the read-only preset, Codex runs no commands and changes no files.
-- A turn with nobody to ask, such as a scheduled one, runs commands and edits
-  inside Codex's sandbox as its grants allow. A request to run a command
-  outside that sandbox is declined unless the session's preset is
-  unrestricted, its questions are skipped, or its sandbox is turned off.
-- Codex's own web search, and the apps and plugins of its account, are
-  switched off. It searches with the session's `web_search` where that is
-  granted.
-- In a session on a paired remote device, Codex runs no commands and changes
-  no files itself, because it could only do so on the computer Swage runs on.
-  The session's tools work on the device as usual.
-
-When a turn ends or you stop it, the commands and agents Codex still has
-running for it are stopped too. If you take away access that Codex's commands
-could use while it is working, its turn is stopped, and the next one works
-within the access that is left. Access you add reaches Codex's sandbox at its
-next turn; a file change it asks to make is checked against the grants as they
-stand at that moment. If Swage says the installed Codex did not take the
-session's permissions, update Codex.
-
-Swage runs one Codex, on one sign-in. A second Codex provider that names
-another program or sign-in folder in the configuration file is refused.
-
-A Codex model serves conversations only. Work that asks a model for one
-completion, and an agent a conversation delegates to, is refused on it, so
-give those a model on another provider.
-
-Codex models can also be reached with an API key through another provider:
-use `openai-responses` for a GPT/Codex-family model served over Responses, or
-`openai` for an endpoint that serves it over Chat Completions. Add the
-upstream model ID to that provider and choose **Make default** on its row. A
-Codex sign-in supplies no credential for these routes.
-
-Two more kinds of provider run each turn in a program installed on the
-computer Swage runs on, on the subscription of whoever is signed in to it:
-
-| Kind | Protocol | Program | Sign in with |
-|---|---|---|---|
-| Antigravity | `antigravity` | `agy` | `agy login` |
-| Claude subscription | `claude-subscription` | Claude Code (`claude`) | `claude auth login` |
-
-Neither takes an address or a key. Install the program, sign in to it in a
-terminal on that computer, as the user Swage runs as, then add the provider in
-Settings → Providers. Its row says whether the program is signed in, and
-**Check now** asks again; once it is, the program's own list of models appears
-beside the row. Swage asks the program where the sign-in stands and which
-models it offers, and never reads, keeps or passes on the sign-in itself. To
-sign out, use the program. A program that is not on Swage's path can be named
-by its full path in the provider's command.
-
-Both programs can also work on an API key, a cloud account or a gateway, and
-bill you there. Swage therefore asks the program what it is signed in with
-before each turn, and runs the turn only on a Claude subscription, or for
-Antigravity on a Google sign-in. Otherwise the turn fails, saying what the
-program would have used, and the provider's row says **Not on a
-subscription**. Variables you list in `sandbox.environment_passthrough` are
-not given to either program, nor to the commands Antigravity runs itself, so a
-key listed there for your agents' commands is never used for a turn. Swage
-does not check what a Google sign-in is billed to: if you chose to pay by use
-through a Google Cloud project when you signed in to Antigravity, its turns
-are billed to that project.
-
-Swage starts the program for each turn, hands it the conversation and serves
-it the session's tools while the turn runs. The program's own agent does the
-work from there and its reply becomes the turn's reply. Later turns go on in the
-conversation the program keeps, as long as the thread stays on that provider
-and the session's folders stay the same; otherwise the program is handed the
-whole conversation afresh. Text only: an image attached to a message is
-refused.
-
-- Claude Code has no tools but the session's. Its commands, edits and reads
-  are the session's own tool calls, with the same permissions, approval cards
-  and sandbox as on any other model. Swage gives it the session's
-  instructions, and it reads none of your own Claude Code settings, memory or
-  `CLAUDE.md` files.
-- Antigravity keeps tools of its own for commands and files beside the
-  session's, and asks before using one. A command is checked as `shell`, a
-  read as `file_read`, a new or rewritten file as `file_write` and a change to
-  one as `file_edit`: what the session's permissions allow goes ahead, what
-  they ask about raises an approval card, and the rest is declined. A command
-  that Antigravity's sandbox would let reach further than the session may is
-  always asked about. A file outside the workspace, or in a part of it the
-  session may not touch, is declined without asking, and so is anything no
-  tool of the session does, such as Antigravity's own web access. In a session
-  whose commands run on another device, all of Antigravity's own actions are
-  declined and it works through the session's tools. The one exception, in any
-  session, is the program's own files on Swage's computer: its notes on the
-  conversation, and the descriptions it keeps of the session's tools.
-- Antigravity loads the skills, rules and tool servers you have set up for it,
-  as it does in a terminal. Its calls to those servers are declined.
-
-Like a Codex model, a model on either provider serves conversations only. To
-use a Google or Claude model with an API key, add it to a `google` or
-`anthropic` provider, where Swage runs the turn itself.
-
 ### Secret manager and backends
 
 The secret manager resolves `secret://` references and audits successful
 access. Provider request captures and provider-attempt errors use active
 secret values for redaction; this does not promise general log redaction.
+Each active secret's value is hidden this way from the moment it is stored,
+in what Swage records and in what its pages and API answer. The exception is
+a value shorter than four characters. Such a value turns up by chance all
+through ordinary text, so Swage leaves it as it is.
+
+A secret Swage cannot read does not affect the others. **Settings →
+Logins** names each such secret under **Stored secrets that need
+attention**, says why, and takes a new value for one Swage keeps itself. It
+names a secret too short to be hidden there too.
+
 Four backends determine where a secret's value lives:
 
 - **Managed** — encrypted at rest in the gateway's own SQLite store. Used by
@@ -1481,11 +1615,14 @@ the key inline in the JSON body:
 }
 ```
 
-Replace the placeholder with the key. Use the returned `reference` verbatim
-in `api_key_secret_ref`. The create response includes the submitted value
-in `revealed_value`; keep the response out of logs and reports. `owner_kind`
-is a label of your own, except `agent`, which marks a secret an agent
-stored and is refused here.
+Replace the placeholder with the key. Use the returned `reference` verbatim in
+`api_key_secret_ref`. The `provider` scope keeps a key from plugins and
+websites, and Settings offers it for the provider `scope_id` names alone. It
+does not stop another entry in `config.toml` from naming the same reference:
+every provider entry that names a key sends it. The create response includes
+the submitted value in `revealed_value`; keep the response out of logs and
+reports. `owner_kind` is a label of your own, except `agent`, which marks a
+secret an agent stored and is refused here.
 
 `POST /api/secrets/{id}/rotate` replaces the `value`, which must be one the
 secret could have been created with. For a secret read from an environment
@@ -1752,6 +1889,105 @@ says where the path leads now and has that place filled in. Then click
 path and clears the missing flag; the attachment's label, configured
 permissions, trust state, and default status are preserved.
 
+## Schedules
+
+A schedule gives an agent an instruction to carry out on a timetable. Make one
+on the **Schedules** page with **New schedule**, or ask an agent to do something
+later. **When** takes one of three timings:
+
+- **Every so often** repeats after a number of seconds, minutes, hours or days.
+- **At set times** takes a cron expression that starts with seconds. Its times
+  are in UTC, whatever your computer's time zone: `0 0 9 * * *` is 09:00 UTC
+  every day.
+- **Once** runs at one date and time, in your local time.
+
+Each run starts a new session, or continues one you choose, which lets every run
+see the ones before it. You cannot change that choice once the schedule is made.
+With **Check first**, a model you name decides before each run whether there is
+anything to do.
+
+**Run now** starts a run straight away. The page answers as soon as the run has
+begun, and the run goes on if you close the page. A run asked for while the one
+before is still going is recorded as skipped. **Show its runs** gives each run's
+outcome, with a link to its session.
+
+### Scripts in schedules
+
+A schedule can start each run with a shell script, before any model is
+called. A schedule that looks for something every few minutes then costs
+nothing while there is nothing to find. Set one under **Run a script
+first** when you make or change a schedule on the **Schedules** page, or ask
+an agent for the schedule and have it write the script.
+
+Choose what follows a script that ends without an error:
+
+- **Wake the agent** gives the agent the schedule's instruction and what the
+  script wrote. When the last line the script writes is
+  `{"wakeAgent": false}`, the agent is not woken and the run is recorded as
+  skipped. Any other ending wakes it, one that wrote nothing included.
+- **Send what it wrote** makes the script the whole job. Its output goes
+  where the schedule delivers, with no model called. A script that writes
+  nothing sends nothing.
+
+This script wakes the agent only when the inbox folder holds a file. Its first
+line ends it with an error where the folder cannot be read, so that a folder
+that has gone is not taken for an empty one:
+
+```sh
+files=$(ls inbox) || exit 1
+if [ -z "$files" ]; then
+  echo '{"wakeAgent": false}'
+else
+  echo "$files"
+fi
+```
+
+A script that ends with an exit status other than 0, runs out of time or
+cannot be run fails its run, and no agent is woken. It is never taken for
+nothing to do. The schedule's card shows the failure and what the script
+wrote, the **Activity** page names the schedule, and a message goes where
+the schedule delivers. While the script goes on failing no further message
+is sent until it has worked again.
+
+**Stop the script** ends a script that is running. It stands beside the
+script on the schedule's card and beside the run in **Show its runs**. The run
+is recorded as stopped, no agent is woken, nothing is sent, and the schedule
+keeps its timing. A script that was running when Swage stopped or lost power is
+ended too. When Swage starts again its run is recorded as stopped and is not
+repeated: the script next runs at the schedule's next time, or when you choose
+**Run now** or **Run again**. Whatever it had already changed stays changed.
+
+A script that holds the value of a [secret stored in
+Swage](#secret-manager-and-backends) is refused when you save it, because
+Swage would blank the value out and leave a script that can only fail. Have
+the script read the value as it runs, for instance from a file its agent can
+read.
+
+The script runs with `sh` as a command of the schedule's own agent: in the
+same workspace, under the same permissions and in the same sandbox. Nobody is
+there to answer a question, so an agent that has to ask before it runs a
+command cannot run a script, and the run fails saying so. A schedule that
+starts a new session each time and has no workspace gives its script a
+folder of its own, which it keeps from one run to the next. The agent it
+wakes works in another folder, so have the script write out what a file
+holds and not only its name. The time limit is the one the agent's commands
+have unless you set another, up to an hour.
+
+A small model can still check before each run, with or without a script. It
+runs after the script and is shown the opening of what the script wrote. A
+script that is the whole job has no agent to wake, so it takes no check.
+
+## Telegram
+
+Set up the bot's token first (see [Optional
+capabilities](../README.md#optional-capabilities)). Then open **Settings →
+Channels**, choose **Issue link code**, and send the bot the `/link` command the
+page shows, in a private chat. A code works once and lasts a day. The page says
+which topic new codes link chats to, and the chat talks to **Assistant** there.
+
+To move a chat to another topic, link it again with a new code from that topic.
+It starts a new session there. Swage reads text messages in private chats only.
+
 ## Delivery targets
 
 A run's output can be routed to one or more destinations. The four target
@@ -1772,16 +2008,23 @@ defaults it to `true`, and a schedule has no originating channel. The
 ### No-delivery records
 
 When a schedule run produces no output delivery, the gateway records a
-no-delivery entry so the run history accounts for every tick. Three
+no-delivery entry so the run history accounts for every tick. These
 outcomes produce this record:
 
 - **Gate skip** — the gate model decided no work was needed. The run is
   marked `skipped` with skip reason `gate`.
+- **Script skip** — the schedule's script said there was nothing to do. The
+  run is marked `skipped` with skip reason `script`.
+- **Nothing written** — a script that is the whole job wrote nothing. The
+  run is marked `completed_empty`.
 - **Overlap skip** — a previous run was still executing when this run came
   due. The run is marked `skipped` with skip reason `overlap`.
 - **Failure before delivery** — the run failed before delivery was
   attempted. The run is marked `failed` with an error message describing
   the failure.
+- **Conversation deleted** — the conversation the run was working in, or its
+  topic, was deleted while the schedule stayed. The run is marked `failed`,
+  and its error message says so.
 
 A run that fails after delivery has already been attempted does not
 receive a no-delivery record — the delivery records themselves account
@@ -1983,7 +2226,9 @@ and a reference to the stored result. A note explains that the earlier turn
 received the whole result. When `tool_result_read` is offered, the note tells
 the model to pass the exact `full_result_ref` as `reference` to read it again;
 otherwise it explains that the current record omits the remaining content.
-Short results need no note. These notes describe the reading turn's available
+Short results need no note, and the instructions a skill was loaded with are
+sent whole: see [What a conversation opens
+with](agents-and-permissions.md#what-a-conversation-opens-with). These notes describe the reading turn's available
 tools and are never stored with the result.
 
 Stopping a turn ends a shell command running inside the sandbox — in both
@@ -2091,6 +2336,23 @@ database. Configuration and bind failures leave the original store
 available. Once the gateway commits a migration, a later failure leaves
 the migrated database in place. The launch diagnostic reports the outcome.
 
+### Restart from Settings
+
+Settings offers **Restart Swage** when the saved plugins around provider calls
+differ from the ones in force: beside the list under **Settings → Providers**,
+and in a notice on other Settings pages. It works however Swage was
+started, and ends every running turn.
+
+Before it stops anything, Swage checks that it could start again: its program,
+the store, the saved address and port, the configuration and the saved list.
+Where one of them would stop it, the page says why and Swage goes on running.
+Swage starts with the options and environment it had before. An address or port
+given with `--host` or `--port` when it was started stays the same. One that was
+not given is taken from the saved setting, so a value saved since applies. It
+runs the program now at its path, so one you have replaced since takes over.
+
+A script can ask for the same restart with `POST /api/settings/restart`.
+
 ### Which directory is the data root
 
 A start opens the directory named by `SWAGE_HOME`, or `.swage` in your
@@ -2118,6 +2380,40 @@ turns that were waiting on a delegation, startup queues a continuation
 in the original conversation with the original turn's attendance. When
 the continuation runs, it adds the child's outcome to the parent's
 thread as a delegation notice.
+
+## Recovery exports
+
+A recovery export carries what you have set up in Swage to a fresh
+installation. Under **Settings → Recovery**, **Export now** captures one and
+**Download** saves it as `swage-recovery-<id>.json`. Swage keeps the last twenty
+in memory, until it restarts, so download one you want to keep. An agent granted
+`recovery_export` can capture and list them but never read one.
+
+An export holds your topics and their attached folders, your sessions, stored
+secrets, linked chats, devices and schedules. A session is carried with its
+agent and its topic but not its messages. Memory, the knowledge base,
+`config.toml` and the audit trail are not in it.
+
+> [!WARNING]
+> The file holds the value of every secret Swage stores itself, unencrypted.
+> Keep it as you would keep those keys.
+
+A secret read from an environment variable or a file is in the export by where
+it is read from, without its value, so the machine you move to needs that
+variable or file too.
+
+To import one, start Swage on the new machine and send it the file from there:
+
+```sh
+jq '{bundle: .}' swage-recovery-<id>.json |
+  curl -X POST http://127.0.0.1:3000/api/recovery/import \
+    -H 'Content-Type: application/json' --data-binary @-
+```
+
+Swage answers 202 once everything is in place. It takes an import only while it
+has no topics of its own, no sessions in General, and no linked chats, devices
+or schedules. Secrets keep their references, so a provider entry copied from the
+old `config.toml` finds its key. The Settings page has no import.
 
 ## API error contract
 
@@ -2430,6 +2726,9 @@ scope. The child also runs under that agent's configuration files, where
 it has any. It runs on the conversation's model unless its agent names one.
 The call or the agent's definition can mark the work light, so that it runs
 on the Light work model chosen in **Settings → Providers**.
+An agent you stop answers the conversation that asked for its work by saying
+that it was stopped. One that a shutdown or a time limit ends is not called
+stopped.
 
 **External** — `url_fetch` and `web_search`. Set `page` to ask the search
 service for a later page. `max_results` limits the number shown from that
@@ -2441,8 +2740,10 @@ documentation (see [Hosted documentation](#hosted-documentation)).
 ### Shell commands
 
 The agent can run a non-interactive command in a fresh `sh` shell in the
-session’s working directory. Commands have five minutes by default. Set
-`shell_timeout_secs` under `[tools]` to change the default. An agent can
+session’s working directory. Commands have five minutes by default. Change
+**Shell command time limit** under **Settings → Tools** to change the default,
+or set `shell_timeout_secs` under `[tools]` in a topic's or an agent's
+`config.toml` to change it there. An agent can
 shorten or extend one command by passing `timeout_secs` in whole seconds
 from 1 to 3,600.
 
@@ -2598,10 +2899,38 @@ the image bytes themselves are not text and are not scanned.
 ### Plugins
 
 A plugin is a package directory with a `plugin.toml` manifest and either a
-script or a process command. Install it by its path on the gateway host
-under **Settings → Plugins**, through `POST /api/plugins`, or by asking an
-agent in a conversation to install it (see
-[Installing from a conversation](#installing-from-a-conversation)). The manifest declares the
+script or a process command. This whole package gives agents one tool, which
+returns the text it is handed. Its `plugin.toml`:
+
+```toml
+name = "echo"
+version = "1.0.0"
+description = "Echoes its input."
+script = "plugin.js"
+
+[[provides.tools]]
+name = "echo"
+description = "Echo the text back."
+parameters = { type = "object", properties = { text = { type = "string" } }, required = ["text"] }
+```
+
+Its `plugin.js` registers the handler:
+
+```js
+swage.provide.tool("echo", async (params, context) => {
+  swage.log(`echoing for session ${context.sessionId}`);
+  return { echoed: params.text };
+});
+```
+
+A handler's return value is the tool's result. To hand the model an image,
+return it under `images`, as a file the call saved or as base64 `data` with
+its `media_type` (see [Images in tool results](#images-in-tool-results)).
+
+Install a package by its path on the gateway host under **Settings →
+Plugins**, through `POST /api/plugins`, or by asking an agent in a conversation
+to install it (see [Installing from a
+conversation](#installing-from-a-conversation)). The manifest declares the
 tools the plugin provides, the host grants it needs (`tools`, to call the
 session's tools; `model`, to ask for a model completion with
 `swage.complete`; `context`, to compose a turn's context; `run_turn`, for the
@@ -2661,18 +2990,17 @@ Each stop is announced to the process with its reason (`session_closed`,
 `gateway_stopping`). The audit trail records a start as
 `plugin_process_started`, an orderly stop as `plugin_process_stopped` with
 its reason, and a process that ends on its own as
-`plugin_process_exited`. The process runs under the same
+`plugin_process_exited`. Where the sandbox's
+network is `proxy`, the process has the network only while a turn that called
+it runs: its connections are cut when that turn ends or is stopped, or when
+another turn calls it, and each call opens the network again under the hosts
+allowed then. The process runs under the same
 boundary the session's turn runs its commands under — the sandbox with its
 filesystem rules, the permitted fallback's rules alone, or none where the
 turn itself has none — with a clean environment, and speaks the
 plugin-process contract over the Unix socket named in
-`SWAGE_PLUGIN_SOCKET`: one JSON object per line — it announces its tools
-(`{"kind":"ready","tools":[…]}`), answers each `invoke` with a `result` or
-a `failure`, and asks the gateway for anything it needs with a `call`
-(`callTool`, `log`) that is answered under the plugin's grants exactly as
-the isolate's door is. The contract is the `plugin-process` schema under
-`crates/swage-protocol/schema/`; `crates/swage-plugin/src/bin/
-swage-plugin-fixture.rs` is a complete process written against it.
+`SWAGE_PLUGIN_SOCKET`, described under [Process
+messages](#process-messages).
 
 ```toml
 name = "driver"
@@ -2852,45 +3180,61 @@ name = "context_program"
 name = "succession"
 ```
 
-At each step where the plugin is enabled, the gateway draws between the
-revision's named filler and the candidates through the experimentation
-seam at location `slot.<slot>`, so a topic's `config.toml` can pin an
-installed variant over the shipped part —
+At each step where the plugin is enabled, the gateway draws between the plugin
+the turn graph names for the slot and the candidates. The [experimentation
+settings](agents-and-permissions.md#experimentation-controls) for the location
+`slot.<slot>` govern the draw, so a topic's `config.toml` can pin an installed
+variant over the shipped part:
 
 ```toml
 [experimentation.locations."slot.succession"]
 forced_variant = "my-summariser"
 ```
 
-Experimentation off keeps the named filler. It also serves if the
-selection record cannot be read or written. A session's recorded choice
-serves while it is still the named filler or a candidate for the scope; a choice that is
-neither — the variant disabled since, the revision's filler changed — gives
-way to the named filler, and the turn's record says why.
+With experimentation off, the named plugin serves. It also serves if the
+selection record cannot be read or written. A session's recorded choice serves
+while it is still the named plugin or a candidate for the scope. Where it is
+neither, because the variant was disabled or the graph names another plugin, the
+named plugin serves and the turn's record says why.
 
-```toml
-name = "echo"
-version = "1.0.0"
-description = "Echoes its input."
-script = "plugin.js"
-grants = ["tools"]
+#### Process messages
 
-[[provides.tools]]
-name = "echo"
-description = "Echo the text back."
-parameters = { type = "object", properties = { text = { type = "string" } }, required = ["text"] }
-```
+A plugin's process connects to the Unix socket named in `SWAGE_PLUGIN_SOCKET`.
+Both sides then send one JSON object to a line, of at most 16 MiB, and each
+object's `kind` says what it is. The process has 30 seconds from its start to
+connect, then another 30 seconds to send `ready`. It must keep reading: where a
+line cannot be handed to it within 10 seconds, an `invoke` fails its call and
+the next call starts a new process, and a `reply` fails only the invocation that
+asked.
 
-```js
-swage.provide.tool("echo", async (params, context) => {
-  swage.log(`echoing for session ${context.sessionId}`);
-  return { echoed: params.text };
-});
-```
+| From the process | Fields | Meaning |
+|---|---|---|
+| `ready` | `tools`: a list of names | Its first message. The start fails if a tool the manifest declares is missing |
+| `result` | `id`, `value` | The invocation succeeded. `value` is any JSON, and an object may list [images](#images-in-tool-results) |
+| `failure` | `id`, `name`, `message` | The invocation failed |
+| `call` | `id`, `invocation`, `name`, `payload` | A request to the gateway, made while serving the invocation whose `id` is in `invocation` |
 
-A handler's return value is the tool's result. To hand the model an image,
-return it under `images`, as a file the call saved or as base64 `data` with
-its `media_type` (see [Images in tool results](#images-in-tool-results)).
+| From the gateway | Fields | Meaning |
+|---|---|---|
+| `invoke` | `id`, `tool`, `params`, `context` | Run a tool. `context` holds `sessionId`, `agentId`, `callId`, `workingDirectory` and, in a conversation, `conversationPosition` |
+| `reply` | `id`, `reply` | The answer to a `call`: `{ "ok": true, "value": … }` or `{ "ok": false, "error": { "name", "message" } }` |
+| `stop` | `reason` | The process is being stopped. It has five seconds to exit before it is signalled |
+
+A second `invoke` can arrive before the first is answered. A `call` names one of
+the gateway's functions, under the same grants as in a script:
+
+| `name` | `payload` | Grant |
+|---|---|---|
+| `callTool` | `{ "name", "arguments" }` | `tools` |
+| `complete` | What `swage.complete` takes | `model` |
+| `context` | What `swage.context` takes | `context` |
+| `model` | None | None needed |
+| `log` | A string | None needed |
+
+A process cannot read the plugin's declared secrets: only a script can. The
+messages are also published as the `plugin-process` schema under
+`crates/swage-protocol/schema/`, and
+`crates/swage-plugin/src/bin/swage-plugin-fixture.rs` is a complete process.
 
 #### Conversation position
 
@@ -3026,9 +3370,10 @@ model listing read for Settings, and speech and transcription. A retried
 request is handed to it again for each attempt.
 
 The manifest declares the wrapper by name, and the script supplies its
-handlers with `swage.provide.providerWrapper(name, { request, reply })`;
-A request-only wrapper receives no reply or terminal notice. Its request
-handler should keep call-specific state inside the invocation.
+handlers with `swage.provide.providerWrapper(name, { request, reply })`.
+`reply` is optional. A wrapper without it receives no reply and is not told how
+the call ended, so its `request` handler should keep nothing about a call once
+it has answered.
 
 ```toml
 name = "sealed-calls"
@@ -3202,8 +3547,9 @@ sections hold for every call: a section that varies by model is refused
 at install, since a wrapper is not told which model a call is for.
 
 Declaring a wrapper places it nowhere: the **Plugins** panel lists the
-wrappers a plugin declares, and the install places them in
-`provider-calls.toml` in the data root:
+wrappers a plugin declares, and **Settings → Providers** places them, under
+*Around every provider call*. The list is kept in `provider-calls.toml` in
+the data root:
 
 ```toml
 [[wrappers]]
@@ -3230,8 +3576,8 @@ duplicate entry stops startup. The gateway creates an empty placement
 when the file is absent. A change from the last recorded placement leaves
 a `configuration_change` event with the previous and current entries.
 
-Nothing the gateway serves makes, replaces or writes the file: no settings
-route, no control in Settings, and no file tool, by the file's own name or
+Only a save in Settings, or by an agent granted `settings`, writes the list
+through the gateway. No file tool writes the file, by its own name or
 another, even with the data root itself granted. A sandboxed command that
 is granted the data root sees the file read-only, mounted from the file
 the gateway opened and checked as it started, whatever the path has since
@@ -3239,11 +3585,15 @@ come to name; the entry is not checked again at each launch. An edit made
 to that same file in place shows to the next command, while the gateway
 acts on the placement it read until it restarts. A restart checks the
 entry again, and writes a missing one. Changing which file the path names takes effect at
-the next start. To place or remove a wrapper, edit the file at the machine
-and restart Swage. **Settings → Providers** shows where the file is and
-what it places, in order, or that it places nothing. For a wrapper that
-reads what a provider publishes, it lists each path read and how long the
-answer is kept.
+the next start. To add, move or remove a wrapper, change the saved list
+under **Settings → Providers** and save it, or edit the file at the machine.
+A save replaces the whole file, comments included, is recorded in the audit
+trail, and refuses to add a wrapper that would stop every call. The page then
+says that the saved list waits for a restart and offers **Restart Swage** (see
+[Restart from Settings](#restart-from-settings)). The page also shows where the
+file is and what is in force, in order, or that nothing is placed. For a
+wrapper that reads what a provider publishes, it lists each path read and how
+long the answer is kept.
 
 Each entry names the plugin revision it places. Installing another
 revision, removing the plugin or the plugin failing to load does not take
@@ -3451,45 +3801,50 @@ settings arrive in its context, as for every handler.
 |---|---|---|
 | `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` if the handler failed, was interrupted, or finished and the fresh reply it requested was refused |
 
-A `swage.callTool` from the handler runs on the reply's session with the
-session's registry, grants, deny list, sandbox and file-location checks,
-the same gates a turn's calls meet, the session agent's stored
-definition included. No turn runs for the action, and the action owns
-what it does: a `tool_result_read` reads a stored result only of the
-reply's own thread, and a `python_execute` program's calls run as calls of
-the action under the program's call. Pressing the control answers no
-question. A call that needs the person's approval, such as `file_write`
-where `require_approval` lists it, or that reaches a location outside what the
-session may reach, is asked in the reply's conversation as the action's
-own question — the tool first, then the location, as for a turn's call.
-A Python program's call is asked about the same way, on its own: the
-answer to its `python_execute` call does not cover it. An
-`approval_required` event names the action
-(`reply_action`, with its `invocation_id` and `message_id`) where a turn's
-names `turn_id`, and the person answers it through the same decision
-routes, with the same remembered scopes. The call runs once allowed; a
-decline fails it, and so does a timer that runs out under the `reject`
-policy. Under the `interrupt` policy a timer that runs out ends the whole
-action: the handler is stopped where it is, even one that caught the
-failed call, a Python program it is running is ended with it, nothing
-more reaches the model, and the action is recorded `interrupted`. Stopping
-the gateway ends a running action the same way, a question it is waiting
-on included, and the gateway exits once its account is written. The
-action runs to its end even if the request that started it goes, such as
-the page being reloaded while its question waits, and its outcome is
-still recorded. A question the action asks waits beside any turn of the
-conversation: it does not hold the turn, and the questions still waiting
-are offered again whenever the conversation reconnects. An answer already remembered for
-the conversation, its topic or everywhere is taken without asking; a
-remembered location is weighed as for a turn, so an answer for a
-directory never opens a protected place inside it, such as Swage's own
-data directory, which is asked about itself. A Python program's time
-limit counts the program's own running, not a call it waits on, so a
-question from the program waits under its own timer. Should whatever
-runs a call end before it does, the call is recorded as an error and a
-question it was waiting on expires. The
-handler's returned
-`message` is shown beside the reply; a failure is shown there instead.
+A handler's `swage.callTool` runs as a call of the reply's session. It meets the
+session's registry, grants, deny list, sandbox and file-location checks, the
+session agent's stored definition included, as a turn's call does. No turn runs
+for the action, and pressing the control answers no question. A
+`tool_result_read` reads a stored result only of the reply's own thread.
+
+**When a call needs your answer.** A call that needs approval, such as
+`file_write` where `require_approval` lists it, or that reaches a location outside
+what the session may reach, is asked about in the reply's conversation as the
+action's own question: the tool first, then the location. You answer it as you
+answer a turn's question, with the same remembered scopes. It waits beside any
+turn of the conversation without holding it, and is offered again whenever the
+conversation reconnects. An `approval_required` event names the action
+(`reply_action`, with its `invocation_id` and `message_id`) where a turn's names
+`turn_id`.
+
+**Remembered answers.** An answer already remembered for the conversation, its
+topic or everywhere is taken without asking. As in a turn, an answer for a
+directory never opens a protected place inside it, such as Swage's own data
+directory, which is asked about itself.
+
+**When the answer is no, or never comes.** The call runs once allowed. A decline
+fails it, and so does a timer that runs out under the `reject` policy. Under the
+`interrupt` policy a timer that runs out ends the whole action: the handler is
+stopped where it is, even one that caught the failed call, any Python program it
+is running ends with it, nothing more reaches the model, and the action is
+recorded `interrupted`.
+
+**Python programs.** The calls a `python_execute` program makes are calls of the
+action, under the program's own call. Each is asked about on its own: the answer
+to the `python_execute` call does not cover it. The program's time limit counts
+its own running, not a call it waits on, so its question waits under its own
+timer.
+
+**If you leave, or the gateway stops.** The action runs to its end and its
+outcome is recorded even if the request that started it goes, such as when the
+page is reloaded while its question waits. Stopping the gateway ends a running
+action as the `interrupt` policy does, a question it waits on included, and the
+gateway exits once the action's account is written. Should whatever runs a call
+end before the call does, the call is recorded as an error and its question
+expires.
+
+The handler's returned `message` is shown beside the reply. A failure is shown
+there instead.
 
 A handler can also ask for a fresh reply, so a plugin can offer its own way
 of redoing a reply. Return `fresh_reply` beside the message, with any JSON
@@ -3553,8 +3908,9 @@ slot in the turn pipeline. The gateway looks up `context_program`,
 points in the pipeline, in that order. A graph must declare its steps in
 the same order, each slot's before steps, then its body, then its after
 steps; one declared out of order is refused ("live steps must follow the
-kernel's order"). A slot's filler is `builtin` (the kernel's own implementation), `plugin` (an installed plugin
-that provides the slot with `swage.provide.slot(name, handler)`), or
+kernel's order"). A slot is filled by `builtin` (the gateway's own
+implementation), `plugin` (an installed plugin that provides the slot with
+`swage.provide.slot(name, handler)`), or
 `workflow` (a saved workflow in the general scope, run with the step's
 input as its arguments and its return value as the step's output). It also
 names the hooks attached — a plugin's `swage.provide.hook(point, handler)`
@@ -3569,7 +3925,7 @@ Revision 0 uses the shipped `context-program`, `succession-summariser`
 and `memory-curator` plugins. The other slots use the gateway's built-in implementations.
 The live path must use unique step IDs and include each required slot once.
 
-| Slot | Required | Permitted fillers |
+| Slot | Required | May be filled by |
 |---|---|---|
 | `context_program` | Yes | Built-in or plugin |
 | `succession` | No | Built-in, plugin or saved workflow |
@@ -3628,6 +3984,8 @@ stop its `turn_end` hooks. The hooks at `turn_end` are not told in three cases:
 - A delegated child whose history could not be written before its context
   was assembled is recorded failed and tells no hook.
 
+The hooks and branches in a revision follow these rules:
+
 - Hooks must use an installed, serving plugin that provides the hook at
   that point. Attach each plugin at most once per point and use its
   declared mode or a narrower one (`observe`, then `rewrite`, then `veto`).
@@ -3639,14 +3997,15 @@ stop its `turn_end` hooks. The hooks at `turn_end` are not told in three cases:
   serving in the topic whose `variant_of` lists `hooks.<point>.<function>`
   and whose declared mode the attachment's mode accepts; a package disabled
   in the topic, or one declaring a narrower mode than the attachment's, is
-  not drawn. Each session chooses one candidate through the experimentation
-  seam at that location. The attachment's `plugin` serves when
+  not drawn. Each session chooses one candidate under the [experimentation
+  settings](agents-and-permissions.md#experimentation-controls) for that
+  location. The attachment's `plugin` serves when
   experimentation is off, and its mode caps whichever package serves. A position whose
   session choice is no longer eligible in the topic is skipped, and the
   other hooks still run.
 - Branches must have unique IDs. Each branch points to the live succession
-  step and contains exactly one succession step that follows the same
-  filler rules. Its step ID must be unique across the graph. A succession
+  step and contains exactly one succession step, filled under the same
+  rules. Its step ID must be unique across the graph. A succession
   body with before or after steps cannot have a shadow.
 
 **Settings → Turn graph** shows the active revision and revision history,
@@ -3748,10 +4107,10 @@ workflow:
   the calls that run, each under the session's grants and approvals as if
   the model had raised it. A step may drop, rewrite or add a call. Every
   call needs a tool name and an ID unique in the reply, and
-  `finish_reason` may not change. While steps are served, a round's text is
-  held back until they return. A step that fails, or returns a reply
-  that breaks these rules, leaves the reply as it received it. A round's
-  text is held back only when a step is served after the model call.
+  `finish_reason` may not change. While a step is served after the model
+  call, a round's text is held back until the step returns. A step that
+  fails, or returns a reply that breaks these rules, leaves the reply as it
+  received it.
 - **Before and after `curator`.** A before step receives a pass's brief
   as `CuratorInput` (`{ brief }`) and returns the brief the curator reads.
   If it fails, the pass fails and the conversation stays unread for the
@@ -3764,7 +4123,7 @@ workflow:
 The curator slot's body receives the pass's brief as `CuratorInput`
 (`{ brief }`) and returns the pass as `CuratorOutput` (`{
 curator_session_id, turn_id, reply, entries_written }`). A plugin filling
-it, drawn through `slot.curator` like any slot's filler, runs the pass with
+it, drawn through `slot.curator` as for any slot, runs the pass with
 `swage.runTurn({ message, instructions? })` under the `run_turn` grant: the
 host runs the pass's one turn in the curator session, as the curator
 definition, with `message` as what the curator is sent. The definition fixes
@@ -3790,8 +4149,8 @@ but not serving, or that ends without running the turn, gives way to the
 built-in curator, which runs the turn over the brief itself; once the turn has
 started, a plugin that then fails fails the pass, and nothing runs the
 turn again. Each `memory_curated` audit event records under `curator`
-the revision's filler, what served (`builtin` or `plugin <name>`), and why
-the filler did not serve as chosen, when it did not. Where the graph has a
+what the revision names, what served (`builtin` or `plugin <name>`), and why
+the named one did not serve, when it did not. Where the graph has a
 `curator` step, the body's visit is also recorded as a `turn_graph_step`
 audit event, as every step's is, whether the pass finished or failed: what served it, the brief it was handed, and
 the pass it made or why it failed, a plugin that threw or answered with a
@@ -3877,11 +4236,11 @@ fields, with the catalogue key in `model`. Its completions become the
 compaction record's summary calls, each with its request and reply. A
 completion that is cut, refused or filtered fails the pass with the
 reason and the provider's words. The turn falls back as it does when the
-kernel's summary is cut. The context-program
+gateway's own summary is cut. The context-program
 slot receives the turn's elements with their messages in the
 conversation's own shape and answers with messages handed back as given
 or composed afresh as `{ role, content }` text; a message in neither
-shape fails the slot and the kernel's assembly serves. Under the `context`
+shape fails the slot and the gateway's own assembly serves. Under the `context`
 grant, `swage.context({ operation })` counts messages (`count_messages`),
 compacts history to a budget (`compact_history`) or runs the configured
 named assembly (`named_assembly`); the operations take messages in the
@@ -3976,9 +4335,10 @@ name. Its `position` is `before` or `after`. A hook needs a
 `[[provides.hooks]]` entry at its point whose declared mode allows the mode
 asked for. A manifest that breaks either rule is refused at install. A
 manifest cannot choose a slot's body. The active revision names each
-body's filler. To let a plugin serve a body in some scopes only, have it
-declare `variant_of = ["slot.<slot>"]` and pin it through the
-experimentation seam (see [Plugins](#plugins)).
+body's implementation. To let a plugin serve a body in some scopes only, have
+it declare `variant_of = ["slot.<slot>"]` and pin it in the
+[experimentation settings](agents-and-permissions.md#experimentation-controls)
+(see [Plugins](#plugins)).
 
 The active revision stays as you wrote it. Each turn serves that revision
 with the placements of every plugin enabled in the turn's topic composed
@@ -3996,7 +4356,7 @@ other:
   steps on the same side of its slot, and after any steps placed before it.
   A placed hook runs after the hooks already attached at its point.
 - **The revision decides.** A revision that places a step with the
-  declared ID and that plugin as filler takes the step over: the
+  declared ID and that plugin filling it takes the step over: the
   revision's position and order serve, and the declaration adds nothing.
   The same holds for a revision that attaches the plugin at the declared
   point. This is also how you change the order of placed steps. A step ID

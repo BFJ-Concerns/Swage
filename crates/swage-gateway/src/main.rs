@@ -9,6 +9,7 @@ use clap::{CommandFactory, Parser};
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_gateway::cli::{Cli, Command, GatewayCommand};
+use swage_gateway::self_restart::{RunEnd, StartedAs};
 use swage_gateway::tool::{
     file_edit::FileEditTool,
     file_list::FileListTool,
@@ -129,17 +130,28 @@ fn main() {
         .enable_all()
         .build()
         .expect("build Tokio runtime");
-    let gateway_exit = runtime.block_on(run(&mut root_hold));
+    let mut restart = None;
+    let gateway_exit = runtime.block_on(run(&mut root_hold, &mut restart));
     // Runtime shutdown joins blocking work and drops remaining async tasks
     // before the next process is allowed to open this root.
     drop(runtime);
+    if let (Some((started_as, port)), Some(hold)) = (restart, root_hold.take()) {
+        eprintln!("{}", started_as.replace_process(port, hold));
+        std::process::exit(1);
+    }
     drop(root_hold);
     if let Some(code) = gateway_exit {
         std::process::exit(code);
     }
 }
 
-async fn run(root_hold: &mut Option<swage_gateway::data_root_hold::DataRootHold>) -> Option<i32> {
+/// Run what the command line asks for and give the exit code, or, in
+/// `restart`, how to run a gateway that ended to be started again and the port
+/// it served on.
+async fn run(
+    root_hold: &mut Option<swage_gateway::data_root_hold::DataRootHold>,
+    restart: &mut Option<(StartedAs, u16)>,
+) -> Option<i32> {
     let args: Vec<_> = std::env::args_os().collect();
     if args
         .get(1)
@@ -216,15 +228,26 @@ async fn run(root_hold: &mut Option<swage_gateway::data_root_hold::DataRootHold>
             },
             _ => (None, None, None),
         };
-        return Some(
-            match swage_gateway::startup::run_gateway(port, host, log, root_hold).await {
-                Ok(()) => 0,
-                Err(error) => {
-                    eprintln!("{error}");
-                    1
-                }
-            },
-        );
+        let started_as = match StartedAs::of_this_process() {
+            Ok(started_as) => started_as,
+            Err(error) => {
+                eprintln!("Cannot locate the Swage executable: {error}");
+                return Some(1);
+            }
+        };
+        let ended =
+            swage_gateway::startup::run_gateway(port, host, log, &started_as, root_hold).await;
+        return Some(match ended {
+            Ok(RunEnd::Stopped) => 0,
+            Ok(RunEnd::ToRestart { port }) => {
+                *restart = Some((started_as, port));
+                0
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                1
+            }
+        });
     }
 
     let result = match cli.command {

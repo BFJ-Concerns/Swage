@@ -166,7 +166,15 @@ fn replays_as_delivered_material(call: &swage_storage::ToolCallRecord) -> bool {
 /// hash ties the expansion to the exact bytes recorded for the model; raw rows
 /// that differ from that safe representation must never replace it.
 pub(crate) fn recovered_model_result(record: &swage_storage::ToolCallRecord) -> Option<String> {
-    if record.tool != TOOL_RESULT_READ_TOOL || record.status.as_deref() != Some("success") {
+    (record.tool == TOOL_RESULT_READ_TOOL)
+        .then(|| whole_model_result(record))
+        .flatten()
+}
+
+/// The whole of a successful result as the call handed it to the model,
+/// where the stored result is still those bytes.
+pub(crate) fn whole_model_result(record: &swage_storage::ToolCallRecord) -> Option<String> {
+    if record.status.as_deref() != Some("success") {
         return None;
     }
     let raw = record.result.as_deref()?;

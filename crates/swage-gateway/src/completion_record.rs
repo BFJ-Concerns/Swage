@@ -9,8 +9,10 @@
 //! the output limit asked for, why generation stopped (a response cut off at
 //! its length limit included), the tokens and cost reported, and what came
 //! back — text, reasoning and the tool calls asked for — or the error that
-//! ended it, with the body sent where the adapter prepares it as it sends
-//! and no request snapshot can reproduce it. Recorded text is masked of every
+//! ended it, with the request it sent: the one its adapter built, or the
+//! one an adapter that prepares its body as it sends, or a wrapper that
+//! replaced the body, stated. A call whose request never left records
+//! none. Recorded text is masked of every
 //! registered secret value before it is written. A completion that does not
 //! stream comes back naming the model that served it, so a caller behind a
 //! chain of several providers can tell which one answered.
@@ -18,8 +20,16 @@
 //! A completion made inside a turn names the turn's session and the turn, read
 //! from the attribution set by the gateway during context preparation and
 //! by the agent during execution (`swage_provider::attribution`). A call
-//! outside a session is recorded without a session. The record is reconstructive:
-//! a failed write is logged and never fails the completion.
+//! outside a session is recorded under the session whose work set it going,
+//! where whoever made it names one, and otherwise without a session. Each
+//! record says what its call was for, as whoever asked for it named it
+//! (`swage_provider::attribution::made_for`), and says nothing of it where
+//! nobody did. Beside each event, in the same write, goes what a list of
+//! model calls shows of its call (`swage_storage::NewModelCall`), so that
+//! a session's calls and those of the work it set going are read back
+//! together without what each was sent ([`crate::model_calls`]). The
+//! record is reconstructive: a failed write is logged and never fails the
+//! completion.
 //!
 //! Each call's record also says how much of its input the provider's prompt
 //! cache served and wrote, and how the call fared with the cache it could
@@ -50,11 +60,13 @@ use swage_core::{
     ProviderAttemptDestination, ProviderError, StreamChunk, TokenUsage, ToolCompletionRequest,
     ToolCompletionResponse,
 };
-use swage_provider::attribution::{CompletionAttribution, current_attribution};
+use swage_provider::attribution::{
+    CompletionAttribution, MadeFor, current_attribution, current_purpose,
+};
 use swage_provider::{CallObservation, CallReport, LlmProvider};
-use swage_storage::PromptCacheObservation;
 use swage_storage::model::NewAuditEvent;
 use swage_storage::store::Storage;
+use swage_storage::{NewModelCall, PromptCacheObservation};
 
 use crate::prompt_cache::{CacheScope, CallToJudge, Judgement, RequestOpening};
 use crate::secret::SecretManager;
@@ -150,6 +162,8 @@ struct CompletionRecorder {
 /// runs.
 struct CompletionAccount {
     attribution: Option<CompletionAttribution>,
+    /// What the call is for, where whoever asked for it said.
+    made_for: Option<MadeFor>,
     model: String,
     streamed: bool,
     max_tokens: Option<u32>,
@@ -171,8 +185,11 @@ struct CompletionAccount {
     /// The provider's own account of the response: its raw stop reason,
     /// usage and the size of each kind of content block.
     provider_witness: Option<swage_core::ProviderResponseWitness>,
-    /// The body an adapter that prepares it as it sends stated it sent.
+    /// The request the call sent: the one its adapter built for a stream,
+    /// or the one an adapter or a wrapper stated it sent.
     sent_request: Option<Value>,
+    /// Whether a stream's request may have left, where its adapter says.
+    departure: Option<swage_core::RequestDeparture>,
     /// Supplied reasoning the request carried that the model does not take.
     left_out_reasoning: Option<LeftOutReasoning>,
     /// The provider the call went to, where it is a configured one.
@@ -197,6 +214,7 @@ impl CompletionAccount {
         let model = model.unwrap_or_else(|| provider.model_id()).to_owned();
         Self {
             attribution: current_attribution(),
+            made_for: current_purpose(),
             requested_model: model.clone(),
             model,
             streamed,
@@ -215,6 +233,7 @@ impl CompletionAccount {
             interrupted: false,
             provider_witness: None,
             sent_request: None,
+            departure: None,
             left_out_reasoning: None,
             provider_id: None,
             sent_at: Utc::now(),
@@ -279,6 +298,14 @@ impl CompletionAccount {
         })
     }
 
+    /// The session the call is recorded under: the one it was made in, or
+    /// for a call made outside any, the one whose work set it going.
+    fn session_id(&self) -> Option<Uuid> {
+        self.attribution
+            .map(|attribution| attribution.session_id)
+            .or_else(|| self.made_for.and_then(|made_for| made_for.caused_by))
+    }
+
     /// The input and output tokens reported, the provider's own totals
     /// supplementing partial usage chunks whatever order they came in.
     fn reported_tokens(&self) -> (Option<u32>, Option<u32>) {
@@ -301,7 +328,7 @@ impl CompletionAccount {
         let turn_id = self.attribution.and_then(|attribution| attribution.turn_id);
         Some(NewAuditEvent {
             id: Uuid::new_v4().to_string(),
-            session_id: self.attribution.map(|attribution| attribution.session_id),
+            session_id: self.session_id(),
             entity_kind: "completion".into(),
             entity_id: completion.to_string(),
             event_kind: "supplied_reasoning_left_out".into(),
@@ -381,8 +408,12 @@ impl CompletionAccount {
                 self.opening = RequestOpening::of(&request["body"]);
                 self.sent_request = Some(request.clone());
             }
-            // The failure that follows it is what the record keeps.
-            StreamChunk::ProviderRequestNotSent | StreamChunk::ProviderRequestHeld(_) => {}
+            // The failure that follows it is what the record keeps, and no
+            // request was sent.
+            StreamChunk::ProviderRequestNotSent => self.sent_request = None,
+            StreamChunk::ProviderRequestHeld(departure) => {
+                self.departure = Some(departure.clone());
+            }
             // A one-off completion has no later request to send it back on.
             StreamChunk::NativeReasoning(_)
             | StreamChunk::ProviderAttempt(_)
@@ -442,18 +473,48 @@ impl CompletionAccount {
             .collect();
     }
 
-    /// The completion's event, recorded as `id`.
+    /// The completion's event, recorded as `id`, and what a list of model
+    /// calls shows of the call, kept beside it.
     fn event(
         self,
         id: Uuid,
         secret_values: Option<&[String]>,
         duration_ms: u64,
         prompt_cache: Option<&PromptCacheAccount>,
-    ) -> NewAuditEvent {
+    ) -> (NewAuditEvent, NewModelCall) {
         let outcome = self.outcome();
         let (input_tokens, output_tokens) = self.reported_tokens();
+        let call = NewModelCall {
+            turn_id: self.attribution.and_then(|attribution| attribution.turn_id),
+            purpose: self
+                .made_for
+                .map(|made_for| made_for.purpose.as_str().to_owned()),
+            model: self.model.clone(),
+            outcome: outcome.to_owned(),
+            input_tokens: input_tokens.map(u64::from),
+            output_tokens: output_tokens.map(u64::from),
+            cache_read_tokens: prompt_cache
+                .and_then(|account| account.usage.cache_read_input_tokens)
+                .map(u64::from),
+            cache_write_tokens: prompt_cache
+                .and_then(|account| account.usage.cache_write_input_tokens)
+                .map(u64::from),
+            cache_write_long_tokens: prompt_cache
+                .and_then(|account| account.usage.cache_write_long_input_tokens)
+                .map(u64::from),
+            cache_verdict: prompt_cache.map(|account| account.judgement.verdict),
+            cost_usd: self.cost,
+            duration_ms: Some(duration_ms),
+        };
+        // A stream stopped before its transport was handed the request sent
+        // none.
+        let request = self.sent_request.as_ref().filter(|_| {
+            self.departure
+                .as_ref()
+                .is_none_or(swage_core::RequestDeparture::may_have_left)
+        });
         let mut returned = json!({
-            "request": self.sent_request,
+            "request": request,
             "provider_stop_reason": self.provider_stop_reason,
             "provider_witness": self.provider_witness,
             "content": self.content,
@@ -471,8 +532,10 @@ impl CompletionAccount {
                 true
             }
         };
+        let purpose = self.made_for.map(|made_for| made_for.purpose);
         let mut metadata = json!({
             "model": self.model,
+            "purpose": purpose.map(swage_protocol::hosting::ModelCallPurpose::as_str),
             "turn_id": self.attribution.and_then(|attribution| attribution.turn_id),
             "streamed": self.streamed,
             "max_tokens": self.max_tokens,
@@ -497,15 +560,24 @@ impl CompletionAccount {
         {
             metadata.extend(returned);
         }
-        NewAuditEvent {
+        let summary = match purpose {
+            Some(purpose) => format!(
+                "completion {} {outcome}, for {}",
+                self.model,
+                purpose.in_words()
+            ),
+            None => format!("completion {} {outcome}", self.model),
+        };
+        let event = NewAuditEvent {
             id: id.to_string(),
-            session_id: self.attribution.map(|attribution| attribution.session_id),
+            session_id: self.session_id(),
             entity_kind: "completion".into(),
             entity_id: id.to_string(),
             event_kind: "completion".into(),
-            summary: format!("completion {} {outcome}", self.model),
+            summary,
             metadata,
-        }
+        };
+        (event, call)
     }
 }
 
@@ -568,15 +640,17 @@ impl CompletionRecorder {
         let observation = prompt_cache
             .as_ref()
             .map(|prompt_cache| prompt_cache.observation(id, &account));
-        let events = std::iter::once(account.event(
+        let (completion, call) = account.event(
             id,
             secret_values.as_deref(),
             duration_ms,
             prompt_cache.as_ref(),
-        ))
-        .chain(left_out)
-        .collect();
-        if let Err(error) = self.storage.create_audit_events(events).await {
+        );
+        if let Err(error) = self
+            .storage
+            .record_model_call(completion, call, left_out.into_iter().collect())
+            .await
+        {
             tracing::warn!(%error, "failed to record a completion in the audit record");
             return;
         }
@@ -857,13 +931,15 @@ impl LlmProvider for RecordingProvider {
             request.max_tokens,
             true,
         );
-        // A stream states the body it sent only where a wrapper replaced
-        // it, so a conversation's call is judged by the body its adapter
-        // builds, which is the one sent otherwise.
+        // A stream states the request it sent only where a wrapper replaced
+        // the body or its adapter prepares it as it sends. Otherwise the one
+        // its adapter builds is the one sent: the call's record keeps it, and
+        // a conversation's call is judged by it.
+        let built = self.inner.provider_request_snapshot(&request, true);
         if account.attribution.is_some() {
-            account.opening =
-                RequestOpening::of(&self.inner.provider_request_snapshot(&request, true)["body"]);
+            account.opening = RequestOpening::of(&built["body"]);
         }
+        account.sent_request = (!built["body"].is_null()).then_some(built);
         let pending = self.pending(account, &request.messages);
         Box::pin(RecordingStream {
             inner: self.inner.stream(request),
@@ -1091,6 +1167,124 @@ mod tests {
                 .contains("no provider is configured for model 'elsewhere'"),
             "{:?}",
             events[0].metadata
+        );
+    }
+
+    async fn stored_session(storage: &SqliteStorage) -> Uuid {
+        let topic = TopicStore::create(
+            storage,
+            NewTopic {
+                name: "calls".into(),
+                slug: "calls".into(),
+            },
+        )
+        .await
+        .unwrap();
+        storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap()
+            .id
+    }
+
+    /// A call says what it was for in its record and in the record's
+    /// summary, and one nobody named says nothing of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_completion_is_recorded_with_what_it_was_made_for() {
+        use swage_protocol::hosting::ModelCallPurpose;
+        use swage_provider::attribution::made_for;
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let provider = recording(&storage);
+        provider.complete(request(Some(8))).await.unwrap();
+        let unnamed = completions(&storage, 1).await;
+        assert_eq!(unnamed[0].metadata["purpose"], Value::Null);
+
+        made_for(
+            MadeFor::purpose(ModelCallPurpose::ConversationSummary),
+            provider.complete(request(Some(8))),
+        )
+        .await
+        .unwrap();
+        let events = completions(&storage, 2).await;
+        let named = events
+            .iter()
+            .find(|event| event.id != unnamed[0].id)
+            .expect("the second completion is recorded");
+        assert_eq!(named.metadata["purpose"], "conversation_summary");
+        assert_eq!(
+            named.summary,
+            "completion fixture-model cut off at its length limit, \
+             for a summary of earlier conversation"
+        );
+    }
+
+    /// A streamed call names the purpose set around the code that asked
+    /// for the stream, though the stream is read after that code returned.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_streamed_completion_is_recorded_with_what_it_was_made_for() {
+        use swage_protocol::hosting::ModelCallPurpose;
+        use swage_provider::attribution::made_for;
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let provider = recording(&storage);
+        let _chunks: Vec<StreamChunk> =
+            made_for(MadeFor::purpose(ModelCallPurpose::Reply), async {
+                provider.stream(request(None)).collect().await
+            })
+            .await;
+
+        let events = completions(&storage, 1).await;
+        assert_eq!(events[0].metadata["purpose"], "reply");
+    }
+
+    /// A call made outside any session, for work a session set going, is
+    /// recorded under that session with no turn of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_outside_a_session_is_recorded_under_the_session_that_caused_it() {
+        use swage_protocol::hosting::ModelCallPurpose;
+        use swage_provider::attribution::made_for;
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let session = stored_session(&storage).await;
+        let provider = recording(&storage);
+        made_for(
+            MadeFor::outside_a_session(ModelCallPurpose::WorkflowWakeCheck, Some(session)),
+            provider.complete(request(Some(8))),
+        )
+        .await
+        .unwrap();
+
+        let events = completions(&storage, 1).await;
+        assert_eq!(events[0].session_id, Some(session));
+        assert_eq!(events[0].metadata["turn_id"], Value::Null);
+        assert_eq!(events[0].metadata["purpose"], "workflow_wake_check");
+
+        // What a list of the session's calls shows is kept beside the
+        // event, and says what the event says.
+        let listed = storage
+            .list_model_calls(swage_storage::ModelCallFilter {
+                sessions: Some(vec![session]),
+                before: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed.calls.len(), 1);
+        let call = &listed.calls[0];
+        assert_eq!(call.id, events[0].id);
+        assert_eq!(call.session_id, Some(session));
+        assert_eq!(call.call.turn_id, None);
+        assert_eq!(call.call.purpose.as_deref(), Some("workflow_wake_check"));
+        assert_eq!(events[0].metadata["model"], call.call.model.as_str());
+        assert_eq!(events[0].metadata["outcome"], call.call.outcome.as_str());
+        assert_eq!(
+            events[0].metadata["output_tokens"].as_u64(),
+            call.call.output_tokens
+        );
+        assert_eq!(
+            events[0].metadata["duration_ms"].as_u64(),
+            call.call.duration_ms
         );
     }
 
@@ -1395,6 +1589,75 @@ mod tests {
         assert_eq!(record[0].cache_read_tokens, 3000);
         assert_eq!(record[0].cache_write_tokens, 3100);
         assert_eq!(record[0].stated_lifetime_seconds, Some(3600));
+    }
+
+    /// A streamed call's record holds the request its adapter built, which
+    /// is the one sent where nothing replaced it. One whose request never
+    /// left, or whose stream was stopped before its transport was handed
+    /// the request, holds none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_streamed_completion_is_recorded_with_the_request_it_sent() {
+        let streaming = |storage: &Arc<SqliteStorage>, chunks: Vec<StreamChunk>| {
+            let storage = Arc::clone(storage) as Arc<dyn Storage>;
+            RecordingProvider::new(
+                Arc::new(crate::test_support::MockProvider::new(chunks)),
+                Arc::clone(&storage),
+                SecretManager::new(storage),
+            )
+        };
+        let asked = || CompletionRequest {
+            messages: vec![ChatMessage::new(swage_core::Role::User, "What was sent")],
+            ..request(None)
+        };
+        let done = || StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        };
+        let recorded = |chunks: Vec<StreamChunk>| async move {
+            let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+            let _: Vec<StreamChunk> = streaming(&storage, chunks).stream(asked()).collect().await;
+            completions(&storage, 1).await.remove(0).metadata
+        };
+
+        let sent = recorded(vec![done()]).await;
+        assert_eq!(sent["streamed"], true);
+        assert_eq!(
+            sent["request"]["body"]["messages"][0]["content"][0]["text"],
+            "What was sent"
+        );
+
+        let left = swage_core::RequestDeparture::default();
+        left.mark();
+        let sent = recorded(vec![StreamChunk::ProviderRequestHeld(left), done()]).await;
+        assert!(sent["request"]["body"].is_object());
+
+        // A wrapper replaced the body: the record keeps the one that left.
+        let replaced = recorded(vec![
+            StreamChunk::ProviderRequestSent {
+                request: json!({ "body": { "marker": "as-it-left" } }),
+                destination: None,
+            },
+            done(),
+        ])
+        .await;
+        assert_eq!(replaced["request"]["body"]["marker"], "as-it-left");
+
+        let never_left = recorded(vec![
+            StreamChunk::ProviderRequestNotSent,
+            StreamChunk::Error {
+                message: "no connection".into(),
+            },
+        ])
+        .await;
+        assert_eq!(never_left["request"], Value::Null);
+
+        let held = recorded(vec![
+            StreamChunk::ProviderRequestHeld(swage_core::RequestDeparture::default()),
+            StreamChunk::Error {
+                message: "stopped".into(),
+            },
+        ])
+        .await;
+        assert_eq!(held["request"], Value::Null);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1715,7 +1978,7 @@ mod tests {
             for chunk in chunks {
                 account.take_chunk(chunk);
             }
-            let event = account.event(Uuid::new_v4(), Some(&[]), 0, None);
+            let (event, _) = account.event(Uuid::new_v4(), Some(&[]), 0, None);
             assert_eq!(event.metadata["input_tokens"], 12);
             assert_eq!(event.metadata["output_tokens"], 4);
         }
@@ -1732,7 +1995,7 @@ mod tests {
                     ..Default::default()
                 },
             ));
-            let event = account.event(Uuid::new_v4(), secrets, 0, None);
+            let (event, _) = account.event(Uuid::new_v4(), secrets, 0, None);
             assert!(!event.metadata.to_string().contains(&secret));
             if secrets.is_some() {
                 assert_eq!(
@@ -1755,7 +2018,7 @@ mod tests {
                 ..Default::default()
             },
         ));
-        let event = account.event(Uuid::new_v4(), Some(&[]), 0, None);
+        let (event, _) = account.event(Uuid::new_v4(), Some(&[]), 0, None);
         assert_eq!(event.metadata["input_tokens"], 40);
         assert_eq!(event.metadata["output_tokens"], 5);
     }

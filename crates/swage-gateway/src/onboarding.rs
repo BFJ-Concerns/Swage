@@ -164,6 +164,9 @@ pub struct RecoveryScheduleRecord {
     pub creator: ScheduleCreator,
     pub delivery_routing: serde_json::Value,
     pub gate: Option<GateConfig>,
+    /// Absent from a bundle made before schedules could run one.
+    #[serde(default)]
+    pub script: Option<swage_storage::ScheduleScript>,
     pub next_run_at: Option<DateTime<Utc>>,
     pub last_run_at: Option<DateTime<Utc>>,
 }
@@ -337,7 +340,7 @@ pub async fn create_channel_link_code(
         .into_iter()
         .find(|code| code.code == link_code)
         .ok_or_else(|| GatewayError::ConfigError("issued channel link code is missing".into()))?;
-    let mut snapshot = serde_json::to_value(stored)
+    let mut snapshot = serde_json::to_value(&stored)
         .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
     snapshot["code"] = serde_json::json!("[REDACTED]");
     crate::config_change::record_config_change(
@@ -359,6 +362,9 @@ pub async fn create_channel_link_code(
         integration: integration.into(),
         link_code,
         expires_at,
+        topic_id: stored.topic_id,
+        agent_id: stored.agent_id,
+        home_target: stored.home_target,
     })
 }
 
@@ -550,6 +556,7 @@ async fn gateway_recovery_bundle(state: &AppState) -> Result<GatewayRecoveryBund
                 creator: schedule.creator,
                 delivery_routing: schedule.delivery_routing,
                 gate: schedule.gate,
+                script: schedule.script,
                 next_run_at: schedule.next_run_at,
                 last_run_at: schedule.last_run_at,
             })
@@ -709,8 +716,8 @@ pub async fn import_gateway_recovery_bundle(
 
     for secret in bundle.secrets {
         state
-            .storage
-            .create_secret(swage_storage::NewSecretRecord {
+            .secret_manager
+            .store_secret(swage_storage::NewSecretRecord {
                 id: secret.id,
                 name: secret.name,
                 material_kind: secret.material_kind,
@@ -734,6 +741,7 @@ pub async fn import_gateway_recovery_bundle(
             state.storage.revoke_secret(secret.id).await?;
         }
     }
+    state.secret_manager.refresh_registered_values().await;
 
     for link in bundle.channel_links {
         state
@@ -808,6 +816,7 @@ pub async fn import_gateway_recovery_bundle(
             creator: schedule.creator,
             delivery_routing: schedule.delivery_routing,
             gate: schedule.gate,
+            script: schedule.script,
             next_run_at: schedule.next_run_at,
             last_run_at: schedule.last_run_at,
         };
@@ -923,6 +932,9 @@ pub async fn list_channel_link_codes(
                 integration: code.integration,
                 link_code: code.code,
                 expires_at: code.expires_at,
+                topic_id: code.topic_id,
+                agent_id: code.agent_id,
+                home_target: code.home_target,
             })
             .collect(),
     ))

@@ -44,6 +44,13 @@
             "description": "Whether the gate applies to this gateway's binding at all.",
             "type": "boolean"
           },
+          "kept_for": {
+            "description": "The name the web UI keeps a person's unsent writing under in their\nbrowser: one for this install and the sign-in it gives, changing\nwhen either does, so a browser shows what it kept only to the\ninstall and sign-in it was written under. Absent from a request that\nis not admitted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "mode": {
             "$ref": "#/components/schemas/AccessGateMode"
           }
@@ -369,11 +376,22 @@
             "type": "array"
           },
           "loaded_skills": {
-            "description": "Skills included in this turn's opening context, in assembly order.",
+            "description": "Skills whose instructions the turn's first request carried whole,\nahead of the conversation or in it, in assembly order.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "opening": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpeningAccount"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Which turn's opening the turn's requests began with. Absent where a\nconversation's opening is built again for each turn."
           },
           "provider_attempts": {
             "default": [],
@@ -391,6 +409,13 @@
                 "type": "null"
               }
             ]
+          },
+          "tool_definitions": {
+            "description": "The definition of each tool sent with the turn's requests, which a\nprovider is sent apart from `elements` and `total_tokens` leaves out.\nEmpty in a record made before they were measured.",
+            "items": {
+              "$ref": "#/components/schemas/ToolDefinitionReport"
+            },
+            "type": "array"
           },
           "tool_scope": {
             "anyOf": [
@@ -433,6 +458,21 @@
           "warnings",
           "errors",
           "duration"
+        ],
+        "type": "object"
+      },
+      "AttachedMaterialsResponse": {
+        "description": "The reference material attached to a conversation now, oldest first.\nMaterial that was removed, or moved to a topic or another conversation,\nis not in it.",
+        "properties": {
+          "materials": {
+            "items": {
+              "$ref": "#/components/schemas/MaterialTitle"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "materials"
         ],
         "type": "object"
       },
@@ -702,6 +742,24 @@
           }
         ]
       },
+      "ChangeSecretRequest": {
+        "description": "Change what a secret is listed as and what is kept with it. Its value\nstays as it is.",
+        "properties": {
+          "details": {
+            "$ref": "#/components/schemas/LoginDetails",
+            "description": "All that is kept with it from now on: a detail left out is cleared."
+          },
+          "name": {
+            "description": "What the secret is listed as from now on, which is also the name a\nprogram asks for it by.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "details"
+        ],
+        "type": "object"
+      },
       "ChannelLinkCodeListResponse": {
         "description": "The readable, unredeemed codes, represented on the wire as an array.",
         "items": {
@@ -712,15 +770,33 @@
       "ChannelLinkCodeResponse": {
         "description": "A short-lived, single-use channel link code.",
         "properties": {
+          "agent_id": {
+            "description": "The agent the chat will talk to; absent for `gateway`, the default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "expires_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "home_target": {
+            "description": "Where else the chat's replies will be sent; absent for the chat alone."
           },
           "integration": {
             "type": "string"
           },
           "link_code": {
             "type": "string"
+          },
+          "topic_id": {
+            "description": "The topic the chat will be linked to; absent for the general scope.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2037,6 +2113,18 @@
             "default": null,
             "description": "Defaults to local-record-only routing when omitted."
           },
+          "script": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScheduleScript"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A script to run before the agent wakes, or in its place."
+          },
           "session": {
             "$ref": "#/components/schemas/SessionPolicy"
           },
@@ -2054,11 +2142,22 @@
       "CreateSecretRequest": {
         "properties": {
           "backend_kind": {
-            "description": "Where the value lives: `managed`, kept by the gateway, which needs\n`value`; or `env` or `file`, read from the gateway's environment or a\nfile on its host, which needs `external_reference`. An agent stores\nonly a `managed` secret.",
+            "description": "Where the value lives: `managed`, kept by the gateway, which needs\n`value`; or `env`, `file` or `command`, read from the gateway's\nenvironment, from a file on its host or from what a command prints\nthere, which needs `external_reference`. An agent stores only a\n`managed` secret.",
             "type": "string"
           },
+          "details": {
+            "$ref": "#/components/schemas/LoginDetails",
+            "default": {
+              "agents": null,
+              "kept_until": null,
+              "purpose": null,
+              "username": null,
+              "waits_for_yes": false
+            },
+            "description": "What is kept with a login beside its value."
+          },
           "external_reference": {
-            "description": "The environment variable's name for `env`, or the file's path for\n`file`.",
+            "description": "The environment variable's name for `env`, the file's path for\n`file`, or the command line for `command`.",
             "type": [
               "string",
               "null"
@@ -2087,7 +2186,7 @@
             ]
           },
           "scope_kind": {
-            "description": "What may use the secret: `global` for anything in the installation,\n`plugin` or `provider` for the one `scope_id` names, or `site` for the\none website it may be entered on.",
+            "description": "What the secret is for: `global` for anything in the installation,\n`plugin` for the one plugin `scope_id` names, `site` for the one\nwebsite it may be entered on, or `provider` for a model provider's\nkey, which is given to no plugin or website. `provider` does not hold\nthe key to the provider `scope_id` names: any provider the person's\nconfiguration points at the key sends it.",
             "type": "string"
           },
           "value": {
@@ -3017,6 +3116,27 @@
             "$ref": "#/components/schemas/AccessGateMode",
             "description": "How a binding beyond loopback gates requests; loopback is never gated."
           },
+          "egress_hosts": {
+            "description": "The hosts a sandboxed command reaches without the request judge being\nasked, each an exact host or `*.suffix`. Read only while\n`sandbox_network` is `proxy`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "environment_passthrough": {
+            "description": "The gateway's environment variables, by name, that every command\nstarted for an agent is also given. The install's alone, set in its\nconfiguration file and read when the gateway starts.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "local_sockets": {
+            "description": "The local sockets a sandboxed command may connect to beyond its own,\neach a socket or a folder of them, by absolute path or from `~/`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "permission_preset": {
             "$ref": "#/components/schemas/PermissionPreset",
             "description": "The preset a new session in the scope starts under."
@@ -3046,7 +3166,10 @@
           "require_approval",
           "access_gate",
           "permission_preset",
-          "questions_skipped"
+          "questions_skipped",
+          "local_sockets",
+          "egress_hosts",
+          "environment_passthrough"
         ],
         "type": "object"
       },
@@ -3227,6 +3350,17 @@
               }
             ],
             "description": "The default effort the model's listing gives, where a turn on the\nmodel takes it when nothing else names one. Unset where the listing\ngives none, or gives a reasoning switch's on or off that the control\nserving the model does not take; a reader of the listing's own value\nwould otherwise show a level the listing never named."
+          },
+          "served_default": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Effort"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The effort a turn on the model is served where neither its caller\nnor its session names one: the model's own default, else its\nlisting's, as the model takes it. A level the model lacks is given\nas the level it is clamped to, and a reasoning switch's as the level\nasked, which reads as on unless it is `off`. Unset where no source\ngives a default or no request carries one, and the model then\nreasons as its provider has it reason."
           },
           "switch_on": {
             "anyOf": [
@@ -3605,6 +3739,17 @@
       },
       "GenerateSecretRequest": {
         "properties": {
+          "details": {
+            "$ref": "#/components/schemas/LoginDetails",
+            "default": {
+              "agents": null,
+              "kept_until": null,
+              "purpose": null,
+              "username": null,
+              "waits_for_yes": false
+            },
+            "description": "What is kept with a login beside its value."
+          },
           "length": {
             "description": "Requested total length. Shorter values are raised to the minimum for\nthe material kind. The default is 32 characters.",
             "format": "uint",
@@ -3638,7 +3783,7 @@
             ]
           },
           "scope_kind": {
-            "description": "What may use the secret: `global` for anything in the installation,\n`plugin` or `provider` for the one `scope_id` names, or `site` for the\none website it may be entered on.",
+            "description": "What the secret is for: `global` for anything in the installation,\n`plugin` for the one plugin `scope_id` names, `site` for the one\nwebsite it may be entered on, or `provider` for a model provider's\nkey, which is given to no plugin or website. `provider` does not hold\nthe key to the provider `scope_id` names: any provider the person's\nconfiguration points at the key sends it.",
             "type": "string"
           }
         },
@@ -4107,6 +4252,65 @@
         "x-settings-panel": "automation",
         "x-settings-save-route": "general"
       },
+      "KeptUntil": {
+        "description": "How long a login is kept. One with none of these is kept until somebody\nremoves it.",
+        "oneOf": [
+          {
+            "description": "Until this moment.",
+            "properties": {
+              "at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "kind": {
+                "const": "date",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "at"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Until this conversation is archived or deleted.",
+            "properties": {
+              "kind": {
+                "const": "conversation",
+                "type": "string"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Until this schedule has made its last run or is deleted.",
+            "properties": {
+              "kind": {
+                "const": "schedule",
+                "type": "string"
+              },
+              "schedule_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "schedule_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "KnowledgeSearchResponse": {
         "properties": {
           "guidance": {
@@ -4457,6 +4661,220 @@
         ],
         "type": "string"
       },
+      "LoginDetails": {
+        "description": "What is kept with a login beside its value.",
+        "properties": {
+          "agents": {
+            "default": null,
+            "description": "The ids of the agents that may use it. Left out, any agent may, as far\nas its own permissions let it; an empty list lets none.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "kept_until": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/KeptUntil"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "When the login is removed. Left out, it is kept until somebody removes\nit."
+          },
+          "purpose": {
+            "default": null,
+            "description": "What the login is for, in the words of whoever stored it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "default": null,
+            "description": "The user name or address it signs in with.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "waits_for_yes": {
+            "default": false,
+            "description": "Whether an agent waits for the person's yes before it uses the login.\nThe unrestricted preset asks nothing, so it does not wait.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "LoginRequest": {
+        "description": "A login an agent asked the person to store. It holds what the agent said\nof the login and never the login's value.",
+        "properties": {
+          "agent_id": {
+            "description": "The agent that asked, which is among those that may use the login once\nit is stored.",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "material_kind": {
+            "description": "The kind of login it asked for, as `material_kind` names one.",
+            "type": "string"
+          },
+          "name": {
+            "description": "What the agent would have the login listed as.",
+            "type": "string"
+          },
+          "purpose": {
+            "description": "What the agent said it is for.",
+            "type": "string"
+          },
+          "secret_id": {
+            "description": "The stored login, while it is kept.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "settled_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "site": {
+            "description": "The one website it is for, where the agent named one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/LoginRequestState"
+          },
+          "turn_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "session_id",
+          "agent_id",
+          "name",
+          "purpose",
+          "material_kind",
+          "state",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "LoginRequestListResponse": {
+        "description": "The logins agents are waiting for the person to store, oldest first.",
+        "properties": {
+          "requests": {
+            "items": {
+              "$ref": "#/components/schemas/LoginRequest"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "requests"
+        ],
+        "type": "object"
+      },
+      "LoginRequestState": {
+        "description": "What became of an agent's request for a login.",
+        "oneOf": [
+          {
+            "const": "waiting",
+            "description": "The person has not answered it.",
+            "type": "string"
+          },
+          {
+            "const": "stored",
+            "description": "The person stored the login.",
+            "type": "string"
+          },
+          {
+            "const": "declined",
+            "description": "The person said no.",
+            "type": "string"
+          }
+        ]
+      },
+      "LoginsConfig": {
+        "additionalProperties": false,
+        "description": "A password store of the person's own that keeps the logins they store\nfrom then on, in place of Swage's. The gateway runs these commands on\nits host as the person, each with the login's id in `SWAGE_LOGIN_ID`\nand its name in `SWAGE_LOGIN_NAME`.",
+        "properties": {
+          "read_command": {
+            "default": "",
+            "description": "A shell command that prints a login your own password store keeps. It runs each time the login is used.",
+            "title": "Command that reads a login",
+            "type": "string",
+            "x-input-label": "Read a login with",
+            "x-settings-host-reach": true,
+            "x-settings-levels": [
+              "Global"
+            ]
+          },
+          "remove_command": {
+            "default": "",
+            "description": "A shell command that removes a login from your own password store.",
+            "title": "Command that removes a login",
+            "type": "string",
+            "x-input-label": "Remove a login with",
+            "x-settings-host-reach": true,
+            "x-settings-levels": [
+              "Global"
+            ]
+          },
+          "save_command": {
+            "default": "",
+            "description": "A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID saying which it is and SWAGE_LOGIN_NAME what it is called. File each login under its id: its name can be changed. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.",
+            "title": "Command that saves a login",
+            "type": "string",
+            "x-input-label": "Save a login with",
+            "x-settings-host-reach": true,
+            "x-settings-levels": [
+              "Global"
+            ]
+          }
+        },
+        "required": [
+          "save_command",
+          "read_command",
+          "remove_command"
+        ],
+        "type": "object",
+        "x-settings-panel": "automation",
+        "x-settings-save-route": "general"
+      },
       "ManagedSecretEncryptionDiagnostics": {
         "properties": {
           "detail": {
@@ -4571,6 +4989,23 @@
           "content_text",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "MaterialTitle": {
+        "description": "A material as a list of what is attached names it, without its text.",
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title"
         ],
         "type": "object"
       },
@@ -5332,6 +5767,48 @@
         "additionalProperties": false,
         "description": "What one model's tokens cost.",
         "properties": {
+          "cache_read_price_per_mtok": {
+            "default": null,
+            "description": "Price of a million input tokens the provider read from its prompt cache, in microcents. Left out, input the cache served is priced as any other input.",
+            "format": "int64",
+            "minimum": 0,
+            "title": "Cached input price per million tokens",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "x-settings-levels": [
+              "Global"
+            ]
+          },
+          "cache_write_long_price_per_mtok": {
+            "default": null,
+            "description": "Price of a million input tokens the provider wrote to its prompt cache for the longer of the two lifetimes it sells, in microcents. Left out, such a write is priced as any other write to the cache.",
+            "format": "int64",
+            "minimum": 0,
+            "title": "Longer cache write price per million tokens",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "x-settings-levels": [
+              "Global"
+            ]
+          },
+          "cache_write_price_per_mtok": {
+            "default": null,
+            "description": "Price of a million input tokens the provider wrote to its prompt cache, in microcents. Left out, input written to the cache is priced as any other input.",
+            "format": "int64",
+            "minimum": 0,
+            "title": "Cache write price per million tokens",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "x-settings-levels": [
+              "Global"
+            ]
+          },
           "input_price_per_mtok": {
             "default": 0,
             "description": "Price of a million input tokens, in microcents.",
@@ -5598,6 +6075,67 @@
           "control"
         ],
         "type": "object"
+      },
+      "OpeningAccount": {
+        "description": "What a turn's requests held ahead of the conversation, and what the turn\nsaid had changed since that was first sent.",
+        "properties": {
+          "first_sent_by": {
+            "description": "The turn that first sent this opening: the turn itself where it\nopened afresh.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "opened_for": {
+            "$ref": "#/components/schemas/OpeningReason",
+            "description": "Why that turn opened afresh."
+          },
+          "told": {
+            "description": "What had changed since, each by what it is about, that this turn told\nthe model after the conversation so far.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "first_sent_by",
+          "opened_for"
+        ],
+        "type": "object"
+      },
+      "OpeningReason": {
+        "description": "Why a turn sent a new opening and not the one its conversation had.",
+        "oneOf": [
+          {
+            "const": "first",
+            "description": "The conversation had none.",
+            "type": "string"
+          },
+          {
+            "const": "model",
+            "description": "Another model answers now, which holds nothing of what the last one\nwas sent.",
+            "type": "string"
+          },
+          {
+            "const": "tools",
+            "description": "A tool was added or its definition altered. A model can be offered a\ntool only among the definitions, ahead of everything else.",
+            "type": "string"
+          },
+          {
+            "const": "compaction",
+            "description": "A summary took the place of the earlier conversation, or messages\nwere left out of it that told of a change since.",
+            "type": "string"
+          },
+          {
+            "const": "assembly",
+            "description": "What composes the context leaves out other elements than it did.",
+            "type": "string"
+          },
+          {
+            "const": "unrecoverable",
+            "description": "The opening as it was sent could no longer be read back whole: it\nheld a value since registered as a secret, or its record was damaged.",
+            "type": "string"
+          }
+        ]
       },
       "OrientationCardResult": {
         "properties": {
@@ -6889,7 +7427,7 @@
         "type": "object"
       },
       "ProviderCallPlacement": {
-        "description": "The wrappers placed around every call the install makes to a provider,\nas the gateway read them when it started. Nothing the gateway serves\nchanges them: the person at the machine edits `file` and restarts.",
+        "description": "The wrappers placed around every call the install makes to a provider,\nas the gateway read them when it started. A change saved since is among\nthem after the next start.",
         "properties": {
           "file": {
             "description": "Where the placement is set: the file's path on the gateway's host.",
@@ -7369,6 +7907,71 @@
             "description": "Where the turn's model takes no tools: that answer, where it comes\nfrom and why. The turn was offered no tools."
           }
         },
+        "type": "object"
+      },
+      "ProviderWrapperChoice": {
+        "additionalProperties": false,
+        "description": "A provider wrapper named as a placement names it.",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "revision": {
+            "description": "The plugin revision placed; no other revision stands in for it.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wrapper": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "plugin",
+          "wrapper",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "ProviderWrapperSettings": {
+        "description": "The saved list of wrappers around the install's provider calls, which\nthe gateway takes up when it starts, and what can be added to it.",
+        "properties": {
+          "file": {
+            "description": "The file the list is kept in, on the gateway's host.",
+            "type": "string"
+          },
+          "offered": {
+            "description": "Every wrapper an installed plugin is serving now, at the revision it\nserves.",
+            "items": {
+              "$ref": "#/components/schemas/ProviderWrapperChoice"
+            },
+            "type": "array"
+          },
+          "problem": {
+            "description": "Why the file cannot be read as a list, so `saved` is empty and the\ngateway would not start; absent where it can.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "restart_required": {
+            "description": "Whether the saved list differs from the one in force, which a\nrestart settles.",
+            "type": "boolean"
+          },
+          "saved": {
+            "description": "The saved wrappers, in the order a request passes them, each with\nwhether it could be met now.",
+            "items": {
+              "$ref": "#/components/schemas/PlacedProviderWrapper"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "file",
+          "saved",
+          "restart_required",
+          "offered"
+        ],
         "type": "object"
       },
       "PythonExecuteToolConfig": {
@@ -8599,7 +9202,7 @@
       "RotateSecretRequest": {
         "properties": {
           "external_reference": {
-            "description": "Where an `env` or `file` secret is read from now on. An agent cannot\nchange it.",
+            "description": "Where an `env`, `file` or `command` secret is read from now on. An\nagent cannot change it.",
             "type": [
               "string",
               "null"
@@ -8788,9 +9391,36 @@
         ],
         "type": "object"
       },
+      "SaveProviderWrappersRequest": {
+        "additionalProperties": false,
+        "description": "Replaces the list of wrappers around the install's provider calls.",
+        "properties": {
+          "replaces": {
+            "description": "The saved list this one was made from, as it was read. Given, the\nsave is refused where another list has been saved since.",
+            "items": {
+              "$ref": "#/components/schemas/ProviderWrapperChoice"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "wrappers": {
+            "description": "The wrappers in the order a request passes them; its reply passes\nthem in reverse. An empty list places none.",
+            "items": {
+              "$ref": "#/components/schemas/ProviderWrapperChoice"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "wrappers"
+        ],
+        "type": "object"
+      },
       "SaveSecuritySettingsRequest": {
         "additionalProperties": false,
-        "description": "Changes to a scope's security overrides. Absent fields leave stored\noverrides unchanged; explicit null clears an override so the scope\nbeneath decides again. A supplied approval list replaces that list.",
+        "description": "Changes to a scope's security overrides. Absent fields leave stored\noverrides unchanged; explicit null clears an override so the scope\nbeneath decides again. A supplied list replaces the scope's stored one.",
         "properties": {
           "access_gate": {
             "anyOf": [
@@ -8802,6 +9432,24 @@
               }
             ],
             "description": "Install scope only; a topic's request carrying it is refused."
+          },
+          "egress_hosts": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "local_sockets": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "permission_preset": {
             "anyOf": [
@@ -8934,6 +9582,17 @@
               "string",
               "null"
             ]
+          },
+          "logins": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LoginsConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "memory": {
             "anyOf": [
@@ -9095,6 +9754,17 @@
               "null"
             ]
           },
+          "last_script_run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScriptRun"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The latest run of this schedule's script: when it ran, whether it\nfailed, and the opening of what it wrote. The run itself keeps the\nwhole."
+          },
           "message": {
             "type": "string"
           },
@@ -9107,6 +9777,16 @@
           },
           "routing": {
             "$ref": "#/components/schemas/DeliveryRoutingRequest"
+          },
+          "script": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScheduleScript"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "session": {
             "$ref": "#/components/schemas/SessionPolicy"
@@ -9267,8 +9947,18 @@
               "null"
             ]
           },
+          "script": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScriptRun"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "session_id": {
-            "description": "The session the run executed in — created fresh or continued,\ndepending on the schedule's session policy. Absent when the run\nnever reached a session (gated out, or skipped for overlap).",
+            "description": "The session the run executed in — created fresh or continued,\ndepending on the schedule's session policy. Absent when the run\nnever reached a session (gated out, skipped for overlap, or settled\nby the schedule's script).",
             "format": "uuid",
             "type": [
               "string",
@@ -9368,6 +10058,65 @@
           }
         ]
       },
+      "ScheduleScript": {
+        "description": "A script a schedule runs before anything else, with no model involved.\n\nIt runs as a command of the schedule's own agent would: in the folder,\nunder the permissions and in the sandbox that agent's shell has. A script\nthat does not end with exit status 0 fails its run and wakes nobody.",
+        "properties": {
+          "command": {
+            "description": "The script, as `sh` reads it.",
+            "type": "string"
+          },
+          "then": {
+            "$ref": "#/components/schemas/ScriptFollowUp",
+            "description": "What a script that ends well leads to."
+          },
+          "timeout_secs": {
+            "description": "How long the script may run, in seconds. Absent, it has as long as\nits agent's shell commands have.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "command",
+          "then"
+        ],
+        "type": "object"
+      },
+      "ScheduleScriptUpdate": {
+        "description": "How an update touches a schedule's script. Absent on an update leaves\nthe script as it stands, as with [`ScheduleGateUpdate`].",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ScheduleScript",
+            "description": "Install this script, replacing any existing one.",
+            "properties": {
+              "action": {
+                "const": "set",
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Remove the script entirely.",
+            "properties": {
+              "action": {
+                "const": "clear",
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ScheduleSpec": {
         "description": "When a schedule fires.\n\n- `one_shot` — a single RFC 3339 instant.\n- `interval` — natural-language `\"every N seconds|minutes|hours|days\"`.\n- `cron` — a cron expression (seconds-resolution, as parsed by the\n  `cron` crate).",
         "oneOf": [
@@ -9456,6 +10205,113 @@
         ],
         "type": "object"
       },
+      "ScriptFollowUp": {
+        "description": "What a schedule does once its script has ended well.",
+        "oneOf": [
+          {
+            "const": "wake_agent",
+            "description": "Wake the agent with what the script wrote, unless the last line it\nwrote is `{\"wakeAgent\": false}`, which says there is nothing to do.",
+            "type": "string"
+          },
+          {
+            "const": "deliver_output",
+            "description": "The script is the whole job: what it wrote is delivered as it stands\nand no model runs. A script that wrote nothing delivers nothing.",
+            "type": "string"
+          }
+        ]
+      },
+      "ScriptResult": {
+        "description": "What a schedule's script came to on one run.",
+        "oneOf": [
+          {
+            "const": "nothing_to_do",
+            "description": "It said there was nothing to do, so no agent was woken.",
+            "type": "string"
+          },
+          {
+            "const": "wake_agent",
+            "description": "It ended well and left the rest to the agent.",
+            "type": "string"
+          },
+          {
+            "const": "done",
+            "description": "It ended well and was the whole job.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "It ended badly, ran out of time, or could not be run.",
+            "type": "string"
+          },
+          {
+            "const": "stopped",
+            "description": "It was stopped before it ended: by a person or an agent, by the\ngateway stopping, or because what it belonged to was deleted or\nchanged under it.",
+            "type": "string"
+          }
+        ]
+      },
+      "ScriptRun": {
+        "description": "A schedule's script as one run of the schedule ran it.",
+        "properties": {
+          "ended_at": {
+            "description": "Absent while the script runs. Where the gateway went down without\nending the script, this is when it was next started.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "errors": {
+            "description": "What it wrote to standard error.",
+            "type": "string"
+          },
+          "exit_code": {
+            "description": "Absent where the script did not end by itself.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "output": {
+            "description": "What it wrote to standard output.",
+            "type": "string"
+          },
+          "problem": {
+            "description": "Why it counts as failed, where it does.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScriptResult"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Absent exactly where `ended_at` is."
+          },
+          "script": {
+            "$ref": "#/components/schemas/ScheduleScript",
+            "description": "The script as it stood when it ran."
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "script",
+          "started_at",
+          "output",
+          "errors"
+        ],
+        "type": "object"
+      },
       "SearchProviderConfig": {
         "additionalProperties": false,
         "description": "The web search backend. Unset, web search is off.",
@@ -9491,6 +10347,13 @@
           "managed_backend": {
             "$ref": "#/components/schemas/ManagedSecretEncryptionDiagnostics"
           },
+          "problems": {
+            "description": "The active secrets among them that need the person's attention.",
+            "items": {
+              "$ref": "#/components/schemas/SecretProblem"
+            },
+            "type": "array"
+          },
           "secrets": {
             "items": {
               "$ref": "#/components/schemas/SecretResponse"
@@ -9500,7 +10363,65 @@
         },
         "required": [
           "secrets",
+          "problems",
           "managed_backend"
+        ],
+        "type": "object"
+      },
+      "SecretProblem": {
+        "description": "A stored secret that cannot be used, or that Swage does not hide.",
+        "properties": {
+          "detail": {
+            "description": "What is wrong and what can be done about it, in words for the person.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SecretProblemKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "secret_id",
+          "name",
+          "kind",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "SecretProblemKind": {
+        "oneOf": [
+          {
+            "const": "unreadable",
+            "description": "Its value cannot be read, so what needs it may not work.",
+            "type": "string"
+          },
+          {
+            "const": "too_short_to_hide",
+            "description": "Its value is so short that it is left as it is wherever it appears.",
+            "type": "string"
+          }
+        ]
+      },
+      "SecretRemovalResponse": {
+        "description": "The secret that was removed, with its value.",
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
         ],
         "type": "object"
       },
@@ -9513,8 +10434,11 @@
             "format": "date-time",
             "type": "string"
           },
+          "details": {
+            "$ref": "#/components/schemas/LoginDetails"
+          },
           "external_reference": {
-            "description": "Where an `env` or `file` secret's value is read from: the\nenvironment variable's name or the file's path on the gateway host.\nAbsent for a managed secret, whose value the gateway holds.",
+            "description": "Where an `env`, `file` or `command` secret's value is read from: the\nenvironment variable's name, the file's path on the gateway host or\nthe command line run there. Absent for a managed secret, whose value\nthe gateway holds.",
             "type": [
               "string",
               "null"
@@ -9523,6 +10447,14 @@
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "last_used_at": {
+            "description": "When its value was last read to be used, by whatever used it.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "material_kind": {
             "type": "string"
@@ -9533,6 +10465,13 @@
           },
           "owner_kind": {
             "type": "string"
+          },
+          "presented_by_swage": {
+            "description": "The part of Swage that takes a secret of this kind and presents it\nitself. Such a secret is given to no agent and no program one runs;\none without this is a login they may be allowed to use.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "reference": {
             "type": "string"
@@ -9578,7 +10517,8 @@
           "metadata",
           "status",
           "created_at",
-          "updated_at"
+          "updated_at",
+          "details"
         ],
         "type": "object"
       },
@@ -9641,6 +10581,26 @@
               }
             ],
             "description": "Install scope only; a topic's request carrying it is refused."
+          },
+          "egress_hosts": {
+            "description": "Replaces the list the scope beneath gives.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "local_sockets": {
+            "description": "Replaces the list the scope beneath gives.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "permission_preset": {
             "anyOf": [
@@ -10217,7 +11177,7 @@
             "type": "object"
           },
           {
-            "description": "A session row may have changed or entered or left a list. Refetch\nsession lists to read the current rows from the gateway.",
+            "description": "A session row may have changed or entered or left a list, or what\nthe session holds beside its messages changed: its model, its\neffort, its branches. Refetch session lists to read the current rows\nfrom the gateway, and in a view of the session, what it shows of\nthose.",
             "properties": {
               "session_id": {
                 "format": "uuid",
@@ -10225,6 +11185,24 @@
               },
               "type": {
                 "const": "session_updated",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The reference material attached to a session changed: some was\nattached, removed, restored or moved. A view that lists the session's\nmaterial refetches the list. No session list changes with it, and a\nturn's start and end are not told this way, so the list is read only\nwhen it may have changed.",
+            "properties": {
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "session_materials_changed",
                 "type": "string"
               }
             },
@@ -10248,7 +11226,7 @@
             "type": "object"
           },
           {
-            "description": "Topics or install settings changed. Refetch their current readings.",
+            "description": "The topics there are, what a topic is set up with (its folders and\nits default surfaces among it), or install settings changed. Refetch\ntheir current readings.",
             "properties": {
               "type": {
                 "const": "settings_changed",
@@ -11612,6 +12590,9 @@
             "description": "How many models each provider's saved listing names as last read,\nincluding those it says answer no chat, which the listing alone\ndoes not offer: one is offered only as the default or by a row the\nowner keeps for it. A provider whose listing has not been read from\nits endpoint has none.",
             "type": "object"
           },
+          "logins": {
+            "$ref": "#/components/schemas/LoginsConfig"
+          },
           "memory": {
             "$ref": "#/components/schemas/MemoryConfig"
           },
@@ -11673,6 +12654,7 @@
           "judge",
           "memory",
           "attachments",
+          "logins",
           "voice",
           "observability",
           "context",
@@ -11914,6 +12896,11 @@
           {
             "const": "gate",
             "description": "The gate model decided no work was needed.",
+            "type": "string"
+          },
+          {
+            "const": "script",
+            "description": "The schedule's script said there was nothing to do.",
             "type": "string"
           },
           {
@@ -12164,6 +13151,44 @@
           "id",
           "before",
           "after"
+        ],
+        "type": "object"
+      },
+      "StoreRequestedLoginRequest": {
+        "description": "The login the person entered for an agent's request.",
+        "properties": {
+          "details": {
+            "$ref": "#/components/schemas/LoginDetails",
+            "default": {
+              "agents": null,
+              "kept_until": null,
+              "purpose": null,
+              "username": null,
+              "waits_for_yes": false
+            }
+          },
+          "material_kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "site": {
+            "default": null,
+            "description": "The one website the login may be entered on. Left out, it is kept for\nany program or website an allowed agent signs in to.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "value",
+          "material_kind"
         ],
         "type": "object"
       },
@@ -12864,7 +13889,7 @@
       },
       "ToolConfig": {
         "additionalProperties": false,
-        "description": "How tools run and which of them an agent may call. The permission\nrules (`allow`, `deny`, `bundles`, `require_approval`) sit at the top\nof this table and form `permissions` in Rust; `require_approval` is\nsaved through the Security settings. The tables `python_execute`,\n`search` and `browser` overlay field by field. Settings edits\n`search`, `allow`, `deny` and `bundles` with editors of their own, as\ntables and rule lists the shared renderer has no control for; the\nother fields have no Settings control, and a general save carries them\nunchanged.",
+        "description": "How tools run and which of them an agent may call. The permission\nrules (`allow`, `deny`, `bundles`, `require_approval`) sit at the top\nof this table and form `permissions` in Rust; `require_approval` is\nsaved through the Security settings. The tables `python_execute`,\n`search` and `browser` overlay field by field. Settings edits\n`search`, `allow`, `deny` and `bundles` with editors of their own, as\ntables and rule lists the shared renderer has no control for; the\nfields without a label have no Settings control, and a general save\ncarries them unchanged.",
         "properties": {
           "allow": {
             "description": "Tool names, bundle names, or `*` for every tool.",
@@ -12940,10 +13965,18 @@
             "description": "The web search backend. Unset, web search is off."
           },
           "shell_timeout_secs": {
-            "description": "Default time limit in seconds for shell commands. A call can override it with timeout_secs.",
+            "default": 300,
+            "description": "Seconds a shell command may run before it is stopped, unless the agent's call asks for a limit of its own.",
             "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
+            "minimum": 1,
+            "title": "Shell command time limit",
+            "type": "integer",
+            "x-input-label": "Shell command time limit in seconds",
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ]
           }
         },
         "required": [
@@ -13029,10 +14062,18 @@
             "description": "The web search backend. Unset, web search is off."
           },
           "shell_timeout_secs": {
-            "description": "Default time limit in seconds for shell commands. A call can override it with timeout_secs.",
+            "default": 300,
+            "description": "Seconds a shell command may run before it is stopped, unless the agent's call asks for a limit of its own.",
             "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
+            "minimum": 1,
+            "title": "Shell command time limit",
+            "type": "integer",
+            "x-input-label": "Shell command time limit in seconds",
+            "x-settings-levels": [
+              "Global",
+              "Topic",
+              "Agent"
+            ]
           }
         },
         "required": [
@@ -13044,6 +14085,25 @@
           "allow",
           "deny",
           "bundles"
+        ],
+        "type": "object"
+      },
+      "ToolDefinitionReport": {
+        "description": "What the definition of one tool adds to each request.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "token_count": {
+            "description": "Estimated as the elements' tokens are.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "token_count"
         ],
         "type": "object"
       },
@@ -14278,6 +15338,18 @@
               }
             ],
             "default": null
+          },
+          "script": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScheduleScriptUpdate"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Set or clear the script. Absent leaves the existing script untouched."
           },
           "spec": {
             "anyOf": [
@@ -18721,6 +19793,112 @@
         "summary": "Whether this machine can run the per-turn sandbox, as the gateway found when it started, and whether the install asks for it."
       }
     },
+    "/api/login-requests": {
+      "get": {
+        "operationId": "list_login_requests",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginRequestListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the logins agents are waiting for the person to store, in one conversation or in all."
+      }
+    },
+    "/api/login-requests/{id}/decline": {
+      "post": {
+        "operationId": "decline_login_request",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginRequest"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Decline to store a login an agent asked for."
+      }
+    },
+    "/api/login-requests/{id}/store": {
+      "post": {
+        "operationId": "store_requested_login",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StoreRequestedLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginRequest"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Store the login the person entered for an agent's request, among the logins that agent may use."
+      }
+    },
     "/api/materials": {
       "post": {
         "operationId": "create_material",
@@ -19473,6 +20651,36 @@
       }
     },
     "/api/secrets/{id}": {
+      "delete": {
+        "operationId": "remove_secret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretRemovalResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Remove a stored secret and its value for good."
+      },
       "get": {
         "operationId": "get_secret",
         "parameters": [
@@ -19502,6 +20710,48 @@
           }
         },
         "summary": "Read one stored secret as the listing shows it, never its value."
+      }
+    },
+    "/api/secrets/{id}/details": {
+      "put": {
+        "operationId": "change_secret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeSecretRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these."
       }
     },
     "/api/secrets/{id}/restore": {
@@ -19714,6 +20964,38 @@
         "summary": "List the reference material attached to a conversation, each with its status."
       }
     },
+    "/api/sessions/{id}/materials/attached": {
+      "get": {
+        "operationId": "list_attached_materials",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachedMaterialsResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the reference material attached to a conversation now, by title and without its text."
+      }
+    },
     "/api/sessions/{session_id}/surfaces": {
       "get": {
         "operationId": "list_surfaces",
@@ -19900,6 +21182,58 @@
           }
         },
         "summary": "Answer what a turn does with a provider's model rows, saved or draft."
+      }
+    },
+    "/api/settings/provider-wrappers": {
+      "get": {
+        "operationId": "get_provider_wrappers",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderWrapperSettings"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read the saved wrappers around the install's provider calls, and those that can be added."
+      },
+      "put": {
+        "operationId": "save_provider_wrappers",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveProviderWrappersRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderWrapperSettings"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Replace the wrappers around the install's provider calls, from the next start."
       }
     },
     "/api/settings/providers/{id}/models": {

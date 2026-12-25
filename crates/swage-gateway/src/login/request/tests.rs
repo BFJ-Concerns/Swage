@@ -164,10 +164,16 @@ async fn a_request_can_be_declined_and_is_met_by_a_login_stored_in_settings() {
 async fn a_login_entered_for_one_conversation_answers_every_other_that_waits_for_it() {
     let _env = crate::secret::tests::with_secret_env().await;
     let (state, session_id) = make_state_with_session(Vec::new()).await;
-    let topic = state.storage.general_scope().await.unwrap();
+    let topic_id = state
+        .storage
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
     let other = state
         .storage
-        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .create_session(swage_storage::fixtures::new_session(topic_id))
         .await
         .unwrap();
     for session_id in [session_id, other.id] {

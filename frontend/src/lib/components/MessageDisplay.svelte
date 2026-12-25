@@ -343,6 +343,20 @@
   const stream = $derived(
     streamingStore?.streamFor?.(store?.activeConversation?.id ?? null),
   );
+  // A turn's ending runs the queue at once, except where a Stop ended it: the
+  // queue then stands until the next message. The pause keeps the moment
+  // between a turn and the queue it hands on from showing as that.
+  const queueIdle = $derived(queued.length > 0 && !threadAbandoned && streamingStore !== undefined
+    && !(stream?.isStreaming ?? streamingStore.isStreaming));
+  let queueStands = $state(false);
+  $effect(() => {
+    if (!queueIdle) return;
+    const timer = setTimeout(() => { queueStands = true; }, 1000);
+    return () => {
+      clearTimeout(timer);
+      queueStands = false;
+    };
+  });
   const waiting = $derived((stream?.waitingSends ?? []).filter(
     (send) => send.thread_id === (store?.activeThreadId ?? null),
   ));
@@ -414,7 +428,14 @@
   const awaitingApproval = $derived(
     streamInView && (stream?.turnAwaitingAnswer ?? streamingStore?.turnAwaitingAnswer ?? false),
   );
-  const isGenerating = $derived(isStreaming && !awaitingApproval && !stopping);
+  const NOT_SENT_YET =
+    "This message has not been sent yet. It goes as soon as it can, and comes back to you to send again if it cannot.";
+  // The messages sent here that have not gone yet: each waits for the
+  // conversation's connection, and no reply is being prepared for it.
+  const notYetSent = $derived(stream?.awaitingConnection ?? new Set<string>());
+  const requestNotYetSent = $derived(streamInView && messages.some((message) =>
+    message.id === undefined && message.client_id !== undefined && notYetSent.has(message.client_id)));
+  const isGenerating = $derived(isStreaming && !awaitingApproval && !stopping && !requestNotYetSent);
   // The cursor follows the answer. Active reasoning has its own indicator.
   const preparingTools = $derived(isGenerating ? stream?.preparingTools ?? [] : []);
   const preparingTool = $derived(preparingTools.map((tool) => tool.tool).join(", "));
@@ -505,11 +526,14 @@
 
   function endedWithoutReply(message: (typeof messages)[number]): boolean {
     if (message.turn_state !== "failed" && message.turn_state !== "interrupted" && message.turn_state !== "cancelled") return false;
-    if (!isPersonsMessage(message) || !isLastTurnMessage(message)) return false;
+    // A brief nobody typed, a schedule's or a delegated task, says how its
+    // turn ended as a person's request does. The platform's own account of
+    // a turn already says it.
+    if (message.role !== "user" || message.origin === "platform" || !isLastTurnMessage(message)) return false;
     if (!message.turn_id) {
-      // A request settled live, before the gateway's record names its turn:
-      // a reply would follow it directly.
-      return messages[messages.indexOf(message) + 1]?.role !== "assistant";
+      // A person's request settled live, before the gateway's record names
+      // its turn: a reply would follow it directly.
+      return isPersonsMessage(message) && messages[messages.indexOf(message) + 1]?.role !== "assistant";
     }
     return !messages.some((other) => other.role === "assistant" && other.turn_id === message.turn_id);
   }
@@ -687,6 +711,8 @@
           ? errorSummary(turnError.message, undefined, liveInterruption)
           : providerRetry
             ? `Asking the provider again: attempt ${providerRetry.attempt} of ${providerRetry.max_retries}`
+            : requestNotYetSent
+              ? "Your message has not been sent yet"
             : isStreaming
               ? preparing ? preparation : running ? `Running ${displayedTool(running)}` : thinking ? "Thinking" : "Writing a reply"
               : liveParts.some((part) => part.type === "text")
@@ -758,7 +784,11 @@
              so a brief the platform wrote is not shown as the person's words. -->
         <header class="margin">
           <span class="role-label">{authorLabel(message)}</span>
-          {@render sentAt(message.timestamp)}
+          {#if message.id === undefined && message.client_id !== undefined && notYetSent.has(message.client_id)}
+            <span class="margin-note">not sent yet</span>
+          {:else}
+            {@render sentAt(message.timestamp)}
+          {/if}
         </header>
         <div class="body" class:route={!isPersonsMessage(message)}>
         {#if isPersonsMessage(message)}
@@ -782,6 +812,9 @@
               {message.content}
               {@render attachedImages(message.attachments)}
             </div>
+            {#if message.id === undefined && message.client_id !== undefined && notYetSent.has(message.client_id)}
+              <p class="waiting-note" role="status">{NOT_SENT_YET} Stop takes it back now.</p>
+            {/if}
           {/if}
         {:else}
           <!-- A reply is drawn as it happened: each passage, and between
@@ -810,7 +843,7 @@
                    A platform account of the same turn says it in its own
                    words. -->
               {#if index === drawn.length - 1 && turnEnding(message)}
-                <p class="turn-note">{turnEnding(message)}</p>
+                <p class="turn-note" class:stopped={message.turn_state === "cancelled"}>{turnEnding(message)}</p>
               {/if}
             {/if}
           {/each}
@@ -822,7 +855,8 @@
           {/if}
         {/if}
         {#if endedWithoutReply(message)}
-          {@const unanswered = drawingOf((message.parts ?? []).filter((part) => part.type !== "text"))}
+          <!-- A brief nobody typed has drawn its turn's calls with its text. -->
+          {@const unanswered = isPersonsMessage(message) ? drawingOf((message.parts ?? []).filter((part) => part.type !== "text")) : []}
           {#if unanswered.length > 0 && unanswered[0].type === "tool_calls"}
             <div class="route unanswered">
               <ToolCallGroup entries={unanswered[0].entries} foldKey={foldKeys(unanswered, message.turn_id)[0]} />
@@ -830,7 +864,7 @@
             </div>
           {/if}
           {#if message.turn_state !== "failed" || !message.failure_message}
-            <p class="turn-note">
+            <p class="turn-note" class:stopped={message.turn_state === "cancelled"}>
               {message.turn_state === "cancelled" ? "Stopped before a reply." : message.turn_state === "interrupted" ? "Interrupted before a reply." : "The turn failed before a reply."}
             </p>
           {/if}
@@ -973,7 +1007,7 @@
     {/if}
 
     <!-- ---- Messages held for the next turn ---- -->
-    {#each queued as held (held.id)}
+    {#each queued as held, index (held.id)}
       <article class="message queued" class:user={held.origin === "user"} aria-label="Queued message">
         <header class="margin">
           <span class="role-label">{authorLabel({ role: "user", origin: held.origin })}</span>
@@ -981,6 +1015,13 @@
         </header>
         <div class="body">
           <div class="message-content user-content slip queued-content">{held.content}{@render attachedImages(held.attachments)}</div>
+          {#if queueStands && index === queued.length - 1}
+            <p class="waiting-note" role="status">
+              {queued.length === 1
+                ? "This message has not been sent. Your next message sends it too."
+                : `These ${queued.length} messages have not been sent. Your next message sends them too.`}
+            </p>
+          {/if}
         </div>
       </article>
     {/each}
@@ -989,10 +1030,13 @@
       <article class="message queued user" aria-label="Waiting message">
         <header class="margin">
           <span class="role-label">You</span>
-          <span class="margin-note">{send.unconfirmed ? "not confirmed" : "sending"}</span>
+          <span class="margin-note">{send.unconfirmed ? "not sent" : notYetSent.has(send.client_id) ? "not sent yet" : "sending"}</span>
         </header>
         <div class="body">
           <div class="message-content user-content slip queued-content">{send.content}{@render attachedImages(send.attachments)}</div>
+          {#if notYetSent.has(send.client_id)}
+            <p class="waiting-note" role="status">{NOT_SENT_YET}</p>
+          {/if}
           {#if send.unconfirmed}
             <p class="waiting-note" role="status">{send.unconfirmed}</p>
             <div class="error-actions">
@@ -1311,6 +1355,11 @@
   .turn-note {
     color: var(--error);
     font-size: var(--font-body-sm);
+  }
+
+  /* A Stop is somebody's choice, not a failure. */
+  .turn-note.stopped {
+    color: var(--ink-mute);
   }
 
   /* ---- What a run left to open ----------------------------------------- */

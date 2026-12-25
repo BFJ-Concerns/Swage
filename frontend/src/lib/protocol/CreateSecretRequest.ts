@@ -27,9 +27,12 @@ owner_kind: string,
  */
 backend_kind: string,
 /**
- * What may use the secret: `global` for anything in the installation,
- * `plugin` or `provider` for the one `scope_id` names, or `site` for the
- * one website it may be entered on.
+ * What the secret is for: `global` for anything in the installation,
+ * `plugin` for the one plugin `scope_id` names, `site` for the one
+ * website it may be entered on, or `provider` for a model provider's
+ * key, which is given to no plugin or website. `provider` does not hold
+ * the key to the provider `scope_id` names: any provider the person's
+ * configuration points at the key sends it.
  */
 scope_kind: string,
 /**

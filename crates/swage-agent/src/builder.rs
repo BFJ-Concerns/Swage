@@ -29,6 +29,7 @@ pub struct AgentBuilder {
     delegation_handler: Option<Arc<dyn crate::delegation::DelegationHandler>>,
     context_transfer_config: Option<swage_config::ContextTransferConfig>,
     compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
+    standing_changes: Option<Arc<dyn crate::compaction::StandingChanges>>,
     failure_explanation: Option<Arc<dyn crate::failure_explanation::FailureExplanation>>,
 }
 
@@ -49,6 +50,7 @@ impl AgentBuilder {
             delegation_handler: None,
             context_transfer_config: None,
             compaction_summariser: None,
+            standing_changes: None,
             failure_explanation: None,
         }
     }
@@ -147,6 +149,16 @@ impl AgentBuilder {
         self
     }
 
+    /// What to restate of the changes told in the conversation, should the
+    /// turn's context be compacted.
+    pub fn standing_changes(
+        mut self,
+        changes: Arc<dyn crate::compaction::StandingChanges>,
+    ) -> Self {
+        self.standing_changes = Some(changes);
+        self
+    }
+
     /// Word the explanation a failed turn records as the embedder shows it
     /// to the person, in place of the agent's own wording.
     pub fn failure_explanation(
@@ -187,6 +199,7 @@ impl AgentBuilder {
             delegation_handler: self.delegation_handler,
             context_transfer_config: self.context_transfer_config.unwrap_or_default(),
             compaction_summariser: self.compaction_summariser,
+            standing_changes: self.standing_changes,
             failure_explanation: self.failure_explanation,
         })
     }

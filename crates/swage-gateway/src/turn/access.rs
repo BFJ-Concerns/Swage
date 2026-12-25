@@ -19,7 +19,7 @@
 //!    hands them to `obtain`;
 //! 2. `obtain` records the decision, keeps the folder and says that what
 //!    policies are derived from has changed;
-//! 3. `PolicySource::reach` derives the turn's policy from
+//! 3. `PolicySource::derive` derives the turn's policy from
 //!    [`TurnAccess::folders`], which now has it, so the same call's command
 //!    can write there, and so can a file tool called after it.
 //!

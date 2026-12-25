@@ -789,6 +789,48 @@ export const settingsControls = [
           "additionalProperties": false,
           "description": "What one model's tokens cost.",
           "properties": {
+            "cache_read_price_per_mtok": {
+              "default": null,
+              "description": "Price of a million input tokens the provider read from its prompt cache, in microcents. Left out, input the cache served is priced as any other input.",
+              "format": "int64",
+              "minimum": 0,
+              "title": "Cached input price per million tokens",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "x-settings-levels": [
+                "Global"
+              ]
+            },
+            "cache_write_long_price_per_mtok": {
+              "default": null,
+              "description": "Price of a million input tokens the provider wrote to its prompt cache for the longer of the two lifetimes it sells, in microcents. Left out, such a write is priced as any other write to the cache.",
+              "format": "int64",
+              "minimum": 0,
+              "title": "Longer cache write price per million tokens",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "x-settings-levels": [
+                "Global"
+              ]
+            },
+            "cache_write_price_per_mtok": {
+              "default": null,
+              "description": "Price of a million input tokens the provider wrote to its prompt cache, in microcents. Left out, input written to the cache is priced as any other input.",
+              "format": "int64",
+              "minimum": 0,
+              "title": "Cache write price per million tokens",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "x-settings-levels": [
+                "Global"
+              ]
+            },
             "input_price_per_mtok": {
               "default": 0,
               "description": "Price of a million input tokens, in microcents.",
@@ -1114,10 +1156,18 @@ export const settingsControls = [
         ]
       },
       "shell_timeout_secs": {
-        "description": "Default time limit in seconds for shell commands. A call can override it with timeout_secs.",
+        "default": 300,
+        "description": "Seconds a shell command may run before it is stopped, unless the agent's call asks for a limit of its own.",
         "format": "uint64",
-        "minimum": 0,
-        "type": "integer"
+        "minimum": 1,
+        "title": "Shell command time limit",
+        "type": "integer",
+        "x-input-label": "Shell command time limit in seconds",
+        "x-settings-levels": [
+          "Global",
+          "Topic",
+          "Agent"
+        ]
       }
     },
     "panel": "automation",

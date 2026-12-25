@@ -12,7 +12,7 @@ export type ToolConfigUpdate = {
  */
 max_identical_failures: number,
 /**
- * Default time limit in seconds for shell commands. A call can override it with timeout_secs.
+ * Seconds a shell command may run before it is stopped, unless the agent's call asks for a limit of its own.
  */
 shell_timeout_secs: number,
 /**

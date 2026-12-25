@@ -58,7 +58,7 @@ a Svelte 5 web UI and an Electron desktop shell.
 | **Tools** | File read/write/edit/search, shell, URL fetch, web search¹, a Chromium browser¹, Python execution¹, memory, a knowledge base with citations, schedules, workflows, and agent-built *surfaces* |
 | **Safety** | Per-tool permissions with interactive approvals, grants that narrow as work is delegated, per-turn bubblewrap sandboxing with Landlock on supported kernels, and credential leak detection with redaction |
 | **Workflows** | A JavaScript workflow engine (V8, one isolate per run) whose runs are journalled: a run interrupted by a crash or restart replays and carries on. Token budgets per provider route, durable parking on long timers, and runs that pause on a decision until an agent answers it |
-| **Automation** | Schedules that start or continue sessions, external channels (Telegram¹), delivery targets, and remote *devices* that dial in and execute tools on other machines |
+| **Automation** | Schedules that start or continue sessions and can run a script first or alone, external channels (Telegram¹), delivery targets, and remote *devices* that dial in and execute tools on other machines |
 | **Context** | Scriptable context assembly, compaction, and recovery for sessions that keep failing: separate readers diagnose what went wrong and the session continues from their notes |
 | **Interfaces** | Web UI, desktop shell and CLI; a wire contract defined once in Rust and projected to TypeScript, JSON Schema and OpenAPI |
 
@@ -178,9 +178,10 @@ and workspaces; neither is required for a first conversation.
   published port, pairing and the sandbox.
 - [Workflow engine](docs/workflow-engine.md) — how scripts run, replay after a
   restart, spend their budgets, park, and account for how they ended.
-- [Interfaces and tooling](docs/interfaces-and-tooling.md) — the turn
-  inspector, branching, surfaces, devices, credentials, the API error
-  contract, and the published API reference.
+- [Interfaces and tooling](docs/interfaces-and-tooling.md) — provider setup and
+  credentials, the turn inspector, branching, surfaces, devices, schedules,
+  Telegram, recovery exports, writing plugins, and the API reference with its
+  errors.
 
 ## Running a gateway
 
@@ -223,9 +224,13 @@ completion script.
 Use **Settings → Providers** to store a governed credential, or configure
 `api_key_secret_ref` with an existing secret reference. See
 [Provider credentials](docs/interfaces-and-tooling.md#provider-credentials)
-for secret backends, the labelled legacy `api_key_env` route and supported
-Codex-family API routes. [Codex auth store](docs/interfaces-and-tooling.md#codex-auth-store)
-gives the disabled integration's credential location.
+for secret backends and the labelled legacy `api_key_env` route. Codex,
+Antigravity and Claude subscription take no key: they run on the sign-in of a
+[program installed on Swage's
+computer](docs/interfaces-and-tooling.md#providers-that-run-an-installed-program).
+[Codex auth
+store](docs/interfaces-and-tooling.md#codex-auth-store) says where Codex's
+sign-in is kept.
 
 ### Sandboxing and approvals
 
@@ -268,16 +273,19 @@ These register or work only when their prerequisite is present:
 | Browser tool | A Chromium or Chrome binary. Swage uses `binary_path` in `[tools.browser]` first, then `SWAGE_BROWSER_BIN`, then searches `PATH` for `chromium`, `google-chrome-stable` or `chromium-browser`. |
 | Python execution | A Python runtime: one named by `runtime_path` under `[tools.python_execute]`, a bundled runtime in a `python` directory beside the `swage` binary or at `~/.swage/python`, or else `python3` or `python` on `PATH`. Without one, the tool stays offered and refuses each call with the reason. |
 | Telegram channel | A BotFather token. In `[channels.telegram]`, set `bot_token_secret_ref` to a governed secret of kind `channel_token`, or use the legacy `bot_token_env` to name an environment variable. The secret reference takes precedence. |
-| Voice | An OpenAI-protocol provider that serves the audio APIs (below) |
+| Voice | A provider with OpenAI's audio API (below) |
 
 ### Voice
 
-Speech transcription and synthesis are optional. They need an
-OpenAI-protocol default provider whose endpoint serves the audio APIs, plus a
-model for each, set in `config.toml` or under **Settings → Voice**:
+Speech transcription and synthesis are optional. They need a provider with
+OpenAI's audio API, such as OpenAI or OpenRouter, plus a model for each, set in
+`config.toml` or under **Settings → Voice**. It need not be the provider of
+your default model. Where more than one of your providers could serve voice,
+name the one to use:
 
 ```toml
 [voice]
+provider = "openai"
 transcription_model = "whisper-1"
 speech_model = "tts-1"
 ```

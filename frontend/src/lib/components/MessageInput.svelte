@@ -6,9 +6,9 @@
   sits beside it.
 -->
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { randomUuid } from "../random-uuid";
-  import { archiveMaterial, createMaterial, listSessionMaterials } from "../api/materials";
+  import { archiveMaterial, createMaterial, listAttachedMaterials } from "../api/materials";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
   import type { TurnPrompt } from "../types";
   import type { RefusedSend, StreamingStore } from "../stores/streaming";
@@ -17,6 +17,10 @@
   import type { EffortChoices } from "../protocol/EffortChoices";
   import { changeSessionEffort, readSessionEffort, sessionEfforts } from "../stores/session-effort";
   import { fromStore, get } from "svelte/store";
+  import {
+    addDraftPictures, draftOf, drafts, moveDraft, removeDraftPictures, UNSTARTED_SESSION, writeDraftText,
+    type DraftPicture,
+  } from "../stores/drafts";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import SlashSuggestions from "./SlashSuggestions.svelte";
   import { slashContext } from "../slash-names";
@@ -53,6 +57,11 @@
     sessionEffort?: Effort | null;
     /** The gateway's session signal; the shared one unless a test supplies its own. */
     openChannel?: () => WorkSurfaceChannel;
+    /**
+     * Why nothing can be sent from where the composer stands, such as a
+     * branch set aside. What is written stays in hand and can be changed.
+     */
+    closed?: string | null;
   }
 
   let {
@@ -78,6 +87,7 @@
     effortChoices,
     sessionEffort = null,
     openChannel = openSharedWorkSurfaceChannel,
+    closed = null,
   }: Props = $props();
 
   let modelOverride = $state("");
@@ -102,8 +112,16 @@
   const isStreamingHere = $derived(stream?.isStreaming ?? store?.isStreaming ?? false);
   const stopping = $derived(stream?.stopRequested ?? false);
 
-  // Local draft content — cleared after every successful send.
-  let content = $state("");
+  // A session this composer is creating: until the creation settles, what
+  // is written stays the unstarted session's, whichever session comes into
+  // view meanwhile.
+  let creatingSession = $state(false);
+  // What is written here is held as its conversation's draft, outside the
+  // composer, so that it is still there when the composer comes back.
+  const draftKey = $derived(!sessionId || creatingSession ? UNSTARTED_SESSION : sessionId);
+  const heldDrafts = fromStore(drafts);
+  const draft = $derived(draftOf(heldDrafts.current, draftKey));
+  const content = $derived(draft.text);
   const preferredModel = $derived(canSelectAgent
     ? agentDefinitions.find((definition) => definition.id === selectedAgentId)?.model_id
     : undefined);
@@ -120,15 +138,27 @@
   const conversationModel = $derived(sessionId && !followDefault ? selectedModelId : null);
   let modelConversationModel = $state<string | null | undefined>(undefined);
 
-  // The composer's attachments. Images are a draft that travels with the
-  // next message. Files, and the text files of a chosen folder, register at
-  // once as the session's reference material, so the list below the field
-  // is the session's active material, each removable.
-  type DraftImage = { name: string; url: string };
-  let images = $state<DraftImage[]>([]);
+  // The composer's attachments. Images are part of the draft and travel
+  // with the next message. Files, and the text files of a chosen folder,
+  // register at once as the session's reference material, so the list below
+  // the field is the session's active material, each removable.
+  const images = $derived<readonly DraftPicture[]>(draft.pictures);
   let materials = $state<{ id: string; title: string }[]>([]);
+  // The session's material is read one list at a time. A change to it the
+  // gateway signals while a list is being read, or while files are being
+  // attached here, is answered by one more read once that has ended: each
+  // file a folder registers is signalled, and the folder is answered once.
+  let materialReads = 0;
+  let materialsStale = false;
+  // Lists begun so far, and for each material registered here, how many
+  // had begun when its registration ended: a list begun by then may have
+  // been read before the material was kept, and cannot speak for it.
+  let listsBegun = 0;
+  const registeredAfter = new Map<string, number>();
   let attachmentError = $state<string | null>(null);
   let attachmentNotice = $state<string | null>(null);
+  // Why the session's material could not be listed, until it has been.
+  let listingFailure = $state<string | null>(null);
   let pendingReads = $state(0);
   let sending = $state(false);
   let refusal = $state<{ sessionId: string; threadId: string | null; reason: string } | null>(null);
@@ -137,10 +167,10 @@
   function restoreSend(send: RefusedSend): void {
     if (!sessionId) return;
     refusal = { sessionId, threadId, reason: send.reason };
-    content = [content, send.content].filter(Boolean).join("\n\n");
-    images = [...images, ...(send.attachments ?? []).map(({ url }, index) => ({
+    writeDraftText(draftKey, [content, send.content].filter(Boolean).join("\n\n"));
+    addDraftPictures(draftKey, (send.attachments ?? []).map(({ url }, index) => ({
       name: `Attachment ${images.length + index + 1}`, url,
-    }))];
+    })));
     store?.takeRefusedSend?.(sessionId, send.client_id);
   }
 
@@ -154,13 +184,14 @@
   // Bumped whenever the composer moves to another session; work begun for
   // the previous one checks it and stops.
   let attachmentGeneration = 0;
-  // A session this composer is creating keeps the draft. While the creation
-  // is outstanding, a move from no session to some session keeps it
-  // provisionally (`provisionalSession`); when the creation settles, the
-  // draft stays only if that session is the one created. A creation that
+  // A session this composer is creating takes what is written and attached
+  // with it. While the creation is outstanding, a move from no session to
+  // some session keeps the attachments provisionally (`provisionalSession`);
+  // when the creation settles, they stay, and the draft becomes that
+  // session's, only if that session is the one created. A creation that
   // settles before its session arrives leaves the id it awaits in
-  // `awaitedSession`. Any other move clears the draft.
-  let creatingSession = false;
+  // `awaitedSession`. Any other move leaves the draft with the conversation
+  // it was written in and lists the attachments afresh.
   let provisionalSession: string | null = null;
   let awaitedSession: string | null = null;
 
@@ -174,22 +205,25 @@
     attachmentScope = sessionId;
     if (fromNoSession && sessionId === awaitedSession) {
       awaitedSession = null;
-    } else if (fromNoSession && creatingSession) {
+      moveDraft(UNSTARTED_SESSION, sessionId!);
+    } else if (fromNoSession && untrack(() => creatingSession)) {
       provisionalSession = sessionId;
     } else {
       provisionalSession = null;
       awaitedSession = null;
-      clearDraft();
+      clearAttachments();
     }
     if (sessionId) void loadMaterials(sessionId, attachmentGeneration);
   });
 
-  function clearDraft(): void {
+  function clearAttachments(): void {
     attachmentGeneration += 1;
-    images = [];
     materials = [];
+    materialsStale = false;
+    registeredAfter.clear();
     attachmentError = null;
     attachmentNotice = null;
+    listingFailure = null;
   }
 
   // A creation this composer started has settled with `created`, the new
@@ -199,8 +233,10 @@
     if (provisionalSession !== null) {
       const kept = provisionalSession === created;
       provisionalSession = null;
-      if (!kept) {
-        clearDraft();
+      if (kept) {
+        moveDraft(UNSTARTED_SESSION, created);
+      } else {
+        clearAttachments();
         if (sessionId) void loadMaterials(sessionId, attachmentGeneration);
       }
     } else if (created && sessionId !== created) {
@@ -209,17 +245,43 @@
   }
 
   async function loadMaterials(target: string, generation: number): Promise<void> {
+    materialReads += 1;
+    const list = ++listsBegun;
     try {
-      const listed = (await listSessionMaterials(target))
-        .filter((material) => material.status === "active")
-        .map(({ id, title }) => ({ id, title }));
+      const attached = await listAttachedMaterials(target);
       if (generation !== attachmentGeneration) return;
-      // Material registered while the list was loading stays shown.
-      materials = [...listed, ...materials.filter((own) => !listed.some((m) => m.id === own.id))];
+      // The list is what is attached now. Material shown here and not in
+      // it was removed or moved elsewhere, by this composer or by anyone
+      // else, and goes; only what was registered here after the list was
+      // begun stays, since the list may have been read before it was kept.
+      const listed = new Set(attached.map((material) => material.id));
+      const shown = [
+        ...attached,
+        ...materials.filter((own) => !listed.has(own.id) && (registeredAfter.get(own.id) ?? 0) >= list),
+      ];
+      // A notice of what a folder brought in no longer describes the list.
+      if (materials.some((own) => !shown.some((material) => material.id === own.id))) attachmentNotice = null;
+      materials = shown;
+      listingFailure = null;
     } catch (error) {
       // Not something the person did: said beside the list, not as an alert.
-      if (generation === attachmentGeneration) attachmentNotice = `Could not list this session's files: ${describe(error, "the gateway did not answer")}`;
+      if (generation === attachmentGeneration) listingFailure = `Could not list this session's files: ${describe(error, "the gateway did not answer")}`;
+    } finally {
+      materialReads -= 1;
+      rereadStaleMaterials();
     }
+  }
+
+  function rereadStaleMaterials(): void {
+    if (!materialsStale || materialReads > 0 || pendingReads > 0 || !sessionId) return;
+    materialsStale = false;
+    void loadMaterials(sessionId, attachmentGeneration);
+  }
+
+  // The session's material changed somewhere: list it again.
+  function refreshMaterials(): void {
+    materialsStale = true;
+    rereadStaleMaterials();
   }
 
   function describe(error: unknown, fallback: string): string {
@@ -270,6 +332,7 @@
       content_text: body,
     });
     if (generation !== attachmentGeneration) return;
+    registeredAfter.set(registered.id, listsBegun);
     materials = [...materials, { id: registered.id, title: registered.title }];
   }
 
@@ -291,7 +354,7 @@
           const body = await readFile(file, image);
           if (generation !== attachmentGeneration) return;
           if (image) {
-            images = [...images, { name, url: body }];
+            addDraftPictures(draftKey, [{ name, url: body }]);
             continue;
           }
           if (body.includes("\u0000")) throw new Error("Choose a text file or a PNG or JPEG image.");
@@ -306,6 +369,7 @@
     } finally {
       pendingReads -= 1;
       if (generation === attachmentGeneration && errors.length) attachmentError = errors.join("\n");
+      rereadStaleMaterials();
     }
   }
 
@@ -345,6 +409,7 @@
         attachmentNotice = `${attached} file${attached === 1 ? "" : "s"} attached from the folder` +
           (skipped ? `; ${skipped} skipped (not text, empty, over 1 MB, or hidden)` : "") + ".";
       }
+      rereadStaleMaterials();
     }
   }
 
@@ -353,6 +418,7 @@
     attachmentError = null;
     try {
       await archiveMaterial(id);
+      registeredAfter.delete(id);
       if (generation === attachmentGeneration) materials = materials.filter((material) => material.id !== id);
     } catch (error) {
       if (generation === attachmentGeneration) attachmentError = describe(error, "Could not remove the file.");
@@ -401,20 +467,38 @@
     }
   });
 
-  // A change made anywhere else — another tab, another client, the gateway
-  // itself — reaches the open session through the gateway's session signal.
+  // A change made anywhere else — another tab, another client, an agent,
+  // the gateway itself — reaches the open session through the gateway's
+  // signals: its effort by the session's, and the material attached to it
+  // by the material's own, which no turn's start or end sends.
   $effect(() => {
     const id = sessionId;
     if (!id) return;
     const channel = openChannel();
-    const reread = () => void readSessionEffort(id);
+    const rereadEffort = () => void readSessionEffort(id);
     channel.onSignal((event) => {
-      if ((event.type === "session_updated" && event.session_id === id) || event.type === "lagged") reread();
+      if (event.type === "lagged") {
+        rereadEffort();
+        refreshMaterials();
+      } else if (event.type === "session_updated" && event.session_id === id) {
+        rereadEffort();
+      } else if (event.type === "session_materials_changed" && event.session_id === id) {
+        refreshMaterials();
+      }
     });
-    channel.onReconnect(reread);
-    // The effort may have changed while nothing here was listening.
-    reread();
-    return () => channel.close();
+    channel.onReconnect(() => {
+      rereadEffort();
+      refreshMaterials();
+    });
+    // The effort may have changed while nothing here was listening; the
+    // material is listed as the composer comes to the session.
+    rereadEffort();
+    return () => {
+      channel.close();
+      // Nothing is read for a session this composer has left: a list still
+      // owed when it closes is not begun once an attach or a read ends.
+      materialsStale = false;
+    };
   });
 
   const effortLabels: Record<Effort, string> = {
@@ -437,6 +521,16 @@
         ? [{ value: "off", label: "Reasoning off" }, { value: switchOn, label: "On" }]
         : choices.levels.map((value) => ({ value, label: effortLabels[value] })),
   );
+  // What "Model's default" comes to for the model the next turn runs on:
+  // the level a turn is served while the session names none, or that
+  // nothing says what it is, in which case no effort is sent and the model
+  // reasons as its provider has it reason.
+  const defaultEffortWords = $derived.by(() => {
+    const served = choices?.served_default;
+    if (served) return switchOn ? (served === "off" ? "Reasoning off" : "On") : effortLabels[served];
+    if (choices && !switchOn && choices.levels.length === 0) return "no effort setting";
+    return "not known";
+  });
   // Whether sending makes the model chosen in the composer the session's
   // own, as the gateway does where the message names a model other than the
   // one the session has chosen, or the session's choice was one it could
@@ -461,6 +555,9 @@
   const offersEffort = $derived(effortOptions.length > 0 || unofferedEffort !== null);
   // A switch takes no level: any level but off is shown as On.
   const shownEffort = $derived(switchOn && nextEffort && nextEffort !== "off" ? switchOn : nextEffort);
+  // No effort is sent only while the menu stands on the model's default
+  // and nothing says what that is; a level the person chose is sent.
+  const noEffortSent = $derived(shownEffort === "" && !choices?.served_default);
 
   // A select whose chosen option is replaced falls back to its first, even
   // where the value it shows is unchanged, so the shown effort is chosen
@@ -577,6 +674,7 @@
   const EFFORT_CHANGING = "The effort is still changing. Send again once it has.";
 
   export function sendBlockedReason(): string | null {
+    if (closed) return closed;
     if (topicConfigurationError) return topicConfigurationError;
     if (hasNoConfiguredModels) return "Offer a model in Settings before sending.";
     if (modelChoiceNeeded) return "Choose another model in the composer, then send again.";
@@ -613,14 +711,16 @@
     const text = typed.trim() ? typed : "";
     // Guard: no-op when there is nothing to send. A turn in progress is not
     // a reason to refuse: the gateway queues the message for the next turn.
-    if (!store || (!text && images.length === 0) || modelUnavailable || pendingReads > 0 || effortChanging || sending) return;
+    if (!store || closed || (!text && images.length === 0) || modelUnavailable || pendingReads > 0 || effortChanging || sending) return;
 
     // At session start the gateway resolves the agent's current preference
     // unless the person explicitly chose a model in the composer.
-    const sentImages = images;
+    const sentFrom = draftKey;
+    const sentImages = images.map((image) => image.id);
+    // What went is no longer a draft. Anything written since stays.
     const clearSentDraft = () => {
-      images = images.filter((image) => !sentImages.includes(image));
-      if (content === typed) content = "";
+      removeDraftPictures(sentFrom, sentImages);
+      if (draftOf(get(drafts), sentFrom).text === typed) writeDraftText(sentFrom, "");
       refusal = null;
       textarea?.focus();
     };
@@ -632,10 +732,11 @@
       sending = true;
       void result.then(async (sentTo) => {
         await tick();
-        settleCreation(sentTo);
         if (sentTo) clearSentDraft();
+        settleCreation(sentTo);
       }).finally(() => { sending = false; });
     } else {
+      creatingSession = false;
       clearSentDraft();
     }
   }
@@ -675,7 +776,7 @@
       const next = textarea.selectionEnd + 1;
       textarea.setSelectionRange(next, next);
     }
-    content = textarea.value;
+    writeDraftText(draftKey, textarea.value);
     textarea.focus();
     dismissed = true;
     trackCaret();
@@ -717,7 +818,7 @@
       onblur={() => (dismissed = true)}
       onfocus={() => { dismissed = false; trackCaret(); }}
       bind:this={textarea}
-      bind:value={content}
+      bind:value={() => content, (value) => writeDraftText(draftKey, value)}
       placeholder={isStreamingHere ? "Write the next message. It is sent when this turn ends." : "Write a message. Type / for commands and skills. Shift+Enter starts a new line."}
       rows="2"
       onkeydown={handleKeydown}
@@ -750,11 +851,11 @@
     />
     {#if images.length || materials.length}
       <ul class="attachments" aria-label="Attachments">
-        {#each images as image (image)}
+        {#each images as image (image.id)}
           <li class="tag attachment attached-image">
             <img src={image.url} alt="" />
             <span>{image.name}<span class="kept-as"> · with your next message</span></span>
-            <button type="button" aria-label={`Remove ${image.name}`} title="Remove" onclick={() => { images = images.filter((other) => other !== image); }}><Icon name="close" size={0.7} /></button>
+            <button type="button" aria-label={`Remove ${image.name}`} title="Remove" onclick={() => removeDraftPictures(draftKey, [image.id])}><Icon name="close" size={0.7} /></button>
           </li>
         {/each}
         {#each materials as material (material.id)}
@@ -769,6 +870,7 @@
     {#if pendingReads > 0}<p class="feedback" role="status">Attaching…</p>{/if}
     {#if effortChanging}<p class="feedback" role="status">Changing the effort…</p>{/if}
     {#if attachmentNotice}<p class="feedback" role="status">{attachmentNotice}</p>{/if}
+    {#if listingFailure}<p class="feedback" role="status">{listingFailure}</p>{/if}
     {#if attachmentError}<p class="feedback bad" role="alert">{attachmentError}</p>{/if}
     {#if pendingEffort !== null && pendingEffort.model === effortModel}
       <div class="feedback effort-confirmation">
@@ -843,10 +945,10 @@
               chooseEffort(value);
             }}
             aria-label="Effort"
-            title={sessionId ? "How hard the model reasons, from the next reply on" : "How hard the model reasons"}
+            title={`${sessionId ? "How hard the model reasons, from the next reply on" : "How hard the model reasons"}${noEffortSent ? ". Nothing says what this model's default is: Swage sends no effort, and the model reasons as its provider has it" : ""}`}
             disabled={!store || (!sessionId && isStreamingHere)}
           >
-            <option value="">Model's default</option>
+            <option value="">Model's default ({defaultEffortWords})</option>
             {#if unofferedEffort}
               <option value={unofferedEffort} disabled>{effortLabels[unofferedEffort]} ({choices ? "not offered by this model" : "this model's levels are unknown"})</option>
             {/if}
@@ -887,7 +989,7 @@
               type="button"
               class="btn small primary reactive action queue"
               onclick={send}
-              disabled={!store || modelUnavailable || pendingReads > 0 || effortChanging || sending}
+              disabled={!store || Boolean(closed) || modelUnavailable || pendingReads > 0 || effortChanging || sending}
               title="Hold this message and send it when the turn ends"
             ><span>Queue</span><Icon name="send" /></button>
           {/if}
@@ -896,7 +998,7 @@
             type="button"
             class="btn small primary reactive action send"
             onclick={send}
-            disabled={(!content.trim() && images.length === 0) || !store || modelUnavailable || pendingReads > 0 || effortChanging || sending}
+            disabled={(!content.trim() && images.length === 0) || !store || Boolean(closed) || modelUnavailable || pendingReads > 0 || effortChanging || sending}
           ><span>Send</span><Icon name="send" /></button>
         {/if}
       </span>

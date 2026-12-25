@@ -471,6 +471,7 @@ async fn drop_registered_child(
                 &state,
                 tokio_util::sync::CancellationToken::new(),
                 tokio_util::sync::CancellationToken::new(),
+                tokio_util::sync::CancellationToken::new(),
                 started_rx,
                 None,
                 execution,

@@ -552,6 +552,53 @@ async fn inspector_cross_protocol_failover_identifies_each_attempt() {
     assert!(attempts[1]["route_id"].is_string());
 }
 
+/// Each request a turn's round sends is listed among its session's model
+/// calls as a round of that turn, the one that failed with the one that
+/// answered, though each is sent beneath the failover and the retry that
+/// stand between the agent and the provider recording it.
+#[tokio::test]
+async fn a_turns_requests_are_listed_as_rounds_of_the_turn() {
+    use swage_protocol::hosting::{ModelCallPurpose, ModelCallQuery};
+
+    let (state, session_id, turn_id, _) = inspector_cross_protocol_failover_turn().await;
+    // A completion is recorded on a task of its own.
+    let mut listed = None;
+    for _ in 0..200 {
+        let page = crate::model_calls::list(
+            &state,
+            ModelCallQuery {
+                session_id: Some(session_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        if page.totals.calls == 2 {
+            listed = Some(page);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let listed = listed.expect("both requests are listed");
+
+    for call in &listed.calls {
+        assert_eq!(call.purpose, Some(ModelCallPurpose::Reply), "{call:?}");
+        assert_eq!(call.session_id, Some(session_id));
+        assert_eq!(call.turn_id, Some(turn_id));
+    }
+    let mut ended: Vec<(&str, &str)> = listed
+        .calls
+        .iter()
+        .map(|call| (call.model.as_str(), call.outcome.as_str()))
+        .collect();
+    ended.sort_unstable();
+    assert_eq!(
+        ended,
+        [("primary-model", "failed"), ("secondary-model", "ended")]
+    );
+    assert!(listed.program_turns.is_empty());
+}
+
 #[tokio::test]
 async fn inspector_cross_protocol_failover_records_each_request() {
     let (_, _, _, report) = inspector_cross_protocol_failover_turn().await;

@@ -4,7 +4,10 @@
 //! gateway. Its tools: `echo` returns its params; `count` returns how many
 //! times it has been called in this process (state a session keeps);
 //! `call` runs the session tool named by `params.tool` through the host;
-//! `log` writes `params.message` to the host's log; `hang` never answers;
+//! `log` writes `params.message` to the host's log; `reach` asks the egress
+//! proxy it was given for `params.host` at `params.port` and returns the
+//! proxy's answer; `reach_and_hang` asks the same, holds the connection
+//! and never answers; `hang` never answers;
 //! `exit` ends the process mid-call; `disconnect` drops the connection and
 //! keeps running. With `--stop-file <path>` it writes
 //! the reason it was stopped for to that path before exiting.
@@ -54,6 +57,8 @@ async fn main() {
                 "count",
                 "call",
                 "log",
+                "reach",
+                "reach_and_hang",
                 "hang",
                 "exit",
                 "disconnect",
@@ -207,6 +212,29 @@ async fn serve(
             let message = params["message"].as_str().unwrap_or_default().to_owned();
             let reply = host_call(id, "log", json!(message), out_tx, state).await;
             Some(result(json!({ "logged": reply.ok })))
+        }
+        "reach" | "reach_and_hang" => {
+            let socket = std::env::var(swage_sandbox::egress::EGRESS_SOCKET_ENV)
+                .expect("SWAGE_EGRESS_SOCKET names the proxy");
+            let mut proxy = UnixStream::connect(socket)
+                .await
+                .expect("the proxy accepts");
+            let host = params["host"].as_str().unwrap_or_default();
+            let ask = format!("CONNECT {host}:{} HTTP/1.1\r\n\r\n", params["port"]);
+            proxy
+                .write_all(ask.as_bytes())
+                .await
+                .expect("the proxy reads");
+            let mut answer = String::new();
+            let mut proxy = BufReader::new(proxy);
+            proxy
+                .read_line(&mut answer)
+                .await
+                .expect("the proxy answers");
+            if tool == "reach_and_hang" {
+                std::future::pending::<()>().await;
+            }
+            Some(result(json!(answer)))
         }
         "hang" => None,
         "exit" => std::process::exit(3),

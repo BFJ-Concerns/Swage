@@ -157,6 +157,10 @@ fn typescript_bindings_are_regenerated() {
     client::topic::CreateWorkspaceAttachmentRequest::export_all(&cfg)
         .expect("export attach workspace");
     client::plugin::PluginListResponse::export_all(&cfg).expect("export plugin list");
+    client::plugin::ProviderWrapperSettings::export_all(&cfg)
+        .expect("export provider wrapper settings");
+    client::plugin::SaveProviderWrappersRequest::export_all(&cfg)
+        .expect("export save provider wrappers");
     client::plugin::InstallPluginRequest::export_all(&cfg).expect("export install plugin");
     client::plugin::PluginEnablementRequest::export_all(&cfg).expect("export plugin enablement");
     client::plugin::SetPluginSecretBinding::export_all(&cfg).expect("export plugin secret binding");
@@ -228,6 +232,8 @@ fn typescript_bindings_are_regenerated() {
     client::material::CreateMaterialRequest::export_all(&cfg).expect("export material request");
     client::material::PromoteMaterialRequest::export_all(&cfg).expect("export material promotion");
     client::material::MaterialListResponse::export_all(&cfg).expect("export materials");
+    client::material::AttachedMaterialsResponse::export_all(&cfg)
+        .expect("export attached materials");
     client::recovery::RecoveryExportListResponse::export_all(&cfg).expect("export recovery list");
     client::topic::SetDefaultAgentRequest::export_all(&cfg).expect("export default agent choice");
     client::topic::DirectoryListing::export_all(&cfg).expect("export directory listing");
@@ -320,6 +326,8 @@ fn typescript_bindings_are_regenerated() {
     hosting::OperatorUsageResponse::export_all(&cfg).expect("export operator usage");
     hosting::PromptCacheRecordQuery::export_all(&cfg).expect("export prompt cache query");
     hosting::PromptCacheRecordResponse::export_all(&cfg).expect("export prompt cache record");
+    hosting::ModelCallQuery::export_all(&cfg).expect("export model call query");
+    hosting::ModelCallListResponse::export_all(&cfg).expect("export model calls");
     hosting::AuditEventListResponse::export_all(&cfg).expect("export audit events");
     hosting::AgentDefinitionScopeQuery::export_all(&cfg).expect("export agent definition query");
     hosting::CreateAgentDefinitionRequest::export_all(&cfg)

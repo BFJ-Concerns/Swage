@@ -21,7 +21,7 @@ pub(super) const SECRET: ResourceRoutes = ResourceRoutes {
         (`backend_kind`: `managed`, held by the gateway, or `env`, `file` or `command`, read \
         from the gateway's environment, from a file on its host or from what a command prints \
         there, which `external_reference` names), \
-        whose it is (`owner_kind`) and what may use it (`scope_kind` and `scope_id`).\n\n\
+        whose it is (`owner_kind`) and what it is for (`scope_kind` and `scope_id`).\n\n\
         A secret you store is a managed one owned by \"agent\", so give `owner_kind` \"agent\", \
         which only an agent's own call can write. `create_secret` stores the `value` you give, \
         with `backend_kind` \"managed\". `material_kind` says what the credential is, such as \
@@ -75,6 +75,7 @@ pub(super) const SECRET: ResourceRoutes = ResourceRoutes {
         `login`, which has the person enter it where you do not see it, and not for its value in \
         the conversation. A provider's key is set with `settings`, and a stored secret is granted to \
         a plugin with `plugin_package`.",
+    about_other_tools: &[],
     operations: &[
         "list_secrets",
         "get_secret",

@@ -226,6 +226,7 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
         | ServerEvent::SchedulesChanged
         | ServerEvent::WorkflowRunUpdated { .. }
         | ServerEvent::SessionUpdated { .. }
+        | ServerEvent::SessionMaterialsChanged { .. }
         | ServerEvent::AgentDefinitionsChanged
         | ServerEvent::SettingsChanged
         | ServerEvent::ToolPreparationEnded

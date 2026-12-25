@@ -217,15 +217,14 @@ impl SnapshotExperiment {
         let (default_id, default) = SNAPSHOT_PRIORITIES[0];
         // Include the comparison policy only when the operator configures this
         // location. Ordinary browsing serves the page outline.
-        let registered = if self
-            .config
-            .locations
-            .contains_key(SNAPSHOT_PRIORITY_LOCATION)
-        {
-            SNAPSHOT_PRIORITIES.iter().map(|(id, _)| *id).collect()
-        } else {
-            vec![default_id]
-        };
+        let registered: Vec<_> = crate::experimentation::only_once_configured(
+            &self.config,
+            SNAPSHOT_PRIORITY_LOCATION,
+            SNAPSHOT_PRIORITIES,
+        )
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
         let decision = crate::experimentation::select_stored_session_variant(
             self.storage.as_ref(),
             &self.config,
