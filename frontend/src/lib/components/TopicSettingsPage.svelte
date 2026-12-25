@@ -213,6 +213,9 @@
   // since, so that an older answer never replaces a newer one.
   let firstSurfaceLoad: Promise<void> = Promise.resolve();
   let surfaceReads = 0;
+  // The tags field is filled from the topic once, when the tab is first
+  // shown, so no read of the lists replaces tags being typed.
+  let tagsFilled = false;
   $effect(() => {
     const selected = topicId;
     if (!selected || tab !== "surfaces") return;
@@ -233,7 +236,13 @@
         // A failed read leaves the surfaces as they were shown.
       }
     };
-    untrack(() => void (surfacesLoaded ? readAgain() : loadSurfaceSettings()));
+    untrack(() => {
+      if (!tagsFilled) {
+        tagsDraft = (topic?.tags ?? []).join(", ");
+        tagsFilled = true;
+      }
+      void (surfacesLoaded ? readAgain() : loadSurfaceSettings());
+    });
     const stop = watchGatewaySignals(SURFACE_SIGNALS, readAgain);
     return () => {
       showing = false;
@@ -246,8 +255,9 @@
     return firstSurfaceLoad;
   }
 
-  // Fill the tab: the library, the topic's defaults and its tags. Tags are
-  // set here alone, so a later read leaves tags being typed as typed.
+  // Fill the tab's lists: the library and the topic's defaults. Where
+  // another read was begun after this one, that one fills the tab and says
+  // how it went, and this one's answer is dropped whole.
   async function readSurfaceSettings(): Promise<void> {
     if (!topic) return;
     isLoadingSurfaces = true;
@@ -258,16 +268,15 @@
         listLibrary(),
         listTopicDefaultSurfaces(topic.id),
       ]);
-      if (read === surfaceReads) {
-        library = catalogue.entries;
-        defaultSurfaces = defaults.entries;
-      }
-      tagsDraft = (topic.tags ?? []).join(", ");
+      if (read !== surfaceReads) return;
+      library = catalogue.entries;
+      defaultSurfaces = defaults.entries;
       surfacesLoaded = true;
     } catch (err) {
+      if (read !== surfaceReads) return;
       surfaceError = err instanceof Error ? err.message : "The surface library could not be read.";
     } finally {
-      isLoadingSurfaces = false;
+      if (read === surfaceReads) isLoadingSurfaces = false;
     }
   }
 

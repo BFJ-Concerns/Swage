@@ -832,10 +832,49 @@ describe("TopicSettingsPage", () => {
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "surfaces" } });
     await flushUi();
     expect(document.body.textContent).toContain("Library unavailable");
+    // The tags field takes typing while the lists are unread.
+    const tags = document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]')!;
+    tags.value = "half typed";
+    tags.dispatchEvent(new Event("input", { bubbles: true }));
 
     onSessionSignal?.({ type: "library_updated", entry_id: "entry-1" });
     await vi.waitFor(() => expect(document.body.textContent).toContain("New sessions in this topic start with no surfaces."));
     expect(document.body.textContent).not.toContain("Library unavailable");
+    expect(tags.value).toBe("half typed");
+  });
+
+  it("drops whole a first read of the tab that a later visit's read has overtaken", async () => {
+    const standup = {
+      id: "entry-1", name: "Standup", description: "Standup notes", tags: [], origin_topic_deleted: false,
+      updated_at: "2026-09-15T10:00:00Z",
+    };
+    // The first visit's read of the library is slow, and fails in the end.
+    let fail!: (reason: Error) => void;
+    vi.mocked(surfacesApi.listLibrary)
+      .mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }))
+      .mockResolvedValue({ entries: [standup] });
+    vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [standup] });
+    const page = createClassComponent({ component: TopicSettingsPage, target: document.body, props: { topic, tab: "surfaces" } });
+    try {
+      await flushUi();
+      page.$set({ tab: "workspaces" });
+      await flushUi();
+      // The person comes back before it has answered, and this visit's read does.
+      page.$set({ tab: "surfaces" });
+      const defaults = () => document.querySelector('[aria-label="Default surfaces"]')?.textContent ?? "";
+      await vi.waitFor(() => expect(defaults()).toContain("Standup"));
+      const tags = document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]')!;
+      tags.value = "half typed";
+      tags.dispatchEvent(new Event("input", { bubbles: true }));
+
+      fail(new Error("Library unavailable"));
+      await flushUi();
+      expect(document.body.textContent).not.toContain("Library unavailable");
+      expect(defaults()).toContain("Standup");
+      expect(tags.value).toBe("half typed");
+    } finally {
+      page.$destroy();
+    }
   });
 
   it("reads no folders for a page closed while its first read was on its way", async () => {
