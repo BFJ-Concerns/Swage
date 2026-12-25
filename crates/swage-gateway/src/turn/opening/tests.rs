@@ -458,9 +458,12 @@ async fn skills_loaded_by_calls_of_one_id_are_each_repeated_as_given() {
             serde_json::json!({ "name": skill }),
         )
     };
+    let mut echo_and_load = calls("call_0", "echo", serde_json::json!({"text": "Heard."}));
+    echo_and_load.pop();
+    echo_and_load.extend(load("binding"));
     let conversation = Conversation::new(vec![
         load("filing"),
-        load("binding"),
+        echo_and_load,
         says("One."),
         says("Two."),
     ])
@@ -485,8 +488,11 @@ async fn skills_loaded_by_calls_of_one_id_are_each_repeated_as_given() {
     let requests = conversation.requests();
     let given = results(&requests[2]);
     assert!(given[0].contains("File it under F."));
-    assert!(given[1].contains("Bind it in cloth."));
-    assert_eq!(results(&requests[3]), given);
+    assert!(given[1].contains("Heard."));
+    assert!(given[2].contains("Bind it in cloth."));
+    let repeated = results(&requests[3]);
+    assert_eq!([&repeated[0], &repeated[2]], [&given[0], &given[2]]);
+    assert!(repeated[1].contains("Heard."));
 }
 
 #[tokio::test]
@@ -640,6 +646,42 @@ async fn what_an_assembly_leaves_out_is_never_told() {
     assert_eq!(accounts[1]["first_sent_by"], accounts[0]["first_sent_by"]);
     assert_eq!(accounts[2]["opened_for"], "assembly");
     assert_eq!(accounts[3]["opened_for"], "assembly");
+}
+
+#[tokio::test]
+async fn a_skill_loaded_beside_an_assembly_without_skills_is_not_told_as_gone() {
+    let conversation = Conversation::new(vec![
+        calls(
+            "load",
+            "skill_activate",
+            serde_json::json!({"name": "filing"}),
+        ),
+        says("One."),
+        says("Two."),
+        says("Three."),
+    ])
+    .await;
+    conversation.write_skill("filing", "File it under F.");
+    conversation.write_assembly("bare", &["skills"]);
+    let deny = |denied: &[&str]| {
+        let denied = denied.iter().map(ToString::to_string).collect();
+        conversation.configure(|config| {
+            config.runtime.context.assembly = "bare".into();
+            config.runtime.tools.permissions.deny = denied;
+        });
+    };
+    deny(&["echo"]);
+    conversation.turn("First").await;
+    // A tool added opens the conversation afresh, now with a skill to leave
+    // out.
+    deny(&[]);
+    conversation.turn("Second").await;
+    conversation.turn("Third").await;
+
+    let accounts = conversation.accounts().await;
+    assert_eq!(accounts[1]["opened_for"], "tools");
+    assert_eq!(accounts[2]["first_sent_by"], accounts[1]["first_sent_by"]);
+    assert!(accounts[2]["told"].is_null(), "{}", accounts[2]);
 }
 
 #[tokio::test]

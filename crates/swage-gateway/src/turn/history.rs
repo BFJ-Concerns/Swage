@@ -519,7 +519,7 @@ async fn carry_skills_whole(
     secret_values: Option<&[String]>,
 ) -> Result<bool, GatewayError> {
     // Each call a message makes, by its id, with whether it loads a skill.
-    let calls_in = |message: &ChatMessage| -> HashMap<String, bool> {
+    let calls_in = |message: &ChatMessage| -> Vec<(String, bool)> {
         message
             .tool_replay()
             .into_iter()
@@ -533,7 +533,7 @@ async fn carry_skills_whole(
             })
             .collect()
     };
-    let loads_a_skill = |message: &ChatMessage| calls_in(message).values().any(|&loads| loads);
+    let loads_a_skill = |message: &ChatMessage| calls_in(message).iter().any(|(_, loads)| *loads);
     let Some(secret_values) = secret_values.filter(|_| messages.iter().any(loads_a_skill)) else {
         return Ok(false);
     };
@@ -551,8 +551,8 @@ async fn carry_skills_whole(
         if !messages[start..end].iter().any(loads_a_skill) {
             continue;
         }
-        // Some providers number a turn's calls afresh in each round, so an id
-        // can be several calls', which are replayed in the order they ran.
+        // Several calls of a turn can share an id, within a round or across
+        // rounds, so each id's calls and results are paired in order.
         let mut whole: HashMap<String, VecDeque<Option<String>>> = HashMap::new();
         for record in storage
             .list_tool_calls_by_turn(turn_id)
@@ -569,11 +569,17 @@ async fn carry_skills_whole(
                 .or_default()
                 .push_back(result);
         }
-        let mut loads: HashMap<String, bool> = HashMap::new();
+        let mut loads: HashMap<String, VecDeque<bool>> = HashMap::new();
         for message in &mut messages[start..end] {
-            loads.extend(calls_in(message));
+            let calls = calls_in(message);
+            if !calls.is_empty() {
+                loads.clear();
+            }
+            for (call_id, loads_a_skill) in calls {
+                loads.entry(call_id).or_default().push_back(loads_a_skill);
+            }
             *message = message.clone().with_result_contents(|call_id| {
-                if loads.get(call_id) != Some(&true) {
+                if !loads.get_mut(call_id)?.pop_front()? {
                     return None;
                 }
                 let result = whole.get_mut(call_id)?.pop_front()??;

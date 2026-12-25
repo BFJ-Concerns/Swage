@@ -312,7 +312,11 @@ impl StandingOpening {
             })
         {
             let name = result["name"].as_str().unwrap_or_default();
-            if told.part(SKILLS_ELEMENT, name).is_none() {
+            // Nothing is told of a part the assembly leaves out, so a skill
+            // loaded beside it is not one that has gone.
+            if !self.sent.left_out.contains(SKILLS_ELEMENT)
+                && told.part(SKILLS_ELEMENT, name).is_none()
+            {
                 told.change(OpeningChange {
                     element: SKILLS_ELEMENT.into(),
                     key: name.to_owned(),
