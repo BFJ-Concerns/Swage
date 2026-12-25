@@ -748,7 +748,7 @@
           ]
         },
         "scope_kind": {
-          "description": "What may use the secret: `global` for anything in the installation,\n`plugin` or `provider` for the one `scope_id` names, or `site` for the\none website it may be entered on.",
+          "description": "What the secret is for: `global` for anything in the installation,\n`plugin` for the one plugin `scope_id` names, `site` for the one\nwebsite it may be entered on, or `provider` for a model provider's\nkey, which is given to no plugin or website. `provider` does not hold\nthe key to the provider `scope_id` names: any provider the person's\nconfiguration points at the key sends it.",
           "type": "string"
         },
         "value": {
@@ -1318,7 +1318,7 @@
           ]
         },
         "scope_kind": {
-          "description": "What may use the secret: `global` for anything in the installation,\n`plugin` or `provider` for the one `scope_id` names, or `site` for the\none website it may be entered on.",
+          "description": "What the secret is for: `global` for anything in the installation,\n`plugin` for the one plugin `scope_id` names, `site` for the one\nwebsite it may be entered on, or `provider` for a model provider's\nkey, which is given to no plugin or website. `provider` does not hold\nthe key to the provider `scope_id` names: any provider the person's\nconfiguration points at the key sends it.",
           "type": "string"
         }
       },

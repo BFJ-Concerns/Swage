@@ -1520,11 +1520,14 @@ the key inline in the JSON body:
 }
 ```
 
-Replace the placeholder with the key. Use the returned `reference` verbatim
-in `api_key_secret_ref`. The create response includes the submitted value
-in `revealed_value`; keep the response out of logs and reports. `owner_kind`
-is a label of your own, except `agent`, which marks a secret an agent
-stored and is refused here.
+Replace the placeholder with the key. Use the returned `reference` verbatim in
+`api_key_secret_ref`. The `provider` scope keeps a key from plugins and
+websites, and Settings offers it for the provider `scope_id` names alone. It
+does not stop another entry in `config.toml` from naming the same reference:
+every provider entry that names a key sends it. The create response includes
+the submitted value in `revealed_value`; keep the response out of logs and
+reports. `owner_kind` is a label of your own, except `agent`, which marks a
+secret an agent stored and is refused here.
 
 `POST /api/secrets/{id}/rotate` replaces the `value`, which must be one the
 secret could have been created with. For a secret read from an environment

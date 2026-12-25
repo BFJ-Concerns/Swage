@@ -329,7 +329,7 @@ pub async fn create_channel_link_code(
         .into_iter()
         .find(|code| code.code == link_code)
         .ok_or_else(|| GatewayError::ConfigError("issued channel link code is missing".into()))?;
-    let mut snapshot = serde_json::to_value(stored)
+    let mut snapshot = serde_json::to_value(&stored)
         .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
     snapshot["code"] = serde_json::json!("[REDACTED]");
     crate::config_change::record_config_change(
@@ -351,6 +351,9 @@ pub async fn create_channel_link_code(
         integration: integration.into(),
         link_code,
         expires_at,
+        topic_id: stored.topic_id,
+        agent_id: stored.agent_id,
+        home_target: stored.home_target,
     })
 }
 
@@ -882,6 +885,9 @@ pub async fn list_channel_link_codes(
                 link_code: code.code,
                 expires_at: code.expires_at,
             })
+                topic_id: code.topic_id,
+                agent_id: code.agent_id,
+                home_target: code.home_target,
             .collect(),
     ))
 }
