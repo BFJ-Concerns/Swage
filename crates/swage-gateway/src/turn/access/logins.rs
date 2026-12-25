@@ -29,6 +29,41 @@ pub(in crate::turn) struct TurnLogins {
     run: Mutex<Option<RunningIn>>,
     /// The fetches refused since a command's result last said so.
     refused: Mutex<Vec<LackedResource>>,
+    /// What the person allowed once to each call now running.
+    allowed_once: Mutex<Vec<Resource>>,
+}
+
+/// The logins the person allowed once to one call. A program of the turn can
+/// fetch them until this is dropped.
+pub(crate) struct LoginsOfOneCall<'a> {
+    access: &'a TurnAccess,
+    logins: Vec<Resource>,
+}
+
+impl<'a> LoginsOfOneCall<'a> {
+    pub(super) fn none(access: &'a TurnAccess) -> Self {
+        Self {
+            access,
+            logins: Vec::new(),
+        }
+    }
+
+    pub(super) fn add(&mut self, login: Resource) {
+        lock(&self.access.logins.allowed_once).push(login.clone());
+        self.logins.push(login);
+    }
+}
+
+impl Drop for LoginsOfOneCall<'_> {
+    fn drop(&mut self) {
+        let mut allowed = lock(&self.access.logins.allowed_once);
+        for login in &self.logins {
+            // Another call running beside this one may have its own yes.
+            if let Some(at) = allowed.iter().position(|other| other == login) {
+                allowed.swap_remove(at);
+            }
+        }
+    }
 }
 
 /// The session and turn a program belongs to.
@@ -187,7 +222,11 @@ impl TurnAccess {
             }
         };
         let wanted = resource(login);
-        let standing = self.now().await.standing(&wanted);
+        let mut access = self.now().await;
+        access
+            .own
+            .extend(lock(&self.logins.allowed_once).iter().cloned());
+        let standing = access.standing(&wanted);
         match standing {
             Standing::Has => {}
             Standing::CanTake => {
@@ -256,7 +295,8 @@ impl TurnAccess {
     /// Settle that `call` may enter `login` in a page. Which sites it may go
     /// to is settled before this, and `asked` says that the person was asked
     /// about this very use. One this turn has no word on is entered as the
-    /// browser's own questions leave it.
+    /// browser's own questions leave it. A yes is for this entry alone, unless
+    /// the person had it remembered.
     pub(crate) async fn sign_in_with(
         &self,
         login: &SecretRecord,
@@ -281,7 +321,6 @@ impl TurnAccess {
             let lacks = vec![lacked(&wanted, standing, because)];
             return Err(self.refused(call, lacks, &access).await);
         }
-        self.taken().push(wanted);
         Ok(())
     }
 

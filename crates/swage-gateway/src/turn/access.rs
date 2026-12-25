@@ -43,7 +43,7 @@ use swage_tool::question::{QuestionError, ToolQuestion};
 use swage_tool::run_access::{NEEDS, REFUSED, RunAccess, names_needs};
 use swage_tool::tool::Tool;
 
-use logins::TurnLogins;
+use logins::{LoginsOfOneCall, TurnLogins};
 
 use super::dispatcher::{
     PolicyRoots, apply_worker_placement_permission, grant_remembered_locations, masked_paths,
@@ -152,14 +152,16 @@ impl TurnAccess {
 
     /// Have each of `needs` before `call` runs, or refuse the call with none
     /// of it run. Nothing is taken for a call that names something it cannot
-    /// have.
+    /// have. A login the person allowed once is had until what this returns
+    /// is dropped, as the call ends.
     pub(crate) async fn obtain(
         &self,
         needs: &[Resource],
         call: NamingCall<'_>,
-    ) -> Result<(), ToolError> {
+    ) -> Result<LoginsOfOneCall<'_>, ToolError> {
+        let mut of_this_call = LoginsOfOneCall::none(self);
         if needs.is_empty() {
-            return Ok(());
+            return Ok(of_this_call);
         }
         let access = self.now().await;
         let mut lacks = Vec::new();
@@ -198,6 +200,15 @@ impl TurnAccess {
                 let lacks = vec![lacked(&resource, standing, because)];
                 return Err(self.refused(call, lacks, &access).await);
             }
+            // A login's use is one fetch, so it is asked about at each call. A
+            // folder stays with the turn, whose sandbox and file tools have it
+            // rather than one call.
+            if matches!(decision, Decision::Allowed(AnswerScope::Once))
+                && matches!(resource.item, ResourceItem::Login { .. })
+            {
+                of_this_call.add(resource);
+                continue;
+            }
             // Two calls made at once may each have named it.
             let mut taken = self.taken();
             if !taken.contains(&resource) {
@@ -206,7 +217,7 @@ impl TurnAccess {
             drop(taken);
             self.state.sandbox_grants.changed();
         }
-        Ok(())
+        Ok(of_this_call)
     }
 
     /// Say in `result` what limit of Swage's stopped the command that

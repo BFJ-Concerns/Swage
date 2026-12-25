@@ -1704,12 +1704,13 @@ agent sees, finds the same login.
 `swage-login` works only for a program that belongs to an agent's run on the
 machine Swage runs on, in the sandbox or out of it, whether you are in the
 conversation or a schedule started the run. It gives a login only where the
-agent may use it. Where a login waits for your yes, the agent names it with the
-command, and you are asked before the command starts. A login kept for one
-website is typed there and given to no program. Each fetch is in the audit
-trail and counts as the login's last use. What a program prints has the login
-blanked before the model reads it. A one-time code is blanked for ten minutes,
-by when it is of no use.
+agent may use it. Where a login waits for your yes, the agent names it with
+the command, and you are asked before the command starts. **Allow once**
+covers that command: the next one that uses the login asks again. A login kept
+for one website is typed there and given to no program. Each fetch is in the
+audit trail and counts as the login's last use. What a program prints has the
+login blanked before the model reads it. A one-time code is blanked for ten
+minutes, by when it is of no use.
 
 A command that a Codex, Claude Code or Antigravity model runs in that
 provider's own sandbox cannot fetch a login, nor can a command on another

@@ -680,6 +680,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let arguments = params.clone();
         let needs = swage_tool::run_access::take_needs(tool, &mut params)
             .map_err(ToolError::before_execution)?;
+        let mut _of_this_call = None;
         if let Some(access) = &self.access {
             let call = crate::turn::NamingCall {
                 tool,
@@ -687,7 +688,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 ctx: &self.gateway_context(ctx),
                 here: self.remote_device().is_none(),
             };
-            access.obtain(&needs, call).await?;
+            _of_this_call = Some(access.obtain(&needs, call).await?);
         } else if !needs.is_empty() {
             return Err(ToolError::ExecutionFailed {
                 name: tool_name.to_owned(),

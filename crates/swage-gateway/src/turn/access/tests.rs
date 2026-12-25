@@ -647,6 +647,15 @@ async fn a_marked_login_waits_for_a_yes_given_to_the_call_that_runs_the_program(
     let given = attended.shell(&fetch, &["login:bank"]).await.unwrap();
     assert_eq!(given["success"], true, "{given}");
     assert_eq!(person.asked.lock().unwrap().len(), 1);
+    // The yes was for that command.
+    let refused = attended.shell(&printed, &[]).await.unwrap();
+    assert_eq!(
+        refused[REFUSED]["lacks"],
+        json!([{ "name": "login:bank", "standing": "must_ask" }])
+    );
+    let given = attended.shell(&fetch, &["login:bank"]).await.unwrap();
+    assert_eq!(given["success"], true, "{given}");
+    assert_eq!(person.asked.lock().unwrap().len(), 2);
     attended.end().await;
 
     let alone = turn(PermissionPreset::TakesWhatItNeeds, None)
