@@ -507,6 +507,12 @@ async fn run_admitted(
                     counts.unanswered_at_restart
                 );
             }
+            if counts.left_waiting > 0 {
+                info!(
+                    "{} question(s) asked before the gateway stopped are still waiting for an answer",
+                    counts.left_waiting
+                );
+            }
             if counts.orphaned_cleaned > 0 {
                 info!(
                     "Cleaned up {} orphaned approval(s) with deleted turns",

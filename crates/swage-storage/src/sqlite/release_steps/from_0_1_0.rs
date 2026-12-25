@@ -25,6 +25,10 @@
 //! secret's creation was recorded after it was stored, and an imported secret
 //! has no such record.
 //!
+//! What the person had answered is carried as it was given. 0.1.0 asked about a
+//! skill again once a file of it changed, and the answer carried no longer
+//! does, which the changelog says.
+//!
 //! Each secret whose owner changes and each grant taken back is recorded. A
 //! store carried from 0.0.8 or before takes this step too. It holds only a
 //! person's creations and grants, so its secrets and grants are all carried

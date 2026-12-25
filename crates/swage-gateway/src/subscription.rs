@@ -228,6 +228,7 @@ impl SubscriptionState {
             | ServerEvent::ContextCompaction { .. }
             | ServerEvent::Error { .. }
             | ServerEvent::MessageRefused { .. }
+            | ServerEvent::MessageAnswered { .. }
             | ServerEvent::TurnFailed { .. }
             | ServerEvent::TurnStarted { .. }
             | ServerEvent::TurnInterrupted { .. }

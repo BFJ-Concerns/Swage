@@ -33,7 +33,7 @@ use serde_json::Value;
 use swage_core::ToolError;
 use swage_protocol::client::question::{AnswerScope, LocationAccess, QuestionSubject};
 use swage_protocol::client::resource::{
-    LackedResource, RefusedBecause, Resource, ResourceItem, ResourceRefusal, Standing,
+    LackedResource, RefusedBecause, Resource, ResourceItem, ResourceRefusal, Standing, WaitsForYes,
 };
 use swage_tool::context::ToolContext;
 use swage_tool::question::{QuestionError, ToolQuestion};
@@ -274,6 +274,7 @@ impl TurnAccess {
             Ok(scope) => Decision::Allowed(scope),
             Err(QuestionError::Rejected) => Decision::Refused(Some(RefusedBecause::Declined)),
             Err(QuestionError::Expired) => Decision::Refused(Some(RefusedBecause::Unanswered)),
+            Err(QuestionError::Waiting) => Decision::Refused(Some(RefusedBecause::Waiting)),
             Err(QuestionError::Unavailable | QuestionError::UnsupportedSubject) => {
                 Decision::Refused(Some(RefusedBecause::NobodyToAsk))
             }
@@ -439,6 +440,7 @@ impl TurnAccess {
             .chain(&self.agent_config.tool_output_directory)
             .filter_map(|path| folder(path, LocationAccess::Write))
             .chain(self.taken().iter().cloned())
+            .chain(self.allowed_since(policy, answers))
             .collect();
         let deny = &self.config.runtime.tools.permissions.deny;
         let install_deny = &self.state.active_config().runtime.tools.permissions.deny;
@@ -449,43 +451,120 @@ impl TurnAccess {
                 .chain(install_deny)
                 .map(|name| tool(name))
                 .collect(),
-            asks: self.waits_for_a_yes(),
+            asks: waits_for_a_yes(&self.state, &self.config),
+            apart: private_places(&self.state),
             workspaces,
             held,
             own,
+            handed_on_at: None,
             handed_on: self.handed_on.clone().map(Box::new),
         }
     }
 
-    /// What waits for the person's yes: what does by default, and the tools
-    /// they asked to be asked about.
-    fn waits_for_a_yes(&self) -> Vec<Resource> {
-        // Without a home the operator's stores cannot be placed; the data
-        // root still can.
-        let private = PolicyRoots::from_environment(&self.state.config_root)
-            .map(|roots| masked_paths(&roots))
-            .unwrap_or_else(|_| vec![sandbox_path(&self.state.config_root)]);
-        let tools = self.state.tool_names();
-        [ResourceItem::Administrator, ResourceItem::Unconfined]
-            .into_iter()
-            .map(Resource::here)
-            .chain(
-                private
+    /// What the person allowed after the work was handed to this turn. It is
+    /// newer than the limits the work came with, so they do not reach it.
+    fn allowed_since(
+        &self,
+        policy: &TrustedWorkspacePolicy,
+        answers: &crate::question::SessionAnswers,
+    ) -> Vec<Resource> {
+        let Some(handed_on_at) = self
+            .handed_on
+            .as_ref()
+            .and_then(|limits| limits.handed_on_at)
+        else {
+            return Vec::new();
+        };
+        answers
+            .given_after(handed_on_at)
+            .filter(|subject| match subject {
+                // As the policy takes it, which leaves out a folder that now
+                // leads somewhere else.
+                QuestionSubject::Location { path, .. } => policy
+                    .remembered_locations
                     .iter()
-                    .filter_map(|path| path_text(path))
-                    .map(|path| Resource::folder(path, LocationAccess::Write)),
-            )
-            .chain(
-                expand_require_approval_entries(&self.config, |name| tools.contains(name))
-                    .into_iter()
-                    .map(|entry| {
-                        Resource::here(ResourceItem::Tool {
-                            name: entry.tool_name,
-                        })
-                    }),
-            )
+                    .any(|(held, _)| held == Path::new(path)),
+                _ => true,
+            })
+            .filter_map(QuestionSubject::resource)
             .collect()
     }
+}
+
+/// What waits for the person's yes under `config`: what they listed, what
+/// holds agents, and the tools they asked to be asked about.
+pub(crate) fn waits_for_a_yes(
+    state: &AppState,
+    config: &swage_config::ResolvedConfig,
+) -> Vec<Resource> {
+    let tools = state.tool_names();
+    config
+        .waits_for_yes
+        .iter()
+        .flat_map(|listed| match listed {
+            WaitsForYes::PrivatePlaces => private_places(state),
+            WaitsForYes::Resource(resource) => listed_as_held(resource),
+        })
+        .chain([Resource::the_limits()])
+        .chain(
+            expand_require_approval_entries(config, |name| tools.contains(name))
+                .into_iter()
+                .map(|entry| {
+                    Resource::here(ResourceItem::Tool {
+                        name: entry.tool_name,
+                    })
+                }),
+        )
+        .collect()
+}
+
+/// The places kept apart from whatever folder they are in.
+fn private_places(state: &AppState) -> Vec<Resource> {
+    // Without a home the operator's stores cannot be placed; the data
+    // root still can.
+    PolicyRoots::from_environment(&state.config_root)
+        .map(|roots| masked_paths(&roots))
+        .unwrap_or_else(|_| vec![sandbox_path(&state.config_root)])
+        .iter()
+        .filter_map(|path| path_text(path))
+        .map(|path| Resource::folder(path, LocationAccess::Write))
+        .collect()
+}
+
+/// `named` with a folder of this machine by the absolute path it leads to.
+/// `~/` is the person's own folder.
+pub(crate) fn placed(named: &Resource) -> Resource {
+    match &named.item {
+        ResourceItem::Folder { path, access } if named.machine.is_none() => {
+            let path = match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+                (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+                _ => PathBuf::from(path),
+            };
+            path_text(&sandbox_path(&path))
+                .map_or_else(|| named.clone(), |path| Resource::folder(path, *access))
+        }
+        _ => named.clone(),
+    }
+}
+
+/// The sockets through which a container engine that runs as administrator
+/// takes orders: whoever can write to one can do anything on the machine.
+const ADMINISTRATORS_SOCKETS: [&str; 3] = [
+    "/run/docker.sock",
+    "/var/run/docker.sock",
+    "/run/podman/podman.sock",
+];
+
+/// What a listed name holds back, as a run's account names it.
+fn listed_as_held(listed: &Resource) -> Vec<Resource> {
+    let mut held = vec![placed(listed)];
+    if listed.item == ResourceItem::Administrator {
+        held.extend(ADMINISTRATORS_SOCKETS.map(|path| Resource {
+            machine: listed.machine.clone(),
+            item: ResourceItem::LocalService { path: path.into() },
+        }));
+    }
+    held
 }
 
 fn path_text(path: &Path) -> Option<String> {

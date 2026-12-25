@@ -2179,6 +2179,18 @@ impl ScheduleStore for MockStorage {
         Ok(self.db.lock().await.schedule_runs.get(&id).cloned())
     }
 
+    async fn schedule_at_work(&self, session_id: Uuid) -> Result<Option<Uuid>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db
+            .schedule_runs
+            .values()
+            .find(|run| {
+                run.session_id == Some(session_id)
+                    && run.state == swage_storage::ScheduleRunState::Running
+            })
+            .map(|run| run.schedule_id))
+    }
+
     async fn list_schedule_runs(
         &self,
         schedule_id: Uuid,
@@ -4459,6 +4471,8 @@ impl ApprovalStore for MockStorage {
             state: ApprovalState::Pending,
             decision_reason: None,
             decided_at: None,
+            used_at: None,
+            place: approval.place,
             created_at: chrono::Utc::now(),
         };
         db.approvals.insert(approval_req.id, approval_req.clone());
@@ -4513,6 +4527,15 @@ impl ApprovalStore for MockStorage {
         Ok(result)
     }
 
+    async fn list_session_approvals(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<ApprovalRequest>, StorageError> {
+        let mut asked = self.list_approvals().await?;
+        asked.retain(|question| question.session_id == Some(session_id));
+        Ok(asked)
+    }
+
     async fn list_all_pending(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
         let db = self.db.lock().await;
         let mut result: Vec<_> = db
@@ -4560,6 +4583,79 @@ impl ApprovalStore for MockStorage {
                 Ok(true)
             }
         }
+    }
+
+    async fn leave_question_waiting(
+        &self,
+        id: Uuid,
+        session_id: Uuid,
+    ) -> Result<Option<ApprovalRequest>, StorageError> {
+        use swage_protocol::client::question::QuestionOwner;
+        let mut db = self.db.lock().await;
+        Ok(db
+            .approvals
+            .get_mut(&id)
+            .filter(|question| {
+                question.state == ApprovalState::Pending && question.owner.turn_id().is_some()
+            })
+            .map(|question| {
+                question.owner = QuestionOwner::Session(session_id);
+                question.session_id = Some(session_id);
+                question.clone()
+            }))
+    }
+
+    async fn allow_after_all(
+        &self,
+        id: Uuid,
+        session_id: Uuid,
+        remember: Vec<swage_protocol::client::question::RememberedAnswer>,
+    ) -> Result<bool, StorageError> {
+        use swage_protocol::client::question::QuestionOwner;
+        {
+            let mut db = self.db.lock().await;
+            let Some(question) = db.approvals.get_mut(&id).filter(|question| {
+                matches!(
+                    question.state,
+                    ApprovalState::Rejected | ApprovalState::Expired
+                ) && !matches!(question.owner, QuestionOwner::ReplyAction(_))
+            }) else {
+                return Ok(false);
+            };
+            question.owner = QuestionOwner::Session(session_id);
+            question.session_id = Some(session_id);
+            question.state = ApprovalState::Approved;
+            question.decided_at = Some(chrono::Utc::now());
+        }
+        for answer in remember {
+            self.remember_answer(answer, Some(id)).await?;
+        }
+        Ok(true)
+    }
+
+    async fn use_answer(
+        &self,
+        sessions: Vec<Uuid>,
+        asked: swage_protocol::client::question::QuestionSubject,
+        call: Option<(String, serde_json::Value)>,
+    ) -> Result<Option<ApprovalRequest>, StorageError> {
+        use swage_protocol::client::question::QuestionOwner;
+        let mut db = self.db.lock().await;
+        let mut unused: Vec<_> = db
+            .approvals
+            .values_mut()
+            .filter(|answer| {
+                answer.state == ApprovalState::Approved
+                    && answer.used_at.is_none()
+                    && matches!(answer.owner, QuestionOwner::Session(id) if sessions.contains(&id))
+                    && answer.allows_once(&asked, call.as_ref())
+            })
+            .collect();
+        unused.sort_by_key(|answer| answer.created_at);
+        Ok(unused.into_iter().next().map(|answer| {
+            answer.used_at = Some(chrono::Utc::now());
+            answer.clone()
+        }))
     }
 
     async fn record_turn_questions_stopped(

@@ -775,9 +775,10 @@ export async function forgetRememberedAnswer(id: string): Promise<void> {
 }
 
 /** List the questions sessions are waiting on the person to answer, optionally those one agent asked. */
-export async function listPendingQuestions(agentId?: string | null): Promise<ApprovalListResponse> {
+export async function listPendingQuestions(agentId?: string | null, refusedIn?: string | null): Promise<ApprovalListResponse> {
   const query = new URLSearchParams();
   if (agentId != null) query.set("agent_id", agentId);
+  if (refusedIn != null) query.set("refused_in", refusedIn);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<ApprovalListResponse>("GET", `/api/approvals${suffix}`);
 }

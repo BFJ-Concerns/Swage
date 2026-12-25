@@ -28,5 +28,6 @@ pub(super) const CHANNEL: ResourceRoutes = ResourceRoutes {
         "list_channel_link_codes",
         "create_channel_link_code",
     ],
-    admits: &[],
+    admits: &["create_channel_link_code"],
+    limits: |_, _| false,
 };

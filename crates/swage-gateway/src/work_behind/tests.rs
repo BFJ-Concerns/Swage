@@ -14,7 +14,7 @@ use swage_storage::{
 
 use super::*;
 use crate::config_change::AgentCaller;
-use crate::stand_in::{refuse_own_run, refuse_own_work};
+use crate::stand_in::{refuse_own_run, refuse_sending_to_own_work};
 
 struct Installation {
     state: AppState,
@@ -216,7 +216,6 @@ fn agent_in(session_id: Uuid) -> RouteCaller {
         tool: "workflow_question",
         session_id,
         agent_id: "reviewer".into(),
-        policy: None,
         turn_id: None,
     }
     .into()
@@ -425,12 +424,12 @@ async fn a_queued_firing_and_a_fresh_session_keep_whose_work_they_are() {
     assert!(on.refuses(agent, &run).await);
     assert!(!on.refuses(stranger, &run).await);
     assert!(
-        refuse_own_work(state, &agent_in(agent), Some(opened))
+        refuse_sending_to_own_work(state, &agent_in(agent), opened)
             .await
             .is_err()
     );
     assert!(
-        refuse_own_work(state, &agent_in(stranger), Some(opened))
+        refuse_sending_to_own_work(state, &agent_in(stranger), opened)
             .await
             .is_ok()
     );
@@ -543,7 +542,7 @@ async fn work_whose_beginning_is_gone_is_nobodys_to_answer_but_the_persons() {
         );
     }
     assert!(
-        refuse_own_work(&on.state, &agent_in(stranger), Some(orphan))
+        refuse_sending_to_own_work(&on.state, &agent_in(stranger), orphan)
             .await
             .is_err()
     );

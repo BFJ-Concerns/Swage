@@ -1,0 +1,137 @@
+use serde_json::json;
+use swage_storage::store::TopicStore;
+use swage_storage::{NewTopic, fixtures};
+
+use super::*;
+use crate::question::fixture::{Fixture, started};
+
+fn tool(name: &str) -> QuestionSubject {
+    QuestionSubject::ToolCall {
+        tool: name.into(),
+        action: None,
+    }
+}
+
+async fn asked(gateway: &Fixture, subject: QuestionSubject, call: (&str, Value)) -> String {
+    in_words(
+        &gateway.state,
+        gateway.session_id,
+        &gateway.agent_id,
+        &subject,
+        Some(&(call.0.to_owned(), call.1)),
+        "Approval required to execute tool".to_owned(),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_names_what_it_is_about_as_the_person_knows_it() {
+    let gateway = started().await;
+    let topic = TopicStore::create(
+        gateway.storage.as_ref(),
+        NewTopic {
+            name: "Garden notes".into(),
+            slug: "garden".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let attach = json!({
+        "operation": "attach_topic_workspace",
+        "path": {"id": topic.id},
+        "body": {"path": "/srv/plants", "permissions": ["read", "write"]},
+    });
+    let question = asked(&gateway, tool("topic"), ("topic", attach)).await;
+    for part in ["“Garden notes”", "/srv/plants", "read and change"] {
+        assert!(question.contains(part), "{question}");
+    }
+    assert!(!question.contains(&topic.id.to_string()), "{question}");
+
+    // A tool with no words of its own still names what its ids point at.
+    let unknown = json!({"action": "tidy_up", "topic_id": topic.id});
+    let question = asked(&gateway, tool("broom"), ("broom", unknown)).await;
+    assert!(question.contains("tidy up"), "{question}");
+    assert!(question.contains("“Garden notes”"), "{question}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_is_named_by_the_words_it_opened_with() {
+    let gateway = started().await;
+    let general = gateway.storage.general_scope().await.unwrap();
+    let service = crate::service::ConversationService::new(
+        gateway.state.storage.clone(),
+        gateway.state.topic_store.clone(),
+    )
+    .with_config(
+        gateway.state.active_config(),
+        gateway.state.config_root.clone(),
+    );
+    let other = service.create_session_in_topic(general.id).await.unwrap();
+    let thread = crate::thread_selection::resolve_thread_for_session(
+        gateway.state.storage.as_ref(),
+        other.id,
+        None,
+    )
+    .await
+    .unwrap();
+    gateway
+        .state
+        .storage
+        .append_message(fixtures::append_message(
+            thread.id,
+            swage_core::Role::User,
+            "When do I prune the roses?",
+        ))
+        .await
+        .unwrap();
+    let call = |id: Uuid| {
+        json!({
+            "operation": "switch_permission_preset",
+            "path": {"id": id},
+            "body": {"preset": "unrestricted"},
+        })
+    };
+    let limits = QuestionSubject::for_resource(&Resource::the_limits());
+    let question = asked(&gateway, limits.clone(), ("conversation", call(other.id))).await;
+    assert!(
+        question.contains("“When do I prune the roses?”"),
+        "{question}"
+    );
+    assert!(question.contains("asks nothing"), "{question}");
+    let question = asked(&gateway, limits, ("conversation", call(gateway.session_id))).await;
+    assert!(question.contains("this conversation"), "{question}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_the_list_says_what_moves_on_and_off_it() {
+    let gateway = started().await;
+    let limits = QuestionSubject::for_resource(&Resource::the_limits());
+    let call = json!({
+        "action": "save",
+        "scope": "install",
+        "waits_for_yes": ["unconfined", "private", "login:Bank"],
+    });
+    let question = asked(&gateway, limits, ("security_settings", call)).await;
+    assert!(
+        question.contains("agents no longer ask you before they use administrator rights"),
+        "{question}"
+    );
+    assert!(
+        question.contains("agents ask you before they use the login “Bank”"),
+        "{question}"
+    );
+    assert!(!question.contains("outside Swage"), "{question}");
+}
+
+#[test]
+fn a_long_name_is_cut_and_a_path_in_the_home_folder_is_short() {
+    let long = "word ".repeat(60);
+    let shown = quoted(&long);
+    assert!(
+        shown.ends_with("…”") && shown.chars().count() < QUOTED + 5,
+        "{shown}"
+    );
+    let home = std::env::var("HOME").unwrap();
+    assert_eq!(home_as_tilde(&format!("{home}/notes")), "~/notes");
+    assert_eq!(home_as_tilde("/srv/notes"), "/srv/notes");
+}

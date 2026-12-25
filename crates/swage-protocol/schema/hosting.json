@@ -137,6 +137,21 @@
           "type": "string"
         },
         {
+          "const": "schedule",
+          "description": "Every question it covers in runs of the same schedule, now and later.",
+          "type": "string"
+        },
+        {
+          "const": "task",
+          "description": "Every question it covers in work done under the same task definition.",
+          "type": "string"
+        },
+        {
+          "const": "agent",
+          "description": "Every question it covers in sessions of the same agent.",
+          "type": "string"
+        },
+        {
           "const": "everywhere",
           "description": "Every question it covers in any session of the install.",
           "type": "string"
@@ -2256,10 +2271,10 @@
           "type": "object"
         },
         {
-          "description": "Activation or a direct call to a bundled script. A remembered\nanswer covers this exact definition and all files in its directory.",
+          "description": "Activation or a direct call to a bundled script. A remembered\nanswer covers the skill in this directory, however its files change.",
           "properties": {
             "digest": {
-              "description": "The lowercase hex SHA-384 of the whole bundle, every file's path,\nmode and bytes, so that a changed file is asked about again.",
+              "description": "The lowercase hex SHA-384 of the whole bundle, every file's path,\nmode and bytes: the version that was asked about. The copy that is\nrun is checked against it.",
               "type": "string"
             },
             "directory": {
@@ -2365,6 +2380,31 @@
           "type": "object"
         },
         {
+          "description": "Everything the runs of a schedule will use that waits for a yes,\nasked as the schedule is made so that no run has to. A yes is\nremembered as one answer for each ([`QuestionSubject::allows`]).",
+          "properties": {
+            "kind": {
+              "const": "schedule_needs",
+              "type": "string"
+            },
+            "needs": {
+              "items": {
+                "$ref": "#/$defs/Resource"
+              },
+              "type": "array"
+            },
+            "schedule_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "schedule_id",
+            "needs"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Running the turn's commands without the sandbox.",
           "properties": {
             "kind": {
@@ -2387,6 +2427,24 @@
           },
           "required": [
             "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Keeping a change an agent made to something the person may be\nreaching Swage through: the model that answers, the voice, or a\nlinked chat. The change is in force while the question waits, and is\nundone unless the person says to keep it.",
+          "properties": {
+            "change": {
+              "description": "What was changed, in the person's words.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "keep_change",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "change"
           ],
           "type": "object"
         }
@@ -3006,6 +3064,13 @@
     "Schedule": {
       "description": "A schedule as returned by the API.",
       "properties": {
+        "allowed": {
+          "description": "What the person has allowed every run of it. A change to its\ninstructions takes nothing from this.",
+          "items": {
+            "$ref": "#/$defs/QuestionSubject"
+          },
+          "type": "array"
+        },
         "created_at": {
           "format": "date-time",
           "type": "string"

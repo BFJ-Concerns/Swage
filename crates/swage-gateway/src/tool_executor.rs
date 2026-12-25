@@ -596,13 +596,6 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Option<String> {
-        if let Some(QuestionSubject::Skill { name, .. }) =
-            ctx.call_admission().and_then(|a| a.review())
-        {
-            return Some(format!(
-                "Allow once covers this call. Trusting {name} also allows its bundled scripts to run in the sandbox. Changing any file requires fresh approval."
-            ));
-        }
         if let Ok(Some(secret)) = self.secret_use(tool, params, ctx).await {
             return Some(format!(
                 "This enters the secret “{}” in the page at {}. The site {} then has its value.",
@@ -624,6 +617,54 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         )
         .await;
         tool.approval_note(params, &gateway_ctx).await
+    }
+
+    async fn use_answer(
+        &self,
+        subject: &QuestionSubject,
+        call: Option<(String, Value)>,
+        ctx: &dyn ToolContext,
+    ) -> bool {
+        let (Some(state), Ok(session_id)) = (&self.app_state, ctx.session_id().parse()) else {
+            return false;
+        };
+        crate::question::waiting::use_answer(state, session_id, subject, call)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%session_id, %error, "cannot read the answers given earlier; the person is asked");
+                false
+            })
+    }
+
+    async fn question_in_words(
+        &self,
+        subject: &QuestionSubject,
+        call: Option<&(String, Value)>,
+        asked: String,
+        ctx: &dyn ToolContext,
+    ) -> String {
+        let (Some(state), Ok(session_id)) = (&self.app_state, ctx.session_id().parse()) else {
+            return asked;
+        };
+        crate::question::wording::in_words(state, session_id, ctx.agent_id(), subject, call, asked)
+            .await
+    }
+
+    async fn leave_question(
+        &self,
+        question: swage_tool::question::ToolQuestion,
+        ctx: &dyn ToolContext,
+    ) -> swage_tool::question::QuestionError {
+        let unavailable = swage_tool::question::QuestionError::Unavailable;
+        let (Some(state), Ok(session_id)) = (&self.app_state, ctx.session_id().parse()) else {
+            return unavailable;
+        };
+        crate::question::waiting::leave(state, session_id, ctx.agent_id(), question)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%session_id, %error, "cannot leave a question with the person");
+                unavailable
+            })
     }
 
     /// Have what the call names that it needs, run it, then save among its

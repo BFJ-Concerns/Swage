@@ -1,0 +1,705 @@
+//! What a question says to the person: what would change, naming each topic,
+//! conversation, secret, agent, schedule and folder as they know it.
+//!
+//! The question is worded once, before it is kept, so the page, a linked
+//! chat and Activity all say the same thing ([`in_words`]). The call itself,
+//! as the agent made it, stays beside the question for whoever wants to see
+//! it. What the asker wrote beneath its own first line, such as what a folder
+//! holds or what a plugin would be given, is kept beneath this one.
+//!
+//! A tool or an operation with no words of its own here is described by its
+//! name and the names of the things its call points at, so a new one reads
+//! plainly without being added.
+
+use std::path::Path;
+
+use serde_json::Value;
+use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::question::{LocationAccess, QuestionSubject};
+use swage_protocol::client::resource::{Resource, ResourceItem, WaitsForYes};
+use swage_protocol::client::security_settings::SettingsScope;
+use swage_protocol::client::settings_labels::{self, SettingLabels};
+use uuid::Uuid;
+
+use super::keep_change::Changed;
+use crate::state::AppState;
+
+/// How much of a name or a message a question quotes.
+const QUOTED: usize = 80;
+
+/// The question about `subject`, raised by `call` (a tool's name and its
+/// arguments) of `agent_id` at work in `session_id`. `asked` is the question
+/// as its asker put it.
+pub(crate) async fn in_words(
+    state: &AppState,
+    session_id: Uuid,
+    agent_id: &str,
+    subject: &QuestionSubject,
+    call: Option<&(String, Value)>,
+    asked: String,
+) -> String {
+    let who = agent_name(state, agent_id, session_id).await;
+    let act = match subject {
+        QuestionSubject::Location { path, access } => folder_words(path, *access),
+        QuestionSubject::Site { host } => format!("use {host} in the browser"),
+        QuestionSubject::Secret { name, site, .. } => {
+            format!("enter the secret {} on {site}", quoted(name))
+        }
+        QuestionSubject::Skill { name, .. } => {
+            format!("use the skill {} and run its scripts", quoted(name))
+        }
+        QuestionSubject::Resource { resource } if !resource.is_the_limits() => {
+            resource_words(resource)
+        }
+        QuestionSubject::ToolCall { .. } | QuestionSubject::Resource { .. } => match call {
+            Some((tool, arguments)) => call_words(state, session_id, tool, arguments).await,
+            None => return asked,
+        },
+        QuestionSubject::ScheduleNeeds { .. }
+        | QuestionSubject::Unsandboxed
+        | QuestionSubject::Unrestricted
+        | QuestionSubject::KeepChange { .. } => return asked,
+    };
+    let (line, beneath) = match act.split_once('\n') {
+        Some((line, beneath)) => (line, Some(beneath)),
+        None => (act.as_str(), None),
+    };
+    let mut question = format!("Let {who} {line}?");
+    if let Some(beneath) = beneath {
+        question.push('\n');
+        question.push_str(beneath);
+    }
+    if let Some((_, note)) = asked.split_once("\n\n") {
+        question.push_str("\n\n");
+        question.push_str(note);
+    }
+    question
+}
+
+/// The question whether every run of the schedule that says `instructions` may
+/// have `needs`.
+pub(crate) fn schedule_needs(instructions: &str, needs: &[Resource]) -> String {
+    let schedule = quoted(instructions);
+    match needs {
+        [one] => format!(
+            "Let the schedule {schedule} {}, every time it runs?",
+            resource_words(one)
+        ),
+        needs => format!(
+            "Let the schedule {schedule} do these, every time it runs?\n\n{}",
+            each_on_a_line(needs.iter().map(resource_words))
+        ),
+    }
+}
+
+/// What the person reads when a schedule's instructions change.
+pub(crate) fn schedule_keeps(instructions: &str, allowed: &[QuestionSubject]) -> String {
+    format!(
+        "This schedule has new instructions, and keeps what you allowed it: {}\n\n{}\n\nYou can \
+         take any of these back at any time.",
+        quoted(instructions),
+        each_on_a_line(allowed.iter().map(allowed_words))
+    )
+}
+
+/// What was changed, as the person is asked to keep it.
+pub(crate) fn change_words(changed: &Changed) -> String {
+    match changed {
+        Changed::ConversationModel { after, .. } => {
+            format!("{} answering in this conversation", quoted(after))
+        }
+        Changed::Settings { after, .. } => match (after.get("default_model"), after.get("voice")) {
+            (Some(model), None) => format!(
+                "{} answering in new conversations",
+                quoted(model.as_str().unwrap_or_default())
+            ),
+            (None, Some(_)) => "the changed voice".to_owned(),
+            _ => "the changed model and voice".to_owned(),
+        },
+    }
+}
+
+/// The question whether `changed` stays.
+pub(crate) fn keep_change(changed: &Changed, minutes: i64) -> String {
+    let goes_back = match changed {
+        Changed::ConversationModel { before, .. } => format!("It goes back to {}", quoted(before)),
+        Changed::Settings { before, after } => {
+            return format!(
+                "Keep {}?\n\nIt is now:\n{}\n\nUnless you say to keep it within {minutes} minutes, \
+                 it goes back to:\n{}",
+                change_words(changed),
+                reach_lines(after),
+                reach_lines(before)
+            );
+        }
+    };
+    format!(
+        "Keep {}?\n\n{goes_back} unless you say to keep it within {minutes} minutes.",
+        change_words(changed)
+    )
+}
+
+/// What the person reads once `changed` has been undone.
+pub(crate) fn undone(changed: &Changed) -> String {
+    match changed {
+        Changed::ConversationModel { before, .. } => format!(
+            "This conversation is answered by {} again, since you did not say to keep the change.",
+            quoted(before)
+        ),
+        Changed::Settings { before, .. } => format!(
+            "These are as they were again, since you did not say to keep the change:\n\n{}",
+            reach_lines(before)
+        ),
+    }
+}
+
+/// What the person reads where `changed` could not be undone.
+pub(crate) fn not_undone(changed: &Changed, why: &str) -> String {
+    format!(
+        "You did not say to keep {}, and it could not be changed back: {why}",
+        change_words(changed)
+    )
+}
+
+/// The settings a change of model or voice touched, a line each.
+fn reach_lines(settings: &serde_json::Map<String, Value>) -> String {
+    let mut settings = settings.clone();
+    settings.remove("default_model_automatic");
+    setting_lines(
+        &settings_labels::SETTINGS_DOCUMENT,
+        &Value::Object(settings),
+    )
+}
+
+fn each_on_a_line(items: impl Iterator<Item = String>) -> String {
+    items
+        .map(|item| format!("- {item}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What an answer remembered as `subject` lets an agent do.
+fn allowed_words(subject: &QuestionSubject) -> String {
+    match subject {
+        QuestionSubject::Secret { name, site, .. } => {
+            format!("enter the secret {} on {site}", quoted(name))
+        }
+        QuestionSubject::Skill { name, .. } => format!("use the skill {}", quoted(name)),
+        QuestionSubject::ToolCall {
+            tool,
+            action: Some(action),
+        } => format!("use {} to {}", spaced(tool), spaced(action)),
+        subject => subject.resource().map_or_else(
+            || spaced(subject.kind().as_str()),
+            |resource| resource_words(&resource),
+        ),
+    }
+}
+
+/// What using `resource` is, after "let the agent".
+pub(crate) fn resource_words(resource: &Resource) -> String {
+    let act = match &resource.item {
+        ResourceItem::Folder { path, access } => folder_words(path, *access),
+        ResourceItem::Tool { name } => format!("use {}", spaced(name)),
+        ResourceItem::Login { name } => format!("use the login {}", quoted(name)),
+        ResourceItem::Setting { name } => format!("change {}", spaced(name)),
+        ResourceItem::Site { host } => format!("use {host} in the browser"),
+        ResourceItem::LocalService { path } => {
+            format!(
+                "use the service at {} on this computer",
+                home_as_tilde(path)
+            )
+        }
+        ResourceItem::Administrator => "use administrator rights".to_owned(),
+        ResourceItem::Unconfined => "run things outside Swage’s limits".to_owned(),
+    };
+    match &resource.machine {
+        Some(machine) => format!("{act} on {machine}"),
+        None => act,
+    }
+}
+
+fn folder_words(path: &str, access: LocationAccess) -> String {
+    let folder = home_as_tilde(path);
+    match access {
+        LocationAccess::Read => format!("read {folder}"),
+        LocationAccess::Write => format!("read and change {folder}"),
+    }
+}
+
+/// What `tool` called with `arguments` would do. What does not fit in a
+/// sentence goes on the lines after the first.
+async fn call_words(state: &AppState, session_id: Uuid, tool: &str, arguments: &Value) -> String {
+    let text = |key: &str| arguments[key].as_str().filter(|text| !text.is_empty());
+    let path = |key: &str| text(key).map(home_as_tilde);
+    if let Some(command) = text("command").filter(|_| tool == "shell") {
+        return format!("run this command\n\n{command}");
+    }
+    match tool {
+        "file_write" => {
+            if let Some(file) = path("path") {
+                return format!("write the file {file}");
+            }
+        }
+        "file_edit" => {
+            if let Some(file) = arguments.pointer("/changes/0/path").and_then(Value::as_str) {
+                return format!("change the file {}", home_as_tilde(file));
+            }
+        }
+        "url_fetch" => {
+            if let Some(url) = text("url") {
+                return format!("fetch {url}");
+            }
+        }
+        "web_search" => {
+            if let Some(query) = text("query") {
+                return format!("search the web for {}", quoted(query));
+            }
+        }
+        "security_settings" => return security_words(state, session_id, arguments).await,
+        "agent_definition" => {
+            if let Some(words) = agent_words(state, session_id, arguments).await {
+                return words;
+            }
+        }
+        "schedule" => {
+            if let Some(words) = schedule_words(state, arguments).await {
+                return words;
+            }
+        }
+        _ => {}
+    }
+    if let Some(operation) = text("operation")
+        && let Some(summary) = crate::tool::resource::operation_summary(tool, operation)
+    {
+        return operation_words(state, session_id, operation, summary, arguments).await;
+    }
+    let act = match text("action").or_else(|| text("operation")) {
+        Some(action) => format!("use {} to {}", spaced(tool), spaced(action)),
+        None => format!("use {}", spaced(tool)),
+    };
+    with_names(state, act, arguments).await
+}
+
+/// What one operation of a tool made from a screen's routes would do.
+/// `summary` is the route's own line.
+async fn operation_words(
+    state: &AppState,
+    session_id: Uuid,
+    operation: &str,
+    summary: &str,
+    arguments: &Value,
+) -> String {
+    let (path, body) = (&arguments["path"], &arguments["body"]);
+    let topic = async |id: &Value| match id_of(id) {
+        Some(id) => topic_name(state, id).await,
+        None => None,
+    };
+    let conversation = async |id: &Value| match id_of(id) {
+        Some(id) if id == session_id => "this conversation".to_owned(),
+        Some(id) => conversation_name(state, id).await.map_or_else(
+            || "a conversation".to_owned(),
+            |name| format!("the conversation {name}"),
+        ),
+        None => "a conversation".to_owned(),
+    };
+    let in_topic = async || {
+        topic(&path["id"])
+            .await
+            .map_or_else(|| "a topic".to_owned(), |name| format!("the topic {name}"))
+    };
+    let folder = || {
+        body["path"]
+            .as_str()
+            .map_or_else(|| "a folder".to_owned(), home_as_tilde)
+    };
+    match operation {
+        "attach_topic_workspace" => {
+            let writes = body["permissions"]
+                .as_array()
+                .is_some_and(|given| given.iter().any(|permission| permission == "write"));
+            format!(
+                "give every conversation in {} the folder {}, to {}",
+                in_topic().await,
+                folder(),
+                if writes { "read and change" } else { "read" }
+            )
+        }
+        "relink_topic_workspace" => format!(
+            "point a folder of {} at {}, which its conversations then have",
+            in_topic().await,
+            folder()
+        ),
+        "update_topic_workspace_trust" => format!(
+            "{} the instructions in a folder of {}",
+            if body["is_trusted"] == false {
+                "stop following"
+            } else {
+                "follow"
+            },
+            in_topic().await
+        ),
+        "set_default_agent" => {
+            let place = match topic(&body["topic_id"]).await {
+                Some(name) => format!("new conversations in the topic {name}"),
+                None => "new conversations".to_owned(),
+            };
+            match body["agent_id"].as_str() {
+                Some(agent) => format!(
+                    "start {place} with {}",
+                    agent_name(state, agent, session_id).await
+                ),
+                None => format!("start {place} with the agent they would otherwise have"),
+            }
+        }
+        "create_channel_link_code" => {
+            "make a code that links a chat to Swage: whoever sends it can talk to Swage as you do"
+                .to_owned()
+        }
+        "propose_turn_graph" => "change what runs at each step of every reply".to_owned(),
+        "activate_turn_graph_revision" => format!(
+            "put back revision {} of what runs at each step of every reply",
+            path["revision"]
+        ),
+        "submit_turn" => format!(
+            "send a message to {}, which its agent takes as yours\n\n{}",
+            conversation(&body["conversation_id"]).await,
+            body["message"].as_str().unwrap_or_default()
+        ),
+        "switch_permission_preset" => {
+            let preset = serde_json::from_value::<PermissionPreset>(body["preset"].clone())
+                .map_or_else(|_| "another setting".to_owned(), preset_words);
+            format!("set {} to {preset}", conversation(&path["id"]).await)
+        }
+        "change_settings" => format!(
+            "change these settings\n\n{}",
+            setting_lines(&settings_labels::SETTINGS_DOCUMENT, &body["change"])
+        ),
+        _ => {
+            let summary = summary.trim_end_matches('.');
+            let act = match summary.chars().next() {
+                Some(first) => {
+                    first.to_lowercase().collect::<String>() + &summary[first.len_utf8()..]
+                }
+                None => spaced(operation),
+            };
+            with_names(state, act, arguments).await
+        }
+    }
+}
+
+/// How freely each preset lets an agent work, as a person reads it.
+fn preset_words(preset: PermissionPreset) -> String {
+    match preset {
+        PermissionPreset::ReadOnly => "read only: it changes nothing",
+        PermissionPreset::Workspace => "strict: it has what you gave it and asks for the rest",
+        PermissionPreset::TakesWhatItNeeds => {
+            "take what it needs: it asks only for what is on your list"
+        }
+        PermissionPreset::UnrestrictedButAsks => {
+            "unrestricted, but still asking for what is on your list"
+        }
+        PermissionPreset::Unrestricted => {
+            "unrestricted: it asks nothing and runs commands outside the sandbox"
+        }
+    }
+    .to_owned()
+}
+
+async fn security_words(state: &AppState, session_id: Uuid, arguments: &Value) -> String {
+    let topic = match arguments["scope"].as_str() {
+        Some("topic") => match id_of(&arguments["topic_id"]) {
+            Some(id) => Some(id),
+            None => match state.storage.get_session(session_id).await {
+                Ok(Some(session)) => Some(session.topic_id),
+                _ => None,
+            },
+        },
+        _ => None,
+    };
+    let place = match topic {
+        Some(id) => topic_name(state, id)
+            .await
+            .map_or_else(|| "a topic".to_owned(), |name| format!("the topic {name}")),
+        None => "everything in Swage".to_owned(),
+    };
+    let labels = &*settings_labels::SECURITY_SETTINGS;
+    let mut lines = Vec::new();
+    for (key, value) in arguments.as_object().into_iter().flatten() {
+        match key.as_str() {
+            "scope" | "topic_id" | "action" => {}
+            "waits_for_yes" => lines.extend(list_words(state, topic, value).await),
+            "permission_preset" => {
+                let preset = serde_json::from_value::<PermissionPreset>(value.clone())
+                    .map_or_else(|_| "as they would otherwise be".to_owned(), preset_words);
+                lines.push(format!("- new conversations start {preset}"));
+            }
+            _ => lines.push(setting_lines(labels, &serde_json::json!({ key: value }))),
+        }
+    }
+    format!(
+        "change what limits agents in {place}\n\n{}",
+        lines.join("\n")
+    )
+}
+
+/// What saving `list` for the topic, or for everything, moves on and off the
+/// list of what waits for the person's yes.
+async fn list_words(state: &AppState, topic: Option<Uuid>, list: &Value) -> Vec<String> {
+    let scope = topic.map_or(SettingsScope::Install, |topic_id| SettingsScope::Topic {
+        topic_id,
+    });
+    let read = async |scope| {
+        crate::security_settings::read_security_settings(state, scope)
+            .await
+            .map(|settings| settings.effective.waits_for_yes)
+            .unwrap_or_default()
+    };
+    let before = read(scope).await;
+    let after = match serde_json::from_value::<Option<Vec<WaitsForYes>>>(list.clone()) {
+        Ok(Some(list)) => list,
+        // Cleared, so what is beneath decides.
+        Ok(None) if topic.is_some() => read(SettingsScope::Install).await,
+        Ok(None) => WaitsForYes::shipped(),
+        // The save will refuse it; the question shows it as it came.
+        Err(_) => {
+            return vec![setting_lines(
+                &settings_labels::SECURITY_SETTINGS,
+                &serde_json::json!({ "waits_for_yes": list }),
+            )];
+        }
+    };
+    let words = |entry: &WaitsForYes| match entry {
+        WaitsForYes::PrivatePlaces => {
+            "open private keys, stored logins or Swage’s own data".to_owned()
+        }
+        WaitsForYes::Resource(resource) => resource_words(resource),
+    };
+    let moved = |from: &[WaitsForYes], to: &[WaitsForYes], says: &str| {
+        from.iter()
+            .filter(|entry| !to.contains(entry))
+            .map(|entry| format!("- {says} before they {}", words(entry)))
+            .collect::<Vec<_>>()
+    };
+    let mut lines = moved(&before, &after, "agents no longer ask you");
+    lines.extend(moved(&after, &before, "agents ask you"));
+    if lines.is_empty() {
+        lines.push("- what waits for your yes stays as it is".to_owned());
+    }
+    lines
+}
+
+async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> Option<String> {
+    let action = arguments["action"].as_str()?;
+    let place = if arguments["scope"] == "topic" {
+        "new conversations in this topic"
+    } else {
+        "new conversations"
+    };
+    if action == "clear_default" {
+        return Some(format!(
+            "start {place} with the agent they would otherwise have"
+        ));
+    }
+    let agent = match arguments["display_name"].as_str() {
+        Some(name) => quoted(name),
+        None => agent_name(state, arguments["id"].as_str()?, session_id).await,
+    };
+    Some(match action {
+        "set_default" => format!("start {place} with {agent}"),
+        "update" if arguments.get("tool_permissions").is_some() => format!(
+            "change which tools {agent} may use\n\n{}",
+            setting_lines(
+                &settings_labels::FIELD_NAMES,
+                &arguments["tool_permissions"]
+            )
+        ),
+        "update" => format!("change the agent {agent}"),
+        action => format!("{} the agent {agent}", spaced(action)),
+    })
+}
+
+async fn schedule_words(state: &AppState, arguments: &Value) -> Option<String> {
+    let action = arguments["action"].as_str()?;
+    if action == "create" {
+        return Some(format!(
+            "make a schedule\n\n{}",
+            arguments["message"].as_str()?
+        ));
+    }
+    let schedule = state
+        .storage
+        .get_schedule(id_of(&arguments["schedule_id"])?)
+        .await
+        .ok()
+        .flatten()?;
+    let act = match action {
+        "update" => "change",
+        "remove" => "delete",
+        "run_now" => "run",
+        action => action,
+    };
+    Some(format!("{act} the schedule {}", quoted(&schedule.message)))
+}
+
+/// `act`, then the things the call's ids and names point at.
+async fn with_names(state: &AppState, act: String, arguments: &Value) -> String {
+    let mut names = Vec::new();
+    for part in [arguments, &arguments["path"], &arguments["body"]] {
+        for (key, value) in part.as_object().into_iter().flatten() {
+            let name = match id_of(value) {
+                Some(id) => name_of(state, id).await,
+                None if ["name", "display_name", "title"].contains(&key.as_str()) => {
+                    value.as_str().map(quoted)
+                }
+                None => None,
+            };
+            if let Some(name) = name
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
+        }
+    }
+    if names.is_empty() {
+        act
+    } else {
+        format!("{act}: {}", names.join(", "))
+    }
+}
+
+/// What the person calls the thing `id` is, whichever kind it is.
+async fn name_of(state: &AppState, id: Uuid) -> Option<String> {
+    if let Some(name) = topic_name(state, id).await {
+        return Some(format!("the topic {name}"));
+    }
+    if let Some(name) = conversation_name(state, id).await {
+        return Some(format!("the conversation {name}"));
+    }
+    if let Ok(Some(secret)) = state.storage.get_secret(id).await {
+        return Some(format!("the secret {}", quoted(&secret.name)));
+    }
+    if let Ok(Some(schedule)) = state.storage.get_schedule(id).await {
+        return Some(format!("the schedule {}", quoted(&schedule.message)));
+    }
+    if let Ok(Some(page)) = state.storage.get_page(id).await {
+        return Some(quoted(&page.title));
+    }
+    None
+}
+
+async fn topic_name(state: &AppState, id: Uuid) -> Option<String> {
+    let topic = state.topic_store.get(id).await.ok().flatten()?;
+    Some(quoted(topic.display_name()))
+}
+
+/// A conversation by the words it opened with, which is how the sidebar
+/// shows one.
+async fn conversation_name(state: &AppState, id: Uuid) -> Option<String> {
+    let thread =
+        crate::thread_selection::resolve_thread_for_session(state.storage.as_ref(), id, None)
+            .await
+            .ok()?;
+    let messages = state
+        .storage
+        .list_messages_by_thread(thread.id)
+        .await
+        .ok()?;
+    let first = messages
+        .iter()
+        .find(|message| message.role == swage_core::Role::User)?;
+    Some(quoted(&first.content))
+}
+
+/// The agent as the person knows it.
+pub(crate) async fn agent_name(state: &AppState, agent_id: &str, session_id: Uuid) -> String {
+    let topic_id = match state.storage.get_session(session_id).await {
+        Ok(Some(session)) => session.topic_id,
+        _ => Uuid::nil(),
+    };
+    crate::service::effective_agent_definitions(state.storage.as_ref(), topic_id)
+        .await
+        .ok()
+        .into_iter()
+        .flatten()
+        .find(|known| known.definition.id == agent_id && !known.is_builtin)
+        .map_or_else(
+            || {
+                if agent_id == crate::service::BUILTIN_ASSISTANT_ID {
+                    "the assistant".to_owned()
+                } else {
+                    format!("the agent {agent_id}")
+                }
+            },
+            |known| known.definition.display_name,
+        )
+}
+
+/// Each setting in `change` on a line of its own, named as `labels` names
+/// it, with the value it takes.
+fn setting_lines(labels: &SettingLabels, change: &Value) -> String {
+    fn collect(labels: &SettingLabels, at: &mut Vec<String>, value: &Value, out: &mut Vec<String>) {
+        let takes = match value {
+            Value::Object(fields) if !fields.is_empty() => {
+                for (name, value) in fields {
+                    at.push(name.clone());
+                    collect(labels, at, value, out);
+                    at.pop();
+                }
+                return;
+            }
+            Value::Null => "as it would otherwise be".to_owned(),
+            Value::Bool(on) => if *on { "on" } else { "off" }.to_owned(),
+            Value::Array(items) if items.is_empty() => "none".to_owned(),
+            Value::Array(items) => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map_or_else(|| item.to_string(), str::to_owned)
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        out.push(format!("- {}: {takes}", labels.label(at)));
+    }
+    let mut out = Vec::new();
+    collect(labels, &mut Vec::new(), change, &mut out);
+    out.join("\n")
+}
+
+fn id_of(value: &Value) -> Option<Uuid> {
+    value.as_str()?.parse().ok()
+}
+
+fn spaced(name: &str) -> String {
+    name.replace(['_', '-'], " ")
+}
+
+/// `text` in quotation marks, on one line and cut where it is long.
+fn quoted(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= QUOTED {
+        return format!("“{line}”");
+    }
+    let cut: String = line.chars().take(QUOTED).collect();
+    format!("“{}…”", cut.trim_end())
+}
+
+/// `path` as a person writes it, with `~` for their own folder.
+fn home_as_tilde(path: &str) -> String {
+    std::env::var_os("HOME")
+        .and_then(|home| {
+            let rest = Path::new(path).strip_prefix(&home).ok()?;
+            Some(if rest.as_os_str().is_empty() {
+                "your home folder".to_owned()
+            } else {
+                format!("~/{}", rest.display())
+            })
+        })
+        .unwrap_or_else(|| path.to_owned())
+}
+
+#[cfg(test)]
+mod tests;

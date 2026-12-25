@@ -27,6 +27,7 @@ pub(super) const RECOVERY_EXPORT: ResourceRoutes = ResourceRoutes {
         the installation, or asks which exports there are.",
     operations: &["list_recovery_exports", "create_recovery_export"],
     admits: &[],
+    limits: |_, _| false,
 };
 
 #[cfg(test)]

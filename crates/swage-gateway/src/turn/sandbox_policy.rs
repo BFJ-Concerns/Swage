@@ -967,10 +967,11 @@ mod tests {
                 context: None,
                 timeout_at: None,
                 timeout_policy: Default::default(),
+                place: None,
             })
             .await
             .unwrap();
-        crate::question::remember_answer(&state, &approval, AnswerScope::Session, &[])
+        crate::question::remember_answer(&state, &approval, AnswerScope::Session)
             .await
             .unwrap();
         let allowed = sandbox.policy().await.unwrap().unwrap();

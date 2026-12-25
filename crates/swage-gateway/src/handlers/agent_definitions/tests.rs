@@ -130,11 +130,7 @@ async fn a_definition_is_listed_with_the_tools_it_names_without_effect() {
             .collect()
     }
 
-    assert_eq!(without_effect(&["*"]).await, ["channel", "settings"]);
-    assert_eq!(without_effect(&["*", "settings"]).await, ["channel"]);
-    assert!(
-        without_effect(&["*", "settings", "channel"])
-            .await
-            .is_empty()
-    );
+    assert_eq!(without_effect(&["shell"]).await, ["channel", "settings"]);
+    assert_eq!(without_effect(&["shell", "settings"]).await, ["channel"]);
+    assert!(without_effect(&["*"]).await.is_empty());
 }

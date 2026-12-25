@@ -24,4 +24,5 @@ pub(super) const SKILL: ResourceRoutes = ResourceRoutes {
         skill to be switched on or off.",
     operations: &["list_skills", "switch_skill"],
     admits: &[],
+    limits: |_, _| false,
 };

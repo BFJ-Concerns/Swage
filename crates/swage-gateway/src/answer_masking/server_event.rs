@@ -1,7 +1,7 @@
 use swage_core::secret_masking::mask_record_text;
 use swage_protocol::client::{
     question::QuestionSubject,
-    resource::ResourceItem,
+    resource::{Resource, ResourceItem},
     websocket::{SchemaValidationError, ServerEvent},
 };
 use swage_storage::store::SecretStore;
@@ -183,15 +183,13 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
                 QuestionSubject::Secret { name, site, .. } => {
                     mask_record_text(name, secrets) | mask_record_text(site, secrets)
                 }
-                QuestionSubject::Resource { resource } => match &mut resource.item {
-                    ResourceItem::Folder { path: text, .. }
-                    | ResourceItem::LocalService { path: text }
-                    | ResourceItem::Tool { name: text }
-                    | ResourceItem::Login { name: text }
-                    | ResourceItem::Setting { name: text }
-                    | ResourceItem::Site { host: text } => mask_record_text(text, secrets),
-                    ResourceItem::Administrator | ResourceItem::Unconfined => false,
-                },
+                QuestionSubject::Resource { resource } => mask_resource(resource, secrets),
+                QuestionSubject::ScheduleNeeds { needs, .. } => {
+                    needs.iter_mut().fold(false, |masked, resource| {
+                        mask_resource(resource, secrets) | masked
+                    })
+                }
+                QuestionSubject::KeepChange { change } => mask_record_text(change, secrets),
                 QuestionSubject::Unsandboxed | QuestionSubject::Unrestricted => false,
             };
             mask_optional_text(tool_name, secrets);
@@ -236,7 +234,8 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
         | ServerEvent::DelegationStarted { .. }
         | ServerEvent::DelegationCompleted { .. }
         | ServerEvent::Cancelled { .. }
-        | ServerEvent::ApprovalExpired { .. } => {}
+        | ServerEvent::ApprovalExpired { .. }
+        | ServerEvent::MessageAnswered { .. } => {}
     }
 }
 
@@ -244,6 +243,18 @@ fn mask_schema_errors(errors: &mut [SchemaValidationError], secrets: &[String]) 
     for error in errors {
         mask_record_text(&mut error.path, secrets);
         mask_record_text(&mut error.message, secrets);
+    }
+}
+
+fn mask_resource(resource: &mut Resource, secrets: &[String]) -> bool {
+    match &mut resource.item {
+        ResourceItem::Folder { path: text, .. }
+        | ResourceItem::LocalService { path: text }
+        | ResourceItem::Tool { name: text }
+        | ResourceItem::Login { name: text }
+        | ResourceItem::Setting { name: text }
+        | ResourceItem::Site { host: text } => mask_record_text(text, secrets),
+        ResourceItem::Administrator | ResourceItem::Unconfined => false,
     }
 }
 

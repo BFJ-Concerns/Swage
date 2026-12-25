@@ -87,6 +87,10 @@ pub struct ApprovalListResponse {
 #[ts(optional_fields = nullable)]
 pub struct ApprovalListQuery {
     pub agent_id: Option<String>,
+    /// List the questions asked in this session that were refused, or ran
+    /// out, and that the person may allow after all, in place of the ones
+    /// that wait.
+    pub refused_in: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

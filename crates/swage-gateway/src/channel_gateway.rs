@@ -211,6 +211,14 @@ async fn handle_inbound(
     let session_id =
         ensure_session_for_origin(state, &origin, SessionResolutionPolicy::AllowDefaultTopic)
             .await?;
+    if let Some(response) = answer_question(state, &origin, session_id, &text).await? {
+        return Ok(ChannelInboundResponse {
+            session_id,
+            queued: None,
+            delivered_to: vec![origin.home_target()],
+            response,
+        });
+    }
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
     let targets = resolve_delivery_targets(
         Some(&origin),
@@ -533,6 +541,47 @@ async fn drain_channel_queue_resolving(
     }
 }
 
+/// The chat `link` joins to Swage.
+pub(crate) fn origin_of_link(
+    link: &swage_storage::model::ChannelLink,
+) -> Result<ChannelOrigin, GatewayError> {
+    channel_origin(&PendingChannelOrigin {
+        integration: link.integration.clone(),
+        account: link.account.clone(),
+        conversation: link.conversation.clone(),
+    })
+}
+
+/// Take a message from `origin` as the person's answer to a question put in
+/// that chat, and say in the chat how it was taken. `None` is a message for
+/// the agent, which a turn waiting there for an answer is let go for.
+async fn answer_question(
+    state: &AppState,
+    origin: &ChannelOrigin,
+    session_id: Uuid,
+    text: &str,
+) -> Result<Option<String>, GatewayError> {
+    let Some(answered) = crate::question::chats::answer(state, origin, session_id, text).await?
+    else {
+        crate::question::waiting::let_go(state, session_id).await?;
+        return Ok(None);
+    };
+    let taken = crate::question::chats::taken(&answered);
+    // The answer stands whether or not the chat hears that it does.
+    if let Err(error) = deliver_to_targets(
+        state,
+        session_id,
+        DeliveryAttribution::default(),
+        &[origin.home_target()],
+        &taken,
+    )
+    .await
+    {
+        tracing::warn!(%session_id, %error, "a chat could not be told how its answer was taken");
+    }
+    Ok(Some(taken))
+}
+
 fn channel_origin(pending: &PendingChannelOrigin) -> Result<ChannelOrigin, GatewayError> {
     let integration = pending
         .integration
@@ -573,6 +622,16 @@ async fn resolve_channel_destination(
         }
         Err(error) => return Err(error),
     };
+    if answer_question(state, &origin, session_id, &row.content)
+        .await?
+        .is_some()
+    {
+        state
+            .storage
+            .discard_channel_messages(vec![row.id], "answered_question")
+            .await?;
+        return Ok(None);
+    }
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
     Ok(Some((session_id, thread.id)))
 }

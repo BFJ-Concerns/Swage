@@ -28,11 +28,6 @@ fn creation(backend_kind: &str, owner_kind: &str) -> Value {
     })
 }
 
-#[test]
-fn no_wildcard_grants_the_secrets() {
-    assert!(swage_tool::permission::EXPLICIT_GRANT_TOOLS.contains(&"secret"));
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_secret_an_agent_stores_is_its_own_and_recorded_against_its_session() {
     let _key = crate::secret::tests::with_secret_env().await;

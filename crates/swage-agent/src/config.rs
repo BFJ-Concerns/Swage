@@ -81,10 +81,11 @@ pub struct AgentConfig {
     /// evaluation and call auditing.
     #[serde(default = "approval_prompts_enabled_by_default")]
     pub approval_prompts_enabled: bool,
-    /// Whether the session runs under a topic, so that the person can be
-    /// offered an answer for that topic. A session with no topic is not.
+    /// Where this turn's questions are asked besides its session: the topic,
+    /// schedule, task and agent the person can be offered an answer for.
+    /// The session is the one the turn runs in, whatever this says.
     #[serde(default)]
-    pub session_has_topic: bool,
+    pub question_place: swage_protocol::client::question::QuestionPlace,
     /// What the person has already allowed for this session: the subjects
     /// of the remembered answers that apply to it, as the gateway read them
     /// when the turn began. A gate that asks about something one of them
@@ -174,7 +175,7 @@ impl AgentConfig {
             skip_permissions: false,
             permission_preset: Default::default(),
             approval_prompts_enabled: true,
-            session_has_topic: false,
+            question_place: Default::default(),
             remembered_answers: Vec::new(),
             message_lifetime_secs: default_message_lifetime_secs(),
             question_timers: swage_config::HitlConfig::default(),

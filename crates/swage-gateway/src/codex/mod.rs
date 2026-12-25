@@ -1397,7 +1397,6 @@ mod tests {
                                     scope,
                                     reason: None,
                                 },
-                                &[],
                             )
                             .await
                             .unwrap_or_else(|_| panic!("the answer is taken"));
@@ -3347,8 +3346,8 @@ mod tests {
         );
     }
 
-    /// Nobody is asked in an unattended turn: Codex works inside its sandbox
-    /// on the session's grants, and is refused leave to work outside it.
+    /// Nobody answers while an unattended turn runs: Codex works inside its sandbox
+    /// on the session's grants, and has no leave to work outside it.
     #[tokio::test]
     async fn an_unattended_turn_refuses_codex_leave_to_work_outside_its_sandbox() {
         let ran = Scripted {

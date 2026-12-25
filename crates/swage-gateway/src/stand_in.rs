@@ -1,55 +1,45 @@
 //! An agent standing in for the person in a session that is not its own.
 //!
 //! Some of what a person does by hand carries their authority into a
-//! session, or into a workflow run a session started. A message they send starts a turn that runs with that
-//! session's agent and grants. An answer they give to a question a session
-//! is waiting on lets through a call that session's own checks held back,
-//! and one they give to a question a run is waiting on decides what the
-//! run's workers do next.
-//! An agent the person allows can do these things in their place, and what
-//! it does then runs on the other session's authority and not on its own.
-//! So every such act is held to four things, each kept in one place:
+//! session, or into a workflow run a session started. A message they send
+//! starts a turn that runs with that session's agent and grants, and an
+//! answer they give to a question a run is waiting on decides what the run's
+//! workers do next. An agent can do these things in their place, and what it
+//! does then runs on the other session's authority and not on its own. So
+//! every such act is held to three things, each kept in one place:
 //!
-//! - **A grant made by name.** The resource's kind is listed in
-//!   `swage_tool::configuration::STAND_INS`, which puts it among the tools
-//!   no wildcard grants, and it is in no bundle Swage ships. An agent holds
-//!   it only where a person named it.
-//! - **The person asked first, where they review.** Every operation of the
-//!   resource that changes something is in its `admits`
-//!   ([`crate::tool::resource`]), so a session that reviews calls asks
-//!   before each one, in a sandboxed turn too.
+//! - **The person asked first.** The resource's kind is listed in
+//!   `swage_tool::configuration::STAND_INS`, and every operation of it that
+//!   changes something is in its `admits` ([`crate::tool::resource`]), so
+//!   each one waits for the person's yes.
 //! - **Never the agent's own work.** The route's handler refuses an agent
 //!   whose session shares a lineage with the session acted on
-//!   ([`refuse_own_work`]): the agent's own session, one that started it,
+//!   ([`refuse_sending_to_own_work`]): the agent's own session, one that started it,
 //!   one it started or opened, or one started by the same work. A workflow
 //!   run is the work of the session that dispatched it, of whatever started
 //!   the turn it was dispatched in, and of its own workers
-//!   ([`refuse_own_run`]). An agent that could answer its own question, or
-//!   its child's, would hold no question at all. Sending to a conversation
-//!   the agent opened is the one act its opening does not rule out
-//!   ([`refuse_sending_to_own_work`]).
+//!   ([`refuse_own_run`]). A conversation the agent opened is not ruled out
+//!   by its opening: it was opened to be sent to.
 //! - **Recorded as the agent's.** The handler records the act against the
 //!   thing acted on, naming the agent and the session it called from
 //!   ([`record`]), so that nothing done this way reads afterwards as the
 //!   person's.
 //!
-//! The catalogue's tests hold a resource to the first two. The last two are
+//! The catalogue's tests hold a resource to the first. The last two are
 //! the handler's, since the person's client and the agent's tool reach the
 //! same one:
 //!
 //! ```rust,ignore
-//! pub async fn decide_approval(
+//! pub async fn answer_workflow_question(
 //!     State(state): State<AppState>,
 //!     caller: RouteCaller,
-//!     Path(approval_id): Path<Uuid>,
-//!     Json(request): Json<ApprovalDecisionRequest>,
-//! ) -> Result<Json<ApprovalDecisionResponse>, ApiError> {
-//!     let approval = /* read what is to be acted on */;
-//!     stand_in::refuse_own_work(&state, &caller, approval.session_id).await?;
-//!     let leaves_out = stand_in::work_left_out(&state, &caller).await?;
+//!     Path(run_id): Path<Uuid>,
+//!     Json(request): Json<Answer>,
+//! ) -> Result<Json<Answered>, ApiError> {
+//!     let run = /* read what is to be acted on */;
+//!     stand_in::refuse_own_run(&state, &caller, &run).await?;
 //!     stand_in::to_its_end(async move {
-//!         /* act, as for the person, keeping what outlasts the session with
-//!         `leaves_out` */
+//!         /* act, as for the person */
 //!         stand_in::record(&state, &caller, Act { /* what was done */ }).await?;
 //!         Ok(Json(response))
 //!     })
@@ -61,30 +51,13 @@
 //!
 //! A resource of this kind is a resource like any other
 //! ([`crate::tool::resource`]), with these besides: its kind joins
-//! `STAND_INS` and `EXPLICIT_GRANT_TOOLS`; every changing operation is
-//! named in its `admits`; and each changing route's handler takes
-//! [`RouteCaller`], refuses the agent's own work before it acts, and acts
-//! and records the act inside [`to_its_end`]. `pending_question` is the one
-//! to copy, and `workflow_question` where what is acted on is a run. An act
+//! `STAND_INS`; every changing operation is named in its `admits`; and each
+//! changing route's handler takes [`RouteCaller`], refuses the agent's own
+//! work before it acts, and acts and records the act inside [`to_its_end`].
+//! `conversation_turn` is the one to copy, and `workflow_question` where what
+//! is acted on is a run. An act
 //! that itself goes on to do more, as a reply control does, is recorded
 //! before it begins.
-//!
-//! # An act that reaches beyond the one session
-//!
-//! Some acts outlast the session they were done in: an answer remembered
-//! for a topic, or everywhere, goes on answering questions asked later and
-//! elsewhere, the agent's own among them. Such an act is kept with the
-//! agent's work left out of its reach, which is what lets it be an agent's
-//! act at all: refused outright, it would be something a person can do and
-//! no agent they allow can. The handler takes the agent's lineage as it
-//! stands when the agent acts ([`work_left_out`]) and hands it to what
-//! keeps the act, and what later applies the act weighs it against the
-//! work then asking. For a remembered answer the lineage is kept as
-//! `RememberedAnswer::leaves_out`, and the one reader of remembered answers
-//! ([`crate::question::SessionAnswers::load`]) applies an answer to no
-//! question asked in work that shares it. The person's own act leaves
-//! nothing out. Another kind of act that outlasts its session keeps the
-//! lineage with whatever it stores and is read the same way.
 
 use serde_json::json;
 use swage_storage::WorkflowRunRecord;
@@ -95,19 +68,6 @@ use crate::{
     work_behind,
 };
 
-/// Refuse an agent an act in `session_id` where that session is its own
-/// work: its own, or one sharing its lineage
-/// ([`crate::session_lineage::share_lineage`]). The person is never
-/// refused. `None` is a thing whose session is no longer stored; an agent
-/// is refused it, since nothing shows whose work it was.
-pub(crate) async fn refuse_own_work(
-    state: &AppState,
-    caller: &RouteCaller,
-    session_id: Option<Uuid>,
-) -> Result<(), ApiError> {
-    refuse_shared(state, caller, session_id, Openers::Counted).await
-}
-
 /// Refuse an agent a message to a session of its own work, or a control run
 /// on a reply there. A conversation the agent opened is not refused: it was
 /// opened empty, to be sent to, and what the agent sends there is recorded
@@ -117,35 +77,18 @@ pub(crate) async fn refuse_sending_to_own_work(
     caller: &RouteCaller,
     session_id: Uuid,
 ) -> Result<(), ApiError> {
-    refuse_shared(state, caller, Some(session_id), Openers::Apart).await
-}
-
-async fn refuse_shared(
-    state: &AppState,
-    caller: &RouteCaller,
-    session_id: Option<Uuid>,
-    openers: Openers,
-) -> Result<(), ApiError> {
     let Some(own) = caller.session_id() else {
         return Ok(());
     };
-    let own_work = match session_id {
-        // A session that is not stored is the handler's to answer for.
-        Some(session_id)
-            if state
-                .storage
-                .get_session(session_id)
-                .await
-                .map_err(storage)?
-                .is_none() =>
-        {
-            false
-        }
-        Some(session_id) => {
-            crate::session_lineage::share_lineage(state, own, session_id, openers).await?
-        }
-        None => true,
-    };
+    // A session that is not stored is the handler's to answer for.
+    let stored = state
+        .storage
+        .get_session(session_id)
+        .await
+        .map_err(storage)?
+        .is_some();
+    let own_work = stored
+        && crate::session_lineage::share_lineage(state, own, session_id, Openers::Apart).await?;
     if own_work {
         return Err(not_for_own_work());
     }
@@ -189,25 +132,6 @@ pub(crate) async fn refuse_own_run(
 
 fn storage(error: swage_core::StorageError) -> ApiError {
     ApiError::internal(error.to_string())
-}
-
-/// The work an act of `caller`'s leaves out where it reaches beyond the
-/// session it was done in: nothing for the person, and for an agent its own
-/// lineage, its session first, as it stands now.
-///
-/// An agent whose lineage cannot be followed to its end is refused, as
-/// [`refuse_own_work`] refuses it everywhere: part of a lineage would
-/// leave the rest of the agent's work in reach.
-pub(crate) async fn work_left_out(
-    state: &AppState,
-    caller: &RouteCaller,
-) -> Result<Vec<Uuid>, ApiError> {
-    let Some(own) = caller.session_id() else {
-        return Ok(Vec::new());
-    };
-    crate::session_lineage::whole_lineage(state, own)
-        .await?
-        .ok_or_else(not_for_own_work)
 }
 
 /// The refusal an agent reads when it reaches for its own work, or for
@@ -351,7 +275,6 @@ mod tests {
             tool: "pending_question",
             session_id,
             agent_id: "reviewer".into(),
-            policy: None,
             turn_id: None,
         }
         .into()
@@ -373,12 +296,20 @@ mod tests {
         let agent = agent_in(own);
         let person = RouteCaller::default();
 
-        for session in [Some(own), Some(child), None] {
-            assert!(refuse_own_work(&state, &agent, session).await.is_err());
-            assert!(refuse_own_work(&state, &person, session).await.is_ok());
+        for session in [own, child] {
+            assert!(
+                refuse_sending_to_own_work(&state, &agent, session)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                refuse_sending_to_own_work(&state, &person, session)
+                    .await
+                    .is_ok()
+            );
         }
         assert!(
-            refuse_own_work(&state, &agent, Some(stranger))
+            refuse_sending_to_own_work(&state, &agent, stranger)
                 .await
                 .is_ok()
         );
@@ -446,31 +377,6 @@ mod tests {
                     .is_ok()
             );
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_agents_act_leaves_out_its_lineage_and_a_persons_leaves_out_nothing() {
-        let (state, storage, topic) = state().await;
-        let conversation = open(&storage, topic, SessionOrigin::Direct).await;
-        let own = open(
-            &storage,
-            topic,
-            SessionOrigin::Delegation {
-                parent_session_id: conversation,
-            },
-        )
-        .await;
-
-        assert_eq!(
-            work_left_out(&state, &agent_in(own)).await.unwrap(),
-            [own, conversation]
-        );
-        assert!(
-            work_left_out(&state, &RouteCaller::default())
-                .await
-                .unwrap()
-                .is_empty()
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

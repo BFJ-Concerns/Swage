@@ -144,6 +144,9 @@ pub struct PartialConfig {
     /// Mirrors `ResolvedConfig::permission_preset`.
     #[serde(default)]
     pub permission_preset: Option<swage_protocol::client::permission::PermissionPreset>,
+    /// Mirrors `ResolvedConfig::waits_for_yes`.
+    #[serde(default)]
+    pub waits_for_yes: Option<Vec<swage_protocol::client::resource::WaitsForYes>>,
     /// What each provider's listing offers. Never read from or written to a
     /// configuration file: the global load takes it from the saved listings
     /// ([`crate::model_listing`]), and a resolved configuration carries it
@@ -192,6 +195,7 @@ impl From<ResolvedConfig> for PartialConfig {
             dangerously_skip_permissions,
             default_agent,
             permission_preset,
+            waits_for_yes,
             agent_set_endpoints,
             revision: _,
         } = r;
@@ -287,6 +291,7 @@ impl From<ResolvedConfig> for PartialConfig {
             dangerously_skip_permissions: Some(dangerously_skip_permissions),
             default_agent,
             permission_preset: Some(permission_preset),
+            waits_for_yes: Some(waits_for_yes.0),
             model_listings: Some(models.listings),
             agent_set_endpoints: Some(agent_set_endpoints),
         }
@@ -468,6 +473,7 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
             .or(base.dangerously_skip_permissions),
         default_agent: overlay.default_agent.or(base.default_agent),
         permission_preset: overlay.permission_preset.or(base.permission_preset),
+        waits_for_yes: overlay.waits_for_yes.or(base.waits_for_yes),
         model_listings: overlay.model_listings.or(base.model_listings),
         agent_set_endpoints: overlay.agent_set_endpoints.or(base.agent_set_endpoints),
     }
@@ -640,6 +646,10 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
         dangerously_skip_permissions: partial.dangerously_skip_permissions.unwrap_or(false),
         default_agent: partial.default_agent,
         permission_preset: partial.permission_preset.unwrap_or_default(),
+        waits_for_yes: partial
+            .waits_for_yes
+            .map(crate::model::WaitsForYesList)
+            .unwrap_or_default(),
         agent_set_endpoints: partial.agent_set_endpoints.unwrap_or_default(),
         revision: 0,
     }

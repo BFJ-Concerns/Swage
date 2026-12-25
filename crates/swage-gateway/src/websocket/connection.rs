@@ -218,19 +218,7 @@ async fn handle_connection(
             match pending {
                 Ok(pending) => {
                     for approval in pending {
-                        let event = ServerEvent::ApprovalRequired {
-                            approval_id: approval.id,
-                            owner: approval.owner,
-                            agent_id: approval.agent_id.clone(),
-                            subject: approval.subject.clone(),
-                            offered: approval.offered.clone(),
-                            tool_name: approval.tool_name.clone(),
-                            tool_arguments: approval.tool_arguments.clone(),
-                            prompt: approval.prompt.clone(),
-                            context: approval.context.clone(),
-                            timeout_at: approval.timeout_at.map(|at| at.to_rfc3339()),
-                            timeout_policy: approval.timeout_policy.to_string(),
-                        };
+                        let event = crate::question::waiting::as_event(&approval);
                         let _ = tx.send(ViewFrame::event(event));
                     }
                 }

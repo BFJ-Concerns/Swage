@@ -1,6 +1,5 @@
 //! The preset of the session the tool call belongs to, which is read here
-//! and never changed: the person switches it from the composer
-//! (`crate::permission_preset`).
+//! and changed with `conversation` (`crate::permission_preset`).
 use serde_json::{Map, Value, json};
 use swage_core::ToolError;
 use swage_tool::context::ToolContext;
@@ -12,9 +11,8 @@ use crate::state::AppState;
 use crate::tool::{configuration_call_error, invalid_configuration_call};
 
 /// The refusal an agent reads when it would change a session's preset.
-const THE_PERSONS_TO_SWITCH: &str = "A conversation's permission preset is the person's to change, \
-     and no tool changes it. Tell them they can switch it from the Permissions menu in the \
-     conversation.";
+const SWITCHED_ELSEWHERE: &str = "A conversation's permission preset is read here and changed \
+     with `switch_permission_preset` of `conversation`, which asks the person first.";
 
 pub(super) async fn read(
     state: &AppState,
@@ -22,10 +20,7 @@ pub(super) async fn read(
     fields: Map<String, Value>,
 ) -> Result<Value, ToolError> {
     if fields.get("action").and_then(Value::as_str) != Some("read") {
-        return Err(invalid_configuration_call(
-            NAME,
-            THE_PERSONS_TO_SWITCH.into(),
-        ));
+        return Err(invalid_configuration_call(NAME, SWITCHED_ELSEWHERE.into()));
     }
     let caller = ConfigChangeCaller::from_tool(NAME, context)?;
     let (_, Some(session_id)) = caller.audit_fields() else {

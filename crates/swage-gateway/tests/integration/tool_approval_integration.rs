@@ -425,12 +425,16 @@ fn outside_read_rounds() -> Vec<Vec<StreamChunk>> {
     ]
 }
 
-/// Drive an unattended REST turn through the outside read and return the
-/// settled tool-call status and the recorded judgements.
-async fn unattended_outside_read(
-    provider: MockProvider,
-    config: ResolvedConfig,
-) -> (Option<String>, Vec<Value>) {
+/// An unattended REST turn that made the outside read, and how it settled.
+struct UnattendedRead {
+    address: SocketAddr,
+    storage: Arc<SqliteStorage>,
+    status: Option<String>,
+    judgements: Vec<Value>,
+}
+
+/// Drive an unattended REST turn through the outside read.
+async fn unattended_outside_read(provider: MockProvider, config: ResolvedConfig) -> UnattendedRead {
     let (_router, address, storage) = start_test_server_with_tools(
         provider,
         config,
@@ -472,7 +476,6 @@ async fn unattended_outside_read(
     })
     .await
     .expect("unattended REST turn completes");
-    assert!(storage.list_approvals().await.unwrap().is_empty());
     let calls = storage
         .list_tool_calls_by_turn(turn_id.parse().expect("turn UUID"))
         .await
@@ -487,25 +490,71 @@ async fn unattended_outside_read(
         })
         .await
         .unwrap();
-    (
-        calls[0].status.clone(),
-        judgements.into_iter().map(|event| event.metadata).collect(),
-    )
+    UnattendedRead {
+        address,
+        storage,
+        status: calls[0].status.clone(),
+        judgements: judgements.into_iter().map(|event| event.metadata).collect(),
+    }
 }
 
 /// Journey: an unattended REST turn reaches outside its grants with no judge
-/// configured, the default → the call is refused, not waved through, and
-/// the record holds no judgement, since no judge made one.
+/// configured, the default → the call does not run, no judgement is recorded,
+/// since no judge made one, and the question waits for the person after the
+/// turn has ended. Their yes takes the work up again, and the call runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn unattended_rest_turn_fails_an_out_of_grant_location_closed_without_a_judge() {
+async fn unattended_rest_turn_leaves_an_out_of_grant_location_with_the_person_without_a_judge() {
     let _guard = SwageHomeGuard::isolate();
-    let (status, judgements) = unattended_outside_read(
-        MockProvider::new(outside_read_rounds()),
+    let read = unattended_outside_read(
+        MockProvider::new([outside_read_rounds(), outside_read_rounds()].concat()),
         config_with_judge(""),
     )
     .await;
-    assert_eq!(status.as_deref(), Some("refused"));
-    assert!(judgements.is_empty(), "{judgements:?}");
+    assert_eq!(read.status.as_deref(), Some("waiting"));
+    assert!(read.judgements.is_empty(), "{:?}", read.judgements);
+
+    let (_, waiting) =
+        live_http_json(read.address, reqwest::Method::GET, "/api/approvals", None).await;
+    let [question] = waiting["approvals"].as_array().unwrap().as_slice() else {
+        panic!("one question waits: {waiting}");
+    };
+    assert!(
+        question["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("/srv/notes/plan.md"),
+        "{question}"
+    );
+    let (status, answered) = live_http_json(
+        read.address,
+        reqwest::Method::POST,
+        &format!("/api/approvals/{}", question["id"].as_str().unwrap()),
+        Some(json!({"decision": "approved", "scope": "once"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+
+    let session_id = read.storage.list_approvals().await.unwrap()[0]
+        .session_id
+        .unwrap();
+    let thread = read.storage.list_by_session(session_id).await.unwrap()[0].id;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            for turn in read.storage.list_turns_by_thread(thread).await.unwrap() {
+                let calls = read.storage.list_tool_calls_by_turn(turn.id).await.unwrap();
+                if calls
+                    .iter()
+                    .any(|call| call.status.as_deref() == Some("success"))
+                {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the work is taken up again and the call runs");
+    assert!(read.storage.list_all_pending().await.unwrap().is_empty());
 }
 
 /// Journey: the same turn with a judge configured whose verdict is a yes →
@@ -513,7 +562,12 @@ async fn unattended_rest_turn_fails_an_out_of_grant_location_closed_without_a_ju
 #[tokio::test(flavor = "multi_thread")]
 async fn unattended_rest_turn_runs_an_out_of_grant_location_the_judge_allowed() {
     let _guard = SwageHomeGuard::isolate();
-    let (status, judgements) = unattended_outside_read(
+    let UnattendedRead {
+        status,
+        judgements,
+        storage,
+        ..
+    } = unattended_outside_read(
         MockProvider::with_completion_reply(
             outside_read_rounds(),
             r#"{"decision": "allow", "reason": "the task names this plan"}"#,
@@ -522,6 +576,7 @@ async fn unattended_rest_turn_runs_an_out_of_grant_location_the_judge_allowed() 
     )
     .await;
     assert_eq!(status.as_deref(), Some("success"));
+    assert!(storage.list_approvals().await.unwrap().is_empty());
     let [judgement] = judgements.as_slice() else {
         panic!("one judgement recorded: {judgements:?}");
     };
@@ -1327,6 +1382,7 @@ async fn pending_approval_re_emitted_on_connect() {
                 context: None,
                 timeout_at: Some(chrono::Utc::now() + chrono::Duration::seconds(300)),
                 timeout_policy: ApprovalTimeoutPolicy::Reject,
+                place: None,
             })
             .await
             .unwrap();
@@ -1430,6 +1486,7 @@ async fn approvals_for_other_session_not_re_emitted_on_connect() {
                 context: None,
                 timeout_at: Some(chrono::Utc::now() + chrono::Duration::seconds(300)),
                 timeout_policy: ApprovalTimeoutPolicy::Reject,
+                place: None,
             })
             .await
             .unwrap();
@@ -1830,14 +1887,20 @@ async fn native_file_approval_everywhere_releases_calls_in_new_sessions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn native_file_approval_timeout_records_expired_result_and_refuses_late_grant() {
+async fn native_file_approval_timeout_records_expired_result_and_takes_a_late_yes() {
     let _guard = SwageHomeGuard::isolate();
     let project = tempfile::TempDir::new().unwrap();
     let provider = MockProvider::new(vec![
         native_call(
             "expired-write",
             "file_write",
-            json!({"path": "README.md", "content": "must not be written"}),
+            json!({"path": "README.md", "content": "written once allowed"}),
+        ),
+        native_done(),
+        native_call(
+            "allowed-write",
+            "file_write",
+            json!({"path": "README.md", "content": "written once allowed"}),
         ),
         native_done(),
     ]);
@@ -1880,22 +1943,16 @@ async fn native_file_approval_timeout_records_expired_result_and_refuses_late_gr
         addr,
         reqwest::Method::POST,
         &format!("/api/approvals/{approval_id}"),
-        Some(json!({"decision": "approved", "scope": "everywhere"})),
+        Some(json!({"decision": "approved", "scope": "session"})),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert!(
-        body.to_string().contains("expired"),
-        "late decision must explain expiry: {body}"
-    );
+    assert_eq!(status, StatusCode::OK, "{body}");
+    ws_wait_for_event(&mut stream, "turn_complete", Duration::from_secs(20))
+        .await
+        .expect("the work is taken up again");
     assert_eq!(
-        storage
-            .get_approval(approval_id.parse().unwrap())
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        swage_storage::ApprovalState::Expired
+        std::fs::read_to_string(project.path().join("README.md")).unwrap(),
+        "written once allowed"
     );
 }
 

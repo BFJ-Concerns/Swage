@@ -174,25 +174,58 @@ async fn configuration_bundle_changes_a_topic_and_leaves_the_sessions_preset_to_
     .with_test_sandbox();
 
     let (tx, _rx) = mpsc::unbounded_channel();
-    let result = tokio::time::timeout(
-        Duration::from_secs(10),
-        process_turn(
-            &state,
-            session.id,
-            None,
-            "Switch this session to read-only.",
-            tx,
-            Arc::new(Mutex::new(SubscriptionState::new(true))),
-            None,
-        ),
-    )
+    // The person says yes, once, to each change of what limits agents.
+    let person = async {
+        let mut allowed = Vec::new();
+        loop {
+            for question in storage.list_all_pending().await.unwrap() {
+                let decision =
+                    serde_json::from_value(json!({"decision": "approved", "scope": "once"}))
+                        .unwrap();
+                if crate::approval_scope::decide_approval(&state, &question, decision)
+                    .await
+                    .is_ok()
+                {
+                    allowed.push(question.prompt);
+                }
+            }
+            if storage.list_turns_by_thread(thread.id).await.unwrap()[..]
+                .iter()
+                .any(|turn| turn.state == TurnState::Completed)
+            {
+                return allowed;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            process_turn(
+                &state,
+                session.id,
+                None,
+                "Switch this session to read-only.",
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            ),
+            person,
+        )
+    })
     .await;
     if result.is_err() {
         let pending = storage.list_all_pending().await.unwrap();
         let subjects: Vec<_> = pending.iter().map(|question| &question.subject).collect();
         panic!("configuration turn did not finish, pending questions: {subjects:?}");
     }
-    result.unwrap().unwrap();
+    let (turn_result, allowed) = result.unwrap();
+    turn_result.unwrap();
+    assert!(
+        allowed
+            .iter()
+            .any(|question| question.contains("the topic “Research”")),
+        "{allowed:?}"
+    );
 
     let turn = storage
         .list_turns_by_thread(thread.id)
@@ -260,7 +293,7 @@ async fn configuration_bundle_changes_a_topic_and_leaves_the_sessions_preset_to_
                 .model_result
                 .as_deref()
                 .unwrap()
-                .contains("is the person's to change"),
+                .contains("`switch_permission_preset` of `conversation`"),
             "{id}: {refused:?}"
         );
     }

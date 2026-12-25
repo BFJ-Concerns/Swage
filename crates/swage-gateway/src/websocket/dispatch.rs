@@ -100,6 +100,32 @@ pub(crate) async fn activate_named_skills(
     Ok(events)
 }
 
+/// Take a message the person sends as the answer to a question open in the
+/// conversation. One that answers nothing is theirs to the agent, and a turn
+/// waiting on a question goes on without its answer, which can still be
+/// given.
+async fn answered_in_words(
+    state: &AppState,
+    session_id: Uuid,
+    client_id: Option<Uuid>,
+    content: &str,
+    attachments: &[swage_protocol::client::turn::MessageAttachment],
+) -> Result<Option<ServerEvent>, GatewayError> {
+    if attachments.is_empty()
+        && let Some(answered) =
+            crate::question::in_words::answer(state, session_id, content).await?
+    {
+        return Ok(Some(ServerEvent::MessageAnswered {
+            client_id,
+            approval_id: answered.question.id,
+            allowed: answered.allowed,
+            scope: answered.scope,
+        }));
+    }
+    crate::question::waiting::let_go(state, session_id).await?;
+    Ok(None)
+}
+
 /// Parse and dispatch a raw text frame from the client.
 ///
 /// Subscribe/Unsubscribe update per-connection [`SubscriptionState`].
@@ -248,6 +274,21 @@ pub(crate) async fn dispatch_client_message(
             thread_id,
             selected_model_id,
         } => {
+            match answered_in_words(state, session_id, client_id, &content, &attachments).await {
+                Ok(Some(event)) => {
+                    let _ = tx.send(event);
+                    return;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = tx.send(ServerEvent::MessageRefused {
+                        client_id,
+                        code: error_codes::REQUEST_FAILED.to_string(),
+                        message: error.to_string(),
+                    });
+                    return;
+                }
+            }
             let model_choice = normalise_selected_model_id(selected_model_id);
 
             // The send fails and nothing else does: a turn already
@@ -416,7 +457,6 @@ pub(crate) async fn dispatch_client_message(
                     scope,
                     reason: reason.clone(),
                 },
-                &[],
             )
             .await
             {

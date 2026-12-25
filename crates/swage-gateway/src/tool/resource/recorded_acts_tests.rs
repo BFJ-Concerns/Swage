@@ -360,6 +360,7 @@ async fn a_turn_an_agent_stops_says_which_agent_stopped_it() {
             context: None,
             timeout_at: None,
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+            place: None,
         })
         .await
         .unwrap();

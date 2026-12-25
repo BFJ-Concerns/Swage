@@ -513,6 +513,49 @@ level = "info"
     assert!(config.sandbox.allow_degraded_execution);
 }
 
+/// A topic's list of what waits for the person's yes takes the place of the
+/// install's; an agent's own file sets none.
+#[test]
+fn what_waits_for_a_yes_is_the_installs_or_a_topics_to_say() {
+    let names = |config: &swage_config::ResolvedConfig| -> Vec<String> {
+        config
+            .waits_for_yes
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    };
+    let scope = ScopeLocation::topic("mytopic");
+    let install = "waits_for_yes = [\"administrator\", \"private\"]\n";
+    let tmp = build_skeleton(Some(install), "mytopic", None, "assistant", None);
+    let load = || load_resolved_config_from(tmp.path(), &scope, "assistant");
+    assert_eq!(names(&load().unwrap()), ["administrator", "private"]);
+
+    let topic = tmp.path().join("topics/mytopic");
+    fs::write(
+        topic.join("config.toml"),
+        "waits_for_yes = [\"unconfined\"]\n",
+    )
+    .unwrap();
+    assert_eq!(names(&load().unwrap()), ["unconfined"]);
+
+    fs::write(
+        topic.join("agents/assistant/config.toml"),
+        "waits_for_yes = []\n",
+    )
+    .unwrap();
+    let refused = load().unwrap_err().to_string();
+    assert!(refused.contains("install's or a topic's"), "{refused}");
+
+    fs::remove_file(topic.join("agents/assistant/config.toml")).unwrap();
+    fs::write(
+        topic.join("config.toml"),
+        "waits_for_yes = [\"tool:shell\"]\n",
+    )
+    .unwrap();
+    let refused = load().unwrap_err().to_string();
+    assert!(refused.contains("require_approval"), "{refused}");
+}
+
 #[test]
 fn sandbox_defaults_on_and_topic_can_disable_it() {
     let tmp = build_skeleton(None, "mytopic", None, "assistant", None);

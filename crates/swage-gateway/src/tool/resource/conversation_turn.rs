@@ -65,6 +65,7 @@ pub(super) const CONVERSATION_TURN: ResourceRoutes = ResourceRoutes {
         "invoke_offered_reply_control",
         "invoke_reply_control",
     ],
+    limits: |_, _| false,
 };
 
 #[cfg(test)]

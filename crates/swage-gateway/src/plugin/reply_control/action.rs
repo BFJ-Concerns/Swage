@@ -625,6 +625,7 @@ impl ReplyAction {
                         subject,
                         timeout_secs,
                         timeout_policy,
+                        ..
                     } = *call;
                     // The approval is of the call as the gates saw it, and
                     // is asked about the subject they gave it.
@@ -993,6 +994,7 @@ impl InvocationEffect for QuestionWait {
                     context: Some(self.context.clone()),
                     timeout_at,
                     timeout_policy: timeout_policy.clone(),
+                    place: None,
                 },
             )
             .await

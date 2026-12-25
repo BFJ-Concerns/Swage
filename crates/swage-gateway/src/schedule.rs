@@ -393,6 +393,8 @@ pub(crate) async fn update_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let continued = continued_session(&intended.session_policy);
     let summary = format!("updated schedule '{}'", intended.message);
+    let has_new_instructions = update.message.is_some()
+        && update.message != Some(get_schedule(state, schedule_id).await?.message);
     crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
     state.storage.update_schedule(schedule_id, update).await?;
     notify_schedules_changed(state);
@@ -416,6 +418,14 @@ pub(crate) async fn update_schedule_change(
     )
     .await
     .map_err(ScheduleChangeError::Applied)?;
+    if let Some(session_id) = session_id.filter(|_| has_new_instructions) {
+        let changed = get_schedule(state, schedule_id)
+            .await
+            .map_err(ScheduleChangeError::Applied)?;
+        crate::question::for_schedule::say_kept(state, session_id, &changed)
+            .await
+            .map_err(ScheduleChangeError::Applied)?;
+    }
     get_schedule_wire(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)
@@ -1846,6 +1856,27 @@ async fn fail_run(
     fetch_run(state, run_id).await
 }
 
+/// Where a schedule's output goes. A schedule since deleted sends nothing.
+pub(crate) async fn output_targets(
+    state: &AppState,
+    schedule_id: Uuid,
+) -> Result<Vec<crate::channel_gateway::DeliveryTarget>, GatewayError> {
+    match state.storage.get_schedule(schedule_id).await? {
+        Some(schedule) => targets_of(&schedule),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn targets_of(
+    schedule: &Schedule,
+) -> Result<Vec<crate::channel_gateway::DeliveryTarget>, GatewayError> {
+    let routing: DeliveryRoutingRequest = serde_json::from_value(schedule.delivery_routing.clone())
+        .map_err(|error| {
+            GatewayError::ValidationError(format!("invalid stored delivery routing: {error}"))
+        })?;
+    resolve_delivery_targets(None, routing)
+}
+
 async fn deliver_run_output(
     state: &AppState,
     schedule: &Schedule,
@@ -1854,11 +1885,7 @@ async fn deliver_run_output(
     turn_id: Uuid,
     output_text: &str,
 ) -> Result<(), GatewayError> {
-    let routing: DeliveryRoutingRequest = serde_json::from_value(schedule.delivery_routing.clone())
-        .map_err(|error| {
-            GatewayError::ValidationError(format!("invalid stored delivery routing: {error}"))
-        })?;
-    let targets = resolve_delivery_targets(None, routing)?;
+    let targets = targets_of(schedule)?;
     deliver_to_targets(
         state,
         session_id,
@@ -2656,6 +2683,7 @@ async fn map_schedule(
 ) -> Result<wire::Schedule, GatewayError> {
     let session = project_session_policy(state, schedule.session_policy).await?;
     Ok(wire::Schedule {
+        allowed: crate::question::for_schedule::allowed(state, schedule.id).await?,
         id: schedule.id,
         message: schedule.message,
         status: schedule.status,

@@ -32,6 +32,7 @@ pub(super) const WORKFLOW: ResourceRoutes = ResourceRoutes {
         "resume_workflow_run",
     ],
     admits: &[],
+    limits: |_, _| false,
 };
 
 #[cfg(test)]

@@ -1,13 +1,12 @@
 //! The permission preset a session runs under.
 //!
 //! A session takes its scope's default when its preset is first resolved.
-//! After that only the person switches it, from the composer: the preset is
-//! the check on what the session's agent does, so no tool offers an agent
-//! the switch, for its own session or any other. A switch to
-//! unrestricted waits on a session-owned question unless a remembered
-//! answer covers it, and an agent answering questions in the person's place
-//! may not allow that one ([`refuse_agents_switch`]). Applied switches are
-//! recorded with both preset values.
+//! After that the person switches it, from the composer or by telling an
+//! agent to. An agent's call to switch one waits for the person's yes before
+//! it runs, whichever way it moves the preset and whoever's session it is
+//! (`Tool::changes_limits`). The person's own switch to unrestricted waits on
+//! a session-owned question unless a remembered answer covers it. Applied
+//! switches are recorded with both preset values.
 
 use swage_config::QuestionTimers;
 use swage_core::GatewayError;
@@ -22,7 +21,7 @@ use swage_storage::model::{Session, SessionQuestionDecision, SessionQuestionResu
 use swage_storage::{ApprovalRequest, ApprovalState, NewApprovalRequest, Storage};
 use uuid::Uuid;
 
-use crate::config_change::{ConfigChange, ConfigChangeCaller, RouteCaller, record_config_change};
+use crate::config_change::{ConfigChange, RouteCaller, record_config_change};
 use crate::error::ApiError;
 use crate::question::{SessionAnswers, deadline, question_place};
 use crate::state::AppState;
@@ -92,8 +91,14 @@ pub(crate) async fn read(
 /// on a question the session owns, answered through the approvals surface
 /// like any other (`decide`). The question outlives the request and a
 /// restart, and every client reading the preset sees it.
+///
+/// An agent's switch had the person's yes before it came here, so it is made
+/// as asked. One that narrows the session it calls from leaves the turn under
+/// way as it is, since that turn is the one saying so, and holds from the
+/// next.
 pub(crate) async fn switch(
     state: &AppState,
+    caller: &RouteCaller,
     session_id: Uuid,
     request: SwitchPermissionPresetRequest,
 ) -> Result<PermissionPresetResponse, ApiError> {
@@ -103,7 +108,8 @@ pub(crate) async fn switch(
     let prior = session_preset(state, &session).await?;
     let pending = pending_confirmation(state, session_id).await?;
 
-    if prior.needs_switch_confirmation(next)
+    if caller.agent().is_none()
+        && prior.needs_switch_confirmation(next)
         && !SessionAnswers::load(state, Some(session_id), None)
             .await
             .cover(&QuestionSubject::Unrestricted)
@@ -121,7 +127,7 @@ pub(crate) async fn switch(
         withdraw(state, &question).await?;
     }
     if prior != next {
-        if next.is_narrower_than(prior) {
+        if next.is_narrower_than(prior) && !caller.is_session(session_id) {
             transition.stop_and_drain().await;
         }
         state
@@ -129,41 +135,18 @@ pub(crate) async fn switch(
             .set_session_permission_preset(session_id, next)
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?;
-        publish_switch(state, session_id, prior, next, None).await?;
+        publish_switch(state, caller, session_id, prior, next, None).await?;
     }
     crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(PermissionPresetResponse::Current { preset: next })
 }
 
-/// Refuse an agent an answer that would switch a session's preset: one
-/// allowing the confirmation of a switch to unrestricted. The switch is the
-/// person's in every session, so holding the grant to answer questions in
-/// their place does not carry it. The person is never refused, and an agent
-/// may refuse the switch, which leaves the preset as it is.
-pub(crate) fn refuse_agents_switch(
-    caller: &RouteCaller,
-    question: &ApprovalRequest,
-    allows: bool,
-) -> Result<(), ApiError> {
-    if caller.agent().is_some() && allows && question.subject == QuestionSubject::Unrestricted {
-        return Err(ApiError::conflict(
-            "Allowing this would change the conversation's permission preset, which only the \
-             person can do. Leave the question for them and tell them it is waiting."
-                .into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Settle an answer to a session's unrestricted confirmation. The answer,
-/// remembered scope and preset settle in one transaction. `leaves_out` is
-/// the work a remembered answer does not apply to
-/// ([`crate::approval_scope::decide_approval`]).
+/// remembered scope and preset settle in one transaction.
 pub(crate) async fn decide(
     state: &AppState,
     question: &ApprovalRequest,
     decision: ApprovalDecision,
-    leaves_out: &[Uuid],
 ) -> Result<(), ApiError> {
     let QuestionOwner::Session(session_id) = question.owner else {
         return Err(ApiError::internal(format!(
@@ -203,8 +186,7 @@ pub(crate) async fn decide(
                         ApiError::validation(
                             "this answer cannot be remembered for that scope here".to_string(),
                         )
-                    })?
-                    .leaving_out(leaves_out.to_vec()),
+                    })?,
             )
         };
         (
@@ -239,6 +221,7 @@ pub(crate) async fn decide(
     if let Some(prior) = prior.filter(|prior| *prior != PermissionPreset::Unrestricted) {
         publish_switch(
             state,
+            &RouteCaller::PERSON,
             session_id,
             prior,
             PermissionPreset::Unrestricted,
@@ -321,6 +304,7 @@ async fn ask_confirmation(
             })),
             timeout_at,
             timeout_policy,
+            place: None,
         })
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
@@ -359,6 +343,7 @@ fn confirmation_required(
 /// Publish the committed switch and record the answer that confirmed it.
 async fn publish_switch(
     state: &AppState,
+    caller: &RouteCaller,
     session_id: Uuid,
     prior: PermissionPreset,
     next: PermissionPreset,
@@ -369,7 +354,7 @@ async fn publish_switch(
     if let Some(browser) = state.browser_runtime.host().await {
         browser.forget_sites(&session_id.to_string());
     }
-    let (source, _) = ConfigChangeCaller::OPERATOR_HTTP.audit_fields();
+    let (source, by) = caller.config_change().audit_fields();
     record_config_change(
         state,
         ConfigChange {
@@ -388,6 +373,7 @@ async fn publish_switch(
                 "preset": next,
                 "confirmation": confirmation.map(|(_, scope)| scope),
                 "approval_id": confirmation.map(|(id, _)| id),
+                "switched_from_session": by,
             })),
         },
     )
@@ -440,9 +426,14 @@ mod tests {
         session_id: Uuid,
         preset: PermissionPreset,
     ) -> PermissionPresetResponse {
-        switch(state, session_id, SwitchPermissionPresetRequest { preset })
-            .await
-            .unwrap()
+        switch(
+            state,
+            &RouteCaller::default(),
+            session_id,
+            SwitchPermissionPresetRequest { preset },
+        )
+        .await
+        .unwrap()
     }
 
     /// Answer a question the way any client does, through the approvals
@@ -467,7 +458,6 @@ mod tests {
                 scope,
                 reason: None,
             },
-            &[],
         )
         .await
     }
@@ -807,6 +797,7 @@ mod tests {
                 // finds the question in time.
                 timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
                 timeout_policy: swage_core::ApprovalTimeoutPolicy::Interrupt,
+                place: None,
             })
             .await
             .unwrap();

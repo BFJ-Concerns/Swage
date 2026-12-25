@@ -416,6 +416,9 @@ pub struct PausedCall {
     /// which stays the registered name for the question's text and for
     /// dispatching the approved call.
     pub subject: swage_protocol::client::question::QuestionSubject,
+    /// Whether the call waits for the person's yes in a turn nobody attends
+    /// as well. A review of any other call is passed there.
+    pub needs_yes: bool,
     /// Optional timeout in seconds; `None` means wait indefinitely.
     pub timeout_secs: Option<u64>,
     /// Policy applied if the timeout elapses without a decision.
@@ -1136,6 +1139,7 @@ mod tests {
             subject: whole_tool("deploy"),
             timeout_secs: Some(300),
             timeout_policy: Some(ApprovalTimeoutPolicy::Reject),
+            needs_yes: false,
         });
         if let ToolError::RequiresApproval { call } = &err {
             assert_eq!(call.name, "deploy");
@@ -1154,6 +1158,7 @@ mod tests {
             subject: whole_tool("bash"),
             timeout_secs: None,
             timeout_policy: None,
+            needs_yes: false,
         });
         if let ToolError::RequiresApproval { call } = &err {
             assert!(call.timeout_secs.is_none());
@@ -1171,6 +1176,7 @@ mod tests {
             subject: whole_tool("deploy"),
             timeout_secs: Some(60),
             timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
+            needs_yes: false,
         });
         assert!(
             !err.is_retriable(),
@@ -1186,6 +1192,7 @@ mod tests {
             subject: whole_tool("deploy"),
             timeout_secs: Some(300),
             timeout_policy: None,
+            needs_yes: false,
         });
         let msg = format!("{err}");
         assert!(msg.contains("deploy"), "display must include tool name");
@@ -1478,6 +1485,7 @@ mod tests {
             subject: whole_tool("shell"),
             timeout_secs: None,
             timeout_policy: None,
+            needs_yes: false,
         });
         assert!(!err.is_retriable());
     }
@@ -1490,6 +1498,7 @@ mod tests {
             subject: whole_tool("shell"),
             timeout_secs: Some(30),
             timeout_policy: Some(ApprovalTimeoutPolicy::Reject),
+            needs_yes: false,
         });
         assert!(!err.is_retriable());
     }
@@ -1502,6 +1511,7 @@ mod tests {
             subject: whole_tool("shell"),
             timeout_secs: None,
             timeout_policy: None,
+            needs_yes: false,
         });
         let msg = format!("{err}");
         assert!(
@@ -1519,6 +1529,7 @@ mod tests {
             subject: whole_tool("write_file"),
             timeout_secs: Some(60),
             timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
+            needs_yes: false,
         });
         let msg = format!("{err}");
         assert!(msg.contains("write_file"));

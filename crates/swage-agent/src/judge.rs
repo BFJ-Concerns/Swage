@@ -221,17 +221,6 @@ pub(crate) fn refused_feedback(
     }
 }
 
-/// What the model reads when an unattended turn asks for a location
-/// beyond its grants and no judge is switched on to answer for it.
-pub(crate) fn unanswered_location_feedback(tool_name: &str, path: &str, access: &str) -> String {
-    format!(
-        "Tool error: `{tool_name}` may not {access} `{path}`: the location lies outside this \
-         session's granted locations, and in this turn nobody is asked to allow a request beyond \
-         them. The call did not run. Work within the session's granted locations; if the task cannot be done \
-         without this location, say so in your reply, naming the location and why it is needed."
-    )
-}
-
 /// What the model reads when a read-only session refuses a location nobody
 /// has answered for.
 pub(crate) fn read_only_location_feedback(tool_name: &str, path: &str, access: &str) -> String {

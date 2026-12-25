@@ -126,11 +126,12 @@ pub async fn get_permission_preset(
 /// answer with the confirmation the switch waits on.
 pub async fn switch_permission_preset(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
     Json(request): Json<SwitchPermissionPresetRequest>,
 ) -> Result<Json<PermissionPresetResponse>, ApiError> {
     Ok(Json(
-        crate::permission_preset::switch(&state, id, request).await?,
+        crate::permission_preset::switch(&state, &caller, id, request).await?,
     ))
 }
 
@@ -166,9 +167,18 @@ pub async fn set_conversation_model(
     Path(id): Path<Uuid>,
     Json(request): Json<SetConversationModelRequest>,
 ) -> Result<Json<ConversationModelResponse>, ApiError> {
+    let before = crate::conversation_model::current(&state, id).await?;
     let model =
         crate::conversation_model::select(&state, id, request.model.trim(), caller.config_change())
             .await?;
+    if before != model {
+        let changed = crate::question::keep_change::Changed::ConversationModel {
+            session_id: id,
+            before,
+            after: model.clone(),
+        };
+        crate::question::keep_change::ask(&state, &caller, changed).await?;
+    }
     Ok(Json(ConversationModelResponse { model }))
 }
 

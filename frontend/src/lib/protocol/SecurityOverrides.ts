@@ -13,4 +13,4 @@ export type SecurityOverrides = { sandbox_enabled?: boolean | null, sandbox_netw
 /**
  * Install scope only; a topic's request carrying it is refused.
  */
-access_gate?: AccessGateMode | null, permission_preset?: PermissionPreset | null, };
+access_gate?: AccessGateMode | null, permission_preset?: PermissionPreset | null, waits_for_yes?: Array<string> | null, };

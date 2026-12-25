@@ -42,6 +42,7 @@ pub(super) const WORKFLOW_QUESTION: ResourceRoutes = ResourceRoutes {
         schedule you made, changed, resumed or ran started there, nor a run you are working in. Every answer given here is recorded as yours, not as the person's.",
     operations: &["answer_workflow_run_hold", "post_workflow_run_event"],
     admits: &["answer_workflow_run_hold", "post_workflow_run_event"],
+    limits: |_, _| false,
 };
 
 #[cfg(test)]

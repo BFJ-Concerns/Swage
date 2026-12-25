@@ -1711,7 +1711,12 @@ impl TurnApprovalScope {
     /// Whether what `asked` asks about is already allowed: the gateway
     /// bypasses permissions, or an answer the person gave covers it.
     fn allows(&self, asked: &QuestionSubject) -> bool {
-        self.bypasses_permissions || self.allowed.iter().any(|allowed| allowed.covers(asked))
+        // A session that asks nothing says nothing about what holds others.
+        let asks_nothing = self.bypasses_permissions
+            && !asked
+                .resource()
+                .is_some_and(|resource| resource.is_the_limits());
+        asks_nothing || self.allowed.iter().any(|allowed| allowed.covers(asked))
     }
 
     /// The root through which an answer already given opens the location
@@ -1767,8 +1772,18 @@ impl TurnApprovalScope {
         self.refuses_reach || self.unattended || self.allows(asked)
     }
 
+    /// Whether the review a paused call met is passed: one that needs the
+    /// person's yes only where what it asks about is already allowed.
+    fn passes_pause(&self, asked: &QuestionSubject, needs_yes: bool) -> bool {
+        if needs_yes {
+            self.allows(asked)
+        } else {
+            self.passes_review(asked)
+        }
+    }
+
     /// A request beyond the session's grants in an unattended turn has no
-    /// person to ask: the judge decides it.
+    /// person at hand: a judge that is switched on decides it alone.
     fn routes_reach_to_judge(&self) -> bool {
         self.unattended && !self.bypasses_permissions
     }
@@ -3575,8 +3590,8 @@ impl Agent {
     ) -> Result<Result<ToolOutput, swage_core::ToolError>, AgentError> {
         let (questions, mut requests) = crate::tool_questions::channel();
         let mut ctx = ctx.clone();
-        ctx.questions = (!approval_scope.unattended && !approval_scope.bypasses_permissions)
-            .then_some(questions);
+        // A turn nobody attends leaves its question with the person.
+        ctx.questions = (!approval_scope.bypasses_permissions).then_some(questions);
         let stopped = {
             let dispatch = async {
                 if reviewed {
@@ -3854,27 +3869,13 @@ impl Agent {
             path: path.clone(),
             access: access.to_string(),
         };
-        // A judge the operator has not switched on is no judge: the
-        // person answers an attended request, and nobody can allow an
-        // unattended one.
+        // A judge the operator has not switched on is no judge: the person
+        // is asked, and a turn nobody attends leaves the question with them.
         let judge = self
             .request_judge
             .as_ref()
             .filter(|judge| judge.is_configured());
         let Some(judge) = judge else {
-            if approval_scope.routes_reach_to_judge() {
-                let result: ToolDispatchResult = (
-                    crate::judge::unanswered_location_feedback(
-                        &action.name,
-                        &path,
-                        access.as_str(),
-                    ),
-                    true,
-                    "refused".to_string(),
-                )
-                    .into();
-                return Ok(result);
-            }
             return self
                 .ask_person_for_location(
                     dispatcher,
@@ -4008,6 +4009,9 @@ impl Agent {
             }
             ApprovalGateOutcome::Expired { feedback } => {
                 Ok((feedback, true, "expired".to_string()).into())
+            }
+            ApprovalGateOutcome::Waiting { feedback } => {
+                Ok((feedback, true, "waiting".to_string()).into())
             }
             ApprovalGateOutcome::TimedOut => Err(AgentError::ApprovalTimedOut),
             ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
@@ -4182,8 +4186,8 @@ impl Agent {
 
     /// What a person is asked to allow before `call` runs, for a gate that
     /// asks before the dispatcher has the call (a pre-tool hook's request),
-    /// and the gate's own `prompt` with what the tool would have the person
-    /// know beneath it. A call the dispatcher pauses carries its own subject
+    /// and the question: what would run, the gate's own `prompt` beneath it,
+    /// and what the tool would have the person know beneath that. A call the dispatcher pauses carries its own subject
     /// (`ToolError::RequiresApproval`). An error refuses the call with
     /// nobody asked. With no dispatcher no call runs, and the question is
     /// about the tool as named.
@@ -4191,7 +4195,7 @@ impl Agent {
         &self,
         call: &ToolCall,
         ctx: &AgentToolContext,
-        mut prompt: String,
+        prompt: String,
     ) -> Result<(QuestionSubject, String), swage_core::ToolError> {
         let Some(dispatcher) = &self.tool_dispatcher else {
             let subject = QuestionSubject::ToolCall {
@@ -4203,13 +4207,9 @@ impl Agent {
         let subject = dispatcher
             .review_subject(&call.name, &call.arguments, ctx)
             .await?;
-        if let Some(note) = dispatcher
-            .approval_note(&call.name, &call.arguments, ctx)
-            .await
-        {
-            prompt.push_str("\n\n");
-            prompt.push_str(&note);
-        }
+        let prompt = dispatcher
+            .hook_prompt(&call.name, &prompt, &call.arguments, ctx)
+            .await;
         Ok((subject, prompt))
     }
 
@@ -4373,6 +4373,7 @@ impl Agent {
                     name: gated_name,
                     arguments: gated_arguments,
                     subject,
+                    needs_yes,
                     timeout_secs,
                     timeout_policy,
                 } = *paused;
@@ -4393,7 +4394,7 @@ impl Agent {
                 };
                 // The question is about the subject the dispatcher gave
                 // the paused call, never one made here from its name.
-                if approval_scope.passes_review(&subject) {
+                if approval_scope.passes_pause(&subject, needs_yes) {
                     match self
                         .race_tool_dispatch(
                             dispatcher,
@@ -4548,6 +4549,9 @@ impl Agent {
                     }
                     ApprovalGateOutcome::Expired { feedback } => {
                         Ok((feedback, true, "expired".to_string()).into())
+                    }
+                    ApprovalGateOutcome::Waiting { feedback } => {
+                        Ok((feedback, true, "waiting".to_string()).into())
                     }
                     ApprovalGateOutcome::TimedOut => Err(AgentError::ApprovalTimedOut),
                     ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
@@ -4849,16 +4853,24 @@ impl Agent {
     async fn interrupt_approval_gate(
         &self,
         approval_id: Uuid,
+        turn_id: Uuid,
         reason: &str,
         cancelled: bool,
     ) -> Result<crate::approval::ApprovalGateOutcome, AgentError> {
-        self.storage
-            .update_approval_state(
-                approval_id,
-                swage_storage::model::ApprovalState::Expired,
-                Some(reason),
-            )
-            .await?;
+        if cancelled {
+            // One left to its conversation meanwhile is not the turn's to end.
+            self.storage
+                .record_turn_questions_stopped(turn_id, reason)
+                .await?;
+        } else {
+            self.storage
+                .update_approval_state(
+                    approval_id,
+                    swage_storage::model::ApprovalState::Expired,
+                    Some(reason),
+                )
+                .await?;
+        }
         // The turn is ended by whoever holds its partial reply, in the same
         // write as that reply (`end_turn_with_reply`).
         Ok(if cancelled {
@@ -4886,13 +4898,24 @@ impl Agent {
         })
     }
 
-    /// Where this turn's questions are asked: its session, and its topic
-    /// where the session runs under one.
+    /// Where this turn's questions are asked.
     fn question_place(&self, execution: &TurnExecutionContext) -> QuestionPlace {
         QuestionPlace {
             session_id: execution.session_id,
-            topic_id: execution.topic_id.filter(|_| self.config.session_has_topic),
+            ..self.config.question_place.clone()
         }
+    }
+
+    /// The context a question of this turn's is weighed and left under,
+    /// whichever call raised it.
+    fn question_context(&self, execution: &TurnExecutionContext) -> AgentToolContext {
+        AgentToolContext::new(
+            &self.config.agent_id,
+            execution.session_id.to_string(),
+            self.config.working_directory.clone(),
+        )
+        .with_turn_id(execution.turn_id)
+        .with_thread_id(execution.thread_id)
     }
 
     /// Put a question to the person: create the approval request with its
@@ -4904,6 +4927,10 @@ impl Agent {
     /// about. An allowing answer given with a remembered scope is kept in
     /// `approval_scope` for the gates still to come; the gateway keeps it
     /// beyond the turn.
+    ///
+    /// A yes the person gave earlier, while nothing was waiting on it,
+    /// answers at once. A turn nobody attends does not wait: its question is
+    /// left with the person and the turn goes on without the answer.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_approval_gate(
         &self,
@@ -4912,7 +4939,7 @@ impl Agent {
         tool_name: Option<String>,
         tool_arguments: Option<serde_json::Value>,
         hook_name: Option<String>,
-        prompt: String,
+        mut prompt: String,
         context: Option<serde_json::Value>,
         timer: Option<swage_core::QuestionTimer>,
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
@@ -4921,6 +4948,54 @@ impl Agent {
     ) -> Result<crate::approval::ApprovalGateOutcome, AgentError> {
         use crate::approval::ApprovalGateOutcome;
         use swage_storage::model::{ApprovalState, NewApprovalRequest};
+        use swage_tool::question::QuestionError;
+
+        if let Some(dispatcher) = &self.tool_dispatcher {
+            let ctx = self.question_context(execution);
+            let raised = tool_name.clone().zip(tool_arguments.clone());
+            if dispatcher.use_answer(&subject, raised.clone(), &ctx).await {
+                return Ok(ApprovalGateOutcome::Approved {
+                    scope: crate::approval::AnswerScope::Once,
+                });
+            }
+            // A hook words its own question.
+            if hook_name.is_none() {
+                prompt = dispatcher
+                    .question_in_words(&subject, raised.as_ref(), prompt, &ctx)
+                    .await;
+            }
+            if !self.config.approval_prompts_enabled {
+                let left = dispatcher
+                    .leave_question(
+                        swage_tool::question::ToolQuestion {
+                            subject,
+                            tool_name: tool_name.unwrap_or_default(),
+                            arguments: tool_arguments.unwrap_or_default(),
+                            prompt,
+                            context,
+                            timeout_secs: None,
+                            timeout_policy: None,
+                        },
+                        &ctx,
+                    )
+                    .await;
+                return Ok(match left {
+                    QuestionError::Waiting => ApprovalGateOutcome::Waiting {
+                        feedback: crate::approval::still_waiting_feedback(),
+                    },
+                    QuestionError::Rejected => ApprovalGateOutcome::Rejected {
+                        feedback: crate::approval::user_denied_feedback(),
+                    },
+                    QuestionError::Expired
+                    | QuestionError::Unavailable
+                    | QuestionError::UnsupportedSubject => ApprovalGateOutcome::Rejected {
+                        feedback: "This needs the user's yes, and there is no way to ask them \
+                                   from here. It did not run."
+                            .into(),
+                    },
+                });
+            }
+        }
 
         // A question with no timer waits until it is answered or the turn
         // is stopped. A timer too long to end on a date is no timer.
@@ -4967,6 +5042,7 @@ impl Agent {
                     context,
                     timeout_at,
                     timeout_policy: timeout_policy.clone(),
+                    place: Some(self.question_place(execution)),
                 },
             )
             .await?;
@@ -5014,6 +5090,9 @@ impl Agent {
         enum GateResult {
             Decision(crate::approval::ApprovalDecision),
             Timeout,
+            /// The sender was dropped with no decision. Where the question is
+            /// still the turn's, the request was abandoned, as at a timeout.
+            LetGo,
             Cancelled,
         }
 
@@ -5023,8 +5102,7 @@ impl Agent {
             result = &mut rx => {
                 match result {
                     Ok(d) => GateResult::Decision(d),
-                    // Sender dropped — treat as timeout (request abandoned).
-                    Err(_) => GateResult::Timeout,
+                    Err(_) => GateResult::LetGo,
                 }
             }
             _ = async {
@@ -5035,10 +5113,30 @@ impl Agent {
             } => GateResult::Timeout,
         };
 
+        // A wait whose sender was dropped may have been let go with its
+        // question still open: the question is the session's now, and the
+        // turn goes on without the answer.
+        if matches!(gate_result, GateResult::LetGo) {
+            let left_open = self
+                .storage
+                .get_approval(approval.id)
+                .await?
+                .is_some_and(|record| {
+                    record.state == ApprovalState::Pending && record.owner.turn_id().is_none()
+                });
+            if left_open {
+                self.storage
+                    .update_turn_state(execution.turn_id, TurnState::Processing)
+                    .await?;
+                return Ok(ApprovalGateOutcome::Waiting {
+                    feedback: crate::approval::still_waiting_feedback(),
+                });
+            }
+        }
         // Expiry competes with the durable decision, not merely delivery on
         // the channel. A client may commit its answer before its sender is
         // polled again; that committed answer owns the gate.
-        let gate_result = if matches!(gate_result, GateResult::Timeout)
+        let gate_result = if matches!(gate_result, GateResult::Timeout | GateResult::LetGo)
             && !self
                 .storage
                 .update_approval_state(
@@ -5080,6 +5178,7 @@ impl Agent {
                 // Stop does); this reason is kept only where nobody did.
                 self.interrupt_approval_gate(
                     approval.id,
+                    execution.turn_id,
                     crate::approval::TURN_STOPPED_REASON,
                     true,
                 )
@@ -5138,7 +5237,7 @@ impl Agent {
                 );
                 Ok(ApprovalGateOutcome::Rejected { feedback })
             }
-            GateResult::Timeout => {
+            GateResult::Timeout | GateResult::LetGo => {
                 // Timeout or channel dropped — apply policy.
                 let _ = event_tx.send(AgentEvent::ApprovalExpired {
                     approval_id: approval.id,
@@ -5165,8 +5264,13 @@ impl Agent {
                     }
                     swage_core::ApprovalTimeoutPolicy::Interrupt => {
                         // Turn is interrupted — no further processing.
-                        self.interrupt_approval_gate(approval.id, "approval timed out", false)
-                            .await
+                        self.interrupt_approval_gate(
+                            approval.id,
+                            execution.turn_id,
+                            "approval timed out",
+                            false,
+                        )
+                        .await
                     }
                 }
             }
@@ -6475,7 +6579,7 @@ mod judge_seam_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn with_no_judge_an_unattended_request_is_refused_and_no_judgement_recorded() {
+    async fn with_no_judge_an_unattended_request_is_the_persons_and_no_judgement_is_recorded() {
         for judge in [None, Some(Arc::new(SwitchedOffJudge) as SharedRequestJudge)] {
             let (mut agent, execution, storage) = unattended_fixture(judge).await;
 
@@ -6488,15 +6592,13 @@ mod judge_seam_tests {
                 "a refused request must not execute the tool"
             );
             assert!(result.is_error);
-            assert_eq!(result.status, "refused");
             assert_eq!(
                 result.execution,
                 swage_protocol::client::conversation::ToolExecution::refused()
             );
+            // This dispatcher has nobody to leave a question with.
             assert!(
-                result
-                    .content
-                    .contains("in this turn nobody is asked to allow a request beyond them"),
+                result.content.contains("This needs the user's yes"),
                 "{}",
                 result.content
             );

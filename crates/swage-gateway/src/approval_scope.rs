@@ -98,19 +98,18 @@ fn restore_approval_waiter(
 /// Storage settlement owns the decision. Delivery and retained scope follow
 /// only a successful pending-to-decided write, on both client routes.
 ///
-/// `leaves_out` is the work an allowing answer does not apply to where it
-/// is remembered: empty for the person's own answer, and the answering
-/// agent's lineage where an agent answers in their place
-/// ([`crate::stand_in::work_left_out`]).
+/// An allowing answer reaches here only from the person: an agent may refuse
+/// a question and never allow one (`crate::handlers::approvals`).
 pub(crate) async fn decide_approval(
     state: &AppState,
     approval: &ApprovalRequest,
     decision: swage_agent::ApprovalDecision,
-    leaves_out: &[uuid::Uuid],
 ) -> Result<(), ApiError> {
     use swage_storage::ApprovalState;
 
-    if approval.state != ApprovalState::Pending {
+    if approval.state != ApprovalState::Pending
+        && !(decision.is_approved() && crate::question::waiting::allowable_after_all(approval))
+    {
         return Err(ApiError::conflict(format!(
             "approval request is {}; retry the operation",
             approval.state
@@ -120,13 +119,22 @@ pub(crate) async fn decide_approval(
     let refused_scope = || {
         ApiError::validation("this question does not offer an answer with that scope".to_string())
     };
+    if approval.state != ApprovalState::Pending {
+        return crate::question::waiting::decide(state, approval, decision).await;
+    }
     let waiting_turn = match approval.owner {
         QuestionOwner::Turn(id) => Some(id),
         QuestionOwner::ReplyAction(_) => None,
         // A session's question has no live waiter: the answer itself makes
         // the change it asked about, or records its refusal.
+        QuestionOwner::Session(_)
+            if approval.subject
+                != swage_protocol::client::question::QuestionSubject::Unrestricted =>
+        {
+            return crate::question::waiting::decide(state, approval, decision).await;
+        }
         QuestionOwner::Session(_) => {
-            return crate::permission_preset::decide(state, approval, decision, leaves_out).await;
+            return crate::permission_preset::decide(state, approval, decision).await;
         }
     };
     // The waiter is claimed first, so that an answer to a question whose
@@ -174,7 +182,7 @@ pub(crate) async fn decide_approval(
     // it (`SandboxGrants::changed` in `remember_answer`). An answer that
     // cannot be kept still settles the question it was given to.
     let remembered = if decision.decision == ApprovalDecisionValue::Approved {
-        crate::question::remember_answer(state, approval, decision.scope, leaves_out).await
+        crate::question::remember_answer(state, approval, decision.scope).await
     } else {
         Ok(())
     };

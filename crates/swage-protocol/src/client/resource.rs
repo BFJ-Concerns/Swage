@@ -99,6 +99,9 @@ pub enum RefusedBecause {
     Declined,
     /// The person was asked and the question ended with no answer.
     Unanswered,
+    /// The person has been asked and has not answered yet. The question
+    /// waits for them, and the work is told when they answer.
+    Waiting,
     /// It waits for a yes and this run has nobody to put the question to.
     NobodyToAsk,
     /// There is no such thing on that machine.
@@ -152,6 +155,20 @@ impl Resource {
             access,
         })
     }
+
+    /// What holds agents: how freely each runs, and what waits for the
+    /// person's yes.
+    pub fn the_limits() -> Self {
+        Self::here(ResourceItem::Setting {
+            name: Self::LIMITS.to_owned(),
+        })
+    }
+
+    pub fn is_the_limits(&self) -> bool {
+        matches!(&self.item, ResourceItem::Setting { name } if name == Self::LIMITS)
+    }
+
+    const LIMITS: &str = "limits";
 
     /// Whether whoever has `self` has `asked`.
     pub fn covers(&self, asked: &Self) -> bool {
@@ -268,9 +285,105 @@ impl FromStr for Resource {
     }
 }
 
+/// One entry of the list of what waits for the person's yes: a thing by its
+/// name, or `private` for the private places on the machine together.
+///
+/// How freely agents run and what this list holds always wait, listed or
+/// not. A tool the person wants to be asked about goes in the approval list,
+/// which can also say how long a question waits.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum WaitsForYes {
+    /// The places Swage keeps apart: its own stored data, and where this
+    /// machine keeps private keys and logins.
+    PrivatePlaces,
+    Resource(Resource),
+}
+
+impl WaitsForYes {
+    const PRIVATE: &str = "private";
+
+    /// What waits until the person changes it.
+    pub fn shipped() -> Vec<Self> {
+        vec![
+            Self::Resource(Resource::here(ResourceItem::Administrator)),
+            Self::Resource(Resource::here(ResourceItem::Unconfined)),
+            Self::PrivatePlaces,
+        ]
+    }
+}
+
+impl fmt::Display for WaitsForYes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PrivatePlaces => f.write_str(Self::PRIVATE),
+            Self::Resource(resource) => resource.fmt(f),
+        }
+    }
+}
+
+/// Text that is no entry of the list.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UnreadableWaitsForYes {
+    #[error("{0}. `private` stands for the private places together")]
+    Name(#[from] UnreadableName),
+    #[error("`{0}` is a tool: a tool that waits for approval goes in `require_approval`")]
+    Tool(String),
+}
+
+impl FromStr for WaitsForYes {
+    type Err = UnreadableWaitsForYes;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == Self::PRIVATE {
+            return Ok(Self::PrivatePlaces);
+        }
+        let resource: Resource = text.parse()?;
+        match resource.item {
+            ResourceItem::Tool { .. } => Err(UnreadableWaitsForYes::Tool(text.to_owned())),
+            _ => Ok(Self::Resource(resource)),
+        }
+    }
+}
+
+impl Serialize for WaitsForYes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for WaitsForYes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_waits_for_a_yes_is_named_as_things_are_and_a_tool_is_sent_elsewhere() {
+        let listed = ["administrator", "unconfined", "private"];
+        assert_eq!(
+            WaitsForYes::shipped()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            listed
+        );
+        for name in listed
+            .into_iter()
+            .chain(["login:Bank", "folder:/srv/notes"])
+        {
+            let read: WaitsForYes = serde_json::from_value(name.into()).unwrap();
+            assert_eq!(serde_json::to_value(read).unwrap(), name);
+        }
+        let tool = "tool:web_fetch".parse::<WaitsForYes>().unwrap_err();
+        assert!(tool.to_string().contains("require_approval"), "{tool}");
+        assert!("notes".parse::<WaitsForYes>().is_err());
+    }
 
     fn named(name: &str) -> Resource {
         name.parse().unwrap()

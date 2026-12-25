@@ -61,4 +61,21 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         "restart_gateway",
     ],
     admits: &[],
+    limits: |operation, call| {
+        operation == "change_settings" && changes_what_holds_agents(&call["body"]["change"])
+    },
 };
+
+/// Whether `change` touches the settings that hold agents: which tools they
+/// may call and are asked about, when a question gives up waiting, and what
+/// answers where nobody can be asked.
+fn changes_what_holds_agents(change: &serde_json::Value) -> bool {
+    let touches = |section: &str, fields: &[&str]| {
+        change[section]
+            .as_object()
+            .is_some_and(|given| fields.is_empty() || fields.iter().any(|f| given.contains_key(*f)))
+    };
+    touches("tools", &["allow", "deny", "bundles", "require_approval"])
+        || touches("hitl", &[])
+        || touches("judge", &[])
+}

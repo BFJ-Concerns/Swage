@@ -28,6 +28,10 @@ pub enum QuestionError {
     Rejected,
     #[error("The question expired before the action was approved")]
     Expired,
+    /// The question stays with the person, who has not answered it. The asker
+    /// goes on without it.
+    #[error("The person has been asked and has not answered yet")]
+    Waiting,
     #[error("This execution cannot receive questions")]
     Unavailable,
 }

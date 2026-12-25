@@ -795,14 +795,17 @@ mod tests {
         let place = QuestionPlace {
             session_id: uuid::Uuid::new_v4(),
             topic_id: Some(uuid::Uuid::new_v4()),
+            ..Default::default()
         };
         let next_session = QuestionPlace {
             session_id: uuid::Uuid::new_v4(),
             topic_id: place.topic_id,
+            ..Default::default()
         };
         let next_topic = QuestionPlace {
             session_id: uuid::Uuid::new_v4(),
             topic_id: Some(uuid::Uuid::new_v4()),
+            ..Default::default()
         };
         let policy = SessionPolicy {
             preset: PermissionPreset::Workspace,
@@ -1118,6 +1121,7 @@ mod tests {
         let place = QuestionPlace {
             session_id: fixture.session_id,
             topic_id: None,
+            ..Default::default()
         };
         fixture
             .storage
@@ -1143,6 +1147,7 @@ mod tests {
         let place = QuestionPlace {
             session_id: fixture.session_id,
             topic_id: None,
+            ..Default::default()
         };
         fixture
             .storage
@@ -1241,17 +1246,20 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_new_site_follows_the_preset_where_nobody_is_asked() {
+    async fn a_new_site_follows_the_preset() {
         let fixture = fixture().await;
         let (result, asked) = fixture
             .decide(
                 "https://news.example/",
                 PermissionPreset::Workspace,
                 TurnAttendance::Unattended,
-                Ok(AnswerScope::Once),
+                Err(()),
             )
             .await;
-        assert!(result.is_err() && asked.is_empty(), "unattended refuses");
+        assert!(
+            result.is_err() && asked.len() == 1,
+            "with nobody there the question is still the person's"
+        );
 
         let (result, asked) = fixture
             .decide(

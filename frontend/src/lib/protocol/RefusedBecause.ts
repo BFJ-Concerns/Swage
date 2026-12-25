@@ -4,4 +4,4 @@
  * Why a resource that was named is not open, where the standing alone does
  * not say.
  */
-export type RefusedBecause = "declined" | "unanswered" | "nobody_to_ask" | "not_found" | "not_offered";
+export type RefusedBecause = "declined" | "unanswered" | "waiting" | "nobody_to_ask" | "not_found" | "not_offered";

@@ -794,6 +794,7 @@ impl NestedToolRuntime {
                         subject,
                         timeout_secs,
                         timeout_policy,
+                        ..
                     } = *call;
                     if !self.answered(ctx, &subject).await {
                         let prompt = self

@@ -42,6 +42,7 @@ use swage_config::{HierarchyLevel, configuration_hierarchy};
 use swage_core::ScopeLocation;
 use swage_protocol::client::access::AccessGateMode;
 use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::resource::WaitsForYes;
 use swage_protocol::client::security_settings::{
     EffectiveSecurityChecks, RelaxedCheck, SaveSecuritySettingsRequest, SecurityCheck,
     SecurityOverrides, SecuritySettingsResponse, SettingsScope,
@@ -485,6 +486,7 @@ impl ResolvedScope {
             require_approval: config.runtime.tools.permissions.require_approval.clone(),
             access_gate: config.server.access,
             permission_preset: config.permission_preset,
+            waits_for_yes: config.waits_for_yes.to_vec(),
             questions_skipped: config.dangerously_skip_permissions
                 || state.config.dangerously_skip_permissions,
         };
@@ -633,6 +635,10 @@ impl ResolvedScope {
             permission_preset: overrides
                 .permission_preset
                 .unwrap_or(base.permission_preset),
+            waits_for_yes: overrides
+                .waits_for_yes
+                .clone()
+                .unwrap_or_else(|| base.waits_for_yes.clone()),
             questions_skipped: state.config.dangerously_skip_permissions
                 || skip_questions.unwrap_or(base.questions_skipped),
         };
@@ -679,6 +685,7 @@ fn shipped_defaults() -> EffectiveSecurityChecks {
         require_approval: permissions.require_approval,
         access_gate: swage_config::ServerConfig::default().access,
         permission_preset: Default::default(),
+        waits_for_yes: WaitsForYes::shipped(),
         questions_skipped: false,
     }
 }
@@ -755,6 +762,17 @@ fn relaxations(
                 .into(),
         });
     }
+    let no_longer_waits = names_left_out(&defaults.waits_for_yes, &effective.waits_for_yes);
+    if !no_longer_waits.is_empty() {
+        relaxed.push(RelaxedCheck {
+            check: SecurityCheck::WaitsForYes,
+            relaxed_by: relaxed_by(|overrides| overrides.waits_for_yes.is_some()),
+            detail: format!(
+                "Agents that take what they need have these without your yes: {}.",
+                no_longer_waits.join(", ")
+            ),
+        });
+    }
     if defaults.access_gate == AccessGateMode::Token
         && effective.access_gate != AccessGateMode::Token
     {
@@ -774,6 +792,14 @@ fn relaxations(
     relaxed
 }
 
+/// The names on `list` that `other` leaves out.
+fn names_left_out(list: &[WaitsForYes], other: &[WaitsForYes]) -> Vec<String> {
+    list.iter()
+        .filter(|entry| !other.contains(entry))
+        .map(ToString::to_string)
+        .collect()
+}
+
 /// What a save did to the checks, each named with the way it moved. The
 /// approval prompts move by the tools a turn asks about (`*_gated`, bundles
 /// expanded), so a tool outside the shipped list counts, and a bundle in
@@ -786,6 +812,7 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
         SecurityCheck::ApprovalPrompts,
         SecurityCheck::AccessGate,
         SecurityCheck::SessionPreset,
+        SecurityCheck::WaitsForYes,
     ]
     .into_iter()
     .filter_map(|check| {
@@ -811,6 +838,23 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
                 } else {
                     return None;
                 }
+            }
+            // Named one by one, since moving one thing on or off is the
+            // whole of most changes to the list.
+            SecurityCheck::WaitsForYes => {
+                let (before, after) = (
+                    &prior.effective.waits_for_yes,
+                    &current.effective.waits_for_yes,
+                );
+                let moved: Vec<String> = [
+                    ("now waits for a yes", names_left_out(after, before)),
+                    ("no longer waits for a yes", names_left_out(before, after)),
+                ]
+                .into_iter()
+                .filter(|(_, names)| !names.is_empty())
+                .map(|(now, names)| format!("{} {now}", names.join(" and ")))
+                .collect();
+                return (!moved.is_empty()).then(|| moved.join(", "));
             }
             SecurityCheck::Sandbox => relaxation_movement(before, after, || None)?,
             SecurityCheck::AccessGate => relaxation_movement(before, after, || {
@@ -880,6 +924,7 @@ fn check_name(check: SecurityCheck) -> &'static str {
         SecurityCheck::ApprovalPrompts => "approval prompts",
         SecurityCheck::AccessGate => "access gate",
         SecurityCheck::SessionPreset => "session preset",
+        SecurityCheck::WaitsForYes => "what waits for a yes",
     }
 }
 
@@ -918,6 +963,7 @@ fn overrides_from_partial(partial: &swage_config::PartialConfig) -> SecurityOver
             .and_then(|tools| tools.permissions.require_approval.clone()),
         access_gate: partial.server.as_ref().and_then(|server| server.access),
         permission_preset: partial.permission_preset,
+        waits_for_yes: partial.waits_for_yes.clone(),
     }
 }
 
@@ -954,6 +1000,9 @@ fn apply_overrides(
     if let Some(preset) = overrides.permission_preset {
         partial.permission_preset = preset;
     }
+    if let Some(list) = &overrides.waits_for_yes {
+        partial.waits_for_yes = list.clone();
+    }
     if let Some(access) = overrides.access_gate {
         partial.server.get_or_insert_with(Default::default).access = access;
     }
@@ -983,6 +1032,11 @@ fn apply_to_active_config(state: &AppState, partial: &swage_config::PartialConfi
         .and_then(|tools| tools.permissions.require_approval.clone())
         .unwrap_or_else(|| swage_config::ToolPermissionConfig::default().require_approval);
     config.permission_preset = partial.permission_preset.unwrap_or_default();
+    config.waits_for_yes = partial
+        .waits_for_yes
+        .clone()
+        .map(swage_config::model::WaitsForYesList)
+        .unwrap_or_default();
     config.server.access = partial
         .server
         .as_ref()
@@ -1098,6 +1152,7 @@ mod tests {
             SettingsScope::Install,
             save(SecurityOverrides {
                 permission_preset: None,
+                waits_for_yes: None,
                 sandbox_enabled: Some(false),
                 sandbox_network: None,
                 access_gate: Some(AccessGateMode::Warn),
@@ -1141,6 +1196,7 @@ mod tests {
             SettingsScope::Install,
             save(SecurityOverrides {
                 permission_preset: None,
+                waits_for_yes: None,
                 sandbox_enabled: Some(false),
                 sandbox_network: None,
                 require_approval: Some(vec![]),
@@ -1373,6 +1429,7 @@ mod tests {
             && overrides.require_approval.is_none()
             && overrides.access_gate.is_none()
             && overrides.permission_preset.is_none()
+            && overrides.waits_for_yes.is_none()
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1537,6 +1594,34 @@ mod tests {
                 "security settings saved for the install: approval prompts tightened",
                 "security settings saved for the install: approval prompts relaxed",
                 "security settings saved for the install: no check relaxed or restored",
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thing_moved_on_or_off_what_waits_for_a_yes_applies_at_once_and_is_named() {
+        let (state, storage, _root) = fixture().await;
+        for list in [
+            serde_json::json!(["administrator", "private"]),
+            serde_json::json!(["administrator", "private", "site:example.org"]),
+        ] {
+            save_security_settings(
+                &state,
+                SettingsScope::Install,
+                serde_json::from_value(serde_json::json!({"waits_for_yes": list})).unwrap(),
+            )
+            .await
+            .expect("save");
+            let applied = serde_json::to_value(state.active_config().waits_for_yes).unwrap();
+            assert_eq!(applied, list);
+        }
+        let mut summaries = security_summaries(&storage).await;
+        summaries.sort();
+        assert_eq!(
+            summaries,
+            [
+                "security settings saved for the install: site:example.org now waits for a yes",
+                "security settings saved for the install: unconfined no longer waits for a yes",
             ]
         );
     }
@@ -1952,6 +2037,7 @@ mod tests {
             fixture_with_tools(vec![Arc::new(crate::tool::file_write::FileWriteTool)]).await;
         let overrides = |require_approval: Vec<RequireApprovalEntry>| SecurityOverrides {
             permission_preset: None,
+            waits_for_yes: None,
             sandbox_enabled: Some(false),
             sandbox_network: None,
             access_gate: None,

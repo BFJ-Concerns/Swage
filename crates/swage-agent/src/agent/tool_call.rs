@@ -206,6 +206,9 @@ impl Agent {
                                 ApprovalGateOutcome::Expired { feedback } => {
                                     (feedback, true, "expired".to_string()).into()
                                 }
+                                ApprovalGateOutcome::Waiting { feedback } => {
+                                    (feedback, true, "waiting".to_string()).into()
+                                }
                                 ApprovalGateOutcome::TimedOut => {
                                     return Err(AgentError::ApprovalTimedOut);
                                 }

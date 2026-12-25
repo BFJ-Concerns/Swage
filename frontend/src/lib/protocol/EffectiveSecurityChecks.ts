@@ -25,6 +25,13 @@ access_gate: AccessGateMode,
  */
 permission_preset: PermissionPreset,
 /**
+ * What waits for the person's yes before an agent has it, each by its
+ * name, such as `administrator` or `login:Bank`; `private` is the
+ * private places together. How freely agents run and this list itself
+ * always wait, and are not listed.
+ */
+waits_for_yes: Array<string>,
+/**
  * Whether `dangerously_skip_permissions` is set for the scope or the
  * gateway: questions are skipped, while the grants still decide every
  * call.

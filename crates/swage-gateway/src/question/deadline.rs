@@ -51,6 +51,27 @@ pub(crate) async fn announce_expiry(
         )
         .await;
     crate::service::announce_session_updated(&state.broadcast, session_id);
+    // Boxed, since undoing a change may itself settle questions.
+    Box::pin(super::keep_change::undo(state, question)).await;
+}
+
+/// Take `question` off every view: it was closed with no answer because
+/// another takes its place.
+pub(crate) async fn announce_closed(
+    state: &AppState,
+    session_id: Uuid,
+    question: &ApprovalRequest,
+) {
+    state
+        .send_to_session(
+            session_id,
+            &crate::websocket::ServerEvent::ApprovalExpired {
+                approval_id: question.id,
+                timeout_policy: question.timeout_policy.to_string(),
+            },
+        )
+        .await;
+    crate::service::announce_session_updated(&state.broadcast, session_id);
 }
 
 /// Wake a pending question at its persisted deadline. The transaction also

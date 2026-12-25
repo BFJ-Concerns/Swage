@@ -329,6 +329,11 @@ impl Tool for AgentDefinitionTool {
         }
     }
 
+    /// What an agent that exists may call is part of how limited it is.
+    fn changes_limits(&self, params: &Value) -> bool {
+        params["action"] == "update" && params.get("tool_permissions").is_some()
+    }
+
     /// Choosing the starting agent and editing a definition are different
     /// things to allow, so each action is asked about apart.
     fn approval_action_argument(&self) -> Option<&str> {
@@ -411,11 +416,6 @@ impl Tool for AgentDefinitionTool {
     fn parameters(&self) -> Value {
         let string_array = |description: &str| json!({"type": "array", "items": {"type": "string"}, "description": description});
         let allow_rules = SETTINGS_DOCUMENT.label(&["tools", "allow"]);
-        let named_grants = swage_tool::permission::EXPLICIT_GRANT_TOOLS
-            .iter()
-            .map(|tool| format!("`{tool}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
         json!({
             "type": "object",
             "properties": {
@@ -457,7 +457,7 @@ impl Tool for AgentDefinitionTool {
                     "type": ["object", "null"],
                     "description": "Narrows the tools sessions under this agent may call. The result intersects with what the configuration grants: it can only remove tools, never add them, and a name here that the configuration does not grant gives the agent nothing, which the result reports under `tools_without_effect`. Left out on create, the configuration's grants apply unchanged. Approval requirements cannot be set here.",
                     "properties": {
-                        "allow": string_array(&format!("The tools the agent keeps: tool names, names of bundles defined in `bundles` beside this list, or `*` for the tools the configuration grants. `*` does not stand for these tools: {named_grants}. The agent keeps one of them only where this list and the installation's {allow_rules} each name it, directly or through a bundle of their own. A bundle defined in the installation's settings is not read here, so its name gives the agent nothing: name the tools wanted from it, or define the bundle in `bundles`.")),
+                        "allow": string_array(&format!("The tools the agent keeps: tool names, names of bundles defined in `bundles` beside this list, or `*` for the tools the configuration grants. The agent keeps a tool only where this list and the installation's {allow_rules} both reach it. A bundle defined in the installation's settings is not read here, so its name gives the agent nothing: name the tools wanted from it, or define the bundle in `bundles`.")),
                         "deny": string_array("Tool names withheld even when allowed."),
                         "bundles": {
                             "type": "object",
@@ -865,6 +865,14 @@ mod tests {
             {"name": "settings", "reason": "not_allowed"},
         ]);
 
+        let allow = |tools: &[&str]| {
+            let mut config = state.active_config();
+            config.runtime.tools.permissions.allow =
+                tools.iter().map(|tool| (*tool).to_owned()).collect();
+            *state.runtime_config.write().unwrap() = config;
+        };
+        allow(&["shell"]);
+
         let assert_explained = |definition: &Value| {
             let note = definition["tools_without_effect_note"].as_str().unwrap();
             assert!(note.contains("- `channel`, `settings`: "), "{note}");
@@ -873,7 +881,7 @@ mod tests {
         for scope in ["global", "topic"] {
             let mut call = heron(Some(scope));
             call["tool_permissions"] =
-                json!({"allow": ["*", "settings", "channel"], "deny": [], "bundles": {}});
+                json!({"allow": ["settings", "channel"], "deny": [], "bundles": {}});
             let created = tool.execute(call, &ctx).await.expect("create");
             assert_eq!(created["definition"]["tools_without_effect"], missing);
             assert_explained(&created["definition"]);
@@ -892,10 +900,7 @@ mod tests {
         assert_eq!(row["tools_without_effect"], missing);
         assert_explained(&row);
 
-        let mut config = state.active_config();
-        config.runtime.tools.permissions.allow =
-            vec!["*".into(), "settings".into(), "channel".into()];
-        *state.runtime_config.write().unwrap() = config;
+        allow(&["*"]);
         let row = listed(tool.execute(list, &ctx).await.unwrap());
         assert_eq!(row["tools_without_effect"], json!([]));
         assert!(row.get("tools_without_effect_note").is_none(), "{row}");

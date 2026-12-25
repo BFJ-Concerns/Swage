@@ -51,10 +51,15 @@ pub struct RunAccess {
     /// reading and writing alike, whichever its name says.
     #[serde(default)]
     pub refused: Vec<Resource>,
-    /// What waits for the person's yes. A folder here is a private place:
-    /// having a folder around it does not open it.
+    /// What waits for the person's yes. Having a folder around one that is
+    /// here does not open it.
     #[serde(default)]
     pub asks: Vec<Resource>,
+    /// The private places, whether or not they wait for a yes: having a
+    /// folder around one does not open it, so it is always had by its own
+    /// name.
+    #[serde(default)]
+    pub apart: Vec<Resource>,
     /// The folders attached to the conversation. One the person attached for
     /// reading alone is ruled out for writing, whatever else is held.
     #[serde(default)]
@@ -68,6 +73,11 @@ pub struct RunAccess {
     /// run is newer than they are.
     #[serde(default)]
     pub own: Vec<Resource>,
+    /// When this was handed on ([`Self::hand_on`]), where it was. A yes the
+    /// person gave after that is newer than the limits here, and reaches the
+    /// work all the same: whoever does the work holds it as its `own`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_on_at: Option<chrono::DateTime<chrono::Utc>>,
     /// What the run that handed on this work could use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handed_on: Option<Box<RunAccess>>,
@@ -99,6 +109,7 @@ impl RunAccess {
             held: self.held.iter().chain(&self.own).cloned().collect(),
             own: Vec::new(),
             handed_on: None,
+            handed_on_at: None,
             ..self.clone()
         };
         if let Some(other) = &self.handed_on {
@@ -106,6 +117,7 @@ impl RunAccess {
             // What this run was allowed past those limits, it had.
             account.held.extend(self.own.iter().cloned());
         }
+        account.handed_on_at = Some(chrono::Utc::now());
         account
     }
 
@@ -183,7 +195,8 @@ impl RunAccess {
         let (ResourceItem::Folder { path, access }, None) = (&asked.item, &asked.machine) else {
             return grants.iter().any(|grant| grant.covers(asked));
         };
-        let private = folders(&self.asks);
+        let mut private = folders(&self.asks);
+        private.extend(folders(&self.apart));
         let private: Vec<PathBuf> = private.into_iter().map(|(path, _)| path).collect();
         let grants = folders(grants);
         matches!(
@@ -254,10 +267,12 @@ impl RunAccess {
             preset,
             refused: both(self.refused, &other.refused),
             asks: both(self.asks, &other.asks),
+            apart: both(self.apart, &other.apart),
             workspaces,
             held,
             own: Vec::new(),
             handed_on: None,
+            handed_on_at: None,
         }
     }
 }
@@ -384,10 +399,12 @@ mod tests {
             preset,
             refused: all(&["tool:page_*", "login:Bank", "folder:/srv/diary"]),
             asks: all(&["administrator", "folder:/home/me/.ssh"]),
+            apart: all(&["folder:/home/me/.keys"]),
             workspaces: vec![attached("/work", true), attached("/work/reference", false)],
             held: all(&["folder.read:/srv/data"]),
             own: all(&["folder:/scratch"]),
             handed_on: None,
+            handed_on_at: None,
         }
     }
 
@@ -441,6 +458,8 @@ mod tests {
         assert_eq!(run.standing(&named("folder:/home/me/.ssh")), MustAsk);
         run.own.extend(all(&["folder:/home/me/.ssh"]));
         assert_eq!(run.standing(&named("folder:/home/me/.ssh")), Has);
+        // One the person took off the list needs only to be named.
+        assert_eq!(run.standing(&named("folder:/home/me/.keys")), CanTake);
     }
 
     #[test]

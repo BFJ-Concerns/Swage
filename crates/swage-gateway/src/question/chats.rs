@@ -1,0 +1,215 @@
+//! Questions put, and answered, in the chats linked to Swage.
+//!
+//! A linked chat is somewhere the person is reached, so a question goes to
+//! it as well as to the page: to the chats that talk to the conversation
+//! asking or, where the work is nobody's conversation, as a schedule's run
+//! is, to every one of them. Which chats a question went to is worked out
+//! again from that rule as an answer arrives, so it needs no record of its
+//! own and an answer finds its question after a restart.
+
+use swage_core::GatewayError;
+use swage_protocol::client::question::{AnswerScope, QuestionOwner, QuestionSubject};
+use swage_storage::ApprovalRequest;
+use uuid::Uuid;
+
+use super::in_words::{self, Answered};
+use crate::channel_gateway::{
+    ChannelOrigin, DeliveryAttribution, DeliveryTarget, deliver_to_targets, origin_of_link,
+};
+use crate::state::AppState;
+
+/// The chats `question` is put in.
+pub(crate) async fn chats_for(
+    state: &AppState,
+    question: &ApprovalRequest,
+) -> Result<Vec<ChannelOrigin>, GatewayError> {
+    let links = state.storage.list_channel_links().await?;
+    if links.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conversation = match (question.owner, question.session_id) {
+        (QuestionOwner::Session(id), _) => id,
+        (_, Some(id)) => super::waiting::conversation_of(state, id).await?,
+        (_, None) => return Ok(Vec::new()),
+    };
+    let somebodys = state
+        .storage
+        .get_session(conversation)
+        .await?
+        .is_some_and(|session| crate::turn::is_person_conversation(&session.origin));
+    links
+        .into_iter()
+        .filter(|link| !somebodys || link.session_id == Some(conversation))
+        .map(|link| origin_of_link(&link))
+        .collect()
+}
+
+/// Put `question` in the chats it goes to. A chat that cannot be reached
+/// takes nothing from the question, which is on the page as well.
+pub(crate) async fn tell(state: &AppState, question: &ApprovalRequest) {
+    let targets: Vec<DeliveryTarget> = match chats_for(state, question).await {
+        Ok(chats) => chats.iter().map(ChannelOrigin::home_target).collect(),
+        Err(error) => {
+            tracing::warn!(approval_id = %question.id, %error, "cannot find the chats a question goes to");
+            return;
+        }
+    };
+    let (Some(session_id), false) = (question.session_id, targets.is_empty()) else {
+        return;
+    };
+    let attribution = DeliveryAttribution {
+        turn_id: question.owner.turn_id(),
+        ..Default::default()
+    };
+    if let Err(error) =
+        deliver_to_targets(state, session_id, attribution, &targets, &as_text(question)).await
+    {
+        tracing::warn!(approval_id = %question.id, %error, "a question could not be sent to a linked chat");
+    }
+}
+
+/// Whether a linked chat talks to `session_id`.
+pub(crate) async fn talks_to(state: &AppState, session_id: Uuid) -> Result<bool, GatewayError> {
+    Ok(state
+        .storage
+        .list_channel_links()
+        .await?
+        .iter()
+        .any(|link| link.session_id == Some(session_id)))
+}
+
+/// Say `content` in the chats that talk to `session_id`.
+pub(crate) async fn say(state: &AppState, session_id: Uuid, content: &str) {
+    let said = async {
+        let targets = state
+            .storage
+            .list_channel_links()
+            .await?
+            .iter()
+            .filter(|link| link.session_id == Some(session_id))
+            .map(|link| origin_of_link(link).map(|chat| chat.home_target()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !targets.is_empty() {
+            deliver_to_targets(
+                state,
+                session_id,
+                DeliveryAttribution::default(),
+                &targets,
+                content,
+            )
+            .await?;
+        }
+        Ok::<_, GatewayError>(())
+    };
+    if let Err(error) = said.await {
+        tracing::warn!(%session_id, %error, "a notice could not be sent to a linked chat");
+    }
+}
+
+/// The question as a chat shows it, with the words that answer it.
+fn as_text(question: &ApprovalRequest) -> String {
+    if !question.subject.allowed_by_word() {
+        return format!(
+            "{}\n\nAnswer this one in Swage, or reply “not now”.",
+            question.prompt
+        );
+    }
+    if matches!(question.subject, QuestionSubject::KeepChange { .. }) {
+        return format!("{}\n\nReply “keep it” or “put it back”.", question.prompt);
+    }
+    let mut text = format!("{}\n\nReply “allow” or “don’t allow”.", question.prompt);
+    if let [plain, others @ ..] = question.offered.as_slice()
+        && !others.is_empty()
+    {
+        let others: Vec<_> = others
+            .iter()
+            .map(|scope| format!("“allow {}”", said_for(*scope)))
+            .collect();
+        text.push_str(&format!(
+            " “Allow” is {}. You can also say {}.",
+            reaches(*plain),
+            others.join(", ")
+        ));
+    }
+    text
+}
+
+/// What the person says after "allow" to give a yes this far.
+fn said_for(scope: AnswerScope) -> &'static str {
+    match scope {
+        AnswerScope::Once => "just this once",
+        AnswerScope::Session => "for this conversation",
+        AnswerScope::Topic => "for this topic",
+        AnswerScope::Schedule => "for this schedule",
+        AnswerScope::Task => "for this task",
+        AnswerScope::Agent => "for this agent",
+        AnswerScope::Everywhere => "everywhere",
+    }
+}
+
+/// How far a yes reaches, told to the person.
+pub(crate) fn reaches(scope: AnswerScope) -> &'static str {
+    match scope {
+        AnswerScope::Once => "for this one time",
+        AnswerScope::Session => "for this conversation",
+        AnswerScope::Topic => "for this topic, from now on",
+        AnswerScope::Schedule => "for this schedule, from now on",
+        AnswerScope::Task => "for this task, from now on",
+        AnswerScope::Agent => "for this agent, from now on",
+        AnswerScope::Everywhere => "everywhere, from now on",
+    }
+}
+
+/// Take a chat's message, which would go to `session_id`, as the answer to a
+/// question put in that chat. The conversation's own questions come before
+/// those of work that is nobody's conversation.
+pub(crate) async fn answer(
+    state: &AppState,
+    chat: &ChannelOrigin,
+    session_id: Uuid,
+    message: &str,
+) -> Result<Option<Answered>, GatewayError> {
+    if let Some(answered) = in_words::answer(state, session_id, message).await? {
+        return Ok(Some(answered));
+    }
+    let Some(said) = in_words::read(message) else {
+        return Ok(None);
+    };
+    let mut elsewhere = Vec::new();
+    for question in state.storage.list_all_pending().await? {
+        if question.session_id != Some(session_id)
+            && matches!(question.owner, QuestionOwner::Session(_))
+            && chats_for(state, &question).await?.contains(chat)
+        {
+            elsewhere.push(question);
+        }
+    }
+    let mut elsewhere = super::deadline::pending_questions(state, elsewhere)
+        .await
+        .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
+    elsewhere.sort_by_key(|question| question.created_at);
+    in_words::answer_one(state, said, elsewhere).await
+}
+
+/// Say in the chat how its answer was taken.
+pub(crate) fn taken(answered: &Answered) -> String {
+    if matches!(
+        answered.question.subject,
+        QuestionSubject::KeepChange { .. }
+    ) {
+        return if answered.allowed {
+            "Kept.".to_owned()
+        } else {
+            "It goes back to how it was.".to_owned()
+        };
+    }
+    let what = if answered.allowed {
+        format!("Allowed, {}.", reaches(answered.scope))
+    } else {
+        "Not allowed. Nothing was done.".to_owned()
+    };
+    format!("{what}\n\n{}", answered.question.prompt)
+}
+
+#[cfg(test)]
+mod tests;

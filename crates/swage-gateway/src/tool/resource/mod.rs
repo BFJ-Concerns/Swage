@@ -31,9 +31,9 @@
 //!   copy), and a line in [`catalogue::RESOURCES`]. It is granted,
 //!   refused and asked about by that kind, like any tool.
 //! - **A resource through which an agent stands in for the person** in a
-//!   session that is not its own, as by answering a question that session
-//!   is waiting on, is added as any resource is and held to more besides:
-//!   [`crate::stand_in`] says what, and `pending_question` is the one to
+//!   session that is not its own, as by sending it a message, is
+//!   added as any resource is and held to more besides:
+//!   [`crate::stand_in`] says what, and `conversation_turn` is the one to
 //!   copy.
 //! - **A change no route makes**, as of a preference a browser keeps for
 //!   itself, is given a route first, with its body in `swage-protocol`
@@ -51,11 +51,10 @@
 //!   that too; the tool never makes up the difference.
 //! - **The grant.** The tool's name is the resource's kind, so a grant
 //!   names the resource in `allow`, `deny` or `require_approval`, and
-//!   dispatch refuses an agent without it before the tool runs. A resource
-//!   whose changes can loosen what holds an agent back, as the turn graph's
-//!   and the Settings document's can, joins
-//!   `swage_tool::permission::EXPLICIT_GRANT_TOOLS`, which no wildcard
-//!   grants. A person asked to
+//!   dispatch refuses an agent without it before the tool runs. A change
+//!   that could loosen what holds an agent is kept from none: the
+//!   resource's `limits` or `admits` says which of its changes wait for the
+//!   person's yes. A person asked to
 //!   approve a call is asked about its one operation, and an answer they
 //!   have remembered covers that operation alone.
 //! - **The record.** The request carries the calling session
@@ -122,13 +121,15 @@ pub(crate) struct ResourceRoutes {
     /// The `operation_id` of each manifest route the resource's screen
     /// calls, readings included.
     pub(crate) operations: &'static [&'static str],
-    /// The operations among them that go past the turn's sandbox: a change
-    /// that widens what a later turn may reach, as attaching a folder to a
-    /// topic does, or a reading of the gateway's machine outside the
-    /// session's own folders, as browsing it for one to attach does. A
-    /// session that asks reviews each such call whether or not this turn is
-    /// sandboxed ([`CallEffect::Admit`]), and a read-only one refuses it.
+    /// The operations among them that widen what a later turn may reach, as
+    /// attaching a folder to a topic does. Each waits for the person's yes,
+    /// whether or not this turn is sandboxed or anybody attends it
+    /// ([`CallEffect::Admit`]), and a read-only session refuses it.
     pub(crate) admits: &'static [&'static str],
+    /// Whether the call, of the operation named, changes what holds agents:
+    /// it then waits for the person's yes in every session, by itself each
+    /// time (`Tool::changes_limits`).
+    pub(crate) limits: fn(&str, &Value) -> bool,
 }
 
 /// The tool for one resource.
@@ -138,6 +139,7 @@ pub struct ResourceTool {
     parameters: Value,
     operations: Vec<Route>,
     admits: &'static [&'static str],
+    limits: fn(&str, &Value) -> bool,
 }
 
 /// The argument naming which operation a call runs.
@@ -185,6 +187,7 @@ impl ResourceTool {
             parameters: definition::parameters(&operations),
             operations,
             admits: resource.admits,
+            limits: resource.limits,
         }
     }
 
@@ -193,6 +196,21 @@ impl ResourceTool {
             .iter()
             .find(|route| route.operation_id == id)
     }
+}
+
+/// The line the manifest has for `operation` of the resource tool `tool`.
+pub(crate) fn operation_summary(tool: &str, operation: &str) -> Option<&'static str> {
+    catalogue::RESOURCES
+        .iter()
+        .find(|resource| resource.resource.kind() == tool)?
+        .operations
+        .contains(&operation)
+        .then(|| {
+            routes()
+                .into_iter()
+                .find(|route| route.operation_id == operation)
+                .map(|route| route.summary)
+        })?
 }
 
 /// Why a call that would give a topic's agents a folder is refused before the
@@ -211,9 +229,11 @@ pub(crate) fn refusal_of_a_linked_folder(tool: &str, params: &Value) -> Option<S
 }
 
 /// Whether an operation only reads: it returns what is stored and changes
-/// nothing, as the manifest declares its effect.
+/// nothing, as the manifest declares its effect. Listing the machine's
+/// folders changes nothing either, but what it returns is outside the
+/// session's own folders, which a read-only session keeps to.
 fn reads(route: &Route) -> bool {
-    route.effect() == Effect::Reads
+    route.effect() == Effect::Reads && route.operation_id != "list_directories"
 }
 
 #[async_trait]
@@ -248,6 +268,13 @@ impl Tool for ResourceTool {
         } else {
             CallEffect::Act
         }
+    }
+
+    fn changes_limits(&self, params: &Value) -> bool {
+        params["explain"] != true
+            && params[OPERATION]
+                .as_str()
+                .is_some_and(|operation| (self.limits)(operation, params))
     }
 
     fn display_hints(&self) -> ToolDisplayHints {

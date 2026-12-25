@@ -22,7 +22,7 @@ use swage_tool::{
     session_policy::CallEffect,
 };
 
-use crate::config_change::ConfigChangeCaller;
+use crate::config_change::{AgentCaller, ConfigChangeCaller};
 use crate::error::ApiError;
 use crate::settings::{
     ModelCapabilitiesConfig, ModelSettings, ProviderOverview, SettingsEdit, SettingsEntity,
@@ -358,6 +358,7 @@ impl super::Tool for ModelProviderTool {
                     ));
                 }
                 let caller = ConfigChangeCaller::from_tool(NAME, context)?;
+                let ways_in_before = crate::question::keep_change::ways_in(state);
                 let settings = change_settings(
                     state,
                     caller,
@@ -512,6 +513,13 @@ impl super::Tool for ModelProviderTool {
                         ApiError::internal(format!("model '{model}' is missing after its update")),
                     )
                 })?;
+                crate::question::keep_change::ask_after_settings(
+                    state,
+                    &AgentCaller::from_tool(NAME, context)?.into(),
+                    &ways_in_before,
+                )
+                .await
+                .map_err(|error| super::configuration_call_error(NAME, error.into()))?;
                 // This save has just rebuilt the adapter. Report that
                 // generation, even if another request has since changed it.
                 let in_force = InForce::of(&settings, entry, None)

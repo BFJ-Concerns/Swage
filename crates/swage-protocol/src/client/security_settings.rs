@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use super::access::AccessGateMode;
 use super::permission::PermissionPreset;
+use super::resource::WaitsForYes;
 use super::settings::{RequireApprovalEntry, SandboxNetwork};
 
 /// The scope a set of security settings belongs to.
@@ -50,6 +51,8 @@ pub enum SecurityCheck {
     /// The preset a new session starts under: workspace asks at the
     /// boundary and runs sandboxed.
     SessionPreset,
+    /// What waits for the person's yes before an agent has it.
+    WaitsForYes,
 }
 
 /// One check standing below the shipped default, and where it was relaxed.
@@ -78,6 +81,13 @@ pub struct EffectiveSecurityChecks {
     pub access_gate: AccessGateMode,
     /// The preset a new session in the scope starts under.
     pub permission_preset: PermissionPreset,
+    /// What waits for the person's yes before an agent has it, each by its
+    /// name, such as `administrator` or `login:Bank`; `private` is the
+    /// private places together. How freely agents run and this list itself
+    /// always wait, and are not listed.
+    #[schemars(with = "Vec<String>")]
+    #[ts(type = "Array<string>")]
+    pub waits_for_yes: Vec<WaitsForYes>,
     /// Whether `dangerously_skip_permissions` is set for the scope or the
     /// gateway: questions are skipped, while the grants still decide every
     /// call.
@@ -107,6 +117,10 @@ pub struct SecurityOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub permission_preset: Option<PermissionPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Vec<String>>")]
+    #[ts(optional = nullable, type = "Array<string> | null")]
+    pub waits_for_yes: Option<Vec<WaitsForYes>>,
 }
 
 /// A scope's security settings as the settings surface reads them.
@@ -164,6 +178,15 @@ pub struct SaveSecuritySettingsRequest {
     )]
     #[ts(optional = nullable)]
     pub permission_preset: Option<Option<PermissionPreset>>,
+    /// The whole list, in place of the one stored.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_override"
+    )]
+    #[schemars(with = "Option<Vec<String>>")]
+    #[ts(optional = nullable, type = "Array<string> | null")]
+    pub waits_for_yes: Option<Option<Vec<WaitsForYes>>>,
 }
 
 // Serde calls this only for a present field, preserving explicit null as

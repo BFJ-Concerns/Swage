@@ -2652,6 +2652,7 @@ mod settlement_tests {
                 context: None,
                 timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
                 timeout_policy: swage_core::ApprovalTimeoutPolicy::Interrupt,
+                place: None,
             })
             .await
             .unwrap();

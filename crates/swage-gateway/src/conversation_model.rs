@@ -32,6 +32,12 @@ pub(crate) async fn select(
     Ok(key)
 }
 
+/// The model the conversation's next turn runs on, by its catalogue key.
+pub(crate) async fn current(state: &AppState, session_id: Uuid) -> Result<String, GatewayError> {
+    let (session, config) = next_admission(state, session_id).await?;
+    Ok(session.selected_model_id.unwrap_or(config.models.default))
+}
+
 /// Make the model a waiting message was sent for, an offered key, the
 /// conversation's own, as the message would were it to run at once.
 pub(crate) async fn take_from_message(
@@ -190,7 +196,6 @@ mod tests {
             tool: "conversation",
             session_id: agent_session,
             agent_id: "gateway".into(),
-            policy: None,
             turn_id: None,
         }
         .into();

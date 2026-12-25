@@ -13,4 +13,8 @@ export type SaveSecuritySettingsRequest = { sandbox_enabled?: boolean | null | n
 /**
  * Install scope only; a topic's request carrying it is refused.
  */
-access_gate?: AccessGateMode | null | null, permission_preset?: PermissionPreset | null | null, };
+access_gate?: AccessGateMode | null | null, permission_preset?: PermissionPreset | null | null,
+/**
+ * The whole list, in place of the one stored.
+ */
+waits_for_yes?: Array<string> | null, };

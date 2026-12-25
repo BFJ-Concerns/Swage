@@ -562,6 +562,30 @@ impl ScheduleStore for SqliteStorage {
         .await
     }
 
+    async fn schedule_at_work(&self, session_id: Uuid) -> Result<Option<Uuid>, StorageError> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT schedule_id FROM schedule_runs
+                 WHERE session_id = ?1 AND state = 'running'
+                 ORDER BY created_at DESC LIMIT 1",
+                params![session_id.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|id| {
+                Uuid::parse_str(&id).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .transpose()
+        })
+        .await
+    }
+
     async fn list_schedule_runs(
         &self,
         schedule_id: Uuid,

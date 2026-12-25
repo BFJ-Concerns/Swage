@@ -1749,6 +1749,12 @@ pub trait ApprovalStore: Send + Sync {
         session_id: Uuid,
     ) -> Result<Vec<ApprovalRequest>, StorageError>;
 
+    /// Every question the session was asked, settled or not, the latest first.
+    async fn list_session_approvals(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<ApprovalRequest>, StorageError>;
+
     /// List all pending approval requests across all agents.
     ///
     /// Used during startup recovery and by the gateway to re-emit pending
@@ -1769,6 +1775,38 @@ pub trait ApprovalStore: Send + Sync {
         state: ApprovalState,
         reason: Option<&str>,
     ) -> Result<bool, StorageError>;
+
+    /// Leave a pending question that a turn asked to the session: the turn no
+    /// longer waits on it, and an answer allows the work once it is taken up
+    /// again. Returns the question as it now stands, or `None` where it is
+    /// settled already or was no turn's.
+    async fn leave_question_waiting(
+        &self,
+        id: Uuid,
+        session_id: Uuid,
+    ) -> Result<Option<ApprovalRequest>, StorageError>;
+
+    /// Allow a question that was refused, or that ended with no answer. What
+    /// asked has gone on without it, so the answer is `session_id`'s to use
+    /// once ([`Self::use_answer`]), with each of `remember` kept beyond that. Returns
+    /// `false` where the question is not one of those.
+    async fn allow_after_all(
+        &self,
+        id: Uuid,
+        session_id: Uuid,
+        remember: Vec<RememberedAnswer>,
+    ) -> Result<bool, StorageError>;
+
+    /// Take up the oldest yes the person gave to `asked` in one of
+    /// `sessions` while nothing was waiting on it, so that it allows this one
+    /// time and no other. `call` is the call that asks, by tool and
+    /// arguments ([`ApprovalRequest::allows_once`]).
+    async fn use_answer(
+        &self,
+        sessions: Vec<Uuid>,
+        asked: swage_protocol::client::question::QuestionSubject,
+        call: Option<(String, serde_json::Value)>,
+    ) -> Result<Option<ApprovalRequest>, StorageError>;
 
     /// Record each question `turn_id` asked that is still pending as expired
     /// for `reason`. A question already answered or expired keeps its
@@ -1798,8 +1836,8 @@ pub trait ApprovalStore: Send + Sync {
     ) -> Result<StoredRememberedAnswer, StorageError>;
 
     /// Every answer remembered for a question asked at `place`: those
-    /// remembered for its session, for its topic, and for every session,
-    /// whatever work each leaves out. The store cannot tell whose work a
+    /// remembered for its session, its topic, its schedule, its task and its
+    /// agent, and for every session, whatever work each leaves out. The store cannot tell whose work a
     /// question is, so a caller asks each answer whether it applies to the
     /// asking work and covers the question (`RememberedAnswer::covers`).
     async fn remembered_answers(
@@ -1920,6 +1958,9 @@ pub trait ScheduleStore: Send + Sync {
     async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError>;
 
     async fn get_schedule_run(&self, id: Uuid) -> Result<Option<ScheduleRun>, StorageError>;
+
+    /// The schedule whose run has the session's turn now, where one does.
+    async fn schedule_at_work(&self, session_id: Uuid) -> Result<Option<Uuid>, StorageError>;
 
     async fn list_schedule_runs(&self, schedule_id: Uuid)
     -> Result<Vec<ScheduleRun>, StorageError>;
@@ -4093,6 +4134,29 @@ mod tests {
 
     #[async_trait]
     impl ApprovalStore for StubStorage {
+        async fn leave_question_waiting(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> Result<Option<ApprovalRequest>, StorageError> {
+            unimplemented!()
+        }
+        async fn allow_after_all(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: Vec<RememberedAnswer>,
+        ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn use_answer(
+            &self,
+            _: Vec<Uuid>,
+            _: swage_protocol::client::question::QuestionSubject,
+            _: Option<(String, serde_json::Value)>,
+        ) -> Result<Option<ApprovalRequest>, StorageError> {
+            unimplemented!()
+        }
         async fn decide_session_question(
             &self,
             _session_id: Uuid,
@@ -4127,6 +4191,12 @@ mod tests {
             unimplemented!()
         }
         async fn list_pending_by_session(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<ApprovalRequest>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_session_approvals(
             &self,
             _: Uuid,
         ) -> Result<Vec<ApprovalRequest>, StorageError> {
@@ -4218,6 +4288,9 @@ mod tests {
             unimplemented!()
         }
         async fn get_schedule_run(&self, _: Uuid) -> Result<Option<ScheduleRun>, StorageError> {
+            unimplemented!()
+        }
+        async fn schedule_at_work(&self, _: Uuid) -> Result<Option<Uuid>, StorageError> {
             unimplemented!()
         }
         async fn list_schedule_runs(&self, _: Uuid) -> Result<Vec<ScheduleRun>, StorageError> {
@@ -4795,6 +4868,7 @@ mod tests {
             std::mem::drop(t.list_pending_by_agent("agent-1"));
             std::mem::drop(t.list_all_pending());
             std::mem::drop(t.list_approvals());
+            std::mem::drop(t.list_session_approvals(Uuid::nil()));
             std::mem::drop(t.cleanup_orphaned_approvals());
         }
         let stub = StubStorage;

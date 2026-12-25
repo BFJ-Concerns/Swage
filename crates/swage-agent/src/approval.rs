@@ -93,6 +93,9 @@ pub(crate) enum ApprovalGateOutcome {
     /// Human rejected — deliver this
     /// feedback string as the tool result.
     Rejected { feedback: String },
+    /// The turn goes on without the answer. The question is the session's
+    /// now, and whoever answers it later starts the work again.
+    Waiting { feedback: String },
     /// Approval expired before execution and the policy interrupts the turn.
     TimedOut,
     /// The gate was interrupted without a timeout decision.
@@ -109,6 +112,15 @@ pub const TURN_STOPPED_REASON: &str = "its turn was stopped before it was answer
 /// used, not anything the person said, so it never reaches the model.
 pub(crate) fn user_denied_feedback() -> String {
     String::from("The user denied this tool call. It did not run, and no approval is pending.")
+}
+
+/// Tool result for a call whose question the turn no longer waits on.
+pub(crate) fn still_waiting_feedback() -> String {
+    String::from(
+        "This has not run. The user has been asked to allow it and has not answered yet. \
+         The question stays open and holds up nothing else: carry on with what does not need \
+         it. You will be told when they answer.",
+    )
 }
 
 /// A dispatch's payload and approval feedback travel separately so only the
@@ -138,7 +150,7 @@ impl From<(String, bool, String)> for ToolDispatchResult {
                 swage_protocol::client::conversation::ToolExecution::succeeded()
             } else if matches!(
                 status.as_str(),
-                "blocked" | "rejected" | "expired" | "refused"
+                "blocked" | "rejected" | "expired" | "waiting" | "refused"
             ) {
                 swage_protocol::client::conversation::ToolExecution::refused()
             } else {
@@ -171,6 +183,9 @@ pub(crate) fn with_user_approval_note(
     let how = match scope {
         AnswerScope::Once => "once",
         AnswerScope::Session => "for this session",
+        AnswerScope::Schedule => "for this schedule",
+        AnswerScope::Task => "for this task",
+        AnswerScope::Agent => "for this agent",
         AnswerScope::Topic | AnswerScope::Everywhere => "permanently",
     };
     if result.status == "rejected" {

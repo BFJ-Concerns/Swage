@@ -50,7 +50,7 @@ use crate::{state::AppState, subscription::SubscriptionState, websocket::ServerE
 
 pub(crate) use delegation::{ChildTurnEnds, admit_delegation};
 
-mod access;
+pub(crate) mod access;
 mod configuration;
 mod context;
 mod context_selection;
@@ -1625,7 +1625,13 @@ async fn coordinate_turn(
         agent_config.max_output_retries = max_retries;
     }
     agent_config.approval_prompts_enabled = attendance == TurnAttendance::Attended;
-    agent_config.session_has_topic = !topic.is_general;
+    agent_config.question_place = record_failed_turn_on_error(
+        state,
+        session_id,
+        prepared_turn_id,
+        crate::question::session_question_place(state, &session, &topic).await,
+    )
+    .await?;
     agent_config.remembered_answers = remembered_answers.subjects();
     if worker_placement_metadata_present(session.metadata.as_ref()) {
         // A placed worker's directory is its whole filesystem authority, so

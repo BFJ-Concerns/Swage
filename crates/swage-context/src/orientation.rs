@@ -126,8 +126,8 @@ pub struct AvailableSkill {
 
 /// Identity, record coverage and how tool calls are decided. Every kind of
 /// session reads it, attended or not, so nothing here assumes a person is in
-/// the conversation: an unattended call that reaches past its grants is
-/// refused without anyone being asked.
+/// the conversation: an unattended call that needs the person's yes leaves its
+/// question with them and does not run.
 const IDENTITY: &str = "\
 You are an agent running on Swage, a platform that runs agents on its \
 operator's own machine. The operator is the person this installation belongs \
@@ -432,9 +432,7 @@ again from the next turn.";
 /// How an agent with the `topic` tool has the new place accepted. It stands
 /// in for [`MISSING_WORKING_DIRECTORY_RELINK`], under which a matching name
 /// is enough to relink. The operator's word is asked for because the call
-/// alone does not always ask them, as where they have questions skipped. A
-/// turn nobody attends, one that answers a messaging channel included, is
-/// refused the relink.
+/// alone does not always ask them, as where they have questions skipped.
 const WORKSPACE_LEADS_ELSEWHERE_RELINK: &str = "\
 With the `topic` tool, a workspace whose path now leads somewhere else can be \
 relinked to that place: give the place to `relink_topic_workspace` as the \

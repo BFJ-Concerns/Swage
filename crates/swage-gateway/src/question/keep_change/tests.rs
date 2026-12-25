@@ -1,0 +1,132 @@
+use axum::extract::State;
+use swage_protocol::client::settings::SettingsChangeRequest;
+use swage_storage::SessionStore;
+
+use super::*;
+use crate::error::{Json, Path};
+use crate::question::fixture::{Fixture, started};
+
+async fn choose(gateway: &Fixture, caller: RouteCaller, model: &str) {
+    let _ = crate::handlers::conversations::set_conversation_model(
+        State(gateway.state.clone()),
+        caller,
+        Path(gateway.session_id),
+        Json(serde_json::from_value(json!({ "model": model })).unwrap()),
+    )
+    .await
+    .unwrap();
+}
+
+async fn change_settings(gateway: &Fixture, caller: RouteCaller, change: Value) {
+    let _ = crate::handlers::settings::change_settings(
+        State(gateway.state.clone()),
+        caller,
+        Json(serde_json::from_value::<SettingsChangeRequest>(json!({ "change": change })).unwrap()),
+    )
+    .await
+    .unwrap();
+}
+
+async fn model_of(gateway: &Fixture) -> Option<String> {
+    gateway
+        .storage
+        .get_session(gateway.session_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .selected_model_id
+}
+
+async fn runs_out(gateway: &Fixture) {
+    let [question] = gateway.waiting().await.try_into().unwrap();
+    gateway
+        .state
+        .storage
+        .decide_session_question(
+            gateway.session_id,
+            question.id,
+            SessionQuestionDecision::Reject { reason: None },
+        )
+        .await
+        .unwrap();
+    crate::question::deadline::announce_expiry(&gateway.state, gateway.session_id, &question).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_an_agent_chose_stays_only_when_the_person_says_so() {
+    let gateway = started().await;
+    choose(&gateway, gateway.agent("conversation"), "local:second").await;
+    assert_eq!(model_of(&gateway).await.as_deref(), Some("local:second"));
+    let [question] = gateway.waiting().await.try_into().unwrap();
+    assert!(
+        question.prompt.contains("local:second"),
+        "{}",
+        question.prompt
+    );
+    assert!(
+        question.prompt.contains("local:first"),
+        "{}",
+        question.prompt
+    );
+    assert!(question.timeout_at.is_some());
+
+    // Said about the change and about nothing else.
+    gateway.say("Keep it").await;
+    assert_eq!(model_of(&gateway).await.as_deref(), Some("local:second"));
+    assert!(gateway.waiting().await.is_empty());
+    assert!(gateway.told().await.is_empty());
+
+    choose(&gateway, gateway.agent("conversation"), "local:third").await;
+    gateway.say("no").await;
+    assert_eq!(model_of(&gateway).await.as_deref(), Some("local:second"));
+    let told = gateway.told().await;
+    assert!(told.last().unwrap().contains("local:second"), "{told:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_nobody_answers_for_goes_back_past_every_change_since() {
+    let gateway = started().await;
+    choose(&gateway, gateway.agent("conversation"), "local:second").await;
+    choose(&gateway, gateway.agent("conversation"), "local:third").await;
+    runs_out(&gateway).await;
+    assert_eq!(model_of(&gateway).await.as_deref(), Some("local:first"));
+
+    // What the person chose themselves meanwhile stands.
+    choose(&gateway, gateway.agent("conversation"), "local:second").await;
+    choose(&gateway, RouteCaller::PERSON, "local:third").await;
+    runs_out(&gateway).await;
+    assert_eq!(model_of(&gateway).await.as_deref(), Some("local:third"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_voice_and_a_default_model_go_back_with_every_other_setting_left() {
+    let gateway = started().await;
+    let change = json!({
+        "voice": {"speech_model": "new-voice"},
+        "default_model": "local:second",
+        "sessions": {"archive_after_days": 12},
+    });
+    change_settings(&gateway, gateway.agent("settings"), change).await;
+    let now = gateway.state.active_config();
+    assert_eq!(now.models.default, "local:second");
+    runs_out(&gateway).await;
+    let now = gateway.state.active_config();
+    assert_eq!(now.models.default, "local:first");
+    assert_eq!(now.runtime.voice.speech_model, None);
+    assert_eq!(now.runtime.sessions.archive_after_days, 12);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_asked_of_the_persons_own_change_or_of_another_setting() {
+    let gateway = started().await;
+    choose(&gateway, RouteCaller::PERSON, "local:second").await;
+    change_settings(
+        &gateway,
+        RouteCaller::PERSON,
+        json!({"default_model": "local:second"}),
+    )
+    .await;
+    let other = json!({"sessions": {"archive_after_days": 12}});
+    change_settings(&gateway, gateway.agent("settings"), other).await;
+    assert!(gateway.waiting().await.is_empty());
+}

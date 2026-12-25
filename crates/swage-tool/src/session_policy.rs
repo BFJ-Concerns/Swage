@@ -42,6 +42,12 @@ pub enum CallEffect {
     Admit,
 }
 
+/// Whether a call waits for the person's yes whoever attends: one that opens
+/// something to later turns, or that changes what holds an agent.
+pub fn needs_yes(tool: &dyn Tool, args: &Value) -> bool {
+    tool.effect(args) == CallEffect::Admit || tool.changes_limits(args)
+}
+
 /// Inputs resolved for a session. The person's confirmation of a switch to
 /// unrestricted precedes storing the selection. A requested sandbox that
 /// fails to start still goes through the sandbox failure decision.
@@ -109,7 +115,13 @@ impl SessionPolicy {
                 reason: PermissionDeniedReason::ReadOnlySession,
             });
         }
-        if !self.reviews_calls() || attendance == TurnAttendance::Unattended {
+        // What holds agents is changed on the person's yes in every session,
+        // the unrestricted one too: that one is held by nothing, and says
+        // nothing about what holds the others.
+        let limits = tool.changes_limits(args) && !self.skip_questions;
+        if !(limits || self.reviews_calls())
+            || (attendance == TurnAttendance::Unattended && !needs_yes(tool, args))
+        {
             return Ok(Allowed);
         }
         // A call the session meant to sandbox that runs outside the sandbox
@@ -117,7 +129,7 @@ impl SessionPolicy {
         // configuration switched off is a relaxation of that check alone,
         // so it adds no review. A call admitting code the sandbox cannot
         // confine is reviewed whatever the sandbox.
-        let unconfined = effect == CallEffect::Admit
+        let unconfined = needs_yes(tool, args)
             || (effect != CallEffect::Observe && self.sandbox_enabled && !sandboxed);
         let review = if unconfined && review == Allowed {
             RequiresApproval {
@@ -195,11 +207,14 @@ impl SessionPolicy {
                 Reach::Refuse("Outside this read-only session's allowed locations and sites".into())
             }
             (PermissionPreset::Unrestricted, _) => Reach::AllowAndRecord(target, subject),
-            (_, TurnAttendance::Unattended) if !self.allow_unanswered_unattended => {
-                Reach::Refuse("No allowance covers this unattended request".into())
+            (_, TurnAttendance::Unattended) if self.allow_unanswered_unattended => {
+                Reach::AllowAndRecord(target, subject)
             }
-            (_, TurnAttendance::Attended) if !self.skip_questions => Reach::Ask(subject),
-            _ => Reach::AllowAndRecord(target, subject),
+            (_, TurnAttendance::Attended) if self.skip_questions => {
+                Reach::AllowAndRecord(target, subject)
+            }
+            // Where nobody attends, the question is left with the person.
+            _ => Reach::Ask(subject),
         }
     }
 }
@@ -371,18 +386,29 @@ mod tests {
             PermissionCheckResult::Allowed,
             "a session that skips questions admits without asking"
         );
-        let unattended = policy(PermissionPreset::Workspace, false).check_call(
-            &all,
-            &INSTALL,
-            &Value::Null,
-            TurnAttendance::Unattended,
-            true,
-            |_| false,
+        let unattended = |policy: SessionPolicy, tool| {
+            policy
+                .check_call(
+                    &all,
+                    tool,
+                    &Value::Null,
+                    TurnAttendance::Unattended,
+                    true,
+                    |_| false,
+                )
+                .unwrap()
+        };
+        assert!(
+            matches!(
+                unattended(policy(PermissionPreset::Workspace, false), &INSTALL),
+                PermissionCheckResult::RequiresApproval { .. }
+            ),
+            "what waits for a yes waits for it with nobody there"
         );
         assert_eq!(
-            unattended.unwrap(),
+            unattended(policy(PermissionPreset::Workspace, false), &SHELL),
             PermissionCheckResult::Allowed,
-            "an unattended turn admits without asking"
+            "nothing else is asked about in an unattended turn"
         );
     }
 
@@ -441,7 +467,7 @@ mod tests {
         ));
         assert!(matches!(
             policy(PermissionPreset::Workspace, false).unanswered((), site(), unattended),
-            Reach::Refuse(_)
+            Reach::Ask(_)
         ));
         assert!(matches!(
             policy(PermissionPreset::ReadOnly, true).unanswered((), site(), attended),

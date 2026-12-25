@@ -263,6 +263,7 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
             context: None,
             timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+            place: None,
         })
         .await
         .expect("create approval");

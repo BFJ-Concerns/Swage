@@ -3,4 +3,4 @@
 /**
  * How far an allowing answer reaches, narrowest first.
  */
-export type AnswerScope = "once" | "session" | "topic" | "everywhere";
+export type AnswerScope = "once" | "session" | "topic" | "schedule" | "task" | "agent" | "everywhere";

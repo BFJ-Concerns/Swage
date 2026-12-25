@@ -3852,6 +3852,7 @@ mod tests {
         let place = QuestionPlace {
             session_id: Uuid::from_u128(1),
             topic_id: None,
+            ..Default::default()
         };
         let allowed = |path: &Path, access| RememberedAnswer {
             subject: QuestionSubject::Location {
@@ -3863,7 +3864,7 @@ mod tests {
             },
             leaves_out: Vec::new(),
         };
-        let answers = crate::question::SessionAnswers::applying(
+        let answers = crate::question::SessionAnswers::applying_now(
             [
                 allowed(&reference, LocationAccess::Read),
                 allowed(&data_root, LocationAccess::Read),
@@ -3952,6 +3953,7 @@ mod tests {
         let place = QuestionPlace {
             session_id: Uuid::from_u128(1),
             topic_id: None,
+            ..Default::default()
         };
         let allowed = |path: &Path, access| RememberedAnswer {
             subject: QuestionSubject::Location {
@@ -3963,7 +3965,7 @@ mod tests {
             },
             leaves_out: Vec::new(),
         };
-        let answers = crate::question::SessionAnswers::applying(
+        let answers = crate::question::SessionAnswers::applying_now(
             [
                 allowed(&read_only.join("private"), LocationAccess::Write),
                 allowed(&writable.join("notes"), LocationAccess::Read),
@@ -4272,8 +4274,9 @@ mod tests {
         let place = QuestionPlace {
             session_id: Uuid::from_u128(1),
             topic_id: None,
+            ..Default::default()
         };
-        let answers = crate::question::SessionAnswers::applying(
+        let answers = crate::question::SessionAnswers::applying_now(
             [RememberedAnswer {
                 subject: QuestionSubject::Location {
                     path: packages.to_string_lossy().into_owned(),

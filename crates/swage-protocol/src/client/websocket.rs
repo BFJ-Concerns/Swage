@@ -622,6 +622,21 @@ pub enum ServerEvent {
         code: String,
         message: String,
     },
+    /// A message this client sent was the person's answer to a question that
+    /// was open in the conversation, and was taken as that. It is not
+    /// recorded as a message: the question keeps the answer, and the view
+    /// takes the sent text away.
+    MessageAnswered {
+        /// The client id the message was sent with, when it carried one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_id: Option<Uuid>,
+        /// The question it answered.
+        approval_id: Uuid,
+        /// Whether the answer allows what was asked.
+        allowed: bool,
+        /// How far a yes reaches.
+        scope: super::question::AnswerScope,
+    },
     /// The identified turn ended on this error. Its recorded requests name
     /// the same turn, including requests announced after a view reconnects.
     TurnFailed {

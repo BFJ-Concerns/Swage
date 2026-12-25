@@ -358,7 +358,9 @@ async fn invoke_control(
             .map_err(|error| ReplyControlError::Refused(error.message))?,
         &message,
         &target.declaration.label,
-        crate::question::session_question_place(session.id, &scope.topic),
+        crate::question::session_question_place(state, &session, &scope.topic)
+            .await
+            .map_err(|error| ReplyControlError::Internal(error.to_string()))?,
         scope.config.runtime.hitl.clone(),
     ));
     let invocation_id = action.reference.invocation_id;
@@ -1458,7 +1460,6 @@ mod tests {
                 scope,
                 reason: None,
             },
-            &[],
         )
         .await
         .expect("the answer is taken");

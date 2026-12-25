@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use swage_core::{GatewayError, ToolError};
 use swage_protocol::client::delivery::DeliveryRoutingRequest;
+use swage_protocol::client::resource::{Resource, UnreadableName};
 use swage_protocol::client::schedule as wire;
 use swage_storage::{ScheduleCreator, Storage, TopicStore};
 use swage_tool::context::ToolContext;
@@ -317,6 +318,17 @@ impl Tool for ScheduleTool {
                     "description": "For session=continuation: the UUID of the existing session \
                                     every run continues."
                 },
+                "runs_need": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "For create and update: what the runs will use that waits \
+                                    for the person's yes, each by its name, such as \
+                                    `administrator`, `login:Bank`, `folder:/srv/notes` or \
+                                    `tool:shell`. The person is asked once, now, for every run; \
+                                    the result's `asked_for` names what they were asked about, \
+                                    and the schedule's `allowed` what they have said yes to. A \
+                                    run that needs something not named here asks for it then."
+                },
                 "gate_model": {
                     "type": "string",
                     "description": "Optional. A cheap model (a catalogue id or alias) that checks \
@@ -415,7 +427,10 @@ impl Tool for ScheduleTool {
                     .await
             }
             "list" => self.list(state).await,
-            "update" => self.update(state, &params, session_id).await,
+            "update" => {
+                self.update(state, &params, ctx.agent_id(), session_id)
+                    .await
+            }
             "pause" => self.pause(state, &params, session_id).await,
             "resume" => self.resume(state, &params, session_id).await,
             "remove" => self.remove(state, &params, session_id).await,
@@ -454,6 +469,7 @@ impl ScheduleTool {
         .await?;
         let gate = build_gate(params)?;
         let routing = build_routing(params)?;
+        let needs = runs_need(params)?;
 
         let request = wire::CreateScheduleRequest {
             message,
@@ -474,7 +490,7 @@ impl ScheduleTool {
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
-        Ok(json!({ "schedule": schedule }))
+        asked_about(state, params, agent_id, session_id, schedule, &needs).await
     }
 
     async fn list(&self, state: &AppState) -> Result<Value, ToolError> {
@@ -488,6 +504,7 @@ impl ScheduleTool {
         &self,
         state: &AppState,
         params: &Value,
+        agent_id: &str,
         session_id: Uuid,
     ) -> Result<Value, ToolError> {
         let schedule_id = parse_uuid(
@@ -508,13 +525,14 @@ impl ScheduleTool {
             .map(str::to_owned);
         let gate = build_gate_update(params)?;
         let routing = build_routing(params)?;
+        let needs = runs_need(params)?;
 
-        let agent_id = params
+        let changed_agent = params
             .get("agent_id")
             .map(|_| required_str(SCHEDULE_TOOL, params, "agent_id").map(str::to_owned))
             .transpose()?;
         let request = wire::UpdateScheduleRequest {
-            agent_id,
+            agent_id: changed_agent,
             message,
             spec,
             routing,
@@ -529,7 +547,7 @@ impl ScheduleTool {
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
-        Ok(json!({ "schedule": schedule }))
+        asked_about(state, params, agent_id, session_id, schedule, &needs).await
     }
 
     async fn remove(
@@ -654,6 +672,64 @@ fn schedule_id(params: &Value) -> Result<Uuid, ToolError> {
         "schedule_id",
         required_str(SCHEDULE_TOOL, params, "schedule_id")?,
     )
+}
+
+/// What the call says the schedule's runs will use.
+fn runs_need(params: &Value) -> Result<Vec<Resource>, ToolError> {
+    let Some(names) = params.get("runs_need") else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_value::<Vec<String>>(names.clone())
+        .map_err(|_| invalid(SCHEDULE_TOOL, "'runs_need' is a list of names"))?
+        .iter()
+        .map(|name| {
+            name.parse()
+                .map_err(|error: UnreadableName| invalid(SCHEDULE_TOOL, error.to_string()))
+        })
+        .collect()
+}
+
+/// The result of a call that made or changed `schedule`, once the person has
+/// been asked for what of `needs` waits for their yes.
+async fn asked_about(
+    state: &AppState,
+    params: &Value,
+    agent_id: &str,
+    session_id: Uuid,
+    schedule: wire::Schedule,
+    needs: &[Resource],
+) -> Result<Value, ToolError> {
+    let asked = async {
+        if needs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stored = state
+            .storage
+            .get_schedule(schedule.id)
+            .await?
+            .ok_or_else(|| GatewayError::ValidationError("the schedule is gone".into()))?;
+        crate::question::for_schedule::ask(
+            state,
+            session_id,
+            agent_id,
+            &stored,
+            needs,
+            (SCHEDULE_TOOL.to_owned(), params.clone()),
+        )
+        .await
+    }
+    .await
+    .map_err(|error| {
+        map_change_error(
+            SCHEDULE_TOOL,
+            crate::schedule::ScheduleChangeError::Applied(error),
+        )
+    })?;
+    let mut result = json!({ "schedule": schedule });
+    if !asked.is_empty() {
+        result["asked_for"] = asked.iter().map(ToString::to_string).collect();
+    }
+    Ok(result)
 }
 
 /// Assemble a schedule spec from the flat timing parameters, checking that the
@@ -1023,7 +1099,6 @@ mod tests {
             tool: SCHEDULE_TOOL,
             session_id,
             agent_id: "gateway".into(),
-            policy: None,
             turn_id: None,
         }
     }

@@ -35,6 +35,7 @@ pub(super) const REMEMBERED_ANSWER: ResourceRoutes = ResourceRoutes {
         "forget_remembered_answer",
     ],
     admits: &[],
+    limits: |_, _| false,
 };
 
 #[cfg(test)]

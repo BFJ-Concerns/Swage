@@ -365,6 +365,7 @@ async fn approval_scope_deadline_race(websocket: bool, scope: swage_agent::appro
             context: None,
             timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+            place: None,
         })
         .await
         .unwrap();
@@ -489,6 +490,7 @@ async fn waiting_question(
             context: None,
             timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+            place: None,
         })
         .await
         .unwrap();
@@ -834,6 +836,7 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
                 context: None,
                 timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
                 timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+                place: None,
             })
             .await
             .unwrap();
@@ -1131,8 +1134,8 @@ async fn a_hooks_question_names_the_secret_and_none_is_asked_out_of_scope() {
         "{subject:?}"
     );
     assert!(
-        prompt.starts_with("The hook wants this looked at")
-            && prompt.contains("“Library card”")
+        prompt.starts_with("Let the assistant enter the secret “Library card”")
+            && prompt.contains("\n\nThe hook wants this looked at")
             && prompt.contains("https://example.org/"),
         "{prompt}"
     );

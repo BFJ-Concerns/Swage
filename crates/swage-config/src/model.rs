@@ -1300,6 +1300,8 @@ fn timer_for_kind(hitl: &HitlConfig, kind: QuestionKind) -> Option<&QuestionTime
         QuestionKind::Site => hitl.site.as_ref(),
         QuestionKind::Unsandboxed => hitl.unsandboxed.as_ref(),
         QuestionKind::Unrestricted => hitl.unrestricted.as_ref(),
+        // How long a change waits to be kept is set by whoever made it.
+        QuestionKind::KeepChange => None,
     }
 }
 
@@ -1410,6 +1412,26 @@ pub struct ScopedToolLists {
     pub deny: bool,
 }
 
+/// What waits for the person's yes. A configuration that says nothing of it
+/// has the shipped list, never an empty one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WaitsForYesList(pub Vec<swage_protocol::client::resource::WaitsForYes>);
+
+impl Default for WaitsForYesList {
+    fn default() -> Self {
+        Self(swage_protocol::client::resource::WaitsForYes::shipped())
+    }
+}
+
+impl std::ops::Deref for WaitsForYesList {
+    type Target = [swage_protocol::client::resource::WaitsForYes];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Fully resolved configuration — the merged output of all hierarchy levels.
 ///
 /// This is what consumers receive after discovery, loading, validation, and
@@ -1476,6 +1498,11 @@ pub struct ResolvedConfig {
     /// configuration carries its session's preset here.
     #[serde(default)]
     pub permission_preset: swage_protocol::client::permission::PermissionPreset,
+    /// What waits for the person's yes in this scope, beside how freely
+    /// agents run and this list itself, which always wait. A topic's list
+    /// takes the place of the install's.
+    #[serde(default)]
+    pub waits_for_yes: WaitsForYesList,
     /// The service addresses an agent set. Never read from or written to a
     /// configuration file: the global load takes it from the record kept
     /// beside `config.toml` ([`crate::agent_set_endpoints`]), and a scope's

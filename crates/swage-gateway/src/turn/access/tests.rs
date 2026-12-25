@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::question::{RememberedAnswer, RememberedFor};
 use swage_storage::store::{SessionStore, TopicStore};
 use swage_tool::context::MockToolContext;
 use swage_tool::dispatch::ToolDispatcher;
@@ -394,6 +395,43 @@ async fn a_folder_the_handing_run_lacked_is_not_open_for_writing() {
             .standing(&turn.notes_name().parse().unwrap());
         assert_eq!(standing == Standing::Has, writes, "{standing:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_given_after_work_was_handed_on_reaches_it() {
+    let Some(turn) = turn(PermissionPreset::Workspace, None).await else {
+        return;
+    };
+    let session_id: Uuid = turn.ctx.session_id().parse().unwrap();
+    let access = TurnAccess {
+        state: turn.state.clone(),
+        config: sandboxed_turn_config(),
+        agent_config: AgentConfig::new("gateway").with_workspace(&turn.own, vec![turn.own.clone()]),
+        session_metadata: None,
+        topic_id: None,
+        active_workspace_attachment_id: None,
+        session_id: Some(session_id),
+        handed_on: Some(RunAccess::default().hand_on()),
+        taken: Default::default(),
+    };
+    let notes: Resource = turn.notes_name().parse().unwrap();
+    assert_ne!(access.now().await.standing(&notes), Standing::Has);
+    turn.state
+        .storage
+        .remember_answer(
+            RememberedAnswer {
+                subject: QuestionSubject::Location {
+                    path: turn.notes.display().to_string(),
+                    access: LocationAccess::Write,
+                },
+                remembered_for: RememberedFor::Everywhere,
+                leaves_out: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(access.now().await.standing(&notes), Standing::Has);
 }
 
 #[test]

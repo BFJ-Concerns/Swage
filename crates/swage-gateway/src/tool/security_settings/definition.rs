@@ -4,7 +4,8 @@ use swage_tool::normalisation::IgnoredArguments;
 pub(super) const DESCRIPTION: &str = "Read or change the security settings of the installation or a topic, and read the permission preset this session runs under. \
      Installation and topic settings determine whether \
      commands run in the sandbox, whether sandboxed commands reach the network, which \
-     granted tools wait for the person's approval, the preset new sessions start under, \
+     granted tools wait for the person's approval, what else an agent has only once the \
+     person says yes, the preset new sessions start under, \
      and, for the installation, what is asked of a client on another machine. Each scope \
      holds only the settings it was given: a topic that sets nothing follows the \
      installation, and the installation follows the shipped defaults. `read` returns, for \
@@ -22,11 +23,11 @@ pub(super) const DESCRIPTION: &str = "Read or change the security settings of th
      check to be relaxed, tightened or restored for a topic or for the whole installation. \
      A topic's checks are read here, one topic at a time; `topic` lists the topics with \
      their ids. With `scope: session`, `read` returns this session's `permission_preset`, and \
-     `save` is refused: the preset of a session already open, this one or any other, is the \
-     person's to change, and no tool changes it. When they ask for that, tell them to choose it \
-     from the Permissions menu in that conversation. Which tools an agent may call is not a check and is not \
+     `save` is refused: the preset of a session already open, this one or any other, is changed \
+     with `conversation`. Which tools an agent may call is not a check and is not \
      set here: grants are narrowed per agent with `agent_definition`.\n\n\
-     An installation or topic `save` is made as given, with no confirmation from the person. It applies to turns \
+     An installation or topic `save` is made once the person has said yes to it: the question \
+     is put to them as the call is made. It applies to turns \
      that start after it in every session of the scope, this one included, and stays until \
      it is saved again. It is recorded once in the audit trail against the calling session, \
      with the scope's settings before and after, and Settings shows the new state.";
@@ -39,6 +40,7 @@ pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
         "require_approval",
         "access_gate",
         "permission_preset",
+        "waits_for_yes",
     ],
 }];
 
@@ -98,6 +100,11 @@ pub(super) fn parameters() -> Value {
                 "type": ["string", "null"],
                 "enum": ["workspace", "read_only", "unrestricted", null],
                 "description": "For save: the preset a new session in the scope starts under. `workspace`, the shipped default, works inside the session's workspace without asking, sandboxed, and asks at its boundary; `read_only` reads without acting; `unrestricted` asks nothing and runs without the sandbox. Sessions already open keep the preset they have."
+            },
+            "waits_for_yes": {
+                "type": ["array", "null"],
+                "items": { "type": "string" },
+                "description": "For save: what an agent in the scope has only once the person says yes, each by its name: `administrator`, for administrator rights; `unconfined`, for running something outside the sandbox; `private`, for private keys, stored logins and Swage's own data together; or one thing, such as `login:Bank`, `folder:/srv/diary` or `site:example.org`. The list replaces the scope's stored one, so include every entry that should remain. How freely a session runs and this list itself always wait and are not listed. A tool goes in `require_approval`."
             }
         },
         "required": ["action", "scope"],
@@ -111,7 +118,8 @@ pub(super) fn parameters() -> Value {
                     { "required": ["sandbox_network"] },
                     { "required": ["require_approval"] },
                     { "required": ["access_gate"] },
-                    { "required": ["permission_preset"] }
+                    { "required": ["permission_preset"] },
+                    { "required": ["waits_for_yes"] }
                 ]
             }
         ]

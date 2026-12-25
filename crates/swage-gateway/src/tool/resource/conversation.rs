@@ -23,8 +23,9 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         one or taken out of it. Starting a \
         conversation here makes an empty one, on the agent, model and effort given or the \
         topic's defaults. Sending a message to one, and running a plugin's control on a \
-        reply, are `conversation_turn`'s. Its permission preset is the \
-        person's to change, from the Permissions menu in the conversation.\n\n\
+        reply, are `conversation_turn`'s. Its permission preset is \
+        how freely its agent works; `switch_permission_preset` changes it once the person has \
+        said yes to the question that puts to them.\n\n\
         A branch copies its thread's messages up to the message it is taken from, or up to \
         the one before it where `before` is true, and continues separately from there; the \
         thread it came from is unchanged. Setting a branch aside keeps its messages and stops \
@@ -73,11 +74,14 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         "set_conversation_model",
         "get_conversation_effort",
         "set_conversation_effort",
+        "get_permission_preset",
+        "switch_permission_preset",
         "list_session_materials",
         "create_material",
         "archive_material",
     ],
     admits: &[],
+    limits: |operation, _| operation == "switch_permission_preset",
 };
 
 #[cfg(test)]

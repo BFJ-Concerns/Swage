@@ -111,6 +111,7 @@ pub(super) async fn request_sandbox_degradation_approval(
                 context: Some(context.clone()),
                 timeout_at,
                 timeout_policy: timeout_policy.clone(),
+                place: None,
             },
         )
         .await?;

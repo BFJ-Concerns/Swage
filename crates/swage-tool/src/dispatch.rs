@@ -109,6 +109,43 @@ pub trait ToolExecutionStrategy: Send + Sync {
         tool.approval_note(params, ctx).await
     }
 
+    /// Take up a yes the person gave to `subject`, raised by `call` (a tool's
+    /// name and its arguments), while nothing was waiting on it. Each such
+    /// yes is taken up once.
+    async fn use_answer(
+        &self,
+        _subject: &QuestionSubject,
+        _call: Option<(String, Value)>,
+        _ctx: &dyn ToolContext,
+    ) -> bool {
+        false
+    }
+
+    /// The question about `subject`, raised by `call`, as the person reads
+    /// it. `asked` is the question as its asker put it, which is what stands
+    /// where nothing knows the things it names by their names.
+    async fn question_in_words(
+        &self,
+        _subject: &QuestionSubject,
+        _call: Option<&(String, Value)>,
+        asked: String,
+        _ctx: &dyn ToolContext,
+    ) -> String {
+        asked
+    }
+
+    /// Leave `question` with the person for work that goes on without the
+    /// answer: a turn nobody attends has nobody to wait for. Whoever answers
+    /// starts the work again. Says how the question stands: waiting, refused
+    /// already, or unavailable where there is no way to leave one.
+    async fn leave_question(
+        &self,
+        _question: crate::question::ToolQuestion,
+        _ctx: &dyn ToolContext,
+    ) -> crate::question::QuestionError {
+        crate::question::QuestionError::Unavailable
+    }
+
     /// Execute the tool with the given parameters and context.
     async fn execute(
         &self,
@@ -428,6 +465,48 @@ impl ToolDispatcher {
         Ok(crate::approval_subject::approval_subject(tool, params))
     }
 
+    /// Take up a yes the person gave to `subject` while nothing was waiting on
+    /// it (`ToolExecutionStrategy::use_answer`).
+    pub async fn use_answer(
+        &self,
+        subject: &swage_protocol::client::question::QuestionSubject,
+        call: Option<(String, Value)>,
+        ctx: &dyn ToolContext,
+    ) -> bool {
+        match &self.execution_strategy {
+            Some(strategy) => strategy.use_answer(subject, call, ctx).await,
+            None => false,
+        }
+    }
+
+    /// The question about `subject` as the person reads it
+    /// (`ToolExecutionStrategy::question_in_words`).
+    pub async fn question_in_words(
+        &self,
+        subject: &swage_protocol::client::question::QuestionSubject,
+        call: Option<&(String, Value)>,
+        asked: String,
+        ctx: &dyn ToolContext,
+    ) -> String {
+        match &self.execution_strategy {
+            Some(strategy) => strategy.question_in_words(subject, call, asked, ctx).await,
+            None => asked,
+        }
+    }
+
+    /// Leave `question` with the person, for work that goes on without the
+    /// answer (`ToolExecutionStrategy::leave_question`).
+    pub async fn leave_question(
+        &self,
+        question: crate::question::ToolQuestion,
+        ctx: &dyn ToolContext,
+    ) -> crate::question::QuestionError {
+        match &self.execution_strategy {
+            Some(strategy) => strategy.leave_question(question, ctx).await,
+            None => crate::question::QuestionError::Unavailable,
+        }
+    }
+
     /// What a person is told beneath the question about a held call of
     /// `tool_name` with `arguments` (`Tool::approval_note`), where there is
     /// anything to tell.
@@ -457,15 +536,33 @@ impl ToolDispatcher {
         arguments: &Value,
         ctx: &dyn ToolContext,
     ) -> String {
-        let mut prompt = format!("Approval required to execute tool: {tool_name}");
-        if let Some(qualifier) = qualifier {
-            prompt.push_str(&format!(" ({qualifier})"));
-        }
-        if let Some(note) = self.approval_note(tool_name, arguments, ctx).await {
-            prompt.push_str("\n\n");
-            prompt.push_str(&note);
-        }
-        prompt
+        let qualifier = qualifier.map(|qualifier| format!(" ({qualifier})"));
+        let lines = [
+            Some(format!(
+                "Approval required to execute tool: {tool_name}{}",
+                qualifier.unwrap_or_default()
+            )),
+            self.approval_note(tool_name, arguments, ctx).await,
+        ];
+        lines.into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// The question a hook has the person asked before a call of `tool_name`
+    /// runs: what would run, as [`Self::approval_prompt`] says it, with the
+    /// hook's own `words` for asking beneath that and above the tool's note.
+    pub async fn hook_prompt(
+        &self,
+        tool_name: &str,
+        words: &str,
+        arguments: &Value,
+        ctx: &dyn ToolContext,
+    ) -> String {
+        let lines = [
+            Some(format!("Approval required to execute tool: {tool_name}")),
+            Some(words.to_owned()),
+            self.approval_note(tool_name, arguments, ctx).await,
+        ];
+        lines.into_iter().flatten().collect::<Vec<_>>().join("\n\n")
     }
 
     /// Decide each call under the session's preset, within the grants.
@@ -639,6 +736,7 @@ impl ToolDispatcher {
                 return Err(ToolError::from(swage_core::PausedCall {
                     name: tool_name.to_owned(),
                     subject,
+                    needs_yes: crate::session_policy::needs_yes(tool.as_ref(), &params),
                     arguments: params,
                     timeout_secs,
                     timeout_policy,
@@ -698,8 +796,8 @@ impl ToolDispatcher {
     /// `confined` says whether the program keeps the action inside its own
     /// sandbox, which is what this turn's sandbox is to a call it runs. Where
     /// the session asks for a sandbox, an action outside one is the person's
-    /// to allow, so an unattended turn is refused it, as it is refused any
-    /// reach nobody has answered for.
+    /// to allow, whoever attends: an unattended turn is paused for their yes,
+    /// as it is for any reach nobody has answered for.
     pub fn standing_of_action(
         &self,
         tool_name: &str,
@@ -730,6 +828,7 @@ impl ToolDispatcher {
             return Err(ToolError::from(swage_core::PausedCall {
                 name: tool_name.to_owned(),
                 subject,
+                needs_yes: crate::session_policy::needs_yes(tool.as_ref(), arguments),
                 arguments: arguments.clone(),
                 timeout_secs,
                 timeout_policy,
@@ -739,15 +838,29 @@ impl ToolDispatcher {
             && !confined
             && policy.session.requests_sandbox()
             && policy.attendance == TurnAttendance::Unattended
-            && let Reach::Refuse(reason) =
-                policy
-                    .session
-                    .unanswered((), subject, TurnAttendance::Unattended)
         {
-            return Err(ToolError::Refused {
-                name: tool_name.to_owned(),
-                reason: Some(reason),
-            });
+            match policy
+                .session
+                .unanswered((), subject, TurnAttendance::Unattended)
+            {
+                Reach::Ask(subject) => {
+                    return Err(ToolError::from(swage_core::PausedCall {
+                        name: tool_name.to_owned(),
+                        subject,
+                        needs_yes: true,
+                        arguments: arguments.clone(),
+                        timeout_secs: None,
+                        timeout_policy: None,
+                    }));
+                }
+                Reach::Refuse(reason) => {
+                    return Err(ToolError::Refused {
+                        name: tool_name.to_owned(),
+                        reason: Some(reason),
+                    });
+                }
+                Reach::Granted(()) | Reach::AllowAndRecord((), _) => {}
+            }
         }
         Ok(())
     }
@@ -1086,7 +1199,7 @@ mod tests {
             (true, Workspace, Attended, false, false, Asks),
             (true, Workspace, Attended, true, false, Goes),
             (true, Workspace, Unattended, false, true, Goes),
-            (true, Workspace, Unattended, false, false, Refused),
+            (true, Workspace, Unattended, false, false, Asks),
             (true, Workspace, Unattended, true, false, Goes),
             (true, Unrestricted, Unattended, false, false, Goes),
             (true, ReadOnly, Attended, false, true, Refused),
