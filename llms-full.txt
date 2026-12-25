@@ -992,7 +992,10 @@ served outside the sandbox, under every `sandbox.network` value:
 - **Unix sockets.** `SandboxPolicy::reachable_sockets` lists what a turn may
   connect to: its workspace and attachments, the SSH agent (`SSH_AUTH_SOCK`
   and each `IdentityAgent` ssh's configuration names), the sandbox's own
-  channels to the gateway, and `sandbox.local_sockets`. One hidden by a mask
+  channels to the gateway, and `sandbox.local_sockets`. Of a listed folder that
+  a mask hides, only the sockets are mounted (`reopened_sockets`), never its
+  other files, and `TurnSandbox` starts a new sandbox before the next command
+  once they differ, one made again at the same path included. One hidden by a mask
   or by the sandbox's own `/tmp` or `/dev` is mounted where it was, under the
   name it was listed by and the one its links resolve to,
   read-only but for the channels to the gateway. A process may make sockets
@@ -1007,14 +1010,22 @@ served outside the sandbox, under every `sandbox.network` value:
   whether or not the gateway has `XDG_RUNTIME_DIR`.
 
 `tool/sandbox_refusal.rs` adds `sandbox_refused` to the result of a call that
-runs something (`CallEffect::Run`) and failed or reads like a refusal, where
-the call or its output names a socket the policy refuses or the gateway's port. It says
-what was refused and what the person can change. A program that names no path
-gets no such field.
+runs something (`CallEffect::Run`), where a line of its output complains of a
+file or a connection and is about a socket the policy refuses or the gateway's
+port. A line that names nothing, such as `PermissionError: [Errno 13]
+Permission denied`, is about what the call names; one that names another file or
+address is not. `systemctl` and its like are known by how they say which bus
+they missed. It says what was refused and what the person can change. For a host
+the recording proxy refused, it repeats what the proxy answered, read from the
+turn's `egress_connection` events since the call began, to the call that names
+the host. A failure with no complaint gets neither of the others, except curl's
+exit 7: told to be silent, it says by that alone that it could not connect.
 
 A plugin's process is held by the same policy. Under `proxy` it has the
 recording proxy a command has, and each connection is decided and recorded
-under the turn that last called the process. A process serves one
+under the turn that last called the process. When that turn ends, or another
+calls the process, its connections are cut, and it has no network until it is
+called again (`TurnEgress`, `EgressProxy::serve_under`). A process serves one
 conversation, so no other topic's `egress_hosts` decide its connections.
 
 `swage_sandbox::confine_process` applies the filter and the ruleset to a
@@ -1902,7 +1913,8 @@ and contributes no `AGENTS.md`. Revoking trust applies from the next turn: a
 turn already running keeps the folder for its file tools until it ends,
 while its sandboxed commands lose it at once. A read-only attachment still
 blocks writes where it governs the path. A deeper trusted writable attachment can grant writes inside
-its own root. Revocation keeps the access mode and attachment. Detach
+its own root. The nearest attachment decides for a delegated worker's `cwd` too, at every further
+hand-over (`TrustedWorkspacePolicy::nearest_attachment_allows_write`). Revocation keeps the access mode and attachment. Detach
 clears active references to it. Later turns use the remaining default
 attachment if eligible, or session scratch
 if none is eligible. A running turn whose working attachment is revoked or
@@ -3794,9 +3806,12 @@ stable until restart completes.
 
 `POST /api/settings/restart` (`settings::restart_gateway`, Settings' **Restart
 Swage** and the `settings` tool's `restart_gateway`) restarts the gateway from
-within, however it was started. `startup::check_fresh_start` first checks that
-the program is there and that the store, the configuration and the provider
-call placement can be read; a failure is refused and the gateway runs on. The
+within, however it was started. `startup::FreshStart::check` first checks that
+the program is there, that the data root's path still leads to the directory
+the gateway holds, that the store, the configuration, the managed secret key and
+the provider call placement can be read, and that the address to serve on is
+one, whether the command line, `service.json` or `config.toml` gives it; a
+failure is refused and the gateway runs on. The
 gateway then stops as at any stop, and `self_restart.rs` (`StartedAs`)
 replaces its process with the program at the same path, under the arguments
 and environment it was started with, keeping its PID and passing on its hold.
@@ -5092,7 +5107,8 @@ process why it stops (`PluginProcessStopReason`): `session_closed`,
 `removed` (the plugin removed) or `boundary_changed` (checked in
 `ProcessPlugin::invoke_tool`: at the next tool call, a serving process
 whose boundary differs from the call's is stopped and one is started under
-the call's boundary).
+the call's boundary). Under `sandbox.network = "proxy"` its connections end
+with the turn that last called it (`ProcessLauncher::egress`).
 
 Host grants (`HostGrant`) and the functions they add to `swage`; a function
 whose grant is absent is not defined:
@@ -5469,7 +5485,11 @@ and the placement in force, also when it places nothing
 (`plugin/provider_wrapper_settings.rs`) read and replace the saved list, on
 the page and through the `settings` tool. The answer has `saved`, `offered`
 (what serving plugins declare) and `restart_required`, true while the saved
-list differs from the one in force. A save refuses an added wrapper that
+list differs from the one in force, as the file stands when it is asked: the
+same answer `GET /api/settings` and `GET /api/settings/restart-required` give. A save may
+carry `replaces`, the saved list it was made from, as the page does, and is
+answered 409 where another has been saved since. It sends `settings_changed`,
+refuses an added wrapper that
 could not be met, keeps one already listed whatever its state, writes over
 the file in place so that a running sandbox's read-only mount still shows it,
 and records a `configuration_change` under `provider_call_placement`

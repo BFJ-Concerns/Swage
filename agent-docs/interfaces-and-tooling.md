@@ -1867,9 +1867,12 @@ stable until restart completes.
 
 `POST /api/settings/restart` (`settings::restart_gateway`, Settings' **Restart
 Swage** and the `settings` tool's `restart_gateway`) restarts the gateway from
-within, however it was started. `startup::check_fresh_start` first checks that
-the program is there and that the store, the configuration and the provider
-call placement can be read; a failure is refused and the gateway runs on. The
+within, however it was started. `startup::FreshStart::check` first checks that
+the program is there, that the data root's path still leads to the directory
+the gateway holds, that the store, the configuration, the managed secret key and
+the provider call placement can be read, and that the address to serve on is
+one, whether the command line, `service.json` or `config.toml` gives it; a
+failure is refused and the gateway runs on. The
 gateway then stops as at any stop, and `self_restart.rs` (`StartedAs`)
 replaces its process with the program at the same path, under the arguments
 and environment it was started with, keeping its PID and passing on its hold.
@@ -3165,7 +3168,8 @@ process why it stops (`PluginProcessStopReason`): `session_closed`,
 `removed` (the plugin removed) or `boundary_changed` (checked in
 `ProcessPlugin::invoke_tool`: at the next tool call, a serving process
 whose boundary differs from the call's is stopped and one is started under
-the call's boundary).
+the call's boundary). Under `sandbox.network = "proxy"` its connections end
+with the turn that last called it (`ProcessLauncher::egress`).
 
 Host grants (`HostGrant`) and the functions they add to `swage`; a function
 whose grant is absent is not defined:
@@ -3542,7 +3546,11 @@ and the placement in force, also when it places nothing
 (`plugin/provider_wrapper_settings.rs`) read and replace the saved list, on
 the page and through the `settings` tool. The answer has `saved`, `offered`
 (what serving plugins declare) and `restart_required`, true while the saved
-list differs from the one in force. A save refuses an added wrapper that
+list differs from the one in force, as the file stands when it is asked: the
+same answer `GET /api/settings` and `GET /api/settings/restart-required` give. A save may
+carry `replaces`, the saved list it was made from, as the page does, and is
+answered 409 where another has been saved since. It sends `settings_changed`,
+refuses an added wrapper that
 could not be met, keeps one already listed whatever its state, writes over
 the file in place so that a running sandbox's read-only mount still shows it,
 and records a `configuration_change` under `provider_call_placement`

@@ -2600,7 +2600,11 @@ Each stop is announced to the process with its reason (`session_closed`,
 `gateway_stopping`). The audit trail records a start as
 `plugin_process_started`, an orderly stop as `plugin_process_stopped` with
 its reason, and a process that ends on its own as
-`plugin_process_exited`. The process runs under the same
+`plugin_process_exited`. Where the sandbox's
+network is `proxy`, the process has the network only while a turn that called
+it runs: its connections are cut when that turn ends or is stopped, or when
+another turn calls it, and each call opens the network again under the hosts
+allowed then. The process runs under the same
 boundary the session's turn runs its commands under — the sandbox with its
 filesystem rules, the permitted fallback's rules alone, or none where the
 turn itself has none — with a clean environment, and speaks the

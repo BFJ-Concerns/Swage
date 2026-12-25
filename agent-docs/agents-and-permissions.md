@@ -991,7 +991,10 @@ served outside the sandbox, under every `sandbox.network` value:
 - **Unix sockets.** `SandboxPolicy::reachable_sockets` lists what a turn may
   connect to: its workspace and attachments, the SSH agent (`SSH_AUTH_SOCK`
   and each `IdentityAgent` ssh's configuration names), the sandbox's own
-  channels to the gateway, and `sandbox.local_sockets`. One hidden by a mask
+  channels to the gateway, and `sandbox.local_sockets`. Of a listed folder that
+  a mask hides, only the sockets are mounted (`reopened_sockets`), never its
+  other files, and `TurnSandbox` starts a new sandbox before the next command
+  once they differ, one made again at the same path included. One hidden by a mask
   or by the sandbox's own `/tmp` or `/dev` is mounted where it was, under the
   name it was listed by and the one its links resolve to,
   read-only but for the channels to the gateway. A process may make sockets
@@ -1006,14 +1009,22 @@ served outside the sandbox, under every `sandbox.network` value:
   whether or not the gateway has `XDG_RUNTIME_DIR`.
 
 `tool/sandbox_refusal.rs` adds `sandbox_refused` to the result of a call that
-runs something (`CallEffect::Run`) and failed or reads like a refusal, where
-the call or its output names a socket the policy refuses or the gateway's port. It says
-what was refused and what the person can change. A program that names no path
-gets no such field.
+runs something (`CallEffect::Run`), where a line of its output complains of a
+file or a connection and is about a socket the policy refuses or the gateway's
+port. A line that names nothing, such as `PermissionError: [Errno 13]
+Permission denied`, is about what the call names; one that names another file or
+address is not. `systemctl` and its like are known by how they say which bus
+they missed. It says what was refused and what the person can change. For a host
+the recording proxy refused, it repeats what the proxy answered, read from the
+turn's `egress_connection` events since the call began, to the call that names
+the host. A failure with no complaint gets neither of the others, except curl's
+exit 7: told to be silent, it says by that alone that it could not connect.
 
 A plugin's process is held by the same policy. Under `proxy` it has the
 recording proxy a command has, and each connection is decided and recorded
-under the turn that last called the process. A process serves one
+under the turn that last called the process. When that turn ends, or another
+calls the process, its connections are cut, and it has no network until it is
+called again (`TurnEgress`, `EgressProxy::serve_under`). A process serves one
 conversation, so no other topic's `egress_hosts` decide its connections.
 
 `swage_sandbox::confine_process` applies the filter and the ruleset to a
