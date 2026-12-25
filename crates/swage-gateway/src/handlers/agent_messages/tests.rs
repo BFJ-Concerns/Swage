@@ -654,7 +654,7 @@ async fn external_delegate_message_confines_child_to_sender_grants() {
         tool_calls[0]
             .result
             .as_deref()
-            .is_some_and(|result| result.contains("not permitted")),
+            .is_some_and(|result| result.contains("refused") && result.contains("tool:target_only")),
         "the excluded tool call should leave a denied audit record: {tool_calls:?}"
     );
 }

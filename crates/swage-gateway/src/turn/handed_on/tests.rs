@@ -223,7 +223,13 @@ impl Gateway {
             .await
             .unwrap()
             .into_iter()
-            .filter(|event| event.event_kind == "resource_decided")
+            .filter(|event| {
+                // Asked of somebody who is not there, or had by a turn that
+                // is held by nothing.
+                event.event_kind == "resource_decided"
+                    && event.metadata["decision"] != "asked"
+                    && event.metadata["decision"] != "had"
+            })
             .map(|event| {
                 assert_eq!(event.metadata["decision"], "refused", "{event:?}");
                 (

@@ -2391,9 +2391,8 @@ mod tests {
             })
             .unwrap();
         assert!(
-            event
-                .summary
-                .contains("changed from “Gets what it needs” to “Only what you gave it”")
+            event.summary.contains("session preset restored"),
+            "{events:#?}"
         );
         assert_eq!(
             event.metadata["prior_state"]["effective"]["questions_skipped"],

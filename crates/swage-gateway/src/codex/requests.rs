@@ -245,8 +245,7 @@ impl<'a> Judging<'a> {
         let reach = self
             .reach
             .ok_or("the session's commands and files are on another machine")?;
-        let id = params["itemId"].as_str().unwrap_or_default();
-        ProgramAction::new(self.turn, reach, tool, id, arguments)
+        ProgramAction::new(self.turn, reach, tool, &item_of(params), arguments)
             .ok_or_else(|| "the session has no tool that does this".into())
     }
 
@@ -269,6 +268,7 @@ impl<'a> Judging<'a> {
         let review = self
             .turn
             .review(ProposedAction {
+                id: item_of(params),
                 tool: COMMAND_TOOL.to_owned(),
                 arguments,
                 confined: true,
@@ -403,6 +403,11 @@ impl<'a> Judging<'a> {
     }
 }
 
+/// The item of Codex's work that `params` asks about, by its id.
+fn item_of(params: &Value) -> String {
+    params["itemId"].as_str().unwrap_or_default().to_owned()
+}
+
 /// A command, or a request for more, as the person is shown it.
 fn shown_of(params: &Value) -> Value {
     let mut arguments: serde_json::Map<_, _> = [
@@ -491,6 +496,7 @@ fn file_change(params: &Value, changes: &[Value]) -> Vec<ProposedAction> {
     .filter_map(|(tool, part)| {
         let changes: Vec<_> = changes.iter().filter(|change| part(change)).collect();
         (!changes.is_empty()).then(|| ProposedAction {
+            id: item_of(params),
             tool: tool.to_owned(),
             arguments: shown(changes),
             confined: true,

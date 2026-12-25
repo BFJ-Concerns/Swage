@@ -326,6 +326,13 @@ pub(crate) mod test_support {
             "Test tool"
         }
 
+        fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+            match self.name {
+                "shell" => swage_tool::session_policy::CallEffect::Run,
+                _ => swage_tool::session_policy::CallEffect::Act,
+            }
+        }
+
         fn parameters(&self) -> Value {
             json!({ "type": "object" })
         }

@@ -37,10 +37,14 @@ use super::{
     Value,
 };
 use crate::approval::ApprovalGateOutcome;
+use swage_protocol::client::resource::RefusedBecause;
+use swage_storage::Decision;
 
 /// Something the program asks leave to do itself.
 #[derive(Debug, Clone)]
 pub struct ProposedAction {
+    /// The program's name for the action, by which the record knows it.
+    pub id: String,
     /// The session's tool the action amounts to: whether it is granted, and
     /// what a remembered answer about it covers, are that tool's.
     pub tool: String,
@@ -330,7 +334,10 @@ impl HostedTurn {
         {
             Ok(()) => None,
             Err(swage_core::ToolError::RequiresApproval { call }) => Some(*call),
-            Err(refused) => return Err(refused.to_string()),
+            Err(refused) => {
+                self.record_refusal(dispatcher, action, &refused).await;
+                return Err(refused.to_string());
+            }
         };
         let hook = match self.agent.dispatch_pre_tool_use(tool, arguments).await {
             Ok(PreToolUseOutcome::Proceed) => None,
@@ -357,6 +364,37 @@ impl HostedTurn {
         }))
     }
 
+    /// Record that `action` waited for a yes nobody was there to give, which
+    /// is what the record says of a call the session runs itself. It stays
+    /// refused where that cannot be written.
+    async fn record_refusal(
+        &self,
+        dispatcher: &ToolDispatcher,
+        action: &ProposedAction,
+        refused: &swage_core::ToolError,
+    ) {
+        let swage_core::ToolError::PermissionDenied {
+            reason: swage_core::PermissionDeniedReason::NobodyToAllowChange,
+            ..
+        } = refused
+        else {
+            return;
+        };
+        let recorded = self
+            .agent
+            .record_decision(
+                &self.execution,
+                &action.tool,
+                Some(&action.id),
+                &dispatcher.approval_subject(&action.tool, &action.arguments),
+                &Decision::Refused(Some(RefusedBecause::NobodyToAsk)),
+            )
+            .await;
+        if let Err(error) = recorded {
+            tracing::warn!(%error, "a refusal is missing from the turn's record");
+        }
+    }
+
     /// Put `question` about `action` to the person, unless an answer they
     /// gave already covers it.
     async fn ask(
@@ -367,6 +405,7 @@ impl HostedTurn {
         question: OpenQuestion,
     ) -> Result<ActionReview, AgentError> {
         let ProposedAction {
+            id,
             tool,
             arguments,
             note,
@@ -417,7 +456,7 @@ impl HostedTurn {
             .agent
             .ask_about_call(
                 &self.execution,
-                None,
+                Some(&id),
                 subject,
                 &tool,
                 &arguments,
@@ -670,6 +709,7 @@ mod tests {
 
     fn proposal(tool: &str) -> ProposedAction {
         ProposedAction {
+            id: "item".to_owned(),
             tool: tool.to_owned(),
             arguments: json!({"command": "make"}),
             confined: false,

@@ -169,7 +169,10 @@ async fn a_strict_session_asks_for_the_folder_codex_names() {
     assert_eq!(ran.questions().len(), 1);
     assert_eq!(
         ran.decided().await,
-        [(folder.clone(), "allowed".to_owned(), json!("once"))]
+        [
+            (folder.clone(), "asked".to_owned(), Value::Null),
+            (folder.clone(), "allowed".to_owned(), json!("once")),
+        ]
     );
 
     let ran = Scripted {
@@ -189,7 +192,10 @@ async fn a_strict_session_asks_for_the_folder_codex_names() {
     ran.done();
     assert_eq!(
         ran.decided().await,
-        [(folder.clone(), "refused".to_owned(), json!("declined"))]
+        [
+            (folder.clone(), "asked".to_owned(), Value::Null),
+            (folder.clone(), "refused".to_owned(), json!("declined")),
+        ]
     );
     assert_eq!(
         ran.lacks_told()[0]["lacks"],
@@ -230,13 +236,18 @@ async fn each_command_outside_the_sandbox_waits_for_its_own_yes() {
         .await;
         ran.done();
         assert_eq!(ran.questions().len(), 3, "{preset:?}");
-        let unconfined =
-            |decision: &str, detail| ("unconfined".to_owned(), decision.to_owned(), json!(detail));
+        let decided = |resource: &str, decision: &str, detail| {
+            (resource.to_owned(), decision.to_owned(), detail)
+        };
         assert_eq!(
             ran.decided().await,
             [
-                unconfined("allowed", "once"),
-                unconfined("refused", "declined")
+                decided("tool:shell", "asked", Value::Null),
+                decided("tool:shell", "allowed", json!("session")),
+                decided("unconfined", "asked", Value::Null),
+                decided("unconfined", "allowed", json!("once")),
+                decided("unconfined", "asked", Value::Null),
+                decided("unconfined", "refused", json!("declined")),
             ],
             "{preset:?}"
         );
@@ -269,7 +280,8 @@ async fn an_unrestricted_session_is_asked_nothing() {
     .await;
     ran.done();
     assert!(ran.questions().is_empty());
-    assert!(ran.decided().await.is_empty());
+    let had = |resource: String| (resource, "had".to_owned(), Value::Null);
+    assert_eq!(ran.decided().await, [had("unconfined".into())]);
 }
 
 /// The network is not a folder's to bring: for the turn it is held back, and
@@ -308,6 +320,7 @@ async fn the_network_is_given_to_one_command_on_a_yes_and_never_to_the_turn() {
             unconfined("refused", "not_offered"),
             (format!("folder:{notes}"), "taken".to_owned(), Value::Null),
             unconfined("refused", "not_offered"),
+            ("unconfined".to_owned(), "asked".to_owned(), Value::Null),
             unconfined("allowed", "once"),
         ]
     );
@@ -389,7 +402,10 @@ async fn a_patch_outside_the_workspace_has_the_folder_it_is_in() {
     assert_eq!(ran[1].questions().len(), 1);
     assert_eq!(
         ran[1].decided().await,
-        [(folder, "allowed".to_owned(), json!("once"))]
+        [
+            (folder.clone(), "asked".to_owned(), Value::Null),
+            (folder, "allowed".to_owned(), json!("once")),
+        ]
     );
 }
 

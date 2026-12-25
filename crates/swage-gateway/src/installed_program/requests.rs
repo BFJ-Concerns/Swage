@@ -230,6 +230,7 @@ async fn judge_as_the_session_s(
     let held = stays_held().await;
     let review = turn
         .review(ProposedAction {
+            id: id.to_owned(),
             tool: tool.to_owned(),
             arguments,
             confined: true,

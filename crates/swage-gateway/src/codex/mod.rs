@@ -3056,7 +3056,23 @@ mod tests {
         .run()
         .await;
         assert!(ran.questions().is_empty(), "nobody is asked");
-        assert_eq!(ran.result.expect("the turn succeeds").response, "done");
+        assert_eq!(
+            ran.result.as_ref().expect("the turn succeeds").response,
+            "done"
+        );
+        let events = ran.storage.list_audit_events().await.unwrap();
+        let refused: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_kind == "resource_decided")
+            .map(|event| [&event.metadata["resource"], &event.metadata["because"]])
+            .collect();
+        assert_eq!(
+            refused,
+            [
+                ["tool:shell", "nobody_to_ask"],
+                ["tool:file_write", "nobody_to_ask"]
+            ]
+        );
     }
 
     #[tokio::test]

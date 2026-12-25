@@ -1056,9 +1056,11 @@ async fn reply_location_reach_follows_the_session_preset() {
     let audit = fixture.storage.list_audit_events().await.unwrap();
     let reaches: Vec<_> = audit
         .iter()
-        .filter(|event| event.event_kind == "resource_decided")
+        .filter(|event| {
+            event.event_kind == "resource_decided" && event.metadata["preset"] == "unrestricted"
+        })
         .collect();
-    assert_eq!(reaches.len(), 2);
+    assert_eq!(reaches.len(), 2, "{reaches:#?}");
     for event in &reaches {
         assert_eq!(event.entity_kind, "reply_action");
         assert_eq!(event.session_id, Some(fixture.session_id));
@@ -1073,24 +1075,19 @@ async fn reply_location_reach_follows_the_session_preset() {
         );
         assert_eq!(event.metadata["decision"], "had");
     }
-    assert_eq!(
-        reaches
-            .iter()
-            .filter(|event| event.metadata["call_id"].is_null())
-            .count(),
-        1
-    );
-    let python_call = audit
+    // Each is recorded against the call that reached there, the one made
+    // from Python included.
+    let calls: Vec<_> = audit
         .iter()
-        .find(|event| {
-            event.event_kind == "plugin_reply_control_call"
-                && event.metadata["tool"] == "python_execute"
+        .filter(|event| {
+            event.event_kind == "plugin_reply_control_call" && event.metadata["tool"] == "file_read"
         })
-        .expect("the Python call is recorded");
+        .map(|event| &event.metadata["call_id"])
+        .collect();
     assert!(
         reaches
             .iter()
-            .any(|event| event.metadata["call_id"] == python_call.metadata["call_id"])
+            .all(|event| calls.contains(&&event.metadata["call_id"]))
     );
 }
 

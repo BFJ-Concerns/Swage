@@ -1391,7 +1391,7 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | `secret { secret_id, name, site }` | A call that needs review and would hand a stored secret to a website: `browser_act` typing a `secret://` reference. `site` is the origin of the document holding the field. A secret whose scope does not cover the site is refused with no question ([Where a tool may use a secret](interfaces-and-tooling.md#where-a-tool-may-use-a-secret)). Timed by the `tool_call` table | `once`, `session`, `topic`, `everywhere` |
 | `site { host }` | Driving the browser on a site | `session`, `everywhere` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
-| `unrestricted` | Switching the session to the unrestricted preset | `once`, `everywhere` |
+| `unrestricted` | Switching the session to **No limits** | `once`, `everywhere` |
 
 `tool_call` and `location` are raised by the agent's gates
 (`handle_approval_gate`), `secret` or `skill` in place of `tool_call` where
@@ -1449,7 +1449,7 @@ A remembered answer covers a later question only by the subject's own rule
   `tool_call` answer covers a `secret` question;
 - the sandbox answer covers the sandbox question;
 - the unrestricted answer covers the question that confirms a switch to
-  the Unrestricted preset.
+  **No limits**.
 
 A turn applies remembered answers in three places. When it is configured,
 `SessionAnswers::load` reads those that apply to the session: a tool they

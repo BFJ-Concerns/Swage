@@ -1357,9 +1357,16 @@ async fn what_antigravity_lacks_is_settled_as_for_the_session_s_own_tools() {
             row(
                 "file_read",
                 format!("folder.read:{}", outside.display()),
+                "asked",
+                ""
+            ),
+            row(
+                "file_read",
+                format!("folder.read:{}", outside.display()),
                 "allowed",
                 ""
             ),
+            row("file_read", "folder.read:/etc".into(), "asked", ""),
             row(
                 "file_read",
                 "folder.read:/etc".into(),
@@ -1372,6 +1379,9 @@ async fn what_antigravity_lacks_is_settled_as_for_the_session_s_own_tools() {
                 "refused",
                 "not_offered"
             ),
+            row("shell", "tool:shell".into(), "asked", ""),
+            row("shell", "tool:shell".into(), "allowed", ""),
+            row("shell", "unconfined".into(), "asked", ""),
             row("shell", "unconfined".into(), "refused", "declined"),
         ]
     );

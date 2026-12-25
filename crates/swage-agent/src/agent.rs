@@ -3786,7 +3786,7 @@ impl Agent {
     /// Record what was decided about what `subject` asks for, in the one form
     /// such a decision takes wherever it is made. A failed write refuses the
     /// request.
-    async fn record_decision(
+    pub(crate) async fn record_decision(
         &self,
         execution: &TurnExecutionContext,
         tool: &str,
