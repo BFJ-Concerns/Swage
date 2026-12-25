@@ -23,6 +23,7 @@ import * as sessionsApi from "../lib/api/sessions";
 import * as settingsApi from "../lib/api/settings";
 import * as topicsApi from "../lib/api/topics";
 import * as workSurface from "../lib/api/work-surface";
+import { ApiError } from "../lib/api/error";
 import {
   makeConversationDetail,
   makeConversationSummary,
@@ -54,8 +55,10 @@ const websocketHarness = vi.hoisted(() => {
     onStatusChange: ReturnType<typeof vi.fn>;
     hasWaitingFrames(): boolean;
     onWaitingOver: ReturnType<typeof vi.fn>;
+    onMissing: ReturnType<typeof vi.fn>;
     fireEvent(event: ServerEvent): void;
     fireStatus(status: ConnectionStatus): void;
+    fireMissing(): void;
   };
   const clients: HarnessClient[] = [];
   const clientsByConversation = new Map<string, HarnessClient>();
@@ -63,6 +66,7 @@ const websocketHarness = vi.hoisted(() => {
   function createClient(): HarnessClient {
     let eventHandler: ((event: ServerEvent) => void) | null = null;
     let statusHandler: ((status: ConnectionStatus) => void) | null = null;
+    let missingHandler: (() => void) | null = null;
     const client: HarnessClient = {
       connect: vi.fn((conversationId: string) => {
         clientsByConversation.set(conversationId, client);
@@ -77,11 +81,17 @@ const websocketHarness = vi.hoisted(() => {
       }),
       hasWaitingFrames: () => false,
       onWaitingOver: vi.fn(),
+      onMissing: vi.fn((handler: () => void) => {
+        missingHandler = handler;
+      }),
       fireEvent(event: ServerEvent) {
         eventHandler?.(event);
       },
       fireStatus(status: ConnectionStatus) {
         statusHandler?.(status);
+      },
+      fireMissing() {
+        missingHandler?.();
       },
     };
     clients.push(client);
@@ -181,6 +191,7 @@ vi.mock("../lib/api/operator", () => ({
   pauseSchedule: vi.fn(),
   resumeSchedule: vi.fn(),
   fetchScheduleRuns: vi.fn(),
+  listSchedules: vi.fn(),
 }));
 
 vi.mock("../lib/api/settings", () => ({
@@ -3361,5 +3372,337 @@ describe("App", () => {
     expect(window.location.pathname).toBe("/settings/voice");
     expect(labelledControl("Transcription model")).not.toBeNull();
     expect(document.body.textContent).toContain("OpenAI protocol");
+  });
+
+  // ---- Deletion -------------------------------------------------------------
+
+  const DELETED_ELSEWHERE = "The session you had open was deleted.";
+  const goneFromGateway = () => new ApiError(404, "not_found", `conversation ${reconnectId} not found`);
+  const nothingBesides = { stopped_work: false, folders_removed: [], folders_kept: [], schedules_deleted: [] };
+  const earlierQuestion = {
+    id: "earlier-1", thread_id: rootThread, role: "user" as const, origin: "user" as const,
+    content: "An earlier question", timestamp: "2026-04-07T11:00:00Z", turn_id: "turn-0", turn_state: "completed" as const,
+  };
+
+  /** Runs a journey with the gateway's page-wide signals in the journey's hands. */
+  async function withSignals(journey: (signal: (event: ServerEvent) => void) => Promise<void>): Promise<void> {
+    const listeners: Array<(event: ServerEvent) => void> = [];
+    const signals = vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({
+      onSignal: (listener) => { listeners.push(listener); },
+      onReconnect: () => {},
+      close: () => {},
+    });
+    try {
+      await journey((event) => { for (const listener of listeners) listener(event); });
+    } finally {
+      signals.mockRestore();
+    }
+  }
+
+  /** Opens a session with an earlier exchange in it and a reply being written. */
+  async function openWithReplyRunning(): Promise<void> {
+    await openForReconnect(reconnectDetail({ messages: [earlierQuestion] }));
+    vi.mocked(topicsApi.listTopics).mockResolvedValue([makeTopic()]);
+    submitReconnectMessage("Write the report");
+    websocketHarness.acknowledgeTurn("turn-1");
+    websocketHarness.fireEvent({ type: "token", content: "A reply still being written" });
+    await settleUi();
+    expect(document.querySelector(".action.stop")).not.toBeNull();
+  }
+
+  /** The gateway no longer has the session: every read of it answers "not found". */
+  function deleteAtGateway(): void {
+    vi.mocked(conversationsApi.getConversation).mockRejectedValue(goneFromGateway());
+    vi.mocked(conversationsApi.listBranches).mockRejectedValue(goneFromGateway());
+    vi.mocked(conversationsApi.listConversations).mockResolvedValue([]);
+  }
+
+  function expectNothingOfTheDeletedSession(): void {
+    expect(window.location.pathname).toBe("/");
+    const page = document.body.textContent;
+    expect(page).not.toContain("A reply still being written");
+    expect(page).not.toContain("Write the report");
+    expect(page).not.toContain("An earlier question");
+    expect(page).not.toContain("Could not open the conversation");
+    // No running work, and nothing to stop.
+    expect(document.querySelector(".action.stop")).toBeNull();
+    expect(page).not.toContain("Preparing");
+    // The composer in view starts a new session; it sends nothing into the deleted one.
+    expect(sessionSection()?.querySelector("h1")?.textContent).toBe("New session");
+    expect(draftTopicSelect()).not.toBeNull();
+    expect(websocketHarness.clientFor(reconnectId)!.disconnect).toHaveBeenCalled();
+  }
+
+  it("shows that a session deleted elsewhere was deleted, and nothing else of it, on the gateway's signal", async () => {
+    await withSignals(async (signal) => {
+      await openWithReplyRunning();
+
+      deleteAtGateway();
+      signal({ type: "session_updated", session_id: reconnectId });
+
+      await waitForText(DELETED_ELSEWHERE);
+      expectNothingOfTheDeletedSession();
+      expect(document.body.textContent).not.toContain("no longer exists");
+      // The next message starts a session of its own.
+      const sent = websocketHarness.clientFor(reconnectId)!.send.mock.calls.length;
+      vi.mocked(conversationsApi.createConversation).mockResolvedValue({
+        id: "conv-after", agent_id: "gateway", topic_id: "proj-default",
+        created_at: "2026-04-07T13:00:00Z", last_activity: "2026-04-07T13:00:00Z",
+      } as ConversationResponse);
+      vi.mocked(conversationsApi.getConversation).mockImplementation(async (id) => makeConversationDetail({ id }));
+      vi.mocked(conversationsApi.listBranches).mockResolvedValue([]);
+      const textarea = document.querySelector<HTMLTextAreaElement>("textarea")!;
+      flushSync(() => {
+        textarea.value = "Start again";
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
+      await vi.waitFor(() => expect(websocketHarness.clientFor("conv-after")).toBeDefined());
+      expect(websocketHarness.clientFor(reconnectId)!.send.mock.calls).toHaveLength(sent);
+    });
+  });
+
+  it("shows that a session was deleted when its topic was deleted elsewhere, and starts the next one in no topic", async () => {
+    await withSignals(async (signal) => {
+      await openWithReplyRunning();
+
+      // The topic went with every session in it: the gateway says so of
+      // each session, and of the topics.
+      deleteAtGateway();
+      vi.mocked(topicsApi.listTopics).mockResolvedValue([]);
+      signal({ type: "session_updated", session_id: reconnectId });
+      signal({ type: "settings_changed" });
+
+      await waitForText(DELETED_ELSEWHERE);
+      expectNothingOfTheDeletedSession();
+      await vi.waitFor(() => expect(draftTopicSelect()?.value).toBe(""));
+      expect(Array.from(draftTopicSelect()!.options, (option) => option.value)).not.toContain("proj-default");
+    });
+  });
+
+  it("moves a session not yet started out of a topic deleted elsewhere", async () => {
+    await withSignals(async (signal) => {
+      vi.mocked(topicsApi.listTopics).mockResolvedValue([makeTopic()]);
+      component = mount(App, { target: document.body });
+      await vi.waitFor(() => expect(draftTopicSelect()).not.toBeNull());
+      await chooseDraftTopic("proj-default");
+      expect(draftTopicSelect()?.value).toBe("proj-default");
+
+      // The gateway has nothing to say of a topic that is gone.
+      const readAgents = vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions);
+      const agentsOf = readAgents.getMockImplementation();
+      readAgents.mockImplementation(async (topicId) => {
+        if (topicId === "proj-default") throw goneFromGateway();
+        return agentsOf ? agentsOf(topicId) : [];
+      });
+      vi.mocked(topicsApi.listTopics).mockResolvedValue([]);
+      signal({ type: "settings_changed" });
+
+      await vi.waitFor(() => expect(draftTopicSelect()?.value).toBe(""));
+      expect(Array.from(draftTopicSelect()!.options, (option) => option.value)).not.toContain("proj-default");
+      // The session to start is in the general scope, with that scope's
+      // models, and not left asking for a deleted topic's.
+      await vi.waitFor(() => expect(readAgents.mock.lastCall).toEqual([null]));
+      await settleUi();
+      expect(document.body.textContent).not.toContain("Could not load the conversation's models");
+      // Nothing was open, so nothing is said to have been deleted.
+      expect(document.body.textContent).not.toContain(DELETED_ELSEWHERE);
+      expect(document.body.textContent).not.toContain("no longer exists");
+
+      // The first message starts its session in no topic, not in one that
+      // has gone.
+      vi.mocked(conversationsApi.createConversation).mockResolvedValue({
+        id: "conv-after", agent_id: "gateway", topic_id: null,
+        created_at: "2026-04-07T13:00:00Z", last_activity: "2026-04-07T13:00:00Z",
+      } as ConversationResponse);
+      const textarea = document.querySelector<HTMLTextAreaElement>("textarea")!;
+      flushSync(() => {
+        textarea.value = "Start here";
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
+      await vi.waitFor(() => expect(conversationsApi.createConversation).toHaveBeenCalled());
+      expect(conversationsApi.createConversation).toHaveBeenCalledExactlyOnceWith(null, null, null, null);
+    });
+  });
+
+  it("keeps what the person was writing in a session deleted elsewhere, for the session about to start", async () => {
+    await withSignals(async (signal) => {
+      await openForReconnect(reconnectDetail({ messages: [earlierQuestion] }));
+      const written = "Half a thought, not sent";
+      flushSync(() => {
+        const textarea = document.querySelector<HTMLTextAreaElement>("textarea")!;
+        textarea.value = written;
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+
+      deleteAtGateway();
+      signal({ type: "session_updated", session_id: reconnectId });
+
+      await waitForText(DELETED_ELSEWHERE);
+      expect(sessionSection()?.querySelector("h1")?.textContent).toBe("New session");
+      await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe(written));
+    });
+  });
+
+  it("shows the same after a gap in the gateway's signals", async () => {
+    await withSignals(async (signal) => {
+      await openWithReplyRunning();
+
+      deleteAtGateway();
+      signal({ type: "lagged", dropped: 3 });
+
+      await waitForText(DELETED_ELSEWHERE);
+      expectNothingOfTheDeletedSession();
+    });
+  });
+
+  it("shows the same where the session's socket closes and can no longer be opened", async () => {
+    await openWithReplyRunning();
+
+    deleteAtGateway();
+    // The socket client's own account: it lost the connection, asked the
+    // gateway, and was told the conversation is not there.
+    websocketHarness.fireStatus("reconnecting");
+    websocketHarness.fireStatus("error");
+    websocketHarness.clientFor(reconnectId)!.fireMissing();
+
+    await waitForText(DELETED_ELSEWHERE);
+    expectNothingOfTheDeletedSession();
+  });
+
+  it("keeps a session whose read fails for another reason", async () => {
+    await withSignals(async (signal) => {
+      await openWithReplyRunning();
+
+      vi.mocked(conversationsApi.listBranches).mockRejectedValue(new ApiError(503, null, "HTTP 503 from GET /api/conversations"));
+      signal({ type: "session_updated", session_id: reconnectId });
+      await settleUi();
+
+      expect(document.body.textContent).not.toContain(DELETED_ELSEWHERE);
+      expect(window.location.pathname).toBe(`/conversations/${reconnectId}`);
+      expect(document.querySelector(".action.stop")).not.toBeNull();
+    });
+  });
+
+  async function deleteOpenSession(): Promise<void> {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [] });
+    const button = (label: string) => Array.from(sessionSection()!.querySelectorAll("button"))
+      .find((candidate) => candidate.textContent?.trim() === label)!;
+    flushSync(() => sessionSection()!.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => button("Delete session…").click());
+    await vi.waitFor(() => expect(button("Delete session").disabled).toBe(false));
+    flushSync(() => button("Delete session").click());
+  }
+
+  const deletionNotices = () => Array.from(document.querySelectorAll('.toasts [role="status"]'));
+
+  it("tells of a folder kept and schedules deleted once the session a person deleted has gone from view", async () => {
+    await withSignals(async (signal) => {
+      await openForReconnect(reconnectDetail({ messages: [earlierQuestion] }));
+      const answer = Promise.withResolvers<Awaited<ReturnType<typeof conversationsApi.deleteConversation>>>();
+      vi.mocked(conversationsApi.deleteConversation).mockReturnValue(answer.promise);
+      await deleteOpenSession();
+
+      // The gateway announces the deletion before it answers the one who asked.
+      deleteAtGateway();
+      signal({ type: "session_updated", session_id: reconnectId });
+      await settleUi();
+      answer.resolve({
+        stopped_work: false,
+        folders_removed: [],
+        folders_kept: [{ path: "/data/workspaces/report", because: "another session (conv-other) was given /data/workspaces/report to work in" }],
+        schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }, { id: "schedule-2", message: "Water the plants" }],
+      });
+
+      await waitForText("The session was deleted.");
+      expect(conversationsApi.deleteConversation).toHaveBeenCalledExactlyOnceWith(reconnectId);
+      expect(window.location.pathname).toBe("/");
+      expect(document.body.textContent).not.toContain("An earlier question");
+      const [notice] = deletionNotices();
+      expect(Array.from(notice.querySelectorAll("p")).map((line) => line.textContent)).toEqual([
+        "The session was deleted.",
+        "The folder /data/workspaces/report was kept, because another session (conv-other) was given /data/workspaces/report to work in.",
+        "The schedules “Read the inbox” and “Water the plants” were deleted with the session.",
+      ]);
+      // Their own deletion is not news from somewhere else.
+      expect(document.body.textContent).not.toContain(DELETED_ELSEWHERE);
+      expect(document.body.textContent).not.toContain("no longer exists");
+
+      flushSync(() => notice.querySelector<HTMLButtonElement>('button[aria-label="Dismiss notice"]')!.click());
+      expect(deletionNotices()).toEqual([]);
+    });
+  });
+
+  it("says nothing more of a deletion that kept no folder and deleted no schedule", async () => {
+    await openForReconnect();
+    vi.mocked(conversationsApi.deleteConversation).mockResolvedValue({ ...nothingBesides, stopped_work: true, folders_removed: ["/data/workspaces/report"] });
+    await deleteOpenSession();
+
+    await vi.waitFor(() => expect(window.location.pathname).toBe("/"));
+    await settleUi();
+    expect(deletionNotices()).toEqual([]);
+    expect(document.querySelector('.toasts [role="alert"]')).toBeNull();
+  });
+
+  it("treats a session that was already gone when the person deleted it as deleted", async () => {
+    await openForReconnect();
+    vi.mocked(conversationsApi.deleteConversation).mockRejectedValue(goneFromGateway());
+    deleteAtGateway();
+    await deleteOpenSession();
+
+    await waitForText(DELETED_ELSEWHERE);
+    expect(window.location.pathname).toBe("/");
+    expect(document.body.textContent).not.toContain("Could not delete conversation");
+  });
+
+  it("tells of what deleting a topic kept and deleted, in the place the page goes to, and clears its open session", async () => {
+    await withSignals(async (signal) => {
+      await openWithReplyRunning();
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(makeSettings({}));
+      flushSync(() => sessionSection()!.querySelector<HTMLButtonElement>('button[title="Open this topic\'s settings"]')!.click());
+      await vi.waitFor(() => expect(window.location.pathname).toBe("/settings/topic/default/overview"));
+      const button = (label: string) => Array.from(document.querySelectorAll("button"))
+        .find((candidate) => candidate.textContent?.trim() === label)!;
+      await vi.waitFor(() => expect(button("Delete topic…")).toBeDefined());
+
+      const answer = Promise.withResolvers<Awaited<ReturnType<typeof topicsApi.deleteTopic>>>();
+      vi.mocked(topicsApi.deleteTopic).mockReturnValue(answer.promise);
+      flushSync(() => button("Delete topic…").click());
+      flushSync(() => button("Delete default").click());
+      // The topic's sessions go first, and the gateway says so as they do.
+      deleteAtGateway();
+      vi.mocked(topicsApi.listTopics).mockResolvedValue([]);
+      signal({ type: "session_updated", session_id: reconnectId });
+      await settleUi();
+      answer.resolve({
+        conversations_deleted: 1,
+        conversations_stopped: [reconnectId],
+        workflow_runs_stopped: [],
+        folders_removed: [],
+        folders_kept: [{ path: "/data/workspaces/report", because: "you allowed other sessions to use /data/workspaces/report" }],
+        schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }],
+      });
+
+      await vi.waitFor(() => expect(window.location.pathname).toBe("/settings/providers"));
+      await waitForText("The topic was deleted.");
+      expect(topicsApi.deleteTopic).toHaveBeenCalledExactlyOnceWith("proj-default");
+      expect(Array.from(deletionNotices()[0].querySelectorAll("p")).map((line) => line.textContent)).toEqual([
+        "The topic was deleted.",
+        "The folder /data/workspaces/report was kept, because you allowed other sessions to use /data/workspaces/report.",
+        "The schedule “Read the inbox” was deleted with the topic.",
+      ]);
+      // The session went with the person's own deletion of its topic.
+      expect(document.body.textContent).not.toContain(DELETED_ELSEWHERE);
+
+      // Back at the sessions, the deleted topic's session is not there, and
+      // the one ready to start is in no topic.
+      flushSync(() => placeButton("Sessions")!.click());
+      await vi.waitFor(() => expect(sessionSection()?.querySelector("h1")?.textContent).toBe("New session"));
+      expect(window.location.pathname).toBe("/");
+      expect(document.body.textContent).not.toContain("A reply still being written");
+      expect(document.querySelector(".action.stop")).toBeNull();
+      await vi.waitFor(() => expect(draftTopicSelect()?.value).toBe(""));
+    });
   });
 });

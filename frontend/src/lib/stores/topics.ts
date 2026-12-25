@@ -6,6 +6,7 @@
 import { fromStore, get, writable } from "svelte/store";
 
 import type { Topic } from "../types";
+import type { TopicDeletionResponse } from "../protocol/TopicDeletionResponse";
 import * as api from "../api/topics";
 
 export interface TopicStore {
@@ -18,7 +19,8 @@ export interface TopicStore {
   /** Clear the current topic selection. */
   closeTopic(): void;
   createTopic(name: string): Promise<void>;
-  deleteTopic(id: string): Promise<void>;
+  /** Deletes the topic and gives the gateway's account of what went with it. */
+  deleteTopic(id: string): Promise<TopicDeletionResponse>;
 }
 
 export function createTopicStore(): TopicStore {
@@ -116,7 +118,7 @@ export function createTopicStore(): TopicStore {
     },
 
     async deleteTopic(id) {
-      await api.deleteTopic(id);
+      const answer = await api.deleteTopic(id);
       topicsRequest++;
       isLoadingStore.set(false);
       const remaining = get(topicsStore).filter((p) => p.id !== id);
@@ -127,6 +129,7 @@ export function createTopicStore(): TopicStore {
         const next = remaining.length > 0 ? remaining[0] : null;
         currentTopicStore.set(next);
       }
+      return answer;
     },
   };
 }

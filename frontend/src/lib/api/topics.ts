@@ -13,6 +13,7 @@ import type {
   ConversationSummary,
   ConversationResponse,
 } from "../types";
+import type { TopicDeletionResponse } from "../protocol/TopicDeletionResponse";
 import * as generated from "../protocol/client";
 import { ApiError } from "./error";
 
@@ -83,13 +84,11 @@ export async function updateTopic(
 }
 
 /**
- * Delete a topic by ID.
- *
- * The gateway returns 204 No Content on success — there is no response body
- * to parse.
+ * Delete a topic by ID. The answer says what went with it and what stayed:
+ * sessions deleted, work stopped, folders removed or kept, schedules deleted.
  */
-export async function deleteTopic(id: string): Promise<void> {
-  await generated.deleteTopic(id);
+export async function deleteTopic(id: string): Promise<TopicDeletionResponse> {
+  return generated.deleteTopic(id);
 }
 
 export async function listTopicWorkspaces(

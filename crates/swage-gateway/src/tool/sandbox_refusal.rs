@@ -67,6 +67,27 @@ pub(crate) async fn explain(
     }
 }
 
+/// What the recording proxy told the programs of a call it turned away, for
+/// a call that failed saying `said` and was given `params`: the refusals of
+/// the hosts the call names, since calls of a turn run side by side. `None`
+/// where it names none of them, or passed the proxy's words on itself.
+pub(crate) fn of_hosts_named(
+    params: &Value,
+    said: &str,
+    refused: Vec<(String, String)>,
+) -> Option<String> {
+    let account = Account {
+        said: said.to_owned(),
+        ..Account::of(params, &Value::Null)
+    };
+    let refusals: Vec<_> = refused
+        .into_iter()
+        .filter(|(host, reason)| account.names_host(host) && !account.said.contains(reason))
+        .map(|(_, reason)| reason)
+        .collect();
+    (!refusals.is_empty()).then(|| refusals.join(" "))
+}
+
 /// The sockets and the port `complaint` is about that the policy keeps from
 /// the turn's commands, in words.
 async fn kept_by_the_policy(
@@ -257,6 +278,45 @@ fn in_words(sockets: &[PathBuf], ports: &[u16]) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A call that is no command, a plugin's tool, is told of a host the
+    /// proxy refused it by the same rule as a command: the host it names.
+    #[test]
+    fn a_call_that_is_no_command_is_told_of_the_refused_host_it_names() {
+        let told = "swage: httpbin.org:443 is not a destination this session may reach: no judge model is configured";
+        let refused = || {
+            vec![
+                ("httpbin.org".to_owned(), told.to_owned()),
+                (
+                    "example.org".to_owned(),
+                    "swage: example.org:443 …".to_owned(),
+                ),
+            ]
+        };
+        let said = "read_page: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>";
+        assert_eq!(
+            of_hosts_named(
+                &json!({ "url": "https://httpbin.org/get" }),
+                said,
+                refused()
+            ),
+            Some(told.to_owned())
+        );
+        // Another call's refusal is not this one's.
+        assert_eq!(
+            of_hosts_named(&json!({ "url": "https://swage.test/" }), said, refused()),
+            None
+        );
+        // A program that passed the proxy's words on has said it already.
+        assert_eq!(
+            of_hosts_named(
+                &json!({ "url": "https://httpbin.org/get" }),
+                told,
+                refused()
+            ),
+            None
+        );
+    }
 
     fn complaint(command: &str, output: &str, exit_code: i64) -> Option<Complaint> {
         Account::of(

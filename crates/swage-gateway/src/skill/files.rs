@@ -52,19 +52,28 @@ impl TurnSkillFiles {
             .collect();
     }
 
-    /// Note that a call has just answered with `skill`'s instructions.
-    /// Returns where the model already had them, as they now stand, in which
-    /// case the call has no need to repeat them.
-    pub(crate) fn carry(&self, skill: &ActiveSkill) -> Option<CarriedBy> {
-        let result = skill.activation_result();
-        let mut carried = self.carried.write().expect("carried skills lock poisoned");
-        if let Some((held, place)) = carried.get(&skill.name)
-            && *held == result
-        {
-            return Some(*place);
-        }
-        carried.insert(skill.name.clone(), (result, CarriedBy::Conversation));
-        None
+    /// Where the model has `skill`'s instructions as they now stand, in which
+    /// case a call that loads it has no need to repeat them.
+    pub(crate) fn carried(&self, skill: &ActiveSkill) -> Option<CarriedBy> {
+        let carried = self.carried.read().expect("carried skills lock poisoned");
+        carried
+            .get(&skill.name)
+            .filter(|(held, _)| *held == skill.activation_result())
+            .map(|(_, place)| *place)
+    }
+
+    /// Note a skill's instructions where `content`, the answer the model was
+    /// given to a call of its own, holds them. A call that loads a skill
+    /// notes nothing itself, since its answer may go elsewhere.
+    pub(crate) fn model_answered(&self, content: &str) {
+        let Some(result) = swage_context::skills::activation_result_in(content) else {
+            return;
+        };
+        let name = result["name"].as_str().unwrap_or_default().to_owned();
+        self.carried
+            .write()
+            .expect("carried skills lock poisoned")
+            .insert(name, (result, CarriedBy::Conversation));
     }
 
     /// The conversation was cut or summarised to `messages`, which may no

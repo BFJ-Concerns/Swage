@@ -359,6 +359,12 @@ export function createStreamingStore(
   recordedTurnEnding(conversationId: string): (messages: MessageView[], turnId?: string) => boolean;
   handleServerEvent(event: ServerEvent, conversationId?: string, recovering?: boolean): void;
   reconcileWaitingSends: NonNullable<StreamingStore["reconcileWaitingSends"]>;
+  /**
+   * The conversation was deleted: nothing runs in it and nothing is asked
+   * in it any more. Messages sent to it that the gateway never accounted
+   * for stay as they were recorded here.
+   */
+  endDeletedConversation(conversationId: string): void;
   /** The messages named were written to the conversation's connection. */
   messagesWritten(conversationId: string, clientIds: readonly string[]): void;
   /**
@@ -1339,6 +1345,14 @@ export function createStreamingStore(
 
     awaitQuestionReplay(conversationId: string): void {
       streams.get(conversationId)?.pendingApprovalsStore.set([]);
+    },
+
+    endDeletedConversation(conversationId: string): void {
+      const stream = streams.get(conversationId);
+      if (!stream) return;
+      finishStream(conversationId, stream);
+      stream.pendingApprovalsStore.set([]);
+      stream.turnErrorStore.set(null);
     },
 
     clearConnectionError(conversationId: string): void {

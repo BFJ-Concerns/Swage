@@ -30,7 +30,8 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         the one before it where `before` is true, and continues separately from there; the \
         thread it came from is unchanged. Setting a branch aside keeps its messages and stops \
         it taking turns. Stopping a conversation ends the turn it is running, as the person's \
-        Stop does. Deleting a conversation deletes all of its threads and messages and cannot \
+        Stop does. Deleting a conversation deletes all of its threads and messages, and the \
+        folder Swage made for its agent's files unless something else uses that folder, and cannot \
         be undone, so say so to the person before deleting one they have not plainly asked \
         to lose. This conversation cannot be stopped or deleted from here: to stop, end your \
         reply.\n\n\

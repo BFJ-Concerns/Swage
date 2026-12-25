@@ -1,1 +1,0 @@
-- Settings → Channels says which topic each unused link code links a chat to.

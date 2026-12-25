@@ -522,6 +522,23 @@ Under the data root, general sessions use
 active or default workspace can run there while retaining its own scratch
 directory.
 
+Deleting a session removes its scratch directory with it, and deleting a
+topic removes the scratch directory of each session in it. A folder you
+attached is never touched. A scratch directory stays on the disk where
+something else uses it: a folder you attached is inside it, another session
+was given a place in it to work, you allowed other sessions to use a place in
+it, a link has been put in its place, or something is mounted inside it. The page then says that it was kept, where it is and why, and so does the
+answer an agent gets. A link inside a directory that is removed is removed as
+a link, and what it leads to stays. The folders a session's helpers worked in
+are those helpers' own, and stay with them.
+
+The answer to `DELETE /api/conversations/{id}` says whether work was stopped
+(`stopped_work`), which scratch directories were removed and kept
+(`folders_removed`, `folders_kept` with the reason), and which schedules that
+ran in the session were deleted with it (`schedules_deleted`). The answer to
+`DELETE /api/topics/{id}` says the same of the topic's sessions, with how many
+there were and which of them, and which workflow runs, were stopped.
+
 ## Conversation branching
 
 Any message in a conversation can be branched from, creating a sibling thread
@@ -1440,10 +1457,14 @@ Swage starts the program for each turn, hands it the conversation and serves
 it the session's tools while the turn runs. The program's own agent does the
 work from there and its reply becomes the turn's reply. The next turn goes on
 in the conversation the program keeps, as long as the program finished the
-turn before it and the provider, its command and the session's folders are the
-same. Otherwise the program is handed the whole conversation afresh, as it is
-at every turn of a session on a paired remote device. Text only: an image
-attached to a message is refused.
+turn before it, the provider, its command and the session's folders are the
+same, and the conversation has not [opened
+afresh](agents-and-permissions.md#what-a-conversation-opens-with). A change of
+model or an added tool opens it afresh too, but there the program still goes
+on where its instructions are the same and it was told of no change to them.
+Otherwise the program is handed the whole conversation afresh, as it is at
+every turn of a session on a paired remote device. Text only: an image attached
+to a message is refused.
 
 - Claude Code has no tools but the session's. Its commands, edits and reads
   are the session's own tool calls, with the same permissions, approval cards
@@ -1858,6 +1879,9 @@ later. **When** takes one of three timings:
 
 Each run starts a new session, or continues one you choose, which lets every run
 see the ones before it. You cannot change that choice once the schedule is made.
+A schedule an agent made runs under that agent's
+[permission preset](agents-and-permissions.md#permission-presets) where it
+allows less than the session's own.
 With **Check first**, a model you name decides before each run whether there is
 anything to do.
 
@@ -1919,7 +1943,9 @@ the script read the value as it runs, for instance from a file its agent can
 read.
 
 The script runs with `sh` as a command of the schedule's own agent: in the
-same workspace, under the same permissions and in the same sandbox. Nobody is
+same workspace, under the same permissions and in the same sandbox. Where an
+agent made the schedule, its script is held to that agent's permission preset
+as the rest of the run is. Nobody is
 there to answer a question, so an agent that has to ask before it runs a
 command cannot run a script, and the run fails saying so. A schedule that
 starts a new session each time and has no workspace gives its script a
@@ -2471,7 +2497,11 @@ run `V8_FROM_SOURCE=1 cargo build --locked --bin swage`. This asks the
 
 Going Back or Forward to the conversation that is already open keeps it as it
 is, even through a brief network failure. A link to a conversation that has
-been deleted opens a new session with a notice.
+been deleted opens a new session with a notice. A page left open on a
+conversation that is then deleted, by itself or with its topic, from another
+tab or by an agent, does the same, and says that it was deleted. A session
+not yet started in a topic that is deleted starts in no topic. A schedule's run whose session has been
+deleted says so in place of the link to it.
 
 ## Hosted documentation
 
@@ -2936,9 +2966,15 @@ driver — declares a `[process]` instead of a script: a command in the
 package the gateway starts for a session on its first call to one of the
 plugin's tools, keeps for that session, and stops when the session closes,
 after `idle_secs` without a call (300 by default), when a newer revision of
-the plugin is installed, when the plugin is removed, at the plugin's next
-tool call after the session's turns move to another sandbox boundary (the
-process then starts again under the new one), or when the gateway stops.
+the plugin is installed, when the plugin is removed, when what it may reach
+changes, or when the gateway stops. What it may reach changes when you save
+the sandbox's settings, switch the session's permissions, change a topic's
+folders, or forget a folder or running without the sandbox that you had
+allowed. The process then stops at once or, if
+the session is in a turn, within a minute of that turn ending. It starts under
+the new limits when the plugin is next called. A process whose limits no longer
+match the session's also stops as the session's next turn starts, or when that
+turn cannot run because the sandbox did not start.
 Each stop is announced to the process with its reason (`session_closed`,
 `idle`, `superseded`, `removed`, `boundary_changed` or
 `gateway_stopping`). The audit trail records a start as

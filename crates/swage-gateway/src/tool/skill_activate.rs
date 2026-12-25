@@ -122,7 +122,7 @@ impl Tool for SkillActivateTool {
         })?;
         gateway.skill_files.activate(state, skill);
         let skill = crate::turn::active_skill_from_definition(skill, 0);
-        Ok(match gateway.skill_files.carry(&skill) {
+        Ok(match gateway.skill_files.carried(&skill) {
             None => skill.activation_result(),
             Some(place) => json!({
                 "name": name,
@@ -191,6 +191,10 @@ mod tests {
         let first = load().await.unwrap();
         assert_eq!(first["instructions"].as_str().unwrap().trim(), "Topic body");
         assert_eq!(first["directory"], json!(notes));
+        // Until its answer is the model's, a call has told the model nothing:
+        // a program that made the call may have kept it to itself.
+        assert_eq!(load().await.unwrap(), first);
+        strategy.model_answered(&first.to_string());
         let again = load().await.unwrap();
         assert_eq!(again.get("instructions"), None, "{again}");
         assert_eq!(again["status"], ALREADY_ACTIVE_ABOVE);

@@ -10,13 +10,26 @@
 //! behind the turn that was stopped. It was admitted before the rows went,
 //! so stopping the conversations that were deleted again afterwards reaches
 //! it, and nothing is admitted later: admission reads the conversation first.
+//!
+//! Whoever asked for the deletion is told what it did besides: whether work
+//! was stopped, which schedules went with it, and what became of the folders
+//! Swage made for the conversations' agents ([`folders`]).
 
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 use swage_core::GatewayError;
+use swage_protocol::client::conversation::{
+    ConversationDeletionResponse, DeletedSchedule, KeptFolder,
+};
+use swage_protocol::client::schedule::SessionPolicy;
+use swage_protocol::client::topic::TopicDeletionResponse;
 use swage_protocol::client::workflow::WorkflowRunCancellation;
 use uuid::Uuid;
+
+mod folders;
 
 use crate::{
     config_change::{Changed, RouteCaller, record_callers_change},
@@ -26,26 +39,41 @@ use crate::{
 
 /// Delete a conversation, stopping what runs in it, and record the deletion
 /// as `caller`'s. The record is filed under no conversation, since the
-/// deletion would take one filed under this.
+/// deletion would take one filed under this. Returns what the deletion did
+/// besides.
 pub(crate) async fn delete_conversation(
     state: &AppState,
     id: Uuid,
     caller: &RouteCaller,
-) -> Result<(), GatewayError> {
+) -> Result<ConversationDeletionResponse, GatewayError> {
     let session = state
         .storage
         .get_session(id)
         .await?
         .ok_or(GatewayError::ConversationNotFound { id })?;
-    stop_work(state, id).await;
+    let own_folders = folders::of_session(state, &session).await;
+    let attached = folders::attached_folders(state).await?;
+    let schedules_deleted = schedules_running_in(
+        state,
+        |policy| matches!(policy, SessionPolicy::Continuation { session_id } if *session_id == id),
+    )
+    .await?;
+    let mut stopped_work = stop_work(state, id).await;
     ConversationService::new(state.storage.clone(), state.topic_store.clone())
         .with_broadcast(state.broadcast.clone())
         .delete_conversation(id)
         .await?;
     // A schedule's run working in it ended with it.
     crate::schedule::notify_schedules_changed(state);
-    stop_work(state, id).await;
+    stopped_work |= stop_work(state, id).await;
     state.turn_ownership.forget_stopped(id);
+    let folders = folders::remove(state, own_folders, &HashSet::from([id]), &attached).await;
+    let deletion = ConversationDeletionResponse {
+        stopped_work,
+        folders_removed: folders.removed,
+        folders_kept: folders.kept,
+        schedules_deleted,
+    };
     record_callers_change(
         state,
         caller,
@@ -55,7 +83,15 @@ pub(crate) async fn delete_conversation(
             conversation: Some(id),
         },
         "delete_conversation",
-        "Deleted a conversation",
+        &in_words(
+            "Deleted a conversation",
+            deletion
+                .stopped_work
+                .then(|| "stopped the work running in it".to_owned()),
+            &deletion.folders_removed,
+            &deletion.folders_kept,
+            &deletion.schedules_deleted,
+        ),
         Some(json!({
             "agent_id": session.agent_id,
             "topic_id": session.topic_id,
@@ -63,7 +99,62 @@ pub(crate) async fn delete_conversation(
         })),
         None,
     )
-    .await
+    .await?;
+    Ok(deletion)
+}
+
+/// `deleted`, with what the deletion did besides, as the audit trail's
+/// record of it says it.
+pub(crate) fn in_words(
+    deleted: &str,
+    stopped: Option<String>,
+    folders_removed: &[String],
+    folders_kept: &[KeptFolder],
+    schedules_deleted: &[DeletedSchedule],
+) -> String {
+    let mut parts = vec![deleted.to_owned()];
+    parts.extend(stopped);
+    if !folders_removed.is_empty() {
+        parts.push(format!(
+            "removed the folders made for it: {}",
+            folders_removed.join(", ")
+        ));
+    }
+    parts.extend(
+        folders_kept
+            .iter()
+            .map(|folder| format!("kept {}, because {}", folder.path, folder.because)),
+    );
+    if !schedules_deleted.is_empty() {
+        let schedules: Vec<_> = schedules_deleted
+            .iter()
+            .map(|schedule| format!("“{}”", schedule.message))
+            .collect();
+        parts.push(format!(
+            "deleted the schedules that ran in it: {}",
+            schedules.join(", ")
+        ));
+    }
+    parts.join("; ")
+}
+
+/// The schedules whose runs go to a session `runs_in` picks out, which a
+/// deletion of that session or of its topic takes with it.
+async fn schedules_running_in(
+    state: &AppState,
+    runs_in: impl Fn(&SessionPolicy) -> bool,
+) -> Result<Vec<DeletedSchedule>, GatewayError> {
+    Ok(state
+        .storage
+        .list_schedules()
+        .await?
+        .into_iter()
+        .filter(|schedule| runs_in(&schedule.session_policy))
+        .map(|schedule| DeletedSchedule {
+            id: schedule.id,
+            message: schedule.message,
+        })
+        .collect())
 }
 
 /// How long a topic's deletion waits for the workflow runs in it to end.
@@ -73,13 +164,13 @@ const RUNS_END_WITHIN: Duration = Duration::from_secs(30);
 const RUNS_END_POLL: Duration = Duration::from_millis(25);
 
 /// Delete a topic with its conversations and workflow runs, stopping those
-/// still running. A topic that cannot be deleted is refused before anything
-/// in it is stopped.
+/// still running, and say what the deletion did besides. A topic that cannot
+/// be deleted is refused before anything in it is stopped.
 pub(crate) async fn remove_topic(
     state: &AppState,
     id: Uuid,
     caller: &RouteCaller,
-) -> Result<(), GatewayError> {
+) -> Result<TopicDeletionResponse, GatewayError> {
     TopicService::for_gateway(state)
         .check_deletable(id)
         .await
@@ -89,18 +180,33 @@ pub(crate) async fn remove_topic(
             }
             other => other,
         })?;
+    // A folder a person attached to the topic is theirs after it has gone.
+    let attached = folders::attached_folders(state).await?;
+    let mut own_folders: HashMap<Uuid, Vec<PathBuf>> = HashMap::new();
+    let mut conversations_stopped = BTreeSet::new();
+    let mut workflow_runs_stopped = BTreeSet::new();
     // A run goes on in its record until it has wound down, and is the
     // topic's until then. Each pass also stops what began since the last.
     let deadline = Instant::now() + RUNS_END_WITHIN;
-    let sessions = loop {
+    let (sessions, schedules_deleted) = loop {
         // A run starts conversations of its own, so the runs go first.
-        let unstopped = stop_workflow_runs(state, id, caller).await?;
-        for session in state.storage.list_by_topic(id).await? {
-            stop_work(state, session.id).await;
+        let unstopped = stop_workflow_runs(state, id, caller, &mut workflow_runs_stopped).await?;
+        let in_topic = state.storage.list_by_topic(id).await?;
+        for session in &in_topic {
+            if stop_work(state, session.id).await {
+                conversations_stopped.insert(session.id);
+            }
+            own_folders.insert(session.id, folders::of_session(state, session).await);
         }
+        let in_topic: HashSet<Uuid> = in_topic.iter().map(|session| session.id).collect();
+        let schedules = schedules_running_in(state, |policy| match policy {
+            SessionPolicy::Fresh { topic_id, .. } => *topic_id == Some(id),
+            SessionPolicy::Continuation { session_id } => in_topic.contains(session_id),
+        })
+        .await?;
         if let Some(sessions) = crate::plugin::installation::delete_topic(state, id).await? {
             crate::schedule::notify_schedules_changed(state);
-            break sessions;
+            break (sessions, schedules);
         }
         if Instant::now() >= deadline {
             return Err(GatewayError::TopicConflict(format!(
@@ -111,27 +217,47 @@ pub(crate) async fn remove_topic(
         }
         tokio::time::sleep(RUNS_END_POLL).await;
     };
-    for session_id in sessions {
-        stop_work(state, session_id).await;
-        state.turn_ownership.forget_stopped(session_id);
+    for session_id in &sessions {
+        // A page open on a conversation reads it again on this, as it does
+        // for one deleted by itself, and finds it gone.
+        crate::service::announce_session_updated(&state.broadcast, *session_id);
+        if stop_work(state, *session_id).await {
+            conversations_stopped.insert(*session_id);
+        }
+        state.turn_ownership.forget_stopped(*session_id);
     }
-    Ok(())
+    let deleted: HashSet<Uuid> = sessions.iter().copied().collect();
+    let own_folders = sessions
+        .iter()
+        .filter_map(|session_id| own_folders.remove(session_id))
+        .flatten()
+        .collect();
+    let folders = folders::remove(state, own_folders, &deleted, &attached).await;
+    Ok(TopicDeletionResponse {
+        conversations_deleted: u32::try_from(sessions.len()).unwrap_or(u32::MAX),
+        conversations_stopped: conversations_stopped.into_iter().collect(),
+        workflow_runs_stopped: workflow_runs_stopped.into_iter().collect(),
+        folders_removed: folders.removed,
+        folders_kept: folders.kept,
+        schedules_deleted,
+    })
 }
 
-/// Ask every workflow run open in the topic to stop, for `caller`. Returns
-/// why one could not be asked, such as a run between two states: the next
-/// pass asks it again.
+/// Ask every workflow run open in the topic to stop, for `caller`, adding
+/// each that was asked to `stopped`. Returns why one could not be asked,
+/// such as a run between two states: the next pass asks it again.
 async fn stop_workflow_runs(
     state: &AppState,
     topic_id: Uuid,
     caller: &RouteCaller,
+    stopped: &mut BTreeSet<Uuid>,
 ) -> Result<Option<String>, GatewayError> {
     let mut unstopped = None;
     for run in state.storage.list_workflow_runs(topic_id).await? {
         if crate::tool::workflow_run_status::is_terminal_run_state(&run.state) {
             continue;
         }
-        let stopped = crate::workflow::cancel_workflow_run(
+        let asked = crate::workflow::cancel_workflow_run(
             state,
             run.id,
             WorkflowRunCancellation {
@@ -142,26 +268,31 @@ async fn stop_workflow_runs(
             },
         )
         .await;
-        if let Err(error) = stopped {
-            unstopped = Some(error.message().to_owned());
+        match asked {
+            Ok(_) => {
+                stopped.insert(run.id);
+            }
+            Err(error) => unstopped = Some(error.message().to_owned()),
         }
     }
     Ok(unstopped)
 }
 
 /// Stop every turn and reply control running in a conversation, wait for
-/// each to end, and stop its plugin processes.
-async fn stop_work(state: &AppState, session_id: Uuid) {
+/// each to end, and stop its plugin processes. Returns whether any work was
+/// running there.
+async fn stop_work(state: &AppState, session_id: Uuid) -> bool {
     // A turn's Stop leaves the hooks told of its end running, and the turn
     // is not over until they are.
     let _closed = state.plugin_invocations.close_session(session_id);
-    state
+    let stopped = state
         .session_authority
         .transition(session_id)
         .await
         .stop_and_drain()
         .await;
     state.plugins.stop_session(session_id).await;
+    stopped > 0
 }
 
 #[cfg(test)]

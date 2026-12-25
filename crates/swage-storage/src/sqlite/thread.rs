@@ -846,8 +846,8 @@ impl ThreadStore for SqliteStorage {
 
                     tx.execute(
                         "INSERT INTO turn_openings
-                         (turn_id, opening_json, opened_for, changes_json, told_text)
-                         SELECT ?2, opening_json, opened_for, changes_json, told_text
+                         (turn_id, opening_json, opened_for, changes_json, told_text, lent_json)
+                         SELECT ?2, opening_json, opened_for, changes_json, told_text, lent_json
                          FROM turn_openings WHERE turn_id = ?1",
                         params![original_turn_id, &child_turn_id],
                     )?;

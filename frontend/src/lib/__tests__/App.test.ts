@@ -14,7 +14,7 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import * as workSurface from "../api/work-surface";
 import type { ServerEvent } from "../types";
 import App from "../../App.svelte";
-import { abandonThread, createBranch, createConversation, getConversation, getThread, listBranches, listConversations } from "../api/conversations";
+import { abandonThread, createBranch, createConversation, deleteConversation, getConversation, getThread, listBranches, listConversations } from "../api/conversations";
 import { listEffectiveAgentDefinitions } from "../api/agent-definitions";
 import { makeAgentDefinition } from "./fixtures/agent-definitions";
 import { listRecentSessions } from "../api/sessions";
@@ -116,6 +116,7 @@ const wsClient = {
   onStatusChange: vi.fn(),
   hasWaitingFrames: vi.fn(() => false),
   onWaitingOver: vi.fn(),
+  onMissing: vi.fn(),
   takeBackMessages: vi.fn(),
 } satisfies WebSocketClient;
 
@@ -132,6 +133,7 @@ vi.mock("../protocol/client", async (importOriginal) => ({
 // Most journeys drive the page through the stand-in above. One about the
 // connection itself puts the real client here, over the mock socket.
 let socketClient: () => WebSocketClient = () => wsClient;
+const realClients: WebSocketClient[] = [];
 vi.mock("../api/websocket", () => ({
   createWebSocketClient: () => socketClient(),
 }));
@@ -261,6 +263,10 @@ describe("ambient channel control path", () => {
       unmount(component);
       component = undefined;
     }
+    // Closing the tab ends the page's connections; unmounting it does not. One
+    // left waiting to dial again would open a socket seconds later, in the
+    // middle of another test.
+    for (const client of realClients.splice(0)) client.disconnect();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.useRealTimers();
@@ -724,7 +730,11 @@ describe("ambient channel control path", () => {
 
     beforeEach(async () => {
       const actual = await vi.importActual<typeof import("../api/websocket")>("../api/websocket");
-      socketClient = () => actual.createWebSocketClient({ wsBaseUrl: "ws://fixture" });
+      socketClient = () => {
+        const client = actual.createWebSocketClient({ wsBaseUrl: "ws://fixture" });
+        realClients.push(client);
+        return client;
+      };
     });
     afterEach(() => { socketClient = () => wsClient; });
 
@@ -1390,8 +1400,13 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(unsent()?.querySelector("header .margin-note")?.textContent).toBe("not sent"));
       expect(shelf.kept.has("sent:written")).toBe(true);
 
+      vi.mocked(deleteConversation).mockResolvedValue({
+        stopped_work: false, folders_removed: [], folders_kept: [], schedules_deleted: [],
+      });
       flushSync(() => document.querySelector<HTMLButtonElement>('[aria-label="Session actions"]')!.click());
       flushSync(() => button("Delete session…")!.click());
+      // The question waits to learn which schedules run in the session.
+      await vi.waitFor(() => expect(button("Delete session")!.disabled).toBe(false));
       flushSync(() => button("Delete session")!.click());
 
       await vi.waitFor(() => expect(shelf.kept.has("sent:written")).toBe(false));

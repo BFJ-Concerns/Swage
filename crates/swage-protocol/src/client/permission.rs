@@ -38,6 +38,20 @@ impl PermissionPreset {
         }
     }
 
+    /// The one of the two that lets an agent do less.
+    pub fn narrower(self, other: Self) -> Self {
+        let room = |preset| match preset {
+            Self::ReadOnly => 0,
+            Self::Workspace => 1,
+            Self::Unrestricted => 2,
+        };
+        if room(other) < room(self) {
+            other
+        } else {
+            self
+        }
+    }
+
     pub fn allows_changes(self) -> bool {
         self != Self::ReadOnly
     }
@@ -78,4 +92,22 @@ pub enum PermissionPresetResponse {
         offered: Vec<AnswerScope>,
         prompt: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PermissionPreset::{ReadOnly, Unrestricted, Workspace};
+
+    #[test]
+    fn the_narrower_preset_is_the_one_that_lets_an_agent_do_less() {
+        for (one, other, narrower) in [
+            (ReadOnly, Workspace, ReadOnly),
+            (ReadOnly, Unrestricted, ReadOnly),
+            (Workspace, Unrestricted, Workspace),
+            (Unrestricted, Unrestricted, Unrestricted),
+        ] {
+            assert_eq!(one.narrower(other), narrower);
+            assert_eq!(other.narrower(one), narrower);
+        }
+    }
 }

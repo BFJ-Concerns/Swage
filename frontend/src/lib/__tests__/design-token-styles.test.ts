@@ -117,6 +117,7 @@ describe("design token styles", () => {
         schedule_id: id,
         trigger: "tick",
         state: entry.state,
+        session_deleted: false,
         created_at: "2026-01-01T00:00:00Z",
       };
       return { runs: [run] };

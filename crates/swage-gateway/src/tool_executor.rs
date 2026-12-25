@@ -555,6 +555,10 @@ impl GatewayExecutionStrategy {
 
 #[async_trait]
 impl ToolExecutionStrategy for GatewayExecutionStrategy {
+    fn model_answered(&self, content: &str) {
+        self.skill_files.model_answered(content);
+    }
+
     fn conversation_compacted(&self, messages: &[swage_core::ChatMessage]) {
         self.skill_files.conversation_compacted(messages);
     }

@@ -1,3 +1,4 @@
+import { ApiError } from "./api/error";
 import { openSharedWorkSurfaceChannel } from "./api/work-surface";
 import type { WorkSurfaceChannel } from "./api/work-surface";
 
@@ -12,6 +13,8 @@ export interface OpenConversationWatch {
   refresh(): Promise<void>;
   /** Re-read the open conversation's branches from the gateway. */
   refreshBranches(): Promise<void>;
+  /** The open conversation is no longer in the gateway: it was deleted. */
+  deleted(conversationId: string): void;
 }
 
 /**
@@ -22,7 +25,8 @@ export interface OpenConversationWatch {
  * been answered before the change. Its transcript is read again only when
  * this tab does not hold its socket: the turn's own events go to the tab
  * that does, so a turn that starts, stops or settles reaches this one only
- * as that signal.
+ * as that signal. A deletion is announced by the same signal, and a read
+ * the gateway then answers with "not found" is how this tab learns of it.
  */
 export function watchOpenConversation(
   watch: OpenConversationWatch,
@@ -40,17 +44,23 @@ export function watchOpenConversation(
     transcriptOwed ||= alreadyOpen;
     if (refreshing) return;
     refreshing = true;
-    // A failed read leaves the conversation as it was shown.
-    const quietly = (read: Promise<void>) => read.catch(() => undefined);
     try {
       while (pending) {
         pending = false;
         const transcript = transcriptOwed && !watch.holdsSocket();
         transcriptOwed = false;
+        const open = watch.openConversationId();
+        let missing = false;
+        // A failed read leaves the conversation as it was shown, unless
+        // what it failed on is that the conversation is not there.
+        const quietly = (read: Promise<void>) => read.catch((error: unknown) => {
+          missing ||= error instanceof ApiError && error.status === 404;
+        });
         await Promise.all([
           transcript ? quietly(watch.refresh()) : undefined,
           quietly(watch.refreshBranches()),
         ]);
+        if (missing && open !== null && watch.openConversationId() === open) watch.deleted(open);
       }
     } finally {
       refreshing = false;

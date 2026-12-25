@@ -32,6 +32,24 @@ pub use swage_protocol::client::conversation::{
     ConversationListResponse, CreateConversationRequest, RecentSessionsQuery,
 };
 
+/// The service that opens a conversation for `caller`. One an agent opens
+/// keeps the work it was opened in ([`crate::work_behind`]) and starts under
+/// no freer a permission preset than that work runs under.
+async fn service_opening_for(
+    state: &AppState,
+    caller: &RouteCaller,
+) -> Result<ConversationService, ApiError> {
+    let work = crate::work_behind::of_caller(state, caller).await?;
+    let limit = crate::permission_preset::limit_of(state, &work).await?;
+    Ok(
+        ConversationService::new(state.storage.clone(), state.topic_store.clone())
+            .with_broadcast(state.broadcast.clone())
+            .with_config(state.active_config(), state.config_root.clone())
+            .opened_in(work)
+            .held_to(limit),
+    )
+}
+
 /// `POST /api/conversations` — create a new conversation.
 ///
 /// Returns 201 Created with the new conversation's metadata.
@@ -43,11 +61,7 @@ pub async fn create_conversation(
     caller: RouteCaller,
     payload: Option<Json<CreateConversationRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let config = state.active_config();
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
-        .with_broadcast(state.broadcast.clone())
-        .with_config(config, state.config_root.clone())
-        .opened_in(crate::work_behind::of_caller(&state, &caller).await?);
+    let svc = service_opening_for(&state, &caller).await?;
     let request = payload.map(|Json(request)| request).unwrap_or_default();
     let resp: ConversationResponse = svc.create_conversation_from_request(request).await?;
     Ok((
@@ -200,11 +214,7 @@ pub async fn create_topic_session(
     Path(topic_id): Path<Uuid>,
     payload: Option<Json<CreateConversationRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let config = state.active_config();
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
-        .with_broadcast(state.broadcast.clone())
-        .with_config(config, state.config_root.clone())
-        .opened_in(crate::work_behind::of_caller(&state, &caller).await?);
+    let svc = service_opening_for(&state, &caller).await?;
     let request = payload.map(|Json(request)| request).unwrap_or_default();
     let resp = svc
         .create_session_in_topic_from_request(topic_id, request)
@@ -217,13 +227,15 @@ pub async fn create_topic_session(
 
 /// `DELETE /api/conversations/:id` — delete a conversation.
 ///
-/// Returns 204 No Content on success, 404 if not found, or 409 where an
-/// agent asks to delete the conversation it is running in.
+/// Answers with what the deletion did besides removing the conversation:
+/// whether work in it was stopped, which schedules went with it, and what
+/// became of the folders Swage made for it. 404 if not found, or 409 where
+/// an agent asks to delete the conversation it is running in.
 pub async fn delete_conversation(
     State(state): State<AppState>,
     caller: RouteCaller,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Json<swage_protocol::client::conversation::ConversationDeletionResponse>, ApiError> {
     if caller.is_session(id) {
         return Err(ApiError::conflict(
             "This is the conversation you are running in, and it cannot be deleted while it \
@@ -232,8 +244,9 @@ pub async fn delete_conversation(
         ));
     }
     crate::stand_in::to_its_end(async move {
-        crate::removal::delete_conversation(&state, id, &caller).await?;
-        Ok(StatusCode::NO_CONTENT)
+        Ok(Json(
+            crate::removal::delete_conversation(&state, id, &caller).await?,
+        ))
     })
     .await
 }
