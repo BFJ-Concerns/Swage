@@ -1,5 +1,5 @@
 ---
-description: How Swage defines agents (including conversational authoring and the API), reads operator guidance from AGENTS.md, resolves tool permissions, enforces approval, isolates tool execution, handles delegated grant inheritance, resolves effort per model, configures context assembly and compaction, controls experimentation and variant selection, handles wall-triggered succession, and configures voice transcription and synthesis
+description: How Swage defines agents (including conversational authoring and the API), reads operator guidance from AGENTS.md, resolves tool permissions, enforces approval, isolates tool execution, handles delegated grant inheritance, resolves effort per model, configures context assembly and compaction, controls experimentation and variant selection, carries on a session whose calls keep failing, and configures voice transcription and synthesis
 ---
 
 # Agents and permissions
@@ -130,9 +130,10 @@ Approval requirements belong in configuration files, not in a definition.
 
 After creating or editing, reload the page. Open **Settings → Agents** to
 read the definition's instructions, model preference, tool permissions,
-skills and output contract. Its name is also available under **Agent** in
-the new-session picker for the scope where it is visible. Creating a
-definition does not switch the conversation you are in to that agent.
+skills and output contract, and any [tools it names but does not
+get](#tools-a-definition-names-but-does-not-get). Its name is also available
+under **Agent** in the new-session picker for the scope where it is visible.
+Creating a definition does not switch the conversation you are in to that agent.
 
 Every creation, edit and deletion records the whole definition before and
 afterwards. In **Activity**, choose **Record** and then **Setting
@@ -184,7 +185,7 @@ out](#tools-a-wildcard-leaves-out).
 | Tool | What it reads or changes |
 |---|---|
 | `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic, and choose the agent new conversations there start as, which a session that reviews actions asks you about first, as with `topic`. |
-| `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
+| `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex, Antigravity, Claude subscription and plugin providers, and a new or changed default effort for a model that is served no effort control. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. Attaching, trusting or relinking a folder, and choosing the starting agent, widen what later sessions can reach, and listing the machine's folders reads outside the session's own, so a session that reviews actions asks you before any of these, even in a sandboxed turn. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
 | `security_settings` | The installation or topic security settings, including the preset for new sessions. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. It reads the permission preset of the session it runs in and cannot change it. The gateway token check is installation-wide. |
 | `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway where Settings offers to. In a Workspace session it asks you before it changes which plugins stand around provider calls, since their code runs outside the sandbox. An agent that was handed its work, and one in a turn nobody attends, as on a schedule, make that change without asking. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
@@ -241,9 +242,10 @@ wildcard never grants them: see [Tools a wildcard leaves
 out](#tools-a-wildcard-leaves-out). In a session that reviews actions, each
 change is asked about first, even in a sandboxed turn.
 
-- `conversation_turn` sends a message to another conversation, and with
-  `conversation`'s branching does what Edit and resend, Ask again and
-  Retry do there. It also runs a control a plugin offers on a reply.
+- `conversation_turn` sends a message to another conversation. With
+  `conversation`'s branching it does there what **Edit message**, **Ask
+  again** and **Try again** do in the web UI. It also runs a control a plugin
+  offers on a reply.
 - `pending_question` lists the questions conversations are waiting on you
   to answer, as Activity shows them, and answers one, with any scope the
   question offers. An answer it remembers never applies to the agent's own
@@ -332,13 +334,11 @@ service is used on.
 again, unless a wider answer still allows it. A forgotten answer is recorded as forgotten by you or by the agent, in
 the conversation it worked in.
 
-`recovery_export` captures a recovery export and lists those captured, as
-Settings → Recovery does, each by what it counts. An export carries the value
-of every secret Swage stores itself, so no agent reads one: you download it
-from Settings → Recovery. A secret read from an environment variable or a file
-is in the export by where it is read from, without its value, so the machine
-you move to needs that variable or file too. The gateway keeps the last twenty
-exports in memory, until it restarts.
+`recovery_export` captures a [recovery
+export](interfaces-and-tooling.md#recovery-exports) and lists those captured, as
+Settings → Recovery does, each by what it counts. An export carries the value of
+every secret Swage stores itself, so no agent reads one: you download it from
+Settings → Recovery.
 
 None of these tools changes the permission preset of a conversation, the
 agent's own or any other. You switch it from the **Permissions** menu in
@@ -459,8 +459,6 @@ listing** with the listed level where the listing declares one, **No
 effort** otherwise. A level the model is no longer served stays shown as
 unavailable while it is set. The same setting can be written in
 `config.toml`:
-
-A model entry with a default effort looks like this:
 
 ```toml
 [models.entries.sonnet]
@@ -673,11 +671,22 @@ sites or a remembered answer cover it.
 
 ### Skipping questions
 
-Setting `dangerously_skip_permissions = true` in the session or gateway
-startup configuration answers every question — approvals, locations, sites
-and hooks — without asking. The grants still apply: the dispatcher keeps the
-agent's allow list, bundles and explicit denies, and a read-only session
-still refuses changes.
+One line in a `config.toml` has Swage allow everything it would otherwise ask
+you about: approvals, locations, sites and hooks. Write it at the top of the
+file, above the first `[table]`:
+
+```toml
+dangerously_skip_permissions = true
+```
+
+In the install's `config.toml` it covers every session, once the gateway has
+restarted. In a topic's or an agent's `config.toml` it covers the sessions
+there, from their next turn. A topic cannot turn it off while the install has
+it on. Settings has no control for it, but **Settings → Security** says
+**Questions: skipped** where it is on.
+
+The grants still apply: the agent's allow list, bundles and explicit denies
+hold, and a read-only session still refuses changes.
 
 ### Default grants
 
@@ -726,6 +735,28 @@ among them. To give it to one agent alone, put the `allow` list in that
 agent's own `config.toml` instead (see [How the overlay
 works](#how-the-overlay-works) for where it is) and name the tool in its
 definition as well.
+
+### Tools a definition names but does not get
+
+An agent definition can name a tool that another rule withholds. **Settings →
+Agents** lists such names under **Tools it does not get**, each with the rule
+that withholds it and what to change:
+
+| Why | What to change |
+|---|---|
+| The tool is not allowed on this installation | Name it in **Tool allow rules** under **Settings → Tools** |
+| **Tool deny rules** withhold it | Change the rule under **Settings → Tools**, which may be a pattern that matches the name |
+| The topic's or the agent's own `config.toml` withholds it | Change the rules under `[tools]` in that file |
+| The name is one of the **Tool bundles** in **Settings → Tools** | Name the tools you want from it one by one in the definition |
+
+A name under two rules needs both changed. `*` is listed only where it gives
+none of the tools it stands for. A tool the definition itself denies is left
+out.
+
+The agent is told of these tools as its turn opens, and asked to say so when its
+work needs one. An agent that creates or edits a definition is told of them too.
+The [turn context inspector](interfaces-and-tooling.md#turn-context-inspector)
+shows them for one turn.
 
 ### Resolution order
 
@@ -812,8 +843,9 @@ session preset. It is empty under unrestricted or with questions skipped.
 Where a workspace turn meant to run sandboxed runs without the sandbox, it
 lists every tool that can change something. The gateway attaches the record to the delegated assembly
 report and emits it in the `ContextAssembled` event.
-The child's model is not told these lists; they are enforced when each call
-is dispatched.
+The child's model is not told these lists, which are enforced when each call
+is dispatched. It is told only of tools its definition [names but does not
+get](#tools-a-definition-names-but-does-not-get).
 
 ## Topic-targeted session creation
 
@@ -952,15 +984,17 @@ confines it, for the install or a topic, in `config.toml` or under
 
 Under `proxy`, every destination is recorded in the audit trail as an
 `egress_connection` event. A host matching `sandbox.egress_hosts` (an exact
-host, or `*.suffix` for a host and every name beneath it) is reached; any
-other host is put to the request judge (`[judge] model`), and without its
-yes the connection is refused. With no judge configured, only the listed
-hosts are reachable. A host you take off the list is like any other from the
-next turn, for a command, a Python run and a plugin's process: the judge, if
-you have one, is asked about it. No connection made before that stays open: a
-command and a Python run end with their turn, and a plugin's process that is
-kept for later calls loses its connections when the turn that called it ends. The browser an
-agent drives goes by its own list of sites and not by this one.
+host, or `*.suffix` for a host and every name beneath it) is reached. Any
+other host is put to the request judge, a model you name to decide such
+requests, and without its yes the connection is refused. The judge is off
+until you name one (see [Requests beyond the
+grants](#requests-beyond-the-grants)), and with none only the listed hosts are
+reachable. A host you take off the list is like any other from the next turn,
+for a command, a Python run and a plugin's process: the judge, if you have
+one, is asked about it. No connection made before that stays open: a command
+and a Python run end with their turn, and a plugin's process that is kept for
+later calls loses its connections when the turn that called it ends. The
+browser an agent drives goes by its own list of sites and not by this one.
 
 ### What a command cannot do as you
 
@@ -974,10 +1008,11 @@ script or plugin process is refused both, whatever `sandbox.network` says:
   this machine and any other. Under `proxy`, the recording proxy
   refuses every address of this machine at that port, listed in
   `egress_hosts` or not. Under `none` there is nothing to reach. The browser
-  an agent drives is refused it too: no page opens or calls any address of
+  an agent drives is refused it too: no page opens or fetches any address of
   this machine at that port, by any name, though you list the host for the
-  browser. A page cannot have the browser fetch the gateway ahead of a click
-  either. A listed host's other ports, such as a development server's, open.
+  browser, and the gateway turns away a WebSocket a page opens to it. Nor can a
+  page have the browser fetch the gateway ahead of a click. A listed host's
+  other ports, such as a development server's, open.
 - **Local (Unix) sockets.** The session and system buses, Docker, Podman and
   containerd, a database's socket, a terminal multiplexer, the display: all
   are refused. A command reaches the servers it starts itself, sockets in the
@@ -1202,7 +1237,7 @@ you also choose how far your answer reaches.
 
 | Question | When it is asked |
 |---|---|
-| A tool's call | The tool is on the `require_approval` list, or a hook asked for a review |
+| A tool's call | The tool is on the `require_approval` list, a hook asked for a review, or the call is one a session that reviews actions always asks about, such as installing a plugin (see [Configuration in conversation](#configuration-in-conversation)) |
 | Trusting a skill | In a sandboxed turn, a call that needs review loads a skill or runs one of an active skill's scripts directly |
 | A location, for reading or for writing | A file tool reaches a directory outside the session's granted locations |
 | Running without the sandbox | The sandbox could not start (see above) |
@@ -1623,25 +1658,26 @@ its own way, and each says below what it does where it cannot:
 
 ### Wall-triggered succession
 
-A session that keeps hitting walls continues on a successor built from a
-blind diagnosis, regardless of how large the context is. Swage checks two
-triggers across the six most recent completed, incomplete, failed or
-interrupted turns.
+When a session's calls or turns keep failing, Swage has models work out what
+went wrong and carries the session on from their account in place of the older
+messages, however small the context still is. Such a repeated failure is
+called a wall. Swage finds one in the six most recent completed, incomplete,
+failed or interrupted turns when there are:
 
-- Three failures of the identical tool call (same tool, same arguments)
+- three failures of the identical tool call (same tool, same arguments)
   anywhere in that window, or
 - at least five failed tool calls and failed turns combined.
 
-The first trigger takes precedence when both are present.
+Where both hold, the repeated call is the one reported.
 
-When walls trigger succession, the older history is read once. Separate
+The older history is then read once. Separate
 readers each report on part of it: what that part established and where the
 work went wrong. The readers share the history by size, so a few large tool
 results do not leave one reader with nearly all of it. Two writers then work
 from the readers' reports, side by side and without the messages: one writes
 the notes on what the conversation established, under the session's summary
-instructions, and the other a synthesis of what went wrong. The successor
-carries the notes, so work unrelated to the walls is kept, followed by the
+instructions, and the other a synthesis of what went wrong. The session goes
+on with the notes, so work unrelated to the walls is kept, followed by the
 synthesis.
 
 - A turn whose walls match the set the previous diagnosis answered carries
