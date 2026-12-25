@@ -183,6 +183,43 @@ pub struct ConversationEffortResponse {
     pub effort: Option<Effort>,
 }
 
+/// A folder Swage made for a conversation's agent to keep files in, left on
+/// the disk when the conversation was deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct KeptFolder {
+    pub path: String,
+    /// Why it was kept, in words for the person.
+    pub because: String,
+}
+
+/// A schedule deleted with the conversation or the topic it ran in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct DeletedSchedule {
+    pub id: Uuid,
+    /// The message the schedule sent on each run.
+    pub message: String,
+}
+
+/// What deleting a conversation did besides removing it and its messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ConversationDeletionResponse {
+    /// Whether work was running in the conversation, such as a reply being
+    /// written or a tool call, and was stopped.
+    pub stopped_work: bool,
+    /// The folders Swage made for the conversation's agent to keep files in
+    /// that were removed with it, each by its path. A folder the person
+    /// attached is never one of them.
+    pub folders_removed: Vec<String>,
+    /// Those of its folders left on the disk, because something else uses
+    /// them.
+    pub folders_kept: Vec<KeptFolder>,
+    /// The schedules that ran in the conversation and were deleted with it.
+    pub schedules_deleted: Vec<DeletedSchedule>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ConversationResponse {

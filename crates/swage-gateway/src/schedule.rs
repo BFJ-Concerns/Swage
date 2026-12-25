@@ -845,9 +845,26 @@ pub async fn list_schedule_runs(
     schedule_id: Uuid,
 ) -> Result<wire::ScheduleRunListResponse, GatewayError> {
     let runs = state.storage.list_schedule_runs(schedule_id).await?;
-    Ok(wire::ScheduleRunListResponse {
-        runs: runs.into_iter().map(map_run).collect(),
-    })
+    // A run outlives the session it worked in, and says so, so that nobody
+    // is sent to open what is not there.
+    let mut still_there = std::collections::HashMap::new();
+    let mut listed = Vec::with_capacity(runs.len());
+    for run in runs {
+        let mut run = map_run(run);
+        if let Some(session_id) = run.session_id {
+            let there = match still_there.get(&session_id) {
+                Some(there) => *there,
+                None => {
+                    let there = state.storage.get_session(session_id).await?.is_some();
+                    still_there.insert(session_id, there);
+                    there
+                }
+            };
+            run.session_deleted = !there;
+        }
+        listed.push(run);
+    }
+    Ok(wire::ScheduleRunListResponse { runs: listed })
 }
 
 /// Fire a schedule immediately, regardless of its next occurrence, and wait
@@ -3051,6 +3068,8 @@ fn map_run(run: ScheduleRun) -> wire::ScheduleRun {
         skip_reason: run.skip_reason,
         scheduled_for: run.scheduled_for,
         session_id: run.session_id,
+        // Whoever lists runs for a reader says so where it is.
+        session_deleted: false,
         turn_id: run.turn_id,
         gate: run.gate,
         script: run.script,

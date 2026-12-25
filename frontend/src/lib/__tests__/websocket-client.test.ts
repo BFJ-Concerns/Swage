@@ -1029,6 +1029,39 @@ describe("connection failure classification", () => {
     expect(MockWebSocket.instances).toHaveLength(2);
   });
 
+  it("says a conversation the gateway no longer has was deleted, after giving back what waited for it", async () => {
+    vi.spyOn(conversationsApi, "getConversation").mockRejectedValue(
+      new ApiError(404, "not_found", "conversation conv-deleted not found"),
+    );
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+    const heard: string[] = [];
+    client.onEvent((event) => heard.push(event.type));
+    client.onStatusChange((status) => heard.push(status));
+    client.onMissing(() => heard.push("missing"));
+    client.connect("conv-deleted");
+    client.send({ type: "send_message", content: "written before the page knew", client_id: "send-id" });
+
+    latestWs().simulateUnexpectedClose();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(heard).toEqual(["reconnecting", "message_refused", "error", "missing"]);
+  });
+
+  it("does not call an id the gateway cannot read a deleted conversation", async () => {
+    vi.spyOn(conversationsApi, "getConversation").mockRejectedValue(
+      new ApiError(422, "validation_error", "not a conversation id"),
+    );
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+    const missing = vi.fn();
+    client.onMissing(missing);
+    client.connect("not-an-id");
+
+    latestWs().simulateUnexpectedClose();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(missing).not.toHaveBeenCalled();
+  });
+
   it("retries an opening transport failure without claiming another tab", async () => {
     const store = createConnectionStore({ wsClientFactory: () => createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" }) });
     store.connectTo("conv-abc");

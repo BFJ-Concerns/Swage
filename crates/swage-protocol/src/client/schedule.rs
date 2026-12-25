@@ -450,6 +450,9 @@ pub struct ScheduleRun {
     /// never reached a session (gated out, skipped for overlap, or settled
     /// by the schedule's script).
     pub session_id: Option<Uuid>,
+    /// Whether that session has since been deleted, so that `session_id`
+    /// names nothing that can be opened.
+    pub session_deleted: bool,
     pub turn_id: Option<Uuid>,
     pub gate: Option<GateDecision>,
     pub script: Option<ScriptRun>,

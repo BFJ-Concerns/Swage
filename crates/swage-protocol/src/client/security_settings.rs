@@ -53,6 +53,12 @@ pub enum SecurityCheck {
     SessionPreset,
     /// What waits for the person's yes before an agent has it.
     WaitsForYes,
+    /// The local sockets a sandboxed command is kept from: all but its own
+    /// and the few every command needs.
+    LocalSockets,
+    /// The gateway's environment, of which a command started for an agent
+    /// is given only what it needs to run.
+    CommandEnvironment,
 }
 
 /// One check standing below the shipped default, and where it was relaxed.

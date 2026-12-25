@@ -1538,6 +1538,43 @@
       ],
       "type": "object"
     },
+    "ConversationDeletionResponse": {
+      "description": "What deleting a conversation did besides removing it and its messages.",
+      "properties": {
+        "folders_kept": {
+          "description": "Those of its folders left on the disk, because something else uses\nthem.",
+          "items": {
+            "$ref": "#/$defs/KeptFolder"
+          },
+          "type": "array"
+        },
+        "folders_removed": {
+          "description": "The folders Swage made for the conversation's agent to keep files in\nthat were removed with it, each by its path. A folder the person\nattached is never one of them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "schedules_deleted": {
+          "description": "The schedules that ran in the conversation and were deleted with it.",
+          "items": {
+            "$ref": "#/$defs/DeletedSchedule"
+          },
+          "type": "array"
+        },
+        "stopped_work": {
+          "description": "Whether work was running in the conversation, such as a reply being\nwritten or a tool call, and was stopped.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "stopped_work",
+        "folders_removed",
+        "folders_kept",
+        "schedules_deleted"
+      ],
+      "type": "object"
+    },
     "ConversationDetail": {
       "properties": {
         "agent_display_name": {
@@ -2434,6 +2471,24 @@
       "required": [
         "deleted",
         "annotations_removed"
+      ],
+      "type": "object"
+    },
+    "DeletedSchedule": {
+      "description": "A schedule deleted with the conversation or the topic it ran in.",
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "message": {
+          "description": "The message the schedule sent on each run.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "message"
       ],
       "type": "object"
     },
@@ -4221,6 +4276,23 @@
       "type": "object",
       "x-settings-panel": "automation",
       "x-settings-save-route": "general"
+    },
+    "KeptFolder": {
+      "description": "A folder Swage made for a conversation's agent to keep files in, left on\nthe disk when the conversation was deleted.",
+      "properties": {
+        "because": {
+          "description": "Why it was kept, in words for the person.",
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "because"
+      ],
+      "type": "object"
     },
     "KnowledgeSearchResponse": {
       "properties": {
@@ -9757,6 +9829,10 @@
             }
           ]
         },
+        "session_deleted": {
+          "description": "Whether that session has since been deleted, so that `session_id`\nnames nothing that can be opened.",
+          "type": "boolean"
+        },
         "session_id": {
           "description": "The session the run executed in — created fresh or continued,\ndepending on the schedule's session policy. Absent when the run\nnever reached a session (gated out, skipped for overlap, or settled\nby the schedule's script).",
           "format": "uuid",
@@ -9801,6 +9877,7 @@
         "schedule_id",
         "trigger",
         "state",
+        "session_deleted",
         "created_at"
       ],
       "type": "object"
@@ -10332,6 +10409,16 @@
         {
           "const": "waits_for_yes",
           "description": "What waits for the person's yes before an agent has it.",
+          "type": "string"
+        },
+        {
+          "const": "local_sockets",
+          "description": "The local sockets a sandboxed command is kept from: all but its own\nand the few every command needs.",
+          "type": "string"
+        },
+        {
+          "const": "command_environment",
+          "description": "The gateway's environment, of which a command started for an agent\nis given only what it needs to run.",
           "type": "string"
         }
       ]
@@ -13995,6 +14082,63 @@
       },
       "required": [
         "library_entry_id"
+      ],
+      "type": "object"
+    },
+    "TopicDeletionResponse": {
+      "description": "What deleting a topic did besides removing it and its conversations.",
+      "properties": {
+        "conversations_deleted": {
+          "description": "How many conversations were deleted with the topic.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "conversations_stopped": {
+          "description": "Those of them in which work was running, such as a reply being\nwritten or a tool call, and was stopped.",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "folders_kept": {
+          "description": "Those of the folders left on the disk, because something else uses\nthem.",
+          "items": {
+            "$ref": "#/$defs/KeptFolder"
+          },
+          "type": "array"
+        },
+        "folders_removed": {
+          "description": "The folders Swage made for those conversations' agents to keep files\nin that were removed with them, each by its path. A folder the person\nattached to the topic is never one of them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "schedules_deleted": {
+          "description": "The schedules that ran in the topic and were deleted with it.",
+          "items": {
+            "$ref": "#/$defs/DeletedSchedule"
+          },
+          "type": "array"
+        },
+        "workflow_runs_stopped": {
+          "description": "The workflow runs in the topic that had not ended and were stopped.",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "conversations_deleted",
+        "conversations_stopped",
+        "workflow_runs_stopped",
+        "folders_removed",
+        "folders_kept",
+        "schedules_deleted"
       ],
       "type": "object"
     },
@@ -18705,6 +18849,9 @@
     "conversation_branch_list": {
       "$ref": "#/$defs/ConversationBranchListResponse"
     },
+    "conversation_deletion": {
+      "$ref": "#/$defs/ConversationDeletionResponse"
+    },
     "conversation_detail": {
       "$ref": "#/$defs/ConversationDetail"
     },
@@ -19056,6 +19203,9 @@
     "topic_default_surface_request": {
       "$ref": "#/$defs/TopicDefaultSurfaceRequest"
     },
+    "topic_deletion": {
+      "$ref": "#/$defs/TopicDeletionResponse"
+    },
     "topic_list": {
       "$ref": "#/$defs/TopicListResponse"
     },
@@ -19215,6 +19365,7 @@
     "directory_query",
     "directory_listing",
     "topic_list",
+    "topic_deletion",
     "create_workspace_attachment_request",
     "update_workspace_trust_request",
     "relink_workspace_attachment_request",
@@ -19235,6 +19386,7 @@
     "translated_request",
     "conversation_list",
     "recent_sessions",
+    "conversation_deletion",
     "conversation_detail",
     "conversation_thread",
     "conversation_branch",

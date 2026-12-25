@@ -204,7 +204,7 @@ mod tests {
             "export async function getTopic(id: string): Promise<TopicResponse> {\n  return request<TopicResponse>(\"GET\", `/api/topics/${encodeURIComponent(id)}`);\n}"
         ));
         assert!(rendered.contains(
-            "export async function deleteTopic(id: string): Promise<void> {\n  return request<void>(\"DELETE\", `/api/topics/${encodeURIComponent(id)}`);\n}"
+            "export async function deleteTopic(id: string): Promise<TopicDeletionResponse> {\n  return request<TopicDeletionResponse>(\"DELETE\", `/api/topics/${encodeURIComponent(id)}`);\n}"
         ));
         assert!(rendered.contains(
             "export async function deleteSurfaceAnnotation(annotationId: string): Promise<DeleteSurfaceAnnotationResponse> {\n  return request<DeleteSurfaceAnnotationResponse>(\"DELETE\", `/api/surface-annotations/${encodeURIComponent(annotationId)}`);\n}"

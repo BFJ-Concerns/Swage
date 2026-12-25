@@ -3,4 +3,4 @@
 /**
  * The shipped security checks a scope can relax.
  */
-export type SecurityCheck = "sandbox" | "approval_prompts" | "access_gate" | "session_preset" | "waits_for_yes";
+export type SecurityCheck = "sandbox" | "approval_prompts" | "access_gate" | "session_preset" | "waits_for_yes" | "local_sockets" | "command_environment";

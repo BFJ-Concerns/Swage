@@ -30,6 +30,7 @@ interface MockWsClient extends WebSocketClient {
   // Test helpers to drive callbacks registered by the store.
   triggerStatus(s: ConnectionStatus, message?: string, writtenMessages?: string[]): void;
   triggerEvent(e: ServerEvent): void;
+  triggerMissing(): void;
   // Introspection on what the store sent.
   sentEvents(): string[];
   lastConnectedId(): string | undefined;
@@ -38,6 +39,7 @@ interface MockWsClient extends WebSocketClient {
 function createMockWsClient(): MockWsClient {
   let statusHandler: ((s: ConnectionStatus, message?: string, writtenMessages?: string[]) => void) | null = null;
   let eventHandler: ((e: ServerEvent) => void) | null = null;
+  let missingHandler: (() => void) | null = null;
   const connected: string[] = [];
   const sent: string[] = [];
 
@@ -58,10 +60,14 @@ function createMockWsClient(): MockWsClient {
     }),
     hasWaitingFrames: vi.fn(() => false),
     onWaitingOver: vi.fn(),
+    onMissing: vi.fn((handler) => {
+      missingHandler = handler;
+    }),
     takeBackMessages: vi.fn(),
 
     triggerStatus: (s, message, writtenMessages) => statusHandler?.(s, message, writtenMessages),
     triggerEvent: (e) => eventHandler?.(e),
+    triggerMissing: () => missingHandler?.(),
     sentEvents: () => [...sent],
     lastConnectedId: () => connected[connected.length - 1],
   };
@@ -449,6 +455,49 @@ describe("reconnect callback", () => {
   });
 });
 
+
+describe("deleted callback", () => {
+  it("names the conversation the gateway no longer has, selected or followed off screen", () => {
+    const clients: MockWsClient[] = [];
+    const onDeleted = vi.fn();
+    const store = createConnectionStore({
+      wsClientFactory: () => {
+        const client = createMockWsClient();
+        clients.push(client);
+        return client;
+      },
+      onDeleted,
+    });
+    store.connectTo("conv-a");
+    store.setStreamActive?.("conv-a", true);
+    store.connectTo("conv-b");
+
+    clients[0].triggerMissing();
+    expect(onDeleted).toHaveBeenCalledExactlyOnceWith("conv-a");
+
+    clients[1].triggerMissing();
+    expect(onDeleted).toHaveBeenLastCalledWith("conv-b");
+  });
+
+  it("says nothing for a client the store has let go", () => {
+    const clients: MockWsClient[] = [];
+    const onDeleted = vi.fn();
+    const store = createConnectionStore({
+      wsClientFactory: () => {
+        const client = createMockWsClient();
+        clients.push(client);
+        return client;
+      },
+      onDeleted,
+    });
+    store.connectTo("conv-a");
+    store.connectTo("conv-b");
+
+    clients[0].triggerMissing();
+
+    expect(onDeleted).not.toHaveBeenCalled();
+  });
+});
 
 describe("connection explanations", () => {
   it("uses a gateway reason only when supplied and clears it on recovery or disconnect", () => {

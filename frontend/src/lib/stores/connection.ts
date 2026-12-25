@@ -73,6 +73,9 @@ export interface ConnectionStoreOptions {
   // view holds it, or it cannot be opened. Whatever was being followed on
   // it goes on unseen until a connection opens.
   onUnavailable?: (conversationId: string) => void;
+  // Called when the gateway no longer has a conversation connected to from
+  // here: it was deleted.
+  onDeleted?: (conversationId: string) => void;
 }
 
 export function createConnectionStore(
@@ -129,6 +132,9 @@ export function createConnectionStore(
       for (const handler of serverEventHandlers) handler(event, conversationId);
     });
     client.onWaitingOver(releaseInactiveClients);
+    client.onMissing(() => {
+      if (clients.get(conversationId) === client) options?.onDeleted?.(conversationId);
+    });
     client.onStatusChange((newStatus, message, writtenMessages = []) => {
       if (clients.get(conversationId) !== client) return;
       if (newStatus === "reconnecting" || newStatus === "error") needsRecovery.add(conversationId);

@@ -207,6 +207,36 @@ impl EgressPolicy for SessionEgressPolicy {
 /// The audit event kind of a connection attempt.
 pub(crate) const CONNECTION_EVENT: &str = "egress_connection";
 
+/// The hosts the recording proxy has turned a turn's programs away from
+/// since `since`, each with what it told the program. Where the record
+/// cannot be read there is nothing to tell.
+pub(crate) async fn hosts_refused_since(
+    storage: &dyn swage_storage::store::Storage,
+    turn_id: uuid::Uuid,
+    since: chrono::DateTime<chrono::Utc>,
+) -> Vec<(String, String)> {
+    let recorded = storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            entity_kind: Some("turn".into()),
+            entity_id: Some(turn_id.to_string()),
+            event_kind: Some(CONNECTION_EVENT.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "the turn's refused connections could not be read");
+            Vec::new()
+        });
+    let mut refused: Vec<_> = recorded
+        .iter()
+        .filter(|event| event.created_at >= since)
+        .filter_map(|event| refused_destination(&event.metadata))
+        .collect();
+    refused.sort();
+    refused.dedup();
+    refused
+}
+
 /// The host a recorded connection attempt was turned away from, and what the
 /// program that made it was told.
 pub(crate) fn refused_destination(metadata: &serde_json::Value) -> Option<(String, String)> {

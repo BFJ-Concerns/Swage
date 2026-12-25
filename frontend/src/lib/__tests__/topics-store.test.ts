@@ -273,12 +273,32 @@ describe("createTopic", () => {
 // deleteTopic
 // ---------------------------------------------------------------------------
 
+// The gateway's answer for a topic deletion that took nothing else with it.
+const nothingBesides = {
+  conversations_deleted: 0, conversations_stopped: [], workflow_runs_stopped: [],
+  folders_removed: [], folders_kept: [], schedules_deleted: [],
+};
+
 describe("deleteTopic", () => {
+  it("gives back what the gateway says went with the topic", async () => {
+    const store = createTopicStore();
+    vi.mocked(api.listTopics).mockResolvedValueOnce([topicA, topicB]);
+    await store.loadTopics();
+    const answer = {
+      ...nothingBesides,
+      conversations_deleted: 2,
+      schedules_deleted: [{ id: "schedule-1", message: "Read the inbox" }],
+    };
+    vi.mocked(api.deleteTopic).mockResolvedValueOnce(answer);
+
+    await expect(store.deleteTopic("proj-b")).resolves.toEqual(answer);
+  });
+
   it("removes the topic from the list", async () => {
     const store = createTopicStore();
     vi.mocked(api.listTopics).mockResolvedValueOnce([topicA, topicB]);
     await store.loadTopics();
-    vi.mocked(api.deleteTopic).mockResolvedValueOnce(undefined);
+    vi.mocked(api.deleteTopic).mockResolvedValueOnce(nothingBesides);
 
     await store.deleteTopic("proj-b");
 
@@ -291,7 +311,7 @@ describe("deleteTopic", () => {
     await store.loadTopics();
 
     await store.selectTopic("proj-a");
-    vi.mocked(api.deleteTopic).mockResolvedValueOnce(undefined);
+    vi.mocked(api.deleteTopic).mockResolvedValueOnce(nothingBesides);
 
     await store.deleteTopic("proj-a");
 
@@ -306,7 +326,7 @@ describe("deleteTopic", () => {
     await store.loadTopics();
 
     await store.selectTopic("proj-a");
-    vi.mocked(api.deleteTopic).mockResolvedValueOnce(undefined);
+    vi.mocked(api.deleteTopic).mockResolvedValueOnce(nothingBesides);
 
     await store.deleteTopic("proj-a");
 
@@ -320,7 +340,7 @@ describe("deleteTopic", () => {
     await store.loadTopics();
 
     await store.selectTopic("proj-a");
-    vi.mocked(api.deleteTopic).mockResolvedValueOnce(undefined);
+    vi.mocked(api.deleteTopic).mockResolvedValueOnce(nothingBesides);
 
     await store.deleteTopic("proj-b");
 

@@ -2164,6 +2164,36 @@ describe("a message sent while a turn runs", () => {
   });
 });
 
+describe("a conversation deleted while work ran in it", () => {
+  it("ends its reply, its question and its hold on the connection, and leaves another conversation's alone", () => {
+    const connectionStore = createMockConnectionStore();
+    const store = createStreamingStore({ connectionStore });
+    const question: Extract<ServerEvent, { type: "approval_required" }> = {
+      type: "approval_required", approval_id: "ask", turn_id: "turn-gone", agent_id: "gateway",
+      subject: { kind: "tool_call", tool: "shell" }, offered: ["once"], tool_name: "shell",
+      prompt: "Approval required to execute tool: shell", timeout_policy: "reject",
+    };
+    for (const [conversation, turn_id] of [["conv-gone", "turn-gone"], ["conv-kept", "turn-kept"]]) {
+      store.handleServerEvent({ type: "turn_started", turn_id, thread_id: `${conversation}-root` }, conversation);
+      store.handleServerEvent({ type: "token", content: "partial" }, conversation);
+    }
+    store.handleServerEvent(question, "conv-gone");
+    expect(store.streamFor("conv-gone").isStreaming).toBe(true);
+
+    store.endDeletedConversation("conv-gone");
+
+    const gone = store.streamFor("conv-gone");
+    expect(gone.isStreaming).toBe(false);
+    expect(gone.streamedContent).toBe("");
+    expect(gone.turnStartedAt).toBeNull();
+    expect(gone.pendingApproval).toBeNull();
+    expect(connectionStore.setStreamActive).toHaveBeenLastCalledWith("conv-gone", false);
+    const kept = store.streamFor("conv-kept");
+    expect(kept.isStreaming).toBe(true);
+    expect(kept.streamedContent).toBe("partial");
+  });
+});
+
 // ---------------------------------------------------------------------------
 // A sent message, until the gateway answers for it
 // ---------------------------------------------------------------------------
