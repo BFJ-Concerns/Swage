@@ -50,6 +50,13 @@ function isTurnQuestion(question: PendingApproval): boolean {
   return question.turn_id !== null;
 }
 
+/** The question the page shows, which is the one an answer typed or spoken in
+ *  the conversation is given to: the gateway takes one a turn waits on before
+ *  any the conversation keeps, and the first asked of either. */
+function nextToAnswer(waiting: PendingApproval[]): PendingApproval | null {
+  return waiting.find(isTurnQuestion) ?? waiting[0] ?? null;
+}
+
 /** A message sent while a turn runs, kept in view until the gateway says it
  *  holds it for the next turn or runs it. */
 export interface WaitingSend {
@@ -402,7 +409,7 @@ export function createStreamingStore(
       turnErrorState: fromStore(turnErrorStore),
       turnStartedAtState: fromStore(turnStartedAtStore),
       providerRetryState: fromStore(providerRetryStore),
-      pendingApprovalState: fromStore(derived(pendingApprovalsStore, (waiting) => waiting[0] ?? null)),
+      pendingApprovalState: fromStore(derived(pendingApprovalsStore, nextToAnswer)),
       turnAwaitingAnswerState: fromStore(derived(pendingApprovalsStore, (waiting) => waiting.some(isTurnQuestion))),
       activeTurnGeneration: 0,
       get runningTurnId() { return turnIdState.current; },
@@ -971,9 +978,11 @@ export function createStreamingStore(
             timeout_at: event.timeout_at ?? null,
             timeout_policy: event.timeout_policy,
           };
+          // One sent again stands as it now is: a turn that goes on without
+          // its answer leaves its question with the conversation.
           stream.pendingApprovalsStore.update((waiting) =>
             waiting.some((pending) => pending.approval_id === question.approval_id)
-              ? waiting
+              ? waiting.map((pending) => pending.approval_id === question.approval_id ? question : pending)
               : [...waiting, question],
           );
           break;

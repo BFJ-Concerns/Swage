@@ -1942,6 +1942,27 @@ describe("approval card", () => {
     expect(store.streamFor!("conv").turnAwaitingAnswer).toBe(false);
   });
 
+  it("shows the question a typed answer is given to: one a turn waits on, first asked first", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(conversationQuestion({ kind: "tool_call", tool: "shell" }), "conv");
+    store.handleServerEvent(question("first", "file_write"), "conv");
+    store.handleServerEvent(question("second", "shell"), "conv");
+    expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("first");
+    for (const approval_id of ["first", "second"]) {
+      store.handleServerEvent({ type: "approval_confirmed", approval_id, decision: "approved" }, "conv");
+    }
+    expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("left");
+  });
+
+  it("keeps a question its turn went on without when that turn ends", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(question("left", "shell"), "conv");
+    store.handleServerEvent(conversationQuestion({ kind: "tool_call", tool: "shell" }), "conv");
+    expect(store.streamFor!("conv").turnAwaitingAnswer).toBe(false);
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn" }, "conv");
+    expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("left");
+  });
+
   it("leaves a switch asked for at the Permissions control to that control", () => {
     const store = createStreamingStore();
     store.handleServerEvent(conversationQuestion({ kind: "unrestricted" }), "conv");
@@ -1981,7 +2002,7 @@ describe("approval card", () => {
     expect(store.pendingApproval?.approval_id).toBe("notes");
     expect(store.turnAwaitingAnswer).toBe(false);
     store.handleServerEvent(question("turn-question", "shell"));
-    expect(store.pendingApproval?.approval_id).toBe("notes");
+    expect(store.pendingApproval?.approval_id).toBe("turn-question");
     expect(store.turnAwaitingAnswer).toBe(true);
     store.handleServerEvent({ type: "approval_confirmed", approval_id: "turn-question", decision: "approved" });
     expect(store.turnAwaitingAnswer).toBe(false);
