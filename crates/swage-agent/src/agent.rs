@@ -1476,6 +1476,27 @@ mod compaction_caller_tests {
         }
     }
 
+    /// Notes whether it was told that a summary took the conversation's place.
+    #[derive(Default)]
+    struct NotesSummary(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl swage_tool::dispatch::ToolExecutionStrategy for NotesSummary {
+        fn conversation_summarised(&self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        async fn execute(
+            &self,
+            _: &dyn swage_tool::tool::Tool,
+            _: &str,
+            _: &serde_json::Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, swage_core::ToolError> {
+            unreachable!("the turn calls no tool")
+        }
+    }
+
     /// Whether a turn of an agent configured by `configure`, over
     /// `messages`, compacts its context before the first request.
     /// Whether a turn over `messages` compacts, and the requests it
@@ -1505,11 +1526,14 @@ mod compaction_caller_tests {
         let mut config = AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]);
         configure(&mut config);
         let provider = Arc::new(NoNativeCountingProvider::default());
+        let noting = Arc::new(NotesSummary::default());
         let agent = Agent {
             config: Arc::new(config),
             provider: provider.clone(),
             storage: Arc::clone(&storage) as Arc<dyn Storage>,
-            tool_dispatcher: None,
+            tool_dispatcher: Some(
+                ToolDispatcher::allow_all(vec![]).with_execution_strategy(noting.clone()),
+            ),
             hook_registry: None,
             leak_detector: None,
             approval_registrar: None,
@@ -1550,6 +1574,11 @@ mod compaction_caller_tests {
         assert_eq!(outbound.response, "completed");
         let compacted = std::iter::from_fn(|| event_rx.try_recv().ok())
             .any(|event| matches!(event, AgentEvent::CompactionApplied { .. }));
+        assert_eq!(
+            noting.0.load(std::sync::atomic::Ordering::SeqCst),
+            compacted,
+            "the tools are told of a summary, and only then"
+        );
         let streamed = std::mem::take(&mut *provider.streamed.lock().unwrap());
         (compacted, streamed)
     }
@@ -2040,6 +2069,9 @@ impl Agent {
             }
             Some(Ok((context, record))) => {
                 if let Some(record) = record {
+                    if let Some(dispatcher) = &self.tool_dispatcher {
+                        dispatcher.conversation_summarised();
+                    }
                     let _ = event_tx.send(AgentEvent::CompactionApplied {
                         turn_id: turn.id,
                         record,

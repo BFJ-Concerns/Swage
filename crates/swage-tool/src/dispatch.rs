@@ -118,6 +118,11 @@ pub trait ToolExecutionStrategy: Send + Sync {
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError>;
 
+    /// Take note that a summary is about to take the place of the
+    /// conversation the turn's model reads, results of earlier calls
+    /// included.
+    fn conversation_summarised(&self) {}
+
     /// Take in the images the call hook's after-dispatch step added to a
     /// result (`crate::result_images`), with the same file access as the call.
     /// A step supplies a fresh ID so its copy remains available to its record.
@@ -505,6 +510,14 @@ impl ToolDispatcher {
     pub fn with_call_hook(mut self, hook: Arc<dyn ToolCallHook>) -> Self {
         self.call_hook = Some(hook);
         self
+    }
+
+    /// Tell the tools that a summary takes the place of the conversation the
+    /// turn's model reads, before the model can call one of them again.
+    pub fn conversation_summarised(&self) {
+        if let Some(strategy) = &self.execution_strategy {
+            strategy.conversation_summarised();
+        }
     }
 
     /// Set a custom execution strategy for step 5 of the pipeline.

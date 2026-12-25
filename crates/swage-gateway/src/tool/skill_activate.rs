@@ -141,6 +141,7 @@ mod tests {
     use super::*;
     use crate::tool_executor::GatewayToolContext;
     use swage_tool::context::MockToolContext;
+    use swage_tool::dispatch::ToolExecutionStrategy;
 
     #[tokio::test]
     async fn skill_activation_reads_only_the_effective_definition_and_can_be_repeated() {
@@ -172,8 +173,17 @@ mod tests {
         std::fs::write(&reference, "sample").unwrap();
         let base = MockToolContext::new("gateway", session.to_string());
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let strategy = crate::tool_executor::GatewayExecutionStrategy::new(
+            None,
+            tx.clone(),
+            None,
+            state.secret_manager.clone(),
+            state.storage.clone(),
+            None,
+        );
         let context =
             GatewayToolContext::new(&base, tx, state.storage.clone()).with_app_state(Some(state));
+        let strategy = strategy.with_skill_files(context.skill_files.clone());
         let resolve =
             |path: &std::path::Path| resolve_context_path(&context, path.to_str().unwrap());
         assert!(resolve(&reference).is_err());
@@ -187,7 +197,7 @@ mod tests {
         assert_eq!(again["directory"], json!(notes));
         // A summary takes the instructions with the conversation it replaces,
         // and a skill rewritten since is not the one the model has.
-        context.skill_files.conversation_summarised();
+        strategy.conversation_summarised();
         assert_eq!(load().await.unwrap(), first);
         std::fs::write(
             notes.join("SKILL.md"),

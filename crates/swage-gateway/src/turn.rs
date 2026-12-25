@@ -2068,7 +2068,6 @@ async fn coordinate_turn(
                 model_name: &model_name,
                 failure_wording: &failure_wording,
                 workflow_observer: workflow_observer.as_ref(),
-                skill_files: &skill_files,
             },
             event_rx,
             agent_handle,

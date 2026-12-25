@@ -42,7 +42,6 @@ pub(super) struct TurnProjection<'a> {
     /// How the turn's failure is worded for the person and its record.
     pub(super) failure_wording: &'a TurnFailureWording,
     pub(super) workflow_observer: Option<&'a WorkflowTurnObserver>,
-    pub(super) skill_files: &'a crate::skill::TurnSkillFiles,
 }
 
 /// How a turn's failure is worded where the person reads it and where the
@@ -147,7 +146,6 @@ pub(super) async fn project_agent_events<T>(
         initial_model,
         failure_wording,
         workflow_observer,
-        skill_files,
     } = projection;
     let mut turn_id: Option<Uuid> = None;
     let mut record_integrity_lost: Option<String> = None;
@@ -306,7 +304,6 @@ pub(super) async fn project_agent_events<T>(
                 record,
             } => {
                 append_compaction_record(report_json, &record);
-                skill_files.conversation_summarised();
                 pending_snapshot_flush = None;
                 if let Err(error) = state
                     .storage
