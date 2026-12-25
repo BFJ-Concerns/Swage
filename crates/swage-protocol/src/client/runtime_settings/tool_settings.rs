@@ -172,7 +172,10 @@ fn default_tool_bundles() -> BTreeMap<String, Vec<String>> {
         )
     };
     BTreeMap::from([
-        bundle("browsing", &["browser_navigate", "browser_snapshot"]),
+        bundle(
+            "browsing",
+            &["browser_navigate", "browser_snapshot", "browser_hand_over"],
+        ),
         bundle("browser_actions", &["browser_act"]),
         // The schedule tools as one grantable unit: a user can allow (or deny)
         // an agent's standing-schedule powers without touching the rest of its

@@ -121,6 +121,17 @@ pub enum QuestionSubject {
         /// such as `https://example.org`.
         site: String,
     },
+    /// Using a page of the agent's browser themselves, to do something there
+    /// that is theirs alone to do, such as signing in. Allowing it says that
+    /// it is done and gives the page back to the agent.
+    SignIn {
+        /// The origin of the page: its scheme, host and any port of its own,
+        /// such as `https://example.org`.
+        site: String,
+        /// The session whose page it is, which a client asks for the page by
+        /// (`browser_page::OpenBrowserPageRequest`).
+        session_id: Uuid,
+    },
     /// Running the turn's commands without the sandbox.
     Unsandboxed,
     /// Switching a session to the unrestricted preset, where it asks
@@ -406,7 +417,7 @@ impl QuestionSubject {
                 QuestionKind::ToolCall
             }
             Self::Location { .. } => QuestionKind::Location,
-            Self::Site { .. } => QuestionKind::Site,
+            Self::Site { .. } | Self::SignIn { .. } => QuestionKind::Site,
             Self::Unsandboxed => QuestionKind::Unsandboxed,
             Self::Unrestricted => QuestionKind::Unrestricted,
         }
@@ -431,6 +442,8 @@ impl QuestionSubject {
             // no answer for one action. The browser's profile belongs to
             // the install, not to a topic.
             Self::Site { .. } => &[AnswerScope::Session, AnswerScope::Everywhere],
+            // It is done, or not, this time: there is nothing to remember.
+            Self::SignIn { .. } => &[AnswerScope::Once],
             // Asked once and kept for the session. Running a topic or the
             // install without the sandbox is a setting, not an answer.
             Self::Unsandboxed => &[AnswerScope::Session],
@@ -475,6 +488,8 @@ impl QuestionSubject {
             (Self::Skill { .. }, Self::Skill { .. }) => self == asked,
             (Self::Secret { .. }, Self::Secret { .. }) => self == asked,
             (Self::Site { host }, Self::Site { host: asked }) => host == asked,
+            // What was done once is not done again by having been.
+            (Self::SignIn { .. }, Self::SignIn { .. }) => false,
             (Self::Unsandboxed, Self::Unsandboxed) => true,
             (Self::Unrestricted, Self::Unrestricted) => true,
             (
@@ -483,6 +498,7 @@ impl QuestionSubject {
                 | Self::Location { .. }
                 | Self::Site { .. }
                 | Self::Secret { .. }
+                | Self::SignIn { .. }
                 | Self::Unsandboxed
                 | Self::Unrestricted,
                 _,
@@ -809,6 +825,22 @@ mod tests {
             QuestionSubject::Unsandboxed.offered_scopes(&in_topic()),
             [AnswerScope::Session]
         );
+    }
+
+    #[test]
+    fn signing_in_is_asked_about_each_time() {
+        let sign_in = QuestionSubject::SignIn {
+            site: "https://example.org".to_string(),
+            session_id: in_topic().session_id,
+        };
+        assert_eq!(sign_in.kind(), QuestionKind::Site);
+        for place in [in_topic(), without_topic()] {
+            assert_eq!(sign_in.offered_scopes(&place), [AnswerScope::Once]);
+        }
+        assert!(!sign_in.covers(&sign_in));
+        assert!(!sign_in.covers(&QuestionSubject::Site {
+            host: "example.org".to_string(),
+        }));
     }
 
     #[test]

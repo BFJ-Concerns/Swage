@@ -174,3 +174,35 @@ describe("offered answers", () => {
     expect(decision.scope).toBe("topic");
   });
 });
+
+describe("being asked to do something in the agent's browser", () => {
+  const approval: PendingApproval = {
+    approval_id: "approval-1",
+    turn_id: "turn-1",
+    agent_id: "agent",
+    subject: { kind: "sign_in", site: "https://example.org", session_id: "session-1" },
+    offered: ["once"],
+    tool_name: "browser_hand_over",
+    tool_arguments: { reason: "Sign in" },
+    prompt: "The agent asks you to do something yourself in its browser, on https://example.org: Sign in",
+    timeout_at: null,
+    timeout_policy: "reject",
+  } as PendingApproval;
+  const button = (label: string) => Array.from(document.querySelectorAll("button"))
+    .find((entry) => entry.textContent?.trim() === label);
+
+  it("leads to the page and leaves the question open until the person is done with it", async () => {
+    const fetch = vi.fn().mockImplementation(async () => new Response(JSON.stringify({
+      id: "page-1", session_id: "session-1", site: "https://example.org", opened_at: "2026-12-24T10:00:00Z",
+    }), { status: 200, headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", fetch);
+    const onNavigate = vi.fn();
+    component = mount(ApprovalCard, { target: document.body, props: { approval, onNavigate } });
+    flushSync();
+    expect(button("Not now")).toBeDefined();
+    button("Open the page")!.click();
+    await vi.waitFor(() => expect(onNavigate).toHaveBeenCalledWith("/browser/page-1"));
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(String(fetch.mock.calls[0][0])).toContain("/api/browser-pages");
+  });
+});

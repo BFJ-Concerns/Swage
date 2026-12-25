@@ -1,8 +1,14 @@
 //! Questions a running tool can put to the person after its policy calls for an answer.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
+use swage_core::QuestionTimer;
 use swage_protocol::client::question::{AnswerScope, QuestionSubject};
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 /// The action being reviewed, including a nested call's own name and arguments.
 /// Its owner, offered scopes and timer come from the execution hosting the tool.
@@ -18,6 +24,93 @@ pub struct ToolQuestion {
     pub timeout_secs: Option<u64>,
     /// What happens when it expires, where that configuration sets it.
     pub timeout_policy: Option<swage_core::ApprovalTimeoutPolicy>,
+    /// Whether the person is doing now what the question asks of them, where
+    /// it asks for more than a yes. Its time stands still while they are.
+    pub under_way: Option<watch::Receiver<bool>>,
+}
+
+/// The time a question has for its answer.
+pub struct QuestionClock {
+    pub timer: Option<QuestionTimer>,
+    /// The time left when the clock last stood still or was set.
+    left: Option<Duration>,
+    under_way: Option<watch::Receiver<bool>>,
+    stopped: bool,
+}
+
+/// What a question's clock does while its answer is awaited.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClockChange {
+    /// The person has begun what the question asks.
+    Stopped,
+    /// They have left it unfinished, and the time left runs on.
+    Running,
+    /// The question's time is over.
+    RanOut,
+}
+
+fn date_after(time: Duration) -> Option<DateTime<Utc>> {
+    Utc::now().checked_add_signed(chrono::Duration::from_std(time).ok()?)
+}
+
+impl From<Option<QuestionTimer>> for QuestionClock {
+    fn from(timer: Option<QuestionTimer>) -> Self {
+        Self::new(timer, None)
+    }
+}
+
+impl QuestionClock {
+    pub fn new(timer: Option<QuestionTimer>, under_way: Option<watch::Receiver<bool>>) -> Self {
+        // A timer too long to end on a date is no timer.
+        let timer = timer.filter(|timer| date_after(timer.after).is_some());
+        Self {
+            left: timer.as_ref().map(|timer| timer.after),
+            timer,
+            under_way,
+            stopped: false,
+        }
+    }
+
+    /// When the question's time runs out as the clock now stands: `None`
+    /// where it stands still, and where it has no timer.
+    pub fn deadline(&self) -> Option<DateTime<Utc>> {
+        self.left.filter(|_| !self.stopped).and_then(date_after)
+    }
+
+    /// Wait for the clock's next change, which never comes where the
+    /// question has no timer.
+    pub async fn change(&mut self) -> ClockChange {
+        let Some(left) = self.left else {
+            return std::future::pending().await;
+        };
+        let Some(under_way) = &mut self.under_way else {
+            tokio::time::sleep(left).await;
+            return ClockChange::RanOut;
+        };
+        if self.stopped {
+            // With nobody left to say so, nothing is under way.
+            if under_way.wait_for(|doing| !doing).await.is_err() {
+                self.under_way = None;
+            }
+            self.stopped = false;
+            return ClockChange::Running;
+        }
+        let began = Instant::now();
+        let begun = async {
+            if under_way.wait_for(|doing| *doing).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = begun => {
+                self.stopped = true;
+                self.left = Some(left.saturating_sub(began.elapsed()));
+                ClockChange::Stopped
+            }
+            () = tokio::time::sleep(left) => ClockChange::RanOut,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -37,4 +130,71 @@ pub enum QuestionError {
 #[async_trait]
 pub trait AskQuestion: Send + Sync {
     async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    fn a_minute() -> Option<QuestionTimer> {
+        Some(QuestionTimer {
+            after: MINUTE,
+            policy: swage_core::ApprovalTimeoutPolicy::Reject,
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_questions_time_stands_still_while_the_person_does_what_it_asks() {
+        let (doing, under_way) = watch::channel(false);
+        let mut clock = QuestionClock::new(a_minute(), Some(under_way));
+        let (first, ()) = tokio::join!(clock.change(), async {
+            tokio::time::sleep(Duration::from_secs(45)).await;
+            doing.send_replace(true);
+        });
+        assert_eq!(first, ClockChange::Stopped);
+        assert_eq!(clock.deadline(), None);
+
+        let (second, ()) = tokio::join!(clock.change(), async {
+            tokio::time::sleep(60 * MINUTE).await;
+            doing.send_replace(false);
+        });
+        let left = Duration::from_secs(15);
+        assert_eq!(second, ClockChange::Running);
+        assert!(clock.deadline().is_some());
+
+        let began = Instant::now();
+        assert_eq!(clock.change().await, ClockChange::RanOut);
+        assert_eq!(began.elapsed(), left);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_clock_runs_on_once_nobody_can_say_what_is_under_way() {
+        let (doing, under_way) = watch::channel(true);
+        let mut clock = QuestionClock::new(a_minute(), Some(under_way));
+        assert_eq!(clock.change().await, ClockChange::Stopped);
+        drop(doing);
+        assert_eq!(clock.change().await, ClockChange::Running);
+        assert_eq!(clock.change().await, ClockChange::RanOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_with_no_timer_has_no_end() {
+        let (_doing, under_way) = watch::channel(true);
+        for mut clock in [
+            QuestionClock::from(None),
+            QuestionClock::new(None, Some(under_way)),
+        ] {
+            assert!(
+                tokio::time::timeout(60 * MINUTE, clock.change())
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            QuestionClock::from(a_minute()).change().await,
+            ClockChange::RanOut
+        );
+    }
 }

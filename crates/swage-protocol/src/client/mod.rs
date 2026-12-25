@@ -3,6 +3,7 @@
 
 pub mod access;
 pub mod approval;
+pub mod browser_page;
 pub mod channel;
 pub mod context;
 pub mod conversation;
@@ -157,6 +158,12 @@ pub struct ClientSurface {
     settings_change: settings::SettingsChangeRequest,
     security_settings: security_settings::SecuritySettingsResponse,
     remembered_answers: question::RememberedAnswerListResponse,
+    browser_pages: browser_page::BrowserPageListResponse,
+    open_browser_page: browser_page::OpenBrowserPageRequest,
+    browser_page_view_query: browser_page::BrowserPageViewQuery,
+    browser_page_view: browser_page::BrowserPageView,
+    browser_page_input: browser_page::BrowserPageInputRequest,
+    close_browser_page: browser_page::CloseBrowserPageRequest,
     pending_questions: crate::hosting::ApprovalListResponse,
     answer_pending_question: crate::hosting::ApprovalDecisionRequest,
     pending_question_answer: crate::hosting::ApprovalDecisionResponse,

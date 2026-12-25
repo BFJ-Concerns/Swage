@@ -7,6 +7,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 import { ApiError } from "../api/error";
+import { browserPagePath, newBrowserPagePath } from "../browser-page";
 import { conversationThreadPath, createRouter, modelCallsPath, parseRoute } from "../router";
 
 // ---------------------------------------------------------------------------
@@ -35,6 +36,7 @@ describe("parseRoute", () => {
       place: null,
       modelCalls: null,
       workflowRunId: null,
+      browser: null,
       settingsTab: null,
       settingsTopicSlug: null,
       settingsTopicTab: null,
@@ -55,6 +57,7 @@ describe("parseRoute", () => {
       place: null,
       modelCalls: null,
       workflowRunId: null,
+      browser: null,
       settingsTab: null,
       settingsTopicSlug: null,
       settingsTopicTab: null,
@@ -83,6 +86,7 @@ describe("parseRoute", () => {
       place: null,
       modelCalls: null,
       workflowRunId: "run-42",
+      browser: null,
       settingsTab: null,
       settingsTopicSlug: null,
       settingsTopicTab: null,
@@ -90,6 +94,18 @@ describe("parseRoute", () => {
       settingsProvider: null,
       notFound: false,
       deleted: false,
+    });
+  });
+
+  it("maps '/browser' to the form that opens a website, and '/browser/:id' to a page", () => {
+    expect(parseRoute("/browser")).toMatchObject({
+      path: "/browser", conversationId: null, browser: { pageId: null, sessionId: null, website: null },
+    });
+    expect(parseRoute(newBrowserPagePath("session-1", "https://example.org"))).toMatchObject({
+      path: "/browser", browser: { pageId: null, sessionId: "session-1", website: "https://example.org" },
+    });
+    expect(parseRoute(browserPagePath("page/1"))).toMatchObject({
+      path: "/browser/page%2F1", browser: { pageId: "page/1", sessionId: null, website: null },
     });
   });
 
@@ -103,6 +119,7 @@ describe("parseRoute", () => {
       place: null,
       modelCalls: null,
       workflowRunId: null,
+      browser: null,
       settingsTab: null,
       settingsTopicSlug: null,
       settingsTopicTab: null,
@@ -123,6 +140,7 @@ describe("parseRoute", () => {
       place: null,
       modelCalls: null,
       workflowRunId: null,
+      browser: null,
       settingsTab: null,
       settingsTopicSlug: null,
       settingsTopicTab: null,
@@ -143,6 +161,7 @@ describe("parseRoute", () => {
       place: null,
       modelCalls: null,
       workflowRunId: "run-9",
+      browser: null,
       settingsTab: null,
       settingsTopicSlug: null,
       settingsTopicTab: null,
@@ -164,6 +183,7 @@ describe("parseRoute", () => {
       place,
       modelCalls: null,
       workflowRunId: null,
+      browser: null,
       settingsTab: null,
       settingsTopicSlug: null,
       settingsTopicTab: null,
@@ -184,6 +204,7 @@ describe("parseRoute", () => {
       place: null,
       modelCalls: null,
       workflowRunId: null,
+      browser: null,
       settingsTab: "generation",
       settingsTopicSlug: null,
       settingsTopicTab: null,
@@ -253,6 +274,7 @@ describe("parseRoute", () => {
       place: null,
       modelCalls: null,
       workflowRunId: null,
+      browser: null,
       settingsTab: null,
       settingsTopicSlug: "research",
       settingsTopicTab: "workspaces",
@@ -271,6 +293,7 @@ describe("parseRoute", () => {
       place: null,
       modelCalls: null,
       workflowRunId: null,
+      browser: null,
       settingsTab: null,
       settingsTopicSlug: "research",
       settingsTopicTab: "surfaces",
@@ -579,6 +602,7 @@ describe("init with conversation store", () => {
       place: null,
       modelCalls: null,
       workflowRunId: null,
+      browser: null,
       settingsTab: null,
       settingsTopicSlug: null,
       settingsTopicTab: null,
@@ -710,6 +734,7 @@ describe("init with conversation store", () => {
       place: null,
       modelCalls: null,
       workflowRunId: null,
+      browser: null,
       settingsTab: null,
       settingsTopicSlug: null,
       settingsTopicTab: null,

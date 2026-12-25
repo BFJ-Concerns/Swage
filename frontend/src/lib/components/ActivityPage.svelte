@@ -13,10 +13,12 @@
   import { approvePendingAction, fetchOperatorOverview, rejectPendingAction } from "../api/operator";
   import { channelName } from "../channel-names";
   import { messagePreview } from "../message-preview";
-  import { allowLabel } from "../question-words";
+  import { takeSessionPage } from "../browser-page";
+  import { allowLabel, refuseLabel } from "../question-words";
   import { conversationPath, type ModelCallsAddress } from "../router";
   import { momentWords, scriptTrouble } from "../schedule-words";
   import { relativeTime } from "../utils/relative-time";
+  import type { AnswerScope } from "../protocol/AnswerScope";
   import type { ApprovalSummary } from "../protocol/ApprovalSummary";
   import type { OperatorSessionSummary } from "../protocol/OperatorSessionSummary";
   import type { OperatorOverview } from "../types";
@@ -109,6 +111,13 @@
     } finally {
       activeActionKey = null;
     }
+  }
+
+  /** Allow what is asked, or go and do it where only the person can. */
+  async function allow(approval: ApprovalSummary, scope: AnswerScope): Promise<void> {
+    const { subject } = approval;
+    if (subject.kind === "sign_in") onNavigate?.(await takeSessionPage(subject.session_id, subject.site));
+    else await approvePendingAction(approval.id, "allowed from the activity page", scope);
   }
 
   function actionBusy(actionKey: string): boolean {
@@ -365,10 +374,10 @@
                     <button
                       type="button"
                       class={["btn", "small", index === 0 && "primary"]}
-                      onclick={() => runAction(key, () => approvePendingAction(approval.id, "allowed from the activity page", scope))}
+                      onclick={() => runAction(key, () => allow(approval, scope))}
                       disabled={activeActionKey !== null}
                     >
-                      {actionBusy(key) ? "Allowing…" : allowLabel(approval.subject, scope)}
+                      {actionBusy(key) ? (approval.subject.kind === "sign_in" ? "Opening…" : "Allowing…") : allowLabel(approval.subject, scope)}
                     </button>
                   {/each}
                   <button
@@ -377,7 +386,7 @@
                     onclick={() => runAction(`reject-${approval.id}`, () => rejectPendingAction(approval.id, "denied from the activity page"))}
                     disabled={activeActionKey !== null}
                   >
-                    {actionBusy(`reject-${approval.id}`) ? "Denying…" : "Deny"}
+                    {refuseLabel(approval.subject, actionBusy(`reject-${approval.id}`))}
                   </button>
                 </div>
               </li>
@@ -570,6 +579,7 @@
     max-width: var(--measure);
     color: var(--ink);
     line-height: 1.5;
+    white-space: pre-line;
   }
 
   .actions {
