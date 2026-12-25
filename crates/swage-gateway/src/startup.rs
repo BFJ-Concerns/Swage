@@ -286,6 +286,15 @@ async fn run_admitted(
 ) -> Result<RunEnd, String> {
     let root = held.path().to_path_buf();
     let io_root = held.io_root();
+    // Every record written from here on is masked against the registered
+    // values, so they are read before the start records anything.
+    let startup_secret_manager = crate::secret::SecretManager::new(
+        Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>
+    );
+    startup_secret_manager
+        .read_registered_values_at_start()
+        .await
+        .map_err(|error| format!("Failed to read the stored secrets: {error}"))?;
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok().map(PathBuf::from);
     let metadata_path = RuntimeMetadata::metadata_path_for(
         std::env::var("SWAGE_HOME")
@@ -314,9 +323,6 @@ async fn run_admitted(
         .map(|wrapper| wrapper as Arc<dyn swage_provider::CallWrapper>);
 
     // Step 5: Create provider clients from governed credential resolution.
-    let startup_secret_manager = crate::secret::SecretManager::new(
-        Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>
-    );
     // Every part of the start that sends a provider's key shares one read
     // of it: the adapters, the voice provider, a rebuild once plugins load,
     // and the first read of the providers' listings.
@@ -549,9 +555,6 @@ async fn run_admitted(
             "Failed to register the Codex auth store as governed secrets: {error}"
         ));
     }
-    // Every record written from here on is masked against the registered
-    // values, so they are read before the gateway takes any work.
-    state.secret_manager.refresh_registered_values().await;
     if let Err(error) = recover_worktrees_after_crash(&state).await {
         return Err(format!("Worktree startup recovery failed: {error}"));
     }

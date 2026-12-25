@@ -1452,6 +1452,16 @@ use a Google or Claude model with an API key, add it to a `google` or
 The secret manager resolves `secret://` references and audits successful
 access. Provider request captures and provider-attempt errors use active
 secret values for redaction; this does not promise general log redaction.
+Each active secret's value is hidden this way from the moment it is stored,
+in what Swage records and in what its pages and API answer. The exception is
+a value shorter than four characters. Such a value turns up by chance all
+through ordinary text, so Swage leaves it as it is.
+
+A secret Swage cannot read does not affect the others. **Settings →
+Security** names each such secret under **Stored secrets that need
+attention**, says why, and takes a new value for one Swage keeps itself. It
+names a secret too short to be hidden there too.
+
 Three backends determine where a secret's value lives:
 
 - **Managed** — encrypted at rest in the gateway's own SQLite store. Used by

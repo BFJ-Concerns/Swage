@@ -1205,7 +1205,28 @@ pub struct SecretResponse {
 #[ts(optional_fields = nullable)]
 pub struct SecretListResponse {
     pub secrets: Vec<SecretResponse>,
+    /// The active secrets among them that need the person's attention.
+    pub problems: Vec<SecretProblem>,
     pub managed_backend: ManagedSecretEncryptionDiagnostics,
+}
+
+/// A stored secret that cannot be used, or that Swage does not hide.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct SecretProblem {
+    pub secret_id: Uuid,
+    pub name: String,
+    pub kind: SecretProblemKind,
+    /// What is wrong and what can be done about it, in words for the person.
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretProblemKind {
+    /// Its value cannot be read, so nothing can use it.
+    Unreadable,
+    /// Its value is so short that it is left as it is wherever it appears.
+    TooShortToHide,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]

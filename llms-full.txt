@@ -3216,6 +3216,24 @@ instead. Preserve the encryption key with the database in backups: a different
 key cannot decrypt stored credentials. Never include the key's contents in
 logs or documentation.
 
+### Masking registered values
+
+`SecretManager::known_values` reads every active secret and makes the result
+the set each record writer masks through (`RegisteredSecretValues` in
+`swage-core/src/secret_masking.rs`). The gateway reads it before the start
+records anything. A secret that cannot be read keeps the last value read for
+it and leaves the others alone. `store_value` holds a new value in the set
+from before the store is written. Readings are ordered by when they began,
+so one that a change or a newer reading overtook never drops a stored value.
+A value under four characters (`SHORTEST_MASKED_SECRET`) is not masked,
+because it occurs by chance in ordinary text.
+
+`GET /api/secrets` answers with `problems` beside `secrets`: each active
+secret that is `unreadable` or `too_short_to_hide`, with `secret_id`, `name`
+and a `detail` for the person. Secrets owned by `harness` are left out, since
+an installed program that nobody has signed in to has none to read. Settings
+→ Security shows them (`StoredSecretProblems.svelte`).
+
 ### File backend
 
 The file is re-read on every resolution. When `json_pointer` is absent, the

@@ -7,56 +7,181 @@
 //! durable record masks through it, so a value reaches no record however it
 //! came in.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
+
+use uuid::Uuid;
 
 /// The text a registered value is replaced by.
 pub const REDACTED_SECRET: &str = "[REDACTED_SECRET]";
 
+/// The fewest characters a secret's value has for it to be masked. A shorter
+/// one turns up by chance in ordinary text, and masking it there would leave
+/// the record unreadable. Four keeps a four-digit PIN masked.
+pub const SHORTEST_MASKED_SECRET: usize = 4;
+
+/// Whether a registered `value` is long enough to be masked
+/// ([`SHORTEST_MASKED_SECRET`]).
+pub fn is_long_enough_to_mask(value: &str) -> bool {
+    value.chars().nth(SHORTEST_MASKED_SECRET - 1).is_some()
+}
+
 /// The current registered values, shared between the secret store that knows
 /// them and every record writer that masks them.
+///
+/// The secret store reads the values from their backends one after another,
+/// while secrets change and other readings go on. A reading is opened with
+/// [`Self::begin_read`] before its first value is read, and a value about to
+/// be stored is announced with [`Self::hold`], so that no order in which they
+/// finish leaves out a value that is stored.
 #[derive(Debug, Clone, Default)]
 pub struct RegisteredSecretValues {
-    values: Arc<RwLock<Arc<Vec<String>>>>,
+    set: Arc<RwLock<RegisteredSet>>,
+}
+
+#[derive(Debug, Default)]
+struct RegisteredSet {
+    /// What is masked, longest first.
+    current: Arc<Vec<String>>,
+    /// The last value read for each secret the newest reading named.
+    last_read: HashMap<Uuid, String>,
+    /// Values announced by a change that no reading has yet caught up with.
+    held: Vec<HeldValue>,
+    /// Counts the readings begun and the changes settled, to order them.
+    clock: u64,
+    /// When the newest finished reading began.
+    newest_read: u64,
+}
+
+#[derive(Debug)]
+struct HeldValue {
+    value: String,
+    /// When its change settled; `None` while the change is under way.
+    settled_at: Option<u64>,
+}
+
+/// One reading of every registered value, from [`RegisteredSecretValues::begin_read`].
+#[must_use = "a reading changes the set only when it finishes"]
+pub struct SecretValuesRead {
+    values: RegisteredSecretValues,
+    began: u64,
+}
+
+impl SecretValuesRead {
+    /// Make what was read the set: each secret with its value, or `None` for
+    /// one that could not be read, which keeps the last value read for it.
+    /// A reading that a newer one overtook only adds to the set, since what
+    /// it read may be out of date. Returns the set as it then stands.
+    pub fn finish(self, read: Vec<(Uuid, Option<String>)>) -> Arc<Vec<String>> {
+        let mut set = self.values.write();
+        let values = if self.began < set.newest_read {
+            let mut values = set.current.as_ref().clone();
+            values.extend(read.into_iter().filter_map(|(_, value)| value));
+            values
+        } else {
+            let mut earlier = std::mem::take(&mut set.last_read);
+            set.last_read = read
+                .into_iter()
+                .filter_map(|(id, value)| Some((id, value.or_else(|| earlier.remove(&id))?)))
+                .collect();
+            set.newest_read = self.began;
+            set.held
+                .retain(|held| held.settled_at.is_none_or(|at| at > self.began));
+            set.last_read
+                .values()
+                .chain(set.held.iter().map(|held| &held.value))
+                .cloned()
+                .collect()
+        };
+        set.current = Arc::new(masked_values(values));
+        Arc::clone(&set.current)
+    }
+}
+
+/// A value announced by [`RegisteredSecretValues::hold`]. Dropped once its
+/// change has been stored or refused, it leaves what becomes of the value to
+/// the next reading begun.
+#[must_use = "the change is taken as settled when this is dropped"]
+pub struct HeldSecretValue {
+    values: RegisteredSecretValues,
+    value: String,
+}
+
+impl Drop for HeldSecretValue {
+    fn drop(&mut self) {
+        let mut set = self.values.write();
+        set.clock += 1;
+        let now = set.clock;
+        if let Some(held) = set
+            .held
+            .iter_mut()
+            .find(|held| held.settled_at.is_none() && held.value == self.value)
+        {
+            held.settled_at = Some(now);
+        }
+    }
+}
+
+/// `values` as the set holds them: those long enough to mask, longest first
+/// so that a value containing another is masked whole.
+fn masked_values(mut values: Vec<String>) -> Vec<String> {
+    values.retain(|value| is_long_enough_to_mask(value));
+    values.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    values.dedup();
+    values
 }
 
 impl RegisteredSecretValues {
-    /// Replace the set. Empty values are dropped, and the rest are held
-    /// longest first so that a value containing another is masked whole.
-    pub fn replace(&self, mut values: Vec<String>) {
-        values.retain(|value| !value.is_empty());
-        values.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
-        values.dedup();
-        *self
-            .values
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, RegisteredSet> {
+        self.set
             .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = Arc::new(values);
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Add one value to the set, which a later [`Self::replace`] keeps only
-    /// if it names it too.
-    pub fn include(&self, value: &str) {
-        if value.is_empty() {
-            return;
+    /// Make the set exactly `values`, whatever was read or announced before.
+    pub fn replace(&self, values: Vec<String>) {
+        let mut set = self.write();
+        set.last_read.clear();
+        set.held.clear();
+        set.current = Arc::new(masked_values(values));
+    }
+
+    /// Open a reading of every registered value, before the first is read.
+    pub fn begin_read(&self) -> SecretValuesRead {
+        let mut set = self.write();
+        set.clock += 1;
+        SecretValuesRead {
+            values: self.clone(),
+            began: set.clock,
         }
-        let mut values = self
-            .values
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if values.iter().any(|held| held == value) {
-            return;
+    }
+
+    /// Mask `value` from now, ahead of the change that stores it. Drop what
+    /// this returns once the change is stored or refused: the value stays
+    /// masked until a reading begun after that has said which it was.
+    pub fn hold(&self, value: &str) -> HeldSecretValue {
+        let mut set = self.write();
+        set.held.push(HeldValue {
+            value: value.to_owned(),
+            settled_at: None,
+        });
+        let mut values = set.current.as_ref().clone();
+        values.push(value.to_owned());
+        set.current = Arc::new(masked_values(values));
+        HeldSecretValue {
+            values: self.clone(),
+            value: value.to_owned(),
         }
-        let at = values.partition_point(|held| held.len() >= value.len());
-        Arc::make_mut(&mut *values).insert(at, value.to_owned());
     }
 
     /// The values as they stand, longest first.
     pub fn current(&self) -> Arc<Vec<String>> {
         Arc::clone(
             &self
-                .values
+                .set
                 .read()
-                .unwrap_or_else(|poison| poison.into_inner()),
+                .unwrap_or_else(|poison| poison.into_inner())
+                .current,
         )
     }
 
@@ -64,11 +189,8 @@ impl RegisteredSecretValues {
     /// before a replacement can take effect. The operation must not re-enter
     /// the registry.
     pub fn with_current<T>(&self, use_values: impl FnOnce(&[String]) -> T) -> T {
-        let values = self
-            .values
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner());
-        use_values(&values)
+        let set = self.set.read().unwrap_or_else(|poison| poison.into_inner());
+        use_values(&set.current)
     }
 
     /// Mask every registered value in `text` ([`mask_record_text`]).
@@ -1044,20 +1166,84 @@ mod tests {
     #[test]
     fn a_value_containing_another_is_masked_whole() {
         let set = RegisteredSecretValues::default();
-        set.replace(vec!["abc".into(), "xxabcxx".into(), String::new()]);
-        let mut text = "see xxabcxx and abc".to_string();
+        set.replace(vec!["abcd".into(), "xxabcdxx".into(), String::new()]);
+        let mut text = "see xxabcdxx and abcd".to_string();
         assert!(set.mask(&mut text));
         assert_eq!(text, "see [REDACTED_SECRET] and [REDACTED_SECRET]");
     }
 
     #[test]
-    fn a_value_added_to_the_set_is_masked_in_its_place_among_the_rest() {
+    fn a_value_shorter_than_four_characters_is_not_masked() {
         let set = RegisteredSecretValues::default();
-        set.replace(vec!["abc".into()]);
-        for value in ["xxabcxx", "b", "abc", ""] {
-            set.include(value);
+        set.replace(vec!["a".into(), "éüß".into(), "1234".into()]);
+        let mut text = "a PIN of 1234 for éüß".to_string();
+        assert!(set.mask(&mut text));
+        assert_eq!(text, "a PIN of [REDACTED_SECRET] for éüß");
+    }
+
+    #[test]
+    fn a_value_announced_is_masked_until_a_later_reading_settles_it() {
+        let set = RegisteredSecretValues::default();
+        let (kept, changed) = (Uuid::new_v4(), Uuid::new_v4());
+        let _ = set.begin_read().finish(vec![
+            (kept, Some("kept-value".into())),
+            (changed, Some("old-value".into())),
+        ]);
+
+        // A reading that began before the change was stored finishes during
+        // it, and another after it: neither drops the announced value.
+        let during = set.begin_read();
+        let after = set.begin_read();
+        let held = set.hold("new-value");
+        let stale = || {
+            vec![
+                (kept, Some("kept-value".to_string())),
+                (changed, Some("old-value".to_string())),
+            ]
+        };
+        assert!(during.finish(stale()).contains(&"new-value".to_string()));
+        drop(held);
+        assert!(after.finish(stale()).contains(&"new-value".to_string()));
+
+        // The next reading says what was stored: here the change was refused.
+        let _ = set.begin_read().finish(stale());
+        assert_eq!(*set.current(), ["kept-value", "old-value"]);
+    }
+
+    #[test]
+    fn a_reading_overtaken_by_a_newer_one_does_not_put_the_old_set_back() {
+        let set = RegisteredSecretValues::default();
+        let id = Uuid::new_v4();
+        let slow = set.begin_read();
+        let held = set.hold("new-value");
+        drop(held);
+        let _ = set
+            .begin_read()
+            .finish(vec![(id, Some("new-value".into()))]);
+        let _ = slow.finish(vec![(id, Some("old-value".into()))]);
+        assert!(set.current().contains(&"new-value".to_string()));
+
+        let _ = set
+            .begin_read()
+            .finish(vec![(id, Some("new-value".into()))]);
+        assert_eq!(*set.current(), ["new-value"]);
+    }
+
+    #[test]
+    fn a_secret_that_stops_being_readable_keeps_the_last_value_read() {
+        let set = RegisteredSecretValues::default();
+        let (id, never_read) = (Uuid::new_v4(), Uuid::new_v4());
+        let _ = set
+            .begin_read()
+            .finish(vec![(id, Some("last-value".into())), (never_read, None)]);
+        for _ in 0..2 {
+            let _ = set
+                .begin_read()
+                .finish(vec![(id, None), (never_read, None)]);
+            assert_eq!(*set.current(), ["last-value"]);
         }
-        assert_eq!(*set.current(), ["xxabcxx", "abc", "b"]);
+        let _ = set.begin_read().finish(vec![(never_read, None)]);
+        assert!(set.current().is_empty(), "a revoked secret leaves the set");
     }
 
     #[test]
@@ -1095,7 +1281,7 @@ mod tests {
                 serde_json::json!(REDACTED_SECRET),
             ),
             (
-                r#"","#,
+                r#"x","b"#,
                 r#"{"a":"x","b":"y"}"#,
                 serde_json::json!(REDACTED_SECRET),
             ),

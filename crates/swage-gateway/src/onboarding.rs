@@ -694,8 +694,8 @@ pub async fn import_gateway_recovery_bundle(
 
     for secret in bundle.secrets {
         state
-            .storage
-            .create_secret(swage_storage::NewSecretRecord {
+            .secret_manager
+            .store_secret(swage_storage::NewSecretRecord {
                 id: secret.id,
                 name: secret.name,
                 material_kind: secret.material_kind,
@@ -718,6 +718,7 @@ pub async fn import_gateway_recovery_bundle(
             state.storage.revoke_secret(secret.id).await?;
         }
     }
+    state.secret_manager.refresh_registered_values().await;
 
     for link in bundle.channel_links {
         state
@@ -884,10 +885,10 @@ pub async fn list_channel_link_codes(
                 integration: code.integration,
                 link_code: code.code,
                 expires_at: code.expires_at,
-            })
                 topic_id: code.topic_id,
                 agent_id: code.agent_id,
                 home_target: code.home_target,
+            })
             .collect(),
     ))
 }

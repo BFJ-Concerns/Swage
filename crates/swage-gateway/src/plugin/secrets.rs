@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use swage_core::secret_masking::is_long_enough_to_mask;
 use swage_plugin::{HostCallFailure, PluginHost};
 use swage_protocol::client::plugin::{PluginSummary, SetPluginSecretBinding};
 use swage_storage::{
@@ -187,11 +188,12 @@ impl InvocationEffect for SecretRead {
             .await
             .map_err(|_| failed())?;
 
-        // Require the value we resolved to have masking coverage. The isolate
+        // Require the value we resolved to have masking coverage, where it is
+        // long enough to have any. The isolate
         // keeps this exact value covered at its boundary until the call ends,
         // even if the inventory is refreshed, rotated or revoked meanwhile.
         let registered = manager.known_values().await.map_err(|_| failed())?;
-        if !registered.contains(&resolved.value) {
+        if is_long_enough_to_mask(&resolved.value) && !registered.contains(&resolved.value) {
             return Err(failed());
         }
 

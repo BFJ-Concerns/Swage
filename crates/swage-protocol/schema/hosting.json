@@ -3562,6 +3562,13 @@
         "managed_backend": {
           "$ref": "#/$defs/ManagedSecretEncryptionDiagnostics"
         },
+        "problems": {
+          "description": "The active secrets among them that need the person's attention.",
+          "items": {
+            "$ref": "#/$defs/SecretProblem"
+          },
+          "type": "array"
+        },
         "secrets": {
           "items": {
             "$ref": "#/$defs/SecretResponse"
@@ -3571,9 +3578,50 @@
       },
       "required": [
         "secrets",
+        "problems",
         "managed_backend"
       ],
       "type": "object"
+    },
+    "SecretProblem": {
+      "description": "A stored secret that cannot be used, or that Swage does not hide.",
+      "properties": {
+        "detail": {
+          "description": "What is wrong and what can be done about it, in words for the person.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/SecretProblemKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "secret_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "secret_id",
+        "name",
+        "kind",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "SecretProblemKind": {
+      "oneOf": [
+        {
+          "const": "unreadable",
+          "description": "Its value cannot be read, so nothing can use it.",
+          "type": "string"
+        },
+        {
+          "const": "too_short_to_hide",
+          "description": "Its value is so short that it is left as it is wherever it appears.",
+          "type": "string"
+        }
+      ]
     },
     "SecretResponse": {
       "properties": {
