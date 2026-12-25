@@ -933,6 +933,7 @@ impl Round {
             }
             Heard::Did(item) => {
                 self.began = true;
+                requests::note_what_stopped(turn, request.reach.as_deref(), &item).await;
                 let recorded = record_audit(
                     &state.storage,
                     turn.execution(),

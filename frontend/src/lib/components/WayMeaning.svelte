@@ -5,9 +5,19 @@
 -->
 <script lang="ts">
   import { hostSandboxFound } from "../stores/host-sandbox";
-  import { THE_SHORT_LIST, WAYS_OF_RUNNING, limitWarning, meaningOf, type PermissionChoice } from "../ways-of-running";
+  import type { SelfConfiningProgram } from "../protocol/SelfConfiningProgram";
+  import { THE_SHORT_LIST, WAYS_OF_RUNNING, heldByProgram, limitWarning, meaningOf, type PermissionChoice } from "../ways-of-running";
 
-  let { choice, sandboxEnabled, id }: { choice: PermissionChoice; sandboxEnabled: boolean; id?: string } = $props();
+  interface Props {
+    choice: PermissionChoice;
+    sandboxEnabled: boolean;
+    /** The program the session's model runs in, where it confines its own commands. */
+    program?: SelfConfiningProgram | null;
+    id?: string;
+  }
+
+  let { choice, sandboxEnabled, program = null, id }: Props = $props();
+  const programHolds = $derived(heldByProgram(choice.preset, program));
   const warning = $derived(limitWarning(choice.preset, sandboxEnabled, $hostSandboxFound));
 </script>
 
@@ -15,6 +25,11 @@
   <p>{meaningOf(choice)}</p>
   {#if WAYS_OF_RUNNING[choice.preset].asksAboutTheShortList}<p>{THE_SHORT_LIST}</p>{/if}
   {#if warning}<p class="notice warning"><span>{warning}</span></p>{/if}
+  {#if programHolds?.inFull}
+    <p>{programHolds.says}</p>
+  {:else if programHolds}
+    <p class="notice warning"><span>{programHolds.says}</span></p>
+  {/if}
 </div>
 
 <style>

@@ -214,3 +214,37 @@ it("says beside the menu, before it is opened, that a limit is not in force", as
   await settle();
   expect(button.getAttribute("aria-expanded")).toBe("false");
 });
+
+it("says what a program with a sandbox of its own does not hold, and nothing where there are no limits", async () => {
+  const fake = fakeChannel();
+  const reply = (preset: "workspace" | "unrestricted", program?: "antigravity" | "codex") =>
+    vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset, ask_before_changes: false, program });
+  const button = () => document.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+  const said = () => document.getElementById(button().getAttribute("aria-controls")!)!.textContent;
+  reply("workspace", "antigravity");
+  component = mount(PermissionPresetControl, {
+    target: document.body,
+    props: { sessionId: "s1", openChannel: () => fake.channel },
+  });
+  await settle();
+  expect(button().textContent).toContain("Not fully in force");
+  button().click();
+  await settle();
+  expect(said()).toContain("Antigravity's own sandbox, not Swage, decides");
+
+  const now = async (...answer: Parameters<typeof reply>) => {
+    reply(...answer);
+    fake.signal({ type: "session_updated", session_id: "s1" });
+    await settle();
+  };
+  await now("unrestricted", "antigravity");
+  expect(said()).not.toContain("Antigravity");
+  expect(button().textContent).not.toContain("Not fully in force");
+
+  await now("workspace", "codex");
+  expect(said()).toContain("Codex holds its own commands to these limits");
+  expect(button().textContent).not.toContain("Not fully in force");
+
+  await now("workspace");
+  expect(said()).not.toContain("Codex");
+});

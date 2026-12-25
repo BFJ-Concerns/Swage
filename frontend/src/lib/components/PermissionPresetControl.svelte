@@ -14,6 +14,7 @@
   import type { PermissionChoice } from "../ways-of-running";
   import type { PermissionPresetResponse } from "../protocol/PermissionPresetResponse";
   import PermissionSelect from "./PermissionSelect.svelte";
+  import type { SelfConfiningProgram } from "../protocol/SelfConfiningProgram";
 
   interface Props {
     sessionId: string;
@@ -28,12 +29,14 @@
   let { sessionId, initial, sandboxEnabled = true, openChannel = openSharedWorkSurfaceChannel }: Props = $props();
 
   let choice = $state<PermissionChoice | null>(null);
+  let program = $state<SelfConfiningProgram | null>(null);
   let pending = $state<Extract<PermissionPresetResponse, { status: "confirmation_required" }> | null>(null);
   let error = $state<string | null>(null);
 
   function settle(response: PermissionPresetResponse): void {
     if (response.status === "current") {
       choice = { preset: response.preset, ask_before_changes: response.ask_before_changes };
+      program = response.program ?? null;
       pending = null;
     } else if (response.status === "confirmation_required") {
       choice = { preset: response.current_preset, ask_before_changes: response.current_ask_before_changes };
@@ -71,6 +74,7 @@
     const seed = untrack(() => initial);
     activeSessionId = id;
     choice = seed ?? null;
+    program = null;
     pending = null;
     error = null;
     switching = false;
@@ -119,6 +123,7 @@
 <PermissionSelect
   {choice}
   {sandboxEnabled}
+  {program}
   disabled={pending !== null}
   onChoose={(next) => void request(next)}
 />

@@ -31,6 +31,9 @@
 //!    [`TurnAccess::folders`], which now has it, so the same call's command
 //!    can write there, and so can a file tool called after it.
 //!
+//! A program that runs the turn's model and carries out commands and changes
+//! of its own asks here too ([`program`]).
+//!
 //! Another kind of thing gets an arm in [`TurnAccess::settle`], and whatever
 //! opens it reads `now()` as the sandbox policy does.
 
@@ -167,6 +170,24 @@ impl TurnAccess {
             topic_id: None,
             active_workspace_attachment_id: None,
             session_id: Some(session_id),
+            handed_on: None,
+            taken: Default::default(),
+        }
+    }
+
+    /// What a turn under `agent_config` may use in a session with no topic.
+    #[cfg(test)]
+    pub(crate) fn of_test_turn(state: &AppState, agent_config: &AgentConfig) -> Self {
+        let mut config = state.config.clone();
+        config.set_permission_choice(agent_config.permission_choice());
+        Self {
+            state: state.clone(),
+            config,
+            agent_config: agent_config.clone(),
+            session_metadata: None,
+            topic_id: None,
+            active_workspace_attachment_id: None,
+            session_id: None,
             handed_on: None,
             taken: Default::default(),
         }
@@ -313,7 +334,7 @@ impl TurnAccess {
     }
 
     /// The folders the turn took or was allowed since it began.
-    fn taken_folders(&self) -> Vec<(PathBuf, LocationAccess)> {
+    pub(crate) fn taken_folders(&self) -> Vec<(PathBuf, LocationAccess)> {
         self.taken().iter().cloned().filter_map(folder_of).collect()
     }
 
@@ -598,11 +619,7 @@ impl TurnAccess {
                 lacks.push((resource, standing));
             }
         }
-        // A complaint that names no path is put down to Swage only where
-        // the words can mean nothing else here.
-        let unnamed = complaint
-            .is_some_and(|complaint| complaint.paths.is_empty() && complaint.of_a_read_only_mount);
-        if lacks.is_empty() && !unnamed {
+        if lacks.is_empty() && !complaint.is_some_and(|said| said.is_of_the_sandbox_alone()) {
             return;
         }
         let refused = Decision::Refused(None);
@@ -939,6 +956,9 @@ impl TurnAccess {
             .iter()
             .filter_map(|listed| path_text(&sandbox_path(&self.absolute(listed))))
             .map(|path| Resource::here(ResourceItem::LocalService { path }));
+        // With the sandbox switched off, no command of the run is confined.
+        let unconfined =
+            (!self.config.sandbox.enabled).then(|| Resource::here(ResourceItem::Unconfined));
         // A folder's answer stands as the policy takes it, not as given.
         let held = policy
             .remembered_locations
@@ -954,6 +974,7 @@ impl TurnAccess {
             .chain(granted_tools)
             .chain(listed_sites)
             .chain(listed_services)
+            .chain(unconfined)
             .collect();
         // A worktree made for the worker is its own too.
         let worktree = policy.active_workspace.as_ref().filter(|workspace| {
@@ -1188,6 +1209,12 @@ impl Complaint {
         found.then_some(complaint)
     }
 
+    /// Whether it can be put down to Swage though it names no folder: only
+    /// where it names no path at all and its words can mean nothing else here.
+    fn is_of_the_sandbox_alone(&self) -> bool {
+        self.paths.is_empty() && self.of_a_read_only_mount
+    }
+
     /// The folder each path is in, where it is one this machine would let
     /// the person write to: what they could not write themselves, Swage did
     /// not withhold.
@@ -1195,7 +1222,9 @@ impl Complaint {
         self.paths.iter().filter_map(|path| {
             let folder = path.ancestors().find(|folder| folder.is_dir())?;
             let folder = folder.canonicalize().ok()?;
-            may_write(&folder).then(|| path_text(&folder)).flatten()
+            may_write_here(&folder)
+                .then(|| path_text(&folder))
+                .flatten()
         })
     }
 }
@@ -1218,7 +1247,8 @@ fn absolute_path_in(line: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn may_write(folder: &Path) -> bool {
+/// Whether the machine itself lets this process write in `folder`.
+pub(crate) fn may_write_here(folder: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     std::ffi::CString::new(folder.as_os_str().as_bytes()).is_ok_and(|path| {
         // Safety: `path` is a valid C string for the length of the call.
@@ -1226,5 +1256,6 @@ fn may_write(folder: &Path) -> bool {
     })
 }
 
+pub(crate) mod program;
 #[cfg(test)]
 mod tests;

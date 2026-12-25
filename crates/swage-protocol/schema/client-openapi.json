@@ -5937,6 +5937,17 @@
               "preset": {
                 "$ref": "#/components/schemas/PermissionPreset"
               },
+              "program": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SelfConfiningProgram"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The program the session's model runs in, where that one confines\ncommands of its own."
+              },
               "status": {
                 "const": "current",
                 "type": "string"
@@ -10017,6 +10028,21 @@
           "relaxed"
         ],
         "type": "object"
+      },
+      "SelfConfiningProgram": {
+        "description": "A program installed on Swage's computer that runs the session's model and\ncarries out commands of its own, which its sandbox confines and not\nSwage's.",
+        "oneOf": [
+          {
+            "const": "codex",
+            "description": "Told every limit of the session's, and holds its commands to them.\nThey have no network unless the session has no limits.",
+            "type": "string"
+          },
+          {
+            "const": "antigravity",
+            "description": "Told which folders its commands may change, and nothing of the\nprivate places or the network.",
+            "type": "string"
+          }
+        ]
       },
       "SendMessageRequest": {
         "properties": {

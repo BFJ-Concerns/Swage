@@ -39,6 +39,7 @@ use swage_protocol::client::question::LocationAccess;
 use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
 use tokio::sync::{RwLock, RwLockReadGuard, watch};
 
+use super::access::program::program_reach;
 use super::dispatcher::{
     PolicyRoots, SandboxBackend, build_sandbox_config_with_placement, build_turn_sandbox,
 };
@@ -241,12 +242,8 @@ impl TurnPolicy {
 pub(crate) trait GrantedReach: Send + Sync {
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError>;
 
-    /// Whether `path`, which that reach may hold read-only, is the person's
-    /// to open to a change they are asked about: the session asks before
-    /// every change, and nothing rules this place out.
-    async fn a_yes_opens(&self, _path: &std::path::Path) -> bool {
-        false
-    }
+    /// What `reach` is derived from, for the program to be given more by.
+    fn access(&self) -> &TurnAccess;
 }
 
 #[async_trait::async_trait]
@@ -255,17 +252,12 @@ impl GrantedReach for TurnSandbox {
     /// confines itself is told where that sandbox is switched off too, and
     /// without waiting for a call that is running in it.
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
-        Ok(self.source.derive().await?.reach)
+        let reach = self.source.derive().await?.reach;
+        Ok(program_reach(reach, &self.source.access.now().await))
     }
 
-    async fn a_yes_opens(&self, path: &std::path::Path) -> bool {
-        use swage_protocol::client::question::LocationAccess;
-        use swage_protocol::client::resource::{Resource, Standing};
-        let access = self.source.access.now().await;
-        access.asks_before_changes
-            && path.to_str().is_some_and(|path| {
-                access.standing(&Resource::folder(path, LocationAccess::Write)) == Standing::MustAsk
-            })
+    fn access(&self) -> &TurnAccess {
+        &self.source.access
     }
 }
 

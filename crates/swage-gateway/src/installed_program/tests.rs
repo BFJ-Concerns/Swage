@@ -126,26 +126,39 @@ impl Launcher for Playing {
 
 /// Grants the workspace, all but its `.git`, to write in until a file named
 /// `withdrawn` is beside it.
-struct Workspace(PathBuf);
+struct Workspace {
+    folder: PathBuf,
+    /// What the turn takes is added.
+    access: crate::turn::TurnAccess,
+}
 
 #[async_trait::async_trait]
 impl crate::turn::GrantedReach for Workspace {
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
         Ok(swage_sandbox::SandboxConfig {
-            write_paths: if self.0.with_file_name("withdrawn").exists() {
-                Vec::new()
-            } else {
-                vec![self.0.clone()]
-            },
-            read_only_paths: Some(self.0.join(".git"))
+            write_paths: Some(self.folder.clone())
+                .filter(|folder| !folder.with_file_name("withdrawn").exists())
+                .into_iter()
+                .chain(
+                    self.access
+                        .taken_folders()
+                        .into_iter()
+                        .map(|(folder, _)| folder),
+                )
+                .collect(),
+            read_only_paths: Some(self.folder.join(".git"))
                 .filter(|git| git.exists())
                 .into_iter()
                 .collect(),
             ..swage_sandbox::SandboxConfig::builder()
-                .working_directory(&self.0)
+                .working_directory(&self.folder)
                 .build()
                 .unwrap()
         })
+    }
+
+    fn access(&self) -> &crate::turn::TurnAccess {
+        &self.access
     }
 }
 
@@ -352,6 +365,10 @@ impl Session {
         if let Some((schema, retries)) = &self.schema {
             config = config.with_output_schema(schema.clone(), *retries);
         }
+        let reach = Workspace {
+            folder: workspace,
+            access: crate::turn::TurnAccess::of_test_turn(&self.state, &config),
+        };
         let agent = swage_agent::AgentBuilder::new()
             .config(config)
             .provider(Arc::new(swage_provider::UnsupportedLlmProvider::new(
@@ -383,7 +400,7 @@ impl Session {
             ),
             reach: self
                 .here
-                .then(|| Arc::new(Workspace(workspace)) as Arc<dyn crate::turn::GrantedReach>),
+                .then(|| Arc::new(reach) as Arc<dyn crate::turn::GrantedReach>),
             program: self.program,
             command: self.program.default_command().to_owned(),
             launcher: playing.clone(),
@@ -1223,6 +1240,8 @@ fn asks_leave_for(calls: Vec<(Value, bool)>) -> Part {
 #[tokio::test]
 async fn what_antigravity_does_itself_is_put_to_the_person_as_the_session_s_tool_would_be() {
     let mut session = Session::new(Program::Antigravity).await;
+    // The sandbox Antigravity runs a command in opens the whole workspace.
+    std::fs::remove_dir(session.workspace().join(".git")).unwrap();
     session.answers = vec![
         ApprovalDecisionValue::Approved,
         ApprovalDecisionValue::Rejected,
@@ -1235,10 +1254,8 @@ async fn what_antigravity_does_itself_is_put_to_the_person_as_the_session_s_tool
             [asks_leave_for(vec![
                 (command("make"), true),
                 (writing(&workspace.join("notes.md")), false),
-                // None of these is the person's to be asked about.
+                // Neither of these is the person's to be asked about.
                 (reading(&workspace.join("notes.md")), true),
-                (writing(&workspace.join(".git/config")), false),
-                (reading(Path::new("/etc/passwd")), false),
                 (
                     json!({ "toolCallId": "c4", "name": "browse", "kind": "fetch" }),
                     false,
@@ -1249,7 +1266,7 @@ async fn what_antigravity_does_itself_is_put_to_the_person_as_the_session_s_tool
     assert_eq!(ran.reply(), "Done.");
     assert_eq!(ran.questions(), ["shell", "file_write"]);
     let actions = session.actions().await;
-    assert_eq!(actions.len(), 6);
+    assert_eq!(actions.len(), 4);
     let mut allowed: Vec<_> = actions
         .iter()
         .filter(|action| action["allowed"] == true)
@@ -1275,7 +1292,88 @@ async fn leave_the_session_lost_while_the_person_thought_is_not_given() {
     assert_eq!(ran.questions(), ["file_write"]);
     assert_eq!(
         session.actions().await[0]["reason"],
-        "it changes a place the session may only read"
+        "what the session may reach narrowed while it was reviewed"
+    );
+}
+
+/// Outside the workspace, Antigravity's own file actions name their places as
+/// the session's tools would, and a command its sandbox does not hold waits
+/// for the yes that running outside Swage's limits does. A place Swage keeps
+/// read-only is nobody's to open.
+#[tokio::test]
+async fn what_antigravity_lacks_is_settled_as_for_the_session_s_own_tools() {
+    let mut session = Session::new(Program::Antigravity).await;
+    session.answers = vec![
+        ApprovalDecisionValue::Approved,
+        ApprovalDecisionValue::Rejected,
+        // The shell's own question, then the one about its limits.
+        ApprovalDecisionValue::Approved,
+        ApprovalDecisionValue::Rejected,
+    ];
+    let outside = tempfile::tempdir().unwrap();
+    let outside = outside.path().canonicalize().unwrap();
+    std::fs::write(outside.join("a"), "").unwrap();
+    let git = session.workspace().join(".git/config");
+    let mut unheld = command("make");
+    unheld["rawInput"]["BypassSandbox"] = json!(true);
+    session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [asks_leave_for(vec![
+                (reading(&outside.join("a")), true),
+                (reading(Path::new("/etc/passwd")), false),
+                (writing(&git), false),
+                (unheld, false),
+            ])],
+        )
+        .await;
+    let events = session.storage.list_audit_events().await.unwrap();
+    let decided: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_kind == "resource_decided")
+        .map(|event| {
+            let said = |key: &str| event.metadata[key].as_str().unwrap_or_default().to_owned();
+            (
+                said("tool"),
+                said("resource"),
+                said("decision"),
+                said("because"),
+            )
+        })
+        .collect();
+    let row = |tool: &str, resource: String, decision: &str, because: &str| {
+        (
+            tool.to_owned(),
+            resource,
+            decision.to_owned(),
+            because.to_owned(),
+        )
+    };
+    let git = git.parent().unwrap().display();
+    assert_eq!(
+        decided,
+        [
+            row(
+                "file_read",
+                format!("folder.read:{}", outside.display()),
+                "allowed",
+                ""
+            ),
+            row(
+                "file_read",
+                "folder.read:/etc".into(),
+                "refused",
+                "declined"
+            ),
+            row(
+                "file_write",
+                format!("folder:{git}"),
+                "refused",
+                "not_offered"
+            ),
+            row("shell", "unconfined".into(), "refused", "declined"),
+        ]
     );
 }
 
@@ -1427,6 +1525,7 @@ async fn a_program_that_ends_while_a_question_is_open_ends_the_turn() {
 #[tokio::test]
 async fn a_resumed_program_that_fails_once_let_act_is_not_asked_again() {
     let mut session = Session::new(Program::Antigravity).await;
+    std::fs::remove_dir(session.workspace().join(".git")).unwrap();
     let first = vec![user("One?")];
     session
         .run(

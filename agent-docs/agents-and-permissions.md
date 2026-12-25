@@ -779,11 +779,12 @@ plugin and nested Python dispatchers:
   granted, each for itself (`codex/confinement.rs`; the table is under the
   Codex provider in `interfaces-and-tooling.md`). With `ask_before_changes`
   its sandbox writes nowhere in the workspace and it asks about every command
-  and patch, which the person may allow (`GrantedReach::a_yes_opens`); with
-  nobody to ask it has no commands and every patch is declined. No preset starts it without its
-  sandbox, but a command it was given leave to run may run outside it. The
-  commands and file changes it asks to make are judged as calls of those tools
-  (`ToolDispatcher::review_action`), and raise the same questions.
+  and patch, which the person may allow; with nobody to ask it has no commands
+  and every patch is declined. No preset starts it without its sandbox, which
+  under `unrestricted` holds nothing back. The commands and file changes it
+  asks to make are judged as calls of those tools
+  (`ToolDispatcher::review_action`), and what they need besides by
+  [what a run may use](#what-a-run-may-use).
 - Turns in Antigravity and Claude Code (`installed_program/`) follow the
   preset by the same review. Claude Code is started without tools of its own,
   so all it does is a call of the session's tools. Antigravity asks leave for
@@ -791,7 +792,7 @@ plugin and nested Python dispatchers:
   `file_write` or `file_edit` (`installed_program/requests.rs`). Its command
   counts as confined only where every root of the session is writable with
   nothing narrower inside it (`reach::holds_whole`) and the command does not
-  ask to leave Antigravity's sandbox.
+  ask to leave Antigravity's sandbox. Any other needs `unconfined`.
 
 `GET`/`PUT /api/conversations/{id}/permission-preset` reads and switches it.
 The switch is the person's alone: no tool offers the `PUT`, and an agent
@@ -1097,6 +1098,13 @@ denied tools, the tools that ask, skipped questions), and the rest is decided by
 account, which carries the handed one as `RunAccess::handed_on`. The session
 keeps its own preset. Code that starts a turn for an agent passes the caller's
 `Limits`; `AgentCaller::limits` gives them to a tool or a route.
+
+What a program that runs the turn's model needs for its own commands and
+changes is settled by the same account: its adapter turns what the program says
+into resources and settles them through `ProgramAction`
+(`turn/access/program.rs`). Where the session asks before changes, the question
+about the action itself is what opens a place in the session's own folders
+(`Reviewed::Next`), so the person is not asked twice.
 
 #### Refusing what acts as the person
 

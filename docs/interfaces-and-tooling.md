@@ -1319,41 +1319,48 @@ conversation and the session's tools. The session's permissions cover both:
   from commands. It sees less than they do in one way: a file or folder they
   may only read inside a hidden place, such as `~/.ssh/config` or the files of
   the skills Swage ships, is hidden from Codex's own commands. It can read one
-  with the session's `shell` tool, which it is offered beside its own. Its
-  commands have no network and are not given Swage's own
-  environment variables. When it asks to run a command outside that sandbox,
-  an approval card is raised and the turn goes on by your answer, unless the
-  session asks nothing: its preset is unrestricted or its questions are
-  skipped.
+  with the session's `shell` tool, which it is offered beside its own.
+- Codex's commands are not given Swage's own environment variables, and have no
+  network unless the session runs with **No limits**.
+- When Codex needs a folder outside the session's own, it names that folder
+  and has it for the rest of the turn, or you are asked, just as for the
+  session's own `shell`. It gets the one folder and nothing more.
+- When it asks to run a command outside its sandbox, or with the network, an
+  approval card is raised for that command, even if you have allowed `shell`
+  for the whole session. A session that asks nothing raises none: it runs with
+  **No limits** or its questions are skipped.
+- A private folder stays closed to Codex's own commands until its next turn,
+  even once you have allowed it. The session's `shell` can use it at once.
 - Codex's commands need the `shell` tool, its edits to existing files
   `file_edit`, and its creating, deleting or moving a file `file_write`. Each
   is granted for itself. Without `shell`, Codex has no commands. With `shell`
   but not both of the others, a file change is made only where its own tool is
   granted, and the sandbox is read-only unless each command is checked with
-  you first (see the next point), so a command that has to write asks to leave
-  it. Codex makes a change to several files whole or not at all, so one that
-  edits a file and also creates, deletes or moves one needs both tools, and
-  may raise a card for each.
+  you first (see the next point), so a command that has to write names the
+  folder it writes in. Codex makes a change to several files whole or not at
+  all, so one that edits a file and also creates, deletes or moves one needs
+  both tools, and may raise a card for each.
 - With `shell`, `file_write` or `file_edit` on the session's
   `require_approval` list, every command and file change Codex wants to make
   is checked against the list first, and one that needs a review raises a
-  card. While any of the three is listed, each command raises one too,
-  because Codex may run a command it was allowed outside its sandbox. A
-  session that asks nothing raises no card for any of these.
+  card. A session that asks nothing raises no card for any of these.
 - An answer you chose to have remembered covers later requests, and Codex's
   requests are put to you one at a time.
 - A plugin or hook that checks the session's tool calls also checks what
   Codex asks to do, and one that would change a request declines it. It does
   not see the commands and edits Codex makes inside its sandbox without
   asking.
-- A file change that reaches outside the workspace, or into a folder attached
-  for reading only, is declined without asking, and so is a request for
-  network access or a wider sandbox.
+- A file change outside the workspace is settled like a command that names the
+  folder. One into a folder attached for reading only is declined without
+  asking, and so is a request to have the network, or everything, for the rest
+  of the turn.
 - A single file you allowed to be written, rather than its folder, can only be
   read by Codex's commands, or is hidden from them where it lies inside a
   hidden place. Codex asks before it changes one.
+- When a command or a request of Codex's is stopped by a limit, its model is
+  told what was missing and what is open, and the turn's record says so.
 - In a session that asks before changes, Codex asks you about each command and
-  each file change. A command you allow may run outside its sandbox.
+  each file change. Its commands can write nowhere until they name a folder.
 - A turn with nobody to ask, such as a scheduled one, runs commands and edits
   inside Codex's sandbox as its grants allow. A request to run a command
   outside that sandbox is declined unless the session's preset is
@@ -1368,10 +1375,9 @@ conversation and the session's tools. The session's permissions cover both:
 When a turn ends or you stop it, the commands and agents Codex still has
 running for it are stopped too. If you take away access that Codex's commands
 could use while it is working, its turn is stopped, and the next one works
-within the access that is left. Access you add reaches Codex's sandbox at its
-next turn; a file change it asks to make is checked against the grants as they
-stand at that moment. If Swage says the installed Codex did not take the
-session's permissions, update Codex.
+within the access that is left. Access you add is Codex's as soon as it names
+the folder, and without naming it from its next turn. If Swage says the
+installed Codex did not take the session's permissions, update Codex.
 
 Swage runs one Codex, on one sign-in. A second Codex provider that names
 another program or sign-in folder in the configuration file is refused.
@@ -1432,15 +1438,23 @@ refused.
   session's, and asks before using one. A command is checked as `shell`, a
   read as `file_read`, a new or rewritten file as `file_write` and a change to
   one as `file_edit`: what the session's permissions allow goes ahead, what
-  they ask about raises an approval card, and the rest is declined. A command
-  that Antigravity's sandbox would let reach further than the session may is
-  always asked about. A file outside the workspace, or in a part of it the
-  session may not touch, is declined without asking, and so is anything no
-  tool of the session does, such as Antigravity's own web access. In a session
-  whose commands run on another device, all of Antigravity's own actions are
-  declined and it works through the session's tools. The one exception, in any
-  session, is the program's own files on Swage's computer: its notes on the
-  conversation, and the descriptions it keeps of the session's tools.
+  they ask about raises an approval card, and the rest is declined. A file
+  outside the workspace is had or asked about as it would be for those tools.
+  A command that asks to leave Antigravity's sandbox, or that its sandbox
+  would let reach further than the session may, waits for your yes each time.
+  A file in a folder attached for reading only is declined without asking, and
+  so is anything no tool of the session does, such as Antigravity's own web
+  access. In a session whose commands run on another device, all of
+  Antigravity's own actions are declined and it works through the session's
+  tools. The one exception, in any session, is the program's own files on
+  Swage's computer: its notes on the conversation, and the descriptions it
+  keeps of the session's tools.
+- Swage tells Antigravity's sandbox which folders its commands may change, and
+  no more than that. Whether those commands can read your private files or use
+  the network is up to Antigravity, not to Swage, and the conversation's
+  **Permissions** menu says so when you point at it. Without a way to name one
+  more folder, its own commands cannot be given one; the session's `shell`
+  can.
 - Antigravity loads the skills, rules and tool servers you have set up for it,
   as it does in a terminal. Its calls to those servers are declined.
 

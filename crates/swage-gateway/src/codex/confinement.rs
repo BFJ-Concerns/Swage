@@ -18,6 +18,7 @@ use swage_sandbox::{CommandPlacement, SandboxConfig, constructed_environment};
 use swage_tool::dispatch::ToolDispatcher;
 
 use super::requests::{COMMAND_TOOL, EDIT_TOOL, WRITE_TOOL};
+use super::whole_machine;
 
 /// Requests for leave come to the turn, which asks the person. Codex's own
 /// default for some accounts has a model of its choosing answer them.
@@ -89,11 +90,17 @@ impl Confinement {
             && (asks_first || patches.iter().all(|patch| *patch == Stance::Allowed));
         let runs_commands = command != Stance::Refused;
         let places = places_open(reach, writes);
+        // Codex cannot keep a command with the network from one address on
+        // it, and the gateway takes a request from this machine as the
+        // person's. So its commands have the network only where the session's
+        // may reach the gateway too.
+        let network =
+            reach.is_some_and(|reach| reach.host_network && reach.refused_ports.is_empty());
         let config = json!({
             "default_permissions": PROFILE,
             "permissions": { PROFILE: {
                 "filesystem": filesystem(&places)?,
-                "network": { "enabled": false },
+                "network": { "enabled": network },
             }},
             "features": {
                 "shell_tool": runs_commands,
@@ -104,7 +111,13 @@ impl Confinement {
                 // the session's grants say nothing about.
                 "apps": false,
                 "plugins": false,
+                // How its model names a folder that it lacks, for one command
+                // and for the rest of the turn (`requests`).
+                "exec_permission_approvals": runs_commands,
+                "request_permissions_tool": runs_commands,
             },
+            // Codex would warn of the last two in every conversation.
+            "suppress_unstable_features_warning": true,
             // The session's own search tool answers to its grants.
             "web_search": "disabled",
             "shell_environment_policy": {
@@ -123,6 +136,17 @@ impl Confinement {
             runs_commands,
             places,
         })
+    }
+
+    /// Whether a command may write in `path` as Codex's sandbox started.
+    pub(super) fn may_write(&self, path: &Path) -> bool {
+        access(&self.places, path) == Access::Write
+    }
+
+    /// Whether `path` is hidden from commands, which nothing Codex is given
+    /// while its turn runs can undo.
+    pub(super) fn hides(&self, path: &Path) -> bool {
+        access(&self.places, path) == Access::Hidden
     }
 
     /// Whether `now` closes to Codex any place that this leaves open to it.
@@ -148,10 +172,21 @@ fn command_variables() -> Vec<String> {
 
 /// How far a place is open, from the least.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Access {
+pub(super) enum Access {
     Hidden,
     Read,
     Write,
+}
+
+impl Access {
+    /// As a profile says it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Hidden => "deny",
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
 }
 
 /// The places `reach` says something about, each with its access. The
@@ -223,20 +258,16 @@ fn places_told(places: &BTreeMap<PathBuf, Access>) -> impl Iterator<Item = (&Pat
 
 /// The profile's filesystem: everything readable, but for what `places` says.
 fn filesystem(places: &BTreeMap<PathBuf, Access>) -> Result<Value, AgentError> {
-    let mut filesystem = Map::from_iter([(":root".to_owned(), json!("read"))]);
-    for (path, access) in places_told(places) {
-        let access = match access {
-            Access::Hidden => "deny",
-            Access::Read => "read",
-            Access::Write => "write",
-        };
+    let (root, places) = whole_machine::told(places);
+    let mut filesystem = Map::from_iter([(":root".to_owned(), json!(root.name()))]);
+    for (path, access) in places_told(&places) {
         let path = path.to_str().ok_or_else(|| {
             AgentError::InvalidConfig(format!(
                 "Codex cannot be told what the session may do in {}, whose name is not valid text",
                 path.display()
             ))
         })?;
-        filesystem.insert(path.to_owned(), json!(access));
+        filesystem.insert(path.to_owned(), json!(access.name()));
     }
     Ok(filesystem.into())
 }

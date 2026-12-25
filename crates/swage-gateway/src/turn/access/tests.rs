@@ -74,6 +74,7 @@ struct Turn {
     own: PathBuf,
     notes: PathBuf,
     turn_id: Uuid,
+    reach: Option<Arc<dyn crate::turn::GrantedReach>>,
     guard: Option<SandboxGuard>,
     _directories: [tempfile::TempDir; 2],
 }
@@ -187,6 +188,7 @@ async fn turn_with(
         own,
         notes,
         turn_id,
+        reach: build.reach,
         guard: build.sandbox_guard,
         _directories: directories,
     })
@@ -835,4 +837,73 @@ fn a_complaint_is_read_for_the_path_it_names() {
     let nameless = Complaint::in_output("touch: cannot touch 'a': Read-only file system").unwrap();
     assert!(nameless.paths.is_empty() && nameless.of_a_read_only_mount);
     assert!(Complaint::in_output("all well\n/srv/a").is_none());
+}
+
+/// A program that confines itself is told of the machine as each way of
+/// running gives it: the whole of it but the private places where a short
+/// list asks, all of it and the network without limits, and otherwise only
+/// what the run has, which grows with what it takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_is_told_to_hold_what_each_way_of_running_holds() {
+    use PermissionPreset::{TakesWhatItNeeds, Unrestricted, UnrestrictedButAsks, Workspace};
+    let root = PathBuf::from("/");
+    for (preset, whole_machine, private_hidden, network) in [
+        (Unrestricted, true, false, true),
+        (UnrestrictedButAsks, true, true, false),
+        (TakesWhatItNeeds, false, true, false),
+        (Workspace, false, true, false),
+    ] {
+        let Some(turn) = turn(preset, None).await else {
+            return;
+        };
+        let granted = turn.reach.clone().unwrap();
+        let reach = granted.reach().await.unwrap();
+        let private = turn.state.config_root.canonicalize().unwrap();
+        assert_eq!(
+            reach.write_paths.contains(&root),
+            whole_machine,
+            "{preset:?}"
+        );
+        assert_eq!(
+            reach.masked_paths.contains(&private),
+            private_hidden,
+            "{preset:?}"
+        );
+        assert_eq!(
+            reach.host_network && reach.refused_ports.is_empty(),
+            network,
+            "{preset:?}"
+        );
+
+        assert!(!reach.write_paths.contains(&turn.notes));
+        if preset == TakesWhatItNeeds {
+            let name = turn.notes_name();
+            turn.write("a", Some(std::slice::from_ref(&name)))
+                .await
+                .unwrap();
+            let reach = granted.reach().await.unwrap();
+            assert!(reach.write_paths.contains(&turn.notes));
+        }
+        if let Some(guard) = turn.guard {
+            guard.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// With the sandbox switched off nothing of the run's is confined, so a
+/// command of a program's own that would leave its sandbox has no yes to wait
+/// for, however the agent runs.
+#[tokio::test]
+async fn with_the_sandbox_off_a_run_is_already_unconfined() {
+    let (mut state, _) = crate::test_support::make_state_with_session(Vec::new()).await;
+    let agent_config = AgentConfig {
+        permission_preset: PermissionPreset::Workspace,
+        ..AgentConfig::new("gateway")
+    };
+    for (enabled, standing) in [(true, Standing::MustAsk), (false, Standing::Has)] {
+        state.config.sandbox.enabled = enabled;
+        let access = TurnAccess::of_test_turn(&state, &agent_config);
+        let unconfined = Resource::here(ResourceItem::Unconfined);
+        assert_eq!(access.now().await.standing(&unconfined), standing);
+    }
 }

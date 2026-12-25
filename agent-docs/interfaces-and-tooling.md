@@ -1117,28 +1117,56 @@ take the paths of a native turn:
 
 - `item/tool/call` runs one of the session's tools as a native call does,
   questions included. Tools under `require_approval` are offered.
-- `item/commandExecution/requestApproval` is reviewed as a `shell` call that
-  nothing confines, because Codex may run an accepted command outside its
-  sandbox. `item/fileChange/requestApproval` is reviewed as every file tool
-  the patch amounts to, because Codex applies a patch whole: `file_edit` with
-  the changes that alter an existing file's text, `file_write` with those that
-  create, delete or move a file, and both for a move that also alters the
-  text. `HostedTurn::review_all` allows it only where each part is allowed,
-  and declines it unasked where any part is refused; otherwise each part that
-  asks raises its own question. The answer to Codex is always a plain `accept`
-  or `decline`: remembered answers are Swage's.
+- `item/commandExecution/requestApproval` is reviewed as a `shell` call. Where
+  the command would leave Codex's sandbox, it needs the resource `unconfined`
+  besides, which is asked for each time however the shell stands. The request
+  does not say whether it would, so the model's own call is read from the
+  thread's raw events (`codex/limits.rs`, `experimentalRawEvents`); a command
+  whose call is not known counts as leaving. `item/fileChange/requestApproval`
+  is reviewed as every file tool the patch amounts to, because Codex applies a
+  patch whole: `file_edit` with the changes that alter an existing file's
+  text, `file_write` with those that create, delete or move a file, and both
+  for a move that also alters the text. `HostedTurn::review_all` allows it
+  only where each part is allowed, and declines it unasked where any part is
+  refused; otherwise each part that asks raises its own question. The answer
+  to Codex is always a plain `accept` or `decline`: remembered answers are
+  Swage's.
 - Each such request passes the turn's call hook first (plugin `tool_call`
   hooks and the steps before tool dispatch), then the gates, then the
   `PreToolUse` hooks. Codex can only act as it proposed, so a request the call
   hook would change is declined. None of these sees a command or patch that
   Codex runs without a request.
-- Declined without a question: a command whose `cwd` is outside the workspace,
-  a change with any path, move target or `grantRoot` outside it or where the
-  session may not write (`confinement::may_write`, over the turn's reach
-  derived at that moment, and again once the person has allowed it), a change
-  whose files are unknown, network access, and
-  `item/permissions/requestApproval`. Codex applies an accepted patch whatever
-  its sandbox says, so this check is the only one it meets.
+- What a request needs beyond the session's own is settled by the rule under
+  [what a run may use](agents-and-permissions.md#what-a-run-may-use), through
+  `ProgramAction` (`turn/access/program.rs`), so it is had, taken, asked for or
+  refused as for a `shell` call that names it, with the same
+  `resource_decided` event (`tool` is the session's tool, `call_id` Codex's
+  item):
+  - Codex's model names folders for one command (`additionalPermissions`) or
+    for the rest of the turn (`item/permissions/requestApproval`, from its tool
+    `request_permissions`). Codex offers it neither unless
+    `features.exec_permission_approvals` and
+    `features.request_permissions_tool` are on, which they are wherever Codex
+    has commands. A folder had either way is the run's from then on, and Codex
+    adds it alone to its sandbox: a command needs to name it again unless it
+    was had for the turn, and is then not asked about.
+  - A change names the folder of every path, move target and `grantRoot` it
+    touches. The session has to be able to write each
+    (`confinement::may_write`, over the reach derived at that moment, and
+    again once the person has allowed the change), because Codex applies an
+    accepted patch whatever its sandbox says.
+  - Network access for one command needs `unconfined`, since Codex cannot open
+    the network and keep the gateway's port shut. For the turn it is refused.
+  - Refused unasked: a pattern or a special path, a change whose files are
+    unknown, and a place the profile hides, which Codex keeps shut until its
+    next turn whatever it is granted. The session's `shell` can be given that
+    one in the same turn.
+- A command its sandbox stopped is a refusal. `Limits::note` finds it, whether
+  or not Codex announced an item for it, `TurnAccess` reads its output as it
+  reads the shell's and records each folder it lacked, and the
+  `ResourceRefusal` is put to the model with `thread/inject_items`, as is that
+  of a request that was refused. Codex places it after the command's output,
+  but does not wait for it, so the model can take one step before it reads it.
 - Requests are served one at a time in arrival order. Each answer is recorded
   first as a `codex_approval` audit event (`reviewed_as` lists the tools it
   was reviewed as, with their arguments); if the record cannot be written, the
@@ -1158,7 +1186,13 @@ What Codex may do without a request is `Confinement`
 - The profile's filesystem is a projection of the turn's one derivation of
   what its commands may reach (`GrantedReach`, `turn/sandbox_policy.rs`):
   write, read-only and masked paths, the deepest deciding, with a read-only
-  grant over a write grant over a mask at one path. Network is off.
+  grant over a write grant over a mask at one path. `program_reach` first adds
+  what the turn's own sandbox does not have to be told: the whole machine for
+  a run that has it, less the private places that wait for a yes. Codex takes
+  `:root` as writable only with nothing narrower beside it, so with places
+  held back the folders its user can write in are named one by one
+  (`codex/whole_machine.rs`). The network is on only for a run that has
+  `unconfined`.
 - Three things are told to Codex otherwise than the reach has them
   (`places_told`), because its sandbox (read at 0.177.1) does not start where
   a denied place is named inside another or a single file is named writable,
@@ -1183,8 +1217,9 @@ What Codex may do without a request is `Confinement`
   tool.
 - An unattended turn asks nobody: its commands and changes run in Codex's
   sandbox on their grants, and a request to leave it is declined unless the
-  preset is unrestricted, questions are skipped, or the session's sandbox is
-  off; a remembered answer does not cover it.
+  run has `unconfined`: the preset is unrestricted, the session's sandbox is
+  off, or a remembered answer to that question covers it. Skipping questions
+  takes it.
 - Where a paired remote device runs the session's tools there is no reach on
   this machine, and Codex gets none of its own actions.
 - Codex's web search, apps and plugins are off, since no request is made for
@@ -1202,7 +1237,8 @@ What Codex may do without a request is `Confinement`
   turn runs. When `SandboxGrants` changes, the reach is derived again
   (`check_still_granted`): one that closes a place the profile leaves open to
   Codex's commands stops Codex and fails the turn (`AccessWithdrawn`), and any
-  other change reaches its sandbox at the next turn.
+  other change is in the profile of the next turn. Until then a folder the run
+  took through the session's `shell` is Codex's as soon as its model names it.
 
 `require_approval` is empty by default, so by default only a request to
 leave the sandbox asks.
@@ -1243,13 +1279,26 @@ One process per prompt: the program's agent owns the model loop and
   action. `agy` ends a tool call after three minutes but waits any length for
   leave, so a session tool is run while leave is pending and its result handed
   over when the call comes (`ToolLink::run_ahead`).
-- `requests.rs` reviews an action of the program's own with
-  `HostedTurn::review`, all but one on files the program keeps for itself (its
-  notes on the conversation, the descriptions of the session's tools), which
-  is let go ahead. It records each answer first as an
-  `installed_program_action` audit event (`request`, `reviewed_as`, `allowed`,
-  `reason`); if the record cannot be written, the action is declined. Actions
-  the program carried out are `installed_program_item` events, not tool calls.
+- `requests.rs` settles what an action of the program's own needs with
+  `ProgramAction`, as for Codex, and reviews it with `HostedTurn::review`, all
+  but one on files the program keeps for itself (its notes on the
+  conversation, the descriptions of the session's tools), which is let go
+  ahead. It records each answer first as an `installed_program_action` audit
+  event (`request`, `reviewed_as`, `allowed`, `reason`); if the record cannot
+  be written, the action is declined. Actions the program carried out are
+  `installed_program_item` events, not tool calls.
+- Neither program can name a folder it lacks. Claude Code's model names it in
+  `needs` on the session's tools, which are all it has. Antigravity's file
+  actions say their paths, and that names them; its commands can only ask to
+  leave its sandbox (`BypassSandbox`, which needs `unconfined`), so a command
+  that needs one more folder is run with the session's `shell`. A command
+  Antigravity's sandbox stopped is recorded as a refusal, but the protocol
+  gives no way to tell its model why.
+- Swage gives Antigravity's sandbox its folders and nothing more: what it
+  shows of private places and the network is Antigravity's doing.
+  `PermissionPresetResponse::Current` names such a program
+  (`SelfConfiningProgram`), and the conversation's **Permissions** control
+  says what it does not hold.
 - `threads.program_conversation_json` keeps the program's conversation id, the
   setup it was held under (the provider and the session's folders among it),
   the last turn it served, and what was said and which tools were called in the

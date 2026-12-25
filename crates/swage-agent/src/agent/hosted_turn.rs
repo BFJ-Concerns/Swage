@@ -13,12 +13,14 @@
 //!   goes through [`HostedTurn::review`], judged as the call of the
 //!   session's own tool it amounts to. The same hooks, grants, session
 //!   preset, remembered answers and question decide it.
+//! - **Something an action needs that a call of that tool does not say**, such
+//!   as a folder outside the session's, is settled in [`HostedTurn::settling`].
 //! - **The reply** is shown to views through [`HostedTurn::show`], and kept as
 //!   [`HostedTurn::safe_reply`] gives it.
 //!
 //! The adapter says which tool an action amounts to, and tells the program
 //! the answer. A review judges the action as that tool's call and no more, so
-//! what the call cannot express is the adapter's to refuse, before the review
+//! what the call cannot express is the adapter's to settle, before the review
 //! or after it: a wider sandbox, network access, a path outside what the
 //! session may write. It never allows what a review refused.
 //!
@@ -254,6 +256,51 @@ impl HostedTurn {
             return Err(AgentError::Cancelled);
         }
         Ok(ActionReview::Allowed(reasons.join("; ")))
+    }
+
+    /// Run `settle`, which decides something of an action the program asks
+    /// leave for that no tool's call can express, in a context that can put a
+    /// question to the person where the turn has somebody to ask. `call_id`
+    /// is the program's name for the action. An error ends the turn, as it
+    /// does in [`Self::review`].
+    pub async fn settling<T, F>(
+        &self,
+        call_id: &str,
+        settle: impl FnOnce(AgentToolContext) -> F,
+    ) -> Result<T, AgentError>
+    where
+        F: Future<Output = T>,
+    {
+        let scope = &mut self.progress.lock().await.approval_scope;
+        let (questions, mut asked) = crate::tool_questions::channel();
+        let mut ctx = self.action_context(call_id);
+        ctx.questions = scope.asks_the_person().then_some(questions);
+        let settling = settle(ctx);
+        tokio::pin!(settling);
+        loop {
+            tokio::select! {
+                biased;
+                () = self.cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                settled = &mut settling => return Ok(settled),
+                Some(question) = asked.recv() => {
+                    self.agent
+                        .answer_tool_question(
+                            question,
+                            &self.execution,
+                            &self.event_tx,
+                            &self.cancel_token,
+                            scope,
+                        )
+                        .await?;
+                }
+            }
+        }
+    }
+
+    /// The turn, as an action the program calls `call_id` is judged in it.
+    /// It asks nobody anything ([`Self::settling`]).
+    pub fn action_context(&self, call_id: &str) -> AgentToolContext {
+        self.tool_context().with_call_id(call_id)
     }
 
     /// What a proposed action is judged in: the turn, and no call of its own.

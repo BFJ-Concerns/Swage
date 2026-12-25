@@ -4,6 +4,7 @@
 // the audit trail uses (`PermissionPreset::describe` in `swage-protocol`).
 import type { HostSandboxResponse } from "./protocol/HostSandboxResponse";
 import type { PermissionPreset } from "./protocol/PermissionPreset";
+import type { SelfConfiningProgram } from "./protocol/SelfConfiningProgram";
 
 /** How an agent runs, as the person chose it: one of the ways, and whether
  *  what it would change waits for their yes first. */
@@ -61,6 +62,25 @@ export function meaningOf({ preset, ask_before_changes }: PermissionChoice): str
   return preset === "unrestricted" && ask_before_changes
     ? "It runs as you and can change anything you can, Swage's own files included, once you say yes to that change."
     : WAYS_OF_RUNNING[preset].meaning;
+}
+
+/** What a program that runs commands of its own holds them to, and whether
+ *  that is all the way holds them to. */
+export const HELD_BY_PROGRAM: Record<SelfConfiningProgram, { says: string; inFull: boolean }> = {
+  codex: {
+    says: "Codex holds its own commands to these limits, and they have no network unless you allow one of them out of its sandbox. A private folder you allow opens to them from your next message.",
+    inFull: true,
+  },
+  antigravity: {
+    says: "Swage tells Antigravity which folders its own commands can change. Antigravity's own sandbox, not Swage, decides whether they can read your private files or use the network.",
+    inFull: false,
+  },
+};
+
+/** What `program` holds its own commands to under `way`; null where there is
+ *  no such program, or no limit for it to hold. */
+export function heldByProgram(way: PermissionPreset, program: SelfConfiningProgram | null) {
+  return program === null || way === "unrestricted" ? null : HELD_BY_PROGRAM[program];
 }
 
 /** Whether moving from `current` to `next` is confirmed by the person first. */

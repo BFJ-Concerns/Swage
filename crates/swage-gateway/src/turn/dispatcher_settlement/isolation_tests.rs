@@ -26,6 +26,8 @@ async fn fresh_codex_turn_completes_without_degraded_execution_opt_in_or_audit()
     config.ask_before_changes = true;
     assert!(!config.sandbox.allow_degraded_execution);
     let (mut state, session_id) = make_state_with_config(Vec::new(), config).await;
+    // Codex's commands have no network where one could reach the gateway.
+    state.serve_on_port(4180);
     let folder = tempfile::tempdir().unwrap();
     let working_directory = folder.path().canonicalize().unwrap();
     let working_directory = working_directory.to_str().unwrap();

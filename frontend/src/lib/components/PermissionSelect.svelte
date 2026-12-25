@@ -6,8 +6,9 @@
 -->
 <script lang="ts">
   import type { PermissionPreset } from "../protocol/PermissionPreset";
+  import type { SelfConfiningProgram } from "../protocol/SelfConfiningProgram";
   import { hostSandboxFound } from "../stores/host-sandbox";
-  import { OFFERED_WAYS, WAYS_OF_RUNNING, limitWarning, type PermissionChoice } from "../ways-of-running";
+  import { OFFERED_WAYS, WAYS_OF_RUNNING, heldByProgram, limitWarning, type PermissionChoice } from "../ways-of-running";
   import AskBeforeChanges from "./AskBeforeChanges.svelte";
   import Icon from "./Icon.svelte";
   import WayMeaning from "./WayMeaning.svelte";
@@ -16,11 +17,13 @@
     /** What is in force; null until it is known. */
     choice: PermissionChoice | null;
     sandboxEnabled: boolean;
+    /** The program the session's model runs in, where it confines its own commands. */
+    program?: SelfConfiningProgram | null;
     disabled?: boolean;
     onChoose: (choice: PermissionChoice) => void;
   }
 
-  let { choice, sandboxEnabled, disabled = false, onChoose }: Props = $props();
+  let { choice, sandboxEnabled, program = null, disabled = false, onChoose }: Props = $props();
 
   const uid = $props.id();
   let open = $state(false);
@@ -29,7 +32,10 @@
   let menu: HTMLSelectElement | undefined = $state();
   let chosenHere = false;
   const preset = $derived(choice?.preset ?? null);
-  const unheld = $derived(preset !== null && limitWarning(preset, sandboxEnabled, $hostSandboxFound) !== null);
+  const unheld = $derived(
+    preset !== null &&
+      (limitWarning(preset, sandboxEnabled, $hostSandboxFound) !== null || heldByProgram(preset, program)?.inFull === false),
+  );
 
   $effect(() => {
     if (!open) return;
@@ -94,7 +100,7 @@
     <div class="popover float" id={`${uid}-meaning`} hidden={!open} role="region" aria-label={WAYS_OF_RUNNING[preset].name}>
       {#if open}
         <h2>{WAYS_OF_RUNNING[preset].name}</h2>
-        <WayMeaning {choice} {sandboxEnabled} />
+        <WayMeaning {choice} {sandboxEnabled} {program} />
         <AskBeforeChanges
           checked={choice.ask_before_changes}
           {disabled}
