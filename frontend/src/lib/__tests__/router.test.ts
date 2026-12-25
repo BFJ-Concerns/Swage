@@ -41,6 +41,7 @@ describe("parseRoute", () => {
       settingsMemoryPage: null,
       settingsProvider: null,
       notFound: false,
+      deleted: false,
     });
   });
 
@@ -60,6 +61,7 @@ describe("parseRoute", () => {
       settingsMemoryPage: null,
       settingsProvider: null,
       notFound: false,
+      deleted: false,
     });
   });
 
@@ -87,6 +89,7 @@ describe("parseRoute", () => {
       settingsMemoryPage: null,
       settingsProvider: null,
       notFound: false,
+      deleted: false,
     });
   });
 
@@ -106,6 +109,7 @@ describe("parseRoute", () => {
       settingsMemoryPage: null,
       settingsProvider: null,
       notFound: false,
+      deleted: false,
     });
   });
 
@@ -125,6 +129,7 @@ describe("parseRoute", () => {
       settingsMemoryPage: null,
       settingsProvider: null,
       notFound: false,
+      deleted: false,
     });
   });
 
@@ -144,6 +149,7 @@ describe("parseRoute", () => {
       settingsMemoryPage: null,
       settingsProvider: null,
       notFound: false,
+      deleted: false,
     });
   });
 
@@ -164,6 +170,7 @@ describe("parseRoute", () => {
       settingsMemoryPage: null,
       settingsProvider: null,
       notFound: false,
+      deleted: false,
     });
   });
 
@@ -183,6 +190,7 @@ describe("parseRoute", () => {
       settingsMemoryPage: null,
       settingsProvider: null,
       notFound: false,
+      deleted: false,
     });
   });
 
@@ -251,6 +259,7 @@ describe("parseRoute", () => {
       settingsMemoryPage: null,
       settingsProvider: null,
       notFound: false,
+      deleted: false,
     });
     expect(parseRoute("/settings/topic/research/security").settingsTopicTab).toBe("security");
     expect(parseRoute("/settings/topic/research/surfaces")).toEqual({
@@ -268,6 +277,7 @@ describe("parseRoute", () => {
       settingsMemoryPage: null,
       settingsProvider: null,
       notFound: false,
+      deleted: false,
     });
   });
 
@@ -575,6 +585,7 @@ describe("init with conversation store", () => {
       settingsMemoryPage: null,
       settingsProvider: null,
       notFound: false,
+      deleted: false,
     });
 
     resolveSelection();
@@ -705,6 +716,7 @@ describe("init with conversation store", () => {
       settingsMemoryPage: null,
       settingsProvider: null,
       notFound: false,
+      deleted: false,
     });
   });
 
@@ -808,6 +820,8 @@ describe("init with conversation store", () => {
     await router.init();
 
     expect(router.currentRoute.notFound).toBe(true);
+    // A link to something this page never had open says nothing of how it went.
+    expect(router.currentRoute.deleted).toBe(false);
     expect(router.currentRoute.conversationId).toBeNull();
     expect(window.location.pathname).toBe("/");
   });
@@ -834,7 +848,74 @@ describe("init with conversation store", () => {
 
     expect(clearActiveConversation).toHaveBeenCalledOnce();
     expect(router.currentRoute.notFound).toBe(true);
+    // It was open here, so it existed until it was deleted.
+    expect(router.currentRoute.deleted).toBe(true);
     expect(window.location.pathname).toBe("/");
+  });
+
+  it("takes a conversation deleted elsewhere out of view and says it was deleted", async () => {
+    window.history.replaceState(null, "", "/conversations/open-id?branch=thread-1");
+    const clearActiveConversation = vi.fn();
+    const onRouteChange = vi.fn();
+    const router = createRouter({
+      conversationStore: {
+        activeConversationId: "open-id",
+        activeThreadId: "thread-1",
+        checkConversationExists: vi.fn().mockResolvedValue(undefined),
+        clearActiveConversation,
+        selectConversation: vi.fn().mockResolvedValue(undefined),
+      },
+      onRouteChange,
+    });
+    await router.init();
+    onRouteChange.mockClear();
+
+    router.conversationDeleted("open-id");
+
+    expect(clearActiveConversation).toHaveBeenCalledOnce();
+    expect(window.location.pathname + window.location.search).toBe("/");
+    expect(router.currentRoute).toMatchObject({ path: "/", conversationId: null, notFound: true, deleted: true });
+    expect(onRouteChange).toHaveBeenCalledExactlyOnceWith(router.currentRoute, false);
+  });
+
+  it("keeps the place in view when the conversation deleted elsewhere is behind it", async () => {
+    window.history.replaceState(null, "", "/settings/security");
+    const clearActiveConversation = vi.fn();
+    const router = createRouter({
+      conversationStore: {
+        activeConversationId: "open-id",
+        checkConversationExists: vi.fn().mockResolvedValue(undefined),
+        clearActiveConversation,
+        selectConversation: vi.fn().mockResolvedValue(undefined),
+      },
+    });
+    await router.init();
+
+    router.conversationDeleted("open-id");
+
+    expect(clearActiveConversation).toHaveBeenCalledOnce();
+    expect(window.location.pathname).toBe("/settings/security");
+    expect(router.currentRoute).toMatchObject({ settingsTab: "security", notFound: true, deleted: true });
+  });
+
+  it("leaves the view alone when the deleted conversation is neither open nor addressed", async () => {
+    window.history.replaceState(null, "", "/conversations/open-id");
+    const clearActiveConversation = vi.fn();
+    const router = createRouter({
+      conversationStore: {
+        activeConversationId: "open-id",
+        checkConversationExists: vi.fn().mockResolvedValue(undefined),
+        clearActiveConversation,
+        selectConversation: vi.fn().mockResolvedValue(undefined),
+      },
+    });
+    await router.init();
+
+    router.conversationDeleted("another-id");
+
+    expect(clearActiveConversation).not.toHaveBeenCalled();
+    expect(window.location.pathname).toBe("/conversations/open-id");
+    expect(router.currentRoute.notFound).toBe(false);
   });
 
   it("keeps an active conversation when its existence check fails transiently", async () => {

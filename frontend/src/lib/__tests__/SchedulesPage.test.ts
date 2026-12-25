@@ -130,6 +130,7 @@ const RUN: ScheduleRun = {
   skip_reason: null,
   scheduled_for: null,
   session_id: "session-1",
+  session_deleted: false,
   turn_id: "turn-1",
   gate: null,
   output_text: "did the thing",
@@ -362,6 +363,27 @@ describe("SchedulesPage", () => {
     expect(link?.getAttribute("href")).toBe("/conversations/session-target");
     link!.click();
     expect(onNavigate).toHaveBeenCalledWith("/conversations/session-target");
+  });
+
+  it("says a run's session was deleted in place of a link that would open nothing", async () => {
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [{ ...RUN, id: "run-gone", session_id: "session-gone", session_deleted: true }, RUN],
+    });
+    render();
+    await flushUi();
+
+    const item = scheduleItem("Review the queue.");
+    buttonIn(item, "Show its runs")!.click();
+    await flushUi();
+
+    const runs = [...item.querySelectorAll("ol .run")];
+    expect(runs).toHaveLength(2);
+    const gone = runs.filter((run) => run.textContent?.includes("Its session was deleted"));
+    expect(gone).toHaveLength(1);
+    expect(gone[0].querySelector("a")).toBeNull();
+    // A run whose session is still there keeps its link, and only that one.
+    const links = [...item.querySelectorAll("ol .run a")].map((link) => link.getAttribute("href"));
+    expect(links).toEqual(["/conversations/session-1"]);
   });
 
   it("shows empty successful runs as a visible non-outcome", async () => {
@@ -872,6 +894,7 @@ describe("passed one-shot cards", () => {
   });
   const older: ScheduleRun = {
     id: "older", schedule_id: schedule.id, trigger: "tick", state: "completed",
+    session_deleted: false,
     created_at: "2026-01-01T00:00:00Z",
   };
   const latest: ScheduleRun = {

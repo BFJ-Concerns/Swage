@@ -401,7 +401,7 @@ async fn stop_during_queued_admission_restores_the_same_request_ahead_of_later_i
             .send()
             .await
             .unwrap();
-        assert_eq!(deleted.status(), reqwest::StatusCode::NO_CONTENT);
+        assert_eq!(deleted.status(), reqwest::StatusCode::OK);
         assert_eq!(
             client.poll_turn(turn_id).await.unwrap().state,
             TurnStateView::Discarded

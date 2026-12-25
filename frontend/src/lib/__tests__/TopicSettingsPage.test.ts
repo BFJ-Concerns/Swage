@@ -32,6 +32,7 @@ vi.mock("../api/work-surface", () => ({
 
 vi.mock("../api/topics", () => ({
   attachTopicWorkspace: vi.fn(),
+  deleteTopic: vi.fn(),
   detachTopicWorkspace: vi.fn(),
   relinkTopicWorkspace: vi.fn(),
   listTopicSessions: vi.fn(),
@@ -152,6 +153,54 @@ describe("TopicSettingsPage", () => {
     buttonNamed("Save").click();
     await vi.waitFor(() => expect(onTopicsChanged).toHaveBeenCalledOnce());
     expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { name: "Field Research" });
+  });
+
+  it("says what deleting the topic does to its sessions' files, its schedules and its running work", async () => {
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic } });
+    await flushUi();
+    const group = Array.from(document.querySelectorAll("section"))
+      .find((section) => section.querySelector("h2")?.textContent === "Delete this topic")!;
+    const lead = group.querySelector(".settings-group-lead")!.textContent;
+    expect(lead).toContain("deletes its sessions and their surfaces, and stops any work running in them");
+    expect(lead).toContain("The folder Swage made for a session's agent to keep files in is deleted with the session, unless something else uses it.");
+    expect(lead).toContain("Schedules that run in this topic are deleted.");
+    expect(lead).toContain("Folders you attached stay as they are");
+    expect(lead).toContain("surfaces saved from the topic to the library are kept");
+  });
+
+  it("deletes the topic the way its owner gives, then leaves for another place", async () => {
+    const steps: string[] = [];
+    const deleteTopic = vi.fn(async (_id: string) => { steps.push("deleted"); });
+    const onTopicsChanged = vi.fn(() => { steps.push("topics read"); });
+    const onNavigate = vi.fn((path: string) => { steps.push(path); });
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, deleteTopic, onTopicsChanged, onNavigate } });
+    await flushUi();
+
+    buttonNamed("Delete topic…").click();
+    await tick();
+    expect(deleteTopic).not.toHaveBeenCalled();
+    buttonNamed("Delete Research").click();
+    await flushUi();
+
+    expect(deleteTopic).toHaveBeenCalledExactlyOnceWith("topic-1");
+    // The gateway's own call is the owner's to make.
+    expect(topicsApi.deleteTopic).not.toHaveBeenCalled();
+    expect(steps).toEqual(["deleted", "topics read", "/settings/providers"]);
+  });
+
+  it("stays on the topic and says why where it could not be deleted", async () => {
+    const deleteTopic = vi.fn(async (_id: string) => { throw new Error("a session in it is being written to"); });
+    const onNavigate = vi.fn();
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, deleteTopic, onNavigate } });
+    await flushUi();
+
+    buttonNamed("Delete topic…").click();
+    await tick();
+    buttonNamed("Delete Research").click();
+    await flushUi();
+
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("a session in it is being written to");
   });
 
   it("labels latest failures and interruptions in topic sessions and leaves recovery unmarked", async () => {

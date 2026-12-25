@@ -64,6 +64,12 @@ export interface WebSocketClient {
    * that a connection kept only for it can be let go.
    */
   onWaitingOver(handler: () => void): void;
+  /**
+   * Hear that the gateway no longer has the conversation, which this client
+   * had been asked to open: it was deleted, and nothing dials for it again.
+   * Said after whatever waited to be sent has been given back.
+   */
+  onMissing(handler: () => void): void;
 }
 
 export interface WebSocketClientOptions {
@@ -152,6 +158,7 @@ export function createWebSocketClient(
   const eventHandlers: ServerEventHandler[] = [];
   const statusHandlers: StatusChangeHandler[] = [];
   const waitingOverHandlers: (() => void)[] = [];
+  const missingHandlers: (() => void)[] = [];
 
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectDelay = BACKOFF_BASE_MS;
@@ -428,8 +435,14 @@ export function createWebSocketClient(
           if (ws !== socket) return;
           if (error instanceof ApiError && (error.status === 404 || error.status === 422)) {
             ws = null;
+            const standing = attempt;
             cannotOpen = `Could not open the conversation: ${error.message}`;
             giveUpWaiting(cannotOpen, `Your message was not sent. ${cannotOpen}`);
+            // An id the gateway cannot read never named a conversation; one
+            // it reads and does not have named one that has been deleted.
+            if (error.status === 404 && attempt === standing) {
+              for (const handler of missingHandlers) handler();
+            }
             return;
           }
         }
@@ -534,6 +547,10 @@ export function createWebSocketClient(
 
     onWaitingOver(handler: () => void): void {
       waitingOverHandlers.push(handler);
+    },
+
+    onMissing(handler: () => void): void {
+      missingHandlers.push(handler);
     },
   };
 }

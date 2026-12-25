@@ -751,7 +751,10 @@
                     <StatusBadge register={runRegister(run)} label={runStateWords(run)} />
                     <time datetime={run.created_at}>{momentWords(run.created_at)}</time>
                     <span>{runTriggerWords(run)}</span>
-                    {#if run.session_id}
+                    {#if run.session_deleted}
+                      <!-- A link would open nothing: the session is gone. -->
+                      <span>Its session was deleted</span>
+                    {:else if run.session_id}
                       <a href={conversationPath(run.session_id)} onclick={follow}>Open its session</a>
                     {/if}
                   </div>

@@ -436,6 +436,9 @@ dispatching one as `acted_on_session_id`.
 - `delete_topic` answers 409 to an agent whose own session is in the topic, and
   to anyone where the topic holds orientation cards, citations or curation
   assertions. A refusal stops nothing in the topic.
+- `delete_topic` and `delete_conversation` answer with the body of their
+  route, `TopicDeletionResponse` and `ConversationDeletionResponse`: the work
+  stopped, the folders removed and kept, and the schedules deleted with it.
 
 ### Secrets from an agent
 

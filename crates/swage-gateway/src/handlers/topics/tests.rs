@@ -623,7 +623,7 @@ async fn put_topic_nonexistent_returns_404() {
 // -----------------------------------------------------------------------
 
 #[tokio::test]
-async fn delete_topic_returns_204() {
+async fn deleting_a_topic_answers_with_what_it_did() {
     let (router, _) = make_router();
 
     let create_resp = router
@@ -652,7 +652,14 @@ async fn delete_topic_returns_204() {
         .await
         .unwrap();
 
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(resp.status(), StatusCode::OK);
+    let deletion = body_json(resp).await;
+    assert_eq!(deletion["conversations_deleted"], 0, "{deletion}");
+    assert_eq!(
+        deletion["conversations_stopped"],
+        serde_json::json!([]),
+        "{deletion}"
+    );
 }
 
 #[tokio::test]

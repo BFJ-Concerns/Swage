@@ -21,6 +21,7 @@ const RUN: ScheduleRun = {
   schedule_id: "schedule-1",
   trigger: "tick",
   state: "pending",
+  session_deleted: false,
   created_at: AT,
 };
 

@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn a_bodiless_success_and_path_parameters_render() {
         let document = document();
-        let delete = &document["paths"]["/api/topics/{id}"]["delete"];
+        let delete = &document["paths"]["/api/remembered-answers/{id}"]["delete"];
         assert_eq!(
             delete["responses"]["204"]["description"],
             "Success, no body."

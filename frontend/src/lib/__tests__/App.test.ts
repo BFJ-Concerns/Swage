@@ -114,6 +114,7 @@ const wsClient = {
   onStatusChange: vi.fn(),
   hasWaitingFrames: vi.fn(() => false),
   onWaitingOver: vi.fn(),
+  onMissing: vi.fn(),
   takeBackMessages: vi.fn(),
 } satisfies WebSocketClient;
 
