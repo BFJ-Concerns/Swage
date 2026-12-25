@@ -163,6 +163,8 @@ pub struct ClientSurface {
     set_conversation_effort: conversation::SetConversationEffortRequest,
     conversation_effort: conversation::ConversationEffortResponse,
     permission_preset: permission::PermissionPresetResponse,
+    setup: permission::SetupResponse,
+    answer_setup: permission::AnswerSetupRequest,
     resource_refusal: resource::ResourceRefusal,
     access_status: access::AccessStatusResponse,
     host_sandbox: host::HostSandboxResponse,

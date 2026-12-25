@@ -400,6 +400,13 @@ async fn run_admitted(
     {
         warn!("{}", crate::host_sandbox::EMPTY_AGENT_NOTICE);
     }
+    // Before the record below, which is how a new install is told from one
+    // in use.
+    if let Err(error) = crate::setup::ask_a_new_install(&state).await {
+        return Err(format!(
+            "Failed to record whether this install is new: {error}"
+        ));
+    }
     if let Err(error) = crate::host_sandbox::record_probe(
         &state,
         &host_sandbox,

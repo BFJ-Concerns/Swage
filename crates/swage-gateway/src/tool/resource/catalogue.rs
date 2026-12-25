@@ -48,12 +48,19 @@ const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[(
 /// granted, each with why. None is owed a resource, and none may be reached
 /// through a tool written by hand either.
 #[cfg(test)]
-const THE_PERSONS_ALONE: &[(&str, &str)] = &[(
-    "switch_permission_preset",
-    "The preset is what holds a conversation's agent to what the person allowed. \
-     One an agent could lift, from its own conversation or from another's, \
-     would check nothing.",
-)];
+const THE_PERSONS_ALONE: &[(&str, &str)] = &[
+    (
+        "switch_permission_preset",
+        "The preset is what holds a conversation's agent to what the person allowed. \
+         One an agent could lift, from its own conversation or from another's, \
+         would check nothing.",
+    ),
+    (
+        "answer_setup",
+        "A new install asks the person how its agents run, and an agent's \
+         answer would leave them unasked.",
+    ),
+];
 
 /// Changing routes no resource here calls. A person can make each of these
 /// changes, so each is owed a resource. Some are open to an agent through a

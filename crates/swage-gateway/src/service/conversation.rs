@@ -26,6 +26,7 @@ pub use swage_protocol::client::conversation::{
     CreateConversationBranchRequest, CreateConversationRequest, MessagePart, MessageView,
     ToolCallView,
 };
+use swage_protocol::client::permission::PermissionPreset;
 
 /// How much of the branch-point message a branch listing shows.
 const BRANCH_PREVIEW_CHARS: usize = 80;
@@ -623,7 +624,7 @@ impl ConversationService {
     async fn session_permission_preset(
         &self,
         session: &swage_storage::model::Session,
-    ) -> Result<swage_protocol::client::permission::PermissionPreset, GatewayError> {
+    ) -> Result<PermissionPreset, GatewayError> {
         if let Some(preset) = session.permission_preset {
             return Ok(preset);
         }
@@ -691,10 +692,22 @@ impl ConversationService {
     ) -> Result<ConversationResponse, GatewayError> {
         self.create_conversation_from_request(CreateConversationRequest {
             selected_model_id,
-            agent_id: None,
-            effort: None,
+            ..Default::default()
         })
         .await
+    }
+
+    /// The preset a new conversation starts under: the one chosen for it
+    /// over its scope's `default`. One a switch would ask the person to
+    /// confirm, and that they have not, leaves it under the default.
+    fn starting_preset(
+        default: PermissionPreset,
+        chosen: Option<PermissionPreset>,
+        confirmed: bool,
+    ) -> PermissionPreset {
+        chosen
+            .filter(|chosen| confirmed || !default.needs_switch_confirmation(*chosen))
+            .unwrap_or(default)
     }
 
     pub async fn create_conversation_from_request(
@@ -729,8 +742,13 @@ impl ConversationService {
         let default = config
             .map(|config| config.permission_preset)
             .unwrap_or_default();
+        let starts_under = Self::starting_preset(
+            default,
+            request.permission_preset,
+            request.permission_preset_confirmed,
+        );
         let permission_preset = self
-            .finish_created_conversation(&session, default, true)
+            .finish_created_conversation(&session, starts_under, true)
             .await?;
         super::announce_session_updated(&self.broadcast, session.id);
 
@@ -931,13 +949,14 @@ impl ConversationService {
         topic_id: Uuid,
         request: CreateConversationRequest,
     ) -> Result<ConversationResponse, GatewayError> {
-        let agent_id = self.validated_agent_id(topic_id, request.agent_id).await?;
-        self.create_session_in_topic_for_agent_with_effort(
+        let agent_id = self
+            .validated_agent_id(topic_id, request.agent_id.clone())
+            .await?;
+        self.create_session_for_agent_from_request(
             topic_id,
             &agent_id,
             SessionOrigin::Direct,
-            request.selected_model_id,
-            request.effort,
+            request,
         )
         .await
     }
@@ -955,23 +974,26 @@ impl ConversationService {
         origin: SessionOrigin,
         selected_model_id: Option<String>,
     ) -> Result<ConversationResponse, GatewayError> {
-        self.create_session_in_topic_for_agent_with_effort(
+        self.create_session_for_agent_from_request(
             topic_id,
             agent_id,
             origin,
-            selected_model_id,
-            None,
+            CreateConversationRequest {
+                selected_model_id,
+                ..Default::default()
+            },
         )
         .await
     }
 
-    async fn create_session_in_topic_for_agent_with_effort(
+    /// Create a session run by `agent_id`, already admitted, with what
+    /// `request` says of everything but its agent.
+    async fn create_session_for_agent_from_request(
         &self,
         topic_id: Uuid,
         agent_id: &str,
         origin: SessionOrigin,
-        selected_model_id: Option<String>,
-        effort: Option<swage_protocol::client::settings::Effort>,
+        request: CreateConversationRequest,
     ) -> Result<ConversationResponse, GatewayError> {
         let person_opened = matches!(origin, SessionOrigin::Direct);
         // Verify the topic exists — return 404 rather than a FK constraint error.
@@ -985,7 +1007,7 @@ impl ConversationService {
             .await?;
         let selected_model_id = Self::resolve_model_choice(
             config.as_ref(),
-            normalise_selected_model_id(selected_model_id),
+            normalise_selected_model_id(request.selected_model_id),
         )?;
         let active_workspace_attachment_id = self.default_workspace_for_topic(topic_id).await?;
 
@@ -996,7 +1018,7 @@ impl ConversationService {
                     topic_id,
                     agent_id: agent_id.to_string(),
                     origin,
-                    metadata: self.created_metadata(effort),
+                    metadata: self.created_metadata(request.effort),
                     active_workspace_attachment_id,
                 },
                 selected_model_id,
@@ -1005,8 +1027,13 @@ impl ConversationService {
         let default = config
             .map(|config| config.permission_preset)
             .unwrap_or_default();
+        let starts_under = Self::starting_preset(
+            default,
+            request.permission_preset,
+            request.permission_preset_confirmed,
+        );
         let permission_preset = self
-            .finish_created_conversation(&session, default, person_opened)
+            .finish_created_conversation(&session, starts_under, person_opened)
             .await?;
         super::announce_session_updated(&self.broadcast, session.id);
 
@@ -1262,13 +1289,12 @@ impl ConversationService {
     async fn finish_created_conversation(
         &self,
         session: &swage_storage::model::Session,
-        default_preset: swage_protocol::client::permission::PermissionPreset,
+        preset: PermissionPreset,
         open_surfaces: bool,
-    ) -> Result<swage_protocol::client::permission::PermissionPreset, GatewayError> {
+    ) -> Result<PermissionPreset, GatewayError> {
         let finished = async {
             let preset =
-                crate::permission_preset::settle(self.storage.as_ref(), session, default_preset)
-                    .await?;
+                crate::permission_preset::settle(self.storage.as_ref(), session, preset).await?;
             if open_surfaces {
                 self.open_default_surfaces(session.id).await?;
             }
@@ -1853,8 +1879,8 @@ mod branch_tests {
         let result = service
             .create_conversation_from_request(CreateConversationRequest {
                 selected_model_id: Some("a-model".into()),
-                agent_id: None,
                 effort: Some(swage_protocol::client::settings::Effort::Low),
+                ..Default::default()
             })
             .await;
         assert!(matches!(result, Err(GatewayError::ConfigError(_))));

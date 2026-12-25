@@ -47,8 +47,8 @@ pub enum SecurityCheck {
     /// The token a client must carry to reach a gateway bound beyond
     /// loopback. Install-wide: it admits a client before any topic is chosen.
     AccessGate,
-    /// The preset a new session starts under: workspace asks at the
-    /// boundary and runs sandboxed.
+    /// The preset a new session starts under, relaxed where it is freer than
+    /// the one a new install starts on.
     SessionPreset,
 }
 
@@ -89,6 +89,11 @@ pub struct EffectiveSecurityChecks {
     /// asked, each an exact host or `*.suffix`. Read only while
     /// `sandbox_network` is `proxy`.
     pub egress_hosts: Vec<String>,
+    /// The sites an agent's browser opens without the person being asked,
+    /// each a host exactly as an address names it, on a private network or
+    /// this machine included. The gateway's own address is refused whatever
+    /// is listed.
+    pub browser_hosts: Vec<String>,
     /// The gateway's environment variables, by name, that every command
     /// started for an agent is also given. The install's alone, set in its
     /// configuration file and read when the gateway starts.
@@ -126,6 +131,10 @@ pub struct SecurityOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub egress_hosts: Option<Vec<String>>,
+    /// Replaces the list the scope beneath gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub browser_hosts: Option<Vec<String>>,
 }
 
 /// A scope's security settings as the settings surface reads them.
@@ -197,6 +206,15 @@ pub struct SaveSecuritySettingsRequest {
     )]
     #[ts(optional = nullable)]
     pub egress_hosts: Option<Option<Vec<String>>>,
+    /// The person's alone to change: a request an agent makes with it is
+    /// refused.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_override"
+    )]
+    #[ts(optional = nullable)]
+    pub browser_hosts: Option<Option<Vec<String>>>,
 }
 
 // Serde calls this only for a present field, preserving explicit null as

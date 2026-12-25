@@ -1,6 +1,9 @@
 //! The permission preset a session runs under.
 //!
 //! A session takes its scope's default when its preset is first resolved.
+//! Whoever creates the session may name another for it to start under
+//! ([`admit_start`], [`finish_start`]): the person any, an agent none freer
+//! than its own.
 //! After that only the person switches it, from the composer: the preset is
 //! the check on what the session's agent does, so no tool offers an agent
 //! the switch, for its own session or any other. A switch to
@@ -12,6 +15,7 @@
 use swage_config::QuestionTimers;
 use swage_core::GatewayError;
 use swage_protocol::client::approval::ApprovalDecision;
+use swage_protocol::client::conversation::{ConversationResponse, CreateConversationRequest};
 use swage_protocol::client::permission::{
     PermissionPreset, PermissionPresetResponse, SwitchPermissionPresetRequest,
 };
@@ -135,6 +139,76 @@ pub(crate) async fn switch(
     Ok(PermissionPresetResponse::Current { preset: next })
 }
 
+/// Decide whether `caller` may start a conversation under the preset
+/// `request` names. The person may name any. An agent may name one no freer
+/// than the conversation it calls from runs under, so that opening another
+/// gets it nothing a switch would not; there is then nothing for the person
+/// to confirm, and whether they did is not the agent's to say.
+pub(crate) async fn admit_start(
+    state: &AppState,
+    caller: &RouteCaller,
+    request: &mut CreateConversationRequest,
+) -> Result<(), ApiError> {
+    let (Some(agent), Some(named)) = (caller.agent(), request.permission_preset) else {
+        return Ok(());
+    };
+    let session = read_session(state, agent.session_id).await?;
+    let own = session_preset(state, &session).await?;
+    if own.is_narrower_than(named) {
+        return Err(ApiError::conflict(format!(
+            "This conversation runs with “{}”, and an agent can start another only with that or \
+             less. Leave `permission_preset` out, or name one no freer than this conversation's. \
+             The person can choose a freer one in the new conversation.",
+            own.describe()
+        )));
+    }
+    request.permission_preset_confirmed = true;
+    Ok(())
+}
+
+/// Finish starting a conversation whose request named `chosen`: record the
+/// choice it started under, or, where the service left it under its scope's
+/// preset because nobody had confirmed `chosen`, ask for the switch as any
+/// other is asked for.
+pub(crate) async fn finish_start(
+    state: &AppState,
+    caller: &RouteCaller,
+    chosen: Option<PermissionPreset>,
+    started: &mut ConversationResponse,
+) -> Result<(), ApiError> {
+    let Some(chosen) = chosen else {
+        return Ok(());
+    };
+    if started.permission_preset != chosen {
+        let request = SwitchPermissionPresetRequest { preset: chosen };
+        if let PermissionPresetResponse::Current { preset } =
+            switch(state, started.id, request).await?
+        {
+            started.permission_preset = preset;
+        }
+        return Ok(());
+    }
+    let (source, _) = caller.config_change().audit_fields();
+    record_config_change(
+        state,
+        ConfigChange {
+            entity_kind: ENTITY_KIND,
+            entity_id: &started.id.to_string(),
+            action: "start_under_permission_preset",
+            source,
+            session_id: Some(started.id),
+            summary: &format!(
+                "session started with “{}”, as chosen for it",
+                chosen.describe()
+            ),
+            prior_state: None,
+            new_state: Some(serde_json::json!({ "preset": chosen })),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 /// Refuse an agent an answer that would switch a session's preset: one
 /// allowing the confirmation of a switch to unrestricted. The switch is the
 /// person's in every session, so holding the grant to answer questions in
@@ -254,9 +328,9 @@ fn closed_confirmation() -> ApiError {
     ApiError::conflict("approval request is already closed; retry the operation".to_string())
 }
 
-const CONFIRMATION_PROMPT: &str = "Switch this session to the unrestricted preset? \
-It then asks nothing and runs its commands without the sandbox. \
-Its grants still decide which tools it may call.";
+const CONFIRMATION_PROMPT: &str = "Switch this session to no limits? \
+Nothing asks you from then on, and its commands run as you, outside the sandbox. \
+It still has only the tools it was given.";
 
 /// The session's open confirmation of a switch to unrestricted, if any.
 async fn pending_confirmation(
@@ -356,6 +430,9 @@ fn confirmation_required(
     }
 }
 
+/// What the audit trail calls the setting a session keeps.
+const ENTITY_KIND: &str = "session_permission_preset";
+
 /// Publish the committed switch and record the answer that confirmed it.
 async fn publish_switch(
     state: &AppState,
@@ -373,13 +450,13 @@ async fn publish_switch(
     record_config_change(
         state,
         ConfigChange {
-            entity_kind: "session_permission_preset",
+            entity_kind: ENTITY_KIND,
             entity_id: &session_id.to_string(),
             action: "switch_permission_preset",
             source,
             session_id: Some(session_id),
             summary: &format!(
-                "session switched from the {} preset to the {} preset",
+                "session switched from “{}” to “{}”",
                 prior.describe(),
                 next.describe()
             ),
@@ -1031,5 +1108,157 @@ mod tests {
             read(&state, session_id).await.unwrap(),
             current(PermissionPreset::ReadOnly)
         );
+    }
+
+    /// Create a conversation as a client does, through the handler, and
+    /// return what it was told.
+    async fn create(
+        state: &AppState,
+        caller: RouteCaller,
+        preset: PermissionPreset,
+        confirmed: bool,
+    ) -> Result<ConversationResponse, ApiError> {
+        use axum::response::IntoResponse as _;
+        let response = crate::handlers::conversations::create_conversation(
+            axum::extract::State(state.clone()),
+            caller,
+            Some(crate::error::Json(CreateConversationRequest {
+                permission_preset: Some(preset),
+                permission_preset_confirmed: confirmed,
+                ..Default::default()
+            })),
+        )
+        .await?
+        .into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        Ok(serde_json::from_slice(&body).unwrap())
+    }
+
+    /// An agent calling from `session_id`, as its granted tool does.
+    fn agent_in(session_id: Uuid) -> RouteCaller {
+        crate::config_change::AgentCaller {
+            tool: "conversation",
+            session_id,
+            agent_id: "gateway".into(),
+            policy: None,
+            turn_id: None,
+        }
+        .into()
+    }
+
+    async fn switches_of(storage: &SqliteStorage, session_id: Uuid) -> Vec<String> {
+        storage
+            .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                entity_kind: Some(ENTITY_KIND.into()),
+                entity_id: Some(session_id.to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.summary)
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversation_starts_under_the_preset_chosen_for_it() {
+        let (state, storage, _, _root) = fixture(PermissionPreset::Workspace).await;
+        for preset in [
+            PermissionPreset::TakesWhatItNeeds,
+            PermissionPreset::UnrestrictedButAsks,
+        ] {
+            let started = create(&state, RouteCaller::PERSON, preset, false)
+                .await
+                .unwrap();
+            assert_eq!(started.permission_preset, preset);
+            assert_eq!(read(&state, started.id).await.unwrap(), current(preset));
+            assert_eq!(
+                switches_of(&storage, started.id).await,
+                [format!(
+                    "session started with “{}”, as chosen for it",
+                    preset.describe()
+                )]
+            );
+        }
+    }
+
+    /// What a switch asks the person to confirm is not had by creating the
+    /// conversation with it instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn starting_with_no_limits_waits_for_the_question_unless_confirmed() {
+        let (state, _, _, _root) = fixture(PermissionPreset::Workspace).await;
+
+        let unconfirmed = create(
+            &state,
+            RouteCaller::PERSON,
+            PermissionPreset::Unrestricted,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unconfirmed.permission_preset, PermissionPreset::Workspace);
+        let question = approval_id(&read(&state, unconfirmed.id).await.unwrap());
+
+        let confirmed = create(
+            &state,
+            RouteCaller::PERSON,
+            PermissionPreset::Unrestricted,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(confirmed.permission_preset, PermissionPreset::Unrestricted);
+        assert_eq!(
+            read(&state, confirmed.id).await.unwrap(),
+            current(PermissionPreset::Unrestricted)
+        );
+
+        // Told never to ask again, a switch is made at once, and so is this.
+        answer(
+            &state,
+            question,
+            ApprovalDecisionValue::Approved,
+            AnswerScope::Everywhere,
+        )
+        .await
+        .unwrap();
+        let remembered = create(
+            &state,
+            RouteCaller::PERSON,
+            PermissionPreset::Unrestricted,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(remembered.permission_preset, PermissionPreset::Unrestricted);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_starts_no_conversation_freer_than_its_own() {
+        let (state, storage, own, _root) = fixture(PermissionPreset::TakesWhatItNeeds).await;
+        let general = storage.general_scope().await.unwrap().id;
+        let before = storage.list_by_topic(general).await.unwrap().len();
+        for freer in [
+            PermissionPreset::UnrestrictedButAsks,
+            PermissionPreset::Unrestricted,
+        ] {
+            // Saying the person confirmed it is worth nothing from an agent.
+            create(&state, agent_in(own), freer, true)
+                .await
+                .expect_err("an agent cannot name a freer way than its own");
+        }
+        assert_eq!(storage.list_by_topic(general).await.unwrap().len(), before);
+
+        for no_freer in [
+            PermissionPreset::TakesWhatItNeeds,
+            PermissionPreset::Workspace,
+        ] {
+            let started = create(&state, agent_in(own), no_freer, false)
+                .await
+                .unwrap();
+            assert_eq!(started.permission_preset, no_freer);
+        }
     }
 }

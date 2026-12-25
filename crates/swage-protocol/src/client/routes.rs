@@ -45,7 +45,9 @@ use super::{
         MemoryPageQuery, MemoryPageResponse, MemoryScopeQuery,
     },
     page_token::PageTokenResponse,
-    permission::{PermissionPresetResponse, SwitchPermissionPresetRequest},
+    permission::{
+        AnswerSetupRequest, PermissionPresetResponse, SetupResponse, SwitchPermissionPresetRequest,
+    },
     plugin::{
         InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
         PluginEnablementRequest, PluginListResponse, PluginSettingsQuery,
@@ -2180,6 +2182,36 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<HostSandboxResponse>(),
+            },
+        },
+        Route {
+            operation_id: "get_setup",
+            method: Method::Get,
+            path: "/api/setup",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Whether a new install still waits for the person to say how its agents run, and which way is offered first.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SetupResponse>(),
+            },
+        },
+        Route {
+            operation_id: "answer_setup",
+            method: Method::Post,
+            path: "/api/setup",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Write how a new install's agents run into its configuration, as the person chose or as offered where they skipped the question. Refused once it has been answered.",
+            request_optional: false,
+
+            request: schema::<AnswerSetupRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<SetupResponse>(),
             },
         },
         Route {

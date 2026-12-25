@@ -42,6 +42,13 @@ local_sockets: Array<string>,
  */
 egress_hosts: Array<string>,
 /**
+ * The sites an agent's browser opens without the person being asked,
+ * each a host exactly as an address names it, on a private network or
+ * this machine included. The gateway's own address is refused whatever
+ * is listed.
+ */
+browser_hosts: Array<string>,
+/**
  * The gateway's environment variables, by name, that every command
  * started for an agent is also given. The install's alone, set in its
  * configuration file and read when the gateway starts.

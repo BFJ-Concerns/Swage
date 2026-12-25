@@ -304,7 +304,7 @@ fn sandbox_error_detail(error: swage_core::SandboxError) -> String {
     }
 }
 
-const ENTITY_KIND: &str = "host";
+pub(crate) const ENTITY_KIND: &str = "host";
 const ENTITY_ID: &str = "sandbox";
 const EVENT_KIND: &str = "host_sandbox_probed";
 

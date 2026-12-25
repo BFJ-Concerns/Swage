@@ -710,6 +710,10 @@ fn api_routes() -> Router<AppState> {
         .route("/api/access", get(handlers::access::access_status))
         .route("/api/host/sandbox", get(crate::host_sandbox::host_sandbox))
         .route(
+            "/api/setup",
+            get(crate::setup::get_setup).post(crate::setup::answer_setup),
+        )
+        .route(
             crate::access_gate::PAIRING_CODES_PATH,
             post(handlers::access::issue_pairing_code),
         )

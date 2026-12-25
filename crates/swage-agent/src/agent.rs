@@ -3748,7 +3748,7 @@ impl Agent {
                 entity_id: execution.turn_id.to_string(),
                 event_kind: "reach_allowed_unanswered".into(),
                 summary: format!(
-                    "{} allowed to {reached} without a question, under the {} preset",
+                    "{} allowed to {reached} without a question, running with “{}”",
                     call.name,
                     self.config.permission_preset.describe()
                 ),

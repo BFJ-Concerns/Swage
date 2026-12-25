@@ -405,7 +405,7 @@ pub(crate) async fn record_unanswered_reach(
             entity_id: entity_id.to_string(),
             event_kind: "reach_allowed_unanswered".into(),
             summary: format!(
-                "{} allowed to {} without a question, under the {} preset",
+                "{} allowed to {} without a question, running with “{}”",
                 reach.tool,
                 reach.reached,
                 reach.policy.preset.describe()
