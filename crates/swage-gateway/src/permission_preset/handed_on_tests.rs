@@ -675,6 +675,40 @@ async fn a_limit_outlives_the_conversation_it_came_from() {
     assert_eq!(limit(&Behind::NOTHING).await, None, "the person's own");
 }
 
+/// Work 0.2.0 recorded has its preset in an event of its own, which the
+/// upgrade adds beside it, and is held once the conversation is deleted too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_carried_from_0_2_0_is_held_once_its_conversation_is_deleted() {
+    let on = Gateway::new(vec![]).await;
+    let starter = on.conversation(ReadOnly).await;
+    let schedule = Uuid::new_v4();
+    let recorded = serde_json::json!({ "sessions": [starter], "runs": [], "whole": true });
+    let mut added = recorded.clone();
+    added["held_by"] = serde_json::json!([{ "session": starter, "preset": "read_only" }]);
+    added["carried_from"] = "0.2.0".into();
+    for metadata in [recorded, added] {
+        on.state
+            .storage
+            .create_audit_event(swage_storage::NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: None,
+                entity_kind: "schedule".into(),
+                entity_id: schedule.to_string(),
+                event_kind: crate::work_behind::EVENT_KIND.into(),
+                summary: String::new(),
+                metadata,
+            })
+            .await
+            .unwrap();
+    }
+    on.storage.delete_session(starter).await.unwrap();
+    let work = crate::work_behind::kept(&on.state, "schedule", schedule)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(limit_of(&on.state, &work).await.unwrap(), Some(ReadOnly));
+}
+
 impl Gateway {
     /// The conversation of a worker in a workflow run that `dispatching`
     /// started, or the person where there is none.
