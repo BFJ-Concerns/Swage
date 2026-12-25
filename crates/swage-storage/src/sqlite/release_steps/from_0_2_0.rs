@@ -17,6 +17,13 @@
 //! was already deleted has no preset on record anywhere, and is held by none.
 //! A turn's and a reply control's work is over by the time a store is
 //! carried, and is left as it is.
+//!
+//! A schedule or a workflow run from 0.0.8 or before has no such event. An
+//! agent's part in a schedule is in the record of each change it made, filed
+//! under its session and deleted with it; a run names the session that
+//! dispatched it. Each of those sessions' presets is kept in an event too.
+//! It names no session as the work's own, since the gateway goes on reading
+//! whose work it was from those older records while they are there.
 
 use super::Step;
 
@@ -50,6 +57,41 @@ const AFTERWARDS: &str = concat!(
     WHERE work.event_kind = 'work_behind'
       AND work.entity_kind IN ('schedule', 'workflow_run', 'session')
       AND nearest.permission_preset IS NOT NULL;
+
+    INSERT INTO audit_events
+        (id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at)
+    SELECT 'work-held-carried-' || started.entity_id || '-' || starter.id, NULL,
+           started.entity_kind, started.entity_id, 'work_behind',
+           'Kept the permission preset of a session that set this going',
+           json_object('sessions', json_array(), 'runs', json_array(),
+                       'whole', json(started.whole),
+                       'held_by', json_array(json_object('session', starter.id,
+                                                         'preset', starter.permission_preset)),
+                       'carried_from', '0.2.0'),
+           strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')
+    FROM (
+        SELECT DISTINCT 'schedule' AS entity_kind, change.entity_id, change.session_id,
+               'true' AS whole
+        FROM audit_events AS change JOIN schedules ON schedules.id = change.entity_id
+        WHERE change.entity_kind = 'schedule' AND change.event_kind = 'configuration_change'
+          AND json_extract(change.metadata_json, '$.action')
+              IN ('create_schedule', 'update_schedule', 'resume_schedule')
+        UNION ALL
+        -- Who began a run with no event of its own cannot be read whole.
+        SELECT 'workflow_run', run.id, run.dispatching_session_id, 'false'
+        FROM workflow_runs AS run
+        WHERE NOT EXISTS (
+            SELECT 1 FROM audit_events AS work
+            WHERE work.event_kind = 'work_behind' AND work.entity_kind = 'workflow_run'
+              AND work.entity_id = run.id)
+    ) AS started
+    JOIN sessions AS starter ON starter.id = started.session_id
+    WHERE starter.permission_preset IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM audit_events AS work
+          WHERE work.event_kind = 'work_behind' AND work.entity_kind = started.entity_kind
+            AND work.entity_id = started.entity_id
+            AND json_extract(work.metadata_json, '$.sessions[0]') = starter.id);
 
     UPDATE sessions
     SET metadata_json = json_set(sessions.metadata_json, '$.opened_in_work.held_by',
@@ -195,5 +237,85 @@ mod tests {
             json!({ "other": 1, "opened_in_work": opened })
         );
         assert_eq!(metadata("persons"), json!({ "other": 1 }));
+    }
+
+    /// 0.0.8 kept an agent's part in a schedule only in the record of its
+    /// changes, and in a workflow run only the session that dispatched it.
+    #[test]
+    fn work_set_going_before_its_beginnings_were_kept_has_its_presets_too() {
+        let change = |schedule: &str, action: &str, session: &str| {
+            format!(
+                r#"INSERT INTO audit_events (id, session_id, entity_kind, entity_id, event_kind,
+                                             summary, metadata_json, created_at)
+                   VALUES (lower(hex(randomblob(8))), {session}, 'schedule', '{schedule}',
+                           'configuration_change', '', '{{"action":"{action}"}}', 'then');"#
+            )
+        };
+        let rows = [
+            "INSERT INTO topics (id, name, slug, is_general, created_at, updated_at)
+             VALUES ('topic', 'topic', 'topic', 1, 'now', 'now');
+             INSERT INTO sessions (id, topic_id, agent_id, created_at, updated_at, permission_preset)
+             VALUES ('reads', 'topic', 'gateway', 'now', 'now', 'read_only'),
+                    ('works', 'topic', 'gateway', 'now', 'now', 'workspace');
+             INSERT INTO schedules (id, message, status, kind, expression, session_policy,
+                                    creator_kind, delivery_json, created_at, updated_at)
+             VALUES ('old', '', 'active', 'cron', '', 'fresh', 'agent', '{}', 'now', 'now'),
+                    ('kept', '', 'active', 'cron', '', 'fresh', 'agent', '{}', 'now', 'now'),
+                    ('persons', '', 'active', 'cron', '', 'fresh', 'user', '{}', 'now', 'now');
+             INSERT INTO workflow_runs (id, topic_id, source_hash, args_json, budget_json, state,
+                                        engine_version, dispatch_bound_agent_ids_json,
+                                        dispatch_bound_task_definition_ids_json, models_json, created_at,
+                                        dispatching_session_id)
+             VALUES ('run', 'topic', 'hash', '{}', '{}', 'running', 'engine', '[]', '[]', '{}', 'now',
+                     'reads'),
+                    ('persons-run', 'topic', 'hash', '{}', '{}', 'running', 'engine', '[]', '[]', '{}', 'now',
+                     NULL);
+             INSERT INTO audit_events (id, session_id, entity_kind, entity_id, event_kind,
+                                       summary, metadata_json, created_at)
+             VALUES ('kept', NULL, 'schedule', 'kept', 'work_behind', '',
+                     '{\"sessions\":[\"reads\"],\"runs\":[],\"whole\":true}', 'then');"
+                .to_owned(),
+            change("old", "create_schedule", "'reads'"),
+            change("old", "update_schedule", "'reads'"),
+            change("old", "resume_schedule", "'works'"),
+            change("kept", "create_schedule", "'reads'"),
+            change("persons", "create_schedule", "NULL"),
+            change("persons", "pause_schedule", "'reads'"),
+            change("deleted", "create_schedule", "'reads'"),
+        ]
+        .concat();
+        let (_directory, store) = carried("0.2.0", &rows);
+
+        let added: Vec<(String, String, String, bool)> = store
+            .prepare(
+                "SELECT entity_id, json_extract(metadata_json, '$.held_by[0].session'),
+                        json_extract(metadata_json, '$.held_by[0].preset'),
+                        json_extract(metadata_json, '$.whole')
+                 FROM audit_events
+                 WHERE event_kind = 'work_behind' AND created_at <> 'then' AND session_id IS NULL
+                 ORDER BY 1, 2",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            added,
+            [
+                ("kept", "reads", "read_only", true),
+                ("old", "reads", "read_only", true),
+                ("old", "works", "workspace", true),
+                ("run", "reads", "read_only", false),
+            ]
+            .map(|(id, session, preset, whole)| (
+                id.to_owned(),
+                session.to_owned(),
+                preset.to_owned(),
+                whole
+            ))
+        );
     }
 }
