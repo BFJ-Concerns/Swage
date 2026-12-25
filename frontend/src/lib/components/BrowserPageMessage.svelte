@@ -9,7 +9,7 @@
 
   interface Props {
     dialog: BrowserPageDialog;
-    onInput: (...inputs: BrowserPageInput[]) => Promise<void>;
+    onInput: (...inputs: BrowserPageInput[]) => Promise<boolean>;
   }
 
   let { dialog, onInput }: Props = $props();

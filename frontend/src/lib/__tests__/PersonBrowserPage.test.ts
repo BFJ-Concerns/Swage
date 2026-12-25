@@ -119,6 +119,22 @@ describe("a page as controls", () => {
     ]));
   });
 
+  it("keeps what is typed where it did not reach the page, and sends it again", async () => {
+    await open(showing({ parts: [field({})] }));
+    const input = document.getElementById(labelled("Password").getAttribute("for")!) as HTMLInputElement;
+    vi.mocked(generated.useBrowserPage).mockRejectedValueOnce(new Error("offline"));
+    type(input, "correct-horse");
+    press(input, "Enter");
+    await vi.waitFor(() => expect(document.querySelector("[role=alert]")?.textContent).toContain("did not reach the page"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+    expect(input.value).toBe("correct-horse");
+    press(input, "Enter");
+    const fill = { kind: "fill", reference: "f1", text: "correct-horse" };
+    await vi.waitFor(() => expect(sent()).toEqual([fill, ENTER, fill, ENTER]));
+    await vi.waitFor(() => expect(input.value).toBe(""));
+  });
+
   it("presses Enter in a field that has nothing left to send", async () => {
     await open(showing({ parts: [field({ filled: true })] }));
     const input = document.getElementById(labelled("Password").getAttribute("for")!) as HTMLInputElement;
@@ -225,6 +241,13 @@ describe("a page as a picture", () => {
     button("Type it").click();
     await vi.waitFor(() => expect(sent()).toEqual([{ kind: "text", text: "correct-horse" }]));
     expect(input.value).toBe("");
+
+    // Not taken by the page, it is given back to send again.
+    vi.mocked(generated.useBrowserPage).mockRejectedValueOnce(new Error("offline"));
+    type(input, "battery");
+    button("Type it").click();
+    await vi.waitFor(() => expect(document.querySelector("[role=alert]")?.textContent).toContain("did not reach the page"));
+    await vi.waitFor(() => expect(input.value).toBe("battery"));
   });
 });
 

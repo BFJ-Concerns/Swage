@@ -65,6 +65,8 @@ function merged(last: BrowserPageInput, next: BrowserPageInput): BrowserPageInpu
  */
 export class InputQueue {
   #waiting: BrowserPageInput[] = [];
+  // Told whether what is waiting was carried out, once that is known.
+  #told: ((taken: boolean) => void)[] = [];
   #sending: Promise<void> | null = null;
   readonly #send: (inputs: BrowserPageInput[]) => Promise<void>;
   readonly #failed: (error: unknown) => void;
@@ -74,16 +76,17 @@ export class InputQueue {
     this.#failed = failed;
   }
 
-  /** Resolves once the inputs have been carried out, or could not be. */
-  add(...inputs: BrowserPageInput[]): Promise<void> {
+  /** Resolves to whether the inputs were carried out, once that is known. */
+  add(...inputs: BrowserPageInput[]): Promise<boolean> {
     for (const input of inputs) {
       const last = this.#waiting.at(-1);
       const both = last && merged(last, input);
       if (both) this.#waiting[this.#waiting.length - 1] = both;
       else this.#waiting.push(input);
     }
+    const taken = new Promise<boolean>((resolve) => this.#told.push(resolve));
     this.#sending ??= this.#drain();
-    return this.#sending;
+    return taken;
   }
 
   /** Resolves once everything added has been carried out, or could not be. */
@@ -96,14 +99,21 @@ export class InputQueue {
     await null;
     while (this.#waiting.length > 0) {
       const inputs = this.#waiting;
+      let told = this.#told;
       this.#waiting = [];
+      this.#told = [];
+      let taken = true;
       try {
         await this.#send(inputs);
       } catch (error) {
+        taken = false;
         // What was done after it was meant for a page that took it.
+        told = [...told, ...this.#told];
         this.#waiting = [];
+        this.#told = [];
         this.#failed(error);
       }
+      for (const tell of told) tell(taken);
     }
     this.#sending = null;
   }

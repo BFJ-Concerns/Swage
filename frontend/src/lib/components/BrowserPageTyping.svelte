@@ -10,7 +10,7 @@
 
   interface Props {
     parts: BrowserPagePart[];
-    onInput: (...inputs: BrowserPageInput[]) => Promise<void>;
+    onInput: (...inputs: BrowserPageInput[]) => Promise<boolean>;
   }
 
   let { parts, onInput }: Props = $props();
@@ -41,7 +41,8 @@
     const typed = text;
     if (!typed) return;
     text = "";
-    await onInput({ kind: "text", text: typed });
+    // What the page did not take is given back, before anything typed since.
+    if (!(await onInput({ kind: "text", text: typed }))) text = typed + text;
   }
 </script>
 

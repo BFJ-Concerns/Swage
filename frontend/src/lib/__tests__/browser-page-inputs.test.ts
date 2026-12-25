@@ -69,9 +69,26 @@ describe("what is sent to a page", () => {
     const send = vi.fn().mockRejectedValueOnce(new Error("no")).mockResolvedValue(undefined);
     const failed = vi.fn();
     const queue = new InputQueue(send, failed);
-    await queue.add(text("a"));
+    expect(await queue.add(text("a"))).toBe(false);
     expect(failed).toHaveBeenCalledOnce();
-    await queue.add(text("b"));
+    expect(await queue.add(text("b"))).toBe(true);
     expect(send).toHaveBeenLastCalledWith([text("b")]);
+  });
+
+  it("tells each whether its own inputs got there", async () => {
+    const settle: ((error?: Error) => void)[] = [];
+    const queue = new InputQueue(() => new Promise<void>((resolve, reject) => {
+      settle.push((error) => (error ? reject(error) : resolve()));
+    }), vi.fn());
+    const first = queue.add(text("a"));
+    await vi.waitFor(() => expect(settle).toHaveLength(1));
+    const second = queue.add({ kind: "back" });
+    settle[0]();
+    expect(await first).toBe(true);
+    await vi.waitFor(() => expect(settle).toHaveLength(2));
+    const dropped = queue.add(text("c"));
+    settle[1](new Error("no"));
+    expect(await Promise.all([second, dropped])).toEqual([false, false]);
+    expect(settle).toHaveLength(2);
   });
 });

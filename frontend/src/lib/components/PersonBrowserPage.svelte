@@ -48,9 +48,9 @@
     },
   ));
 
-  function act(...inputs: BrowserPageInput[]): Promise<void> {
+  function act(...inputs: BrowserPageInput[]): Promise<boolean> {
     // The page is on its way out of the person's hands.
-    if (closing) return Promise.resolve();
+    if (closing) return Promise.resolve(false);
     // The page's size is told as it is measured, which answers nothing the
     // person did.
     if (inputs.some((input) => input.kind !== "resize" && !(input.kind === "pointer" && input.phase === "move"))) {
@@ -62,9 +62,10 @@
   // A page may ask something else as soon as it is answered. That is a new
   // message, with none of the last answer in it.
   let answers = $state(0);
-  async function answer(...inputs: BrowserPageInput[]): Promise<void> {
-    await act(...inputs);
-    if (!refused) answers += 1;
+  async function answer(...inputs: BrowserPageInput[]): Promise<boolean> {
+    const taken = await act(...inputs);
+    if (taken) answers += 1;
+    return taken;
   }
 
   $effect(() => {
