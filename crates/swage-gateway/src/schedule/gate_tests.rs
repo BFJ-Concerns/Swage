@@ -165,6 +165,8 @@ async fn a_gate_reads_no_file_that_whoever_handed_on_the_schedule_could_not() {
         // Once in what the statuses mean, and once more as the file's own.
         let unobservable = shown.matches("unobservable").count();
         assert_eq!(unobservable, if reads { 1 } else { 2 }, "{shown}");
+        let told_why = shown.contains("this schedule may not read the file");
+        assert_eq!(told_why, !reads, "{shown}");
         let refused: Vec<_> = storage
             .list_audit_events_filtered(swage_storage::AuditEventFilter {
                 entity_kind: Some("schedule_run".into()),

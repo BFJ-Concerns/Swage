@@ -1239,6 +1239,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_agent_is_told_of_every_setting_a_script_takes() {
+        let schema = ScheduleTool.parameters();
+        for name in [
+            "script",
+            "script_then",
+            "script_timeout_secs",
+            "script_needs",
+        ] {
+            let described = schema["properties"][name]["description"].as_str();
+            assert!(described.is_some_and(|text| !text.is_empty()), "{name}");
+        }
+        assert_eq!(
+            schema["properties"]["script_needs"]["items"]["type"],
+            "string"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_schedule_change_reports_failure_if_its_response_cannot_be_built() {
         use swage_protocol::client::conversation::ToolExecution;
