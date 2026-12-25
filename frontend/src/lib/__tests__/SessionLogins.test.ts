@@ -51,6 +51,8 @@ it("appears when an agent asks, and sends what is typed to the list of logins al
   const box = document.querySelector("[role=dialog]")!;
   expect(box.textContent).toContain("Writer asks for a login: mail");
   expect(box.textContent).toContain("To send the newsletter");
+  // The person may be writing a message as it appears.
+  expect(box.contains(document.activeElement)).toBe(false);
   type("s3cret");
 
   // The session is read again while the person is typing.
@@ -94,6 +96,7 @@ it("offers the login the person has of that name, or to enter another", async ()
   button("Enter a different login").click();
   await settle();
   expect(value()).not.toBeNull();
+  expect(document.activeElement?.tagName).toBe("SELECT");
   expect(document.querySelector<HTMLInputElement>('input[placeholder="Work mail"]')!.value).toBe("");
 
   unmount(component);
@@ -109,6 +112,8 @@ it("adds a login nobody asked for, for this session's agent", async () => {
   await show();
   flushSync(() => component.open());
   expect(document.querySelector("[role=dialog]")!.getAttribute("aria-label")).toBe("Add a login");
+  await settle();
+  expect(document.activeElement?.tagName).toBe("SELECT");
   const name = document.querySelector<HTMLInputElement>('input[placeholder="Work mail"]')!;
   name.value = "mail";
   name.dispatchEvent(new Event("input", { bubbles: true }));

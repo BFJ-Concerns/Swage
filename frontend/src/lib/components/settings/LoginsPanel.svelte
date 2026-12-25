@@ -298,9 +298,9 @@
               void change(() => generated.rotateSecret(login.id, { value: replacement }), `${login.name} has its new value.`, "The value was not replaced. Try again.");
             }}>
               {#if login.material_kind === "ssh_key"}
-                <textarea class="input mono" rows="4" autocomplete="off" spellcheck="false" aria-label={`New value for ${login.name}`} bind:value={replacement}></textarea>
+                <textarea class="input mono" rows="4" autocomplete="off" spellcheck="false" aria-label={`New value for ${login.name}`} bind:value={replacement} {@attach (field) => field.focus()}></textarea>
               {:else}
-                <input class="input" type="password" autocomplete="new-password" aria-label={`New value for ${login.name}`} placeholder={LOGIN_KINDS[login.material_kind]?.value} bind:value={replacement} />
+                <input class="input" type="password" autocomplete="new-password" aria-label={`New value for ${login.name}`} placeholder={LOGIN_KINDS[login.material_kind]?.value} bind:value={replacement} {@attach (field) => field.focus()} />
               {/if}
               <button type="submit" class="btn small primary" disabled={busy || !replacement}>Save</button>
               <button type="button" class="btn small" disabled={busy} onclick={close}>Cancel</button>

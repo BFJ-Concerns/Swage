@@ -7,7 +7,7 @@
   stored login has no field for it (`valueWanted`).
 -->
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { dayOf, draftProblem, LOGIN_KINDS, type LoginAgent, type LoginDraft } from "../logins";
   import { messagePreview } from "../message-preview";
   import type { Schedule } from "../protocol/Schedule";
@@ -29,11 +29,13 @@
     /** What the other button does, and what it says. */
     leaveLabel?: string;
     leave?: () => void | Promise<void>;
+    /** Whether typing goes here as the form opens. Not where nobody opened it: they may be typing elsewhere. */
+    takesFocus?: boolean;
   }
 
   let {
     start, agents, askedBy = null, schedules = [], valueWanted = true, compact = false,
-    saveLabel, save, leaveLabel = "Cancel", leave,
+    saveLabel, save, leaveLabel = "Cancel", leave, takesFocus = true,
   }: Props = $props();
 
   const id = $props.id();
@@ -51,6 +53,11 @@
       .filter((agent) => !agents.some((offered) => offered.id === agent))
       .map((agent) => ({ id: agent, display_name: agent })),
   ]);
+
+  // What the form opens in may be hidden until the page has caught up with its opening.
+  function focusFirst(form: HTMLFormElement): void {
+    void tick().then(() => form.querySelector<HTMLElement>("select, input")?.focus());
+  }
 
   function chooseAgent(agent: string, chosen: boolean): void {
     draft.agents = chosen ? [...draft.agents, agent] : draft.agents.filter((other) => other !== agent);
@@ -124,7 +131,7 @@
   {/if}
 {/snippet}
 
-<form class="login-form" onsubmit={submit} autocomplete="off">
+<form class="login-form" onsubmit={submit} autocomplete="off" {@attach takesFocus && focusFirst}>
   {#if valueWanted}
     <label class="entry" for={`${id}-kind`}>
       <span>Kind</span>

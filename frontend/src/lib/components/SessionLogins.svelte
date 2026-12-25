@@ -147,6 +147,7 @@
           start={request.already_stored ? draftBeside(request) : draftFor(request)} {agents} askedBy={request.agent_id} compact
           saveLabel="Store login" save={(draft) => store(request, draft)}
           leaveLabel="Don’t store it" leave={() => decline(request)}
+          takesFocus={another === request.id}
         />
       {/if}
       {#if more > 0}<p class="lead">{more === 1 ? "One more login is" : `${more} more logins are`} asked for after this.</p>{/if}
