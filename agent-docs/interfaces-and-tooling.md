@@ -1497,14 +1497,12 @@ its new path without detaching and re-attaching:
 `PUT /api/topics/{topic_id}/workspaces/{workspace_id}/relink`
 (`RelinkWorkspaceAttachmentRequest`: `path`). An attachment whose path a link
 has since taken somewhere else is listed with `is_missing` true and that
-place in `leads_to`; relinking to it accepts it. In a turn nobody attends,
-which passes reviews by itself, an agent's relink of such an attachment, or
-attach of the place it leads to, is refused (`require_accepted`), unless the
-session allows unanswered reach. An agent's attach or relink
-names the folder's own path: one that leads to another is refused, naming it,
-before the person is asked (`refusal_of_a_link` in
-`service/workspace_attachment.rs`). Relinking updates only the
-path and clears the missing flag; the attachment's label, configured
+place in `leads_to`; relinking to it accepts it. An agent's attach or relink
+waits for the person's yes, in a turn nobody attends too
+(`CallEffect::Admit`), and names the folder's own path: one that leads to
+another is refused, naming it, before the person is asked
+(`refusal_of_a_link` in `service/workspace_attachment.rs`). Relinking updates
+only the path and clears the missing flag; the attachment's label, configured
 permissions, trust state, and default status are preserved.
 
 ## Delivery targets
@@ -2777,7 +2775,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 |---|---|
 | `session_values` | Set or remove a named session value. |
 | `session_effort` | `tool/session_effort/` — `read`, or `set` with `effort` (a level or `null`), for the calling session only; see [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation). In the `session-authoring` bundle with `session_values` |
-| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the same directory and SHA-384 digest of the whole bundle. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)) only in a sandboxed turn (`GatewayExecutionStrategy::review_subject`); in an unsandboxed turn the same call is asked about as an ordinary `tool_call`, and a remembered skill answer does not cover it. The gateway checks the version again and runs a read-only copy. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
+| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the skill in that directory, also after its files change. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)) only in a sandboxed turn (`GatewayExecutionStrategy::review_subject`); in an unsandboxed turn the same call is asked about as an ordinary `tool_call`, and a remembered skill answer does not cover it. The gateway runs a read-only copy, checked against the version that was asked about. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
 | `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
 | `memory_write` | `memory.rs` — replaces an entry whole; held by the platform's memory curator alone, withheld from every other agent; takes the `revision` its body was built from, as `memory_read` or its own last write returned it, and is refused with nothing changed unless the entry still stands at that revision, or, given none, unless no entry stands (`memory/revision.rs`) |
 | `memory_save` | `memory.rs` — adds to an entry or opens one, citing the operator message the turn answers; `Tool::person_conversation_only` |

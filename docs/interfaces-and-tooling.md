@@ -543,9 +543,9 @@ and run its scripts without asking for separate access to the folder. The
 folder is read-only.
 
 In a sandboxed turn, where loading a skill or running one of its scripts
-needs review, Swage asks about the skill. **Allow once** covers that call. Choose **Trust** to allow
-that version of the skill and its scripts for the session, in the topic
-or everywhere. Changing any file in the skill requires fresh approval.
+needs review, Swage asks about the skill. Your yes covers that call, or, where
+you say it is for the conversation, the topic, the agent or every agent, the
+skill and its scripts from then on, also after its files change.
 You can forget the answer in Settings. A turn that runs without the
 sandbox offers no skill trust: it asks about the call as it would about any
 other tool call, and a skill you trusted does not answer it.
