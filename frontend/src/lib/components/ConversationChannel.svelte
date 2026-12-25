@@ -23,6 +23,7 @@
   import type { ConversationBranch, Topic } from "../types";
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
   import { momentWords } from "../schedule-words";
+  import { modelCallsPath } from "../router";
   import { messagePreview } from "../message-preview";
   import { isPersonsMessage } from "../message-authorship";
 
@@ -151,6 +152,13 @@
   function closeMenu(): void {
     menuOpen = false;
     confirmingDelete = false;
+  }
+
+  // The record of every model call the session in view caused.
+  function openModelCalls(): void {
+    const id = activeConversation?.id;
+    closeMenu();
+    if (id) onNavigate?.(modelCallsPath(id));
   }
 
   $effect(() => {
@@ -322,6 +330,14 @@
               {:else}
                 {#if scope}
                   <button type="button" class="menu-item" onclick={() => { closeMenu(); onOpenTopicSettings?.(); }}><Icon name="settings" /><span>Topic settings</span></button>
+                {/if}
+                {#if onNavigate}
+                  <button
+                    type="button"
+                    class="menu-item"
+                    title="Every call to a model this session caused, and what each was for"
+                    onclick={openModelCalls}
+                  ><Icon name="activity" /><span>Model calls</span></button>
                 {/if}
                 <button type="button" class="menu-item danger" onclick={() => (confirmingDelete = true)}><Icon name="trash" /><span>Delete session…</span></button>
               {/if}

@@ -19,10 +19,11 @@ link `/api/devices/connect` (authenticated by the device's shared token in
 its hello frame) are ungated; assets outside `/api/` are never gated.
 `AccessGate::is_own_machine` takes a loopback peer as the machine's own, and,
 where the gateway is bound to one specific address, a peer at any address one
-of the machine's interfaces holds (`swage_provider::own_addresses`; none where
-they cannot be read): source rewriting such as Docker's masquerade rule makes a
-connection to a bridge's own address arrive from another of them. Under a
-wildcard binding only loopback counts.
+of the machine's interfaces holds (`swage_provider::own_addresses`, which reads
+them with or without a netlink socket; none where they cannot be read): source
+rewriting such as Docker's masquerade rule makes a connection to a bridge's own
+address arrive from another of them. Under a wildcard binding only loopback
+counts.
 
 - The token is `gateway-token` in the data root, created `0600` at startup
   when absent.
@@ -41,25 +42,29 @@ wildcard binding only loopback counts.
 
 Settings → Security (`security_settings.rs`, `GET`/`PUT
 /api/settings/security` and `/api/topics/{id}/settings/security`) reads
-and writes `sandbox_enabled`, `sandbox_network`, `require_approval`,
+and writes `sandbox_enabled`, `sandbox_network`, `local_sockets`,
+`egress_hosts`, `require_approval`,
 `permission_preset` (the preset new sessions in the scope start under) and,
 for the install only, `access_gate` (a topic request carrying it is
 refused). In `SaveSecuritySettingsRequest` an absent field keeps the stored
 override, `null` clears it so the scope beneath decides, and a supplied
-`require_approval` list replaces the stored one. A response
+list replaces the stored one. A `local_sockets` or `egress_hosts` entry that
+could never name a socket or a host is refused. A response
 (`SecuritySettingsResponse`) carries `available_tools` (the registered and
 serving plugin tool names the approval picker offers; a save checks only
 that no entry is blank, and an entry may also name a bundle, which applies
 to its member tools), `scope`, `effective` (`EffectiveSecurityChecks`:
-the five settings in force plus the read-only `questions_skipped`, true when
-`dangerously_skip_permissions` is set for the scope or the gateway), the
+the settings in force plus two read-only ones: `questions_skipped`, true when
+`dangerously_skip_permissions` is set for the scope or the gateway, and
+`environment_passthrough`), the
 scope's own `overrides`, and `relaxed`: each check below the shipped default
 with the scope that relaxed it. A save that changes the scope's overrides writes one
 `configuration_change` audit event (`entity_kind` `security_settings`,
 `action` `save_security_settings`) whose `prior_state` and `new_state` are
 the readings before and after, and whose summary names how each check
 moved: `relaxed`, `relaxed further`, `relaxed differently`, `partly
-restored`, `restored`, or, for the approval list, `tightened`. A save that
+restored`, `restored`, or, for the approval list, `tightened`; for the
+socket, host and variable lists it names the entries that joined and left. A save that
 changes nothing records nothing. A hand edit of the install's
 `config.toml` is recorded when the gateway next starts; a hand edit of a
 topic's or agent's file is recorded when the first turn or reply action
@@ -205,7 +210,32 @@ one stays text.
 
 The **Record** view of the Activity page reads `GET /api/operator/history`
 (`OperatorHistoryResponse`) and the filterable audit record
-(`GET /api/operator/audit-events`). The audit API returns complete JSON
+(`GET /api/operator/audit-events`). Its **Model calls** view
+(`ModelCalls.svelte`, addressed as `/activity?calls=<session id>` or
+`?calls=none`) reads `GET /api/operator/model-calls`
+(`crates/swage-gateway/src/model_calls.rs`), which lists the calls
+recorded as `completion` events, as `ModelCallListResponse`: with
+`session_id`, those of the session
+and of every session its work set going (delegations, memory passes and the
+workers of its workflow runs, found by `list_sessions_set_going_by`), and
+without it those whose event has no session. A caller names what a call is
+for with `swage_provider::attribution::made_for`; `RecordingProvider`
+writes it as the event's `purpose`, and a call made outside a session is
+recorded under the session `MadeFor::caused_by` names while that session
+is stored. The list reads none of an event: what it shows of a call is
+written beside the event, in the same transaction, as a row of
+`model_calls` (`AuditStore::record_model_call`), so a page and its totals
+cost the same whatever the calls were sent. A turn run in an installed
+program (`codex/`, `installed_program/`) writes no `completion` event, so
+its calls are not listed; `turn/runtime_launch.rs` records each such turn
+as an `installed_program_turn` event, and the response's `program_turns`
+gives, by program, how many turns the list covers and what the program
+reported of their calls (`AuditStore::list_program_turn_calls`: the calls,
+their input and their cache counts from the turns' rows in
+`prompt_cache_observations` that hold a usage, and the output from each
+turn's own count where its input count is that of those rows, with
+`output_turns` saying how many turns that is). The
+audit API returns complete JSON
 metadata, including inline data URLs. Every Rust audit writer goes through
 `insert_audit_event_at` (`crates/swage-storage/src/sqlite/audit.rs`),
 directly with the time of the change it records or through
@@ -260,8 +290,11 @@ one event per `complete`, `complete_with_tools` or `stream` call, carrying the
 model, `max_tokens`, `finish_reason`, an `outcome` (`cut off at its length
 limit`, `interrupted` for a stream dropped before it ended, `failed`, …),
 tokens, cost, the call's `prompt_cache` account (see
-[Prompt cache](#prompt-cache)) and the returned content, reasoning and tool
-calls, masked of registered secret values. Its session and turn come from
+[Prompt cache](#prompt-cache)), the request it sent (`request`: the one
+its adapter built, or the one a wrapper that replaced the body or an adapter
+that prepares its body as it sends stated; absent where the request never
+left) and the returned content, reasoning and tool calls, masked of
+registered secret values. Its session and turn come from
 `swage_provider::attribution::COMPLETION_ATTRIBUTION`, which
 `Agent::process_turn_streaming` sets around each turn. An off-turn plugin
 completion can carry a session ID with no turn ID. **What it returned**
@@ -1120,6 +1153,14 @@ What Codex may do without a request is `Confinement`
   what its commands may reach (`GrantedReach`, `turn/sandbox_policy.rs`):
   write, read-only and masked paths, the deepest deciding, with a read-only
   grant over a write grant over a mask at one path. Network is off.
+- Three things are told to Codex otherwise than the reach has them
+  (`places_told`), because its sandbox (read at 0.177.1) does not start where
+  a denied place is named inside another or a single file is named writable,
+  and opens nothing inside a denied place but a writable folder. A hidden
+  place inside a hidden one is left out, a writable file is named `read`, and
+  a read-only place inside a hidden one is left out and so stays hidden from
+  Codex's own commands. The session's `shell`, which Codex is offered as a
+  dynamic tool, runs in Swage's sandbox and reads it.
 - Each of `shell`, `file_edit` and `file_write` is judged alone, as a confined
   call of that tool (`ToolDispatcher::review_action`) that the session offers:
 
@@ -1145,8 +1186,11 @@ What Codex may do without a request is `Confinement`
   question. Its commands get the variable names `constructed_environment`
   gives a sandboxed command.
 - Codex ignores `config` on a thread it has loaded, so a thread is resumed only
-  while `threads.codex_thread_setup_json` (tools and settings) is unchanged;
-  otherwise a new one is started. A response that does not name the `session`
+  while `threads.codex_thread_setup_json` (tools and settings) is unchanged
+  and the app server that started it still runs
+  (`AppServerClient::has_started`); otherwise a new one is started, and is
+  handed the conversation. A resumed thread cannot be asked for the raw events
+  the record needs (below). A response that does not name the `session`
   profile as active fails the turn before anything is sent to the model.
 - The profile is fixed for the turn, since Codex takes no narrower one while a
   turn runs. When `SandboxGrants` changes, the reach is derived again
@@ -1159,6 +1203,15 @@ leave the sandbox asks.
 
 Codex's own commands and file changes, and those of the agents it starts,
 are recorded as `codex_item` audit events and do not appear as tool calls in the conversation.
+Codex announces no item for a command its sandbox stopped as it started, so
+threads are started with `experimentalRawEvents`, and a call its model made
+that was answered with no item announced is recorded from those
+(`codex/work.rs`): the event's summary is the tool's name, such as
+`exec_command`, and its `item` is the call with its answer under `output`.
+What has started and not finished when the turn ends, however it ends, is
+recorded then as it was last announced: a command left running or cut off by
+Stop has `status` `inProgress`, and under `output` what Codex's model had been
+told of it.
 
 GPT/Codex-family models are also reachable by API key: `openai-responses`
 where they are served over Responses, `openai` only for an endpoint serving
@@ -1812,6 +1865,18 @@ cannot verify that the gateway holds that directory, recognise its store
 or read its provider placement. The service opens the path again after
 these checks, so they rely on the path and unit configuration staying
 stable until restart completes.
+
+`POST /api/settings/restart` (`settings::restart_gateway`, Settings' **Restart
+Swage** and the `settings` tool's `restart_gateway`) restarts the gateway from
+within, however it was started. `startup::check_fresh_start` first checks that
+the program is there and that the store, the configuration and the provider
+call placement can be read; a failure is refused and the gateway runs on. The
+gateway then stops as at any stop, and `self_restart.rs` (`StartedAs`)
+replaces its process with the program at the same path, under the arguments
+and environment it was started with, keeping its PID and passing on its hold.
+A gateway set to port `0` listens again on the port it had, unless something
+else has taken it.
+A stop asked for meanwhile is a stop.
 
 ## Wire error contract
 
@@ -2904,7 +2969,8 @@ defined once as `swage_protocol::plugin::ReturnedImage` and published in
 
 `shell` takes `command` and an optional `timeout_secs` (1–3,600 whole
 seconds). The latter overrides `[tools].shell_timeout_secs` (default 300)
-for one call. Python exposes `swage.shell(command, timeout_secs=None)`.
+for one call, and is `tools.shell_timeout_secs` in Settings → Tools and
+`change_settings`. Python exposes `swage.shell(command, timeout_secs=None)`.
 Each call runs a fresh non-interactive `sh -c` in the working directory.
 
 `output` holds stdout followed by labelled stderr. On failure, check
@@ -3060,7 +3126,9 @@ load.
 `CallEffect::Admit`: they bring in code the turn's sandbox cannot confine, or
 let that code read a credential, so a session that reviews calls holds them
 for approval even in a sandboxed turn. `disable`, `remove` and `revoke_secret`
-are `CallEffect::Act`, reviewed like any other change. `list` is
+are `CallEffect::Act`, reviewed like any other change. The `settings` tool's
+`save_provider_wrappers` is `Admit` too, since a wrapper runs whether or not
+its plugin is enabled. `list` is
 `CallEffect::Observe`. Unattended turns and sessions that skip questions hold
 none of them. `source_path` resolves through `resolve_context_path`, or
 through the root a remembered read answer opens
@@ -3469,8 +3537,17 @@ takes.
 `GET /api/plugins` carries `provider_calls` (file path, each placed
 wrapper with `problem` and `evidence`, the `name`, `path` and
 `max_age_seconds` of each source it reads) for Settings → Providers, which shows the path
-and the placement, read-only, also when it places nothing
+and the placement in force, also when it places nothing
 (`ProviderCallWrappers.svelte`).
+`GET`/`PUT /api/settings/provider-wrappers`
+(`plugin/provider_wrapper_settings.rs`) read and replace the saved list, on
+the page and through the `settings` tool. The answer has `saved`, `offered`
+(what serving plugins declare) and `restart_required`, true while the saved
+list differs from the one in force. A save refuses an added wrapper that
+could not be met, keeps one already listed whatever its state, writes over
+the file in place so that a running sandbox's read-only mount still shows it,
+and records a `configuration_change` under `provider_call_placement`
+(`action` `save_provider_wrappers`).
 `require_runtime_read_only` refuses file-tool writes to the file's path
 under any grant, whether or not it exists, and to the same file under
 another name. The sandbox binds it read-only, from the file the gateway

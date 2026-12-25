@@ -59,7 +59,7 @@ pub(super) struct Confinement {
     /// Whether it runs commands, which act within `places` without a request.
     /// A patch is applied so only where they may write.
     runs_commands: bool,
-    /// How far each place is open to it, as `config` says.
+    /// How far each place is open to it at most: `config` says less of some.
     places: BTreeMap<PathBuf, Access>,
 }
 
@@ -199,10 +199,32 @@ fn places_open(reach: Option<&SandboxConfig>, writes: bool) -> BTreeMap<PathBuf,
     places
 }
 
+/// The places Codex's sandbox is told of, which open no more to it than
+/// `places` does and in some ways less. Its sandbox does not start where one
+/// hidden place is named inside another, or a single file is named as
+/// writable. Inside a hidden place it opens nothing but a writable folder,
+/// so what the session may only read there Codex does not see.
+fn places_told(places: &BTreeMap<PathBuf, Access>) -> impl Iterator<Item = (&Path, Access)> {
+    let mut told = BTreeMap::new();
+    // A place comes before those inside it.
+    for (path, access) in places {
+        let access = match access {
+            // Codex asks before it changes the file.
+            Access::Write if path.is_file() => Access::Read,
+            access => *access,
+        };
+        let around = path.ancestors().skip(1).find_map(|around| told.get(around));
+        if access == Access::Write || around != Some(&Access::Hidden) {
+            told.insert(path.as_path(), access);
+        }
+    }
+    told.into_iter()
+}
+
 /// The profile's filesystem: everything readable, but for what `places` says.
 fn filesystem(places: &BTreeMap<PathBuf, Access>) -> Result<Value, AgentError> {
     let mut filesystem = Map::from_iter([(":root".to_owned(), json!("read"))]);
-    for (path, access) in places {
+    for (path, access) in places_told(places) {
         let access = match access {
             Access::Hidden => "deny",
             Access::Read => "read",
