@@ -699,8 +699,9 @@ changes apply to new turns.
 `read_only`, `workspace` (default), `takes_what_it_needs`,
 `unrestricted_but_asks` or `unrestricted`, from the narrowest
 (`is_narrower_than`). `takes_what_it_needs` and `unrestricted_but_asks` are
-offered on no page and by no tool until every gate asks `RunAccess`: sites and
-file tools still ask about what is not listed, and the sandbox stays. The scope default is
+offered on no page and named in no tool's description until every gate asks
+`RunAccess`: sites and file tools still ask about what is not listed, and the
+sandbox stays. The requests that set a preset still take both. The scope default is
 `permission_preset` at the top level of the configuration, a topic's over
 the install's. A session stores its own in `sessions.permission_preset`,
 settled from the scope default the first time the session is resolved
@@ -885,7 +886,8 @@ Three things make a call wait for the person's yes, whoever attends:
   `dangerously_skip_permissions` passes it. Where only what is stored tells
   whether a call does so, the tool asks as it runs: `agent_definition` does
   for a `create` or `delete` that changes the tools an existing agent of that
-  id may call (`changed_tools`).
+  id may call (`changed_tools`). A read-only session refuses those two before
+  they run, with nothing asked.
 - The list `waits_for_yes` (install, topic; `WaitsForYes` in
   `swage-protocol/src/client/resource.rs`): resources by their
   [`Resource`] name, or `private` for the private places together. Shipped:

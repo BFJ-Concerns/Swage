@@ -1,5 +1,5 @@
 use serde_json::json;
-use swage_storage::store::TopicStore;
+use swage_storage::store::{AgentDefinitionStore, SessionStore, TopicStore};
 use swage_storage::{NewTopic, fixtures};
 
 use super::*;
@@ -86,6 +86,43 @@ async fn a_question_names_what_it_is_about_as_the_person_knows_it() {
     let question = asked(&gateway, tool("broom"), ("broom", unknown)).await;
     assert!(question.contains("tidy up"), "{question}");
     assert!(question.contains("“Garden notes”"), "{question}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_is_named_as_the_definition_the_call_is_about_names_it() {
+    let gateway = started().await;
+    let session = gateway.storage.get_session(gateway.session_id).await;
+    let topic_id = session.unwrap().unwrap().topic_id;
+    let heron = |topic_id, name: &str, tools: &str| swage_storage::NewAgentDefinition {
+        id: "heron".into(),
+        topic_id,
+        display_name: name.into(),
+        description: "Watches the pond".into(),
+        instructions: "Watch the pond.".into(),
+        model_id: None,
+        tool_permissions: Some(json!({ "allow": [tools] })),
+        skills: Vec::new(),
+        output_schema: None,
+        output_max_retries: None,
+        light_work: false,
+    };
+    for definition in [
+        heron(None, "Heron", "web_search"),
+        heron(Some(topic_id), "Topic heron", "file_read"),
+    ] {
+        gateway
+            .storage
+            .upsert_agent_definition(definition)
+            .await
+            .unwrap();
+    }
+    let limits = QuestionSubject::for_resource(&Resource::the_limits());
+    for (scope, name) in [("global", "agent Heron"), ("topic", "agent Topic heron")] {
+        let delete = json!({"action": "delete", "id": "heron", "scope": scope});
+        let question = asked(&gateway, limits.clone(), ("agent_definition", delete)).await;
+        assert!(question.contains(name), "{question}");
+        assert!(question.contains("changes the tools"), "{question}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

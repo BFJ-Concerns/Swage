@@ -559,6 +559,11 @@ async fn agent_words(state: &AppState, session_id: Uuid, arguments: &Value) -> O
     }
     let agent = match arguments["display_name"].as_str() {
         Some(name) => quoted(name),
+        // The definition the call is about, which the topic may have one of
+        // its own in front of.
+        None if arguments["scope"] != "topic" => {
+            agent_name_in(state, arguments["id"].as_str()?, Uuid::nil()).await
+        }
         None => agent_name(state, arguments["id"].as_str()?, session_id).await,
     };
     Some(match action {
@@ -685,6 +690,12 @@ pub(crate) async fn agent_name(state: &AppState, agent_id: &str, session_id: Uui
         Ok(Some(session)) => session.topic_id,
         _ => Uuid::nil(),
     };
+    agent_name_in(state, agent_id, topic_id).await
+}
+
+/// The agent's name as conversations of the topic see it, or of no topic
+/// where `topic_id` is nil.
+async fn agent_name_in(state: &AppState, agent_id: &str, topic_id: Uuid) -> String {
     crate::service::effective_agent_definitions(state.storage.as_ref(), topic_id)
         .await
         .ok()

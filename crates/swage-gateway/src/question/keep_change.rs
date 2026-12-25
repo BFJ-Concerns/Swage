@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use swage_core::GatewayError;
 use swage_protocol::client::question::{QuestionOwner, QuestionSubject};
-use swage_storage::model::SessionQuestionDecision;
+use swage_storage::model::{SessionQuestionDecision, SessionQuestionResult};
 use swage_storage::{ApprovalRequest, MessageOrigin, NewApprovalRequest};
 use uuid::Uuid;
 
@@ -194,7 +194,7 @@ async fn taking_over(state: &AppState, changed: Changed) -> Result<Option<Change
         if !changed.is_of_the_same_as(&earlier) {
             continue;
         }
-        state
+        let closed = state
             .storage
             .decide_session_question(
                 session_id,
@@ -204,6 +204,11 @@ async fn taking_over(state: &AppState, changed: Changed) -> Result<Option<Change
                 },
             )
             .await?;
+        // Answered since it was read here. What was kept is what this change
+        // goes back to.
+        if matches!(closed, SessionQuestionResult::Closed) {
+            continue;
+        }
         super::deadline::announce_closed(state, session_id, &question).await;
         let Some(both) = changed.since(earlier, &ways_in(state)) else {
             return Ok(None);
