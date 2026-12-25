@@ -37,7 +37,7 @@ use swage_core::ToolError;
 use swage_protocol::client::{
     permission::PermissionPreset,
     question::LocationAccess,
-    resource::{Resource, ResourceItem, Standing},
+    resource::{RefusedBecause, Resource, ResourceItem, ResourceRefusal, Standing},
 };
 
 use crate::filesystem_authority::{FilesystemAuthority, LocationDecision, WorkspacePathAccess};
@@ -420,18 +420,130 @@ pub const NEEDS: &str = "needs";
 
 /// The result field that carries a `ResourceRefusal`, and the whole of an
 /// error that is one.
-// Data alone so far. What a sentence beside it would say: that Swage, and
-// not the machine, stopped the call; what each standing and reason means the
-// agent does next.
 pub const REFUSED: &str = "refused";
 
+/// The field beside [`REFUSED`] that says in words what the refusal means and
+/// what the agent does next ([`about_refused`]).
+pub const ABOUT_REFUSED: &str = "about_refused";
+
+/// What the agent reads beside `refusal`. `ran` says whether a command ran
+/// and was stopped at something, or none of the call ran.
+///
+/// The names stay in the data: the words speak of what is marked with a
+/// standing or a reason, and only of the marks this refusal has. A reason
+/// says more than the standing it comes with, so it is the one spoken of.
+pub fn about_refused(refusal: &ResourceRefusal, ran: bool) -> String {
+    let name_it = match &refusal.name_in {
+        Some(parameter) => format!("make the call again with its `name` in `{parameter}`"),
+        None => format!(
+            "put its `name` in `{NEEDS}` on a call of a tool that has that parameter, such as \
+             `shell`, and then make this call again"
+        ),
+    };
+    let mut said = vec![
+        match (ran, refusal.lacks.is_empty()) {
+            (false, _) => {
+                "Swage did not run this call, because you do not have what `lacks` names. Nothing \
+                 is wrong with the machine."
+            }
+            (true, false) => {
+                "Swage kept this command from what `lacks` names, which you do not have. Nothing \
+                 is wrong with the machine, even where the output blames it, as \"Read-only file \
+                 system\" does."
+            }
+            (true, true) => {
+                "Swage kept this command from writing in a folder you do not have, and the output \
+                 does not say which. Nothing is wrong with the machine: the file system is \
+                 read-only to the command alone. Find out where it was writing. If that is where \
+                 the work belongs, run it again with `folder:` and the folder's path in `needs`."
+            }
+        }
+        .to_owned(),
+    ];
+    if !refusal.open.is_empty() {
+        said.push("If something in `open`, which you have already, would do, use that.".to_owned());
+    }
+    for lacked in &refusal.lacks {
+        let next = match (lacked.because, lacked.standing) {
+            (Some(RefusedBecause::Declined), _) => {
+                "The person was asked for what is marked `declined` and said no. Do not ask again \
+                 or reach it another way. Do what does not need it, and tell them what that \
+                 leaves undone."
+                    .to_owned()
+            }
+            (Some(RefusedBecause::Unanswered), _) => {
+                "The person was asked for what is marked `unanswered`, and the question closed \
+                 before they answered. Do what does not need it, and say in your reply what still \
+                 needs their yes."
+                    .to_owned()
+            }
+            (Some(RefusedBecause::NobodyToAsk), _) => {
+                "What is marked `nobody_to_ask` waits for the person's yes, and nobody attends \
+                 this turn to give it. Do what does not need it, and say in your reply what you \
+                 left undone and what it needed, so that they can allow it."
+                    .to_owned()
+            }
+            (Some(RefusedBecause::NotFound), _) => {
+                "There is nothing here by the name marked `not_found`, so check it. A folder named \
+                 for a command has to exist already: to make a new one, name the nearest folder \
+                 above it that does."
+                    .to_owned()
+            }
+            (Some(RefusedBecause::NotOffered), _) => {
+                "What is marked `not_offered` cannot be had by naming it in this call. Name the one \
+                 folder, tool, site or local service the work needs. Where it needs something \
+                 else, such as administrator rights, say so in your reply."
+                    .to_owned()
+            }
+            (None, Standing::CanTake) => format!(
+                "What is marked `can_take` is yours as soon as you name it, with nobody asked. If \
+                 it is what you meant, {name_it}. You then have it for the rest of this turn."
+            ),
+            (None, Standing::MustAsk) => format!(
+                "What is marked `must_ask` waits for the person's yes. If the work needs it, \
+                 {name_it}: Swage asks them, and the call waits for the answer."
+            ),
+            (None, Standing::CannotHave) => {
+                "What is marked `cannot_have` is kept from you by the person's settings, and nothing \
+                 you name opens it. Do what does not need it, and say in your reply what it was \
+                 needed for, since they can change that."
+                    .to_owned()
+            }
+            // A run lacks nothing that it has.
+            (None, Standing::Has) => continue,
+        };
+        if !said.contains(&next) {
+            said.push(next);
+        }
+    }
+    said.join(" ")
+}
+
+/// How a call names what it needs, written once for every tool that takes
+/// [`NEEDS`]. It says nothing of a login, a setting or administrator rights,
+/// which have names that open nothing yet.
+const NEEDS_DESCRIPTION: &str = "What this call needs that you do not have yet, each thing by its \
+    name. Name it before you are refused it, where you can tell.\n\
+    - `folder:<path>`: write in a folder and everything inside it. `folder.read:<path>`: only read \
+    there. The path is absolute or starts with `~/`.\n\
+    - `site:<host>`: a website, by its host name alone.\n\
+    - `service:<path>`: a local service, by the path of its socket or of a folder of sockets.\n\
+    - `tool:<name>`: one of Swage's tools that you were not given, to call afterwards.\n\
+    - `unconfined`: run this command or program outside Swage's sandbox, where it cannot work \
+    inside it.\n\
+    You have the thing at once, or, where it waits for the person's yes, as `unconfined` and \
+    private folders such as those holding keys usually do, Swage asks them and the call waits for \
+    the answer. You keep it for the rest of this turn, except `unconfined`, which is for this call \
+    alone. If any of them cannot be had, none of the call runs and the error says why. So name only \
+    what the work needs: the folder it is in, and not a wider one.";
+
 /// The schema of [`NEEDS`], for a tool to put among its parameters.
-// It has no `description` yet. What belongs there, written once for every
-// tool: that these are the things outside the run's own that this call uses,
-// how a thing is named, and that naming one that waits for a yes puts the
-// question to the person.
 pub fn needs_schema() -> Value {
-    json!({ "type": "array", "items": { "type": "string" } })
+    json!({
+        "type": "array",
+        "items": { "type": "string" },
+        "description": NEEDS_DESCRIPTION,
+    })
 }
 
 /// Whether a call of `tool` names what it needs in [`NEEDS`]. A plugin's
@@ -470,6 +582,7 @@ pub fn take_needs(tool: &dyn Tool, params: &mut Value) -> Result<Vec<Resource>, 
 mod tests {
     use super::*;
     use Standing::{CanTake, CannotHave, Has, MustAsk};
+    use swage_protocol::client::resource::LackedResource;
 
     fn named(name: &str) -> Resource {
         name.parse().unwrap()
@@ -780,6 +893,59 @@ mod tests {
         };
         assert_eq!(child.standing(&named("folder:/srv/notes")), MustAsk);
         assert_eq!(child.standing(&named("tool:page_act")), CannotHave);
+    }
+
+    /// The words beside a refusal speak of each mark it has once, by the
+    /// reason where there is one, and of no other.
+    #[test]
+    fn what_is_said_of_a_refusal_speaks_of_its_own_marks_alone() {
+        let lacked = |standing, because| LackedResource {
+            name: "folder:/srv/notes".into(),
+            standing,
+            because,
+        };
+        let said = |lacks: Vec<LackedResource>, name_in: Option<&str>| {
+            let refusal = ResourceRefusal {
+                lacks,
+                open: Vec::new(),
+                name_in: name_in.map(str::to_owned),
+            };
+            about_refused(&refusal, true)
+        };
+        let marks = |text: &str| -> Vec<String> {
+            let all = [
+                "can_take",
+                "must_ask",
+                "cannot_have",
+                "declined",
+                "unanswered",
+                "nobody_to_ask",
+                "not_found",
+                "not_offered",
+            ];
+            all.iter()
+                .filter(|mark| text.contains(&format!("`{mark}`")))
+                .map(|mark| (*mark).to_owned())
+                .collect()
+        };
+
+        let twice = said(
+            vec![lacked(CanTake, None), lacked(CanTake, None)],
+            Some(NEEDS),
+        );
+        assert_eq!(marks(&twice), ["can_take"]);
+        assert_eq!(twice.matches("`can_take`").count(), 1, "{twice}");
+        let both = said(
+            vec![
+                lacked(MustAsk, Some(RefusedBecause::Declined)),
+                lacked(CannotHave, None),
+            ],
+            Some(NEEDS),
+        );
+        assert_eq!(marks(&both), ["cannot_have", "declined"]);
+        // A tool that takes no names is not told to name anything itself.
+        assert!(said(vec![lacked(MustAsk, None)], None).contains("a tool that has that parameter"));
+        assert!(said(Vec::new(), Some(NEEDS)).contains("does not say which"));
     }
 
     #[test]

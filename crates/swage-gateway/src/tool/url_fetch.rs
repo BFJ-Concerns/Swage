@@ -68,8 +68,9 @@ impl Tool for UrlFetchTool {
          back as they are, and any other kind of content is refused. The page is taken as \
          served, without running its scripts, so a page that builds itself in the browser \
          comes back with little in it; the `browser_*` tools, where they are offered, read \
-         such a page. A site on this machine or a private network is opened only where \
-         this run may have it, and Swage's own address never is. A \
+         such a page. Fetching an address on this machine or a private network, such as a \
+         development server's, asks for its site: you have it at once, or the call asks the \
+         person and waits for the answer. Swage's own address is never opened. A \
          redirect is followed, each address it leads to meeting the same checks as the one \
          given, and `final_url` in the result is the address that answered in the end. The \
          call fails, naming the address it stopped at, when a redirect leads to a refused \

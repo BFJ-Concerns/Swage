@@ -148,7 +148,7 @@ fn in_words(ports: &[u16]) -> Option<String> {
     let mut said = Vec::new();
     for port in ports {
         said.push(format!(
-            "The sandbox refuses commands a connection to port {port} on any machine, because on this one it is Swage's own and Swage takes a request there as the person's. No setting opens it to a sandboxed command, so do not retry, or look for another way to reach Swage from a command. What you may read or change in Swage, you do with your own tools."
+            "The sandbox refuses commands a connection to port {port} on any machine, because on this one it is Swage's own and Swage takes a request there as the person's. No setting opens it to a sandboxed command, and nor does anything named in `needs`, so do not retry, or look for another way to reach Swage from a command. What you may read or change in Swage, you do with your own tools."
         ));
     }
     (!said.is_empty()).then(|| said.join(" "))

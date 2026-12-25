@@ -22,13 +22,17 @@ pub(super) const DESCRIPTION: &str = "Read or change the security settings of th
      whose preset has since been switched asks and is confined as its own preset says. \
      `effective` also holds `environment_passthrough`, the names of the gateway's environment \
      variables that commands are given too, which is set in the installation's `config.toml` \
-     and cannot be saved here, and `browser_hosts`, the sites the browser opens without \
-     asking, which only the person changes, in Settings.\n\n\
+     and cannot be saved here, and `browser_hosts`, the sites an agent's browser opens without \
+     asking, ones on this machine or the person's network among them. Only the person changes \
+     `browser_hosts`, in Settings, under Security: where they want a site on it, tell them so and \
+     name the host. No entry is needed to open a site once, since the browser asks for it as it \
+     opens the address.\n\n\
      It applies when the person asks what sessions may do without asking, or asks for a \
      check to be relaxed, tightened or restored for a topic or for the whole installation, \
      which includes letting commands use a service on this machine through its local socket. \
-     Where the sandbox kept a command from a socket, `refused` in that command's \
-     result can name it as a `service:`. Add an entry to `local_sockets` or `egress_hosts` only when \
+     A command kept from a socket or a host has it in `refused` in its result, as a `service:` or \
+     a `site:`, and naming that in the command's `needs` gets it for that turn with nothing saved \
+     here. Add an entry to `local_sockets` or `egress_hosts` only when \
      the person has asked for that access: each lets every sandboxed command in the scope \
      through from then on, with nobody asked. \
      A topic's checks are read here, one topic at a time; `topic` lists the topics with \
@@ -110,12 +114,12 @@ pub(super) fn parameters() -> Value {
             },
             "permission_preset": {
                 "type": ["string", "null"],
-                "enum": ["workspace", "unrestricted", null],
-                "description": "For save: the preset a new session in the scope starts under. `workspace`, the shipped default, works inside the session's workspace without asking, sandboxed, and asks at its boundary; `unrestricted` asks nothing and runs without the sandbox. Sessions already open keep the preset they have."
+                "enum": ["workspace", "takes_what_it_needs", "unrestricted_but_asks", "unrestricted", null],
+                "description": "For save: how freely agents run in new sessions in the scope, from the least free, each with the name the person sees. `workspace`, “Only what you gave it”, the shipped default: it has the folders and tools it was given and asks the person for anything more. `takes_what_it_needs`, “Gets what it needs”: any other folder, tool, site or local service is its own for that turn as soon as it names it, and it asks only about the short list. `unrestricted_but_asks`, “No limits, but asks about the short list”: it can do whatever the person can on this machine, and asks only about that list. `unrestricted`, “No limits”: it asks nothing and runs without the sandbox. The short list is administrator rights, running outside the sandbox, private keys and Swage's own data, and the tools in `require_approval`. Sessions already open keep the way they have."
             },
             "ask_before_changes": {
                 "type": ["boolean", "null"],
-                "description": "For save: whether, in new sessions in the scope, each call that would change something waits for the person's approval first, under whichever preset they start. False is the shipped default. A topic that sets `permission_preset` and has nothing set here does not follow the installation's value. Sessions already open keep what they have."
+                "description": "For save: whether, in new sessions in the scope, each call that would change something waits for the person's yes to that one call, whichever `permission_preset` they start under. The person sees it as “Ask me before it changes anything”. Where nobody is there to say yes, as in a schedule's run, the change is refused. False is the shipped default. A topic with a `permission_preset` of its own does not follow a later change to the installation's value here. Sessions already open keep what they have."
             },
             "local_sockets": {
                 "type": ["array", "null"],

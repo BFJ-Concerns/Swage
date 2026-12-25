@@ -78,8 +78,14 @@ impl Tool for ShellTool {
     fn description(&self) -> &str {
         "Run a non-interactive command with `sh -c` in the session's working directory. \
          Each call starts a fresh shell. Use the file tools for reading, editing and searching files. \
-         Sandbox permissions can limit writes and network access. \
          Set `timeout_secs` for a shorter or longer run.\n\n\
+         A sandbox can hold the command to what you have. It then writes only in the session's \
+         own folders and those named in `needs`, and reads the rest of the machine, with network \
+         access as far as the settings allow. Private places, such as keys, stored logins and \
+         Swage's own data, look empty or missing to it, so do not conclude that they are. Naming \
+         the home folder opens for writing only what programs keep there: the files directly in \
+         it and the folders whose names start with a dot, which is what a change to a program's \
+         own settings needs. Name any other folder in it by itself.\n\n\
          `output` holds what the command wrote: stdout, then stderr labelled `stderr:`. Check \
          `success` and `exit_code`, and on failure read `diagnostic` for what ended the command. \
          A command still running at its time limit, or stopped before it finishes, is ended \

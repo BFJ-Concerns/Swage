@@ -85,7 +85,7 @@ impl Tool for FileSearchTool {
                 },
                 "path": {
                     "type": "string",
-                    "description": "The file or directory to search: relative to the session's working directory, or absolute for one elsewhere the session has been allowed to reach. Omit to search the working directory."
+                    "description": "The file or directory to search: relative to the session's working directory, or absolute. Where reading there waits for the person's yes, the call itself asks them. Omit to search the working directory."
                 },
                 "offset_bytes": {
                     "type": "integer",

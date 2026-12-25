@@ -136,7 +136,7 @@ pub struct ToolInvocation {
 /// An absent `permission_preset` starts the session under the one its topic,
 /// or the install, gives, and so does an absent `ask_before_changes`, save
 /// that a preset named without it starts the session with nothing waiting. An
-/// agent may name nothing freer than its own.
+/// agent may name nothing freer than the conversation it calls from.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
@@ -150,19 +150,23 @@ pub struct CreateConversationRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub effort: Option<Effort>,
-    /// How freely the session's agent runs, from its first turn.
+    /// How freely the session's agent runs, from its first turn. From the
+    /// least free: `workspace`, `takes_what_it_needs`,
+    /// `unrestricted_but_asks`, `unrestricted`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub permission_preset: Option<PermissionPreset>,
-    /// Whether what the session's agent would change waits for the person's
-    /// yes, from its first turn.
+    /// Whether each change the session's agent would make waits for the
+    /// person's yes, from its first turn. In a turn nobody attends, such a
+    /// change is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub ask_before_changes: Option<bool>,
     /// Whether the person has confirmed a `permission_preset` that a switch
     /// would ask them to confirm. Without it the session starts under its
     /// topic's or the install's, and the change waits on the question a
-    /// switch asks. Not read from an agent, which can name none that asks.
+    /// switch asks. An agent leaves it out: it can name no preset that the
+    /// person would have to confirm.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<_>")]
     pub permission_preset_confirmed: bool,

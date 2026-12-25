@@ -80,7 +80,10 @@ impl Tool for BrowserNavigateTool {
          act on it. The result also gives the page's `url` and `title`. An outline too long \
          to return whole is cut, and `full_snapshot` then names a file holding all of it, \
          which `file_read` opens. The browser keeps its logins from one session to the next, \
-         so a site the operator has signed in to opens signed in. A snapshot says only what \
+         so a site the operator has signed in to opens signed in. Opening an address asks for its \
+         site: a page on this machine or the person's network, such as a development server, is \
+         opened like any other, and where a site waits for the person's yes, the call asks them \
+         and waits. Swage's own address is never opened. A snapshot says only what \
          an outline can: what an image shows, and anything drawn on a canvas, is not in it. \
          `browser_act` can also return a screenshot of the page under `images`, naming the \
          file it is saved in. For a page that needs no login, script or \
@@ -151,7 +154,7 @@ async fn reach_site(
             .await?;
         Err(ToolError::ExecutionFailed {
             name: tool_name.into(),
-            message: format!("{reason}: the browser may not open {reported_host}"),
+            message: format!("the browser may not open {reported_host}: {reason}"),
         })
     };
     match standing {
@@ -163,7 +166,8 @@ async fn reach_site(
             if policy.attendance == TurnAttendance::Unattended {
                 return refuse(
                     Some(RefusedBecause::NobodyToAsk),
-                    "This site waits for the person's yes, and nobody attends this turn",
+                    "this site waits for the person's yes, and nobody attends this turn to give it, \
+                     so do what does not need it and say in your reply that it was needed",
                 )
                 .await;
             }
@@ -194,7 +198,13 @@ async fn reach_site(
             access.keep(site(&host));
             Ok(SiteReach::Decided)
         }
-        Standing::CannotHave => refuse(None, "This run cannot have this site").await,
+        Standing::CannotHave => {
+            refuse(
+                None,
+                "the person's settings keep this site from you, and no call opens it",
+            )
+            .await
+        }
     }
 }
 

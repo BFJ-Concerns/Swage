@@ -27,17 +27,16 @@ const COMMAND_CALLS: [&str; 2] = ["exec_command", "shell_command"];
 /// The parameter in which a call of one names a folder it needs.
 const NAMES_FOLDERS_IN: &str = "additional_permissions";
 
-// Placeholders, one plain fact each.
-// This says that a limit of the session, and not the person, stopped or
-// refused what the model just did, and that the JSON after it is what it
-// lacked, what is open, and the parameter of its own command tool, or the
-// tool `request_permissions`, that names a folder.
-const LACKED: &str =
-    "A limit on this conversation stopped or refused what you just did. What it lacked:";
-// This says besides that the model's own commands cannot be given the place
-// before the next turn, and that a call of the tool `shell` can, by its
-// parameter `needs`.
-const LACKED_BY_OWN_COMMANDS: &str = "This place cannot be opened to your own commands during this turn. The `shell` tool can be given it. What it lacked:";
+/// What its model reads before the refusal's data. Codex's tools take a
+/// folder's path and not its name here, and its own sandbox may be shut to a
+/// folder the session has, so this is not what the session's own tools say of
+/// the same data (`swage_tool::run_access::about_refused`). It is one line:
+/// the data starts on the next.
+const LACKED: &str = "Swage, which holds this conversation to limits, stopped or refused what you just did. Nothing is wrong with the machine, even where a command's output blames it, as \"Read-only file system\" does. The JSON below gives what was missing in `lacks`, and in `open` what you already have: if something there would do, use that. To get a folder in `lacks`, give its path, without the `folder:` before it, in `additional_permissions` when you run the command again, or in `request_permissions` to have it for the rest of this turn. One whose `standing` is `has` or `can_take` is then yours with nobody asked; for `must_ask` the person is asked first. Where there is a `because`, or `standing` is `cannot_have`, asking the same again gets the same answer. `declined` is the person's no, so do not reach the thing another way. `not_found` means nothing is at that path: for a new folder, name the nearest one above it that exists. `unconfined` marked `not_offered` means you asked for too much at once: name each folder by its own absolute path, and ask for the network only with the one command that needs it. Otherwise do what does not need it, and say in your reply what you left undone and what it needed. What was missing:";
+/// The same, of a place that Codex's sandbox hides until its next turn
+/// whatever the session is given meanwhile. Its data says `cannot_have`,
+/// which is so of Codex's own commands and not of the session's tools.
+const LACKED_BY_OWN_COMMANDS: &str = "Swage keeps this place private, and your own commands cannot be given it during this turn, whatever you name and whoever agrees: that is what `cannot_have` means in the JSON below. The `shell` tool can be given it. If the work needs it, make the call with `shell`, with the `name` from `lacks` in its `needs`. Unless you have the place already, the person is asked first and the call waits for the answer. What was missing:";
 
 /// A thread, and the id of a call on it, which the item and the request about
 /// the call have too.

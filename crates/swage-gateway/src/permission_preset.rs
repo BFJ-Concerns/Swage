@@ -211,10 +211,9 @@ pub(crate) async fn admit_start(
         || (own.ask_before_changes && named.1 == Some(false))
     {
         return Err(ApiError::conflict(format!(
-            "This conversation runs with {}, and an agent can start another only with that or \
-             less. Leave `permission_preset` and `ask_before_changes` out, or name what is no \
-             freer than this conversation. The person can choose a freer way in the new \
-             conversation.",
+            "this conversation runs with {}, and you can start one only as free as that or less. \
+             Name such a way, or leave out `permission_preset` and `ask_before_changes`. If the \
+             person wants a freer one, they choose it from the new conversation's Permissions menu",
             own.describe()
         )));
     }

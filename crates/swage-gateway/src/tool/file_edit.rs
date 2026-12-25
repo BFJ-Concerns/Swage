@@ -49,7 +49,9 @@ impl Tool for FileEditTool {
          text is not found or is found more than once, or whose heading is missing or \
          repeated, fails the call with nothing changed, and the failure says which. \
          `file_write` creates a file or replaces one whole. The result gives, for each file, \
-         the edits applied and its size in bytes before and after."
+         the edits applied and its size in bytes before and after.\n\n\
+         A path says which file to edit and does not open its folder, since a path is easily \
+         mistaken. For a file outside the folders you have, name its folder in `needs` as well."
     }
 
     fn parameters(&self) -> Value {
@@ -69,7 +71,7 @@ impl Tool for FileEditTool {
                         "properties": {
                             "path": {
                                 "type": "string",
-                                "description": "The file to edit, which must exist: relative to the session's working directory, or absolute for one elsewhere the session has been allowed to reach."
+                                "description": "The file to edit, which must exist: relative to the session's working directory, or absolute."
                             },
                             "edits": {
                                 "type": "array",

@@ -495,7 +495,7 @@ impl std::fmt::Display for PermissionDeniedReason {
             PermissionDeniedReason::NobodyToAllowChange => {
                 write!(
                     f,
-                    "this action changes something, which waits for the person's yes, and nobody is here to give it"
+                    "it would change something, which here waits for the person's yes, and nobody attends this turn to give it"
                 )
             }
             PermissionDeniedReason::NotAllowed => {

@@ -1952,7 +1952,7 @@
     },
     "CreateConversationRequest": {
       "additionalProperties": false,
-      "description": "Request body for the conversation and topic-session creation endpoints.\n\nEvery field is optional and the body itself may be omitted: an absent\n`agent_id` selects the installation's configured default agent, and an absent\n`selected_model_id` leaves the session's model unselected. A named\n`agent_id` must be `\"gateway\"` or an agent definition visible to the\ntarget topic; the gateway rejects anything else with a validation error.\n\nAn absent `permission_preset` starts the session under the one its topic,\nor the install, gives, and so does an absent `ask_before_changes`, save\nthat a preset named without it starts the session with nothing waiting. An\nagent may name nothing freer than its own.",
+      "description": "Request body for the conversation and topic-session creation endpoints.\n\nEvery field is optional and the body itself may be omitted: an absent\n`agent_id` selects the installation's configured default agent, and an absent\n`selected_model_id` leaves the session's model unselected. A named\n`agent_id` must be `\"gateway\"` or an agent definition visible to the\ntarget topic; the gateway rejects anything else with a validation error.\n\nAn absent `permission_preset` starts the session under the one its topic,\nor the install, gives, and so does an absent `ask_before_changes`, save\nthat a preset named without it starts the session with nothing waiting. An\nagent may name nothing freer than the conversation it calls from.",
       "properties": {
         "agent_id": {
           "type": [
@@ -1961,7 +1961,7 @@
           ]
         },
         "ask_before_changes": {
-          "description": "Whether what the session's agent would change waits for the person's\nyes, from its first turn.",
+          "description": "Whether each change the session's agent would make waits for the\nperson's yes, from its first turn. In a turn nobody attends, such a\nchange is refused.",
           "type": [
             "boolean",
             "null"
@@ -1986,10 +1986,10 @@
               "type": "null"
             }
           ],
-          "description": "How freely the session's agent runs, from its first turn."
+          "description": "How freely the session's agent runs, from its first turn. From the\nleast free: `workspace`, `takes_what_it_needs`,\n`unrestricted_but_asks`, `unrestricted`."
         },
         "permission_preset_confirmed": {
-          "description": "Whether the person has confirmed a `permission_preset` that a switch\nwould ask them to confirm. Without it the session starts under its\ntopic's or the install's, and the change waits on the question a\nswitch asks. Not read from an agent, which can name none that asks.",
+          "description": "Whether the person has confirmed a `permission_preset` that a switch\nwould ask them to confirm. Without it the session starts under its\ntopic's or the install's, and the change waits on the question a\nswitch asks. An agent leaves it out: it can name no preset that the\nperson would have to confirm.",
           "type": "boolean"
         },
         "selected_model_id": {

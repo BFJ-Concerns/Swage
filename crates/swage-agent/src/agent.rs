@@ -3555,6 +3555,14 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
         ToolError::Timeout { name, duration } => format!(
             "Tool error: `{name}` timed out after {duration:?}. Retry with a smaller or simpler request."
         ),
+        // No other tool and no question gets round this one, so it is not
+        // told to look for either.
+        ToolError::PermissionDenied {
+            name,
+            reason: reason @ swage_core::PermissionDeniedReason::NobodyToAllowChange,
+        } => format!(
+            "Tool error: `{name}` did not run: {reason}. Any call that changes something is refused in this turn, whichever tool makes it, and calls that only read still run. Do what reading allows, and say in your reply what you would have changed, so that the person can have it done."
+        ),
         ToolError::PermissionDenied { name, reason } => format!(
             "Tool error: `{name}` is not permitted for this turn ({reason}). Choose an allowed tool or ask for access."
         ),

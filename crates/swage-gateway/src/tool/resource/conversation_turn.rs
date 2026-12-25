@@ -14,8 +14,9 @@ pub(super) const CONVERSATION_TURN: ResourceRoutes = ResourceRoutes {
     about: "Send a message to another conversation in the person's place, send one of its \
         earlier messages again, and run a control a plugin offers on one of its replies. Each \
         starts a turn in that conversation, or waits behind the one it is running, and the \
-        turn runs with that conversation's own agent and tools. It can use nothing that you \
-        could not use yourself.\n\n\
+        turn runs with that conversation's own agent and tools, held to your limits as well as \
+        its own: what you would have to ask the person for, it has to ask for, and what you \
+        cannot have, it cannot.\n\n\
         It applies when the person asks you to send something to another conversation, to \
         edit and resend or ask again there, to retry a reply that failed, or to run a reply's \
         control. Send what the person asked to be sent, in their words where they gave them; \

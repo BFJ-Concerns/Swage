@@ -231,7 +231,8 @@ impl fmt::Display for Resource {
 /// Text that names no resource.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "`{0}` names nothing: a name is its kind, a colon and which one, such as `folder:/srv/notes`"
+    "a name is `folder:` or `folder.read:` and a path, `site:` and a host, `service:` and a \
+     socket's path, `tool:` and a tool's name, or `unconfined`, and this is none of them: `{0}`"
 )]
 pub struct UnreadableName(pub String);
 

@@ -75,8 +75,9 @@ pub async fn save_security_settings(
 ) -> Result<SecuritySettingsResponse, ApiError> {
     if request.browser_hosts.is_some() && caller.made_by_an_agent() {
         return Err(ApiError::validation(
-            "An agent cannot change `browser_hosts`: the browser opens the sites on it without \
-             asking, private addresses included. The person sets it in Settings, under Security."
+            "nothing was saved, because only the person changes `browser_hosts`, in Settings, \
+             under Security. If they want a site on it, tell them which host to add. To open a \
+             site now, open its address in the browser, which asks for the site itself"
                 .into(),
         ));
     }
