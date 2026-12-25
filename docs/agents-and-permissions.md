@@ -765,6 +765,14 @@ The one that does the work keeps the folder Swage makes for it, and any limits
 of its own that are narrower still. So does whatever that one hands on in
 turn.
 
+What you gave the conversation that does the work is for your own work in it.
+Where it was given a tool, a folder or a website that the agent handing it
+work was not, it has that thing as the other agent would have had to: with
+nobody asked, by asking you, or not at all where nobody attends. You are asked
+once for a piece of work, and can let your yes stand for the topic or
+everywhere. Its commands are held to whichever of the two has less: the
+sandbox, the network and the local services they may use.
+
 - **Helpers.** A helper, or a conversation an agent opens, starts as its topic
   says or as the agent runs, whichever allows less. A helper the agent
   continues later is held to the agent's limits as they are then.
@@ -775,6 +783,7 @@ turn.
 - **Schedules.** Every run of a schedule an agent made keeps the limits that
   agent had when it made it, and so does the script a run starts with. If
   another agent changes, resumes or runs it, the narrower of the two holds.
+  A check before a run looks at no file that the agent could not have read.
   Change what the schedule does yourself and it is yours: its runs have no
   limits but those of the conversation they run in.
 - **Workflows.** A workflow an agent saves or starts holds every agent it

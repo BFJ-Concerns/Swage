@@ -1229,6 +1229,21 @@ account, which carries the handed one as `RunAccess::handed_on`. The session
 keeps its own preset. Code that starts a turn for an agent passes the caller's
 `Limits`; `AgentCaller::limits` gives them to a tool or a route.
 
+What the conversation doing the work was given is for the person's own work in
+it, so each such thing stands as it would have for the run that handed the work
+on. One that run could not have had for want of being given it, and that nobody
+ruled out, must be asked for (`RunAccess::standing`), and what nobody can be
+asked for is refused. That holds in each place that opens something:
+
+| What the conversation was given | Where the work is held to the other run's account |
+|---|---|
+| A tool | Offered to the model as usual, and settled on its first call by `TurnAccess::have_granted_tool`, for a program's own actions too. A tool made for the turn alone passes |
+| Folders to read and write in | `TurnAccess::folders` and `settle_places` |
+| `allow_hosts`, `egress_hosts`, `local_sockets` | `HandedWork::take_up` keeps those the other run had or could take. The browser forgets the sites it opened for the conversation's earlier turns |
+| Commands outside the sandbox, their network, `allow_degraded_execution` | `HandedWork::take_up` takes the narrower |
+| Answers about one act of a tool, a skill or a secret | `HandedOn::leaves`, by the answers in `RunAccess::answers` |
+| Files a schedule's gate looks at | `withheld_from_gate` (`schedule.rs`): shown as `unobservable`, and recorded as refused on the `schedule_run` |
+
 What a program that runs the turn's model needs for its own commands and
 changes is settled by the same account: its adapter turns what the program says
 into resources and settles them through `ProgramAction`
