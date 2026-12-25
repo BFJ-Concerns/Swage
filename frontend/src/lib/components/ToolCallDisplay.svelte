@@ -21,9 +21,11 @@
 <script lang="ts">
   import type { ToolCallView } from "../types";
   import { getContext, onDestroy, untrack } from "svelte";
+  import AllowAfterAll from "./AllowAfterAll.svelte";
   import Icon from "./Icon.svelte";
   import { childLeftIncomplete, childWasStopped, displayedTool as toolRunAs, toolCallOutcome } from "../tool-call-outcome";
   import { durationWords } from "../tool-call-summary";
+  import { REFUSED_QUESTIONS_CONTEXT, type RefusedQuestions } from "../refused-questions.svelte";
   import { resultAddress } from "../tool-result-links";
   // Self-import for recursive sub-call rendering.
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
@@ -32,6 +34,8 @@
 
   interface Props {
     toolCall: ToolCallView;
+    // The turn that made the call.
+    turnId?: string;
     // true for live calls in the current turn; false for persisted history.
     isLive: boolean;
     // The call is drawn from the turn's own frames, ahead of the record,
@@ -43,7 +47,7 @@
     stateKey?: string;
   }
 
-  let { toolCall, isLive, awaitsRecord = false, stateKey }: Props = $props();
+  let { toolCall, turnId, isLive, awaitsRecord = false, stateKey }: Props = $props();
 
   // ---- State ----------------------------------------------------------------
 
@@ -190,6 +194,13 @@
     const href = resultAddress(toolCall);
     return href && replyHref ? replyHref(href) : href;
   });
+  // A call that did not get what it asked for may have met a question the
+  // person can still allow.
+  const refused = getContext<RefusedQuestions | undefined>(REFUSED_QUESTIONS_CONTEXT);
+  $effect(() => {
+    if (isFailed && !isCutShort) untrack(() => refused?.read());
+  });
+  const refusedQuestion = $derived(isFailed ? refused?.of(toolCall, turnId) : undefined);
   const isLongResult = $derived(resultText.length >= 500);
 
   // Initialise expansion based on result length.
@@ -292,9 +303,12 @@
   {#if childIncomplete}
     <p class="outcome" role="status">The delegated agent's answer is incomplete.</p>
   {:else if outcomeText}
-    <p class="outcome" role="status">{outcomeText}</p>
+    <p class="outcome" role="status">{toolCall.status === "waiting" && refusedQuestion ? "Not allowed. The call did not run." : outcomeText}</p>
   {:else if childWasStopped(toolCall)}
     <p class="outcome stopped" role="status">The agent was stopped.</p>
+  {/if}
+  {#if refused && isFailed}
+    <AllowAfterAll question={refusedQuestion} onAllowed={() => refused.read()} />
   {/if}
 
   {#if detailOpen}
@@ -388,7 +402,7 @@
   {#if toolCall.sub_calls && toolCall.sub_calls.length > 0}
     <div class="sub-calls">
       {#each toolCall.sub_calls as subCall, index (`${index}:${subCall.call_id}`)}
-        <ToolCallDisplay toolCall={subCall} {isLive} {awaitsRecord} stateKey={`${openKey}/${index}:${subCall.call_id}`} />
+        <ToolCallDisplay toolCall={subCall} {turnId} {isLive} {awaitsRecord} stateKey={`${openKey}/${index}:${subCall.call_id}`} />
       {/each}
     </div>
   {/if}

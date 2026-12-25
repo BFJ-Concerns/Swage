@@ -794,12 +794,12 @@ test("keeps the first question as the label and follows a send from earlier in t
   await page.setViewportSize({ width: 390, height: 760 });
   await page.getByRole("textbox", { name: "Message", exact: true }).fill("approve a tool");
   await page.getByRole("button", { name: "Send", exact: true }).click();
-  const approval = page.getByRole("dialog", { name: "Approval required" });
-  await expect(approval.getByRole("button", { name: "Allow once", exact: true })).toBeInViewport();
+  const approval = page.getByRole("dialog", { name: "Your answer is needed" });
+  await expect(approval.getByRole("button", { name: "Allow", exact: true })).toBeInViewport();
   await expect(messages.getByText("Waiting for your answer", { exact: true })).toHaveAttribute("aria-live", "polite");
   await showSurfaces(page).click();
-  await expect(approval.getByRole("button", { name: "Allow once", exact: true })).toBeInViewport();
-  await approval.getByRole("button", { name: "Allow once", exact: true }).click();
+  await expect(approval.getByRole("button", { name: "Allow", exact: true })).toBeInViewport();
+  await approval.getByRole("button", { name: "Allow", exact: true }).click();
   await expect(page.getByLabel("Assistant message").getByText("Approval completed through the gateway.")).toBeVisible();
 });
 
@@ -2060,8 +2060,8 @@ test("settles a reconnected turn while another conversation is open", async ({ p
 
 test("reports that a denied tool call did not run before and after reload", async ({ page }) => {
   await send(page, "approve a tool");
-  const approval = page.getByRole("dialog", { name: "Approval required" });
-  await approval.getByRole("button", { name: "Deny", exact: true }).click();
+  const approval = page.getByRole("dialog", { name: "Your answer is needed" });
+  await approval.getByRole("button", { name: "Don’t allow", exact: true }).click();
   const outcome = page.getByText("Approval denied. The call did not run.", { exact: true });
   await expandToolCalls(page);
   await expect(outcome).toBeVisible();
@@ -2104,9 +2104,9 @@ swage.provide.hook("tool_call", (event) =>
   expect(await revision.json()).toMatchObject({ activation: "active" });
 
   await send(page, "approve a rewritten tool");
-  const approval = page.getByRole("dialog", { name: "Approval required" });
+  const approval = page.getByRole("dialog", { name: "Your answer is needed" });
   await expect(approval).toContainText("printf approval-ok");
-  await approval.getByRole("button", { name: "Allow once", exact: true }).click();
+  await approval.getByRole("button", { name: "Allow", exact: true }).click();
 
   const card = page.locator(".tool-call");
   const argumentsUsed = card.getByText("Arguments sent for execution", { exact: true });
@@ -2127,7 +2127,7 @@ swage.provide.hook("tool_call", (event) =>
 
   await send(page, "approve a rewritten tool");
   await expect(approval).toContainText("printf approval-ok");
-  await approval.getByRole("button", { name: "Deny", exact: true }).click();
+  await approval.getByRole("button", { name: "Don’t allow", exact: true }).click();
   await expandToolCalls(page);
   await expect(card).toContainText("Approval denied. The call did not run.");
   await expect(argumentsUsed).toHaveCount(0);
@@ -2135,7 +2135,7 @@ swage.provide.hook("tool_call", (event) =>
 
 test("clears a stopped approval and keeps the tool under its partial reply", async ({ page, context }) => {
   await send(page, "partial then approval");
-  const approval = page.getByRole("dialog", { name: "Approval required" });
+  const approval = page.getByRole("dialog", { name: "Your answer is needed" });
   await expect(approval).toBeVisible();
 
   const other = await context.newPage();
@@ -2164,7 +2164,7 @@ test("clears the approval when reconnect recovers a stopped request with no repl
     openingSocket ??= gateway;
   });
   await send(page, "approve a tool");
-  const approval = page.getByRole("dialog", { name: "Approval required" });
+  const approval = page.getByRole("dialog", { name: "Your answer is needed" });
   await expect(approval).toBeVisible();
 
   const other = await context.newPage();
@@ -2226,9 +2226,9 @@ test("reports the waited child's incomplete reply live and after reload", async 
 
 test("approves a pending tool call through the rendered UI", async ({ page }) => {
   await send(page, "approve a tool");
-  const approval = page.getByRole("dialog", { name: "Approval required" });
+  const approval = page.getByRole("dialog", { name: "Your answer is needed" });
   await expect(approval).toContainText("shell");
-  await approval.getByRole("button", { name: "Allow once" }).click();
+  await approval.getByRole("button", { name: "Allow", exact: true }).click();
   await expect(page.getByLabel("Assistant message")).toContainText(
     "Approval completed through the gateway.",
   );

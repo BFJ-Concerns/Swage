@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use swage_core::{Role, StorageError};
 pub use swage_protocol::client::conversation::MessageOrigin;
 use swage_protocol::client::question::{
-    AnswerScope, QuestionOwner, QuestionSubject, RememberedAnswer,
+    AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject, RememberedAnswer,
 };
 pub use swage_protocol::client::surface::ModuleDelivery;
 use uuid::Uuid;
@@ -2598,6 +2598,15 @@ pub enum SessionQuestionDecision {
     Reject {
         reason: Option<String>,
     },
+    /// Allowed for the work that asked, which is no longer waiting: it uses
+    /// the answer once when it is taken up again
+    /// (`ApprovalStore::use_answer`), and each of `remember` beyond that.
+    Allow {
+        /// How far the yes reaches, kept with the question.
+        scope: AnswerScope,
+        remember: Vec<swage_protocol::client::question::RememberedAnswer>,
+        reason: Option<String>,
+    },
     AllowPreset {
         preset: swage_protocol::client::permission::PermissionPreset,
         remember: Option<swage_protocol::client::question::RememberedAnswer>,
@@ -2645,6 +2654,31 @@ pub struct ApprovalRequest {
     pub created_at: DateTime<Utc>,
     /// Set when the request reaches a terminal state.
     pub decided_at: Option<DateTime<Utc>>,
+    /// When the work used a yes that nothing was waiting on as it was given
+    /// (`ApprovalStore::use_answer`).
+    pub used_at: Option<DateTime<Utc>>,
+    /// How far the yes to a question that belongs to its session reaches.
+    pub allowed_for: Option<AnswerScope>,
+    /// Where it was asked, kept where the session alone does not say it.
+    pub place: Option<QuestionPlace>,
+}
+
+impl ApprovalRequest {
+    /// Whether this question, once allowed, allows `asked` this one time. A
+    /// question about a call is allowed for that call as it was shown, tool
+    /// and arguments; any other for the thing it names.
+    pub fn allows_once(
+        &self,
+        asked: &QuestionSubject,
+        call: Option<&(String, serde_json::Value)>,
+    ) -> bool {
+        self.subject.covers(asked)
+            && (!self.subject.is_about_the_call()
+                || call.is_some_and(|(tool, arguments)| {
+                    self.tool_name.as_deref() == Some(tool)
+                        && self.tool_arguments.as_ref() == Some(arguments)
+                }))
+    }
 }
 
 /// Input for creating a new approval request.
@@ -2664,6 +2698,8 @@ pub struct NewApprovalRequest {
     pub context: Option<serde_json::Value>,
     pub timeout_at: Option<DateTime<Utc>>,
     pub timeout_policy: swage_core::ApprovalTimeoutPolicy,
+    /// Where it is asked, where the session alone does not say it.
+    pub place: Option<QuestionPlace>,
 }
 
 /// An allowing answer as the store keeps it: what it allows, the sessions

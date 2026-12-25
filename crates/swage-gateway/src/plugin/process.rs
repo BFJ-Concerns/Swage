@@ -73,7 +73,12 @@ impl From<RememberedFor> for LimitsChangedFor {
         match remembered_for {
             RememberedFor::Session { session_id } => Self::Session(session_id),
             RememberedFor::Topic { topic_id } => Self::Topic(topic_id),
-            RememberedFor::Everywhere => Self::Everywhere,
+            // Which sessions work for a schedule, a task or an agent is not
+            // told by their ids, so every process is looked at again.
+            RememberedFor::Schedule { .. }
+            | RememberedFor::Task { .. }
+            | RememberedFor::Agent { .. }
+            | RememberedFor::Everywhere => Self::Everywhere,
         }
     }
 }

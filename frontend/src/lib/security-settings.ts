@@ -7,6 +7,7 @@ export const CHECK_LABELS: Record<SecurityCheck, string> = {
   approval_prompts: "Approval prompts",
   access_gate: "Access gate",
   session_preset: "Session preset",
+  waits_for_yes: "What waits for your yes",
   local_sockets: "Local sockets",
   command_environment: "Command environment",
 };

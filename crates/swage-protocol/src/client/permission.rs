@@ -1,4 +1,9 @@
-//! The permission preset selected by the person in the conversation.
+//! How freely an agent runs, as the person chose it.
+//!
+//! One setting, kept where it always was: the install's configuration, a
+//! topic's over it, and the session's own stored choice over both. Its
+//! values are the ways an agent can run, and what each lets a run have is
+//! `swage_tool::run_access::RunAccess::standing`.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -8,16 +13,26 @@ use uuid::Uuid;
 
 use super::question::{AnswerScope, QuestionSubject};
 
-/// How much a session asks before it acts, and how it is confined.
+/// How freely an agent runs.
+///
+/// `Workspace` is the default for ever, because it is what a setting nobody
+/// wrote has always meant: a release that starts new installs on another way
+/// writes that way into their configuration, so an install that upgrades
+/// keeps what it had.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionPreset {
-    /// Works inside its granted locations without asking, sandboxed; asks
-    /// at the boundary.
+    /// Only what the person gave it. It cannot take more; it can ask.
     #[default]
     Workspace,
-    /// Reads, searches and browses; refuses to act, and asks nothing.
+    /// Reads, searches and browses, and refuses to act. It asks only before
+    /// a change to how freely an agent works, its own included.
     ReadOnly,
+    /// What the person gave it, and whatever else it names, with nobody
+    /// asked but for what waits for a yes.
+    TakesWhatItNeeds,
+    /// Everything, with nobody asked but for what waits for a yes.
+    UnrestrictedButAsks,
     /// Asks nothing and runs without the sandbox, within its grants.
     Unrestricted,
 }
@@ -34,21 +49,34 @@ impl PermissionPreset {
         match self {
             Self::Workspace => "workspace",
             Self::ReadOnly => "read-only",
+            Self::TakesWhatItNeeds => "takes-what-it-needs",
+            Self::UnrestrictedButAsks => "unrestricted-but-asks",
             Self::Unrestricted => "unrestricted",
         }
     }
 
+    /// Whether this way holds an agent to less than `other` does: what a
+    /// session is moved to with its work stopped first.
+    pub fn is_narrower_than(self, other: Self) -> bool {
+        self.freedom() < other.freedom()
+    }
+
     /// The one of the two that lets an agent do less.
     pub fn narrower(self, other: Self) -> Self {
-        let room = |preset| match preset {
-            Self::ReadOnly => 0,
-            Self::Workspace => 1,
-            Self::Unrestricted => 2,
-        };
-        if room(other) < room(self) {
+        if other.is_narrower_than(self) {
             other
         } else {
             self
+        }
+    }
+
+    fn freedom(self) -> u8 {
+        match self {
+            Self::ReadOnly => 0,
+            Self::Workspace => 1,
+            Self::TakesWhatItNeeds => 2,
+            Self::UnrestrictedButAsks => 3,
+            Self::Unrestricted => 4,
         }
     }
 

@@ -173,6 +173,7 @@ async fn a_worker_the_person_switched_keeps_their_choice() {
 
     crate::permission_preset::switch(
         &state,
+        &crate::config_change::RouteCaller::PERSON,
         session_id,
         SwitchPermissionPresetRequest {
             preset: PermissionPreset::ReadOnly,
@@ -432,7 +433,7 @@ async fn resumed_run_reapplies_its_persisted_dispatch_bound_after_a_grant_change
 }
 
 #[tokio::test]
-async fn workflow_agent_call_executes_granted_approval_gated_tool_without_parking() {
+async fn a_workflow_agent_call_leaves_the_question_for_a_gated_tool_and_goes_on() {
     let rounds = vec![
         vec![
             swage_core::StreamChunk::ToolUse {
@@ -474,27 +475,22 @@ async fn workflow_agent_call_executes_granted_approval_gated_tool_without_parkin
         CancellationToken::new(),
     )
     .await
-    .expect("workflow agent call should execute without an approval answer");
+    .expect("a workflow agent call waits for no answer");
 
     assert_eq!(
         result.output,
         Value::String("Workflow tool completed".into())
     );
-    assert!(
-        state.storage.list_approvals().await.unwrap().is_empty(),
-        "an unattended workflow turn must not create approval rows"
-    );
+    let asked = state.storage.list_all_pending().await.unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].tool_name.as_deref(), Some("echo"));
     let calls = state
         .storage
         .list_tool_calls_by_turn(result.turn_id.expect("turn id"))
         .await
         .unwrap();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].status.as_deref(), Some("success"));
-    assert_eq!(
-        calls[0].result.as_deref(),
-        Some("{\"output\":\"workflow\"}")
-    );
+    assert_eq!(calls[0].status.as_deref(), Some("waiting"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

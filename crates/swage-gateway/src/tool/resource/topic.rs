@@ -47,7 +47,8 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         A folder attached to a topic is one its sessions may read, and change where its \
         permissions include `write`; a trusted folder's instruction files are also read into \
         every session's context. Attaching, trusting or relinking a folder therefore widens \
-        what later sessions can reach, and the person may be asked to approve it. Detaching \
+        what later sessions can reach, so it waits for the person's yes, except in a session \
+        that runs unrestricted, where nobody is asked. Detaching \
         a folder leaves the folder and its files as they are.\n\n\
         `attach_topic_workspace` and `relink_topic_workspace` take the folder's own path. \
         One that leads to another folder by a link, at its end or anywhere above, is refused \
@@ -58,9 +59,9 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         true and `leads_to` has had a link put into its path since it was attached. The path \
         now leads to the place `leads_to` gives, and the attachment gives agents no access \
         there until it is relinked to that place. The link does not show that the folder \
-        was moved there, the person has not been asked about the place, and they are not \
-        always asked to approve the relink, so tell them where the path leads and relink to \
-        it only when they have said it is the one they mean.\n\n\
+        was moved there, and the person has not been asked about the place, so tell them \
+        where the path leads and relink to it only when they have said it is the one they \
+        mean, above all in an unrestricted session, where the call itself asks nobody.\n\n\
         `set_default_agent` chooses the agent that new sessions start with where none is \
         named for them. Its body gives `topic_id` and `agent_id`. With a topic's id the \
         choice is that topic's own, and takes an agent that can be selected in that topic. \
@@ -118,6 +119,7 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         "update_topic_workspace_trust",
         "relink_topic_workspace",
     ],
+    limits: |_, _| false,
 };
 
 /// The operations whose body names, as `path`, a folder the topic's agents

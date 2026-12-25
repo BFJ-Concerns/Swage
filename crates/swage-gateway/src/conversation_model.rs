@@ -2,7 +2,9 @@
 //! composer: the choice a message carries when it is sent, and the route
 //! that makes a model the conversation's from its next turn.
 
+use serde::{Deserialize, Serialize};
 use swage_core::GatewayError;
+use swage_protocol::client::settings::Effort;
 use swage_storage::Session;
 use uuid::Uuid;
 
@@ -13,23 +15,99 @@ use crate::{
     turn,
 };
 
+/// What answers in a conversation: its model, by its catalogue key, and the
+/// effort chosen for it, where one is. A conversation nobody chose a model
+/// for follows the default, whichever that comes to be.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Answering {
+    pub(crate) model: String,
+    pub(crate) effort: Option<Effort>,
+    pub(crate) follows_default: bool,
+}
+
+impl Answering {
+    fn of(session: &Session, config: &swage_config::ResolvedConfig) -> Self {
+        Self {
+            model: session
+                .selected_model_id
+                .clone()
+                .unwrap_or_else(|| config.models.default.clone()),
+            effort: conversation_effort::chosen_effort(session),
+            follows_default: session.selected_model_id.is_none(),
+        }
+    }
+
+    /// The model `key` in place of this one's, chosen for the conversation,
+    /// with the effort where it takes that.
+    fn choosing(self, key: &str, config: &swage_config::ResolvedConfig) -> Self {
+        Self {
+            model: key.to_owned(),
+            effort: conversation_effort::fitted_to_model(self.effort, config, key),
+            follows_default: false,
+        }
+    }
+}
+
 /// Make `model` the conversation's model: one that the catalogue its next
 /// turn is admitted under offers, by its key or by an alias. A change is
 /// recorded as a `configuration_change` against the conversation, with the
 /// model before and after, attributed to `caller`. Choosing the model the
 /// conversation already has changes no model, and returns an effort that the
-/// model does not take to its default.
+/// model does not take to its default. Returns what answered before and what
+/// answers now.
 pub(crate) async fn select(
     state: &AppState,
     session_id: Uuid,
     model: &str,
     caller: ConfigChangeCaller<'_>,
-) -> Result<String, GatewayError> {
+) -> Result<(Answering, Answering), GatewayError> {
     let _settings = state.config_updates.lock().await;
     let (_, config) = next_admission(state, session_id).await?;
     let key = turn::resolve_requested_turn_model(&config, model)?;
-    change(state, session_id, &config, &key, caller).await?;
-    Ok(key)
+    let (before, session) = change(state, session_id, &config, caller, |now| {
+        Some(now.choosing(&key, &config))
+    })
+    .await?;
+    Ok((before, Answering::of(&session, &config)))
+}
+
+/// Put `before` back where the conversation still has what `after` made of
+/// it. An effort chosen since stays, where the model takes it. Returns what
+/// answers now, or `None` where another model chosen since stays too.
+pub(crate) async fn put_back(
+    state: &AppState,
+    session_id: Uuid,
+    before: &Answering,
+    after: &Answering,
+    caller: ConfigChangeCaller<'_>,
+) -> Result<Option<Answering>, GatewayError> {
+    let _settings = state.config_updates.lock().await;
+    let (_, config) = next_admission(state, session_id).await?;
+    let model = if before.follows_default {
+        config.models.default.clone()
+    } else {
+        turn::resolve_requested_turn_model(&config, &before.model)?
+    };
+    let mut stood = false;
+    let (_, session) = change(state, session_id, &config, caller, |now| {
+        stood = now.model == after.model;
+        // The model that answered before had this effort already, whether or
+        // not the catalogue says that it takes it.
+        let effort = if now.effort != after.effort {
+            conversation_effort::fitted_to_model(now.effort, &config, &model)
+        } else if model == before.model {
+            before.effort
+        } else {
+            conversation_effort::fitted_to_model(before.effort, &config, &model)
+        };
+        stood.then_some(Answering {
+            model,
+            effort,
+            follows_default: before.follows_default,
+        })
+    })
+    .await?;
+    Ok(stood.then(|| Answering::of(&session, &config)))
 }
 
 /// Make the model a waiting message was sent for, an offered key, the
@@ -97,33 +175,52 @@ pub(crate) async fn make_own(
     if is_own(&session, key) {
         return Ok(session);
     }
-    change(state, session.id, config, key, caller).await
+    let (_, session) = change(state, session.id, config, caller, |now| {
+        Some(now.choosing(key, config))
+    })
+    .await?;
+    Ok(session)
 }
 
 fn is_own(session: &Session, key: &str) -> bool {
-    session.selected_model_id.as_deref() == Some(key) && session.unmatched_model_choice.is_none()
+    has_chosen(session, Some(key))
+}
+
+/// Whether `key` is the model chosen for the session, or none is.
+fn has_chosen(session: &Session, key: Option<&str>) -> bool {
+    session.selected_model_id.as_deref() == key && session.unmatched_model_choice.is_none()
 }
 
 /// Keep the model, the effort fitted to it and the record of each change in
 /// one write, so that the conversation never holds a new model with an
 /// effort it does not take or a change that nothing records. It is made in
 /// the session's turn among its effort changes, since it may be one.
+///
+/// `next` says, of what answers then, what is to answer; none leaves
+/// everything as it is. Returns what
+/// answered before, and the session as it now stands.
 async fn change(
     state: &AppState,
     session_id: Uuid,
     config: &swage_config::ResolvedConfig,
-    key: &str,
     caller: ConfigChangeCaller<'_>,
-) -> Result<Session, GatewayError> {
+    next: impl FnOnce(Answering) -> Option<Answering>,
+) -> Result<(Answering, Session), GatewayError> {
     let _turn = state.effort_changes.take_turn(session_id).await;
     let session = state
         .storage
         .get_session(session_id)
         .await?
         .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+    let before = Answering::of(&session, config);
+    let Some(next) = next(before.clone()) else {
+        return Ok((before, session));
+    };
+    let key = next.model.as_str();
+    let chosen = (!next.follows_default).then_some(key);
     let mut metadata = Vec::new();
     let mut records = Vec::new();
-    if !is_own(&session, key) {
+    if !has_chosen(&session, chosen) {
         let prior = &session.selected_model_id;
         let (source, actor_session) = caller.audit_fields();
         records.push(config_change_event(ConfigChange {
@@ -133,30 +230,35 @@ async fn change(
             source,
             session_id: actor_session.or(Some(session_id)),
             summary: &format!(
-                "conversation model changed from {} to {key}",
-                prior.as_deref().unwrap_or("its default")
+                "conversation model changed from {} to {}",
+                prior.as_deref().unwrap_or("its default"),
+                chosen.unwrap_or("its default")
             ),
             prior_state: Some(serde_json::json!({ "model": prior })),
-            new_state: Some(serde_json::json!({ "model": key })),
+            new_state: Some(serde_json::json!({ "model": chosen })),
         }));
     }
-    let prior = conversation_effort::chosen_effort(&session);
-    let fitted = conversation_effort::fitted_to_model(prior, config, key);
-    if fitted != prior {
-        metadata.push((conversation_effort::EFFORT_METADATA_KEY, None));
+    if next.effort != before.effort {
+        metadata.push((
+            conversation_effort::EFFORT_METADATA_KEY,
+            next.effort.map(|effort| serde_json::json!(effort)),
+        ));
         records.push(conversation_effort::change_event(
-            session_id, prior, fitted, caller,
+            session_id,
+            before.effort,
+            next.effort,
+            caller,
         ));
     }
     if records.is_empty() {
-        return Ok(session);
+        return Ok((before, session));
     }
     let session = state
         .storage
-        .change_session_model(session_id, key.to_owned(), metadata, records)
+        .change_session_model(session_id, chosen.map(str::to_owned), metadata, records)
         .await?;
     crate::service::announce_session_updated(&state.broadcast, session_id);
-    Ok(session)
+    Ok((before, session))
 }
 
 #[cfg(test)]
@@ -196,7 +298,6 @@ mod tests {
             tool: "conversation",
             session_id: agent_session,
             agent_id: "gateway".into(),
-            policy: None,
             turn_id: None,
         }
         .into();
@@ -289,10 +390,10 @@ mod tests {
     async fn a_model_is_chosen_by_its_alias_as_by_its_key() {
         let (state, session_id) = offered_two().await;
         for (named, key) in [("best", "careful"), ("quick", "quick")] {
-            let chosen = select(&state, session_id, named, ConfigChangeCaller::OPERATOR_HTTP)
+            let (_, chosen) = select(&state, session_id, named, ConfigChangeCaller::OPERATOR_HTTP)
                 .await
                 .unwrap_or_else(|error| panic!("{named}: {error}"));
-            assert_eq!(chosen, key);
+            assert_eq!(chosen.model, key);
             assert_eq!(
                 stored(&state, session_id)
                     .await
@@ -375,7 +476,7 @@ mod tests {
         let refused = storage
             .change_session_model(
                 session.id,
-                "careful".into(),
+                Some("careful".into()),
                 vec![("effort", None)],
                 vec![record],
             )

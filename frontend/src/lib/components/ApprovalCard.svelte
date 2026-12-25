@@ -1,13 +1,17 @@
 <!--
-  A question waiting on the person: what the agent wants to do, the call it
-  would make, and the answers on offer. It lies over the foot of the
+  A question waiting on the person: what would change, in the words the
+  gateway put it with, and the answers on offer. The call as the agent made it
+  is one step away. It lies over the foot of the
   conversation, above the composer, so it arrives and leaves without moving
   what is being read; the composer and its Stop stay usable beneath it.
 
   The question arrives with the answers it offers (`approval.offered`), and
-  the card shows exactly those: one allowing answer per offered scope, and
-  the refusal. Which scopes a kind of question offers is decided where the
-  question is defined (`swage-protocol`, client/question.rs), never here.
+  the card shows exactly those (QuestionAnswers). Which scopes a kind of
+  question offers is decided where the question is defined (`swage-protocol`,
+  client/question.rs), never here.
+
+  Where the question was refused, or ran out, the same card lets the person
+  allow it after all (`refused`), and has no refusal to give again.
 
   A question a session owns rather than a turn (confirming a switch of the
   session's permissions) is shown and answered by the same card.
@@ -16,21 +20,24 @@
   import { approvePendingAction, rejectPendingAction } from "../api/operator";
   import type { AnswerScope } from "../protocol/AnswerScope";
   import type { PendingApproval } from "../stores/streaming";
-  import { allowLabel } from "../question-words";
+  import QuestionAnswers from "./QuestionAnswers.svelte";
   import QuestionArguments from "./QuestionArguments.svelte";
 
   interface Props {
-    approval: Pick<PendingApproval, "subject" | "offered" | "prompt" | "tool_name" | "tool_arguments">
-      & Partial<PendingApproval>;
+    approval: Pick<PendingApproval, "subject" | "offered" | "prompt"> & Partial<PendingApproval>;
+    /** The question was refused, or ended with no answer. */
+    refused?: boolean;
+    /** Told once an answer was taken. */
+    onAnswered?: () => void;
   }
 
-  let { approval }: Props = $props();
+  let { approval, refused = false, onAnswered }: Props = $props();
 
-  let busy = $state<AnswerScope | "deny" | null>(null);
+  let busy = $state<"allow" | "deny" | null>(null);
   let error = $state<string | null>(null);
 
   async function allow(scope: AnswerScope): Promise<void> {
-    await decide(scope, () => approvePendingAction(approval.approval_id!, "approval card", scope));
+    await decide("allow", () => approvePendingAction(approval.approval_id!, "approval card", scope));
   }
 
   async function deny(): Promise<void> {
@@ -38,13 +45,14 @@
   }
 
   async function decide(
-    action: AnswerScope | "deny",
+    action: "allow" | "deny",
     send: () => Promise<void>,
   ): Promise<void> {
     busy = action;
     error = null;
     try {
       await send();
+      onAnswered?.();
     } catch (err) {
       error = err instanceof Error ? err.message : "Your answer did not reach the gateway. Try again.";
     } finally {
@@ -52,57 +60,48 @@
     }
   }
 
-  const SUBJECT_WORDS: Record<PendingApproval["subject"]["kind"], string> = {
-    tool_call: "Tool call",
-    skill: "Skill",
-    location: "Folder access",
-    site: "Website",
-    secret: "Secret",
-    unsandboxed: "Outside the sandbox",
-    unrestricted: "Permissions",
-  };
-  const subjectLabel = $derived(approval.tool_name ?? SUBJECT_WORDS[approval.subject.kind]);
+  const goesBackAt = $derived(
+    approval.subject.kind === "keep_change" && approval.timeout_at
+      ? new Date(approval.timeout_at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
+      : null,
+  );
+  // The first line is the question; what follows it is what it is about.
+  const lines = $derived(approval.prompt.split("\n"));
+  const detail = $derived(lines.slice(1).join("\n").trim());
+  const hasCall = $derived(approval.tool_arguments != null || approval.tool_name != null);
 </script>
 
-<div class="approval-card float" role="dialog" aria-label="Approval required">
+<div class="approval-card float" role="dialog" aria-label={refused ? "Allow after all" : "Your answer is needed"}>
   <div class="tape" aria-hidden="true"></div>
   <div class="body">
     <header class="head">
-      <span class="eyebrow head-label">Waiting for your answer</span>
-      <span class="tag head-badge">{subjectLabel}</span>
+      <span class="eyebrow head-label">{refused ? "You did not allow this" : "Waiting for your answer"}</span>
+      {#if goesBackAt}<span class="tag">Goes back at {goesBackAt}</span>{/if}
     </header>
-    <p class="body-text">{approval.prompt}</p>
+    <p class="body-text">{lines[0]}</p>
+    {#if detail}<p class="detail">{detail}</p>{/if}
     {#if approval.subject.kind === "skill"}
-      <p class="skill-version">{approval.subject.directory} · Version {approval.subject.digest.slice(0, 12)}</p>
+      <p class="skill-directory">{approval.subject.directory}</p>
     {/if}
-    <div class="arguments"><QuestionArguments args={approval.tool_arguments} /></div>
+    {#if hasCall}
+      <details class="call">
+        <summary>The call{approval.tool_name ? `: ${approval.tool_name}` : ""}</summary>
+        <QuestionArguments args={approval.tool_arguments} />
+      </details>
+    {/if}
 
     {#if error}
       <p class="approval-error" role="alert">{error}</p>
     {/if}
 
     <div class="actions">
-      {#each approval.offered as scope, index (scope)}
-        <button
-          type="button"
-          class="btn"
-          class:primary={index === 0}
-          class:reactive={index === 0}
-          onclick={() => allow(scope)}
-          disabled={busy !== null}
-        >
-          {busy === scope ? "Allowing…" : allowLabel(approval.subject, scope)}
-        </button>
-      {/each}
-
-      <button
-        type="button"
-        class="btn danger deny"
-        onclick={deny}
-        disabled={busy !== null}
-      >
-        {busy === "deny" ? "Denying…" : "Deny"}
-      </button>
+      <QuestionAnswers
+        subject={approval.subject}
+        offered={approval.offered}
+        {busy}
+        onAllow={allow}
+        onDeny={refused ? undefined : deny}
+      />
     </div>
   </div>
 </div>
@@ -152,17 +151,29 @@
     overflow-wrap: anywhere;
   }
 
-  .skill-version {
+  .skill-directory {
     overflow-wrap: anywhere;
     font-size: var(--font-body-sm);
   }
 
-  .arguments {
-    margin-top: var(--space-2);
+  .detail {
+    max-height: 12rem;
+    margin-top: var(--space-1);
+    overflow-y: auto;
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
-  .arguments:empty {
-    display: none;
+  .call {
+    margin-top: var(--space-2);
+    font-size: var(--font-body-sm);
+  }
+
+  .call summary {
+    color: var(--ink-mute);
+    cursor: pointer;
   }
 
   .approval-error {
@@ -172,14 +183,6 @@
   }
 
   .actions {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--space-2) 0.7rem;
     margin-top: var(--space-3);
-  }
-
-  .deny {
-    margin-left: auto;
   }
 </style>

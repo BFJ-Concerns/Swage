@@ -10,7 +10,7 @@ use swage_storage::{ApprovalState, SessionListing, SessionOrigin, TurnState};
 use crate::{
     channel_gateway::{ChannelStatusListResponse, list_channel_statuses},
     device::list_devices,
-    handlers::approvals::{ApprovalListResponse, ApprovalSummary},
+    handlers::approvals::ApprovalListResponse,
     presence::snapshot_presence,
     schedule::list_schedules,
     state::AppState,
@@ -323,17 +323,7 @@ async fn list_pending_approvals(state: &AppState) -> Result<ApprovalListResponse
     let summaries = approvals
         .into_iter()
         .filter(|approval| approval.state == ApprovalState::Pending)
-        .map(|approval| ApprovalSummary {
-            id: approval.id,
-            owner: approval.owner,
-            agent_id: approval.agent_id,
-            subject: approval.subject,
-            offered: approval.offered,
-            tool_name: approval.tool_name,
-            tool_arguments: approval.tool_arguments,
-            prompt: approval.prompt,
-            timeout_at: approval.timeout_at.map(|at| at.to_rfc3339()),
-        })
+        .map(crate::handlers::approvals::summary)
         .collect();
     Ok(ApprovalListResponse {
         approvals: summaries,

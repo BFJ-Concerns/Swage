@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use swage_config::ResolvedConfig;
 use swage_core::{SandboxError, ToolError};
-use swage_protocol::client::question::QuestionSubject;
+use swage_protocol::client::question::{LocationAccess, QuestionSubject};
 use swage_sandbox::Sandbox;
 use swage_storage::{SecretRecord, store::Storage};
 use swage_tool::context::{SerializableToolContext, ToolContext, serialise_tool_context};
@@ -423,6 +423,9 @@ impl ToolExecutionStrategy for SandboxedExecutor {
 /// `SandboxedExecutor`) or direct execution.
 pub struct GatewayExecutionStrategy {
     skill_files: crate::skill::TurnSkillFiles,
+    /// What the turn may use: asked before a call that names something it
+    /// needs, and after a command that was stopped at something.
+    access: Option<Arc<crate::turn::TurnAccess>>,
     /// Optional inner strategy — e.g. `SandboxedExecutor` when sandbox is enabled.
     inner: Option<Arc<dyn ToolExecutionStrategy>>,
     python_execution: Option<PythonExecution>,
@@ -461,6 +464,11 @@ impl GatewayExecutionStrategy {
         self
     }
 
+    pub(crate) fn with_access(mut self, access: Arc<crate::turn::TurnAccess>) -> Self {
+        self.access = Some(access);
+        self
+    }
+
     pub fn new(
         inner: Option<Arc<dyn ToolExecutionStrategy>>,
         ws_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -471,6 +479,7 @@ impl GatewayExecutionStrategy {
     ) -> Self {
         Self {
             skill_files: Default::default(),
+            access: None,
             inner,
             python_execution: None,
             ws_tx,
@@ -604,18 +613,8 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Option<String> {
-        if let Some(QuestionSubject::Skill { name, .. }) =
-            ctx.call_admission().and_then(|a| a.review())
-        {
-            return Some(format!(
-                "Allow once covers this call. Trusting {name} also allows its bundled scripts to run in the sandbox. Changing any file requires fresh approval."
-            ));
-        }
         if let Ok(Some(secret)) = self.secret_use(tool, params, ctx).await {
-            return Some(format!(
-                "This enters the secret “{}” in the page at {}. The site {} then has its value.",
-                secret.record.name, secret.destination.address, secret.destination.site
-            ));
+            return Some(secret.note());
         }
         // A context the gateway already built — a nested call's — carries
         // what the note reads as it is.
@@ -634,9 +633,81 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         tool.approval_note(params, &gateway_ctx).await
     }
 
-    /// Run the call, then save among its tool output a copy of each image
-    /// its result returns, read with the call's own file access, so the
-    /// result names each image by its copy (`swage_tool::result_images`).
+    async fn use_answer(
+        &self,
+        subject: &QuestionSubject,
+        call: Option<(String, Value)>,
+        ctx: &dyn ToolContext,
+    ) -> Option<uuid::Uuid> {
+        let (Some(state), Ok(session_id)) = (&self.app_state, ctx.session_id().parse()) else {
+            return None;
+        };
+        crate::question::waiting::use_answer(state, session_id, ctx.turn_id(), subject, call)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%session_id, %error, "cannot read the answers given earlier; the person is asked");
+                None
+            })
+    }
+
+    async fn give_back_answers(&self, answers: Vec<uuid::Uuid>, ctx: &dyn ToolContext) {
+        if let Err(error) = self.storage.give_back_answers(answers).await {
+            tracing::warn!(session_id = %ctx.session_id(), %error, "an answer taken for a call that did not run could not be given back; the person is asked again");
+        }
+    }
+
+    async fn question_waits(
+        &self,
+        subject: &QuestionSubject,
+        call: Option<&(String, Value)>,
+        ctx: &dyn ToolContext,
+    ) -> bool {
+        let (Some(state), Ok(session_id)) = (&self.app_state, ctx.session_id().parse()) else {
+            return false;
+        };
+        crate::question::waiting::is_open(state, session_id, subject, call)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%session_id, %error, "cannot read the questions the person has; they are asked again");
+                false
+            })
+    }
+
+    async fn question_in_words(
+        &self,
+        subject: &QuestionSubject,
+        call: Option<&(String, Value)>,
+        asked: String,
+        ctx: &dyn ToolContext,
+    ) -> String {
+        let (Some(state), Ok(session_id)) = (&self.app_state, ctx.session_id().parse()) else {
+            return asked;
+        };
+        crate::question::wording::in_words(state, session_id, ctx.agent_id(), subject, call, asked)
+            .await
+    }
+
+    async fn leave_question(
+        &self,
+        question: swage_tool::question::ToolQuestion,
+        ctx: &dyn ToolContext,
+    ) -> swage_tool::question::QuestionError {
+        let unavailable = swage_tool::question::QuestionError::Unavailable;
+        let (Some(state), Ok(session_id)) = (&self.app_state, ctx.session_id().parse()) else {
+            return unavailable;
+        };
+        crate::question::waiting::leave(state, session_id, ctx.agent_id(), ctx.turn_id(), question)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%session_id, %error, "cannot leave a question with the person");
+                unavailable
+            })
+    }
+
+    /// Have what the call names that it needs, run it, then save among its
+    /// tool output a copy of each image its result returns, read with the
+    /// call's own file access, so the result names each image by its copy
+    /// (`swage_tool::result_images`).
     async fn execute(
         &self,
         tool: &dyn Tool,
@@ -644,16 +715,42 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError> {
+        let mut params = params.clone();
+        let arguments = params.clone();
+        let needs = swage_tool::run_access::take_needs(tool, &mut params)
+            .map_err(ToolError::before_execution)?;
+        if let Some(access) = &self.access {
+            let call = crate::turn::NamingCall {
+                tool,
+                arguments: &arguments,
+                ctx: &self.gateway_context(ctx),
+                here: self.remote_device().is_none(),
+            };
+            access.obtain(&needs, call).await?;
+        } else if !needs.is_empty() {
+            return Err(ToolError::ExecutionFailed {
+                name: tool_name.to_owned(),
+                message: "nothing can be named to a call made outside a turn".into(),
+            }
+            .before_execution());
+        }
+        // What the call was given is among the places its context reaches.
         let mut gateway_ctx = self.file_access_context(ctx).await;
         let started = chrono::Utc::now();
         let mut result = self
-            .run_call(tool, tool_name, params, ctx, &mut gateway_ctx)
+            .run_call(tool, tool_name, &params, ctx, &mut gateway_ctx)
             .await?;
-        if let Some(sandbox) = &self.turn_sandbox
-            && self.remote_device().is_none()
-            && tool.effect(params) == swage_tool::session_policy::CallEffect::Run
+        if self.remote_device().is_none()
+            && tool.effect(&params) == swage_tool::session_policy::CallEffect::Run
         {
-            crate::tool::sandbox_refusal::explain(params, &mut result, sandbox, started).await;
+            if let Some(access) = &self.access
+                && self.call_policy.is_some_and(|policy| policy.sandboxed)
+            {
+                access.explain(tool, &mut result).await;
+            }
+            if let Some(sandbox) = &self.turn_sandbox {
+                crate::tool::sandbox_refusal::explain(&params, &mut result, sandbox, started).await;
+            }
         }
         crate::tool::result_images::save_result_images(
             &mut result,
@@ -692,7 +789,8 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
 
 impl GatewayExecutionStrategy {
     /// The context a call runs with in the gateway, the folders attached to
-    /// its session so far among the places it may read.
+    /// its session so far and those opened to the turn by a yes or by naming
+    /// them among the places it may read.
     async fn file_access_context(&self, ctx: &dyn ToolContext) -> GatewayToolContext {
         let mut gateway_ctx = self.gateway_context(ctx);
         crate::turn::refresh_attachment_roots(
@@ -701,6 +799,17 @@ impl GatewayExecutionStrategy {
             &mut gateway_ctx.base.allowed_paths,
         )
         .await;
+        if let Some(access) = &self.access {
+            // A context's places are open for writing, so a folder opened
+            // for reading alone is not one of them.
+            let opened = access.folders().await.remembered_locations;
+            gateway_ctx.base.allowed_paths.extend(
+                opened
+                    .into_iter()
+                    .filter(|(_, access)| *access == LocationAccess::Write)
+                    .map(|(path, _)| path),
+            );
+        }
         gateway_ctx
     }
 
@@ -744,6 +853,19 @@ impl GatewayExecutionStrategy {
                 message: "the page is no longer on the site this secret was allowed on, so the secret was not used. Look at the page again before retrying".into(),
             }
             .before_execution());
+        }
+        // A review of this call asked just this.
+        let answered = review.is_some();
+        if let (Some(secret), Some(access), false) = (&secret, &self.access, answered) {
+            let call = crate::turn::NamingCall {
+                tool,
+                arguments: params,
+                ctx: &*gateway_ctx,
+                here: self.remote_device().is_none(),
+            };
+            access
+                .obtain_login(&secret.record.name, secret.subject(), &secret.note(), call)
+                .await?;
         }
         if let Some(secret) = secret {
             let value = self
@@ -879,6 +1001,14 @@ impl SecretUse {
             name: self.record.name.clone(),
             site: self.destination.site.clone(),
         }
+    }
+
+    /// What the person reads beneath that question.
+    fn note(&self) -> String {
+        format!(
+            "This enters the secret “{}” in the page at {}. The site {} then has its value.",
+            self.record.name, self.destination.address, self.destination.site
+        )
     }
 }
 

@@ -1604,7 +1604,7 @@ mod tests {
         use swage_protocol::client::permission::PermissionPreset;
         use swage_tool::{
             permission::{PermissionCheckResult, PermissionConfig},
-            session_policy::{SessionPolicy, TurnAttendance},
+            session_policy::SessionPolicy,
         };
 
         let tool = KnowledgeOrientTool;
@@ -1621,14 +1621,7 @@ mod tests {
 
         assert_eq!(
             policy
-                .check_call(
-                    &grants,
-                    &tool,
-                    &json!({}),
-                    TurnAttendance::Attended,
-                    true,
-                    |_| false
-                )
+                .check_call(&grants, &tool, &json!({}), true, |_| false)
                 .unwrap(),
             PermissionCheckResult::Allowed
         );

@@ -381,6 +381,81 @@ async fn a_script_runs_only_where_its_agent_may_run_a_command() {
     }
 }
 
+/// What the person allows a schedule is allowed the script its runs start
+/// with, whichever conversation they work in, and stays allowed when the
+/// script changes. A script nobody has allowed says what to ask for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_for_a_schedule_covers_the_script_it_starts_with() {
+    use swage_protocol::client::question::{QuestionSubject, RememberedAnswer, RememberedFor};
+    use swage_storage::ApprovalStore;
+
+    let fixture = fixture(0, |config| {
+        config.runtime.tools.permissions.require_approval =
+            vec![swage_config::RequireApprovalEntry::Simple("shell".into())];
+    })
+    .await;
+    let topic = fixture.storage.general_scope().await.unwrap().id;
+    let conversation = fixture
+        .storage
+        .create_session(swage_storage::NewSession {
+            agent_id: "gateway".into(),
+            ..swage_storage::fixtures::new_session(topic)
+        })
+        .await
+        .unwrap()
+        .id;
+    for session in [
+        request("", ScriptFollowUp::DeliverOutput).session,
+        SessionPolicy::Continuation {
+            session_id: conversation,
+        },
+    ] {
+        let request = wire::CreateScheduleRequest {
+            session,
+            ..request("echo first", ScriptFollowUp::DeliverOutput)
+        };
+        let schedule_id =
+            crate::schedule::create_schedule(&fixture.state, request, ScheduleCreator::User)
+                .await
+                .unwrap()
+                .id;
+        let refused = fixture.run(schedule_id).await;
+        assert_eq!(refused.state, ScheduleRunState::Failed);
+        let problem = refused.script.unwrap().problem.unwrap();
+        assert!(problem.contains("`tool:shell`"), "{problem}");
+
+        let allowed = RememberedAnswer {
+            subject: QuestionSubject::ToolCall {
+                tool: "shell".into(),
+                action: None,
+            },
+            remembered_for: RememberedFor::Schedule { schedule_id },
+            leaves_out: Vec::new(),
+        };
+        fixture
+            .storage
+            .remember_answer(allowed, None)
+            .await
+            .unwrap();
+        for command in ["echo first", "echo second"] {
+            let script = ScheduleScript {
+                command: command.into(),
+                then: ScriptFollowUp::DeliverOutput,
+                timeout_secs: None,
+            };
+            let change = wire::UpdateScheduleRequest {
+                script: Some(wire::ScheduleScriptUpdate::Set(script)),
+                ..Default::default()
+            };
+            crate::schedule::update_schedule(&fixture.state, schedule_id, change)
+                .await
+                .unwrap();
+            let run = fixture.run(schedule_id).await;
+            assert_ne!(run.state, ScheduleRunState::Failed, "{run:?}");
+        }
+    }
+}
+
 /// A script an agent has a schedule run may do no more than the agent may in
 /// the conversation it did that from, whether the schedule opens a
 /// conversation each time or continues one that may do more. An agent that
@@ -416,7 +491,6 @@ async fn a_script_keeps_to_the_permissions_of_the_conversation_it_came_from() {
             tool: "schedule",
             session_id: held,
             agent_id: "gateway".into(),
-            policy: None,
             turn_id: None,
         }
         .into()

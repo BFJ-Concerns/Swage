@@ -407,7 +407,6 @@ async fn the_question_can_be_answered_as_soon_as_it_is_stored() {
                 scope: question.offered[0],
                 reason: None,
             },
-            &[],
         )
         .await
         .expect("the answer is taken");

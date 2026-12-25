@@ -13,6 +13,7 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 use super::delivery::DeliveryRoutingRequest;
+use super::question::QuestionSubject;
 
 /// When a schedule fires.
 ///
@@ -418,6 +419,11 @@ pub struct Schedule {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub gate_warnings: Vec<GateWarning>,
+    /// What the person has allowed every run of it. A change to its
+    /// instructions takes nothing from this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub allowed: Vec<QuestionSubject>,
     pub script: Option<ScheduleScript>,
     /// The latest run of this schedule's script: when it ran, whether it
     /// failed, and the opening of what it wrote. The run itself keeps the

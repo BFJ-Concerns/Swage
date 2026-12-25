@@ -40,6 +40,7 @@ pub(super) const SURFACE: ResourceRoutes = ResourceRoutes {
         "delete_library_entry",
     ],
     admits: &[],
+    limits: |_, _| false,
 };
 
 #[cfg(test)]

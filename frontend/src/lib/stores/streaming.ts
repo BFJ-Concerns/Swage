@@ -26,8 +26,9 @@ import type { ConversationStore } from "./conversations";
 // without an extra fetch.
 export interface PendingApproval {
   approval_id: string;
-  /** The turn waiting for the answer; null where a control acting on a
-   *  finished reply asked, and no turn waits. */
+  /** The turn waiting for the answer; null where no turn waits: a control
+   *  acting on a finished reply asked, or the question belongs to the
+   *  conversation and starts the work again once it is allowed. */
   turn_id: string | null;
   agent_id: string;
   /** What the person is asked to allow. */
@@ -43,9 +44,17 @@ export interface PendingApproval {
   timeout_policy: string;
 }
 
-/** A question a turn waits on, as against one a reply action asked. */
+/** A question a turn waits on, as against one the conversation keeps or a
+ *  reply action asked. */
 function isTurnQuestion(question: PendingApproval): boolean {
   return question.turn_id !== null;
+}
+
+/** The question the page shows, which is the one an answer typed or spoken in
+ *  the conversation is given to: the gateway takes one a turn waits on before
+ *  any the conversation keeps, and the first asked of either. */
+function nextToAnswer(waiting: PendingApproval[]): PendingApproval | null {
+  return waiting.find(isTurnQuestion) ?? waiting[0] ?? null;
 }
 
 /** A message sent while a turn runs, kept in view until the gateway says it
@@ -494,7 +503,7 @@ export function createStreamingStore(
       turnErrorState: fromStore(turnErrorStore),
       turnStartedAtState: fromStore(turnStartedAtStore),
       providerRetryState: fromStore(providerRetryStore),
-      pendingApprovalState: fromStore(derived(pendingApprovalsStore, (waiting) => waiting[0] ?? null)),
+      pendingApprovalState: fromStore(derived(pendingApprovalsStore, nextToAnswer)),
       turnAwaitingAnswerState: fromStore(derived(pendingApprovalsStore, (waiting) => waiting.some(isTurnQuestion))),
       activeTurnGeneration: 0,
       get runningTurnId() { return turnIdState.current; },
@@ -1175,7 +1184,9 @@ export function createStreamingStore(
             break;
 
           case "approval_required": {
-            if ("session_id" in event) break;
+            // The switch a person asked for at the session's own Permissions
+            // control is confirmed there.
+            if ("session_id" in event && event.subject.kind === "unrestricted") break;
             // Queue the question for the ApprovalCard behind any already
             // waiting, such as another reply action's: each waits for its own
             // answer, so none may be hidden by a later one.
@@ -1191,9 +1202,11 @@ export function createStreamingStore(
               timeout_at: event.timeout_at ?? null,
               timeout_policy: event.timeout_policy,
             };
+            // One sent again stands as it now is: a turn that goes on without
+            // its answer leaves its question with the conversation.
             stream.pendingApprovalsStore.update((waiting) =>
               waiting.some((pending) => pending.approval_id === question.approval_id)
-                ? waiting
+                ? waiting.map((pending) => pending.approval_id === question.approval_id ? question : pending)
                 : [...waiting, question],
             );
             break;
@@ -1209,6 +1222,25 @@ export function createStreamingStore(
               waiting.filter((pending) => pending.approval_id !== event.approval_id),
             );
             break;
+
+          case "message_answered": {
+            // What was sent answered the question that waited, and is no
+            // message of the conversation.
+            takeWaitingSend(stream, event.client_id);
+            const pending = stream.pendingRequest;
+            if (pending && event.client_id != null && event.client_id === pending.message.client_id) {
+              if (ownerId) options?.conversationStore?.discardOptimisticRequest?.(pending.message.client_id, ownerId);
+              stream.pendingRequest = undefined;
+              if (!stream.runningTurnId) {
+                setStreamActive(ownerId, stream, false);
+                stream.turnStartedAtStore.set(null);
+              }
+            }
+            stream.pendingApprovalsStore.update((waiting) =>
+              waiting.filter((question) => question.approval_id !== event.approval_id),
+            );
+            break;
+          }
 
           case "message_queued":
             // The message found a turn running and waits for the next one; the

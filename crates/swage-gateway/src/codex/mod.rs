@@ -1467,7 +1467,6 @@ mod tests {
                                     scope,
                                     reason: None,
                                 },
-                                &[],
                             )
                             .await
                             .unwrap_or_else(|_| panic!("the answer is taken"));
@@ -3115,8 +3114,8 @@ mod tests {
                 Attended,
                 COMMANDS_ASKED_ABOUT,
             ),
-            // Nobody to ask: what would be asked about runs confined.
-            (&["*"], &every, Workspace, Unattended, COMMANDS),
+            // Asked about with nobody there too: the question is left.
+            (&["*"], &every, Workspace, Unattended, COMMANDS_ASKED_ABOUT),
             (&["*"], &every, Unrestricted, Attended, COMMANDS),
             (&["*"], &every, ReadOnly, Attended, PATCHES_AT_MOST),
             (&["*"], &[], ReadOnly, Unattended, PATCHES_AT_MOST),
@@ -3556,14 +3555,14 @@ mod tests {
         );
     }
 
-    /// Nobody is asked in an unattended turn: Codex works inside its sandbox
-    /// on the session's grants, and is refused leave to work outside it.
+    /// Nobody answers while an unattended turn runs: Codex works inside its sandbox
+    /// on the session's grants, and has no leave to work outside it.
     #[tokio::test]
     async fn an_unattended_turn_refuses_codex_leave_to_work_outside_its_sandbox() {
         let ran = Scripted {
             dispatcher: dispatcher_for(
                 own_action_tools(),
-                asked_about(),
+                permissions(&["*"], &[]),
                 PermissionPreset::Workspace,
                 TurnAttendance::Unattended,
             ),

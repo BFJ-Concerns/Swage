@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use swage_core::{GatewayError, ToolError};
 use swage_protocol::client::delivery::DeliveryRoutingRequest;
+use swage_protocol::client::resource::{Resource, UnreadableName};
 use swage_protocol::client::schedule as wire;
 use swage_storage::{ScheduleCreator, Storage, TopicStore};
 use swage_tool::context::ToolContext;
@@ -235,7 +236,14 @@ impl Tool for ScheduleTool {
          `gate_model` instead, or after a script that rules out the runs with nothing new.\n\n\
          Creating a schedule writes a durable record attributed to you (the calling agent) and \
          starts the clock immediately; each run is recorded in the schedule's run history. \
-         Removing one is permanent. Cron expressions are evaluated in UTC."
+         Removing one is permanent. Cron expressions are evaluated in UTC.\n\n\
+         Nobody is there to answer while a run works. So before you create a schedule, think \
+         through what its runs will do and name in `runs_need` everything they will use that \
+         waits for the person's yes. Swage then asks the person about all of it once, for every \
+         run from then on. Tell them, as a statement beside Swage's own question, what they are \
+         being asked to allow and what the runs use it for. Something you leave out is asked \
+         about when a run comes to it, and that part of the run is left undone until they \
+         answer."
     }
 
     fn parameters(&self) -> Value {
@@ -337,6 +345,33 @@ impl Tool for ScheduleTool {
                     "description": "For session=continuation: the UUID of the existing session \
                                     every run continues."
                 },
+                "runs_need": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "For create and update: everything the runs will use that may \
+                                    wait for the person's yes, each by its name. \
+                                    `administrator`: administrator rights, as `sudo` \
+                                    gives. `unconfined`: running something outside Swage's \
+                                    limits. `login:<name>`: a stored login, by the name the \
+                                    person gave it. `folder:<absolute path>`: a folder to \
+                                    change files in, or `folder.read:<absolute path>` to read \
+                                    alone; private keys go by the folder they are in. \
+                                    `site:<host>`: a site in the browser. \
+                                    `service:<socket path>`: a service on this machine, \
+                                    Docker's among them. \
+                                    `tool:<name>`: a tool the person is asked about. Name only \
+                                    what the runs will use. Where you cannot tell whether one \
+                                    of those waits, name it: what needs no yes, or already has \
+                                    one, is not asked about.\n\n\
+                                    The result's `asked_for` lists what the person has just \
+                                    been asked for, and is absent where nothing had to be \
+                                    asked. The schedule is already running on its clock then, \
+                                    and goes without those things until they say yes. The \
+                                    schedule's `allowed` is what they have said yes to. It \
+                                    stays when the instructions change, and Swage tells the \
+                                    person so. On update, name here whatever the new \
+                                    instructions need besides."
+                },
                 "gate_model": {
                     "type": "string",
                     "description": "Optional. A cheap model (a catalogue id or alias) that checks \
@@ -379,7 +414,8 @@ impl Tool for ScheduleTool {
                                     before any gate or model. It runs as a shell command of the \
                                     run's own agent, in that agent's working folder and under its \
                                     permissions, with nobody there to approve anything: whatever \
-                                    that agent would have to ask for fails the run.\n\n\
+                                    that agent would have to ask for, and the person has not \
+                                    allowed this schedule, fails the run.\n\n\
                                     Exit status 0 says the check worked, whether or not it found \
                                     anything, and `script_then` says what follows. Any other \
                                     status, running out of time or being refused fails the run: no \
@@ -491,11 +527,14 @@ impl Tool for ScheduleTool {
         let session_id = parse_uuid(SCHEDULE_TOOL, "session", ctx.session_id())?;
         match action {
             "create" => {
-                self.create(state, &params, ctx.agent_id(), session_id)
+                self.create(state, &params, ctx.agent_id(), session_id, ctx.turn_id())
                     .await
             }
             "list" => self.list(state).await,
-            "update" => self.update(state, &params, session_id).await,
+            "update" => {
+                self.update(state, &params, ctx.agent_id(), session_id, ctx.turn_id())
+                    .await
+            }
             "pause" => self.pause(state, &params, session_id).await,
             "resume" => self.resume(state, &params, session_id).await,
             "remove" => self.remove(state, &params, session_id).await,
@@ -526,6 +565,7 @@ impl ScheduleTool {
         params: &Value,
         agent_id: &str,
         session_id: Uuid,
+        turn_id: Option<Uuid>,
     ) -> Result<Value, ToolError> {
         let message = required_str(SCHEDULE_TOOL, params, "message")?.to_owned();
         let spec = build_spec(params)?;
@@ -538,6 +578,7 @@ impl ScheduleTool {
         .await?;
         let gate = build_gate(params)?;
         let routing = build_routing(params)?;
+        let needs = runs_need(params)?;
 
         let request = wire::CreateScheduleRequest {
             message,
@@ -559,7 +600,10 @@ impl ScheduleTool {
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
-        Ok(json!({ "schedule": schedule }))
+        asked_about(
+            state, params, agent_id, session_id, turn_id, schedule, &needs,
+        )
+        .await
     }
 
     async fn list(&self, state: &AppState) -> Result<Value, ToolError> {
@@ -573,7 +617,9 @@ impl ScheduleTool {
         &self,
         state: &AppState,
         params: &Value,
+        agent_id: &str,
         session_id: Uuid,
+        turn_id: Option<Uuid>,
     ) -> Result<Value, ToolError> {
         let schedule_id = parse_uuid(
             SCHEDULE_TOOL,
@@ -593,14 +639,15 @@ impl ScheduleTool {
             .map(str::to_owned);
         let gate = build_gate_update(params)?;
         let routing = build_routing(params)?;
+        let needs = runs_need(params)?;
         let script = build_script_update(state, params, schedule_id).await?;
 
-        let agent_id = params
+        let changed_agent = params
             .get("agent_id")
             .map(|_| required_str(SCHEDULE_TOOL, params, "agent_id").map(str::to_owned))
             .transpose()?;
         let request = wire::UpdateScheduleRequest {
-            agent_id,
+            agent_id: changed_agent,
             message,
             spec,
             routing,
@@ -616,7 +663,10 @@ impl ScheduleTool {
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
-        Ok(json!({ "schedule": schedule }))
+        asked_about(
+            state, params, agent_id, session_id, turn_id, schedule, &needs,
+        )
+        .await
     }
 
     async fn remove(
@@ -756,6 +806,63 @@ fn schedule_id(params: &Value) -> Result<Uuid, ToolError> {
         "schedule_id",
         required_str(SCHEDULE_TOOL, params, "schedule_id")?,
     )
+}
+
+/// What the call says the schedule's runs will use.
+fn runs_need(params: &Value) -> Result<Vec<Resource>, ToolError> {
+    let Some(names) = params.get("runs_need") else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_value::<Vec<String>>(names.clone())
+        .map_err(|_| invalid(SCHEDULE_TOOL, "'runs_need' is a list of names"))?
+        .iter()
+        .map(|name| {
+            name.parse()
+                .map_err(|error: UnreadableName| invalid(SCHEDULE_TOOL, error.to_string()))
+        })
+        .collect()
+}
+
+/// The result of a call that made or changed `schedule`, once the person has
+/// been asked for what of `needs` waits for their yes.
+async fn asked_about(
+    state: &AppState,
+    params: &Value,
+    agent_id: &str,
+    session_id: Uuid,
+    turn_id: Option<Uuid>,
+    schedule: wire::Schedule,
+    needs: &[Resource],
+) -> Result<Value, ToolError> {
+    let asked = async {
+        let stored = state
+            .storage
+            .get_schedule(schedule.id)
+            .await?
+            .ok_or_else(|| GatewayError::ValidationError("the schedule is gone".into()))?;
+        crate::question::for_schedule::ask(
+            state,
+            session_id,
+            agent_id,
+            turn_id,
+            &stored,
+            needs,
+            (SCHEDULE_TOOL.to_owned(), params.clone()),
+        )
+        .await
+    }
+    .await
+    .map_err(|error| {
+        map_change_error(
+            SCHEDULE_TOOL,
+            crate::schedule::ScheduleChangeError::Applied(error),
+        )
+    })?;
+    let mut result = json!({ "schedule": schedule });
+    if !asked.is_empty() {
+        result["asked_for"] = asked.iter().map(ToString::to_string).collect();
+    }
+    Ok(result)
 }
 
 /// Assemble a schedule spec from the flat timing parameters, checking that the
@@ -1249,7 +1356,6 @@ mod tests {
             tool: SCHEDULE_TOOL,
             session_id,
             agent_id: "gateway".into(),
-            policy: None,
             turn_id: None,
         }
     }

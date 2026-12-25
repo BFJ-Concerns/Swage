@@ -2060,11 +2060,9 @@ async fn a_delegated_childs_saved_image_reaches_a_later_turn_in_its_conversation
 /// its own definition names that it was not given.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delegated_child_is_told_which_named_tools_it_was_not_given() {
-    let fixture = delegation_bounds_state(
-        vec![delegation_answer()],
-        swage_config::ResolvedConfig::default(),
-    )
-    .await;
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.allow = vec!["delegate".into()];
+    let fixture = delegation_bounds_state(vec![delegation_answer()], config).await;
     fixture
         .storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {

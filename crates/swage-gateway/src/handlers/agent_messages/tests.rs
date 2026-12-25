@@ -239,7 +239,7 @@ async fn external_delegate_setup_refusal_is_recorded_under_its_sender() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn external_delegate_post_executes_granted_approval_gated_tool_without_parking() {
+async fn an_external_delegate_leaves_the_question_for_a_gated_tool_and_goes_on() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use swage_core::{FinishReason, StreamChunk};
@@ -364,11 +364,8 @@ async fn external_delegate_post_executes_granted_approval_gated_tool_without_par
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
-    assert_eq!(executions.load(Ordering::SeqCst), 1);
-    assert!(
-        storage.list_approvals().await.unwrap().is_empty(),
-        "an external unattended delegate must not create approval rows"
-    );
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
+    assert_eq!(storage.list_all_pending().await.unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

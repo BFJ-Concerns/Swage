@@ -1,11 +1,12 @@
 //! Which resource each route belongs to.
 //!
-//! Every manifest route that changes something is in exactly one of five
+//! Every manifest route that changes something is in exactly one of four
 //! places, and the tests here hold the manifest to that: a resource in
 //! [`RESOURCES`], whose tool offers it to an allowed agent;
 //! [`SERVED_BY_A_SIBLING`], where a sibling route in a resource makes the
-//! same change in a shape an agent can call; [`NOT_A_PERSONS_CHANGE`] or
-//! [`THE_PERSONS_ALONE`], each with the reason; or [`WITHOUT_A_RESOURCE`].
+//! same change in a shape an agent can call; [`NOT_A_PERSONS_CHANGE`], with
+//! the reason; or [`WITHOUT_A_RESOURCE`]. None is kept from agents: what an
+//! agent may not decide for itself waits for the person's yes.
 //! A route added to the manifest therefore cannot be left out unnoticed.
 
 use super::ResourceRoutes;
@@ -42,17 +43,6 @@ const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[(
     "pair_client",
     "A client on another machine redeems a pairing code for its own token. \
      The code is the person's to issue, with `issue_pairing_code`.",
-)];
-
-/// Changes the person makes that no agent makes for them, whatever it is
-/// granted, each with why. None is owed a resource, and none may be reached
-/// through a tool written by hand either.
-#[cfg(test)]
-const THE_PERSONS_ALONE: &[(&str, &str)] = &[(
-    "switch_permission_preset",
-    "The preset is what holds a conversation's agent to what the person allowed. \
-     One an agent could lift, from its own conversation or from another's, \
-     would check nothing.",
 )];
 
 /// Changing routes no resource here calls. A person can make each of these
@@ -116,12 +106,6 @@ mod tests {
                 .or_default()
                 .push("NOT_A_PERSONS_CHANGE");
         }
-        for (operation, _) in THE_PERSONS_ALONE {
-            placed
-                .entry(operation)
-                .or_default()
-                .push("THE_PERSONS_ALONE");
-        }
         for operation in WITHOUT_A_RESOURCE {
             placed
                 .entry(operation)
@@ -166,42 +150,21 @@ mod tests {
             assert!(
                 placed.contains_key(route.operation_id),
                 "{} changes something and is in no resource: add it to the resource whose \
-                 screen calls it, say in NOT_A_PERSONS_CHANGE why no person makes this change, or in \
-                 THE_PERSONS_ALONE why no agent makes it for them",
+                 screen calls it, or say in NOT_A_PERSONS_CHANGE why no person makes this change",
                 route.operation_id
             );
         }
     }
 
     /// What [`crate::stand_in`] asks of a resource before any handler
-    /// runs: no wildcard and no shipped bundle grants it, and a session
-    /// that reviews calls asks before every change it makes.
+    /// runs: every change it makes waits for the person's yes.
     #[test]
-    fn a_resource_that_stands_in_for_the_person_is_granted_by_name_and_asked_about_each_change() {
+    fn a_resource_that_stands_in_for_the_person_is_asked_about_each_change() {
         let manifest = routes();
-        let bundles = swage_config::ResolvedConfig::default()
-            .runtime
-            .tools
-            .permissions
-            .bundles;
-        assert!(
-            bundles.contains_key("configuration"),
-            "the shipped bundles were not read"
-        );
         for resource in RESOURCES {
             let kind = resource.resource.kind();
             if !swage_tool::configuration::STAND_INS.contains(&resource.resource) {
                 continue;
-            }
-            assert!(
-                swage_tool::permission::EXPLICIT_GRANT_TOOLS.contains(&kind),
-                "{kind} would be granted by a wildcard"
-            );
-            for (bundle, tools) in &bundles {
-                assert!(
-                    !tools.iter().any(|tool| tool == kind),
-                    "{kind} is in the shipped bundle {bundle}"
-                );
             }
             let tool = ResourceTool::new(resource, &manifest);
             for route in tool.operations.iter().filter(|route| !reads(route)) {

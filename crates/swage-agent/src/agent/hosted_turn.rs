@@ -335,23 +335,27 @@ impl HostedTurn {
             Some(paused) => paused.subject.clone(),
             None => dispatcher.approval_subject(&tool, &arguments),
         };
-        if progress.approval_scope.passes_review(&subject) {
+        let passes = match &gate {
+            Some(_) => progress.approval_scope.allows(&subject),
+            None => progress.approval_scope.passes_hook_review(&subject),
+        };
+        if passes {
             return Ok(ActionReview::Allowed("already allowed".into()));
         }
         let ctx = self.tool_context();
-        let (mut prompt, tool_note) = match hook_prompt {
-            Some(prompt) => (
-                prompt,
-                dispatcher.approval_note(&tool, &arguments, &ctx).await,
-            ),
-            None => (
+        let mut prompt = match hook_prompt {
+            Some(words) => {
+                dispatcher
+                    .hook_prompt(&tool, &words, &arguments, &ctx)
+                    .await
+            }
+            None => {
                 dispatcher
                     .approval_prompt(&tool, None, &arguments, &ctx)
-                    .await,
-                None,
-            ),
+                    .await
+            }
         };
-        for note in tool_note.into_iter().chain(note) {
+        if let Some(note) = note {
             prompt.push_str("\n\n");
             prompt.push_str(&note);
         }
@@ -390,6 +394,9 @@ impl HostedTurn {
             ApprovalGateOutcome::Expired { .. } => {
                 Ok(ActionReview::declined("nobody answered in time"))
             }
+            ApprovalGateOutcome::Waiting { .. } => Ok(ActionReview::declined(
+                "the person has been asked and has not answered yet",
+            )),
             ApprovalGateOutcome::TimedOut => Err(AgentError::ApprovalTimedOut),
             ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
         }

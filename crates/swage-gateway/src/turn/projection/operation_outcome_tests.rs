@@ -501,10 +501,7 @@ async fn settlement_post_read_rejection_agrees_in_record_event_and_model_result(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn settlement_unattended_approval_bypass_keeps_shell_outcomes() {
-    let mut config = swage_config::ResolvedConfig::default();
-    config.runtime.tools.permissions.require_approval =
-        vec![swage_config::RequireApprovalEntry::Simple("shell".into())];
+async fn settlement_of_an_unattended_turn_keeps_shell_outcomes() {
     let (storage, turn, events, requests) = operation_outcome_turn_with_config(
         vec![
             (
@@ -523,7 +520,7 @@ async fn settlement_unattended_approval_bypass_keeps_shell_outcomes() {
                 serde_json::json!({"command":"printf after"}),
             ),
         ],
-        config,
+        swage_config::ResolvedConfig::default(),
         TurnAttendance::Unattended,
     )
     .await;
@@ -556,7 +553,7 @@ async fn settlement_unattended_approval_bypass_keeps_shell_outcomes() {
         assert_eq!(
             (call.execution, call.status.as_deref()),
             (Some(expected), Some(status)),
-            "approval bypass must preserve the operation's outcome: {call:?}"
+            "the operation's outcome is kept: {call:?}"
         );
         assert!(events.iter().any(|event| matches!(event,
             ServerEvent::ToolEnd { call_id, status: actual_status, execution: Some(execution), .. }
@@ -570,12 +567,6 @@ async fn settlement_unattended_approval_bypass_keeps_shell_outcomes() {
             "the next provider request must preserve failure: {replay:?}"
         );
     }
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, ServerEvent::ApprovalRequired { .. })),
-        "unattended execution must not ask for approval"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

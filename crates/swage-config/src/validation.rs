@@ -213,6 +213,7 @@ const KNOWN_TOP_LEVEL_SCALARS: &[(&str, &str)] = &[
     ("dangerously_skip_permissions", "boolean"),
     ("default_agent", "string"),
     ("permission_preset", "string"),
+    ("waits_for_yes", "array"),
 ];
 
 /// Valid field names for each known section.
@@ -1136,6 +1137,36 @@ fn validate_toml_at_level(
                             .to_string(),
                     },
                 ));
+            }
+            // Nor does an agent choose what it has to ask about.
+            if section_name == "waits_for_yes" {
+                if *level == HierarchyLevel::Agent {
+                    problems.push(make_problem(
+                        file_path,
+                        Some(section_name.clone()),
+                        ConfigProblemKind::SemanticError {
+                            message: "waits_for_yes is set in the install's or a topic's \
+                                      config.toml"
+                                .to_string(),
+                        },
+                    ));
+                }
+                for (index, entry) in section_value.as_array().into_iter().flatten().enumerate() {
+                    let message = match entry.as_str() {
+                        Some(name) => name
+                            .parse::<swage_protocol::client::resource::WaitsForYes>()
+                            .err()
+                            .map(|error| error.to_string()),
+                        None => Some("an entry is the name of a thing, in quotes".to_string()),
+                    };
+                    if let Some(message) = message {
+                        problems.push(make_problem(
+                            file_path,
+                            Some(format!("{section_name}[{index}]")),
+                            ConfigProblemKind::SemanticError { message },
+                        ));
+                    }
+                }
             }
             continue;
         }

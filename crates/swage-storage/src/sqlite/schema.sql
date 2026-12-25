@@ -586,7 +586,8 @@ CREATE TABLE approval_requests (
     agent_id        TEXT NOT NULL,
     -- What the person is asked to allow, and the scopes an allowing answer
     -- may be given: a QuestionSubject and a list of AnswerScope, as JSON
-    -- (swage-protocol, client/question.rs).
+    -- (swage-protocol, client/question.rs). A question withdrawn because it
+    -- asks for nothing any more offers none, so it cannot be allowed later.
     subject         TEXT NOT NULL,
     offered         TEXT NOT NULL,
     tool_name       TEXT,
@@ -600,6 +601,25 @@ CREATE TABLE approval_requests (
     decision_reason TEXT,
     created_at      TEXT NOT NULL,
     decided_at      TEXT,
+    -- Where the question was asked, a QuestionPlace as JSON, kept where the
+    -- session alone does not say it: work a session does for a schedule or a
+    -- task, or that another session did for it.
+    place           TEXT CHECK (place IS NULL OR json_valid(place)),
+    -- When the work took up a yes that nothing was waiting on when it was
+    -- given: a question that belongs to its session is answered for one
+    -- time, and the work it was asked for uses that once.
+    used_at         TEXT,
+    -- How far the yes to a question that belongs to its session reaches, an
+    -- AnswerScope as the wire names it.
+    allowed_for     TEXT,
+    -- Set in the write that settles such a question: its work is still to be
+    -- told and taken up, or the change it asked about to be put back.
+    -- Cleared once that is done, so a gateway that starts does what the one
+    -- before it had not.
+    follow_up_due   INTEGER NOT NULL DEFAULT 0 CHECK (follow_up_due IN (0, 1)),
+    CHECK (allowed_for IS NULL OR state = 'approved'),
+    CHECK (follow_up_due = 0 OR (state <> 'pending' AND owner_session_id IS NOT NULL)),
+    CHECK (used_at IS NULL OR (state = 'approved' AND owner_session_id IS NOT NULL)),
     CHECK ((turn_id IS NOT NULL) + (reply_message_id IS NOT NULL) + (owner_session_id IS NOT NULL) = 1),
     CHECK ((reply_message_id IS NOT NULL) = (json_extract(owner, '$.reply_action.invocation_id') IS NOT NULL))
 );
@@ -653,10 +673,13 @@ CREATE INDEX idx_turns_parent_turn_id
 -- Every allowing answer the person asked to be remembered, of every kind of
 -- question: the one place a remembered answer is kept. `subject` is the
 -- QuestionSubject it allows, as JSON. The sessions it applies to are one
--- session (`session_id` set), the sessions of one topic (`topic_id` set), or
--- every session (neither set); the row goes with its session or its topic.
--- A skill's answer covers its bundle while the bundle's SHA-384, in 96 hex
--- digits, is the subject's `digest`.
+-- session (`session_id` set), the sessions of one topic (`topic_id` set), the
+-- runs of one schedule, the work done under one task definition, the sessions
+-- of one agent, or every session (none of them set); the row goes with its
+-- session, topic or schedule.
+-- A skill's answer covers the skill in its directory, whatever its files
+-- have become; the subject's `digest`, a SHA-384 in 96 hex digits, is the
+-- version the person was asked about.
 -- `leaves_out` is the work among those sessions the answer does not apply
 -- to: a JSON array of session ids, the lineage of the agent that gave the
 -- answer in the person's place, that agent's own session first. It is `[]`
@@ -669,21 +692,29 @@ CREATE TABLE remembered_answers (
     subject      TEXT NOT NULL,
     session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE,
     topic_id     TEXT REFERENCES topics(id) ON DELETE CASCADE,
+    schedule_id  TEXT REFERENCES schedules(id) ON DELETE CASCADE,
+    task_id      TEXT,
+    agent_id     TEXT,
     leaves_out   TEXT NOT NULL DEFAULT '[]',
     approval_id  TEXT REFERENCES approval_requests(id) ON DELETE SET NULL,
     created_at   TEXT NOT NULL,
-    CHECK (session_id IS NULL OR topic_id IS NULL),
+    CHECK ((session_id IS NOT NULL) + (topic_id IS NOT NULL) + (schedule_id IS NOT NULL)
+           + (task_id IS NOT NULL) + (agent_id IS NOT NULL) <= 1),
     CHECK (json_type(leaves_out) IS 'array'),
     CHECK (json_extract(subject, '$.kind') IS NOT 'skill'
            OR length(json_extract(subject, '$.digest')) = 96)
 );
 
 CREATE UNIQUE INDEX idx_remembered_answers_identity
-        ON remembered_answers(subject, COALESCE(session_id, ''), COALESCE(topic_id, ''), leaves_out);
+        ON remembered_answers(subject, COALESCE(session_id, ''), COALESCE(topic_id, ''),
+                              COALESCE(schedule_id, ''), COALESCE(task_id, ''),
+                              COALESCE(agent_id, ''), leaves_out);
 
 CREATE INDEX idx_remembered_answers_session_id ON remembered_answers(session_id);
 
 CREATE INDEX idx_remembered_answers_topic_id ON remembered_answers(topic_id);
+
+CREATE INDEX idx_remembered_answers_schedule_id ON remembered_answers(schedule_id);
 
 CREATE TABLE thread_branches (
     child_thread_id          TEXT NOT NULL PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
@@ -846,6 +877,9 @@ CREATE TRIGGER trg_remembered_answer_audit
             'answer remembered for ' || CASE
                 WHEN NEW.session_id IS NOT NULL THEN 'this session'
                 WHEN NEW.topic_id IS NOT NULL THEN 'this topic'
+                WHEN NEW.schedule_id IS NOT NULL THEN 'this schedule'
+                WHEN NEW.task_id IS NOT NULL THEN 'this task'
+                WHEN NEW.agent_id IS NOT NULL THEN 'this agent'
                 ELSE 'every session'
             END || CASE
                 WHEN NEW.leaves_out = '[]' THEN ''
@@ -860,6 +894,9 @@ CREATE TRIGGER trg_remembered_answer_audit
                 'remembered_for', json(CASE
                     WHEN NEW.session_id IS NOT NULL THEN json_object('scope', 'session', 'session_id', NEW.session_id)
                     WHEN NEW.topic_id IS NOT NULL THEN json_object('scope', 'topic', 'topic_id', NEW.topic_id)
+                    WHEN NEW.schedule_id IS NOT NULL THEN json_object('scope', 'schedule', 'schedule_id', NEW.schedule_id)
+                    WHEN NEW.task_id IS NOT NULL THEN json_object('scope', 'task', 'task_id', NEW.task_id)
+                    WHEN NEW.agent_id IS NOT NULL THEN json_object('scope', 'agent', 'agent_id', NEW.agent_id)
                     ELSE json_object('scope', 'everywhere')
                 END),
                 'approval_id', NEW.approval_id

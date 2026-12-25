@@ -14,9 +14,6 @@ use swage_storage::{
     },
 };
 
-use swage_protocol::client::question::{LocationAccess, QuestionSubject};
-use swage_tool::session_policy::Reach;
-
 use crate::config_change::{ConfigChange, RouteCaller, config_change_event};
 use crate::state::AppState;
 
@@ -82,8 +79,6 @@ impl WorkspaceAttachmentService {
         req: CreateWorkspaceAttachmentRequest,
     ) -> Result<WorkspaceAttachmentResponse, GatewayError> {
         let canonical_path = self.folder_named(&req.path)?;
-        self.require_accepted(topic_id, None, &canonical_path)
-            .await?;
 
         let label = req
             .label
@@ -139,8 +134,6 @@ impl WorkspaceAttachmentService {
         req: RelinkWorkspaceAttachmentRequest,
     ) -> Result<WorkspaceAttachmentResponse, GatewayError> {
         let path = self.folder_named(&req.path)?;
-        self.require_accepted(topic_id, Some(workspace_id), &path)
-            .await?;
         self.edit_workspace(
             topic_id,
             workspace_id,
@@ -244,48 +237,6 @@ impl WorkspaceAttachmentService {
             .map_err(|error| {
                 GatewayError::RuntimeError(format!("a workspace change did not finish: {error}"))
             })?
-    }
-
-    /// Refuse an agent the place one of the topic's folders now leads to,
-    /// where nobody can be asked about it. The person accepts such a place
-    /// from an agent by approving its call, which a turn nobody attends does
-    /// without, so the place is held as any other reach nobody has answered
-    /// for is ([`swage_tool::session_policy::SessionPolicy::unanswered`]).
-    /// `relinked` is the folder a relink is for: one that leads elsewhere
-    /// waits for the person wherever it is to be pointed.
-    async fn require_accepted(
-        &self,
-        topic_id: Uuid,
-        relinked: Option<Uuid>,
-        path: &str,
-    ) -> Result<(), GatewayError> {
-        let Some(policy) = self.caller.agent().and_then(|agent| agent.policy) else {
-            return Ok(());
-        };
-        let subject = QuestionSubject::Location {
-            path: path.to_owned(),
-            access: LocationAccess::Read,
-        };
-        let verdict = policy.session.unanswered((), subject, policy.attendance);
-        if !matches!(verdict, Reach::Refuse(_)) {
-            return Ok(());
-        }
-        let attachments = self
-            .storage
-            .list_workspace_attachments_by_topic(topic_id)
-            .await?;
-        for attachment in attachments {
-            if let Ok(WorkspacePlace::LeadsTo(place)) = workspace_place(&attachment)
-                && (relinked == Some(attachment.id) || place == Path::new(path))
-            {
-                return Err(GatewayError::ValidationError(format!(
-                    "The path of the folder '{}' now leads to '{}'. The person has not accepted that place, and nobody attends this turn to be asked. They can accept it under Folders in the topic's settings, or approve this call in a conversation they attend.",
-                    attachment.label,
-                    place.display()
-                )));
-            }
-        }
-        Ok(())
     }
 
     /// The folder a request to attach or relink names. A person's may name it

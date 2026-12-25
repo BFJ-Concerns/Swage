@@ -616,6 +616,36 @@ impl ScheduleStore for SqliteStorage {
         .await
     }
 
+    async fn schedule_at_work(&self, session_id: Uuid) -> Result<Option<Uuid>, StorageError> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT MIN(runs.schedule_id) FROM schedule_runs AS runs
+                     JOIN turns ON turns.id = runs.turn_id
+                     JOIN threads ON threads.id = turns.thread_id
+                     WHERE threads.session_id = ?1 AND runs.state = 'running'
+                       AND turns.state IN {}
+                     HAVING COUNT(DISTINCT runs.schedule_id) = 1",
+                    super::turn::LIVE_TURN_STATES
+                ),
+                params![session_id.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|id| {
+                Uuid::parse_str(&id).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .transpose()
+        })
+        .await
+    }
+
     async fn list_schedule_runs(
         &self,
         schedule_id: Uuid,
@@ -1740,5 +1770,59 @@ mod tests {
                 .state,
             ScheduleRunState::Pending
         );
+    }
+
+    /// A schedule is at work in a session only while the turn under way is its
+    /// run's, and no other schedule's as well.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_schedule_at_work_is_the_one_whose_run_has_the_turn_under_way() {
+        let (storage, topic_id, session_id) = make_storage_with_session().await;
+        let thread_id = Uuid::new_v4();
+        let turns = [Uuid::new_v4(), Uuid::new_v4()];
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO threads (id, session_id, agent_id, created_at, updated_at)
+                     VALUES (?1, ?2, 'a', 'now', 'now')",
+                    params![thread_id.to_string(), session_id.to_string()],
+                )?;
+                for (turn, state) in turns.iter().zip(["completed", "processing"]) {
+                    conn.execute(
+                        "INSERT INTO turns (id, thread_id, agent_id, state, created_at)
+                         VALUES (?1, ?2, 'a', ?3, 'now')",
+                        params![turn.to_string(), thread_id.to_string(), state],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let running = async |turn_id| {
+            let schedule = storage
+                .create_schedule(fresh_schedule(topic_id))
+                .await
+                .unwrap();
+            let run = NewScheduleRun::pending(schedule.id, ScheduleRunTrigger::Tick, None);
+            let run = storage.create_schedule_run(run).await.unwrap();
+            let runs = ScheduleRunUpdate {
+                state: Some(ScheduleRunState::Running),
+                session_id: Some(session_id),
+                turn_id: Some(turn_id),
+                ..Default::default()
+            };
+            storage.update_schedule_run(run.id, runs).await.unwrap();
+            schedule.id
+        };
+        // Its turn is over and its output still being sent.
+        running(turns[0]).await;
+        assert_eq!(storage.schedule_at_work(session_id).await.unwrap(), None);
+        let at_work = running(turns[1]).await;
+        assert_eq!(
+            storage.schedule_at_work(session_id).await.unwrap(),
+            Some(at_work)
+        );
+        // One turn that takes two schedules' briefs is neither's.
+        running(turns[1]).await;
+        assert_eq!(storage.schedule_at_work(session_id).await.unwrap(), None);
     }
 }

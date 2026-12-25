@@ -794,6 +794,7 @@ impl NestedToolRuntime {
                         subject,
                         timeout_secs,
                         timeout_policy,
+                        ..
                     } = *call;
                     if !self.answered(ctx, &subject).await {
                         let prompt = self
@@ -814,6 +815,7 @@ impl NestedToolRuntime {
                                 context: None,
                                 timeout_secs,
                                 timeout_policy,
+                                hook_name: None,
                             })
                             .await
                             .map_err(swage_core::ToolError::before_execution)?;
@@ -889,7 +891,7 @@ impl NestedToolRuntime {
     async fn answered(&self, ctx: &SerializableToolContext, subject: &QuestionSubject) -> bool {
         match (&self.app_state, Uuid::parse_str(ctx.session_id())) {
             (Some(state), Ok(session_id)) => {
-                crate::question::SessionAnswers::load(state, Some(session_id), None)
+                crate::question::SessionAnswers::load(state, session_id)
                     .await
                     .cover(subject)
             }
@@ -968,6 +970,7 @@ impl NestedToolRuntime {
                         context: None,
                         timeout_secs,
                         timeout_policy,
+                        hook_name: None,
                     })
                     .await?;
                 Ok(Some(std::path::PathBuf::from(path)))

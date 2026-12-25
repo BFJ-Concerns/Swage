@@ -11,7 +11,7 @@ use swage_storage::store::{SessionStore, Storage, TopicStore};
 use swage_tool::{
     context::MockToolContext,
     permission::{PermissionCheckResult, PermissionConfig},
-    session_policy::{CallEffect, SessionPolicy, TurnAttendance},
+    session_policy::{CallEffect, SessionPolicy},
     tool::Tool,
 };
 use tokio::sync::mpsc;
@@ -151,7 +151,7 @@ fn builtin_graph() -> Value {
 }
 
 #[test]
-fn a_reading_and_an_explanation_observe_and_a_change_acts() {
+fn a_reading_and_an_explanation_observe_and_a_change_waits_for_a_yes() {
     let tool = turn_graph_tool();
     let cases = [
         (json!({"operation": "get_turn_graph"}), CallEffect::Observe),
@@ -161,11 +161,11 @@ fn a_reading_and_an_explanation_observe_and_a_change_acts() {
         ),
         (
             json!({"operation": "propose_turn_graph", "body": {}}),
-            CallEffect::Act,
+            CallEffect::Admit,
         ),
         (
             json!({"operation": "activate_turn_graph_revision", "path": {"revision": 0}}),
-            CallEffect::Act,
+            CallEffect::Admit,
         ),
     ];
     for (call, effect) in cases {
@@ -208,14 +208,7 @@ pub(super) fn asked_about_and_refused_when_read_only(resource: &str, operation: 
             skip_questions: false,
             allow_unanswered_unattended: false,
         }
-        .check_call(
-            &grants,
-            tool.as_ref(),
-            &call,
-            TurnAttendance::Attended,
-            true,
-            |_| false,
-        )
+        .check_call(&grants, tool.as_ref(), &call, true, |_| false)
     };
     let call = json!({"operation": operation});
     assert!(matches!(

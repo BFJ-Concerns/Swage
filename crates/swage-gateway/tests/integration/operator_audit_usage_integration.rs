@@ -220,6 +220,7 @@ async fn operator_search_queries_sessions_messages_approvals_runs_and_deliveries
             context: None,
             timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
+            place: None,
         })
         .await
         .unwrap();
@@ -347,6 +348,7 @@ async fn audit_trail_survives_restart_for_approvals_deliveries_and_runs() {
             context: None,
             timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
+            place: None,
         })
         .await
         .unwrap();

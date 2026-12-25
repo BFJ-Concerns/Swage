@@ -146,7 +146,7 @@ async fn reach_site(
     let answered = browser.host_configured(&host)
         || match (gateway.app_state(), session_id) {
             (Some(state), Some(session_id)) => {
-                crate::question::SessionAnswers::load(state, Some(session_id), None)
+                crate::question::SessionAnswers::load(state, session_id)
                     .await
                     .cover(&subject)
             }
@@ -213,6 +213,7 @@ async fn reach_site(
                 context: None,
                 timeout_secs: None,
                 timeout_policy: None,
+                hook_name: None,
             },
         ))),
         Reach::Refuse(reason) => Err(ToolError::ExecutionFailed {
@@ -306,6 +307,9 @@ async fn with_site_decisions<T>(
                 match person.ask(*question).await {
                     Ok(_) => request.answer(Ok(())),
                     Err(QuestionError::Expired) => request.unanswered(),
+                    Err(waiting @ QuestionError::Waiting) => {
+                        request.left_waiting(waiting.to_string());
+                    }
                     // Nothing is left to answer: the turn was stopped.
                     Err(QuestionError::Unavailable) => drop(request),
                     Err(error) => request.answer(Err(error.to_string())),
@@ -795,14 +799,17 @@ mod tests {
         let place = QuestionPlace {
             session_id: uuid::Uuid::new_v4(),
             topic_id: Some(uuid::Uuid::new_v4()),
+            ..Default::default()
         };
         let next_session = QuestionPlace {
             session_id: uuid::Uuid::new_v4(),
             topic_id: place.topic_id,
+            ..Default::default()
         };
         let next_topic = QuestionPlace {
             session_id: uuid::Uuid::new_v4(),
             topic_id: Some(uuid::Uuid::new_v4()),
+            ..Default::default()
         };
         let policy = SessionPolicy {
             preset: PermissionPreset::Workspace,
@@ -846,20 +853,13 @@ mod tests {
                         }
                         let permits = |at| {
                             policy
-                                .check_call(
-                                    &grants,
-                                    &tool,
-                                    &args,
-                                    TurnAttendance::Attended,
-                                    explicitly_reviewed,
-                                    |asked| {
-                                        answer.covers(
-                                            asked,
-                                            at,
-                                            swage_protocol::client::question::AskingWork::Unread,
-                                        )
-                                    },
-                                )
+                                .check_call(&grants, &tool, &args, explicitly_reviewed, |asked| {
+                                    answer.covers(
+                                        asked,
+                                        at,
+                                        swage_protocol::client::question::AskingWork::Unread,
+                                    )
+                                })
                                 .unwrap()
                                 == PermissionCheckResult::Allowed
                         };
@@ -1118,6 +1118,7 @@ mod tests {
         let place = QuestionPlace {
             session_id: fixture.session_id,
             topic_id: None,
+            ..Default::default()
         };
         fixture
             .storage
@@ -1143,6 +1144,7 @@ mod tests {
         let place = QuestionPlace {
             session_id: fixture.session_id,
             topic_id: None,
+            ..Default::default()
         };
         fixture
             .storage
@@ -1241,17 +1243,20 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_new_site_follows_the_preset_where_nobody_is_asked() {
+    async fn a_new_site_follows_the_preset() {
         let fixture = fixture().await;
         let (result, asked) = fixture
             .decide(
                 "https://news.example/",
                 PermissionPreset::Workspace,
                 TurnAttendance::Unattended,
-                Ok(AnswerScope::Once),
+                Err(()),
             )
             .await;
-        assert!(result.is_err() && asked.is_empty(), "unattended refuses");
+        assert!(
+            result.is_err() && asked.len() == 1,
+            "with nobody there the question is still the person's"
+        );
 
         let (result, asked) = fixture
             .decide(

@@ -28,6 +28,7 @@ pub(super) const RECOVERY_EXPORT: ResourceRoutes = ResourceRoutes {
     about_other_tools: &[],
     operations: &["list_recovery_exports", "create_recovery_export"],
     admits: &[],
+    limits: |_, _| false,
 };
 
 #[cfg(test)]

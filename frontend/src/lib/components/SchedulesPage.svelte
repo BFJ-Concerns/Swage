@@ -6,6 +6,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import "./settings/controls.css";
+  import AllowAfterAll from "./AllowAfterAll.svelte";
   import Icon from "./Icon.svelte";
   import StatusBadge from "./StatusBadge.svelte";
   import { createSchedule } from "../api/workflows";
@@ -24,6 +25,7 @@
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import { watchGatewaySignals } from "../gateway-signal-updates";
   import { messagePreview } from "../message-preview";
+  import { allowedWords } from "../question-words";
   import { originLabel } from "../session-origin-label";
   import { passedOneShot, runUnsettled, UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
   import { conversationPath } from "../router";
@@ -47,6 +49,8 @@
     whenWords,
     type IntervalUnit,
   } from "../schedule-words";
+  import { listPendingQuestions } from "../protocol/client";
+  import type { ApprovalSummary } from "../protocol/ApprovalSummary";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { GateConfig } from "../protocol/GateConfig";
   import type { RecentSession } from "../protocol/RecentSession";
@@ -89,6 +93,22 @@
     return err instanceof Error ? err.message.replace(/^validation error: /, "") : fallback;
   }
 
+  // What each schedule asked for and was not allowed.
+  let refusedById = $state<Record<string, ApprovalSummary[]>>({});
+
+  async function readRefused(): Promise<void> {
+    try {
+      const { approvals } = await listPendingQuestions(null, null, true);
+      const byId: Record<string, ApprovalSummary[]> = {};
+      for (const question of approvals) {
+        if (question.schedule_id) (byId[question.schedule_id] ??= []).push(question);
+      }
+      refusedById = byId;
+    } catch (err) {
+      console.warn("Could not read what was refused to the schedules:", err);
+    }
+  }
+
   let listGeneration = 0;
   const runGenerations = new Map<string, number>();
   let runErrors = $state<Record<string, string | undefined>>({});
@@ -115,7 +135,7 @@
   async function loadSchedules(): Promise<void> {
     const generation = ++listGeneration;
     try {
-      const result = await listSchedules();
+      const [result] = await Promise.all([listSchedules(), readRefused()]);
       if (generation !== listGeneration) return;
       schedules = result.schedules;
       listError = null;
@@ -820,6 +840,27 @@
             </div>
           </dl>
 
+          {#if schedule.allowed?.length}
+            <div class="allowed">
+              <p>You have allowed every run of it to:</p>
+              <ul>
+                {#each schedule.allowed as subject, index (index)}<li>{allowedWords(subject)}</li>{/each}
+              </ul>
+            </div>
+          {/if}
+          {#if refusedById[schedule.id]?.length}
+            <div class="allowed">
+              <p>It asked to do this, and you have not allowed it:</p>
+              <ul class="refused">
+                {#each refusedById[schedule.id] as question (question.id)}
+                  <li>
+                    {allowedWords(question.subject)}
+                    <AllowAfterAll {question} onAllowed={() => void loadSchedules()} />
+                  </li>
+                {/each}
+              </ul>
+            </div>
+          {/if}
           {#if trouble}
             <p class="notice error" role="note"><span>The script failed. {trouble}</span></p>
           {/if}
@@ -932,6 +973,22 @@
 </div>
 
 <style>
+  .allowed {
+    margin-top: var(--space-3);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+  }
+
+  .allowed ul {
+    margin: var(--space-1) 0 0;
+    padding-left: 1.2rem;
+    overflow-wrap: anywhere;
+  }
+
+  .refused li + li {
+    margin-top: var(--space-2);
+  }
+
   .schedule-form {
     padding-bottom: var(--space-6);
     border-bottom: var(--border);

@@ -88,45 +88,14 @@ pub struct PermissionConfig {
 // check_permission
 // ---------------------------------------------------------------------------
 
-/// The tools a wildcard never grants: each takes a deliberate grant, by its
-/// name or by a bundle that holds it. Both the live check and intersections
-/// of worker grants use this list so narrowing cannot add authority.
-///
-/// - `security_settings` changes the security checks themselves.
-/// - `turn_graph` can remove a plugin's veto hook, or replace the step that
-///   judges a request the session's grants do not cover.
-/// - `settings` saves the tool allow and deny lists and the bundles, and
-///   chooses the model that judges such a request.
-/// - `channel` issues the code that links a messaging account, which can
-///   then talk to an agent as the person does.
-/// - Each tool through which an agent stands in for the person in another
-///   session ([`crate::configuration::STAND_INS`]).
-/// - `secret` replaces the value of a credential the install sends and
-///   revokes or restores one, so it chooses whose account a service is used
-///   on and what a plugin or tool may read.
-pub const EXPLICIT_GRANT_TOOLS: &[&str] = &[
-    crate::configuration::SECURITY_SETTINGS.kind(),
-    crate::configuration::TURN_GRAPH.kind(),
-    crate::configuration::SETTINGS.kind(),
-    crate::configuration::CHANNEL.kind(),
-    crate::configuration::CONVERSATION_TURN.kind(),
-    crate::configuration::PENDING_QUESTION.kind(),
-    crate::configuration::SECRET.kind(),
-    crate::configuration::WORKFLOW_QUESTION.kind(),
-];
-
 pub fn allows_name(
     allow: &[String],
     tool_name: &str,
     bundle_contains: impl Fn(&str) -> bool,
 ) -> bool {
-    allow.iter().any(|entry| {
-        if entry == "*" {
-            !EXPLICIT_GRANT_TOOLS.contains(&tool_name)
-        } else {
-            entry == tool_name || bundle_contains(entry)
-        }
-    })
+    allow
+        .iter()
+        .any(|entry| entry == "*" || entry == tool_name || bundle_contains(entry))
 }
 
 /// Whether a deny list withholds a tool, by its name or by a glob pattern
@@ -275,47 +244,16 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_that_can_loosen_what_holds_an_agent_back_requires_a_named_grant() {
-        for name in ["security_settings", "turn_graph", "settings", "channel"] {
-            a_named_grant_is_required_and_denials_honoured(name);
-        }
-        let wildcard = PermissionConfig {
-            allow: vec!["*".into()],
-            ..Default::default()
-        };
-        assert!(check_permission(&wildcard, "skill").is_ok());
-    }
-
-    fn a_named_grant_is_required_and_denials_honoured(name: &str) {
+    fn a_wildcard_reaches_every_tool_and_a_denial_still_withholds_one() {
         let mut permissions = PermissionConfig {
             allow: vec!["*".into()],
             ..Default::default()
         };
-        assert!(check_permission(&permissions, name).is_err());
-        permissions.allow.push(name.into());
-        assert!(check_permission(&permissions, name).is_ok());
-        permissions.allow = vec!["configuration".into()];
-        permissions
-            .bundles
-            .insert("configuration".into(), vec![name.into()]);
-        assert!(check_permission(&permissions, name).is_ok());
-        permissions.deny.push(name.into());
-        assert!(check_permission(&permissions, name).is_err());
-    }
-
-    #[test]
-    fn standing_in_for_the_person_takes_a_grant_made_by_name() {
-        for resource in crate::configuration::STAND_INS {
-            let name = resource.kind();
-            assert!(super::EXPLICIT_GRANT_TOOLS.contains(&name), "{name}");
-            let mut permissions = PermissionConfig {
-                allow: vec!["*".into()],
-                ..Default::default()
-            };
-            assert!(check_permission(&permissions, name).is_err(), "{name}");
-            permissions.allow.push(name.into());
-            assert!(check_permission(&permissions, name).is_ok(), "{name}");
+        for resource in crate::configuration::RESOURCES {
+            assert!(check_permission(&permissions, resource.kind()).is_ok());
         }
+        permissions.deny.push("security_settings".into());
+        assert!(check_permission(&permissions, "security_settings").is_err());
     }
 
     #[test]

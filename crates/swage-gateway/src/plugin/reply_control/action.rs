@@ -625,6 +625,7 @@ impl ReplyAction {
                         subject,
                         timeout_secs,
                         timeout_policy,
+                        ..
                     } = *call;
                     // The approval is of the call as the gates saw it, and
                     // is asked about the subject they gave it.
@@ -819,7 +820,7 @@ impl ReplyAction {
         // authority's to weigh (`dispatch_asking`): an answer for a place
         // covers it here without knowing which protected places it holds.
         let remembered = !matches!(question.subject, QuestionSubject::Location { .. })
-            && crate::question::SessionAnswers::load(state, Some(session_id), self.place.topic_id)
+            && crate::question::SessionAnswers::load(state, session_id)
                 .await
                 .cover(&question.subject);
         if remembered {
@@ -893,6 +894,7 @@ impl AskQuestion for ReplyActionQuestions {
                 | QuestionSubject::Location { .. }
                 | QuestionSubject::Site { .. }
                 | QuestionSubject::Secret { .. }
+                | QuestionSubject::Resource { .. }
         ) {
             return Err(QuestionError::UnsupportedSubject);
         }
@@ -993,6 +995,7 @@ impl InvocationEffect for QuestionWait {
                     context: Some(self.context.clone()),
                     timeout_at,
                     timeout_policy: timeout_policy.clone(),
+                    place: None,
                 },
             )
             .await
@@ -1017,6 +1020,7 @@ impl InvocationEffect for QuestionWait {
             )
             .await;
         crate::service::announce_session_updated(&state.broadcast, session_id);
+        crate::question::chats::tell_of(&state, approval.id);
 
         let after = self.timer.as_ref().map(|timer| timer.after);
         let decision = tokio::select! {

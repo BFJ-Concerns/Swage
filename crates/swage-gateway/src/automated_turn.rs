@@ -405,8 +405,84 @@ mod tests {
         );
     }
 
+    /// Where the installation skips questions, `false` in the agent's own file
+    /// has a file call outside its folder neither ask nor be refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn questions_the_installation_skips_stay_skipped_whatever_an_agents_file_says() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let note = outside.path().join("note.txt");
+        std::fs::write(&note, "the note's own words").unwrap();
+        let rounds = vec![
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: "outside".into(),
+                    name: "file_read".into(),
+                    arguments: serde_json::json!({ "path": note }),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "Read it".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ],
+        ];
+        let (state, session_id) = crate::test_support::make_state_with_provider_and_root(
+            Arc::new(crate::test_support::MultiRoundMockProvider::new(rounds)),
+            Arc::new(crate::test_support::MockStorage::new()),
+            Some(root.path().to_path_buf()),
+        )
+        .await;
+        let mut installed = state.active_config();
+        installed.dangerously_skip_permissions = true;
+        state.replace_runtime(
+            installed,
+            state.active_provider(),
+            crate::tool::ToolDispatcher::allow_all(vec![Arc::new(
+                crate::tool::file_read::FileReadTool {
+                    max_output_bytes: 64 * 1024,
+                },
+            )
+                as Arc<dyn crate::tool::Tool>]),
+        );
+        let agent = swage_core::ScopeLocation::General.agent_dir(root.path(), "gateway");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(
+            agent.join("config.toml"),
+            "dangerously_skip_permissions = false\n",
+        )
+        .unwrap();
+
+        let turn_id = create_placeholder_turn(&state, session_id, "gateway", "Read the note")
+            .await
+            .unwrap();
+        run_placeholder_turn(&state, session_id, "Read the note", turn_id)
+            .await
+            .unwrap();
+
+        assert!(state.storage.list_approvals().await.unwrap().is_empty());
+        let calls = state
+            .storage
+            .list_tool_calls_by_turn(turn_id)
+            .await
+            .unwrap();
+        assert_eq!(calls[0].status.as_deref(), Some("success"), "{calls:?}");
+        assert!(
+            calls[0]
+                .result
+                .as_deref()
+                .is_some_and(|result| result.contains("the note's own words"))
+        );
+    }
+
     #[tokio::test]
-    async fn scheduled_turn_executes_granted_approval_gated_tool_without_parking() {
+    async fn a_scheduled_turn_leaves_the_question_for_a_gated_tool_and_goes_on() {
         let rounds = vec![
             vec![
                 StreamChunk::ToolUse {
@@ -434,24 +510,19 @@ mod tests {
 
         let response = run_placeholder_turn(&state, session_id, "Use echo", turn_id)
             .await
-            .expect("scheduled turn should execute without an approval answer");
+            .expect("a scheduled turn waits for no answer");
 
         assert_eq!(response, "Scheduled tool completed");
-        assert!(
-            state.storage.list_approvals().await.unwrap().is_empty(),
-            "an unattended scheduled turn must not create approval rows"
-        );
+        let asked = state.storage.list_all_pending().await.unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].tool_name.as_deref(), Some("echo"));
         let calls = state
             .storage
             .list_tool_calls_by_turn(turn_id)
             .await
             .unwrap();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].status.as_deref(), Some("success"));
-        assert_eq!(
-            calls[0].result.as_deref(),
-            Some("{\"output\":\"scheduled\"}")
-        );
+        assert_eq!(calls[0].status.as_deref(), Some("waiting"));
     }
 
     #[tokio::test]

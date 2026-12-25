@@ -1026,6 +1026,7 @@ fn worker_placement_replaces_other_filesystem_authority() {
     let place = QuestionPlace {
         session_id: Uuid::new_v4(),
         topic_id: None,
+        ..Default::default()
     };
     let answers = answers_at(
         &place,

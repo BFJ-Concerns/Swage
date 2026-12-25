@@ -16,6 +16,7 @@ swage-protocol = { path = "../swage-protocol" }
 swage-core = { path = "../swage-core" }
 swage-safety = { path = "../swage-safety" }
 uuid.workspace = true
+chrono.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

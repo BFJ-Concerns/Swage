@@ -857,7 +857,6 @@ async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() 
     let agent = RouteCaller::from(AgentCaller {
         tool: "settings",
         session_id: session.id,
-        policy: None,
         turn_id: None,
         agent_id: "assistant".into(),
     });

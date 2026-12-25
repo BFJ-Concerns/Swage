@@ -93,6 +93,9 @@ pub(crate) enum ApprovalGateOutcome {
     /// Human rejected — deliver this
     /// feedback string as the tool result.
     Rejected { feedback: String },
+    /// The turn goes on without the answer. The question is the session's
+    /// now, and whoever answers it later starts the work again.
+    Waiting { feedback: String },
     /// Approval expired before execution and the policy interrupts the turn.
     TimedOut,
     /// The gate was interrupted without a timeout decision.
@@ -109,6 +112,26 @@ pub const TURN_STOPPED_REASON: &str = "its turn was stopped before it was answer
 /// used, not anything the person said, so it never reaches the model.
 pub(crate) fn user_denied_feedback() -> String {
     String::from("The user denied this tool call. It did not run, and no approval is pending.")
+}
+
+/// Tool result for a call whose question the turn no longer waits on. A
+/// helper reads it too, whose question goes to the conversation that sent it
+/// (`conversation_of` in the gateway), so it says where the answer arrives. It
+/// asks for a statement because a bare "yes" is given to the agent wherever
+/// the agent's own reply ended in a question after Swage put its own.
+pub(crate) fn still_waiting_feedback() -> String {
+    String::from(
+        "This has not run. The user has been asked to allow it and has not answered yet. \
+         The question stays open after this turn ends, and you are told their answer in a \
+         message, or whoever sent you this work is. Making the call again puts no new \
+         question. Until they answer, leave this one action undone, by any other route too, and \
+         carry on with everything that does not depend on it. When nothing else is left, \
+         finish your reply; there is nothing to watch or wait for in the meantime.\n\n\
+         Say once in your reply, in plain words, what is waiting for their yes and what it \
+         holds up. Put it as a statement: Swage has already asked them, and if your reply ends \
+         by asking them something, a plain \"yes\" is taken as the answer to you and leaves \
+         Swage's question open.",
+    )
 }
 
 /// A dispatch's payload and approval feedback travel separately so only the
@@ -138,7 +161,7 @@ impl From<(String, bool, String)> for ToolDispatchResult {
                 swage_protocol::client::conversation::ToolExecution::succeeded()
             } else if matches!(
                 status.as_str(),
-                "blocked" | "rejected" | "expired" | "refused"
+                "blocked" | "rejected" | "expired" | "waiting" | "refused"
             ) {
                 swage_protocol::client::conversation::ToolExecution::refused()
             } else {
@@ -171,6 +194,9 @@ pub(crate) fn with_user_approval_note(
     let how = match scope {
         AnswerScope::Once => "once",
         AnswerScope::Session => "for this session",
+        AnswerScope::Schedule => "for this schedule",
+        AnswerScope::Task => "for this task",
+        AnswerScope::Agent => "for this agent",
         AnswerScope::Topic | AnswerScope::Everywhere => "permanently",
     };
     if result.status == "rejected" {

@@ -70,6 +70,7 @@ export const securitySettingsLabels = {
   "effective.require_approval": "Approval prompts",
   "effective.sandbox_enabled": "Sandbox",
   "effective.sandbox_network": "Sandbox network",
+  "effective.waits_for_yes": "What waits for your yes",
   "egress_hosts": "Hosts reached without asking",
   "environment_passthrough": "Variables passed to commands",
   "local_sockets": "Local sockets",
@@ -83,12 +84,14 @@ export const securitySettingsLabels = {
   "overrides.require_approval": "Approval prompts",
   "overrides.sandbox_enabled": "Sandbox",
   "overrides.sandbox_network": "Sandbox network",
+  "overrides.waits_for_yes": "What waits for your yes",
   "permission_preset": "Preset new sessions start under",
   "questions_skipped": "Questions",
   "require_approval": "Approval prompts",
   "sandbox_enabled": "Sandbox",
   "sandbox_network": "Sandbox network",
-  "skip_questions": "Questions"
+  "skip_questions": "Questions",
+  "waits_for_yes": "What waits for your yes"
 } as const;
 export const topicSettingsLabels = {
   "description": "About",

@@ -391,6 +391,7 @@ async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
             crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
             Vec::new(),
             None,
+            &crate::work_behind::Behind::NOTHING,
         )
         .await
         .expect("queued");

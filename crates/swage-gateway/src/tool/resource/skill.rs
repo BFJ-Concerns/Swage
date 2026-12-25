@@ -25,4 +25,5 @@ pub(super) const SKILL: ResourceRoutes = ResourceRoutes {
     about_other_tools: &[],
     operations: &["list_skills", "switch_skill"],
     admits: &[],
+    limits: |_, _| false,
 };

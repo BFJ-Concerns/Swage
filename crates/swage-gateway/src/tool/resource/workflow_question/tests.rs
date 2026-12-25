@@ -264,19 +264,6 @@ async fn deleting_the_conversation_between_leaves_the_work_the_agents() {
             "{error}"
         );
     }
-    let agent: crate::config_change::RouteCaller = crate::config_change::AgentCaller {
-        tool: "pending_question",
-        session_id,
-        agent_id: "gateway".into(),
-        policy: None,
-        turn_id: None,
-    }
-    .into();
-    assert!(
-        crate::stand_in::refuse_own_work(&state, &agent, Some(last))
-            .await
-            .is_err()
-    );
     resource_tool("workflow_question")
         .execute(answer(&run, hold, "ship"), &context(&state, stranger))
         .await

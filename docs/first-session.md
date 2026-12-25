@@ -113,8 +113,8 @@ Agents have the folder you attached and not wherever its path is later made
 to lead. If the folder, or one above it, is replaced by a link to somewhere
 else, the notice says where the path leads now, and the attachment gives
 agents no access there until you accept that place in the topic's **Folders**
-tab, or approve an agent that asks to use it. An agent working where nobody
-can be asked, as on a schedule, cannot take the new place itself.
+tab, or approve an agent that asks to use it. An agent working on a schedule
+asks you too, and goes on without the folder until you answer.
 
 A folder that agents may only read stays read-only at the place its path leads
 to, before you accept that place and after. So if you move a project with such

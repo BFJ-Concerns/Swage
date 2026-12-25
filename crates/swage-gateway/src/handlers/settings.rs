@@ -43,6 +43,7 @@ pub async fn change_settings(
     caller: RouteCaller,
     Json(request): Json<swage_protocol::client::settings::SettingsChangeRequest>,
 ) -> Result<Json<SettingsResponse>, ApiError> {
+    let before = crate::question::keep_change::ways_in(&state);
     let settings = crate::settings::apply_settings_change(
         &state,
         caller.config_change(),
@@ -54,6 +55,7 @@ pub async fn change_settings(
         request.change,
     )
     .await?;
+    crate::question::keep_change::ask_after_settings(&state, &caller, &before).await?;
     Ok(Json(told_to(caller, settings)))
 }
 

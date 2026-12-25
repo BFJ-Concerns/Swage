@@ -109,6 +109,59 @@ pub trait ToolExecutionStrategy: Send + Sync {
         tool.approval_note(params, ctx).await
     }
 
+    /// Take up a yes the person gave to `subject`, raised by `call` (a tool's
+    /// name and its arguments), while nothing was waiting on it. Each such
+    /// yes is taken up once, and named so that it can be given back.
+    async fn use_answer(
+        &self,
+        _subject: &QuestionSubject,
+        _call: Option<(String, Value)>,
+        _ctx: &dyn ToolContext,
+    ) -> Option<uuid::Uuid> {
+        None
+    }
+
+    /// Give back answers taken with [`Self::use_answer`] for a call that then
+    /// did not run, for when it does.
+    async fn give_back_answers(&self, _answers: Vec<uuid::Uuid>, _ctx: &dyn ToolContext) {}
+
+    /// Whether the person has a question about `subject`, raised by `call`,
+    /// that they have not answered and nothing waits on. Asking again would
+    /// only put it twice.
+    async fn question_waits(
+        &self,
+        _subject: &QuestionSubject,
+        _call: Option<&(String, Value)>,
+        _ctx: &dyn ToolContext,
+    ) -> bool {
+        false
+    }
+
+    /// The question about `subject`, raised by `call`, as the person reads
+    /// it. `asked` is the question as its asker put it, which is what stands
+    /// where nothing knows the things it names by their names.
+    async fn question_in_words(
+        &self,
+        _subject: &QuestionSubject,
+        _call: Option<&(String, Value)>,
+        asked: String,
+        _ctx: &dyn ToolContext,
+    ) -> String {
+        asked
+    }
+
+    /// Leave `question` with the person for work that goes on without the
+    /// answer: a turn nobody attends has nobody to wait for. Whoever answers
+    /// starts the work again. Says how the question stands: waiting, refused
+    /// already, or unavailable where there is no way to leave one.
+    async fn leave_question(
+        &self,
+        _question: crate::question::ToolQuestion,
+        _ctx: &dyn ToolContext,
+    ) -> crate::question::QuestionError {
+        crate::question::QuestionError::Unavailable
+    }
+
     /// Execute the tool with the given parameters and context.
     async fn execute(
         &self,
@@ -232,14 +285,11 @@ fn review_call(
     params: &Value,
 ) -> Result<PermissionCheckResult, ToolError> {
     match policy {
-        Some(policy) => policy.session.check_call(
-            permissions,
-            tool,
-            params,
-            policy.attendance,
-            policy.sandboxed,
-            |_| false,
-        ),
+        Some(policy) => {
+            policy
+                .session
+                .check_call(permissions, tool, params, policy.sandboxed, |_| false)
+        }
         None => check_permission(permissions, tool.name()),
     }
 }
@@ -266,10 +316,7 @@ pub fn enforced_approvals(
         }),
         _ => None,
     };
-    let asks = policy.is_none_or(|policy| {
-        policy.session.reviews_calls()
-            && policy.attendance == crate::session_policy::TurnAttendance::Attended
-    });
+    let asks = policy.is_none_or(|policy| policy.session.reviews_calls());
     let mut approvals: Vec<RequireApprovalEntry> = tools
         .iter()
         .filter_map(|tool| {
@@ -446,6 +493,70 @@ impl ToolDispatcher {
         Ok(crate::approval_subject::approval_subject(tool, params))
     }
 
+    /// Take up a yes the person gave to `subject` while nothing was waiting on
+    /// it (`ToolExecutionStrategy::use_answer`).
+    pub async fn use_answer(
+        &self,
+        subject: &swage_protocol::client::question::QuestionSubject,
+        call: Option<(String, Value)>,
+        ctx: &dyn ToolContext,
+    ) -> Option<uuid::Uuid> {
+        match &self.execution_strategy {
+            Some(strategy) => strategy.use_answer(subject, call, ctx).await,
+            None => None,
+        }
+    }
+
+    /// Give back answers taken for a call that did not run
+    /// (`ToolExecutionStrategy::give_back_answers`).
+    pub async fn give_back_answers(&self, answers: Vec<uuid::Uuid>, ctx: &dyn ToolContext) {
+        if let Some(strategy) = &self.execution_strategy {
+            strategy.give_back_answers(answers, ctx).await;
+        }
+    }
+
+    /// Whether the person has this question already
+    /// (`ToolExecutionStrategy::question_waits`).
+    pub async fn question_waits(
+        &self,
+        subject: &swage_protocol::client::question::QuestionSubject,
+        call: Option<&(String, Value)>,
+        ctx: &dyn ToolContext,
+    ) -> bool {
+        match &self.execution_strategy {
+            Some(strategy) => strategy.question_waits(subject, call, ctx).await,
+            None => false,
+        }
+    }
+
+    /// The question about `subject` as the person reads it
+    /// (`ToolExecutionStrategy::question_in_words`).
+    pub async fn question_in_words(
+        &self,
+        subject: &swage_protocol::client::question::QuestionSubject,
+        call: Option<&(String, Value)>,
+        asked: String,
+        ctx: &dyn ToolContext,
+    ) -> String {
+        match &self.execution_strategy {
+            Some(strategy) => strategy.question_in_words(subject, call, asked, ctx).await,
+            None => asked,
+        }
+    }
+
+    /// Leave `question` with the person, for work that goes on without the
+    /// answer (`ToolExecutionStrategy::leave_question`).
+    pub async fn leave_question(
+        &self,
+        question: crate::question::ToolQuestion,
+        ctx: &dyn ToolContext,
+    ) -> crate::question::QuestionError {
+        match &self.execution_strategy {
+            Some(strategy) => strategy.leave_question(question, ctx).await,
+            None => crate::question::QuestionError::Unavailable,
+        }
+    }
+
     /// What a person is told beneath the question about a held call of
     /// `tool_name` with `arguments` (`Tool::approval_note`), where there is
     /// anything to tell.
@@ -475,15 +586,33 @@ impl ToolDispatcher {
         arguments: &Value,
         ctx: &dyn ToolContext,
     ) -> String {
-        let mut prompt = format!("Approval required to execute tool: {tool_name}");
-        if let Some(qualifier) = qualifier {
-            prompt.push_str(&format!(" ({qualifier})"));
-        }
-        if let Some(note) = self.approval_note(tool_name, arguments, ctx).await {
-            prompt.push_str("\n\n");
-            prompt.push_str(&note);
-        }
-        prompt
+        let qualifier = qualifier.map(|qualifier| format!(" ({qualifier})"));
+        let lines = [
+            Some(format!(
+                "Approval required to execute tool: {tool_name}{}",
+                qualifier.unwrap_or_default()
+            )),
+            self.approval_note(tool_name, arguments, ctx).await,
+        ];
+        lines.into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// The question a hook has the person asked before a call of `tool_name`
+    /// runs: what would run, as [`Self::approval_prompt`] says it, with the
+    /// hook's own `words` for asking beneath that and above the tool's note.
+    pub async fn hook_prompt(
+        &self,
+        tool_name: &str,
+        words: &str,
+        arguments: &Value,
+        ctx: &dyn ToolContext,
+    ) -> String {
+        let lines = [
+            Some(format!("Approval required to execute tool: {tool_name}")),
+            Some(words.to_owned()),
+            self.approval_note(tool_name, arguments, ctx).await,
+        ];
+        lines.into_iter().flatten().collect::<Vec<_>>().join("\n\n")
     }
 
     /// Decide each call under the session's preset, within the grants.
@@ -763,15 +892,14 @@ impl ToolDispatcher {
     /// `confined` says whether the program keeps the action inside its own
     /// sandbox, which is what this turn's sandbox is to a call it runs. Where
     /// the session asks for a sandbox, an action outside one is the person's
-    /// to allow, so an unattended turn is refused it, as it is refused any
-    /// reach nobody has answered for.
+    /// to allow, whoever attends: an unattended turn is paused for their yes,
+    /// as it is for any reach nobody has answered for.
     pub fn standing_of_action(
         &self,
         tool_name: &str,
         arguments: &Value,
         confined: bool,
     ) -> Result<(), ToolError> {
-        use crate::session_policy::{Reach, TurnAttendance};
         if let Some(strategy) = &self.execution_strategy {
             strategy.check_admission(tool_name)?;
         }
@@ -799,20 +927,6 @@ impl ToolDispatcher {
                 timeout_secs,
                 timeout_policy,
             }));
-        }
-        if let Some(policy) = policy
-            && !confined
-            && policy.session.requests_sandbox()
-            && policy.attendance == TurnAttendance::Unattended
-            && let Reach::Refuse(reason) =
-                policy
-                    .session
-                    .unanswered((), subject, TurnAttendance::Unattended)
-        {
-            return Err(ToolError::Refused {
-                name: tool_name.to_owned(),
-                reason: Some(reason),
-            });
         }
         Ok(())
     }
@@ -1150,8 +1264,8 @@ mod tests {
             (true, Workspace, Attended, false, true, Asks),
             (true, Workspace, Attended, false, false, Asks),
             (true, Workspace, Attended, true, false, Goes),
-            (true, Workspace, Unattended, false, true, Goes),
-            (true, Workspace, Unattended, false, false, Refused),
+            (true, Workspace, Unattended, false, true, Asks),
+            (true, Workspace, Unattended, false, false, Asks),
             (true, Workspace, Unattended, true, false, Goes),
             (true, Unrestricted, Unattended, false, false, Goes),
             (true, ReadOnly, Attended, false, true, Refused),

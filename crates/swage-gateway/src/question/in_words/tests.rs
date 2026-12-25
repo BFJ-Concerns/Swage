@@ -1,0 +1,253 @@
+use serde_json::{Value, json};
+use swage_protocol::client::question::{QuestionOwner, QuestionPlace};
+use swage_storage::fixtures::append_message;
+use swage_storage::{ApprovalState, NewApprovalRequest};
+
+use super::*;
+use crate::question::fixture::{Fixture, started};
+
+#[test]
+fn a_message_that_only_says_yes_or_no_is_an_answer() {
+    for (message, allows, scope, bare) in [
+        ("Keep it.", true, None, false),
+        ("Put it back!", false, None, false),
+        ("Yes.", true, None, true),
+        ("OK!", true, None, true),
+        ("allow it", true, None, false),
+        ("Yes, always", true, Some(AnswerScope::Everywhere), false),
+        (
+            "yes, for this schedule.",
+            true,
+            Some(AnswerScope::Schedule),
+            false,
+        ),
+        ("Allow just this once", true, Some(AnswerScope::Once), false),
+        ("Yes for this agent", true, Some(AnswerScope::Agent), false),
+        ("no", false, None, true),
+        ("Don’t allow it", false, None, false),
+        ("Do not allow", false, None, false),
+    ] {
+        let of_a_change = message.contains(" it") && !message.contains("llow");
+        let said = Said {
+            allows,
+            scope,
+            bare,
+            of_a_change,
+        };
+        assert_eq!(read(message), Some(said), "{message}");
+    }
+}
+
+#[test]
+fn a_message_that_says_anything_more_is_the_agents() {
+    for message in [
+        "yes, and rename the file too",
+        "no, use the other folder",
+        "always",
+        "allow me to explain",
+        "ok so what about the invoice",
+        // Written for a skill, for somebody else, or as a question.
+        "/approve",
+        "/allow it",
+        "yes?",
+        "@allow",
+        "#yes",
+        "`yes`",
+        "yes/no",
+        "[allow]",
+        "",
+    ] {
+        assert_eq!(read(message), None, "{message}");
+    }
+}
+
+fn site(host: &str) -> QuestionSubject {
+    QuestionSubject::Site { host: host.into() }
+}
+
+/// Leave a question about `host` with the conversation, for work in
+/// `turn_id`, and say which it is.
+async fn left(gateway: &Fixture, host: &str, turn_id: Option<Uuid>) -> Uuid {
+    left_about(gateway, site(host), turn_id).await
+}
+
+async fn left_about(gateway: &Fixture, subject: QuestionSubject, turn_id: Option<Uuid>) -> Uuid {
+    let place = QuestionPlace {
+        turn_id,
+        ..crate::question::question_place(&gateway.state, gateway.session_id)
+            .await
+            .unwrap()
+    };
+    gateway
+        .state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(gateway.session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: subject.offered_scopes(&place),
+            subject,
+            tool_name: Some("browser_navigate".into()),
+            tool_arguments: Some(json!({})),
+            hook_name: None,
+            prompt: "Let the assistant do this?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place),
+        })
+        .await
+        .unwrap()
+        .id
+}
+
+/// Send `content` as the page does, to the branch it is written in.
+async fn sent(gateway: &Fixture, thread_id: Option<Uuid>, content: &str) -> Vec<Value> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let message = json!({"type": "send_message", "content": content, "thread_id": thread_id});
+    crate::websocket::dispatch_client_message(
+        &message.to_string(),
+        &gateway.state,
+        gateway.session_id,
+        tx,
+        std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::subscription::SubscriptionState::new(false),
+        )),
+    )
+    .await;
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(serde_json::to_value(event).unwrap());
+    }
+    events
+}
+
+async fn state_of(gateway: &Fixture, question: Uuid) -> ApprovalState {
+    let question = gateway.state.storage.get_approval(question).await;
+    question.unwrap().unwrap().state
+}
+
+async fn agent_says(gateway: &Fixture, thread_id: Uuid, content: &str) {
+    let said = append_message(thread_id, swage_core::Role::Assistant, content);
+    gateway.state.storage.append_message(said).await.unwrap();
+}
+
+/// A bare yes is said to whoever asked last where it is said: the agent in
+/// the branch the person writes in, or Swage.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_yes_is_weighed_in_the_branch_it_is_said_in() {
+    let gateway = started().await;
+    let (main, branch) = gateway.branched().await;
+    let question = left(&gateway, "example.org", None).await;
+    agent_says(&gateway, branch, "Shall I rename the file?").await;
+    sent(&gateway, Some(branch), "yes").await;
+    assert_eq!(state_of(&gateway, question).await, ApprovalState::Pending);
+
+    // Where nobody asked anything since, it is the question's.
+    sent(&gateway, Some(main), "yes").await;
+    assert_eq!(state_of(&gateway, question).await, ApprovalState::Approved);
+}
+
+/// The agent's own question waits for its answer whichever was put last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_yes_goes_to_the_agent_whose_question_nobody_has_answered() {
+    let gateway = started().await;
+    let (main, _) = gateway.branched().await;
+    agent_says(&gateway, main, "The report is ready. Shall I send it?").await;
+    let question = left(&gateway, "example.org", None).await;
+    sent(&gateway, Some(main), "yes").await;
+    assert_eq!(state_of(&gateway, question).await, ApprovalState::Pending);
+    sent(&gateway, Some(main), "allow").await;
+    assert_eq!(state_of(&gateway, question).await, ApprovalState::Approved);
+}
+
+/// The agent has asked wherever in its reply it did so, and what it shows of
+/// code or quotes from elsewhere is no question of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_yes_goes_to_an_agent_that_said_more_after_its_question() {
+    let gateway = started().await;
+    let (main, _) = gateway.branched().await;
+    let question = left(&gateway, "example.org", None).await;
+    for asked in [
+        "Shall I send the report? I can wait.",
+        "**Shall I send it?**\n\nIt is in the outbox.",
+    ] {
+        agent_says(&gateway, main, asked).await;
+        sent(&gateway, Some(main), "yes").await;
+        assert_eq!(
+            state_of(&gateway, question).await,
+            ApprovalState::Pending,
+            "{asked}"
+        );
+    }
+    agent_says(
+        &gateway,
+        main,
+        "The page is https://example.org/?q=1 and asks:\n\n> Are you sure?\n\n\
+         ```\nready ?\n```\nI have read it.",
+    )
+    .await;
+    sent(&gateway, Some(main), "yes").await;
+    assert_eq!(state_of(&gateway, question).await, ApprovalState::Approved);
+}
+
+/// A yes for whom the question before the person cannot be allowed for
+/// answers no other question, and they are told what they can say.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_the_first_question_does_not_take_answers_no_other() {
+    let gateway = started().await;
+    let shown = left(&gateway, "example.org", None).await;
+    let behind = left_about(
+        &gateway,
+        QuestionSubject::ToolCall {
+            tool: "shell".into(),
+            action: None,
+        },
+        None,
+    )
+    .await;
+    let said = sent(&gateway, None, "allow just this once").await;
+    for question in [shown, behind] {
+        assert_eq!(state_of(&gateway, question).await, ApprovalState::Pending);
+    }
+    let told = said
+        .iter()
+        .find(|event| event["type"] == "message_refused")
+        .unwrap_or_else(|| panic!("{said:?}"))
+        .to_string();
+    for part in ["just this once", "changed nothing", "for this conversation"] {
+        assert!(told.contains(part), "{told}");
+    }
+    sent(&gateway, None, "allow for this conversation").await;
+    assert_eq!(state_of(&gateway, shown).await, ApprovalState::Approved);
+    assert_eq!(state_of(&gateway, behind).await, ApprovalState::Pending);
+}
+
+/// A question that ran out as the answer to it was on its way was the one
+/// meant, so the answer goes to no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_to_a_question_that_has_just_run_out_answers_no_other() {
+    let gateway = started().await;
+    let first = left(&gateway, "example.org", None).await;
+    let second = left(&gateway, "example.net", None).await;
+    gateway.runs_out_at(first, chrono::Utc::now()).await;
+    let said = sent(&gateway, None, "allow").await;
+    assert_eq!(state_of(&gateway, first).await, ApprovalState::Expired);
+    assert_eq!(state_of(&gateway, second).await, ApprovalState::Pending);
+    assert!(
+        said.iter().any(|event| event["type"] == "message_refused"),
+        "{said:?}"
+    );
+}
+
+/// A message Swage could not take leaves everything as it was, the question
+/// a turn waits on included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_is_refused_lets_no_waiting_turn_go() {
+    let gateway = started().await;
+    let (question, _answer) = gateway.waits_in_a_turn(site("example.org")).await;
+    let refused = sent(&gateway, Some(Uuid::new_v4()), "Use the other site").await;
+    assert_eq!(refused[0]["type"], "message_refused", "{refused:?}");
+    let question = gateway.state.storage.get_approval(question).await;
+    let question = question.unwrap().unwrap();
+    assert!(question.owner.turn_id().is_some(), "the turn still waits");
+}

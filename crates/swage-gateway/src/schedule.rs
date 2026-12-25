@@ -380,9 +380,12 @@ pub async fn update_schedule(
     schedule_id: Uuid,
     request: wire::UpdateScheduleRequest,
 ) -> Result<wire::Schedule, GatewayError> {
-    update_schedule_change(state, schedule_id, request, "operator_http", None)
+    let schedule = update_schedule_change(state, schedule_id, request, "operator_http", None)
         .await
-        .map_err(GatewayError::from)
+        .map_err(GatewayError::from)?;
+    let changed = get_schedule(state, schedule_id).await?;
+    crate::question::for_schedule::ask_as_it_now_is(state, &changed).await?;
+    Ok(schedule)
 }
 
 pub(crate) fn validate_schedule_agent_update(has_agent_id: bool) -> Result<(), GatewayError> {
@@ -412,6 +415,7 @@ pub(crate) async fn update_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let continued = continued_session(&intended.session_policy);
     let summary = format!("updated schedule '{}'", intended.message);
+    let before = get_schedule(state, schedule_id).await?;
     crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
     state.storage.update_schedule(schedule_id, update).await?;
     notify_schedules_changed(state);
@@ -435,6 +439,14 @@ pub(crate) async fn update_schedule_change(
     )
     .await
     .map_err(ScheduleChangeError::Applied)?;
+    if let Some(session_id) = session_id {
+        let changed = get_schedule(state, schedule_id)
+            .await
+            .map_err(ScheduleChangeError::Applied)?;
+        crate::question::for_schedule::say_kept(state, session_id, &before, &changed)
+            .await
+            .map_err(ScheduleChangeError::Applied)?;
+    }
     get_schedule_wire(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)
@@ -809,6 +821,9 @@ pub(crate) async fn delete_schedule_change(
         return Ok(false);
     }
     notify_schedules_changed(state);
+    crate::question::for_schedule::withdraw_about(state, &[schedule_id])
+        .await
+        .map_err(ScheduleChangeError::Applied)?;
     let summary = format!("deleted schedule {schedule_id}");
 
     record_schedule_change(
@@ -1771,6 +1786,8 @@ async fn run_body(
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
                 Vec::new(),
                 found_holding,
+                // Kept with the run above, which the turn that takes it reads.
+                &Behind::NOTHING,
             )
             .await?;
             return Ok(RunOutcome::Queued);
@@ -2033,6 +2050,17 @@ async fn fail_run(
         "schedule run failed"
     );
     fetch_run(state, run_id).await
+}
+
+/// Where a schedule's output goes. A schedule since deleted sends nothing.
+pub(crate) async fn output_targets(
+    state: &AppState,
+    schedule_id: Uuid,
+) -> Result<Vec<crate::channel_gateway::DeliveryTarget>, GatewayError> {
+    match state.storage.get_schedule(schedule_id).await? {
+        Some(schedule) => schedule_targets(&schedule),
+        None => Ok(Vec::new()),
+    }
 }
 
 async fn deliver_run_output(
@@ -2932,6 +2960,7 @@ async fn map_schedule(
         None => None,
     };
     Ok(wire::Schedule {
+        allowed: crate::question::for_schedule::allowed(state, schedule.id).await?,
         id: schedule.id,
         message: schedule.message,
         status: schedule.status,

@@ -307,6 +307,7 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
     topic: &swage_storage::model::Topic,
     session_id: Uuid,
     active_workspace_attachment_id: Option<Uuid>,
+    answers: &crate::question::SessionAnswers,
 ) -> (AgentConfig, ResolvedToolRoot) {
     let workspace_policy =
         load_trusted_workspace_policy(&state.storage, topic.id, active_workspace_attachment_id)
@@ -317,10 +318,7 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
         &topic.location(),
         session_id,
     );
-    // Work in the topic with no session of its own yet takes what the person
-    // allowed for the topic's sessions and for every session.
-    let answers = crate::question::SessionAnswers::load(state, None, Some(topic.id)).await;
-    append_remembered_write_locations(&mut allowed_paths, &answers, None);
+    append_remembered_write_locations(&mut allowed_paths, answers, None);
     let mut agent_config = build_agent_config_with_workspace(
         agent_id,
         config,
@@ -523,7 +521,9 @@ pub(crate) fn load_session_config(
     scope: &ScopeLocation,
     agent_id: &str,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
-    load_session_config_from_root(&state.config_root, state.active_config(), scope, agent_id)
+    let mut installed = state.active_config();
+    installed.dangerously_skip_permissions |= state.config.dangerously_skip_permissions;
+    load_session_config_from_root(&state.config_root, installed, scope, agent_id)
 }
 
 /// The configuration an agent runs under in a topic: its file layers
@@ -622,14 +622,21 @@ pub(crate) struct WorkflowTurnModel {
 /// topic or agent file edit at the next turn under it, and a scope with no
 /// files of its own runs under the running configuration unchanged. A
 /// present but invalid scope file fails the turn.
+///
+/// Questions switched off for the installation are off in every scope,
+/// whatever its files say, so this is where that setting is read: a question
+/// is not put where the configuration returned here skips permissions.
 pub(crate) fn load_session_config_from_root(
     root: &Path,
     active_config: swage_config::ResolvedConfig,
     scope: &ScopeLocation,
     agent_id: &str,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
-    swage_config::overlay_scope_layers(active_config, root, scope, agent_id)
-        .map_err(|error| GatewayError::ConfigError(error.to_string()))
+    let off_everywhere = active_config.dangerously_skip_permissions;
+    let mut config = swage_config::overlay_scope_layers(active_config, root, scope, agent_id)
+        .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
+    config.dangerously_skip_permissions |= off_everywhere;
+    Ok(config)
 }
 
 /// Overlay an effective agent definition onto the session's resolved config.
@@ -768,7 +775,7 @@ fn tools_without_effect(
         .allow
         .iter()
         .any(|name| name == "*")
-        .then(|| rules_against_all(&mut wildcard_tools(tools)))
+        .then(|| rules_against_all(&mut tools.iter().map(String::as_str)))
         .flatten()
         .map(|rules| ("*".to_owned(), rules));
     let named = definition.allow.iter().filter(|name| *name != "*").cloned();
@@ -867,15 +874,6 @@ fn grants_tool(permissions: &swage_config::model::ToolPermissionConfig, tool: &s
     })
 }
 
-/// Those of `tools` a wildcard stands for: all but the ones that take a
-/// grant by name.
-fn wildcard_tools(tools: &std::collections::BTreeSet<String>) -> impl Iterator<Item = &str> {
-    tools
-        .iter()
-        .map(String::as_str)
-        .filter(|tool| !swage_tool::permission::EXPLICIT_GRANT_TOOLS.contains(tool))
-}
-
 /// The tools `names` reach: a bundle's label reaches what `bundles` holds
 /// under it, and a name that is also one of the `tools` reaches that tool as
 /// well, as it does where a call is checked
@@ -957,30 +955,22 @@ pub(crate) fn effective_tool_permissions_record(
     without_effect: &[ToolWithoutEffect],
     tools: &swage_tool::registry::ToolRegistry,
 ) -> swage_protocol::client::context::EffectiveToolPermissions {
-    let tools = tools.list().into_iter().map(str::to_owned).collect();
+    let tools: std::collections::BTreeSet<String> =
+        tools.list().into_iter().map(str::to_owned).collect();
     let allow = if permissions.allow.iter().any(|tool| tool == "*") {
         // A dispatcher with no tools leaves only the wildcard itself to hold
         // against the denials.
-        let mut stands_for = wildcard_tools(&tools).collect::<Vec<_>>();
+        let mut stands_for: Vec<&str> = tools.iter().map(String::as_str).collect();
         if stands_for.is_empty() {
             stands_for.push("*");
         }
-        let mut names = Vec::new();
-        if stands_for
+        let reaches_something = stands_for
             .into_iter()
-            .any(|tool| !swage_tool::permission::denies_name(&permissions.deny, tool))
-        {
-            names.push("*".to_string());
-        }
-        names.extend(
-            swage_tool::permission::EXPLICIT_GRANT_TOOLS
-                .iter()
-                .filter(|&&tool| {
-                    swage_tool::permission::check_permission(permissions, tool).is_ok()
-                })
-                .map(|&tool| tool.to_string()),
-        );
-        names
+            .any(|tool| !swage_tool::permission::denies_name(&permissions.deny, tool));
+        reaches_something
+            .then(|| "*".to_string())
+            .into_iter()
+            .collect()
     } else {
         let bundles = permissions.bundles.clone().into_iter().collect();
         expanded_names(permissions.allow.clone(), &bundles, &tools)
@@ -1044,14 +1034,6 @@ fn apply_tool_permission_bound(
     tools: &std::collections::BTreeSet<String>,
 ) -> swage_config::ResolvedConfig {
     let worker = &mut config.runtime.tools.permissions;
-    // A wildcard on one side grants none of these, so the other side's
-    // naming one is not enough, though the wildcard leaves that side's list
-    // as it stands.
-    let excluded: Vec<_> = swage_tool::permission::EXPLICIT_GRANT_TOOLS
-        .iter()
-        .copied()
-        .filter(|tool| !grants_tool(worker, tool) || !grants_tool(bound, tool))
-        .collect();
     if let Some(bound_allow) = expanded_allow(bound, tools) {
         let grants = match expanded_allow(worker, tools) {
             Some(worker_allow) => worker_allow.intersection(&bound_allow).cloned().collect(),
@@ -1064,22 +1046,6 @@ fn apply_tool_permission_bound(
         worker.allow = grants.into_iter().collect();
         // The retained entries are concrete tool names. A name that also
         // labels a bundle must not add that bundle's grants back afterwards.
-        worker.bundles.clear();
-    }
-    if excluded.iter().any(|tool| grants_tool(worker, tool)) {
-        // Concrete names in place of bundle labels, so that one member of a
-        // bundle can leave without the rest; the bundles go with the labels,
-        // as above.
-        worker.require_approval = expanded_approval_entries(worker, tools);
-        let (wildcard, named): (Vec<_>, Vec<_>) = std::mem::take(&mut worker.allow)
-            .into_iter()
-            .partition(|entry| entry == "*");
-        worker.allow = wildcard;
-        worker.allow.extend(
-            expanded_names(named, &worker.bundles, tools)
-                .into_iter()
-                .filter(|tool| !excluded.contains(&tool.as_str())),
-        );
         worker.bundles.clear();
     }
     for denied in &bound.deny {
@@ -1952,17 +1918,22 @@ mod tests {
         let named = ["*", "settings", "channel", "shell"];
         assert_eq!(
             named_without_effect(&named, &allowing(&["*"]), None),
+            [],
+            "a wildcard in the installation's rules reaches every tool"
+        );
+        assert_eq!(
+            named_without_effect(&named, &allowing(&["shell"]), None),
             [
                 ("channel".into(), NotAllowed),
                 ("settings".into(), NotAllowed)
             ]
         );
         assert_eq!(
-            named_without_effect(&named, &allowing(&["*", "settings"]), None),
+            named_without_effect(&named, &allowing(&["shell", "settings"]), None),
             [("channel".into(), NotAllowed)]
         );
         assert_eq!(
-            named_without_effect(&named, &allowing(&["*", "configuration"]), None),
+            named_without_effect(&named, &allowing(&["shell", "configuration"]), None),
             [],
             "a bundle in the installation's rules grants the tools it holds"
         );
@@ -2000,7 +1971,7 @@ mod tests {
             named_without_effect(
                 &["settings"],
                 &install,
-                Some(&scoped_over(&install, Some(&["*"]), None))
+                Some(&scoped_over(&install, Some(&["shell"]), None))
             ),
             [("settings".into(), WithheldByFile)]
         );
@@ -2009,7 +1980,7 @@ mod tests {
             [("scheduling".into(), InstallationBundle)]
         );
         assert_eq!(
-            named_without_effect(&["*", "configuration"], &allowing(&["*"]), None),
+            named_without_effect(&["configuration"], &allowing(&["shell"]), None),
             [
                 ("configuration".into(), InstallationBundle),
                 ("configuration".into(), NotAllowed),
@@ -2017,11 +1988,7 @@ mod tests {
             "naming the bundle's tools leaves them for the installation to allow"
         );
         assert_eq!(
-            named_without_effect(
-                &["*", "configuration"],
-                &allowing(&["*", "configuration"]),
-                None
-            ),
+            named_without_effect(&["configuration"], &allowing(&["*"]), None),
             [("configuration".into(), InstallationBundle)]
         );
         assert_eq!(
@@ -2050,12 +2017,12 @@ mod tests {
         let install = |allow: &[&str]| with_bundles_named_after_tools(allowing(allow));
         for named in [&["*", "settings"][..], &["settings"]] {
             assert_eq!(
-                named_without_effect(named, &install(&["*"]), None),
+                named_without_effect(named, &install(&["file_read"]), None),
                 [("settings".into(), NotAllowed)],
                 "{named:?}"
             );
             assert_eq!(
-                named_without_effect(named, &install(&["*", "settings"]), None),
+                named_without_effect(named, &install(&["file_read", "settings"]), None),
                 [],
                 "{named:?}"
             );
@@ -2174,12 +2141,7 @@ mod tests {
                                 "{tool} by {route} runs unasked: {context}"
                             );
                         }
-                        let recorded = record.allow.iter().any(|name| {
-                            name == tool
-                                || (name == "*"
-                                    && !swage_tool::permission::EXPLICIT_GRANT_TOOLS
-                                        .contains(&tool))
-                        });
+                        let recorded = record.allow.iter().any(|name| name == tool || name == "*");
                         assert_eq!(recorded, given.is_ok(), "{tool} by {route}: {context}");
                     }
                 }
@@ -2215,19 +2177,19 @@ mod tests {
             &'static [ToolWithoutEffectReason],
         );
         let cases: [Case; 9] = [
-            (&["*"], &["settings"], None, None, &[NotAllowed, Denied]),
-            (&["*"], &[], Some(&["*"]), None, &[WithheldByFile]),
+            (&["shell"], &["settings"], None, None, &[NotAllowed, Denied]),
+            (&["*"], &[], Some(&["shell"]), None, &[WithheldByFile]),
             (&["*"], &[], Some(&["*", "settings"]), None, &[]),
             (
                 &["*"],
                 &["settings"],
-                Some(&["*"]),
+                Some(&["shell"]),
                 None,
                 &[WithheldByFile, Denied],
             ),
             (&["*"], &["settings"], Some(&["settings"]), None, &[Denied]),
             (
-                &["*"],
+                &["shell"],
                 &[],
                 None,
                 Some(&["settings"]),
@@ -2280,15 +2242,15 @@ mod tests {
             (&["*"], &["file_*"], &[]),
             (&["*"], &["*"], &[Denied]),
             (&["*"], &["[a-z]*"], &[Denied]),
-            (&["*"], &["file_*", "sh*"], &[Denied]),
+            (&["*"], &["file_*", "sh*", "sett*"], &[Denied]),
             (&["shell"], &[], &[]),
-            // A wildcard does not stand for the one tool granted here.
-            (&["settings"], &[], &[NotAllowed]),
+            // The one tool granted here is not among those there are.
+            (&["channel"], &[], &[NotAllowed]),
             // Lifting this denial would leave the wildcard as it is.
-            (&["settings"], &["shell"], &[NotAllowed]),
-            (&["settings"], &["file_*"], &[NotAllowed]),
+            (&["channel"], &["shell"], &[NotAllowed]),
+            (&["channel"], &["file_*"], &[NotAllowed]),
             (&["shell"], &["shell"], &[NotAllowed]),
-            (&["settings"], &["*"], &[NotAllowed, Denied]),
+            (&["channel"], &["*"], &[NotAllowed, Denied]),
             (&["shell"], &["*"], &[Denied]),
         ];
         let named = |rules: &[ToolWithoutEffectReason]| {
@@ -2308,7 +2270,7 @@ mod tests {
         let install = ruled(&["*"], &["shell"]);
         for (allow, deny, rules) in [
             (None, Some(&["*"][..]), &[WithheldByFile][..]),
-            (Some(&["settings"][..]), None, &[WithheldByFile]),
+            (Some(&["channel"][..]), None, &[WithheldByFile]),
             (Some(&["shell"]), None, &[WithheldByFile]),
             (Some(&["file_read"]), None, &[]),
         ] {
@@ -2329,10 +2291,9 @@ mod tests {
             (&["*"][..], &[][..]),
             (&["**"], &[]),
             (&["[a-z]*"], &[]),
-            (&["file_*", "sh*"], &["*", "settings"]),
-            (&["file_*", "sh*", "settings"], &["*"]),
-            (&["file_*", "sh*", "topic"], &["settings"]),
-            (&["shell"], &["*", "settings"]),
+            (&["file_*", "sh*", "topic", "settings"], &[]),
+            (&["file_*", "sh*", "topic"], &["*"]),
+            (&["shell"], &["*"]),
         ] {
             let mut config = allowing(&["*", "settings"]);
             config.runtime.tools.permissions.deny =
@@ -2361,7 +2322,7 @@ mod tests {
     #[test]
     fn what_a_definition_itself_withholds_is_not_named_without_effect() {
         let applied = under_definition(
-            allowing(&["*"]),
+            allowing(&["topic"]),
             &definition_with(
                 "",
                 None,
@@ -2386,14 +2347,14 @@ mod tests {
     #[test]
     fn a_tool_only_one_side_names_is_neither_allowed_nor_denied() {
         for (install, definition, allowed) in [
-            (vec!["*"], vec!["*", "settings"], vec!["*"]),
-            (vec!["*"], vec!["settings", "topic"], vec!["topic"]),
-            (vec!["*", "settings"], vec!["*"], vec!["*"]),
             (
-                vec!["*", "settings"],
-                vec!["*", "settings"],
-                vec!["*", "settings"],
+                vec!["*"],
+                vec!["settings", "topic"],
+                vec!["settings", "topic"],
             ),
+            (vec!["topic"], vec!["settings", "topic"], vec!["topic"]),
+            (vec!["settings", "topic"], vec!["topic"], vec!["topic"]),
+            (vec!["*", "settings"], vec!["*"], vec!["*"]),
         ] {
             let applied = under_definition(
                 allowing(&install),
@@ -2431,7 +2392,7 @@ mod tests {
                 "keeping".into(),
             )];
 
-        let confined = apply_dispatch_bound(worker, &allowing(&["*"]), &tool_names(&[]));
+        let confined = apply_dispatch_bound(worker, &allowing(&["topic"]), &tool_names(&[]));
         let permissions = super::super::build_permission_config(
             &confined,
             &swage_config::ResolvedConfig::default(),
@@ -2459,9 +2420,10 @@ mod tests {
     fn narrowing_permissions_requires_both_sides_to_grant_security_settings() {
         let name = "security_settings";
         for (worker, bound, expected) in [
-            ("*", "*", false),
-            ("*", name, false),
-            (name, "*", false),
+            ("*", "*", true),
+            ("*", name, true),
+            (name, "topic", false),
+            ("topic", "*", false),
             ("configuration", name, true),
             (name, "configuration", true),
         ] {

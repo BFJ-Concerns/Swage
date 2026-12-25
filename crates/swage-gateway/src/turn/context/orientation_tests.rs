@@ -284,7 +284,7 @@ async fn a_turn_tells_its_agent_which_named_tools_it_was_not_given() {
             instructions: String::new(),
             model_id: None,
             tool_permissions: Some(serde_json::json!({
-                "allow": ["*", "settings"], "deny": [], "bundles": {}
+                "allow": ["topic", "settings"], "deny": [], "bundles": {}
             })),
             skills: vec![],
             output_schema: None,
@@ -309,18 +309,20 @@ async fn a_turn_tells_its_agent_which_named_tools_it_was_not_given() {
     .await
     .unwrap();
     let (provider, captured) = CapturingMultiRoundProvider::new(vec![reply(), reply()]);
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.allow = vec!["topic".into()];
     let state = crate::state::AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         Arc::new(provider),
-        swage_config::ResolvedConfig::default(),
+        config,
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
     for allowed in [false, true] {
         if allowed {
             let mut config = state.active_config();
-            config.runtime.tools.permissions.allow = vec!["*".into(), "settings".into()];
+            config.runtime.tools.permissions.allow = vec!["*".into()];
             *state.runtime_config.write().unwrap() = config;
         }
         let (tx, _rx) = mpsc::unbounded_channel();

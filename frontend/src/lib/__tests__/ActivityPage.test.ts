@@ -622,7 +622,10 @@ describe("ActivityPage", () => {
     component = mount(ActivityPage, { target: document.body });
     await settleUi();
 
-    const approve = buttonNamed("Allow shell for this session");
+    const reach = sectionHeaded("Waiting on you").querySelector("select")!;
+    reach.value = "session";
+    flushSync(() => reach.dispatchEvent(new Event("change", { bubbles: true })));
+    const approve = buttonNamed("Allow");
     expect(approve).toBeDefined();
     flushSync(() => approve!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
     await settleUi();
@@ -641,7 +644,7 @@ describe("ActivityPage", () => {
     component = mount(ActivityPage, { target: document.body });
     await settleUi();
 
-    flushSync(() => buttonNamed("Deny")!.click());
+    flushSync(() => buttonNamed("Don’t allow")!.click());
     await settleUi();
     expect(operatorApi.rejectPendingAction).toHaveBeenCalledWith("approval-1", "denied from the activity page");
     expect(operatorApi.approvePendingAction).not.toHaveBeenCalled();
@@ -671,18 +674,16 @@ describe("ActivityPage", () => {
       (button) => button.textContent?.trim(),
     );
     expect(labels).toEqual([
-      "Allow once",
-      "Allow shell for this session",
-      "Allow shell everywhere",
-      "Deny",
-      "Run without the sandbox for this session",
-      "Deny",
+      "Allow",
+      "Don’t allow",
+      "Run without the sandbox",
+      "Don’t run",
     ]);
     expect(document.querySelector('[aria-label="Call arguments"]')?.textContent).toContain(
       '"command": "make test"',
     );
 
-    const runUnsandboxed = buttonNamed("Run without the sandbox for this session");
+    const runUnsandboxed = buttonNamed("Run without the sandbox");
     flushSync(() => runUnsandboxed!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
     await settleUi();
     expect(operatorApi.approvePendingAction).toHaveBeenCalledWith(

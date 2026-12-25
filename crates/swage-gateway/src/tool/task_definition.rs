@@ -1,5 +1,11 @@
 //! Granted authoring surface for durable task definitions.
-use crate::{state::AppState, tool::Tool};
+use crate::{
+    state::AppState,
+    tool::{
+        Tool,
+        tools_question::{self, DefinedTools},
+    },
+};
 
 #[cfg(test)]
 use crate::tool_executor::GatewayToolContext;
@@ -33,6 +39,35 @@ fn map(error: GatewayError) -> ToolError {
     }
 }
 
+/// What a task that exists may use once a call with `params` has replaced its
+/// definition, where that is not what it may use now. A new task has no tools
+/// to change, and a deleted one is no longer done by anybody.
+pub(crate) async fn changed_tools(
+    state: &AppState,
+    params: &Value,
+) -> Result<Option<DefinedTools>, ToolError> {
+    let (Some("upsert"), Some(id)) = (params["action"].as_str(), params["id"].as_str()) else {
+        return Ok(None);
+    };
+    let stored = state
+        .storage
+        .get_task_definition(id)
+        .await
+        .map_err(|error| map(error.into()))?;
+    let then = tool_permissions(params);
+    Ok(stored
+        .is_some_and(|task| task.tool_permissions != then)
+        .then_some(DefinedTools(then)))
+}
+
+/// The tools the call gives the task, or `None` for no list of its own.
+fn tool_permissions(params: &Value) -> Option<Value> {
+    params
+        .get("tool_permissions")
+        .filter(|tools| !tools.is_null())
+        .cloned()
+}
+
 #[async_trait]
 impl Tool for TaskDefinitionTool {
     fn effect(&self, params: &Value) -> swage_tool::session_policy::CallEffect {
@@ -42,6 +77,13 @@ impl Tool for TaskDefinitionTool {
         } else {
             CallEffect::Act
         }
+    }
+
+    /// What a task that exists may use is part of how limited the agents
+    /// given it are. Whether there is one of that id is found as the call runs
+    /// ([`changed_tools`]).
+    fn may_change_limits(&self, params: &Value) -> bool {
+        params["action"] == "upsert"
     }
 
     fn name(&self) -> &str {
@@ -185,16 +227,18 @@ impl Tool for TaskDefinitionTool {
                         .get("model_id")
                         .and_then(Value::as_str)
                         .map(str::to_owned),
-                    tool_permissions: params
-                        .get("tool_permissions")
-                        .filter(|v| !v.is_null())
-                        .cloned(),
+                    tool_permissions: tool_permissions(&params),
                     output_schema: params
                         .get("output_schema")
                         .filter(|v| !v.is_null())
                         .cloned(),
                     output_max_retries,
                 };
+                crate::service::validate_task_definition(&definition).map_err(map)?;
+                let asked = changed_tools(gateway, &params).await?;
+                tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
+                let now = changed_tools(gateway, &params).await?;
+                tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref())?;
                 crate::service::upsert_task_definition(
                     gateway,
                     definition,
@@ -229,6 +273,7 @@ impl Tool for TaskDefinitionTool {
 mod tests {
     use std::sync::Arc;
 
+    use swage_protocol::client::{question::QuestionSubject, resource::Resource};
     use swage_provider::LlmProvider;
     use swage_storage::{AuditStore, SqliteStorage, TaskDefinitionStore, TopicStore};
     use swage_tool::context::MockToolContext;
@@ -236,6 +281,7 @@ mod tests {
 
     use super::*;
     use crate::test_support::MockProvider;
+    use crate::tool::tools_question::fixture::Person;
 
     fn context() -> (GatewayToolContext, Arc<SqliteStorage>) {
         let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
@@ -309,16 +355,50 @@ mod tests {
         )
         .await
         .expect("create");
-        tool.execute(
-            json!({
-                "action":"upsert",
-                "id":"review",
-                "instructions":"Edited contract."
-            }),
-            &context,
-        )
-        .await
-        .expect("update");
+
+        // Leaving the tools out clears the task's list, which is the
+        // person's to allow; its other fields are not.
+        let refusing = Person::who(false);
+        let refused_by = context.clone().with_questions(Some(refusing.clone()));
+        let reworded = json!({
+            "action":"upsert",
+            "id":"review",
+            "instructions":"First contract.",
+            "model_id":"gpt-5.6",
+            "tool_permissions":{
+                "allow":["file_read"],
+                "deny":[],
+                "bundles":{},
+                "require_approval":[]
+            },
+            "output_schema":{"type":"object"},
+            "output_max_retries":2
+        });
+        tool.execute(reworded, &refused_by)
+            .await
+            .expect("its tools stay as they are");
+        assert!(refusing.asked().is_empty());
+        let edited = json!({
+            "action":"upsert",
+            "id":"review",
+            "instructions":"Edited contract."
+        });
+        tool.execute(edited.clone(), &refused_by)
+            .await
+            .expect_err("the person said no");
+        assert_eq!(
+            refusing.asked(),
+            [QuestionSubject::for_resource(&Resource::the_limits())]
+        );
+        let kept = storage
+            .get_task_definition("review")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.instructions, "First contract.");
+        assert!(kept.tool_permissions.is_some());
+        let allowed_by = context.clone().with_questions(Some(Person::who(true)));
+        tool.execute(edited, &allowed_by).await.expect("update");
 
         let listed = tool
             .execute(json!({"action":"list"}), &context)
@@ -332,10 +412,10 @@ mod tests {
             .into_iter()
             .filter(|event| event.entity_kind == "task_definition")
             .collect();
-        assert_eq!(changes.len(), 2);
+        assert_eq!(changes.len(), 3);
         let edited = changes
             .iter()
-            .find(|event| event.metadata["prior_state"]["instructions"] == "First contract.")
+            .find(|event| event.metadata["new_state"]["instructions"] == "Edited contract.")
             .expect("update audit");
         assert_eq!(
             edited.metadata["new_state"]["instructions"],

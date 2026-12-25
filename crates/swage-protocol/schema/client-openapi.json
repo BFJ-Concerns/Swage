@@ -81,6 +81,21 @@
             "type": "string"
           },
           {
+            "const": "schedule",
+            "description": "Every question it covers in runs of the same schedule, now and later.",
+            "type": "string"
+          },
+          {
+            "const": "task",
+            "description": "Every question it covers in work done under the same task definition.",
+            "type": "string"
+          },
+          {
+            "const": "agent",
+            "description": "Every question it covers in sessions of the same agent.",
+            "type": "string"
+          },
+          {
             "const": "everywhere",
             "description": "Every question it covers in any session of the install.",
             "type": "string"
@@ -243,6 +258,14 @@
           "agent_id": {
             "type": "string"
           },
+          "asked_in_turn": {
+            "description": "The turn whose call met the question, which it keeps when the question\nis left to its conversation.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -256,6 +279,14 @@
           },
           "prompt": {
             "type": "string"
+          },
+          "schedule_id": {
+            "description": "The schedule whose work asks.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "subject": {
             "$ref": "#/components/schemas/QuestionSubject",
@@ -3184,6 +3215,13 @@
           "sandbox_network": {
             "$ref": "#/components/schemas/SandboxNetwork",
             "description": "What a sandboxed command reaches on the network."
+          },
+          "waits_for_yes": {
+            "description": "What waits for the person's yes before an agent has it, each by its\nname, such as `administrator` or `login:Bank`; `private` is the\nprivate places together. How freely agents run and this list itself\nalways wait, and are not listed.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -3192,6 +3230,7 @@
           "require_approval",
           "access_gate",
           "permission_preset",
+          "waits_for_yes",
           "questions_skipped",
           "local_sockets",
           "egress_hosts",
@@ -4340,6 +4379,33 @@
           "version",
           "retrieved_at",
           "passage"
+        ],
+        "type": "object"
+      },
+      "LackedResource": {
+        "description": "One resource a call lacked.",
+        "properties": {
+          "because": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RefusedBecause"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "description": "The resource's name, as a call names it.",
+            "type": "string"
+          },
+          "standing": {
+            "$ref": "#/components/schemas/Standing"
+          }
+        },
+        "required": [
+          "name",
+          "standing"
         ],
         "type": "object"
       },
@@ -6040,16 +6106,26 @@
         ]
       },
       "PermissionPreset": {
-        "description": "How much a session asks before it acts, and how it is confined.",
+        "description": "How freely an agent runs.\n\n`Workspace` is the default for ever, because it is what a setting nobody\nwrote has always meant: a release that starts new installs on another way\nwrites that way into their configuration, so an install that upgrades\nkeeps what it had.",
         "oneOf": [
           {
             "const": "workspace",
-            "description": "Works inside its granted locations without asking, sandboxed; asks\nat the boundary.",
+            "description": "Only what the person gave it. It cannot take more; it can ask.",
             "type": "string"
           },
           {
             "const": "read_only",
-            "description": "Reads, searches and browses; refuses to act, and asks nothing.",
+            "description": "Reads, searches and browses, and refuses to act. It asks only before\na change to how freely an agent works, its own included.",
+            "type": "string"
+          },
+          {
+            "const": "takes_what_it_needs",
+            "description": "What the person gave it, and whatever else it names, with nobody\nasked but for what waits for a yes.",
+            "type": "string"
+          },
+          {
+            "const": "unrestricted_but_asks",
+            "description": "Everything, with nobody asked but for what waits for a yes.",
             "type": "string"
           },
           {
@@ -7804,10 +7880,10 @@
             "type": "object"
           },
           {
-            "description": "Activation or a direct call to a bundled script. A remembered\nanswer covers this exact definition and all files in its directory.",
+            "description": "Activation or a direct call to a bundled script. A remembered\nanswer covers the skill in this directory, however its files change.",
             "properties": {
               "digest": {
-                "description": "The lowercase hex SHA-384 of the whole bundle, every file's path,\nmode and bytes, so that a changed file is asked about again.",
+                "description": "The lowercase hex SHA-384 of the whole bundle, every file's path,\nmode and bytes: the version that was asked about. The copy that is\nrun is checked against it.",
                 "type": "string"
               },
               "directory": {
@@ -7896,6 +7972,48 @@
             "type": "object"
           },
           {
+            "description": "Using a named thing of a kind with no subject of its own above\n([`QuestionSubject::for_resource`]).",
+            "properties": {
+              "kind": {
+                "const": "resource",
+                "type": "string"
+              },
+              "resource": {
+                "$ref": "#/components/schemas/Resource"
+              }
+            },
+            "required": [
+              "kind",
+              "resource"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Everything the runs of a schedule will use that waits for a yes,\nasked as the schedule is made so that no run has to. A yes is\nremembered as one answer for each ([`QuestionSubject::allows`]).",
+            "properties": {
+              "kind": {
+                "const": "schedule_needs",
+                "type": "string"
+              },
+              "needs": {
+                "items": {
+                  "$ref": "#/components/schemas/Resource"
+                },
+                "type": "array"
+              },
+              "schedule_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "schedule_id",
+              "needs"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Running the turn's commands without the sandbox.",
             "properties": {
               "kind": {
@@ -7918,6 +8036,24 @@
             },
             "required": [
               "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Keeping a change an agent made to something the person may be\nreaching Swage through: the model that answers, the voice, or a\nlinked chat. The change is in force while the question waits, and is\nundone unless the person says to keep it.",
+            "properties": {
+              "change": {
+                "description": "What was changed, in the person's words.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "keep_change",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "change"
             ],
             "type": "object"
           }
@@ -8338,6 +8474,41 @@
         ],
         "type": "object"
       },
+      "RefusedBecause": {
+        "description": "Why a resource that was named is not open, where the standing alone does\nnot say.",
+        "oneOf": [
+          {
+            "const": "declined",
+            "description": "The person was asked and said no.",
+            "type": "string"
+          },
+          {
+            "const": "unanswered",
+            "description": "The person was asked and the question ended with no answer.",
+            "type": "string"
+          },
+          {
+            "const": "waiting",
+            "description": "The person has been asked and has not answered yet. The question\nwaits for them, and the work is told when they answer.",
+            "type": "string"
+          },
+          {
+            "const": "nobody_to_ask",
+            "description": "It waits for a yes and this run has nobody to put the question to.",
+            "type": "string"
+          },
+          {
+            "const": "not_found",
+            "description": "There is no such thing on that machine.",
+            "type": "string"
+          },
+          {
+            "const": "not_offered",
+            "description": "Nothing opens this kind of thing to a run by its name, or not on the\nmachine named.",
+            "type": "string"
+          }
+        ]
+      },
       "RelaxedCheck": {
         "description": "One check standing below the shipped default, and where it was relaxed.",
         "properties": {
@@ -8456,6 +8627,55 @@
             "required": [
               "scope",
               "topic_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "schedule_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "const": "schedule",
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope",
+              "schedule_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "scope": {
+                "const": "task",
+                "type": "string"
+              },
+              "task_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "scope": {
+                "const": "agent",
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope",
+              "agent_id"
             ],
             "type": "object"
           },
@@ -8666,6 +8886,193 @@
         "required": [
           "tokens",
           "source"
+        ],
+        "type": "object"
+      },
+      "Resource": {
+        "description": "One thing an agent could use, on the machine that has it.",
+        "properties": {
+          "item": {
+            "$ref": "#/components/schemas/ResourceItem"
+          },
+          "machine": {
+            "description": "The device that has it, by its registered id. Absent for the machine\nthe run works on, which is what an agent means when it names none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      },
+      "ResourceItem": {
+        "description": "The kinds of thing an agent could use.",
+        "oneOf": [
+          {
+            "description": "A folder and everything in it, except the private places inside it,\neach of which is a folder of its own to ask for.",
+            "properties": {
+              "access": {
+                "$ref": "#/components/schemas/LocationAccess"
+              },
+              "kind": {
+                "const": "folder",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "path",
+              "access"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A tool, by the name it is registered under.",
+            "properties": {
+              "kind": {
+                "const": "tool",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A stored login, by the name the person gave it.",
+            "properties": {
+              "kind": {
+                "const": "login",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Something a person can change in Swage.",
+            "properties": {
+              "kind": {
+                "const": "setting",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A site the browser opens, by its host name in lower case.",
+            "properties": {
+              "host": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "site",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "host"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A service listening on this machine, by the path of its socket or of\na folder of sockets.",
+            "properties": {
+              "kind": {
+                "const": "local_service",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Administrator rights.",
+            "properties": {
+              "kind": {
+                "const": "administrator",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Running something where Swage's limits do not hold it.",
+            "properties": {
+              "kind": {
+                "const": "unconfined",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ResourceRefusal": {
+        "description": "What a call was refused, in the one form a refusal takes whichever tool\nran into it: the whole of a call's error where nothing ran, and the\n`refused` field of a result where a command ran and was stopped at\nsomething.",
+        "properties": {
+          "lacks": {
+            "description": "What the call lacked. Empty where a command was stopped by a limit of\nSwage's and its own complaint does not say at what.",
+            "items": {
+              "$ref": "#/components/schemas/LackedResource"
+            },
+            "type": "array"
+          },
+          "name_in": {
+            "description": "The call parameter that names more, where the tool takes one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "open": {
+            "description": "The names of what is open to the run now, of the kinds it lacked.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lacks",
+          "open"
         ],
         "type": "object"
       },
@@ -8983,6 +9390,16 @@
                 "type": "null"
               }
             ]
+          },
+          "waits_for_yes": {
+            "description": "The whole list, in place of the one stored.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -9205,6 +9622,13 @@
       "Schedule": {
         "description": "A schedule as returned by the API.",
         "properties": {
+          "allowed": {
+            "description": "What the person has allowed every run of it. A change to its\ninstructions takes nothing from this.",
+            "items": {
+              "$ref": "#/components/schemas/QuestionSubject"
+            },
+            "type": "array"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -10022,6 +10446,11 @@
             "type": "string"
           },
           {
+            "const": "waits_for_yes",
+            "description": "What waits for the person's yes before an agent has it.",
+            "type": "string"
+          },
+          {
             "const": "local_sockets",
             "description": "The local sockets a sandboxed command is kept from: all but its own\nand the few every command needs.",
             "type": "string"
@@ -10101,6 +10530,15 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "waits_for_yes": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
             ]
           }
         },
@@ -11330,6 +11768,43 @@
             "type": "object"
           },
           {
+            "description": "A message this client sent was the person's answer to a question that\nwas open in the conversation, and was taken as that. It is not\nrecorded as a message: the question keeps the answer, and the view\ntakes the sent text away.",
+            "properties": {
+              "allowed": {
+                "description": "Whether the answer allows what was asked.",
+                "type": "boolean"
+              },
+              "approval_id": {
+                "description": "The question it answered.",
+                "format": "uuid",
+                "type": "string"
+              },
+              "client_id": {
+                "description": "The client id the message was sent with, when it carried one.",
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "scope": {
+                "$ref": "#/components/schemas/AnswerScope",
+                "description": "How far a yes reaches."
+              },
+              "type": {
+                "const": "message_answered",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "approval_id",
+              "allowed",
+              "scope"
+            ],
+            "type": "object"
+          },
+          {
             "description": "The identified turn ended on this error. Its recorded requests name\nthe same turn, including requests announced after a view reconnects.",
             "properties": {
               "code": {
@@ -12379,6 +12854,31 @@
           "comfortable"
         ],
         "type": "string"
+      },
+      "Standing": {
+        "description": "How a run stands towards one resource, freest first.",
+        "oneOf": [
+          {
+            "const": "has",
+            "description": "The run has it.",
+            "type": "string"
+          },
+          {
+            "const": "can_take",
+            "description": "The run has it as soon as it names it, with nobody asked.",
+            "type": "string"
+          },
+          {
+            "const": "must_ask",
+            "description": "It waits for the person's yes.",
+            "type": "string"
+          },
+          {
+            "const": "cannot_have",
+            "description": "The run cannot have it, and nobody is asked.",
+            "type": "string"
+          }
+        ]
       },
       "StartInlineWorkflowRunRequest": {
         "properties": {
@@ -18423,6 +18923,23 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "refused_in",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "refused_to_schedules",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

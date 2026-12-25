@@ -2,6 +2,7 @@
 import type { DeliveryRoutingRequest } from "./DeliveryRoutingRequest";
 import type { GateConfig } from "./GateConfig";
 import type { GateWarning } from "./GateWarning";
+import type { QuestionSubject } from "./QuestionSubject";
 import type { ScheduleCreator } from "./ScheduleCreator";
 import type { ScheduleScript } from "./ScheduleScript";
 import type { ScheduleSpec } from "./ScheduleSpec";
@@ -21,7 +22,12 @@ creator: ScheduleCreator, routing: DeliveryRoutingRequest, gate?: GateConfig | n
  * Declaration-time flags on the gate, derived from it as stored; empty
  * when there is no gate or nothing to flag.
  */
-gate_warnings?: Array<GateWarning>, script?: ScheduleScript | null,
+gate_warnings?: Array<GateWarning>,
+/**
+ * What the person has allowed every run of it. A change to its
+ * instructions takes nothing from this.
+ */
+allowed?: Array<QuestionSubject>, script?: ScheduleScript | null,
 /**
  * The latest run of this schedule's script: when it ran, whether it
  * failed, and the opening of what it wrote. The run itself keeps the

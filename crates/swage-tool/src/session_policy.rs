@@ -42,6 +42,12 @@ pub enum CallEffect {
     Admit,
 }
 
+/// Whether a call waits for the person's yes whoever attends: one that opens
+/// something to later turns, or that changes what holds an agent.
+fn needs_yes(tool: &dyn Tool, args: &Value) -> bool {
+    tool.effect(args) == CallEffect::Admit || tool.changes_limits(args)
+}
+
 /// Inputs resolved for a session. The person's confirmation of a switch to
 /// unrestricted precedes storing the selection. A requested sandbox that
 /// fails to start still goes through the sandbox failure decision.
@@ -78,32 +84,50 @@ impl SessionPolicy {
     }
 
     pub fn reviews_calls(&self) -> bool {
-        self.preset == PermissionPreset::Workspace && !self.skip_questions
+        let asks = match self.preset {
+            PermissionPreset::Workspace
+            | PermissionPreset::TakesWhatItNeeds
+            | PermissionPreset::UnrestrictedButAsks => true,
+            PermissionPreset::ReadOnly | PermissionPreset::Unrestricted => false,
+        };
+        asks && !self.skip_questions
     }
 
     /// Use the same grant check for dispatch and for the settings account of
     /// which tools can ask. A remembered tool answer covers only its review,
     /// and only where it is an answer to this call's own subject
     /// (`crate::approval_subject`).
+    ///
+    /// Who attends makes no difference: a turn nobody attends leaves the
+    /// question with the person. Otherwise an agent that must ask before a
+    /// tool would have it unasked by making a schedule, or by delegating.
     pub fn check_call(
         &self,
         grants: &PermissionConfig,
         tool: &dyn Tool,
         args: &Value,
-        attendance: TurnAttendance,
         sandboxed: bool,
         answered: impl FnOnce(&QuestionSubject) -> bool,
     ) -> Result<PermissionCheckResult, ToolError> {
         use PermissionCheckResult::{Allowed, RequiresApproval};
         let review = check_permission(grants, tool.name())?;
         let effect = tool.effect(args);
-        if effect != CallEffect::Observe && !self.preset.allows_changes() {
+        // What holds agents is changed on the person's yes in every session,
+        // the read-only one and the unrestricted one too: a person who can
+        // only speak to an agent must be able to change it from either. Where
+        // questions are skipped there is no yes, so read-only stays as it is.
+        let limits = tool.changes_limits(args) && !self.skip_questions;
+        let asks_as_it_runs = tool.may_change_limits(args) && !self.skip_questions;
+        if effect != CallEffect::Observe
+            && !self.preset.allows_changes()
+            && !(limits || asks_as_it_runs)
+        {
             return Err(ToolError::PermissionDenied {
                 name: tool.name().into(),
                 reason: PermissionDeniedReason::ReadOnlySession,
             });
         }
-        if !self.reviews_calls() || attendance == TurnAttendance::Unattended {
+        if !(limits || self.reviews_calls()) {
             return Ok(Allowed);
         }
         // A call the session meant to sandbox that runs outside the sandbox
@@ -111,7 +135,7 @@ impl SessionPolicy {
         // configuration switched off is a relaxation of that check alone,
         // so it adds no review. A call admitting code the sandbox cannot
         // confine is reviewed whatever the sandbox.
-        let unconfined = effect == CallEffect::Admit
+        let unconfined = needs_yes(tool, args)
             || (effect != CallEffect::Observe && self.sandbox_enabled && !sandboxed);
         let review = if unconfined && review == Allowed {
             RequiresApproval {
@@ -189,11 +213,14 @@ impl SessionPolicy {
                 Reach::Refuse("Outside this read-only session's allowed locations and sites".into())
             }
             (PermissionPreset::Unrestricted, _) => Reach::AllowAndRecord(target, subject),
-            (_, TurnAttendance::Unattended) if !self.allow_unanswered_unattended => {
-                Reach::Refuse("No allowance covers this unattended request".into())
+            (_, TurnAttendance::Unattended) if self.allow_unanswered_unattended => {
+                Reach::AllowAndRecord(target, subject)
             }
-            (_, TurnAttendance::Attended) if !self.skip_questions => Reach::Ask(subject),
-            _ => Reach::AllowAndRecord(target, subject),
+            (_, TurnAttendance::Attended) if self.skip_questions => {
+                Reach::AllowAndRecord(target, subject)
+            }
+            // Where nobody attends, the question is left with the person.
+            _ => Reach::Ask(subject),
         }
     }
 }
@@ -225,6 +252,9 @@ mod tests {
         fn effect(&self, _params: &Value) -> CallEffect {
             self.effect
         }
+        fn changes_limits(&self, _params: &Value) -> bool {
+            self.name == LIMITS.name
+        }
         fn parameters(&self) -> Value {
             json!({"type": "object"})
         }
@@ -248,6 +278,10 @@ mod tests {
     const SHELL: Probe = Probe {
         name: "shell",
         effect: CallEffect::Run,
+    };
+    const LIMITS: Probe = Probe {
+        name: "security_settings",
+        effect: CallEffect::Act,
     };
     const INSTALL: Probe = Probe {
         name: "plugin_package",
@@ -285,14 +319,7 @@ mod tests {
         tool: &Probe,
         sandboxed: bool,
     ) -> Result<PermissionCheckResult, ToolError> {
-        policy.check_call(
-            grants,
-            tool,
-            &Value::Null,
-            TurnAttendance::Attended,
-            sandboxed,
-            |_| false,
-        )
+        policy.check_call(grants, tool, &Value::Null, sandboxed, |_| false)
     }
 
     fn asks(result: Result<PermissionCheckResult, ToolError>) -> bool {
@@ -316,6 +343,31 @@ mod tests {
                 })
             ));
         }
+    }
+
+    /// Someone who can only speak to an agent gets out of read-only by a yes,
+    /// and where questions are skipped there is none to give.
+    #[test]
+    fn a_read_only_session_asks_before_what_holds_agents_is_changed() {
+        let all = grants(&["*"], &[], &[]);
+        assert!(asks(check(
+            policy(PermissionPreset::ReadOnly, false),
+            &all,
+            &LIMITS,
+            true
+        )));
+        assert!(matches!(
+            check(
+                policy(PermissionPreset::ReadOnly, true),
+                &all,
+                &LIMITS,
+                true
+            ),
+            Err(ToolError::PermissionDenied {
+                reason: PermissionDeniedReason::ReadOnlySession,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -365,19 +417,6 @@ mod tests {
             PermissionCheckResult::Allowed,
             "a session that skips questions admits without asking"
         );
-        let unattended = policy(PermissionPreset::Workspace, false).check_call(
-            &all,
-            &INSTALL,
-            &Value::Null,
-            TurnAttendance::Unattended,
-            true,
-            |_| false,
-        );
-        assert_eq!(
-            unattended.unwrap(),
-            PermissionCheckResult::Allowed,
-            "an unattended turn admits without asking"
-        );
     }
 
     #[test]
@@ -399,27 +438,12 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_or_a_reviewed_caller_passes_the_review() {
+    fn only_an_answer_passes_the_review() {
         let workspace = policy(PermissionPreset::Workspace, false);
         let gated = grants(&["*"], &[], &["file_write"]);
-        let answered = workspace.check_call(
-            &gated,
-            &WRITE,
-            &Value::Null,
-            TurnAttendance::Attended,
-            true,
-            |_| true,
-        );
+        let answered = workspace.check_call(&gated, &WRITE, &Value::Null, true, |_| true);
         assert_eq!(answered.unwrap(), PermissionCheckResult::Allowed);
-        let unattended = workspace.check_call(
-            &gated,
-            &WRITE,
-            &Value::Null,
-            TurnAttendance::Unattended,
-            true,
-            |_| false,
-        );
-        assert_eq!(unattended.unwrap(), PermissionCheckResult::Allowed);
+        assert!(asks(check(workspace, &gated, &WRITE, true)));
     }
 
     #[test]
@@ -435,7 +459,7 @@ mod tests {
         ));
         assert!(matches!(
             policy(PermissionPreset::Workspace, false).unanswered((), site(), unattended),
-            Reach::Refuse(_)
+            Reach::Ask(_)
         ));
         assert!(matches!(
             policy(PermissionPreset::ReadOnly, true).unanswered((), site(), attended),

@@ -128,5 +128,5 @@ Neither of these takes the place of the denial:
   person in the conversation can switch it to **Workspace** without a
   question, and a topic's own `permission_preset` replaces it.
 - **A review** (`require_approval = ["shell", "python_execute"]`). It pauses a
-  call only in a session someone attends. A schedule's or a channel's turn, or
-  one that skips questions, runs the call without asking.
+  call until you answer, and only while questions are not skipped and the
+  preset is not **Unrestricted**: either runs the call without asking.

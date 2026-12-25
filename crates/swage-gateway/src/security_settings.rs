@@ -42,6 +42,7 @@ use swage_config::{HierarchyLevel, configuration_hierarchy};
 use swage_core::ScopeLocation;
 use swage_protocol::client::access::AccessGateMode;
 use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::resource::WaitsForYes;
 use swage_protocol::client::security_settings::{
     EffectiveSecurityChecks, RelaxedCheck, SaveSecuritySettingsRequest, SecurityCheck,
     SecurityOverrides, SecuritySettingsResponse, SettingsScope,
@@ -268,9 +269,10 @@ async fn last_record(
 }
 
 /// A reading as a record holds it. Records are never rewritten, and those
-/// release 0.1.0 made say nothing of what commands may reach or are given:
-/// each such list reads as empty, so one the configuration already sets is
-/// recorded as the gateway first starts with it.
+/// release 0.1.0 made say nothing of what commands may reach or are given,
+/// nor of what waits for the person's yes: the first read as empty and the
+/// last as the list Swage ships with, so what the configuration already sets
+/// is recorded as the gateway first starts with it.
 fn read_record(mut recorded: serde_json::Value) -> Result<RecordedReading, ApiError> {
     if let Some(effective) = recorded["effective"].as_object_mut() {
         for list in ["local_sockets", "egress_hosts", "environment_passthrough"] {
@@ -278,6 +280,9 @@ fn read_record(mut recorded: serde_json::Value) -> Result<RecordedReading, ApiEr
                 .entry(list)
                 .or_insert_with(|| serde_json::json!([]));
         }
+        effective
+            .entry("waits_for_yes")
+            .or_insert_with(|| serde_json::json!(WaitsForYes::shipped()));
     }
     serde_json::from_value(recorded).map_err(snapshot_error)
 }
@@ -535,6 +540,7 @@ impl ResolvedScope {
             require_approval: config.runtime.tools.permissions.require_approval.clone(),
             access_gate: config.server.access,
             permission_preset: config.permission_preset,
+            waits_for_yes: config.waits_for_yes.to_vec(),
             questions_skipped: config.dangerously_skip_permissions
                 || state.config.dangerously_skip_permissions,
             local_sockets: config.sandbox.local_sockets.clone(),
@@ -686,6 +692,10 @@ impl ResolvedScope {
             permission_preset: overrides
                 .permission_preset
                 .unwrap_or(base.permission_preset),
+            waits_for_yes: overrides
+                .waits_for_yes
+                .clone()
+                .unwrap_or_else(|| base.waits_for_yes.clone()),
             questions_skipped: state.config.dangerously_skip_permissions
                 || skip_questions.unwrap_or(base.questions_skipped),
             local_sockets: overrides
@@ -742,6 +752,7 @@ fn shipped_defaults() -> EffectiveSecurityChecks {
         require_approval: permissions.require_approval,
         access_gate: swage_config::ServerConfig::default().access,
         permission_preset: Default::default(),
+        waits_for_yes: WaitsForYes::shipped(),
         questions_skipped: false,
         local_sockets: sandbox.local_sockets,
         egress_hosts: sandbox.egress_hosts,
@@ -821,6 +832,17 @@ fn relaxations(
                 .into(),
         });
     }
+    let no_longer_waits = names_left_out(&defaults.waits_for_yes, &effective.waits_for_yes);
+    if !no_longer_waits.is_empty() {
+        relaxed.push(RelaxedCheck {
+            check: SecurityCheck::WaitsForYes,
+            relaxed_by: relaxed_by(|overrides| overrides.waits_for_yes.is_some()),
+            detail: format!(
+                "Agents that take what they need have these without your yes: {}.",
+                no_longer_waits.join(", ")
+            ),
+        });
+    }
     // A list that says what commands have beyond the shipped default is a
     // check relaxed, though the page also shows the list: a reader told that
     // every shipped check is in force takes it that commands reach nothing
@@ -868,6 +890,14 @@ fn relaxations(
     relaxed
 }
 
+/// The names on `list` that `other` leaves out.
+fn names_left_out(list: &[WaitsForYes], other: &[WaitsForYes]) -> Vec<String> {
+    list.iter()
+        .filter(|entry| !other.contains(entry))
+        .map(ToString::to_string)
+        .collect()
+}
+
 /// What a save did to the checks, each named with the way it moved. The
 /// approval prompts move by the tools a turn asks about (`*_gated`, bundles
 /// expanded), so a tool outside the shipped list counts, and a bundle in
@@ -882,6 +912,7 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
         SecurityCheck::ApprovalPrompts,
         SecurityCheck::AccessGate,
         SecurityCheck::SessionPreset,
+        SecurityCheck::WaitsForYes,
     ]
     .into_iter()
     .filter_map(|check| {
@@ -909,6 +940,23 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
                 } else {
                     return None;
                 }
+            }
+            // Named one by one, since moving one thing on or off is the
+            // whole of most changes to the list.
+            SecurityCheck::WaitsForYes => {
+                let (before, after) = (
+                    &prior.effective.waits_for_yes,
+                    &current.effective.waits_for_yes,
+                );
+                let moved: Vec<String> = [
+                    ("now waits for a yes", names_left_out(after, before)),
+                    ("no longer waits for a yes", names_left_out(before, after)),
+                ]
+                .into_iter()
+                .filter(|(_, names)| !names.is_empty())
+                .map(|(now, names)| format!("{} {now}", names.join(" and ")))
+                .collect();
+                return (!moved.is_empty()).then(|| moved.join(", "));
             }
             SecurityCheck::Sandbox => relaxation_movement(before, after, || None)?,
             SecurityCheck::AccessGate => relaxation_movement(before, after, || {
@@ -1034,6 +1082,7 @@ fn check_name(check: SecurityCheck) -> &'static str {
         SecurityCheck::ApprovalPrompts => "approval prompts",
         SecurityCheck::AccessGate => "access gate",
         SecurityCheck::SessionPreset => "session preset",
+        SecurityCheck::WaitsForYes => "what waits for a yes",
         SecurityCheck::LocalSockets => "local sockets",
         SecurityCheck::CommandEnvironment => "command environment",
     }
@@ -1074,6 +1123,7 @@ fn overrides_from_partial(partial: &swage_config::PartialConfig) -> SecurityOver
             .and_then(|tools| tools.permissions.require_approval.clone()),
         access_gate: partial.server.as_ref().and_then(|server| server.access),
         permission_preset: partial.permission_preset,
+        waits_for_yes: partial.waits_for_yes.clone(),
         local_sockets: partial
             .sandbox
             .as_ref()
@@ -1130,6 +1180,9 @@ fn apply_overrides(
     if let Some(preset) = overrides.permission_preset {
         partial.permission_preset = preset;
     }
+    if let Some(list) = &overrides.waits_for_yes {
+        partial.waits_for_yes = list.clone();
+    }
     if let Some(access) = overrides.access_gate {
         partial.server.get_or_insert_with(Default::default).access = access;
     }
@@ -1161,6 +1214,11 @@ fn apply_to_active_config(state: &AppState, partial: &swage_config::PartialConfi
         .and_then(|tools| tools.permissions.require_approval.clone())
         .unwrap_or_else(|| swage_config::ToolPermissionConfig::default().require_approval);
     config.permission_preset = partial.permission_preset.unwrap_or_default();
+    config.waits_for_yes = partial
+        .waits_for_yes
+        .clone()
+        .map(swage_config::model::WaitsForYesList)
+        .unwrap_or_default();
     config.server.access = partial
         .server
         .as_ref()
@@ -1308,6 +1366,7 @@ mod tests {
             SettingsScope::Install,
             save(SecurityOverrides {
                 permission_preset: None,
+                waits_for_yes: None,
                 sandbox_enabled: Some(false),
                 sandbox_network: None,
                 access_gate: Some(AccessGateMode::Warn),
@@ -1352,6 +1411,7 @@ mod tests {
             SettingsScope::Install,
             save(SecurityOverrides {
                 permission_preset: None,
+                waits_for_yes: None,
                 sandbox_enabled: Some(false),
                 sandbox_network: None,
                 require_approval: Some(vec![]),
@@ -1585,6 +1645,7 @@ mod tests {
             && overrides.require_approval.is_none()
             && overrides.access_gate.is_none()
             && overrides.permission_preset.is_none()
+            && overrides.waits_for_yes.is_none()
             && overrides.local_sockets.is_none()
             && overrides.egress_hosts.is_none()
     }
@@ -1786,11 +1847,32 @@ mod tests {
             .metadata["new_state"]
             .clone();
         let effective = recorded["effective"].as_object_mut().unwrap();
-        for list in ["local_sockets", "egress_hosts", "environment_passthrough"] {
+        for list in [
+            "local_sockets",
+            "egress_hosts",
+            "environment_passthrough",
+            "waits_for_yes",
+        ] {
             effective.remove(list).expect("a list of its own");
         }
-        let earlier = read_record(recorded).expect("still reads");
+        // The start then meets the record as release 0.1.0 wrote it.
+        let earlier = read_record(recorded.clone()).expect("still reads");
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE audit_events
+                     SET metadata_json = json_set(metadata_json, '$.new_state', json(?1))",
+                    [recorded.to_string()],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
         assert!(earlier.response.effective.local_sockets.is_empty());
+        assert_eq!(
+            earlier.response.effective.waits_for_yes,
+            WaitsForYes::shipped()
+        );
 
         state
             .runtime_config
@@ -2001,6 +2083,34 @@ mod tests {
                 "security settings saved for the install: approval prompts tightened",
                 "security settings saved for the install: approval prompts relaxed",
                 "security settings saved for the install: no check relaxed or restored",
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thing_moved_on_or_off_what_waits_for_a_yes_applies_at_once_and_is_named() {
+        let (state, storage, _root) = fixture().await;
+        for list in [
+            serde_json::json!(["administrator", "private"]),
+            serde_json::json!(["administrator", "private", "login:Bank"]),
+        ] {
+            save_security_settings(
+                &state,
+                SettingsScope::Install,
+                serde_json::from_value(serde_json::json!({"waits_for_yes": list})).unwrap(),
+            )
+            .await
+            .expect("save");
+            let applied = serde_json::to_value(state.active_config().waits_for_yes).unwrap();
+            assert_eq!(applied, list);
+        }
+        let mut summaries = security_summaries(&storage).await;
+        summaries.sort();
+        assert_eq!(
+            summaries,
+            [
+                "security settings saved for the install: login:Bank now waits for a yes",
+                "security settings saved for the install: unconfined no longer waits for a yes",
             ]
         );
     }
@@ -2416,6 +2526,7 @@ mod tests {
             fixture_with_tools(vec![Arc::new(crate::tool::file_write::FileWriteTool)]).await;
         let overrides = |require_approval: Vec<RequireApprovalEntry>| SecurityOverrides {
             permission_preset: None,
+            waits_for_yes: None,
             sandbox_enabled: Some(false),
             sandbox_network: None,
             access_gate: None,

@@ -860,46 +860,85 @@ pub async fn apply_settings_change(
             .map(|(setting, _)| setting)
             .collect(),
     };
-    let named: Vec<String> = change.keys().cloned().collect();
-    change_settings_adopting(state, caller, &adopting, |document| {
-        let mut base = serde_json::to_value(&*document)
-            .map_err(|error| ApiError::validation(error.to_string()))?;
-        let config = state.active_config();
-        let running = serde_json::to_value(&config.runtime)
-            .map_err(|error| ApiError::validation(error.to_string()))?;
-        refuse_what_a_change_cannot_carry(&config, &base, &running, &change)?;
-        let general = swage_protocol::client::runtime_settings::general_save_fields();
-        for section in &named {
-            if let Some(fields) = general.get(section) {
-                let values: serde_json::Map<String, Value> = fields
-                    .iter()
-                    .filter_map(|field| {
-                        running[section.as_str()]
-                            .get(field)
-                            .map(|value| (field.clone(), value.clone()))
-                    })
-                    .collect();
-                base[section.as_str()] = Value::Object(values);
-            }
-        }
-        let mut changed = base.clone();
-        swage_protocol::client::settings_change::lay_over(&mut changed, change.clone());
-        if made_by == ChangeMadeBy::Agent {
-            refuse_what_an_agent_may_not_reach(&base, &changed, &change)?;
-        }
-        *document = serde_json::from_value(changed).map_err(|error| {
-            ApiError::validation(format!(
-                "The change does not fit the Settings document: {error}."
-            ))
-        })?;
-        clear_what_a_save_would_keep(document, &change)?;
-        settle_the_named_default(document, &change)?;
-        Ok(SettingsEdit {
-            action: "change_settings",
-            summary: format!("changed {}", named.join(", ")),
-        })
+    change_settings_adopting(state, caller, &adopting, |document, listings| {
+        lay_change_over(state, document, listings, made_by, &change)
     })
     .await
+}
+
+/// Put settings back that an agent changed. `still_to_go_back` is asked under
+/// the configuration write lock for the change that does it, so a value
+/// somebody saves meanwhile is seen and left; where it names none, nothing is
+/// saved. Returns whether anything was.
+pub(crate) async fn put_settings_back(
+    state: &AppState,
+    caller: ConfigChangeCaller<'_>,
+    still_to_go_back: impl FnOnce() -> serde_json::Map<String, Value>,
+) -> Result<bool, ApiError> {
+    let mut nothing_left = false;
+    let saved = change_settings_adopting(state, caller, &[], |document, listings| {
+        let change = still_to_go_back();
+        if change.is_empty() {
+            nothing_left = true;
+            return Err(ApiError::validation(
+                "Nothing is left of the change to put back.".to_owned(),
+            ));
+        }
+        lay_change_over(state, document, listings, ChangeMadeBy::Person, &change)
+    })
+    .await;
+    match saved {
+        Ok(_) => Ok(true),
+        Err(_) if nothing_left => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Lay `change` over the document a save starts from.
+fn lay_change_over(
+    state: &AppState,
+    document: &mut SaveSettingsRequest,
+    listings: &mut swage_config::ModelListings,
+    made_by: ChangeMadeBy,
+    change: &serde_json::Map<String, Value>,
+) -> Result<SettingsEdit, ApiError> {
+    let named: Vec<String> = change.keys().cloned().collect();
+    let mut base = serde_json::to_value(&*document)
+        .map_err(|error| ApiError::validation(error.to_string()))?;
+    let config = state.active_config();
+    let running = serde_json::to_value(&config.runtime)
+        .map_err(|error| ApiError::validation(error.to_string()))?;
+    refuse_what_a_change_cannot_carry(&config, &base, &running, change)?;
+    let general = swage_protocol::client::runtime_settings::general_save_fields();
+    for section in &named {
+        if let Some(fields) = general.get(section) {
+            let values: serde_json::Map<String, Value> = fields
+                .iter()
+                .filter_map(|field| {
+                    running[section.as_str()]
+                        .get(field)
+                        .map(|value| (field.clone(), value.clone()))
+                })
+                .collect();
+            base[section.as_str()] = Value::Object(values);
+        }
+    }
+    let mut changed = base.clone();
+    swage_protocol::client::settings_change::lay_over(&mut changed, change.clone());
+    if made_by == ChangeMadeBy::Agent {
+        refuse_what_an_agent_may_not_reach(&base, &changed, change)?;
+    }
+    *document = serde_json::from_value(changed).map_err(|error| {
+        ApiError::validation(format!(
+            "The change does not fit the Settings document: {error}."
+        ))
+    })?;
+    clear_what_a_save_would_keep(document, change)?;
+    settle_the_named_default(document, listings, change)?;
+    Ok(SettingsEdit {
+        action: "change_settings",
+        summary: format!("changed {}", named.join(", ")),
+    })
 }
 
 /// What a model entry of the Settings document tells of the provider's
@@ -1042,9 +1081,11 @@ fn clear_what_a_save_would_keep(
 /// Finish the choice of a default model that `change` names, as the
 /// Settings page does when the person picks one: it is a choice, though it
 /// names the model Swage had chosen, and the default provider is the one
-/// serving it.
+/// serving it. A change that says outright that the choice is Swage's leaves
+/// it Swage's, so a default an agent took over can be handed back.
 fn settle_the_named_default(
     document: &mut SaveSettingsRequest,
+    listings: &mut swage_config::ModelListings,
     change: &serde_json::Map<String, Value>,
 ) -> Result<(), ApiError> {
     let Some(named) = change
@@ -1058,6 +1099,7 @@ fn settle_the_named_default(
         document.default_model_automatic = false;
     }
     if document.default_model_automatic {
+        listings.settled_default = Some(named.to_owned());
         return Ok(());
     }
     // A name no row has is refused where the save is validated.
@@ -1404,7 +1446,10 @@ async fn change_settings_adopting(
     state: &AppState,
     caller: ConfigChangeCaller<'_>,
     adopting: &[String],
-    edit: impl FnOnce(&mut SaveSettingsRequest) -> Result<SettingsEdit, ApiError>,
+    edit: impl FnOnce(
+        &mut SaveSettingsRequest,
+        &mut swage_config::ModelListings,
+    ) -> Result<SettingsEdit, ApiError>,
 ) -> Result<SettingsResponse, ApiError> {
     let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
     Box::pin(change_catalogue_on_publish(
@@ -1413,7 +1458,7 @@ async fn change_settings_adopting(
         caller,
         SettingsEntity::Document,
         adopting,
-        |document, _| edit(document),
+        edit,
         || {},
     ))
     .await
@@ -1448,7 +1493,8 @@ pub(super) async fn change_catalogue_on_publish(
     let SettingsEdit { action, summary } = edit(&mut request, &mut listings)?;
     let automatic = request.default_model_automatic
         && (request.default_model.is_empty()
-            || request.default_model == prior_settings.default_model);
+            || request.default_model == prior_settings.default_model
+            || listings.settled_default.as_ref() == Some(&request.default_model));
     if automatic && !request.providers.contains_key(&request.default_provider) {
         request.default_provider.clear();
     }

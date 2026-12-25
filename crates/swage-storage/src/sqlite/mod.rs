@@ -503,6 +503,7 @@ mod tests {
                 context: Some(json.clone()),
                 timeout_at: Some(chrono::Utc::now() + chrono::Duration::seconds(30)),
                 timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+                place: None,
             })
             .await
             .unwrap();

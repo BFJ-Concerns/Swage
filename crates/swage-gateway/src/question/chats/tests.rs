@@ -1,0 +1,247 @@
+use serde_json::json;
+use swage_protocol::client::question::QuestionSubject;
+use swage_protocol::client::resource::{Resource, ResourceItem};
+use swage_storage::store::{ChannelLinkStore, SessionStore, TopicStore};
+use swage_storage::{NewApprovalRequest, NewChannelLink};
+
+use super::*;
+use crate::question::fixture::{Fixture, started};
+
+async fn linked(gateway: &Fixture, chat: &str, session_id: Option<Uuid>) -> ChannelOrigin {
+    let general = gateway.storage.general_scope().await.unwrap();
+    let link = gateway
+        .storage
+        .upsert_channel_link(NewChannelLink {
+            integration: "dev_dm".into(),
+            account: "local".into(),
+            conversation: chat.into(),
+            topic_id: general.id,
+            agent_id: gateway.agent_id.clone(),
+            session_id,
+            home_target: None,
+        })
+        .await
+        .unwrap();
+    origin_of_link(&link).unwrap()
+}
+
+async fn put(gateway: &Fixture) -> ApprovalRequest {
+    put_for(gateway, gateway.session_id).await
+}
+
+async fn put_for(gateway: &Fixture, session_id: Uuid) -> ApprovalRequest {
+    let subject = QuestionSubject::for_resource(&Resource::here(ResourceItem::Administrator));
+    let place = crate::question::question_place(&gateway.state, session_id)
+        .await
+        .unwrap();
+    let question = gateway
+        .state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Session(session_id),
+            agent_id: gateway.agent_id.clone(),
+            offered: subject.offered_scopes(&place),
+            subject,
+            tool_name: Some("shell".into()),
+            tool_arguments: Some(json!({"command": "id"})),
+            hook_name: None,
+            prompt: "Let the assistant use administrator rights?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: Some(place),
+        })
+        .await
+        .unwrap();
+    crate::question::waiting::put(&gateway.state, &question).await;
+    question
+}
+
+async fn sent(gateway: &Fixture, content: &str) {
+    gateway
+        .state
+        .storage
+        .ingest_channel_inbound(
+            vec![swage_storage::NewChannelInboundMessage {
+                integration: "dev_dm".into(),
+                account: "local".into(),
+                conversation: "own".into(),
+                external_id: content.into(),
+                sender: "person".into(),
+                content: content.into(),
+            }],
+            "dev_dm",
+            "local",
+            "1",
+        )
+        .await
+        .unwrap();
+}
+
+/// The poll that brings a message in and the regular look at the inbox can
+/// both find it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_reply_from_a_chat_answers_one_question_however_often_the_inbox_is_read() {
+    use crate::channel_gateway::drain_channel_queue_checked;
+
+    let gateway = started().await;
+    linked(&gateway, "own", Some(gateway.session_id)).await;
+    let first = put(&gateway).await;
+    let second = put(&gateway).await;
+    sent(&gateway, "Allow just this once").await;
+    let (one, other, third) = tokio::join!(
+        drain_channel_queue_checked(&gateway.state),
+        drain_channel_queue_checked(&gateway.state),
+        drain_channel_queue_checked(&gateway.state),
+    );
+    for drained in [one, other, third] {
+        drained.unwrap();
+    }
+    let waiting: Vec<_> = gateway.waiting().await.iter().map(|one| one.id).collect();
+    assert_eq!(waiting, [second.id], "{} was answered first", first.id);
+    assert!(
+        gateway
+            .state
+            .storage
+            .list_pending_channel_messages()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The reply leaves the inbox before its answer is given, so one that found
+/// its question closed is given to no other as the inbox is read again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_whose_question_closed_meanwhile_answers_no_other() {
+    let gateway = started().await;
+    let own = linked(&gateway, "own", Some(gateway.session_id)).await;
+    put(&gateway).await;
+    let given = answer(&gateway.state, &own, gateway.session_id, "allow")
+        .await
+        .unwrap()
+        .unwrap();
+    gateway.say("don't allow").await;
+    let next = put(&gateway).await;
+    assert!(given.give(&gateway.state).await.unwrap().is_err());
+    let waiting: Vec<_> = gateway.waiting().await.iter().map(|one| one.id).collect();
+    assert_eq!(waiting, [next.id]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_goes_to_the_conversations_own_chat_and_is_answered_there() {
+    let gateway = started().await;
+    let own = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let other = linked(&gateway, "other", None).await;
+    let question = put(&gateway).await;
+    assert_eq!(
+        chats_for(&gateway.state, &question).await.unwrap(),
+        std::slice::from_ref(&own)
+    );
+    let sent = gateway.state.storage.list_delivery_records().await.unwrap();
+    assert_eq!(sent.len(), 1);
+
+    let text = as_text(&question);
+    assert!(text.contains("administrator rights"), "{text}");
+    assert!(text.contains("“allow everywhere”"), "{text}");
+
+    let elsewhere = Uuid::new_v4();
+    assert!(
+        answer(&gateway.state, &other, elsewhere, "allow")
+            .await
+            .unwrap()
+            .is_none(),
+        "a chat the question did not go to answered it"
+    );
+    let answered = answer(&gateway.state, &own, gateway.session_id, "Allow everywhere")
+        .await
+        .unwrap()
+        .unwrap()
+        .give(&gateway.state)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(answered.allowed);
+    assert_eq!(answered.scope, AnswerScope::Everywhere);
+    assert!(taken(&answered).starts_with("Allowed, everywhere"));
+}
+
+/// A schedule's question is put in every linked chat, so a reply that is the
+/// agent's in the conversation the chat talks to is not taken for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_yes_to_the_chats_own_agent_allows_no_schedule_anything() {
+    let gateway = started().await;
+    let general = gateway.storage.general_scope().await.unwrap();
+    let runs = gateway
+        .storage
+        .create_session(swage_storage::NewSession {
+            origin: swage_storage::SessionOrigin::ScheduleRun {
+                schedule_id: Uuid::new_v4(),
+            },
+            ..swage_storage::fixtures::new_session(general.id)
+        })
+        .await
+        .unwrap();
+    swage_storage::ThreadStore::create(
+        gateway.storage.as_ref(),
+        swage_storage::model::NewThread {
+            session_id: runs.id,
+            agent_id: runs.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let own = linked(&gateway, "own", Some(gateway.session_id)).await;
+    let schedules = put_for(&gateway, runs.id).await;
+    let bare = async || {
+        answer(&gateway.state, &own, gateway.session_id, "yes")
+            .await
+            .unwrap()
+            .map(|given| given.question.id)
+    };
+    assert_eq!(bare().await, Some(schedules.id), "nothing else was asked");
+
+    let thread = crate::thread_selection::resolve_thread_for_session(
+        gateway.state.storage.as_ref(),
+        gateway.session_id,
+        None,
+    )
+    .await
+    .unwrap();
+    gateway
+        .state
+        .storage
+        .append_message(swage_storage::fixtures::append_message(
+            thread.id,
+            swage_core::Role::Assistant,
+            "The report is ready. Shall I continue?",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bare().await, None, "the agent asked since");
+    put(&gateway).await;
+    assert_eq!(bare().await, None, "the agent still waits for its answer");
+    gateway.say("don't allow").await;
+    put_for(&gateway, runs.id).await;
+    assert_eq!(bare().await, None, "a schedule asked after the agent did");
+    let named = answer(&gateway.state, &own, gateway.session_id, "allow")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(named.question.id, schedules.id, "said in its own words");
+}
+
+/// A yes for longer than once to a call is one to every later call of that
+/// tool, and the chat says so before it is given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_is_told_how_much_a_longer_yes_allows() {
+    let gateway = started().await;
+    let mut question = put(&gateway).await;
+    question.subject = QuestionSubject::ToolCall {
+        tool: "shell".into(),
+        action: None,
+    };
+    question.prompt = "Let the assistant run `date`?".into();
+    let text = as_text(&question);
+    assert!(text.contains("every later"), "{text}");
+}

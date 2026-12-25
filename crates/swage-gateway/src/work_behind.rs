@@ -12,7 +12,7 @@
 //!   keep it in their metadata ([`METADATA_KEY`]), written with the session.
 //! - Everything else keeps it as an event of its own in the audit trail
 //!   ([`EVENT_KIND`]), against the schedule, firing, turn, reply control,
-//!   session or run.
+//!   queued message, session or run.
 //!   One that must outlive every session is filed under none, since
 //!   deleting a session deletes the events filed under it.
 //!
@@ -46,6 +46,8 @@ pub(crate) const EVENT_KIND: &str = "work_behind";
 /// behind what the conversation does while it runs.
 pub(crate) const TURN: &str = "turn";
 pub(crate) const REPLY_CONTROL: &str = "reply_control";
+/// A message that waits for a turn, and goes on with work that had begun.
+pub(crate) const QUEUED_INPUT: &str = "queued_input";
 
 /// How many sessions work is followed back through where no record cuts the
 /// walk short.
@@ -404,10 +406,21 @@ pub(crate) async fn of_continued_turn(
         .filter(|turn| turn.created_at <= queued_at)
         .max_by_key(|turn| turn.created_at);
     Ok(match continued {
-        Some(turn) => kept(state, TURN, turn.id).await?,
-        None => None,
-    }
-    .unwrap_or(Behind::NOTHING))
+        Some(turn) => of_turn(state, turn.id).await?,
+        None => Behind::NOTHING,
+    })
+}
+
+/// The work behind a turn: nothing for one the person started.
+pub(crate) async fn of_turn(state: &AppState, turn_id: Uuid) -> Result<Behind, GatewayError> {
+    Ok(kept(state, TURN, turn_id).await?.unwrap_or(Behind::NOTHING))
+}
+
+/// The work a queued message goes on with, where any was kept.
+pub(crate) async fn of_queued(state: &AppState, input_id: Uuid) -> Result<Behind, GatewayError> {
+    Ok(kept(state, QUEUED_INPUT, input_id)
+        .await?
+        .unwrap_or(Behind::NOTHING))
 }
 
 /// The work behind a session a schedule opened, where any was kept.

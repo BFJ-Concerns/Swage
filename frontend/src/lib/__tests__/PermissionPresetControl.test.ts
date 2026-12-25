@@ -68,7 +68,7 @@ it("answers a switch to unrestricted through the session's own question", async 
     props: { sessionId: "s1", initial: "workspace", openChannel: () => fake.channel },
   });
   await settle();
-  expect(document.querySelector("[aria-label='Approval required']")).not.toBeNull();
+  expect(document.querySelector("[aria-label='Your answer is needed']")).not.toBeNull();
   expect((document.querySelector("select") as HTMLSelectElement).disabled).toBe(true);
   expect(shown()).toBe("read_only");
   expect(document.body.textContent).toContain(waiting.prompt);
@@ -81,7 +81,7 @@ it("answers a switch to unrestricted through the session's own question", async 
   vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset: "unrestricted" });
   fake.signal({ type: "session_updated", session_id: "s1" });
   await settle();
-  expect(document.querySelector("[aria-label='Approval required']")).toBeNull();
+  expect(document.querySelector("[aria-label='Your answer is needed']")).toBeNull();
   expect(shown()).toBe("unrestricted");
 });
 
@@ -153,5 +153,5 @@ it("refreshes after a switch without surfacing an older read or its question", a
   });
   await settle();
   expect(shown()).toBe("read_only");
-  expect(document.querySelector("[aria-label='Approval required']")).toBeNull();
+  expect(document.querySelector("[aria-label='Your answer is needed']")).toBeNull();
 });

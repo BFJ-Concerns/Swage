@@ -172,7 +172,9 @@ mod tests {
                     "tool_name": "shell",
                     "tool_arguments": {"command": "git status"},
                     "prompt": "Run a shell command?",
-                    "timeout_at": null
+                    "timeout_at": null,
+                    "asked_in_turn": turn_id,
+                    "schedule_id": null
                 }
             }),
             json!({

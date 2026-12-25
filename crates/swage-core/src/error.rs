@@ -343,6 +343,22 @@ pub enum ToolError {
         reason: Option<String>,
     },
 
+    /// The call named something the run does not have and did not get, and
+    /// none of it ran. The model reads the refusal in the form a result
+    /// carries one (`ResourceRefusal`).
+    #[error("tool {name} did not run: {}", lacked(refusal))]
+    ResourceRefused {
+        name: String,
+        /// Boxed for the same reason as [`ToolError::RequiresApproval`]'s
+        /// call.
+        refusal: Box<swage_protocol::client::resource::ResourceRefusal>,
+    },
+
+    /// What the call asked for waits for the person's yes, and the call went
+    /// on without it. The model reads `told` whole.
+    #[error("{told}")]
+    WaitsForYes { name: String, told: String },
+
     /// Tool requires human approval before it may execute.
     ///
     /// Returned by the permission check when an allowed tool also appears in
@@ -377,6 +393,15 @@ pub enum ToolError {
         /// variant does not widen every `Result<_, ToolError>` in the tree.
         request: Box<DelegationRequest>,
     },
+}
+
+fn lacked(refusal: &swage_protocol::client::resource::ResourceRefusal) -> String {
+    let names: Vec<_> = refusal
+        .lacks
+        .iter()
+        .map(|lacked| lacked.name.as_str())
+        .collect();
+    format!("it was not given {}", names.join(", "))
 }
 
 /// A call the dispatcher's approval gate paused, whole: what a person is
@@ -493,6 +518,8 @@ impl ToolError {
             | Self::RequiresLocationApproval { .. }
             | Self::RequiresDelegation { .. }
             | Self::Refused { .. }
+            | Self::ResourceRefused { .. }
+            | Self::WaitsForYes { .. }
             | Self::InvalidParameters { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
@@ -511,6 +538,8 @@ impl ToolError {
             | Self::RequiresLocationApproval { .. }
             | Self::RequiresDelegation { .. }
             | Self::Refused { .. }
+            | Self::ResourceRefused { .. }
+            | Self::WaitsForYes { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
             | Self::ExecutionUncertain { .. } => self,
@@ -526,6 +555,8 @@ impl ToolError {
             | Self::RequiresLocationApproval { .. }
             | Self::RequiresDelegation { .. }
             | Self::Refused { .. }
+            | Self::ResourceRefused { .. }
+            | Self::WaitsForYes { .. }
             | Self::AfterExecution { .. } => self,
             _ => Self::AfterExecution {
                 source: Box::new(self),
@@ -1064,6 +1095,26 @@ mod tests {
             .to_string(),
             "tool shell did not run: the call was refused"
         );
+    }
+
+    #[test]
+    fn a_call_that_waits_for_a_yes_stays_not_run_through_every_wrapper() {
+        let waits = || ToolError::WaitsForYes {
+            name: "browser_navigate".into(),
+            told: "It waits.".into(),
+        };
+        for wrapped in [
+            waits().execution_uncertain(),
+            waits().before_execution(),
+            waits().after_execution(),
+        ] {
+            assert_eq!(wrapped.to_string(), "It waits.");
+            assert_eq!(
+                wrapped.execution(),
+                swage_protocol::client::conversation::ToolExecution::refused()
+            );
+            assert!(!wrapped.is_retriable());
+        }
     }
 
     #[test]

@@ -122,6 +122,7 @@ pub(crate) async fn queue_input_with_options(
         attendance,
         Vec::new(),
         found_holding,
+        &crate::work_behind::Behind::NOTHING,
     )
     .await
 }
@@ -131,7 +132,8 @@ pub(crate) async fn queue_input_with_options(
 /// chose to queue, if any (`queue_arrival`). The row's commit and
 /// its announcement run on a task of their own, so a caller whose request
 /// is dropped once the row is committed still leaves it announced and its
-/// drain started.
+/// drain started. `behind` is the work the input goes on with, which holds
+/// the turn that runs it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn queue_input_with_attribution(
     state: &AppState,
@@ -145,7 +147,18 @@ pub(crate) async fn queue_input_with_attribution(
     attendance: QueueAttendance,
     delivery_targets: Vec<crate::channel_gateway::DeliveryTarget>,
     found_holding: Option<Uuid>,
+    behind: &crate::work_behind::Behind,
 ) -> Result<QueuedMessageView, GatewayError> {
+    // Kept before the input is there for a turn to take.
+    let id = Uuid::new_v4();
+    crate::work_behind::keep(
+        state,
+        Some(session_id),
+        crate::work_behind::QUEUED_INPUT,
+        id,
+        behind,
+    )
+    .await?;
     let input = NewQueuedTurnInput {
         requested_model,
         turn_options,
@@ -168,12 +181,10 @@ pub(crate) async fn queue_input_with_attribution(
     };
     let state = state.clone();
     tokio::spawn(async move {
-        queue_arrival(
-            &state,
-            session_id,
-            found_holding,
-            state.storage.enqueue_turn_inputs(vec![input]),
-        )
+        queue_arrival(&state, session_id, found_holding, async {
+            let queued = state.storage.enqueue_reserved_turn_input(id, input).await?;
+            Ok(vec![queued])
+        })
         .await?
         .pop()
         .ok_or_else(|| GatewayError::ValidationError("enqueue returned no input".into()))
@@ -430,11 +441,11 @@ async fn drain_claimed(
             }
         }
         for input in &drained.inputs {
-            if input.origin != MessageOrigin::Delegation {
-                continue;
-            }
-            let behind =
-                crate::work_behind::of_continued_turn(state, thread_id, input.created_at).await?;
+            let behind = if input.origin == MessageOrigin::Delegation {
+                crate::work_behind::of_continued_turn(state, thread_id, input.created_at).await?
+            } else {
+                crate::work_behind::of_queued(state, input.id).await?
+            };
             crate::work_behind::keep(
                 state,
                 Some(session_id),
@@ -826,9 +837,8 @@ mod tests {
         .await
         .expect("queued tool turn must reach execution or approval");
         let approvals = state.storage.list_approvals().await.unwrap();
-        // Let even an unexpected prompt settle, so one assertion checks both
-        // attendance and the actual granted tool execution and reply.
-        for approval in &approvals {
+        // Only an attended turn waits for its answer.
+        for approval in approvals.iter().filter(|_| person) {
             state
                 .approval_channels
                 .lock()
@@ -854,32 +864,37 @@ mod tests {
             .list_tool_calls_by_turn(turn_id)
             .await
             .unwrap();
-        let results = calls
-            .iter()
-            .map(|call| {
-                serde_json::from_str::<serde_json::Value>(call.result.as_ref().unwrap()).unwrap()
-            })
-            .collect::<Vec<_>>();
+        let outcomes: Vec<_> = calls.iter().map(|call| call.status.as_deref()).collect();
         assert_eq!(
             serde_json::json!([
                 held_attendance,
                 approvals.len(),
                 turn.state,
                 turn.assistant_response,
-                results
+                outcomes
             ]),
-            serde_json::json!([if person { vec![false, true] } else { vec![false] }, usize::from(person), "completed", "Executed.", [{"output": "granted call"}]]),
-            "queued source attendance must survive reopening; any attended input makes the batch attended, otherwise granted calls execute without prompting"
+            serde_json::json!([
+                if person {
+                    vec![false, true]
+                } else {
+                    vec![false]
+                },
+                1,
+                "completed",
+                "Executed.",
+                [if person { "success" } else { "waiting" }]
+            ]),
+            "queued source attendance must survive reopening; any attended input makes the batch attended, otherwise the question is left and the turn goes on"
         );
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn queued_schedule_executes_granted_calls_without_prompting() {
+    async fn a_queued_schedule_leaves_the_question_for_a_gated_call() {
         queued_tool_call_prompts(true, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn queued_channel_executes_granted_calls_without_prompting() {
+    async fn a_queued_channel_leaves_the_question_for_a_gated_call() {
         queued_tool_call_prompts(false, false).await;
     }
 

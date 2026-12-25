@@ -24,8 +24,24 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         one or taken out of it. Starting a \
         conversation here makes an empty one, on the agent, model and effort given or the \
         topic's defaults. Sending a message to one, and running a plugin's control on a \
-        reply, are `conversation_turn`'s. Its permission preset is the \
-        person's to change, from the Permissions menu in the conversation.\n\n\
+        reply, are `conversation_turn`'s. It applies too when they \
+        ask for an agent, you or another conversation's, to work more freely or more \
+        strictly.\n\n\
+        How freely a conversation's agent works is its permission preset, which \
+        `get_permission_preset` reads. From the strictest:\n\
+        - `read_only`: it reads, searches and browses, and changes nothing.\n\
+        - `workspace`, called strict: it has what the person gave it, and asks for anything \
+        else.\n\
+        - `unrestricted`: it has everything, asks for nothing on the person's list of things \
+        that wait for their yes, and runs commands \
+        outside the sandbox.\n\
+        `switch_permission_preset` changes it when the person asks for that, and only then: \
+        do not suggest a freer one as a way past a question or a refusal. The call puts the \
+        change to the person, so you need not ask first, and nothing has changed until they \
+        say yes. That holds under every preset, `read_only` among them. A \
+        change applies from the conversation's next turn, and moving another conversation to a \
+        stricter preset stops the turn it is running. The list, and the preset new \
+        conversations start under, are changed with `security_settings`.\n\n\
         A branch copies its thread's messages up to the message it is taken from, or up to \
         the one before it where `before` is true, and continues separately from there; the \
         thread it came from is unchanged. Setting a branch aside keeps its messages and stops \
@@ -37,7 +53,11 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         reply.\n\n\
         A conversation's model applies from its next turn; a turn already running keeps its \
         own. The next request on another model cannot reuse what a provider cached for the \
-        last one, so it can cost more; say so where the person may not expect it.\n\n\
+        last one, so it can cost more; say so where the person may not expect it. When you \
+        change the model of this conversation, or of one the person reaches from a linked \
+        chat, Swage asks them to keep it and puts the old model back after ten minutes unless \
+        they do, so tell them it is on trial until they say \"keep it\", and do not report it \
+        as settled.\n\n\
         A conversation's effort is how hard its model is asked to reason on each turn. \
         `get_conversation_effort` returns the level chosen for it as `effort` and nothing else, \
         and leaves `effort` out where none is chosen and each turn takes its model's default. \
@@ -80,11 +100,14 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         "set_conversation_model",
         "get_conversation_effort",
         "set_conversation_effort",
+        "get_permission_preset",
+        "switch_permission_preset",
         "list_session_materials",
         "create_material",
         "archive_material",
     ],
     admits: &[],
+    limits: |operation, _| operation == "switch_permission_preset",
 };
 
 #[cfg(test)]

@@ -62,7 +62,7 @@ pub(super) fn answers_at(
     subject: QuestionSubject,
     remembered_for: RememberedFor,
 ) -> crate::question::SessionAnswers {
-    crate::question::SessionAnswers::applying(
+    crate::question::SessionAnswers::applying_now(
         [RememberedAnswer {
             subject,
             remembered_for,

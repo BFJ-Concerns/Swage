@@ -758,6 +758,7 @@ mod tests {
                 context: None,
                 timeout_at: Some(Utc::now()),
                 timeout_policy: ApprovalTimeoutPolicy::Reject,
+                place: None,
             })
             .await
             .unwrap();

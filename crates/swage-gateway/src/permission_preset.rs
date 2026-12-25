@@ -1,13 +1,12 @@
 //! The permission preset a session runs under.
 //!
 //! A session takes its scope's default when its preset is first resolved.
-//! After that only the person switches it, from the composer: the preset is
-//! the check on what the session's agent does, so no tool offers an agent
-//! the switch, for its own session or any other. A switch to
-//! unrestricted waits on a session-owned question unless a remembered
-//! answer covers it, and an agent answering questions in the person's place
-//! may not allow that one ([`refuse_agents_switch`]). Applied switches are
-//! recorded with both preset values.
+//! After that the person switches it, from the composer or by telling an
+//! agent to. An agent's call to switch one waits for the person's yes before
+//! it runs, whichever way it moves the preset and whoever's session it is
+//! (`Tool::changes_limits`). The person's own switch to unrestricted waits on
+//! a session-owned question unless a remembered answer covers it. Applied
+//! switches are recorded with both preset values.
 //!
 //! What an agent sets going is held to the preset the agent runs under: a
 //! session it opens starts under the narrower of its scope's default and
@@ -28,10 +27,10 @@ use swage_protocol::client::question::{
     AnswerScope, QuestionOwner, QuestionSubject, RememberedAnswer,
 };
 use swage_storage::model::{Session, SessionQuestionDecision, SessionQuestionResult};
-use swage_storage::{ApprovalRequest, ApprovalState, NewApprovalRequest, Storage};
+use swage_storage::{ApprovalRequest, NewApprovalRequest, Storage};
 use uuid::Uuid;
 
-use crate::config_change::{ConfigChange, ConfigChangeCaller, RouteCaller, record_config_change};
+use crate::config_change::{ConfigChange, RouteCaller, record_config_change};
 use crate::error::ApiError;
 use crate::plugin::process::{LimitsChangedFor, limits_changed};
 use crate::question::{SessionAnswers, deadline, question_place};
@@ -165,6 +164,9 @@ pub(crate) async fn holding(
     Ok(holders)
 }
 
+/// Whether the person has settled the session's preset for themselves. A
+/// switch an agent made counts: each one, wider or narrower, was put to them
+/// and had their yes first (`Tool::changes_limits`).
 async fn switched_by_the_person(state: &AppState, session_id: Uuid) -> Result<bool, GatewayError> {
     Ok(!state
         .storage
@@ -235,8 +237,14 @@ pub(crate) async fn read(
 /// on a question the session owns, answered through the approvals surface
 /// like any other (`decide`). The question outlives the request and a
 /// restart, and every client reading the preset sees it.
+///
+/// An agent's switch had the person's yes before it came here, so it is made
+/// as asked. One that narrows the session it calls from leaves the turn under
+/// way as it is, since that turn is the one saying so, and holds from the
+/// next.
 pub(crate) async fn switch(
     state: &AppState,
+    caller: &RouteCaller,
     session_id: Uuid,
     request: SwitchPermissionPresetRequest,
 ) -> Result<PermissionPresetResponse, ApiError> {
@@ -246,8 +254,9 @@ pub(crate) async fn switch(
     let prior = session_preset(state, &session).await?;
     let pending = pending_confirmation(state, session_id).await?;
 
-    if prior.needs_switch_confirmation(next)
-        && !SessionAnswers::load(state, Some(session_id), None)
+    if caller.agent().is_none()
+        && prior.needs_switch_confirmation(next)
+        && !SessionAnswers::load(state, session_id)
             .await
             .cover(&QuestionSubject::Unrestricted)
     {
@@ -261,10 +270,10 @@ pub(crate) async fn switch(
 
     // Any other switch settles the matter the open question asked about.
     if let Some(question) = pending {
-        withdraw(state, &question).await?;
+        withdraw(state, session_id, &question).await?;
     }
     if prior != next {
-        if next == PermissionPreset::ReadOnly || prior == PermissionPreset::Unrestricted {
+        if next.is_narrower_than(prior) && !caller.is_session(session_id) {
             transition.stop_and_drain().await;
         }
         state
@@ -272,41 +281,18 @@ pub(crate) async fn switch(
             .set_session_permission_preset(session_id, next)
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?;
-        publish_switch(state, session_id, prior, next, None).await?;
+        publish_switch(state, caller, session_id, prior, next, None).await?;
     }
     crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(PermissionPresetResponse::Current { preset: next })
 }
 
-/// Refuse an agent an answer that would switch a session's preset: one
-/// allowing the confirmation of a switch to unrestricted. The switch is the
-/// person's in every session, so holding the grant to answer questions in
-/// their place does not carry it. The person is never refused, and an agent
-/// may refuse the switch, which leaves the preset as it is.
-pub(crate) fn refuse_agents_switch(
-    caller: &RouteCaller,
-    question: &ApprovalRequest,
-    allows: bool,
-) -> Result<(), ApiError> {
-    if caller.agent().is_some() && allows && question.subject == QuestionSubject::Unrestricted {
-        return Err(ApiError::conflict(
-            "Allowing this would change the conversation's permission preset, which only the \
-             person can do. Leave the question for them and tell them it is waiting."
-                .into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Settle an answer to a session's unrestricted confirmation. The answer,
-/// remembered scope and preset settle in one transaction. `leaves_out` is
-/// the work a remembered answer does not apply to
-/// ([`crate::approval_scope::decide_approval`]).
+/// remembered scope and preset settle in one transaction.
 pub(crate) async fn decide(
     state: &AppState,
     question: &ApprovalRequest,
     decision: ApprovalDecision,
-    leaves_out: &[Uuid],
 ) -> Result<(), ApiError> {
     let QuestionOwner::Session(session_id) = question.owner else {
         return Err(ApiError::internal(format!(
@@ -346,8 +332,7 @@ pub(crate) async fn decide(
                         ApiError::validation(
                             "this answer cannot be remembered for that scope here".to_string(),
                         )
-                    })?
-                    .leaving_out(leaves_out.to_vec()),
+                    })?,
             )
         };
         (
@@ -379,9 +364,14 @@ pub(crate) async fn decide(
         SessionQuestionResult::Closed => return Err(closed_confirmation()),
         SessionQuestionResult::InTime(()) => {}
     }
+    if prior.is_none() {
+        // A no changes nothing, so nothing follows it.
+        crate::question::waiting::follow_up(state, question.id).await;
+    }
     if let Some(prior) = prior.filter(|prior| *prior != PermissionPreset::Unrestricted) {
         publish_switch(
             state,
+            &RouteCaller::PERSON,
             session_id,
             prior,
             PermissionPreset::Unrestricted,
@@ -464,6 +454,7 @@ async fn ask_confirmation(
             })),
             timeout_at,
             timeout_policy,
+            place: None,
         })
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
@@ -472,13 +463,17 @@ async fn ask_confirmation(
 }
 
 /// Close an open confirmation the person has answered by switching elsewhere.
-async fn withdraw(state: &AppState, question: &ApprovalRequest) -> Result<(), ApiError> {
+async fn withdraw(
+    state: &AppState,
+    session_id: Uuid,
+    question: &ApprovalRequest,
+) -> Result<(), ApiError> {
     state
         .storage
-        .update_approval_state(
+        .withdraw_session_question(
+            session_id,
             question.id,
-            ApprovalState::Expired,
-            Some("the person switched the session to another preset"),
+            "the person switched the session to another preset",
         )
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
@@ -502,6 +497,7 @@ fn confirmation_required(
 /// Publish the committed switch and record the answer that confirmed it.
 async fn publish_switch(
     state: &AppState,
+    caller: &RouteCaller,
     session_id: Uuid,
     prior: PermissionPreset,
     next: PermissionPreset,
@@ -514,7 +510,7 @@ async fn publish_switch(
     }
     // Nor may a plugin's process keep what the old one let it reach.
     limits_changed(state, LimitsChangedFor::Session(session_id)).await;
-    let (source, _) = ConfigChangeCaller::OPERATOR_HTTP.audit_fields();
+    let (source, by) = caller.config_change().audit_fields();
     record_config_change(
         state,
         ConfigChange {
@@ -533,6 +529,7 @@ async fn publish_switch(
                 "preset": next,
                 "confirmation": confirmation.map(|(_, scope)| scope),
                 "approval_id": confirmation.map(|(id, _)| id),
+                "switched_from_session": by,
             })),
         },
     )
@@ -548,9 +545,29 @@ mod tests {
     use std::sync::Arc;
 
     use swage_protocol::client::approval::ApprovalDecisionValue;
-    use swage_storage::{ApprovalStore, AuditStore, SessionStore, SqliteStorage, TopicStore};
+    use swage_storage::{
+        ApprovalState, ApprovalStore, AuditStore, SessionStore, SqliteStorage, TopicStore,
+    };
 
     use super::*;
+
+    /// Whether the call was refused since the session is read-only, before it
+    /// did anything.
+    fn refused_as_read_only<T>(result: &Result<T, swage_core::ToolError>) -> bool {
+        use swage_core::{PermissionDeniedReason, ToolError};
+        let error = match result {
+            Err(ToolError::BeforeExecution { source }) => source.as_ref(),
+            Err(error) => error,
+            Ok(_) => return false,
+        };
+        matches!(
+            error,
+            ToolError::PermissionDenied {
+                reason: PermissionDeniedReason::ReadOnlySession,
+                ..
+            }
+        )
+    }
 
     async fn fixture(
         default: PermissionPreset,
@@ -588,9 +605,14 @@ mod tests {
         session_id: Uuid,
         preset: PermissionPreset,
     ) -> PermissionPresetResponse {
-        switch(state, session_id, SwitchPermissionPresetRequest { preset })
-            .await
-            .unwrap()
+        switch(
+            state,
+            &RouteCaller::default(),
+            session_id,
+            SwitchPermissionPresetRequest { preset },
+        )
+        .await
+        .unwrap()
     }
 
     /// Answer a question the way any client does, through the approvals
@@ -615,7 +637,6 @@ mod tests {
                 scope,
                 reason: None,
             },
-            &[],
         )
         .await
     }
@@ -674,7 +695,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn read_only_dispatch_allows_only_observational_operations_on_mixed_tools() {
-        use swage_core::{PermissionDeniedReason, ToolError};
         use swage_tool::context::MockToolContext;
         use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
 
@@ -686,15 +706,7 @@ mod tests {
         let (state, storage, session_id, _root) = fixture(PermissionPreset::ReadOnly).await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let base = MockToolContext::new("gateway", session_id.to_string());
-        let ctx = crate::tool_executor::GatewayToolContext::new(&base, tx, storage)
-            .with_app_state(Some(state));
-        let tools: [Arc<dyn Tool>; 4] = [
-            Arc::new(TaskDefinitionTool),
-            Arc::new(SurfaceLibraryTool),
-            Arc::new(AgentDefinitionTool),
-            Arc::new(ScheduleTool),
-        ];
-        let dispatcher = ToolDispatcher::allow_all(tools).with_call_policy(TurnCallPolicy {
+        let policy = TurnCallPolicy {
             session: SessionPolicy {
                 preset: PermissionPreset::ReadOnly,
                 sandbox_enabled: true,
@@ -703,7 +715,17 @@ mod tests {
             },
             attendance: TurnAttendance::Attended,
             sandboxed: true,
-        });
+        };
+        let ctx = crate::tool_executor::GatewayToolContext::new(&base, tx, storage)
+            .with_app_state(Some(state))
+            .with_call_policy(Some(policy));
+        let tools: [Arc<dyn Tool>; 4] = [
+            Arc::new(TaskDefinitionTool),
+            Arc::new(SurfaceLibraryTool),
+            Arc::new(AgentDefinitionTool),
+            Arc::new(ScheduleTool),
+        ];
+        let dispatcher = ToolDispatcher::allow_all(tools).with_call_policy(policy);
 
         for (tool, arguments, field) in [
             (
@@ -759,16 +781,92 @@ mod tests {
             ("surface_library", serde_json::json!({"add": Uuid::nil()})),
         ] {
             let result = dispatcher.dispatch(tool, arguments, &ctx, "gateway").await;
-            assert!(
-                matches!(
-                    result,
-                    Err(ToolError::PermissionDenied {
-                        reason: PermissionDeniedReason::ReadOnlySession,
-                        ..
-                    })
-                ),
-                "{tool}: {result:?}"
-            );
+            assert!(refused_as_read_only(&result), "{tool}: {result:?}");
+        }
+    }
+
+    /// The person can be asked from a read-only conversation to change what a
+    /// task that exists may use, as they can for an agent. Everything else
+    /// about a task stays refused there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_only_conversation_may_ask_to_change_what_a_task_may_use() {
+        use swage_storage::TaskDefinitionStore;
+        use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+
+        use crate::tool::tools_question::fixture::Person;
+        use crate::tool::{Tool, ToolDispatcher, task_definition::TaskDefinitionTool};
+
+        let (state, storage, session_id, _root) = fixture(PermissionPreset::ReadOnly).await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let base = swage_tool::context::MockToolContext::new("gateway", session_id.to_string());
+        let task = |allow: &str, instructions: &str| {
+            serde_json::json!({
+                "action": "upsert",
+                "id": "review",
+                "instructions": instructions,
+                "tool_permissions": {
+                    "allow": [allow], "deny": [], "bundles": {}, "require_approval": []
+                },
+            })
+        };
+        for (skip_questions, allows) in [(false, true), (false, false), (true, true)] {
+            let person = Person::who(allows);
+            let outside_a_turn =
+                crate::tool_executor::GatewayToolContext::new(&base, tx.clone(), storage.clone())
+                    .with_app_state(Some(state.clone()));
+            TaskDefinitionTool
+                .execute(
+                    task("file_read", "Review."),
+                    &outside_a_turn
+                        .clone()
+                        .with_questions(Some(Person::who(true))),
+                )
+                .await
+                .unwrap();
+            let policy = TurnCallPolicy {
+                session: SessionPolicy {
+                    preset: PermissionPreset::ReadOnly,
+                    sandbox_enabled: true,
+                    skip_questions,
+                    allow_unanswered_unattended: false,
+                },
+                attendance: TurnAttendance::Attended,
+                sandboxed: true,
+            };
+            let ctx = outside_a_turn
+                .with_questions(Some(person.clone()))
+                .with_call_policy(Some(policy));
+            let dispatcher =
+                ToolDispatcher::allow_all([Arc::new(TaskDefinitionTool) as Arc<dyn Tool>])
+                    .with_call_policy(policy);
+            let reworded = dispatcher
+                .dispatch(
+                    "task_definition",
+                    task("file_read", "Review twice."),
+                    &ctx,
+                    "gateway",
+                )
+                .await;
+            assert!(refused_as_read_only(&reworded), "{reworded:?}");
+            assert!(person.asked().is_empty());
+
+            let changed = dispatcher
+                .dispatch("task_definition", task("shell", "Review."), &ctx, "gateway")
+                .await;
+            assert_eq!(changed.is_ok(), allows && !skip_questions, "{changed:?}");
+            assert_eq!(person.asked().len(), usize::from(!skip_questions));
+            let stored = storage
+                .get_task_definition("review")
+                .await
+                .unwrap()
+                .unwrap();
+            let tools = stored.tool_permissions.unwrap()["allow"][0].clone();
+            let now = if changed.is_ok() {
+                "shell"
+            } else {
+                "file_read"
+            };
+            assert_eq!(tools, now);
         }
     }
 
@@ -900,6 +998,22 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn words_in_the_conversation_do_not_answer_the_switch_to_unrestricted() {
+        let gateway = crate::question::fixture::started().await;
+        let (state, session_id) = (&gateway.state, gateway.session_id);
+        ask(state, session_id, PermissionPreset::Workspace).await;
+        let id = approval_id(&ask(state, session_id, PermissionPreset::Unrestricted).await);
+        for words in ["allow", "yes", "no"] {
+            let taken = crate::question::in_words::answer(state, session_id, None, words)
+                .await
+                .unwrap();
+            assert!(taken.is_none(), "{words}");
+        }
+        let [waiting] = gateway.waiting().await.try_into().unwrap();
+        assert_eq!(waiting.id, id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn an_unrestricted_confirmation_expires_and_refuses_a_late_answer() {
         let (state, storage, session_id, _root) = fixture(PermissionPreset::Workspace).await;
         state.runtime_config.write().unwrap().runtime.hitl.timeout = Some(1);
@@ -955,6 +1069,7 @@ mod tests {
                 // finds the question in time.
                 timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
                 timeout_policy: swage_core::ApprovalTimeoutPolicy::Interrupt,
+                place: None,
             })
             .await
             .unwrap();

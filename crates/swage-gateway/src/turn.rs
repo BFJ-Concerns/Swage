@@ -49,6 +49,7 @@ use crate::{state::AppState, subscription::SubscriptionState, websocket::ServerE
 
 pub(crate) use delegation::{ChildTurnEnds, admit_delegation};
 
+pub(crate) mod access;
 mod configuration;
 mod context;
 mod context_selection;
@@ -80,6 +81,7 @@ pub(crate) use unattended_command::{
 mod workspace;
 pub(crate) use workspace::expand_require_approval_entries;
 
+pub(crate) use access::{NamingCall, TurnAccess};
 pub(crate) use configuration::*;
 pub(crate) use context::*;
 use context_selection::{AssemblySettings, ContextProgram, select_context_assembly};
@@ -783,10 +785,9 @@ async fn coordinate_turn(
 
     // What an agent set this turn going for, kept before the turn began.
     let behind = match existing_turn_id {
-        Some(turn_id) => crate::work_behind::kept(state, crate::work_behind::TURN, turn_id).await?,
-        None => None,
-    }
-    .unwrap_or(crate::work_behind::Behind::NOTHING);
+        Some(turn_id) => crate::work_behind::of_turn(state, turn_id).await?,
+        None => crate::work_behind::Behind::NOTHING,
+    };
 
     // Placement identity is durable, but filesystem authority is not. Check
     // the recorded authority root against today's attachment/location grants
@@ -1631,8 +1632,7 @@ async fn coordinate_turn(
 
     // The agent's configuration is settled before context is assembled: the
     // standing text (orientation, memory) asks which tools this turn will offer.
-    let remembered_answers =
-        crate::question::SessionAnswers::load(state, Some(session_id), None).await;
+    let remembered_answers = crate::question::SessionAnswers::load(state, session_id).await;
     append_remembered_write_locations(
         &mut allowed_paths,
         &remembered_answers,
@@ -1665,7 +1665,13 @@ async fn coordinate_turn(
         agent_config.max_output_retries = max_retries;
     }
     agent_config.approval_prompts_enabled = attendance == TurnAttendance::Attended;
-    agent_config.session_has_topic = !topic.is_general;
+    agent_config.question_place = record_failed_turn_on_error(
+        state,
+        session_id,
+        prepared_turn_id,
+        crate::question::session_question_place(state, &session, &topic).await,
+    )
+    .await?;
     agent_config.remembered_answers = remembered_answers.subjects();
     if worker_placement_metadata_present(session.metadata.as_ref()) {
         // A placed worker's directory is its whole filesystem authority, so

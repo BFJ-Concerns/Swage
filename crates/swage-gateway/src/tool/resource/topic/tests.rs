@@ -4,7 +4,10 @@
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::permission::PermissionPreset;
-use swage_tool::session_policy::{CallEffect, SessionPolicy, TurnAttendance, TurnCallPolicy};
+use swage_tool::{
+    permission::{PermissionCheckResult, PermissionConfig},
+    session_policy::{CallEffect, SessionPolicy},
+};
 
 use super::super::tests::{
     asked_about_and_refused_when_read_only, context, resource_tool, sqlite_state_with_session,
@@ -462,72 +465,32 @@ async fn an_agent_names_the_folder_itself_and_not_a_link_to_it() {
     assert_eq!(theirs.path, elsewhere.to_string_lossy());
 }
 
-/// Approving the call is how the person accepts, from an agent, the place a
-/// folder's path now leads to. A turn nobody attends passes that review by
-/// itself, so it is refused the place, by a relink or as a folder of its own.
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_place_a_folder_leads_to_waits_for_somebody_to_accept_it() {
-    let (state, session_id) = sqlite_state_with_session().await;
-    let root = tempfile::TempDir::new().unwrap();
-    let root = root.path().canonicalize().unwrap();
-    let (folder, private) = (root.join("seedlings"), root.join("private"));
-    let other = root.join("other");
-    for path in [&folder, &private, &other] {
-        std::fs::create_dir(path).unwrap();
-    }
-    let topic_id = state.topic_store.general_scope().await.unwrap().id;
+/// The person accepts, from an agent, the place a folder's path now leads to
+/// by allowing the call, so the call waits for them with nobody there too.
+#[test]
+fn a_folder_waits_for_the_persons_yes() {
     let tool = resource_tool("topic");
-    let call = |attendance, call: Value| {
-        let context = context(&state, session_id).with_call_policy(Some(TurnCallPolicy {
-            session: SessionPolicy {
-                preset: PermissionPreset::Workspace,
-                sandbox_enabled: true,
-                skip_questions: false,
-                allow_unanswered_unattended: false,
-            },
-            attendance,
-            sandboxed: true,
-        }));
-        let tool = tool.clone();
-        async move { tool.execute(call, &context).await }
+    let grants = PermissionConfig {
+        allow: vec!["*".into()],
+        ..PermissionConfig::default()
     };
-    let attach = |path: &std::path::Path| {
-        json!({
-            "operation": "attach_topic_workspace",
-            "path": {"id": topic_id},
-            "body": {"path": path},
-        })
-    };
-    let attached = call(TurnAttendance::Unattended, attach(&folder))
-        .await
-        .expect("a folder no path has been made to lead to");
-    std::fs::remove_dir(&folder).unwrap();
-    std::os::unix::fs::symlink(&private, &folder).unwrap();
-    let relink = |path: &std::path::Path| {
-        json!({
-            "operation": "relink_topic_workspace",
-            "path": {"topic_id": topic_id, "workspace_id": attached["id"]},
-            "body": {"path": path},
-        })
-    };
-
-    for refused in [relink(&private), relink(&other), attach(&private)] {
-        let error = call(TurnAttendance::Unattended, refused.clone())
-            .await
-            .expect_err("nobody is there to accept it")
-            .to_string();
+    for operation in ["attach_topic_workspace", "relink_topic_workspace"] {
+        let checked = SessionPolicy {
+            preset: PermissionPreset::Workspace,
+            sandbox_enabled: true,
+            skip_questions: false,
+            allow_unanswered_unattended: false,
+        }
+        .check_call(
+            &grants,
+            tool.as_ref(),
+            &json!({"operation": operation}),
+            true,
+            |_| false,
+        );
         assert!(
-            error.contains(&format!("now leads to '{}'", private.display())),
-            "{refused}: {error}"
+            matches!(checked, Ok(PermissionCheckResult::RequiresApproval { .. })),
+            "{operation}: {checked:?}"
         );
     }
-    call(TurnAttendance::Unattended, attach(&other))
-        .await
-        .expect("another folder is attached as before");
-    let relinked = call(TurnAttendance::Attended, relink(&private))
-        .await
-        .expect("a call the person was asked about");
-    assert_eq!(relinked["path"], json!(private));
-    assert_eq!(relinked["is_missing"], false);
 }

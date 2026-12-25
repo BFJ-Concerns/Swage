@@ -359,8 +359,7 @@ pub(crate) async fn resolve_turn_admission_config(
     config.permission_preset =
         crate::permission_preset::held_to(state, session, own, behind).await?;
     // The unrestricted preset relaxes the sandbox for this session.
-    config.sandbox.enabled =
-        super::workspace::session_policy(&config, &state.config).requests_sandbox();
+    config.sandbox.enabled = super::workspace::session_policy(&config).requests_sandbox();
 
     Ok((config, task_defines_output_retries))
 }

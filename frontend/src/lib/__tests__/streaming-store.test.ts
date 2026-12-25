@@ -1930,6 +1930,69 @@ describe("approval card", () => {
     expect(store.pendingApproval).toBeNull();
   });
 
+  const conversationQuestion = (subject: { kind: "tool_call"; tool: string } | { kind: "unrestricted" }):
+    Extract<ServerEvent, { type: "approval_required" }> => ({
+    type: "approval_required", approval_id: "left", session_id: "conv", agent_id: "gateway",
+    subject, offered: ["once"], prompt: "May the agent run this?", timeout_policy: "reject",
+  });
+
+  it("shows a question the conversation keeps, with no turn waiting on it", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(conversationQuestion({ kind: "tool_call", tool: "shell" }), "conv");
+    expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("left");
+    expect(store.streamFor!("conv").turnAwaitingAnswer).toBe(false);
+  });
+
+  it("shows the question a typed answer is given to: one a turn waits on, first asked first", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(conversationQuestion({ kind: "tool_call", tool: "shell" }), "conv");
+    store.handleServerEvent(question("first", "file_write"), "conv");
+    store.handleServerEvent(question("second", "shell"), "conv");
+    expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("first");
+    for (const approval_id of ["first", "second"]) {
+      store.handleServerEvent({ type: "approval_confirmed", approval_id, decision: "approved" }, "conv");
+    }
+    expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("left");
+  });
+
+  it("keeps a question its turn went on without when that turn ends", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(question("left", "shell"), "conv");
+    store.handleServerEvent(conversationQuestion({ kind: "tool_call", tool: "shell" }), "conv");
+    expect(store.streamFor!("conv").turnAwaitingAnswer).toBe(false);
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn" }, "conv");
+    expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("left");
+  });
+
+  it("leaves a switch asked for at the Permissions control to that control", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(conversationQuestion({ kind: "unrestricted" }), "conv");
+    expect(store.streamFor!("conv").pendingApproval).toBeNull();
+  });
+
+  it("takes back a message that answered the question that waited", () => {
+    const discardOptimisticRequest = vi.fn();
+    const appendOptimisticUserMessage = vi.fn();
+    const kept = new Set<string>();
+    const store = createStreamingStore({ keptSends: {
+      put: (send) => kept.add(send.client_id), remove: (clientId) => kept.delete(clientId),
+    }, conversationStore: {
+      get activeConversation() { return { id: "conv", messages: [] }; },
+      appendOptimisticUserMessage, appendAssistantMessage: () => {}, discardOptimisticRequest,
+    } });
+    store.handleServerEvent(conversationQuestion({ kind: "tool_call", tool: "shell" }), "conv");
+    store.startTurn("allow it for this topic");
+    const { client_id } = appendOptimisticUserMessage.mock.calls[0][0];
+    expect(kept).toEqual(new Set([client_id]));
+    store.handleServerEvent({
+      type: "message_answered", client_id, approval_id: "left", allowed: true, scope: "topic",
+    }, "conv");
+    expect(discardOptimisticRequest).toHaveBeenCalledWith(client_id, "conv");
+    expect(store.streamFor!("conv").pendingApproval).toBeNull();
+    expect(store.streamFor!("conv").isStreaming).toBe(false);
+    expect(kept.size).toBe(0);
+  });
+
   it("keeps a reply action's question when a cancelled turn's question goes", () => {
     const store = createStreamingStore();
     store.handleServerEvent(actionQuestion("notes", "reply"));
@@ -1945,7 +2008,7 @@ describe("approval card", () => {
     expect(store.pendingApproval?.approval_id).toBe("notes");
     expect(store.turnAwaitingAnswer).toBe(false);
     store.handleServerEvent(question("turn-question", "shell"));
-    expect(store.pendingApproval?.approval_id).toBe("notes");
+    expect(store.pendingApproval?.approval_id).toBe("turn-question");
     expect(store.turnAwaitingAnswer).toBe(true);
     store.handleServerEvent({ type: "approval_confirmed", approval_id: "turn-question", decision: "approved" });
     expect(store.turnAwaitingAnswer).toBe(false);

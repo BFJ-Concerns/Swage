@@ -58,7 +58,10 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         since taking it out lets calls go without what it was there to do. A `problem` beside `saved` \
         instead means that the list's file could not be read, and a save then replaces \
         whatever the file held.\n\n\
-        Most changes apply to the next turn, and one to `display` at once. One that needs \
+        Most changes apply to the next turn, and one to `display` at once. A change to \
+        `default_model` or `voice` takes effect, but Swage asks the person to keep it and puts \
+        back what was there after ten minutes unless they do, so tell them it is on trial until \
+        they say \"keep it\", and do not report it as settled. One that needs \
         the gateway restarted, as a changed list of wrappers does, says so in \
         `restart_required`, and until the restart the gateway goes on as it was; restart it \
         only when the person agrees, since a restart ends every running turn, this one \
@@ -86,4 +89,21 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
     // A wrapper is a plugin's code, which runs outside the sandbox around
     // every later provider call, whether or not the plugin is enabled.
     admits: &["save_provider_wrappers"],
+    limits: |operation, call| {
+        operation == "change_settings" && changes_what_holds_agents(&call["body"]["change"])
+    },
 };
+
+/// Whether `change` touches the settings that hold agents: which tools they
+/// may call and are asked about, when a question gives up waiting, and what
+/// answers where nobody can be asked.
+fn changes_what_holds_agents(change: &serde_json::Value) -> bool {
+    let touches = |section: &str, fields: &[&str]| {
+        change[section]
+            .as_object()
+            .is_some_and(|given| fields.is_empty() || fields.iter().any(|f| given.contains_key(*f)))
+    };
+    touches("tools", &["allow", "deny", "bundles", "require_approval"])
+        || touches("hitl", &[])
+        || touches("judge", &[])
+}

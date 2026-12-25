@@ -11,8 +11,10 @@
   import ApprovalToolPicker from "./ApprovalToolPicker.svelte";
   import RememberedAnswers from "./RememberedAnswers.svelte";
   import StoredSecretProblems from "./StoredSecretProblems.svelte";
+  import WaitsForYesList from "./WaitsForYesList.svelte";
   import WebsitePasswords from "./WebsitePasswords.svelte";
   import { CHECK_LABELS, relaxedBy, topicsWithOwnChecks, type TopicOwnChecks } from "../../security-settings";
+  import { waitsUnder } from "../../waits-for-yes";
   import { listTopics } from "../../api/topics";
   import { listed } from "../../utils/listed";
   import { latestSecurityRequest, savedInstallSecurity, securityRequestOrder } from "../../stores/install-security";
@@ -29,6 +31,8 @@
   let approvals = $state<RequireApprovalEntry[]>([]);
   let access = $state("inherit");
   let presetDefault = $state("inherit");
+  let waitsMode = $state("inherit");
+  let waits = $state<string[]>([]);
   // Each list names what a sandboxed command may reach, one entry to a line;
   // its scope either follows the one beneath or keeps a list of its own.
   type ReachList = "local_sockets" | "egress_hosts";
@@ -47,8 +51,11 @@
   const PRESET_LABELS: Record<PermissionPreset, string> = {
     workspace: "Workspace — asks at the boundary",
     read_only: "Read-only — reads and browses, never acts",
+    takes_what_it_needs: "Gets what it needs — asks only for what is on the list",
+    unrestricted_but_asks: "No limits — asks only for what is on the list",
     unrestricted: "Unrestricted — asks nothing, no sandbox",
   };
+  const OFFERED: PermissionPreset[] = ["workspace", "read_only", "unrestricted"];
   // The list of hosts does nothing under any other network.
   const proxied = $derived(security?.effective.sandbox_network === "proxy");
   const scopeLabel = $derived(topicId ? "this topic" : "the install");
@@ -79,6 +86,10 @@
     if (!edited.has("require_approval")) {
       approvalMode = own.require_approval == null ? "inherit" : "own";
       approvals = own.require_approval ?? value.effective.require_approval;
+    }
+    if (!edited.has("waits_for_yes")) {
+      waitsMode = own.waits_for_yes == null ? "inherit" : "own";
+      waits = own.waits_for_yes ?? value.effective.waits_for_yes;
     }
     for (const field of ["local_sockets", "egress_hosts"] as const) {
       if (edited.has(field)) continue;
@@ -156,6 +167,7 @@
     if (edited.has("sandbox_enabled")) overrides.sandbox_enabled = sandbox === "inherit" ? null : sandbox === "on";
     if (edited.has("sandbox_network")) overrides.sandbox_network = network === "inherit" ? null : network as SandboxNetwork;
     if (edited.has("require_approval")) overrides.require_approval = approvalMode === "inherit" ? null : approvals;
+    if (edited.has("waits_for_yes")) overrides.waits_for_yes = waitsMode === "inherit" ? null : waits;
     for (const field of ["local_sockets", "egress_hosts"] as const) {
       if (edited.has(field)) overrides[field] = reachMode[field] === "inherit" ? null : reachLines[field].split("\n").map((line) => line.trim()).filter(Boolean);
     }
@@ -214,8 +226,9 @@
       {#if security.effective.permission_preset === "workspace" && !security.effective.questions_skipped}
         <p>Configured approval rules: {security.effective.require_approval.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"}</p>
       {:else}
-        <p>Approval prompts for new sessions: none</p>
+        <p>Tools new sessions ask about: none</p>
       {/if}
+      <p>{labels.waits_for_yes} in new sessions: {security.effective.questions_skipped ? "nothing" : waitsUnder(security.effective.permission_preset, security.effective.waits_for_yes).join("; ")}</p>
       <p>Access gate: {security.effective.access_gate}{topicId ? " (install setting)" : ""}</p>
       {#if security.effective.questions_skipped}<p>Questions: skipped (dangerously_skip_permissions)</p>{/if}
     </div>
@@ -247,8 +260,10 @@
           <div class="setting-control">
             <select id="security-preset" class="input" aria-label={`Preset new sessions start under in ${scopeLabel}`} bind:value={presetDefault} onchange={() => edited.add("permission_preset")}>
               <option value="inherit">{topicId ? "Follow the install" : "Use shipped default (workspace)"}</option>
-              {#each Object.entries(PRESET_LABELS) as [value, label] (value)}
-                <option {value}>{label}</option>
+              {#each Object.keys(PRESET_LABELS) as PermissionPreset[] as value (value)}
+                {#if OFFERED.includes(value) || value === presetDefault}
+                  <option {value}>{PRESET_LABELS[value]}</option>
+                {/if}
               {/each}
             </select>
           </div>
@@ -285,6 +300,18 @@
             </select>
             {#if approvalMode === "own"}
               <ApprovalToolPicker tools={security.available_tools} entries={approvals} onChange={(entries) => { approvals = entries; edited.add("require_approval"); }} />
+            {/if}
+          </div>
+        </div>
+        <div class="setting" class:stacked={waitsMode === "own"}>
+          <label class="setting-text" for="security-waits">{labels.waits_for_yes}</label>
+          <div class="setting-control stack">
+            <select id="security-waits" class="input" aria-label={`What waits for your yes in ${scopeLabel}`} bind:value={waitsMode} onchange={() => edited.add("waits_for_yes")}>
+              <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
+              <option value="own">{topicId ? "This topic's own list" : "The install's own list"}</option>
+            </select>
+            {#if waitsMode === "own"}
+              <WaitsForYesList entries={waits} onChange={(entries) => { waits = entries; edited.add("waits_for_yes"); }} />
             {/if}
           </div>
         </div>

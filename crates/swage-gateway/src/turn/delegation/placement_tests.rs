@@ -622,16 +622,11 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
         }],
     ]);
     let worktree_root = fixture.path().join("worker-worktrees");
-    let mut config = swage_config::ResolvedConfig::default();
-    config.runtime.tools.permissions.require_approval =
-        vec![swage_config::model::RequireApprovalEntry::Simple(
-            "delegated_marker_write".into(),
-        )];
     let state = AppState::new_with_config_root(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
         Arc::new(provider) as Arc<dyn LlmProvider>,
-        config,
+        swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![
             Arc::new(DelegatedMarkerWriteTool) as Arc<dyn Tool>
         ]),
@@ -676,7 +671,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
     );
     assert!(
         storage.list_approvals().await.unwrap().is_empty(),
-        "the waiting delegated turn must use its enforced grant without parking"
+        "writing in its own worktree asks for nothing"
     );
     assert_eq!(
         state.worktree_host.list_owner(wait_owner_id).await.len(),

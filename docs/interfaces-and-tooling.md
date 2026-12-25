@@ -175,10 +175,10 @@ same conversation while the command runs.
 
 A skill name such as `/research` anywhere in the prompt activates that skill,
 as it does in the chat ([Commands and skills](#commands-and-skills)).
-The run is unattended, so tool review passes without asking, as it does for
-any turn nobody attends (see [Agents and
-permissions](agents-and-permissions.md)). Where the turn still raises a
-question for a person, the command prints the question and the address of
+The run is unattended: a call that waits for your yes does not run, and its
+question is left with you in the conversation (see [Agents and
+permissions](agents-and-permissions.md#a-question-that-waits)). Where the turn
+itself stops for a question, the command prints the question and the address of
 the conversation (`<gateway>/conversations/<id>`), and exits non-zero; open
 that address in the web UI to review and answer it. If the provider cuts a reply short, the command
 keeps the partial reply on stdout and reports the incomplete turn on stderr.
@@ -642,9 +642,9 @@ and run its scripts without asking for separate access to the folder. The
 folder is read-only.
 
 In a sandboxed turn, where loading a skill or running one of its scripts
-needs review, Swage asks about the skill. **Allow once** covers that call. Choose **Trust** to allow
-that version of the skill and its scripts for the session, in the topic
-or everywhere. Changing any file in the skill requires fresh approval.
+needs review, Swage asks about the skill. Your yes covers that call, or, where
+you say it is for the conversation, the topic, the agent or every agent, the
+skill and its scripts from then on, also after its files change.
 You can forget the answer in Settings. A turn that runs without the
 sandbox offers no skill trust: it asks about the call as it would about any
 other tool call, and a skill you trusted does not answer it.
@@ -1887,11 +1887,12 @@ read.
 The script runs with `sh` as a command of the schedule's own agent: in the
 same workspace, under the same permissions and in the same sandbox. Where an
 agent made the schedule, its script is held to that agent's permission preset
-as the rest of the run is. Nobody is
-there to answer a question, so an agent that has to ask before it runs a
-command cannot run a script, and the run fails saying so. A schedule that
-starts a new session each time and has no workspace gives its script a
-folder of its own, which it keeps from one run to the next. The agent it
+as the rest of the run is. It has what you have [allowed the
+schedule](agents-and-permissions.md#what-a-schedule-is-allowed), also after you
+change it. Nobody is there to answer a question while it runs, so one that needs
+a yes you have not given fails its run, which says what to ask an agent for. A
+schedule that starts a new session each time and has no workspace gives its
+script a folder of its own, which it keeps from one run to the next. The agent it
 wakes works in another folder, so have the script write out what a file
 holds and not only its name. The time limit is the one the agent's commands
 have unless you set another, up to an hour.
@@ -3062,8 +3063,9 @@ Those events name the calling session. `list` is an observation. `install` and
 `enable` bring in code that runs outside the sandbox, and `grant_secret` lets
 that code read a credential, so in a session that reviews actions the person
 is asked before each one runs, even in a sandboxed turn; `disable`, `remove`
-and `revoke_secret` are reviewed like any other action. An unattended turn, or
-a session that skips questions, asks nothing. The question for an install or
+and `revoke_secret` are reviewed like any other action. A turn nobody attends
+leaves the question with you, and a session that skips questions asks nothing.
+The question for an install or
 enablement names what the call would bring in, read from the package or the
 installed plugin at that moment: the plugin's name, version and description,
 whether it is new or replaces a serving revision, how it runs, its grants,

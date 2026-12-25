@@ -314,9 +314,10 @@ validated and before the gate. `schedule/script.rs` decides what it came to
 (`ScriptResult`), and `turn/unattended_command.rs` runs it: one `shell` call
 through the dispatcher an unattended execution of the schedule's agent gets,
 so its workspace, permissions, hooks and sandbox are resolved where that
-agent's turns resolve them. Unlike an unattended turn, which passes tool review
-without asking, the call is reviewed as an attended one: where it would need a
-person's yes, the script does not run and `problem` says so. With no workspace, a
+agent's turns resolve them, with the answers remembered for the schedule. The
+call is reviewed as that turn's calls are: where it would need a yes nobody has
+given, the script does not run and `problem` says which name to put in
+`runs_need`. With no workspace, a
 `fresh` schedule's script works in the managed folder named by the schedule's
 id, and the session it opens in the one named by its own.
 
@@ -722,7 +723,8 @@ credential it was read from.
 (`default_model_automatic` in the settings document): its earlier choice while
 that is offered, else the same provider's same upstream model under another
 key, else the first offered key in sort order. A save that names another
-`default_model` makes it the owner's.
+`default_model` makes it the owner's; a settings change that names one with
+`default_model_automatic` true makes it Swage's choice.
 
 **When a listing is read.** At start and hourly for every provider but those
 that run an installed program (Codex, Antigravity, Claude subscription), when
@@ -1204,10 +1206,10 @@ What Codex may do without a request is `Confinement`
   except under `untrusted`, where every command and patch is a request. A
   read-only profile therefore brings every patch to be reviewed as its own
   tool.
-- An unattended turn asks nobody: its commands and changes run in Codex's
-  sandbox on their grants, and a request to leave it is declined unless the
-  preset is unrestricted, questions are skipped, or the session's sandbox is
-  off; a remembered answer does not cover it.
+- In an unattended turn a request that needs a yes, to leave Codex's sandbox
+  or for a tool on `require_approval`, is declined and its question left with
+  the person, unless the preset is unrestricted, questions are skipped, or the
+  session's sandbox is off.
 - Where a paired remote device runs the session's tools there is no reach on
   this machine, and Codex gets none of its own actions.
 - Codex's web search, apps and plugins are off, since no request is made for
@@ -1687,14 +1689,12 @@ its new path without detaching and re-attaching:
 `PUT /api/topics/{topic_id}/workspaces/{workspace_id}/relink`
 (`RelinkWorkspaceAttachmentRequest`: `path`). An attachment whose path a link
 has since taken somewhere else is listed with `is_missing` true and that
-place in `leads_to`; relinking to it accepts it. In a turn nobody attends,
-which passes reviews by itself, an agent's relink of such an attachment, or
-attach of the place it leads to, is refused (`require_accepted`), unless the
-session allows unanswered reach. An agent's attach or relink
-names the folder's own path: one that leads to another is refused, naming it,
-before the person is asked (`refusal_of_a_link` in
-`service/workspace_attachment.rs`). Relinking updates only the
-path and clears the missing flag; the attachment's label, configured
+place in `leads_to`; relinking to it accepts it. An agent's attach or relink
+waits for the person's yes, in a turn nobody attends too
+(`CallEffect::Admit`), and names the folder's own path: one that leads to
+another is refused, naming it, before the person is asked
+(`refusal_of_a_link` in `service/workspace_attachment.rs`). Relinking updates
+only the path and clears the missing flag; the attachment's label, configured
 permissions, trust state, and default status are preserved.
 
 ## Delivery targets
@@ -3014,7 +3014,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 |---|---|
 | `session_values` | Set or remove a named session value. |
 | `session_effort` | `tool/session_effort/` — `read`, or `set` with `effort` (a level or `null`), for the calling session only; see [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation). In the `session-authoring` bundle with `session_values` |
-| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. While the instructions are already in what the model is sent, it returns `name`, `directory` and `status` without them. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the same directory and SHA-384 digest of the whole bundle. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)) only in a sandboxed turn (`GatewayExecutionStrategy::review_subject`); in an unsandboxed turn the same call is asked about as an ordinary `tool_call`, and a remembered skill answer does not cover it. The gateway checks the version again and runs a read-only copy. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
+| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. While the instructions are already in what the model is sent, it returns `name`, `directory` and `status` without them. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the skill in that directory, also after its files change. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)) only in a sandboxed turn (`GatewayExecutionStrategy::review_subject`); in an unsandboxed turn the same call is asked about as an ordinary `tool_call`, and a remembered skill answer does not cover it. The gateway runs a read-only copy, checked against the version that was asked about. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
 | `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
 | `memory_write` | `memory.rs` — replaces an entry whole; held by the platform's memory curator alone, withheld from every other agent; takes the `revision` its body was built from, as `memory_read` or its own last write returned it, and is refused with nothing changed unless the entry still stands at that revision, or, given none, unless no entry stands (`memory/revision.rs`) |
 | `memory_save` | `memory.rs` — adds to an entry or opens one, citing the operator message the turn answers; `Tool::person_conversation_only` |
@@ -3139,10 +3139,13 @@ the `images` of a process's `result` value
 
 ### Shell commands
 
-`shell` takes `command` and an optional `timeout_secs` (1–3,600 whole
-seconds). The latter overrides `[tools].shell_timeout_secs` (default 300)
-for one call, and is `tools.shell_timeout_secs` in Settings → Tools and
-`change_settings`. Python exposes `swage.shell(command, timeout_secs=None)`.
+`shell` takes `command`, an optional `timeout_secs` (1–3,600 whole
+seconds), which overrides `[tools].shell_timeout_secs` (default 300) for one
+call and is `tools.shell_timeout_secs` in Settings → Tools and
+`change_settings`, and an optional `needs`, the names of folders outside the
+turn's own that the command writes to ([what a run may
+use](agents-and-permissions.md#what-a-run-may-use)). A command stopped at
+such a folder it did not name carries `refused` in its result. Python exposes `swage.shell(command, timeout_secs=None)`.
 Each call runs a fresh non-interactive `sh -c` in the working directory.
 
 `output` holds stdout followed by labelled stderr. On failure, check
@@ -3301,8 +3304,7 @@ for approval even in a sandboxed turn. `disable`, `remove` and `revoke_secret`
 are `CallEffect::Act`, reviewed like any other change. The `settings` tool's
 `save_provider_wrappers` is `Admit` too, since a wrapper runs whether or not
 its plugin is enabled. `list` is
-`CallEffect::Observe`. Unattended turns and sessions that skip questions hold
-none of them. `source_path` resolves through `resolve_context_path`, or
+`CallEffect::Observe`. Sessions that skip questions hold none of them. `source_path` resolves through `resolve_context_path`, or
 through the root a remembered read answer opens
 (`question::remembered_location_root`); any other place is refused with
 `InvalidParameters`, naming no more of the filesystem than the request did,

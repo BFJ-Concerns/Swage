@@ -4189,41 +4189,29 @@ async fn a_turn_carrying_no_result_images_sends_tool_results_as_text() {
     }
 }
 
-/// A turn whose approval nobody answers in time, under the policy that ends
-/// the turn, its partial reply said before the call. With `refuse_reply`
-/// the store rejects the reply.
-async fn unanswered_approval_turn(
-    refuse_reply: bool,
-) -> (Arc<SqliteStorage>, Uuid, Uuid, Result<(), AgentError>) {
+/// An agent whose reply calls a tool that waits a second for the person's
+/// yes and then ends the turn, and whose later replies are `after`.
+fn agent_asking_before_its_tool(
+    storage: Arc<SqliteStorage>,
+    after: Vec<Vec<StreamChunk>>,
+    registrar: swage_agent::approval::ApprovalChannelRegistrar,
+) -> swage_agent::Agent {
     use swage_tool::permission::{PermissionConfig, RequireApprovalEntry};
 
-    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
-    if refuse_reply {
-        storage
-            .with_conn(|conn| {
-                conn.execute_batch(
-                    "CREATE TRIGGER refuse_reply BEFORE INSERT ON messages
-                     WHEN NEW.role = 'assistant'
-                     BEGIN SELECT RAISE(FAIL, 'reply write failure'); END;",
-                )?;
-                Ok(())
-            })
-            .await
-            .expect("trigger");
-    }
-    let provider = Arc::new(CompactionStreamingProvider::new(vec![vec![
+    let mut replies = vec![vec![
         StreamChunk::Delta {
             content: "Checking first.".into(),
         },
         StreamChunk::ToolUse {
-            call_id: "call-unanswered".into(),
+            call_id: "call-asked-about".into(),
             name: "truncated_metadata".into(),
             arguments: json!({}),
         },
         StreamChunk::Done {
             finish_reason: Some(FinishReason::ToolUse),
         },
-    ]]));
+    ]];
+    replies.extend(after);
     let mut tools = swage_tool::registry::ToolRegistry::new();
     tools
         .register(Arc::new(TruncatedMetadataTool))
@@ -4244,20 +4232,46 @@ async fn unanswered_approval_turn(
         Arc::new(LeakDetector::default()),
         false,
     );
+    AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(Arc::new(CompactionStreamingProvider::new(replies)))
+        .storage(storage)
+        .tool_dispatcher(dispatcher)
+        .approval_registrar(registrar)
+        .build()
+        .expect("agent")
+}
+
+/// A turn whose approval nobody answers in time, under the policy that ends
+/// the turn, its partial reply said before the call. With `refuse_reply`
+/// the store rejects the reply.
+async fn unanswered_approval_turn(
+    refuse_reply: bool,
+) -> (Arc<SqliteStorage>, Uuid, Uuid, Result<(), AgentError>) {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    if refuse_reply {
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_reply BEFORE INSERT ON messages
+                     WHEN NEW.role = 'assistant'
+                     BEGIN SELECT RAISE(FAIL, 'reply write failure'); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("trigger");
+    }
     // Nobody answers: each question's channel is held open unanswered.
     let held = Arc::new(Mutex::new(Vec::new()));
-    let holding = held.clone();
-    let agent = AgentBuilder::new()
-        .config(resolved_config("agent-a"))
-        .provider(provider)
-        .storage(storage.clone())
-        .tool_dispatcher(dispatcher)
-        .approval_registrar(Arc::new(move |_, sender| {
-            holding.lock().expect("held answers").push(sender);
+    let agent = agent_asking_before_its_tool(
+        storage.clone(),
+        Vec::new(),
+        Arc::new(move |_, sender| {
+            held.lock().expect("held answers").push(sender);
             swage_agent::approval::ApprovalChannelRegistration::default()
-        }))
-        .build()
-        .expect("agent");
+        }),
+    );
     let request = test_request(topic.id, session.id, thread.id, "Use the tool", None);
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
     let outcome = agent
@@ -4336,4 +4350,211 @@ async fn an_unanswered_approval_whose_reply_cannot_be_kept_leaves_the_turn_open(
         .expect("store read")
         .expect("store read");
     assert_eq!(thread.state, ThreadState::Processing);
+}
+
+/// How a turn goes on when the wait for its question ends with the question
+/// already allowed and nothing delivered: the yes is the session's where the
+/// question was `left_to_the_session` first, and the turn's own otherwise.
+/// Returns whether the call ran.
+async fn turn_whose_wait_ends_with_its_question_allowed(left_to_the_session: bool) -> bool {
+    use swage_storage::{ApprovalState, ApprovalStore, model::SessionQuestionDecision};
+
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let (store, session_id) = (storage.clone(), session.id);
+    let agent = agent_asking_before_its_tool(
+        storage.clone(),
+        vec![vec![
+            StreamChunk::Delta {
+                content: "Went on.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ]],
+        Arc::new(move |id, sender| {
+            let (store, sender) = (store.clone(), Mutex::new(Some(sender)));
+            swage_agent::approval::ApprovalChannelRegistration::default().when_asked(move || {
+                let store = store.clone();
+                let sender = sender.lock().expect("sender").take();
+                tokio::spawn(async move {
+                    if left_to_the_session {
+                        store
+                            .leave_question_waiting(id, session_id)
+                            .await
+                            .expect("store write")
+                            .expect("the question is still open");
+                        let allow = SessionQuestionDecision::Allow {
+                            scope: swage_protocol::client::question::AnswerScope::Once,
+                            remember: Vec::new(),
+                            reason: None,
+                        };
+                        store
+                            .decide_session_question(session_id, id, allow)
+                            .await
+                            .expect("store write");
+                    } else {
+                        assert!(
+                            store
+                                .update_approval_state(id, ApprovalState::Approved, None)
+                                .await
+                                .expect("store write")
+                        );
+                    }
+                    drop(sender);
+                });
+            })
+        }),
+    );
+    let request = test_request(topic.id, session.id, thread.id, "Use the tool", None);
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    agent
+        .process_turn_streaming(request, event_tx)
+        .await
+        .expect("the turn goes on");
+
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("store read")
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Completed);
+    let calls = storage
+        .list_tool_calls_by_turn(turn.id)
+        .await
+        .expect("store read");
+    assert_eq!(calls.len(), 1);
+    calls[0].status.as_deref() == Some("success")
+}
+
+/// The person can answer in the moment between their question being left to
+/// the conversation and the turn hearing of it. The conversation has that
+/// answer, so the turn goes on without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_left_and_answered_before_its_turn_hears_is_the_sessions() {
+    assert!(!turn_whose_wait_ends_with_its_question_allowed(true).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorded_yes_whose_delivery_is_lost_still_runs_the_call() {
+    assert!(turn_whose_wait_ends_with_its_question_allowed(false).await);
+}
+
+/// A tool that finds out while it runs that it would change what holds
+/// agents, and asks before it does.
+struct LimitChangingTool;
+
+#[async_trait]
+impl Tool for LimitChangingTool {
+    fn name(&self) -> &str {
+        "limit_changing"
+    }
+
+    fn description(&self) -> &str {
+        "Changes what an agent may do"
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+
+    async fn execute(
+        &self,
+        params: serde_json::Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, ToolError> {
+        use swage_protocol::client::{question::QuestionSubject, resource::Resource};
+        ctx.ask(swage_tool::question::ToolQuestion {
+            subject: QuestionSubject::for_resource(&Resource::the_limits()),
+            tool_name: self.name().into(),
+            arguments: params,
+            prompt: "Change what the agent may do?".into(),
+            context: None,
+            timeout_secs: None,
+            timeout_policy: None,
+            hook_name: None,
+        })
+        .await?;
+        Ok(json!("changed"))
+    }
+}
+
+/// An unrestricted conversation asks about nothing but what holds agents. A
+/// tool that finds that out only as it runs has the person to ask there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unrestricted_turn_can_be_asked_by_a_running_tool_what_holds_agents() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let mut tools = swage_tool::registry::ToolRegistry::new();
+    tools.register(Arc::new(LimitChangingTool)).expect("tool");
+    let dispatcher = ToolDispatcher::new(
+        Arc::new(tools),
+        swage_tool::permission::PermissionConfig {
+            allow: vec!["*".into()],
+            ..Default::default()
+        },
+        Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+        swage_tool::rate_limit::RateLimitConfig::default(),
+        Arc::new(LeakDetector::default()),
+        false,
+    );
+    let mut config = resolved_config("agent-a");
+    config.permission_preset = swage_protocol::client::permission::PermissionPreset::Unrestricted;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let agent = AgentBuilder::new()
+        .config(config)
+        .provider(Arc::new(CompactionStreamingProvider::new(vec![
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: "call-changing-limits".into(),
+                    name: "limit_changing".into(),
+                    arguments: json!({}),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "Done.".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ],
+        ])))
+        .storage(storage.clone())
+        .tool_dispatcher(dispatcher)
+        .approval_registrar(Arc::new({
+            let asked = Arc::clone(&asked);
+            move |_, sender| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                sender
+                    .send(swage_agent::approval::ApprovalDecision {
+                        decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                        reason: None,
+                        scope: swage_agent::approval::AnswerScope::Once,
+                    })
+                    .expect("the turn waits for the answer");
+                swage_agent::approval::ApprovalChannelRegistration::default()
+            }
+        }))
+        .build()
+        .expect("agent");
+    let request = test_request(topic.id, session.id, thread.id, "Change it", None);
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    agent
+        .process_turn_streaming(request, event_tx)
+        .await
+        .expect("the turn goes on");
+
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("store read")
+        .remove(0);
+    let calls = storage
+        .list_tool_calls_by_turn(turn.id)
+        .await
+        .expect("store read");
+    assert_eq!(calls[0].status.as_deref(), Some("success"), "{calls:?}");
 }

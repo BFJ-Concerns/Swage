@@ -88,7 +88,7 @@
 </script>
 
 <script lang="ts">
-  import { setContext, tick } from "svelte";
+  import { setContext, tick, untrack } from "svelte";
   import { on } from "svelte/events";
 
   import type { ConversationStore } from "../stores/conversations";
@@ -106,6 +106,7 @@
   import Icon from "./Icon.svelte";
   import StreamedPassage from "./StreamedPassage.svelte";
   import { RESULT_HREF_CONTEXT, TOOL_CALL_OPEN_CONTEXT, type ToolCallOpenState } from "./ToolCallDisplay.svelte";
+  import { REFUSED_QUESTIONS_CONTEXT, RefusedQuestions } from "../refused-questions.svelte";
   import { runningTool } from "../tool-call-summary";
   import { displayedTool } from "../tool-call-outcome";
   import ToolPreparation from "./ToolPreparation.svelte";
@@ -179,6 +180,14 @@
     }
   }
   setContext(RESULT_HREF_CONTEXT, replyHref);
+  const refusedQuestions = new RefusedQuestions(() => conversationInView);
+  setContext(REFUSED_QUESTIONS_CONTEXT, refusedQuestions);
+  // A question that is answered or runs out leaves the calls already drawn to
+  // say so.
+  $effect(() => {
+    void (stream ?? streamingStore)?.pendingApproval?.approval_id;
+    untrack(() => refusedQuestions.readAgain());
+  });
 
   // Each conversation owns its link hook. DOMPurify checks the resulting URI.
   const markdownSanitiser = DOMPurify();
@@ -824,7 +833,7 @@
           {@const opened = openableByRun(drawn)}
           {#each drawn as part, index (index)}
             {#if part.type === "tool_calls"}
-              <ToolCallGroup entries={part.entries} foldKey={recorded[row]?.keys[index]} awaitsRecord={message.id === undefined} />
+              <ToolCallGroup entries={part.entries} turnId={message.turn_id ?? undefined} foldKey={recorded[row]?.keys[index]} awaitsRecord={message.id === undefined} />
               {@render openable(opened.get(index))}
             {:else}
               <div
@@ -859,7 +868,7 @@
           {@const unanswered = isPersonsMessage(message) ? drawingOf((message.parts ?? []).filter((part) => part.type !== "text")) : []}
           {#if unanswered.length > 0 && unanswered[0].type === "tool_calls"}
             <div class="route unanswered">
-              <ToolCallGroup entries={unanswered[0].entries} foldKey={foldKeys(unanswered, message.turn_id)[0]} />
+              <ToolCallGroup entries={unanswered[0].entries} turnId={message.turn_id ?? undefined} foldKey={foldKeys(unanswered, message.turn_id)[0]} />
               {@render openable(openableResults(callsOf(unanswered[0].entries)))}
             </div>
           {/if}
@@ -947,7 +956,7 @@
         <div class="body route">
         {#each liveDrawing as part, index (index)}
           {#if part.type === "tool_calls"}
-            <ToolCallGroup entries={part.entries} foldKey={liveKeys[index]} thinking={thinking && index === liveDrawing.length - 1} live awaitsRecord />
+            <ToolCallGroup entries={part.entries} turnId={stream?.turnId ?? undefined} foldKey={liveKeys[index]} thinking={thinking && index === liveDrawing.length - 1} live awaitsRecord />
             {@render openable(opened.get(index))}
           {:else if part.text || !preparing}
             <div class="message-content assistant-content markdown-body prose-tables">

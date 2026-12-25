@@ -431,7 +431,6 @@ impl Session {
                                 scope: AnswerScope::Once,
                                 reason: None,
                             },
-                            &[],
                         )
                         .await
                         .unwrap_or_else(|_| panic!("the answer is taken"));

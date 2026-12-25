@@ -65,6 +65,10 @@ impl super::Tool for SecuritySettingsTool {
         }
     }
 
+    fn changes_limits(&self, params: &Value) -> bool {
+        self.effect(params) != CallEffect::Observe
+    }
+
     async fn execute(&self, params: Value, context: &dyn ToolContext) -> Result<Value, ToolError> {
         let Value::Object(mut fields) = params else {
             return Err(super::invalid_configuration_call(

@@ -362,7 +362,9 @@ async fn invoke_control(
             .map_err(|error| ReplyControlError::Refused(error.message))?,
         &message,
         &target.declaration.label,
-        crate::question::session_question_place(session.id, &scope.topic),
+        crate::question::session_question_place(state, &session, &scope.topic)
+            .await
+            .map_err(|error| ReplyControlError::Internal(error.to_string()))?,
         scope.config.runtime.hitl.clone(),
     ));
     let invocation_id = action.reference.invocation_id;
@@ -869,6 +871,7 @@ impl SessionScope {
             &topic,
             session.id,
             session.active_workspace_attachment_id,
+            &crate::question::SessionAnswers::load(state, session.id).await,
         )
         .await;
         agent_config.tool_output_directory = Some(crate::turn::session_tool_output_directory(
@@ -957,6 +960,7 @@ impl ReplyControlHost {
         let build = crate::turn::build_gateway_dispatcher(
             state,
             crate::turn::GatewayDispatcherRequest {
+                place: None,
                 admission: None,
                 tool_surface: None,
                 browser: Some(Arc::clone(browser)),
@@ -1463,7 +1467,6 @@ mod tests {
                 scope,
                 reason: None,
             },
-            &[],
         )
         .await
         .expect("the answer is taken");

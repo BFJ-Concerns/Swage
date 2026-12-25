@@ -100,6 +100,30 @@ pub(crate) async fn activate_named_skills(
     Ok(events)
 }
 
+/// Take a message the person sends as the answer to a question open in the
+/// conversation. One that answers nothing is theirs to the agent.
+async fn answered_in_words(
+    state: &AppState,
+    session_id: Uuid,
+    thread_id: Option<Uuid>,
+    client_id: Option<Uuid>,
+    content: &str,
+    attachments: &[swage_protocol::client::turn::MessageAttachment],
+) -> Result<Option<ServerEvent>, GatewayError> {
+    if attachments.is_empty()
+        && let Some(answered) =
+            crate::question::in_words::answer(state, session_id, thread_id, content).await?
+    {
+        return Ok(Some(ServerEvent::MessageAnswered {
+            client_id,
+            approval_id: answered.question.id,
+            allowed: answered.allowed,
+            scope: answered.scope,
+        }));
+    }
+    Ok(None)
+}
+
 /// Parse and dispatch a raw text frame from the client.
 ///
 /// Subscribe/Unsubscribe update per-connection [`SubscriptionState`].
@@ -107,7 +131,8 @@ pub(crate) async fn activate_named_skills(
 /// ActivateSkill and DeactivateSkill delegate to [`crate::skill::SkillManager`].
 /// Run a person's message as a turn on its own task. A message that finds a
 /// turn already running is not an error to the person: it is queued for the
-/// next turn and announced as queued.
+/// next turn and announced as queued. A turn that waits for an answer then
+/// goes on without it, and the question can still be answered.
 async fn submit_person_turn(
     state: &AppState,
     session_id: Uuid,
@@ -170,7 +195,10 @@ async fn submit_person_turn(
     if let Err(error) =
         crate::turn_queue::queue_input(state, session_id, thread.id, input, found_holding).await
     {
-        send_failed(error);
+        return send_failed(error);
+    }
+    if let Err(error) = crate::question::waiting::let_go(state, session_id).await {
+        tracing::warn!(%session_id, %error, "a turn waits for an answer still, with a message behind it");
     }
 }
 
@@ -248,6 +276,29 @@ pub(crate) async fn dispatch_client_message(
             thread_id,
             selected_model_id,
         } => {
+            let answered = answered_in_words(
+                state,
+                session_id,
+                thread_id,
+                client_id,
+                &content,
+                &attachments,
+            );
+            match answered.await {
+                Ok(Some(event)) => {
+                    let _ = tx.send(event);
+                    return;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = tx.send(ServerEvent::MessageRefused {
+                        client_id,
+                        code: error_codes::REQUEST_FAILED.to_string(),
+                        message: error.to_string(),
+                    });
+                    return;
+                }
+            }
             let model_choice = normalise_selected_model_id(selected_model_id);
 
             // The send fails and nothing else does: a turn already
@@ -416,7 +467,6 @@ pub(crate) async fn dispatch_client_message(
                     scope,
                     reason: reason.clone(),
                 },
-                &[],
             )
             .await
             {
