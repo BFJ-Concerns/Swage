@@ -98,9 +98,14 @@ pub(crate) async fn run_unattended_command(
         session,
         folder,
         config,
-        agent_config,
+        mut agent_config,
     } = resolve(state, place).await?;
     let session_id = session.as_ref().map(|session| session.id);
+    // An unattended turn lets through the calls its agent would otherwise ask
+    // about. A command does not run on that leave: it is reviewed as an
+    // attended call is, and one that needs a person's yes comes back as the
+    // question instead of running.
+    agent_config.approval_prompts_enabled = true;
 
     // Nothing listens: the command's record is its caller's to keep.
     let (ws_tx, _) = mpsc::unbounded_channel();
@@ -240,7 +245,6 @@ async fn resolve(state: &AppState, place: CommandPlace) -> Result<Resolved, Gate
                 session.id,
                 session.metadata.as_ref(),
             ));
-            agent_config.approval_prompts_enabled = false;
             Ok(Resolved {
                 topic,
                 folder: session.id,
@@ -257,11 +261,10 @@ async fn resolve(state: &AppState, place: CommandPlace) -> Result<Resolved, Gate
             let topic = topic(state, topic_id).await?;
             let config =
                 load_agent_config(state, &topic.location(), &agent_id, topic_id, None).await?;
-            let (mut agent_config, _) = build_agent_config_for_topic_workspace(
+            let (agent_config, _) = build_agent_config_for_topic_workspace(
                 state, agent_id, &config, None, &topic, folder, None,
             )
             .await;
-            agent_config.approval_prompts_enabled = false;
             Ok(Resolved {
                 topic,
                 session: None,
