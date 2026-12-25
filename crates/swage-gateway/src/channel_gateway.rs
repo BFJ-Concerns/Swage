@@ -581,8 +581,8 @@ async fn answer_question(
             .await?;
     }
     let taken = match answer.give(state).await {
-        Ok(Some(answered)) => crate::question::chats::taken(&answered),
-        Ok(None) => crate::question::in_words::TOO_LATE.to_owned(),
+        Ok(Ok(answered)) => crate::question::chats::taken(&answered),
+        Ok(Err(told)) => told,
         Err(error) if kept.is_some() => {
             tracing::warn!(%session_id, %error, "an answer from a chat could not be taken");
             "Something went wrong while your answer was being taken. Open Swage to see whether \

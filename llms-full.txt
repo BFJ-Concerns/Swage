@@ -1569,10 +1569,11 @@ A person's message that is an answer and nothing more is taken as one
 (`question/in_words.rs`): over the WebSocket, from a channel and from
 transcribed speech, never from `POST /api/turns`. The client is told with
 `message_answered`. A bare yes or no goes to the agent instead where the
-agent's latest reply in the message's thread ends in a question the person has
-not answered, unless a turn of that thread waits on a question of Swage's
+agent's latest reply in the message's thread asks something the person has
+not answered, wherever in the reply it does, unless a turn of that thread waits on a question of Swage's
 (`in_words::waiting_agent`). An answer to a question that ran out in the last ten
-seconds is refused and goes to no other question. An answer given after
+seconds is refused and goes to no other question, and so is a yes for whom the
+question shown cannot be allowed for: the person is told what it does take. An answer given after
 work was handed on reaches it: `RunAccess::handed_on_at` is compared with when
 the answer was given.
 

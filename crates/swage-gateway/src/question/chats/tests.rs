@@ -123,7 +123,7 @@ async fn a_reply_whose_question_closed_meanwhile_answers_no_other() {
         .unwrap();
     gateway.say("don't allow").await;
     let next = put(&gateway).await;
-    assert!(given.give(&gateway.state).await.unwrap().is_none());
+    assert!(given.give(&gateway.state).await.unwrap().is_err());
     let waiting: Vec<_> = gateway.waiting().await.iter().map(|one| one.id).collect();
     assert_eq!(waiting, [next.id]);
 }

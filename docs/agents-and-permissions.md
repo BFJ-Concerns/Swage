@@ -1275,7 +1275,8 @@ a chat linked to it: "allow", "allow for this topic", "don't allow". A plain
 in the branch you are writing in and you have not answered it: then it goes to
 the agent. A message that says anything more is a message like any other, and so
 is one that starts with a slash. If a question runs out just as you answer it,
-Swage says that your answer changed nothing.
+or cannot be allowed for whom you say, Swage says that your answer changed
+nothing.
 
 A question about a schedule's or a helper's work goes to the conversation the
 work belongs to and, where that is nobody's conversation, to every linked

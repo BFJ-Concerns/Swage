@@ -68,13 +68,16 @@ fn site(host: &str) -> QuestionSubject {
 /// Leave a question about `host` with the conversation, for work in
 /// `turn_id`, and say which it is.
 async fn left(gateway: &Fixture, host: &str, turn_id: Option<Uuid>) -> Uuid {
+    left_about(gateway, site(host), turn_id).await
+}
+
+async fn left_about(gateway: &Fixture, subject: QuestionSubject, turn_id: Option<Uuid>) -> Uuid {
     let place = QuestionPlace {
         turn_id,
         ..crate::question::question_place(&gateway.state, gateway.session_id)
             .await
             .unwrap()
     };
-    let subject = site(host);
     gateway
         .state
         .storage
@@ -84,9 +87,9 @@ async fn left(gateway: &Fixture, host: &str, turn_id: Option<Uuid>) -> Uuid {
             offered: subject.offered_scopes(&place),
             subject,
             tool_name: Some("browser_navigate".into()),
-            tool_arguments: Some(json!({ "url": host })),
+            tool_arguments: Some(json!({})),
             hook_name: None,
-            prompt: format!("Let the assistant use {host} in the browser?"),
+            prompt: "Let the assistant do this?".into(),
             context: None,
             timeout_at: None,
             timeout_policy: Default::default(),
@@ -155,6 +158,68 @@ async fn a_bare_yes_goes_to_the_agent_whose_question_nobody_has_answered() {
     assert_eq!(state_of(&gateway, question).await, ApprovalState::Pending);
     sent(&gateway, Some(main), "allow").await;
     assert_eq!(state_of(&gateway, question).await, ApprovalState::Approved);
+}
+
+/// The agent has asked wherever in its reply it did so, and what it shows of
+/// code or quotes from elsewhere is no question of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_yes_goes_to_an_agent_that_said_more_after_its_question() {
+    let gateway = started().await;
+    let (main, _) = gateway.branched().await;
+    let question = left(&gateway, "example.org", None).await;
+    for asked in [
+        "Shall I send the report? I can wait.",
+        "**Shall I send it?**\n\nIt is in the outbox.",
+    ] {
+        agent_says(&gateway, main, asked).await;
+        sent(&gateway, Some(main), "yes").await;
+        assert_eq!(
+            state_of(&gateway, question).await,
+            ApprovalState::Pending,
+            "{asked}"
+        );
+    }
+    agent_says(
+        &gateway,
+        main,
+        "The page is https://example.org/?q=1 and asks:\n\n> Are you sure?\n\n\
+         ```\nready ?\n```\nI have read it.",
+    )
+    .await;
+    sent(&gateway, Some(main), "yes").await;
+    assert_eq!(state_of(&gateway, question).await, ApprovalState::Approved);
+}
+
+/// A yes for whom the question before the person cannot be allowed for
+/// answers no other question, and they are told what they can say.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_the_first_question_does_not_take_answers_no_other() {
+    let gateway = started().await;
+    let shown = left(&gateway, "example.org", None).await;
+    let behind = left_about(
+        &gateway,
+        QuestionSubject::ToolCall {
+            tool: "shell".into(),
+            action: None,
+        },
+        None,
+    )
+    .await;
+    let said = sent(&gateway, None, "allow just this once").await;
+    for question in [shown, behind] {
+        assert_eq!(state_of(&gateway, question).await, ApprovalState::Pending);
+    }
+    let told = said
+        .iter()
+        .find(|event| event["type"] == "message_refused")
+        .unwrap_or_else(|| panic!("{said:?}"))
+        .to_string();
+    for part in ["just this once", "changed nothing", "for this conversation"] {
+        assert!(told.contains(part), "{told}");
+    }
+    sent(&gateway, None, "allow for this conversation").await;
+    assert_eq!(state_of(&gateway, shown).await, ApprovalState::Approved);
+    assert_eq!(state_of(&gateway, behind).await, ApprovalState::Pending);
 }
 
 /// A question that ran out as the answer to it was on its way was the one

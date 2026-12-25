@@ -13,8 +13,9 @@
 //! answered with the words it was put with: "allow" or "don't allow".
 //!
 //! An answer goes to the question the person had in front of them. One whose
-//! time ran out as they answered is still that question, so they are told so
-//! and no other question takes the answer.
+//! time ran out as they answered is still that question, and so is one that
+//! cannot be allowed for whom they said, so they are told so and no other
+//! question takes the answer.
 
 use chrono::{Duration, Utc};
 use swage_core::GatewayError;
@@ -24,7 +25,7 @@ use swage_protocol::client::question::{AnswerScope, QuestionSubject};
 use swage_storage::{ApprovalRequest, ApprovalState, MessageOrigin};
 use uuid::Uuid;
 
-use super::deadline;
+use super::{chats, deadline};
 use crate::state::AppState;
 
 /// What a message that is an answer says.
@@ -217,10 +218,11 @@ pub(crate) fn read(message: &str) -> Option<Said> {
 }
 
 impl Said {
-    /// The answer this gives `question`, or `None` where the question takes
-    /// no such answer. One said for more than the question offers is given
-    /// for the one time, which is never more than was said.
-    fn to(self, question: &ApprovalRequest) -> Option<ApprovalDecision> {
+    /// The answer this gives `question`, or `None` where it cannot be about
+    /// that question. One said for more than the question offers is given for
+    /// the one time, which is never more than was said, and where the question
+    /// has no one time to give it for, the person is told what it does take.
+    fn to(self, question: &ApprovalRequest) -> Option<Result<ApprovalDecision, String>> {
         if self.of_a_change && !matches!(question.subject, QuestionSubject::KeepChange { .. }) {
             return None;
         }
@@ -238,12 +240,13 @@ impl Said {
             match self.scope {
                 None => *question.offered.first()?,
                 Some(scope) if offers(&scope) => scope,
-                Some(_) => Some(AnswerScope::Once).filter(offers)?,
+                Some(_) if offers(&AnswerScope::Once) => AnswerScope::Once,
+                Some(scope) => return Some(Err(not_offered(scope, question))),
             }
         } else {
             AnswerScope::Once
         };
-        Some(ApprovalDecision {
+        Some(Ok(ApprovalDecision {
             decision: if self.allows {
                 ApprovalDecisionValue::Approved
             } else {
@@ -251,8 +254,18 @@ impl Said {
             },
             scope,
             reason: None,
-        })
+        }))
     }
+}
+
+/// What a person is told where the question before them cannot be allowed for
+/// `said`.
+fn not_offered(said: AnswerScope, question: &ApprovalRequest) -> String {
+    format!(
+        "This question cannot be allowed {}, so your answer changed nothing. {}",
+        chats::said_for(said),
+        chats::ways_to_allow(&question.offered)
+    )
 }
 
 /// How an answer given in words was taken.
@@ -265,7 +278,9 @@ pub(crate) struct Answered {
 /// An answer the person gave in words, and the open question that takes it.
 pub(crate) struct Answer {
     pub(super) question: ApprovalRequest,
-    decision: ApprovalDecision,
+    /// What the person decided, or what they are told where the question
+    /// takes no such answer.
+    decision: Result<ApprovalDecision, String>,
 }
 
 /// How long after a question's time ran out words may still be meant for it.
@@ -277,26 +292,35 @@ pub(crate) const TOO_LATE: &str =
     "That question is no longer open, so your answer changed nothing.";
 
 impl Answer {
-    /// Give the question its answer. `None` where it was answered on the page
-    /// or ran out meanwhile: nothing else is answered in its place.
-    pub(crate) async fn give(self, state: &AppState) -> Result<Option<Answered>, GatewayError> {
+    /// Give the question its answer. An answer that changes nothing comes back
+    /// as what the person is told of it: the question was answered on the page
+    /// or ran out meanwhile, or takes no such answer. Nothing else is answered
+    /// in its place.
+    pub(crate) async fn give(
+        self,
+        state: &AppState,
+    ) -> Result<Result<Answered, String>, GatewayError> {
         let Self { question, decision } = self;
         if question.state == ApprovalState::Expired {
-            return Ok(None);
+            return Ok(Err(TOO_LATE.into()));
         }
+        let decision = match decision {
+            Ok(decision) => decision,
+            Err(told) => return Ok(Err(told)),
+        };
         let (allowed, scope) = (
             decision.decision == ApprovalDecisionValue::Approved,
             decision.scope,
         );
         match crate::approval_scope::decide_approval(state, &question, decision).await {
-            Ok(()) => Ok(Some(Answered {
+            Ok(()) => Ok(Ok(Answered {
                 question,
                 allowed,
                 scope,
             })),
             Err(error) if error.code() == ErrorCode::Conflict => {
                 tracing::debug!(approval_id = %question.id, %error, "a spoken answer found its question closed");
-                Ok(None)
+                Ok(Err(TOO_LATE.into()))
             }
             // The agent has no use for an answer that could not be taken, and
             // the person is told.
@@ -308,7 +332,7 @@ impl Answer {
 /// Take the person's `message`, written in `thread_id` of `session_id` or in
 /// its main thread, as the answer to the question open there. `None` where it
 /// is no answer, or there is nothing for it to answer: it then goes to the
-/// agent. An answer that came too late is refused, so that the person hears.
+/// agent. An answer that changes nothing is refused, so that the person hears.
 pub(crate) async fn answer(
     state: &AppState,
     session_id: Uuid,
@@ -322,10 +346,11 @@ pub(crate) async fn answer(
     let Some(answer) = answer_to(state, said, session_id, thread_id, open).await? else {
         return Ok(None);
     };
-    match answer.give(state).await? {
-        Some(answered) => Ok(Some(answered)),
-        None => Err(GatewayError::RuntimeError(TOO_LATE.into())),
-    }
+    answer
+        .give(state)
+        .await?
+        .map(Some)
+        .map_err(GatewayError::RuntimeError)
 }
 
 /// The questions the person can have before them in `session_id`, the first
@@ -378,7 +403,8 @@ fn ran_out_just_now(question: &ApprovalRequest) -> bool {
 }
 
 /// What was `said` in `thread_id` of `session_id`, or in its main thread, as
-/// the answer to the first of `open` that takes it.
+/// the answer to the first of `open` it can be about. That is the one the
+/// person is shown, so an answer it does not take goes to none behind it.
 pub(crate) async fn answer_to(
     state: &AppState,
     said: Said,
@@ -419,8 +445,8 @@ async fn waits_in(
 }
 
 /// The thread the person writes in, `thread_id` or the main one, where its
-/// agent waits for them: its latest reply there ends by asking something, and
-/// they have written nothing since. A bare "yes" there is the agent's.
+/// agent waits for them: its latest reply there asks something, and they have
+/// written nothing since. A bare "yes" there is the agent's.
 async fn waiting_agent(
     state: &AppState,
     session_id: Uuid,
@@ -448,14 +474,27 @@ async fn waiting_agent(
             )
         });
     let asks = latest.is_some_and(|latest| {
-        latest.origin == MessageOrigin::Assistant
-            && latest
-                .content
-                .trim_end()
-                .trim_end_matches(['*', '_', ')', '"', '”'])
-                .ends_with('?')
+        latest.origin == MessageOrigin::Assistant && asks_something(&latest.content)
     });
     Ok(asks.then_some(thread.id))
+}
+
+/// Whether a sentence of `reply` is a question, wherever in it that stands.
+/// Code and lines quoted from elsewhere ask the person nothing.
+fn asks_something(reply: &str) -> bool {
+    let mut code = false;
+    reply.lines().map(str::trim_start).any(|line| {
+        if line.starts_with("```") || line.starts_with("~~~") {
+            code = !code;
+            return false;
+        }
+        !code
+            && !line.starts_with('>')
+            && line.split_whitespace().any(|word| {
+                word.trim_end_matches(['*', '_', ')', '"', '”', '\'', '’'])
+                    .ends_with('?')
+            })
+    })
 }
 
 #[cfg(test)]

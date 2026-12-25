@@ -136,18 +136,8 @@ fn as_text(question: &ApprovalRequest) -> String {
         return format!("{}\n\nReply “keep it” or “put it back”.", question.prompt);
     }
     let mut text = format!("{}\n\nReply “allow” or “don’t allow”.", question.prompt);
-    if let [plain, others @ ..] = question.offered.as_slice()
-        && !others.is_empty()
-    {
-        let others: Vec<_> = others
-            .iter()
-            .map(|scope| format!("“allow {}”", said_for(*scope)))
-            .collect();
-        text.push_str(&format!(
-            " “Allow” is {}. You can also say {}.",
-            reaches(*plain),
-            others.join(", ")
-        ));
+    if question.offered.len() > 1 {
+        text.push_str(&format!(" {}", ways_to_allow(&question.offered)));
         if let Some(more) = allowed_for_longer(&question.subject) {
             text.push_str(&format!(
                 " Unless it is just this once, a yes also allows {more}."
@@ -155,6 +145,22 @@ fn as_text(question: &ApprovalRequest) -> String {
         }
     }
     text
+}
+
+/// How far each yes in words reaches, where a question offers these.
+pub(super) fn ways_to_allow(offered: &[AnswerScope]) -> String {
+    let [plain, others @ ..] = offered else {
+        return String::new();
+    };
+    let plain = format!("“Allow” is {}.", reaches(*plain));
+    if others.is_empty() {
+        return plain;
+    }
+    let others: Vec<_> = others
+        .iter()
+        .map(|scope| format!("“allow {}”", said_for(*scope)))
+        .collect();
+    format!("{plain} You can also say {}.", others.join(", "))
 }
 
 /// What a yes for longer than once allows that the question, which shows one
@@ -181,7 +187,7 @@ fn allowed_for_longer(subject: &QuestionSubject) -> Option<String> {
 }
 
 /// What the person says after "allow" to give a yes this far.
-fn said_for(scope: AnswerScope) -> &'static str {
+pub(super) fn said_for(scope: AnswerScope) -> &'static str {
     match scope {
         AnswerScope::Once => "just this once",
         AnswerScope::Session => "for this conversation",
