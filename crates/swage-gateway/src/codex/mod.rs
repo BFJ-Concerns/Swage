@@ -563,14 +563,14 @@ async fn run_model(
         .map_err(|error| AgentError::InvalidConfig(format!("invalid output schema: {error}")))?;
     let mut last_serving_model = None;
     let mut structured_output = None;
-    let mut input_tokens = 0u32;
-    let mut output_tokens = 0u32;
-    let mut usage_complete = true;
+    // What every model call of the turn took together, while Codex has
+    // reported the usage of each.
+    let mut usage = Some(CallsUsage::default());
     let mut tool_count = 0u32;
     for attempt in 0..=config.max_output_retries {
         reply.awaits_steps = request.serves_after();
         let round = attempt as usize + 1;
-        let mut attempt_usage = None;
+        let mut attempt_usage: Option<CallsUsage> = None;
         // Whether a model call of this attempt has had its use of the
         // prompt cache recorded.
         let mut attempt_cache_recorded = false;
@@ -739,11 +739,18 @@ async fn run_model(
                         .pointer("/tokenUsage/last")
                         .or_else(|| params.get("last"));
                     record_cache_use(state, request, last, serving_model.as_ref()).await;
+                    // Each notification is of one model call: an attempt
+                    // that calls a tool makes several, and took what they
+                    // took together.
+                    let call = last.and_then(CallsUsage::of_call);
+                    attempt_usage = if attempt_cache_recorded {
+                        attempt_usage
+                            .zip(call)
+                            .map(|(calls, call)| calls.with(call))
+                    } else {
+                        call
+                    };
                     attempt_cache_recorded = true;
-                    attempt_usage = last.and_then(|last| {
-                        let count = |key: &str| u32::try_from(last.get(key)?.as_u64()?).ok();
-                        Some((count("inputTokens")?, count("outputTokens")?))
-                    });
                 }
                 "turn/completed" => {
                     if params.pointer("/turn/status").and_then(Value::as_str) != Some("completed") {
@@ -847,13 +854,9 @@ async fn run_model(
             request.required_step_error()?;
         }
 
-        match attempt_usage {
-            Some((attempt_input_tokens, attempt_output_tokens)) => {
-                input_tokens = input_tokens.saturating_add(attempt_input_tokens);
-                output_tokens = output_tokens.saturating_add(attempt_output_tokens);
-            }
-            None => usage_complete = false,
-        }
+        usage = usage
+            .zip(attempt_usage)
+            .map(|(turn, attempt)| turn.with(attempt));
 
         let Some(validator) = validator.as_ref() else {
             break;
@@ -872,8 +875,8 @@ async fn run_model(
             message: "Codex output did not match the required JSON schema".into(),
         }];
         if attempt == config.max_output_retries {
-            if usage_complete {
-                record_usage(state, turn_id, input_tokens, output_tokens).await?;
+            if let Some(usage) = usage {
+                record_usage(state, turn_id, usage.input, usage.output).await?;
             }
             let attempts = attempt + 1;
             *schema_failure = Some(AgentEvent::OutputSchemaFailed {
@@ -913,8 +916,8 @@ async fn run_model(
         })
         .await?;
     reply.recorded = true;
-    if usage_complete {
-        record_usage(state, turn_id, input_tokens, output_tokens).await?;
+    if let Some(usage) = usage {
+        record_usage(state, turn_id, usage.input, usage.output).await?;
     }
     // The structured result is kept before the turn reads as completed.
     if let Some(structured) = structured_output.as_ref() {
@@ -935,8 +938,15 @@ async fn run_model(
         incomplete_reason: None,
         incomplete_account: None,
         turn_id,
-        input_tokens: usage_complete.then_some(input_tokens),
-        output_tokens: usage_complete.then_some(output_tokens),
+        input_tokens: usage.map(|usage| usage.input),
+        output_tokens: usage.map(|usage| usage.output),
+        // Codex reports what its cache served and wrote, and nothing of
+        // how long a write is kept.
+        cached_input: swage_protocol::client::runtime_settings::CachedInput {
+            read: usage.map_or(0, |usage| usage.cached),
+            written: usage.map_or(0, |usage| usage.cache_written),
+            written_for_longer: 0,
+        },
         tool_calls_count: tool_count,
         structured_output: structured_output.clone(),
     });
@@ -944,11 +954,46 @@ async fn run_model(
         incomplete_reason: None,
         response,
         turn_id,
-        input_tokens,
-        output_tokens,
+        input_tokens: usage.map_or(0, |usage| usage.input),
+        output_tokens: usage.map_or(0, |usage| usage.output),
         tool_calls_count: tool_count,
         structured_output,
     })
+}
+
+/// What model calls took together, as Codex reported each of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CallsUsage {
+    /// Everything the calls read, what Codex's prompt cache served included.
+    input: u32,
+    output: u32,
+    /// Of `input`, what the prompt cache served.
+    cached: u32,
+    /// Of `input`, what was written to the prompt cache.
+    cache_written: u32,
+}
+
+impl CallsUsage {
+    /// One call's usage from `last`, what Codex reported of its last model
+    /// call; `None` where it gave no count of what the call read or wrote.
+    fn of_call(last: &Value) -> Option<Self> {
+        let count = |key: &str| u32::try_from(last.get(key)?.as_u64()?).ok();
+        Some(Self {
+            input: count("inputTokens")?,
+            output: count("outputTokens")?,
+            cached: count("cachedInputTokens").unwrap_or(0),
+            cache_written: count("cacheWriteInputTokens").unwrap_or(0),
+        })
+    }
+
+    fn with(self, more: Self) -> Self {
+        Self {
+            input: self.input.saturating_add(more.input),
+            output: self.output.saturating_add(more.output),
+            cached: self.cached.saturating_add(more.cached),
+            cache_written: self.cache_written.saturating_add(more.cache_written),
+        }
+    }
 }
 
 async fn record_usage(
@@ -1071,7 +1116,7 @@ async fn record_cache_use(
     let input_tokens = count("inputTokens");
     let reported = swage_core::TokenUsage::new(input_tokens.unwrap_or(0), 0).with_cache(
         count("cachedInputTokens"),
-        None,
+        count("cacheWriteInputTokens"),
         None,
     );
     let judgement = crate::prompt_cache::Judgement::alone(&reported);
@@ -1087,7 +1132,7 @@ async fn record_cache_use(
         turn_id: Some(request.turn_id()),
         input_tokens,
         cache_read_tokens: reported.cache_read_input_tokens,
-        cache_write_tokens: None,
+        cache_write_tokens: reported.cache_write_input_tokens,
         cache_write_long_tokens: None,
         verdict: judgement.verdict,
         changed_at: None,
@@ -1969,6 +2014,94 @@ mod tests {
                 .expect("valid frames after malformed input win")
                 .response,
             "done"
+        );
+    }
+
+    /// A turn in which Codex calls its model several times, as one that
+    /// uses a tool does, took what those calls took together, and its cost
+    /// is given what Codex's cache served and wrote of all of them.
+    #[tokio::test]
+    async fn a_turn_of_several_model_calls_took_what_they_took_together() {
+        let call = |input: u32, cached: u32, written: u32| {
+            json!({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{
+                "last":{"inputTokens":input,"cachedInputTokens":cached,
+                        "cacheWriteInputTokens":written,"outputTokens":100},
+                "total":{"inputTokens":1,"cachedInputTokens":1,"cacheWriteInputTokens":1,
+                         "outputTokens":1}
+            }}})
+        };
+        let notifications = successful_turn_notifications();
+        let scenario = json!({"keepOpen":true,"steps":[
+            {
+                "receive":{"method":"thread/start"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
+            },
+            {
+                "receive":{"method":"turn/start"},
+                "send":[
+                    {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
+                    call(10_000, 7000, 2000),
+                    call(20_000, 15_000, 4000),
+                    call(30_000, 23_000, 6000),
+                    notifications[0].clone(),
+                    notifications[1].clone()
+                ]
+            }
+        ]});
+        let dispatcher = ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new());
+
+        let (result, _, storage, events) = run_scripted_turn(scenario, dispatcher).await;
+
+        let output = result.expect("turn");
+        assert_eq!((output.input_tokens, output.output_tokens), (60_000, 300));
+        let db = storage.db.lock().await;
+        let turn = db.turns.get(&output.turn_id).expect("turn");
+        assert_eq!(
+            (turn.input_tokens, turn.output_tokens),
+            (Some(60_000), Some(300))
+        );
+        let reported: Vec<_> = db
+            .prompt_cache_observations
+            .iter()
+            .map(|call| {
+                (
+                    call.input_tokens,
+                    call.cache_read_tokens,
+                    call.cache_write_tokens,
+                )
+            })
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                (Some(10_000), Some(7000), Some(2000)),
+                (Some(20_000), Some(15_000), Some(4000)),
+                (Some(30_000), Some(23_000), Some(6000)),
+            ]
+        );
+        let completed: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::TurnCompleted {
+                    input_tokens,
+                    output_tokens,
+                    cached_input,
+                    ..
+                } => Some((*input_tokens, *output_tokens, *cached_input)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            completed,
+            [(
+                Some(60_000),
+                Some(300),
+                swage_protocol::client::runtime_settings::CachedInput {
+                    read: 45_000,
+                    written: 12_000,
+                    written_for_longer: 0,
+                }
+            )]
         );
     }
 

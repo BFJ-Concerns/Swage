@@ -474,6 +474,10 @@ fn api_routes() -> Router<AppState> {
             get(handlers::operator::operator_audit_events),
         )
         .route(
+            "/api/operator/model-calls",
+            get(handlers::operator::operator_model_calls),
+        )
+        .route(
             "/api/topics/{topic_id}/agent-definitions",
             get(handlers::agent_definitions::list_effective_agent_definitions),
         )

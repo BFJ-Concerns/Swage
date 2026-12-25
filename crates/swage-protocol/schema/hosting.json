@@ -1507,6 +1507,328 @@
       ],
       "type": "object"
     },
+    "ModelCallCursor": {
+      "description": "Where a page of model calls ended, handed back for the next request as\n`before` and `before_id`.",
+      "properties": {
+        "ended_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ended_at",
+        "id"
+      ],
+      "type": "object"
+    },
+    "ModelCallListResponse": {
+      "description": "A page of the model calls a session caused, or of those that belong to\nno session, newest first.",
+      "properties": {
+        "calls": {
+          "items": {
+            "$ref": "#/$defs/ModelCallView"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelCallCursor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Names the page after this one; absent when this page ends the list."
+        },
+        "program_turns": {
+          "description": "The turns of those sessions that ran in an installed program, by\nprogram, whose model calls are not among `calls` or in `totals`\nbecause the gateway never saw them. Empty where no such turn is\namong them, and for the calls of no session.",
+          "items": {
+            "$ref": "#/$defs/ProgramTurnCalls"
+          },
+          "type": "array"
+        },
+        "sessions": {
+          "description": "The sessions the calls were made in, the asked-about session first\nand then each session its work set going, whether or not this page\nholds a call of it. Empty for the calls of no session.",
+          "items": {
+            "$ref": "#/$defs/ModelCallSession"
+          },
+          "type": "array"
+        },
+        "totals": {
+          "$ref": "#/$defs/ModelCallTotals",
+          "description": "Every call the request covers, on this page or not."
+        }
+      },
+      "required": [
+        "calls",
+        "sessions",
+        "totals",
+        "program_turns"
+      ],
+      "type": "object"
+    },
+    "ModelCallPurpose": {
+      "description": "What a model call was made for, as whoever asked for it named it.",
+      "oneOf": [
+        {
+          "const": "reply",
+          "description": "A round of an agent's turn: the model reading the conversation and\nanswering, or asking for tools.",
+          "type": "string"
+        },
+        {
+          "const": "conversation_summary",
+          "description": "A summary of a conversation's earlier messages, written to stand in\nfor them once the conversation outgrows what its model can read.",
+          "type": "string"
+        },
+        {
+          "const": "stall_diagnosis",
+          "description": "A reading of a conversation that keeps failing, written from outside\nit: a report on one part of its history, or the account of what went\nwrong drawn from those reports.",
+          "type": "string"
+        },
+        {
+          "const": "delegation_brief",
+          "description": "A summary of a conversation handed to an agent it delegates to.",
+          "type": "string"
+        },
+        {
+          "const": "judge",
+          "description": "The judging model answering for a request a session's grants do not\ncover.",
+          "type": "string"
+        },
+        {
+          "const": "schedule_check",
+          "description": "A schedule's check of whether its run is worth starting.",
+          "type": "string"
+        },
+        {
+          "const": "workflow_wake_check",
+          "description": "A workflow run's check of whether its pending events are worth\nwaking its lead for.",
+          "type": "string"
+        },
+        {
+          "const": "plugin",
+          "description": "A call a plugin made for itself.",
+          "type": "string"
+        }
+      ]
+    },
+    "ModelCallQuery": {
+      "description": "`GET /api/operator/model-calls`: the model calls a session caused, its\nown and those of the work it set going, or with no `session_id` the\ncalls that belong to no session. Newest first; `before` and `before_id`\nare the cursor the previous page handed back.",
+      "properties": {
+        "before": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "before_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ModelCallSession": {
+      "description": "A session some of the listed calls were made in.",
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/$defs/SessionOrigin",
+          "description": "What opened the session: for work the asked-about session set going,\nthe delegation, workflow run or memory pass that led to it."
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "origin"
+      ],
+      "type": "object"
+    },
+    "ModelCallTotals": {
+      "description": "What a set of model calls came to.",
+      "properties": {
+        "cache_read_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_write_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "calls": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "input_tokens": {
+          "description": "The input of the calls whose provider reported their usage.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "calls",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens"
+      ],
+      "type": "object"
+    },
+    "ModelCallView": {
+      "description": "One model call the gateway made, as it was recorded beside the call's\n`completion` event in the audit record.",
+      "properties": {
+        "cache_read_tokens": {
+          "description": "Of `input_tokens`, those the provider's prompt cache served; absent\nwhere the provider said nothing of its cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cache_verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PromptCacheVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How the call fared with the cache it could expect."
+        },
+        "cache_write_tokens": {
+          "description": "Of `input_tokens`, those written to the provider's prompt cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost_microcents": {
+          "description": "What the call cost in microcents: the provider's own figure where\nit gave one, otherwise the tokens at the model's configured prices,\ncached input at its cached rates. Absent where neither is known.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ended_at": {
+          "description": "When the call ended.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "description": "The call's `completion` event, where everything it was sent and\neverything it returned is kept.",
+          "type": "string"
+        },
+        "input_tokens": {
+          "description": "Everything the model read, cached or not; absent where the provider\nreported no usage.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "The model that served the call.",
+          "type": "string"
+        },
+        "outcome": {
+          "description": "How the call ended, in the record's own words: `finished`, `asked\nfor tools`, `cut off at its length limit`, `refused`, `filtered`,\n`interrupted`, `failed` or `ended`.",
+          "type": "string"
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "purpose": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelCallPurpose"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the call was for; absent where whoever made it did not say, as\nfor a call recorded before purposes were."
+        },
+        "session_id": {
+          "description": "The session whose work the call was; absent for a call that belongs\nto none.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turn_id": {
+          "description": "The turn the call was made in, where it was made in one.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "ended_at",
+        "model",
+        "outcome"
+      ],
+      "type": "object"
+    },
     "OperatorDeviceSummary": {
       "properties": {
         "capabilities": {
@@ -1951,6 +2273,85 @@
         "gateway",
         "clients",
         "devices"
+      ],
+      "type": "object"
+    },
+    "ProgramTurnCalls": {
+      "description": "Turns among the sessions a list of model calls covers that ran in a\nprogram installed on the gateway's machine (Codex, Antigravity, Claude\nCode). Such a program sends its own requests to its model, so the gateway\nnever sees them: the turns' model calls are in no list, and what is\nknown of them is what the program reported.",
+      "properties": {
+        "cache_read_tokens": {
+          "description": "Of the input, what the program reported its prompt cache served;\nabsent where it said nothing of its cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cache_write_tokens": {
+          "description": "Of the input, what the program reported writing to its prompt cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "input_tokens": {
+          "description": "What those calls read in all; absent where it reported none.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output_tokens": {
+          "description": "What the model wrote in the turns that hold a count of it for every\ncall they reported, which are `output_turns` of `turns`; absent\nwhere none does.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output_turns": {
+          "description": "How many of the turns `output_tokens` is the count of.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "program": {
+          "description": "What a person knows the program by; absent for turns recorded\nbefore their program was.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider_id": {
+          "description": "The provider the program is configured as.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reported_calls": {
+          "description": "How many model calls in them the program reported the usage of. A\nprogram may make calls it does not report.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turns": {
+          "description": "How many turns ran in the program.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "turns",
+        "reported_calls",
+        "output_turns"
       ],
       "type": "object"
     },
@@ -3272,6 +3673,94 @@
       ],
       "type": "object"
     },
+    "SessionOrigin": {
+      "description": "What opened a session. A direct session is one a person opened; the\nother kinds are automation, and the recent-sessions list groups them\nbeneath their source instead of listing them at the top level.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "direct",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "schedule_run",
+              "type": "string"
+            },
+            "schedule_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "schedule_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "workflow_worker",
+              "type": "string"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "run_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "delegation",
+              "type": "string"
+            },
+            "parent_session_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "parent_session_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The platform's memory curator opened it, to curate the named\nconversation or (naming none) to apply an instruction from Settings.",
+          "properties": {
+            "attended_session_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "memory_curation",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "SessionPolicy": {
       "description": "Which session each run executes in.\n\n- `fresh` — every run creates a new session in the selected topic, or\n  the general scope when `topic_id` is absent, for\n  `agent_id`, with a deliberately assembled opening context (the\n  schedule's message plus the previous run's outcome).\n- `continuation` — every run continues the named session, executing as\n  whatever agent that session has at run time.",
       "oneOf": [
@@ -3781,6 +4270,12 @@
     "knowledge_mirror": {
       "$ref": "#/$defs/KnowledgeMirrorRegenerateResponse"
     },
+    "model_call_query": {
+      "$ref": "#/$defs/ModelCallQuery"
+    },
+    "model_calls": {
+      "$ref": "#/$defs/ModelCallListResponse"
+    },
     "operator_history": {
       "$ref": "#/$defs/OperatorHistoryResponse"
     },
@@ -3848,6 +4343,8 @@
     "operator_usage",
     "prompt_cache_query",
     "prompt_cache_record",
+    "model_call_query",
+    "model_calls",
     "audit_events",
     "agent_definition_scope",
     "agent_definition_list",

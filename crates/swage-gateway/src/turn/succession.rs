@@ -113,6 +113,18 @@ impl SuccessionSite<'_> {
     }
 }
 
+/// Run a reader's or the synthesis's call named, in the record of
+/// completions, as part of a diagnosis.
+async fn made_for_diagnosis<F: Future>(call: F) -> F::Output {
+    swage_provider::attribution::made_for(
+        swage_provider::attribution::MadeFor::purpose(
+            swage_provider::attribution::ModelCallPurpose::StallDiagnosis,
+        ),
+        call,
+    )
+    .await
+}
+
 /// What summarises: the kernel's provider call, a plugin's slot, or a
 /// saved workflow run with the summariser's request.
 #[derive(Clone)]
@@ -1227,14 +1239,16 @@ async fn diagnose(
         // reports even when Stop drops another reader in the same batch.
         let started = std::time::Instant::now();
         let finding = site
-            .prepare(site.diagnosis_providers.reader.complete(diagnosis_request(
-                READER_INSTRUCTIONS,
-                format!(
-                    "<conversation_part>\n{}\n</conversation_part>{focus}",
-                    succession::transcript(slice)
-                ),
-                reader_model,
-            )))
+            .prepare(made_for_diagnosis(
+                site.diagnosis_providers.reader.complete(diagnosis_request(
+                    READER_INSTRUCTIONS,
+                    format!(
+                        "<conversation_part>\n{}\n</conversation_part>{focus}",
+                        succession::transcript(slice)
+                    ),
+                    reader_model,
+                )),
+            ))
             .await;
         (finding, succession::elapsed_ms(started))
     }))
@@ -1311,11 +1325,11 @@ async fn diagnose(
         async {
             let started = std::time::Instant::now();
             let synthesis = site
-                .prepare(
+                .prepare(made_for_diagnosis(
                     site.diagnosis_providers
                         .synthesis
                         .complete(synthesis_request),
-                )
+                ))
                 .await;
             (synthesis, succession::elapsed_ms(started))
         },
