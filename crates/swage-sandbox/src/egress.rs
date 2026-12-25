@@ -454,6 +454,11 @@ fn find_head_end(buffer: &[u8]) -> Option<usize> {
         .map(|index| index + 4)
 }
 
+/// What a program is told of a destination the policy refused it.
+pub fn refused_destination(host: &str, port: u16, reason: &str) -> String {
+    format!("swage: {host}:{port} is not a destination this session may reach: {reason}")
+}
+
 async fn respond(stream: &mut UnixStream, status: &str, body: &str) -> std::io::Result<()> {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -534,10 +539,7 @@ async fn serve(mut stream: UnixStream, setup: EgressSetup) -> std::io::Result<()
         return respond(
             &mut stream,
             "403 Forbidden",
-            &format!(
-                "swage: {}:{} is not a destination this session may reach: {reason}",
-                request.host, request.port
-            ),
+            &refused_destination(&request.host, request.port, &reason),
         )
         .await;
     }

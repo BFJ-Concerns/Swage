@@ -1267,7 +1267,7 @@ pub(crate) fn ssh_files_without_keys(home: &Path) -> Vec<PathBuf> {
 
 /// Where the system keeps this user's session sockets, whatever
 /// `XDG_RUNTIME_DIR` the gateway was started with.
-fn session_runtime_directory() -> PathBuf {
+pub(crate) fn session_runtime_directory() -> PathBuf {
     // Safety: geteuid has no preconditions and cannot fail.
     PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }))
 }
@@ -3249,6 +3249,7 @@ mod tests {
                 &serde_json::json!({ "command": "docker ps" }),
                 &mut result,
                 &sandbox,
+                chrono::Utc::now(),
             )
             .await;
             assert_eq!(

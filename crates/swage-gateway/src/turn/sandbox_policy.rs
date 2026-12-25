@@ -427,6 +427,41 @@ impl TurnSandbox {
                 || swage_sandbox::KernelRefusals::here().socket_paths)
     }
 
+    /// The hosts the recording proxy has turned the turn's commands away
+    /// from since `since`, each with what it told the program. Where the
+    /// record cannot be read there is nothing to tell.
+    pub(crate) async fn hosts_refused_since(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<(String, String)> {
+        let (Some(_), Some(turn_id)) = (&self.egress, self.source.turn_id) else {
+            return Vec::new();
+        };
+        let recorded = self
+            .source
+            .state
+            .storage
+            .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                entity_kind: Some("turn".into()),
+                entity_id: Some(turn_id.to_string()),
+                event_kind: Some(crate::egress::CONNECTION_EVENT.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "the turn's refused connections could not be read");
+                Vec::new()
+            });
+        let mut refused: Vec<_> = recorded
+            .iter()
+            .filter(|event| event.created_at >= since)
+            .filter_map(|event| crate::egress::refused_destination(&event.metadata))
+            .collect();
+        refused.sort();
+        refused.dedup();
+        refused
+    }
+
     /// Whether the turn's tool calls run in a sandbox process, and so
     /// through this.
     pub(super) fn runs_tools(&self) -> bool {
