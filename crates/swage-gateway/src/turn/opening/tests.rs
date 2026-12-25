@@ -1240,10 +1240,17 @@ async fn codex_starts_another_thread_once_a_note_it_holds_is_out_of_the_record()
 
     let asked = server.await.unwrap().expect("Codex is asked as expected");
     let turns: Vec<_> = asked.chunks(3).collect();
-    let models: Vec<_> = turns.iter().map(|turn| &turn[1]["params"]["model"]).collect();
-    assert_eq!(models, ["a-model", "another-model", "another-model", "a-model"]);
+    let models: Vec<_> = turns
+        .iter()
+        .map(|turn| &turn[1]["params"]["model"])
+        .collect();
+    assert_eq!(
+        models,
+        ["a-model", "another-model", "another-model", "a-model"]
+    );
     let told_the_token = |turn: &[serde_json::Value]| {
-        turn.iter().any(|request| request.to_string().contains(TOKEN))
+        turn.iter()
+            .any(|request| request.to_string().contains(TOKEN))
     };
     assert!(told_the_token(turns[2]));
     assert!(!told_the_token(turns[3]));
