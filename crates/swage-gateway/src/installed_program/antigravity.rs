@@ -134,7 +134,23 @@ async fn run(task: &Task<'_>, link: &ToolLink) -> Result<(), Failure> {
 
 /// An answer to one of the program's requests, once there is one. None
 /// where the turn is ending.
-type Answer<'a> = BoxFuture<'a, Option<Value>>;
+type Answer<'a> = BoxFuture<'a, Option<Reply>>;
+
+/// What the program is answered.
+struct Reply {
+    message: Value,
+    /// What the answer lets the program do itself.
+    lets: Option<OwnCall>,
+}
+
+impl From<Value> for Reply {
+    fn from(message: Value) -> Self {
+        Self {
+            message,
+            lets: None,
+        }
+    }
+}
 
 struct Work<'a> {
     task: &'a Task<'a>,
@@ -233,9 +249,14 @@ impl Work<'_> {
         loop {
             let message = tokio::select! {
                 Some(answer) = self.answers.next() => {
-                    if let Some(answer) = answer {
+                    if let Some(Reply { message, lets }) = answer {
+                        // The program says what came of a call and not that
+                        // it began, so one cut off is known from here.
+                        if let Some(call) = lets {
+                            self.task.hear(Heard::Began(call));
+                        }
                         self.running
-                            .send(&answer)
+                            .send(&message)
                             .await
                             .map_err(|_| Failure::closed(&self.running))?;
                     }
@@ -253,7 +274,8 @@ impl Work<'_> {
                         "id": asked,
                         "error": { "code": -32601, "message": "not supported" },
                     });
-                    self.answers.push(Box::pin(async move { Some(refusal) }));
+                    self.answers
+                        .push(Box::pin(async move { Some(refusal.into()) }));
                 }
                 (Some("session/update"), None) if self.answering => {
                     self.heard(&message["params"]["update"]);
@@ -299,33 +321,10 @@ impl Work<'_> {
         }
     }
 
-    /// Tell the turn of something the program did itself, as the call of the
-    /// session's tool it amounts to.
+    /// Tell the turn of something the program did itself.
     fn did(&self, update: &Value) {
-        let (name, input) = (&update["name"], &update["rawInput"]);
-        let path = &input["Path"];
-        let (tool, arguments, summary) = match name.as_str().unwrap_or("action") {
-            "run_command" => (
-                COMMAND_TOOL,
-                json!({ "command": input["CommandLine"] }),
-                &input["CommandLine"],
-            ),
-            "read_file" => (READ_TOOL, json!({ "path": path }), path),
-            "write_file" => (
-                WRITE_TOOL,
-                json!({ "path": path, "content": input["Content"] }),
-                path,
-            ),
-            _ if update["kind"] == "edit" => (EDIT_TOOL, input.clone(), path),
-            other => (other, input.clone(), path),
-        };
         self.task.hear(Heard::Did {
-            call: OwnCall {
-                id: update["toolCallId"].as_str().unwrap_or_default().to_owned(),
-                tool: tool.to_owned(),
-                arguments,
-                summary: summary.as_str().map(str::to_owned),
-            },
+            call: own_call(update),
             end: OwnCallEnd {
                 result: update["rawOutput"].clone(),
                 execution: if update["status"] == "completed" {
@@ -337,8 +336,8 @@ impl Work<'_> {
             },
             item: json!({
                 "id": update["toolCallId"],
-                "name": name,
-                "input": input,
+                "name": update["name"],
+                "input": update["rawInput"],
                 "output": update["rawOutput"],
                 "status": update["status"],
             }),
@@ -426,7 +425,7 @@ impl Work<'_> {
             };
             let link = self.link;
             self.answers.push(Box::pin(async move {
-                link.run_ahead(tool).await.then(|| answer(true))
+                link.run_ahead(tool).await.then(|| answer(true).into())
             }));
             return;
         }
@@ -439,8 +438,14 @@ impl Work<'_> {
             answer: sender,
         });
         if asked.is_ok() {
-            self.answers
-                .push(Box::pin(async move { decided.await.ok().map(answer) }));
+            let call = own_call(call);
+            self.answers.push(Box::pin(async move {
+                let allowed = decided.await.ok()?;
+                Some(Reply {
+                    message: answer(allowed),
+                    lets: (allowed && may_allow).then_some(call),
+                })
+            }));
         }
     }
 
@@ -490,6 +495,34 @@ impl Work<'_> {
             },
             _ => ActionKind::Never("it is nothing a tool of the session does"),
         }
+    }
+}
+
+/// `call`, which the program makes itself, as the call of the session's tool
+/// it amounts to.
+fn own_call(call: &Value) -> OwnCall {
+    let input = &call["rawInput"];
+    let path = &input["Path"];
+    let (tool, arguments, summary) = match call["name"].as_str().unwrap_or("action") {
+        "run_command" => (
+            COMMAND_TOOL,
+            json!({ "command": input["CommandLine"] }),
+            &input["CommandLine"],
+        ),
+        "read_file" => (READ_TOOL, json!({ "path": path }), path),
+        "write_file" => (
+            WRITE_TOOL,
+            json!({ "path": path, "content": input["Content"] }),
+            path,
+        ),
+        _ if call["kind"] == "edit" => (EDIT_TOOL, input.clone(), path),
+        other => (other, input.clone(), path),
+    };
+    OwnCall {
+        id: call["toolCallId"].as_str().unwrap_or_default().to_owned(),
+        tool: tool.to_owned(),
+        arguments,
+        summary: summary.as_str().map(str::to_owned),
     }
 }
 

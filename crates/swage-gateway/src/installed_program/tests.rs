@@ -1509,6 +1509,64 @@ async fn what_antigravity_does_itself_is_shown_and_recorded_as_calls() {
     )));
 }
 
+/// The program says nothing of a command until it is over, and one that ends
+/// with the turn never is.
+#[tokio::test]
+async fn a_command_antigravity_was_running_as_its_turn_ended_is_shown_as_cancelled() {
+    let mut other = command("make install");
+    other["toolCallId"] = "c9".into();
+    for stopped in [true, false] {
+        let mut session = Session::new(Program::Antigravity).await;
+        session.answers = vec![ApprovalDecisionValue::Approved];
+        session.stops_at_an_open_question = true;
+        let other = other.clone();
+        let ran = session
+            .run(
+                vec![user("Go.")],
+                "Go.",
+                [part(move |mut stage: Stage| async move {
+                    let (prompt, _) = antigravity_opens(&mut stage).await;
+                    assert!(leave_for(&mut stage, command("make")).await);
+                    if !stopped {
+                        antigravity_ends(&mut stage, &prompt, "Building.").await;
+                        return;
+                    }
+                    // The person stops the turn at this question, so what it
+                    // is about never begins.
+                    stage
+                        .say(json!({
+                            "jsonrpc": "2.0", "id": "leave",
+                            "method": "session/request_permission",
+                            "params": {
+                                "options": [{ "optionId": "yes", "kind": "allow_once" }],
+                                "toolCall": other,
+                            },
+                        }))
+                        .await;
+                    assert_eq!(stage.hear().await, None);
+                })],
+            )
+            .await;
+        assert_eq!(ran.result.is_err(), stopped);
+        let calls = session
+            .storage
+            .list_tool_calls_by_turn(ran.turn_id)
+            .await
+            .unwrap();
+        let calls: Vec<_> = calls
+            .iter()
+            .map(|call| {
+                (
+                    call.call_id.as_str(),
+                    call.tool.as_str(),
+                    call.status.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(calls, [("c1", "shell", Some("cancelled"))], "{stopped}");
+    }
+}
+
 #[tokio::test]
 async fn leave_the_session_lost_while_the_person_thought_is_not_given() {
     let mut session = Session::new(Program::Antigravity).await;
