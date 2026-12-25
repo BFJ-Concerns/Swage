@@ -1453,6 +1453,7 @@ pub(super) async fn change_catalogue_on_publish(
         request.default_provider.clear();
     }
     validate_settings_request(&request, automatic)?;
+    refuse_a_name_two_models_would_share(&prior_settings.models, &request.models)?;
     if let Some(context) = &request.runtime.context {
         validate_context_assembly(state, &context.assembly).await?;
     }
@@ -2350,6 +2351,9 @@ fn adapter_listing_failure(error: &swage_core::ProviderError) -> ApiError {
         ProviderError::InvalidConfig { .. }
         | ProviderError::ClientUnavailable { .. }
         | ProviderError::CallStopped { sent: false, .. } => ApiError::validation(error.to_string()),
+        ProviderError::Auth { provider } => {
+            listing_call::key_refused(&format!("provider {provider}"), "its adapter said so")
+        }
         _ => listing_call::listing_failure(error.to_string()),
     }
 }
@@ -2661,6 +2665,50 @@ pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, 
     Ok(answer)
 }
 
+/// Refuse a name the change gives a model where another model has it, as
+/// its catalogue key or as a name it answers to: a name two models share
+/// says which of them nowhere it is used. The models' names are their
+/// `aliases`, the first being the one shown in place of the key. A name a
+/// model already had is left alone, so a configuration written by hand with
+/// a shared name can still be saved over, and mended one model at a time.
+fn refuse_a_name_two_models_would_share(
+    prior: &std::collections::BTreeMap<String, ModelSettings>,
+    next: &HashMap<String, ModelSettings>,
+) -> Result<(), ApiError> {
+    let mut keys: Vec<&String> = next.keys().collect();
+    keys.sort_unstable();
+    for key in &keys {
+        let held = prior.get(*key).map_or(&[][..], |model| &model.aliases);
+        for name in next[*key]
+            .aliases
+            .iter()
+            .filter(|name| !held.contains(name))
+        {
+            if name.trim().is_empty() {
+                return Err(ApiError::validation(format!(
+                    "models.{key}.aliases: a model's name cannot be empty. Leave it out and the \
+                     model is called by its key."
+                )));
+            }
+            let taken_by = keys.iter().find(|other| {
+                **other != *key && (**other == name || next[**other].aliases.contains(name))
+            });
+            if let Some(other) = taken_by {
+                let how = if *other == name {
+                    "the key of another model".to_owned()
+                } else {
+                    format!("a name the model '{other}' already has")
+                };
+                return Err(ApiError::validation(format!(
+                    "models.{key}.aliases: '{name}' is {how}. Two models cannot share a name, \
+                     since the name would no longer say which is meant: give this one another."
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_settings_request(
     request: &SaveSettingsRequest,
     automatic: bool,
@@ -2779,6 +2827,20 @@ impl CredentialWrite {
     }
 }
 
+/// What a key pasted for a provider is listed as wherever saved credentials
+/// are: a name a person would give it, after the provider as its page names
+/// it, and a line saying what it is.
+fn provider_key_words(provider_id: &str, display_name: Option<&str>) -> (String, String) {
+    let provider = display_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(provider_id);
+    (
+        format!("{provider} API key"),
+        format!("The key Swage sends to {provider} to run its models."),
+    )
+}
+
 /// What a provider's pasted key asks to store: a rotation of the managed
 /// credential it names, or a new managed credential. A key pasted over a
 /// credential read from elsewhere is refused, naming where it is read from.
@@ -2814,15 +2876,16 @@ async fn provider_credential_write(
             prior_updated_at: existing.updated_at,
         }));
     }
+    let (name, description) = provider_key_words(provider_id, provider.display_name.as_deref());
     Ok(Some(CredentialWrite::Create(Box::new(
         prepare_secret_creation(CreateSecretRequest {
-            name: format!("provider:{provider_id}:api-key"),
+            name,
             material_kind: "provider_key".into(),
             owner_kind: "provider".into(),
             backend_kind: "managed".into(),
             scope_kind: "global".into(),
             scope_id: None,
-            metadata: Some(json!({ "provider_id": provider_id })),
+            metadata: Some(json!({ "provider_id": provider_id, "description": description })),
             value: Some(value.to_string()),
             external_reference: None,
         })?,
@@ -3388,14 +3451,20 @@ mod tests {
                 "protocol": protocol, "base_url": format!("{origin}/key-in-path/v1")
             }))
             .unwrap();
-            let message = discover_models(&state, "draft".into(), None, Some(draft))
+            let refusal = discover_models(&state, "draft".into(), None, Some(draft))
                 .await
-                .unwrap_err()
-                .to_string();
+                .unwrap_err();
+            assert_eq!(
+                refusal.code(),
+                swage_protocol::client::error::ErrorCode::ProviderRefusedKey,
+                "a listing answered as not authorised is told apart as a refused key"
+            );
+            let message = refusal.to_string();
             assert!(
-                message.contains(&format!("model discovery at {origin} returned HTTP 401")),
+                message.contains(&format!("{origin} did not give its list of models")),
                 "{message}"
             );
+            assert!(message.contains("HTTP 401"), "{message}");
             assert!(!message.contains("key-in-path"), "{message}");
             assert!(!message.contains("secret-echo"), "{message}");
         }
@@ -3672,6 +3741,125 @@ mod tests {
             value["context"] = context;
         }
         serde_json::from_value(value).expect("settings request")
+    }
+
+    /// A key pasted for a provider is listed, wherever saved credentials
+    /// are, under a name a person would give it and with a line saying what
+    /// it is, both taken from the provider as its page names it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pasted_key_is_stored_under_its_providers_name() {
+        let home = SwageHomeGuard::new();
+        let _key = crate::secret::tests::with_secret_env().await;
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let mut request = succession_settings_request(None);
+        let provider = request.providers.get_mut("local").unwrap();
+        provider.display_name = Some("Homelab proxy".into());
+        provider.api_key = Some("a-pasted-key".into());
+        let mut unnamed = provider.clone();
+        unnamed.display_name = None;
+        request.providers.insert("bare".into(), unnamed);
+
+        let saved = save_settings(&state, request).await.unwrap();
+        let listed = state.secret_manager.list_secrets().await.unwrap().secrets;
+        let key_of = |provider: &str| {
+            let reference = saved.providers[provider]
+                .api_key_secret_ref
+                .as_deref()
+                .expect("a pasted key becomes the saved key the provider names");
+            listed
+                .iter()
+                .find(|secret| secret.reference == reference)
+                .expect("the saved key is listed")
+        };
+        let named = key_of("local");
+        assert_eq!(named.name, "Homelab proxy API key");
+        assert_eq!(
+            named.metadata["description"],
+            "The key Swage sends to Homelab proxy to run its models."
+        );
+        assert_eq!(named.metadata["provider_id"], "local");
+        // A provider with no name of its own goes by its id.
+        assert_eq!(key_of("bare").name, "bare API key");
+    }
+
+    /// A name given to a model is refused where another model has it, as
+    /// its key or as a name it answers to, and the refusal says which. A
+    /// name of the model's own is taken, and a shared name a model already
+    /// had does not stand in the way of another change.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_two_models_would_share_is_refused_as_it_is_set() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let mut request = succession_settings_request(None);
+        let mut other = request.models["kept"].clone();
+        other.model_id = "other-wire".into();
+        other.aliases = vec!["Workhorse".into()];
+        request.models.insert("other".into(), other);
+        save_settings(&state, request.clone()).await.unwrap();
+
+        let naming = |names: &[&str]| {
+            let mut request = request.clone();
+            request.models.get_mut("kept").unwrap().aliases =
+                names.iter().map(|name| (*name).to_owned()).collect();
+            request
+        };
+        let shared = save_settings(&state, naming(&["Workhorse"]))
+            .await
+            .unwrap_err();
+        assert!(
+            shared
+                .message()
+                .contains("'Workhorse' is a name the model 'other' already has"),
+            "{}",
+            shared.message()
+        );
+        let a_key = save_settings(&state, naming(&["other"])).await.unwrap_err();
+        assert!(
+            a_key
+                .message()
+                .contains("'other' is the key of another model"),
+            "{}",
+            a_key.message()
+        );
+        let empty = save_settings(&state, naming(&[" "])).await.unwrap_err();
+        assert!(
+            empty.message().contains("a model's name cannot be empty"),
+            "{}",
+            empty.message()
+        );
+        let saved = save_settings(&state, naming(&["Kept one", "k"]))
+            .await
+            .unwrap();
+        assert_eq!(saved.models["kept"].aliases, ["Kept one", "k"]);
+
+        // A configuration written by hand may already hold a shared name:
+        // it is left for its owner to mend, and refuses no other change.
+        let held: std::collections::BTreeMap<String, ModelSettings> =
+            naming(&["Workhorse"]).models.into_iter().collect();
+        let mut next: HashMap<String, ModelSettings> = held.clone().into_iter().collect();
+        next.get_mut("other").unwrap().context_window = Some(4096);
+        refuse_a_name_two_models_would_share(&held, &next)
+            .expect("a shared name already held is not this change's to answer for");
+        next.get_mut("other").unwrap().aliases.push("kept".into());
+        assert!(refuse_a_name_two_models_would_share(&held, &next).is_err());
     }
 
     /// The Light work model is saved beside the default, kept by a save

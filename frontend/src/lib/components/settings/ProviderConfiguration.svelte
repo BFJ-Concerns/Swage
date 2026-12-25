@@ -1,8 +1,10 @@
 <!--
   One provider: a heading that says what it is and whether it has a key, and,
-  opened, its connection, its models, and its removal. The fields few people
-  set (a proxy address for a hosted provider, a key held elsewhere, what to
-  do about plain HTTP) sit behind "More connection options".
+  opened, its connection, its models, and its removal. The address comes
+  first, since it says where the key is sent. The key is one control: it says
+  which key the provider uses now, takes a pasted one, and offers the other
+  keys Swage holds and having none. What to do about plain HTTP, which few
+  people set, sits behind "More connection options".
 -->
 <script lang="ts">
   import { untrack } from "svelte";
@@ -16,6 +18,7 @@
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { PlaintextCredentialPolicy } from "../../protocol/PlaintextCredentialPolicy";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
+  import type { SecretResponse } from "../../protocol/SecretResponse";
   import AgentSetAddressNote from "./AgentSetAddressNote.svelte";
   import CodexProviderAuthentication from "./CodexProviderAuthentication.svelte";
   import ProgramAuthentication from "./ProgramAuthentication.svelte";
@@ -23,15 +26,21 @@
   import type { ProviderAdapterChoice } from "./ProviderCreation.svelte";
 
   interface Props {
-    secrets: import("../../protocol/SecretResponse").SecretResponse[]; secretsError: string; onretrysecrets: () => void;
+    secrets: SecretResponse[]; secretsError: string; onretrysecrets: () => void;
+    /** Whether the saved keys have been read: once they have, a key in use that is not among them is known to be missing. */
+    secretsReading: "reading" | "failed" | "read";
     adapters: readonly ProviderAdapterChoice[]; adapterListing: "loading" | "failed" | "loaded";
     id: string; provider: ProviderSettings; displayName: string; kindLabel: string;
     context: SettingsResponse["context"];
     models: [string, ModelSettings][]; modelEffortChoices: SettingsResponse["model_effort_choices"]; defaultModel: string; automaticDefault: boolean; saved: boolean; baseUrlDraft?: string;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
     selected: boolean; discoveryWaiting: boolean; query: string; listedCount: number | null; listingNote?: string | null; isPersisting: boolean;
-    /** Whether this is the only provider: it then starts open. */
-    only?: boolean;
+    /** Whether the section starts open: the provider was added on this visit, or a link opened the page on it. Every other starts closed. */
+    startsOpen?: boolean;
+    /** Whether the provider's endpoint refused the key the provider uses now. */
+    keyRefused?: boolean;
+    /** Why a name cannot be given to a model: another model has it. */
+    nameRefusal: (modelKey: string, name: string) => string | null;
     /** Whether an agent set the saved address, and the way to trust it. */
     agentSetAddress?: boolean; ontrustaddress?: () => Promise<void>;
     onremoveprovider: (id: string) => void; onmanualadd: (id: string, model: string) => string | null;
@@ -40,20 +49,22 @@
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, listedCount, listingNote = null, isPersisting, only = false, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
-  // A provider is open while it is the one being worked on, until the person
-  // opens or closes it themselves.
+  let { secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  // A provider's section is closed until the person opens it, and then stays
+  // as they left it whatever they do with the others. One just added, or one
+  // a link named, starts open.
   let openChoice = $state<boolean | null>(null);
-  const collapsed = $derived(!(openChoice ?? (selected || only)));
+  const collapsed = $derived(!(openChoice ?? startsOpen));
   function toggle(): void {
     const opening = collapsed;
     openChoice = opening;
     if (opening && !selected) onselect(id);
   }
   let confirmingRemoval = $state(false);
-  // The base URL leads for a provider that names its own address; for a
-  // hosted provider it is an override, kept with the other rarely-set fields.
-  const baseUrlLeads = untrack(() => Boolean(provider.base_url) || provider.protocol === "plugin");
+  // Whether the provider names its own address, as a proxy or a server of
+  // the person's own does; a hosted provider has one already, and its field
+  // is there for sending requests through a proxy.
+  const namesItsAddress = untrack(() => Boolean(provider.base_url) || provider.protocol === "plugin");
   let manualModelId = $state("");
 
   // The gateway answers what a turn does with this provider's rows as the
@@ -112,29 +123,95 @@
     provider.base_url = value || null;
   }
   const selectedSecret = $derived(secrets.find((secret) => secret.reference === provider.api_key_secret_ref));
-  const credentialSource = $derived(provider.api_key_secret_ref
-    ? selectedSecret?.backend_kind === "managed" ? "Key stored"
-      : selectedSecret?.backend_kind === "env" ? "Key from the environment"
-      : selectedSecret?.backend_kind === "file" ? "Key from a file" : "Key saved"
-    : provider.api_key_env ? "Key from the environment" : "No key");
-  const canPasteCredential = $derived(!provider.api_key_secret_ref || selectedSecret?.backend_kind === "managed");
-  const credentialGuidance = $derived(canPasteCredential
-    ? provider.has_credential
-      ? "A key is stored on this machine and is never shown again. Paste a new one to replace it."
-      : "Paste the key from your provider's account. It is stored on this machine and never shown again."
-    : selectedSecret?.backend_kind === "env" ? selectedSecret.external_reference ? `This key is read from the environment variable ${selectedSecret.external_reference}. Change it there.` : "This key is read from an environment variable. Change it there."
-    : selectedSecret?.backend_kind === "file" ? selectedSecret.external_reference ? `This key is read from the file ${selectedSecret.external_reference}. Change it there.` : "This key is read from a file. Change it there."
-    : "The saved key this provider names cannot be found. Choose another under More connection options, or choose none there and paste a key here.");
-  const offeredSecrets = $derived(secrets.filter((secret) => secret.scope_kind === "global" || (secret.scope_kind === "provider" && secret.scope_id === id)));
-  const advancedSet = $derived((provider.plaintext_credentials ?? "warn") !== "warn" || (!!provider.api_key_secret_ref && selectedSecret?.backend_kind !== "managed"));
-  const program = $derived(installedProgram(provider.protocol));
-  const signInWords = $derived(signInState?.status === "signed_in" ? "Signed in" : signInState?.status === "signing_in" ? "Sign-in pending" : signInState?.status === "expired" ? "Sign-in expired" : signInState?.status === "not_on_plan" ? "Not on a subscription" : !signInState && program?.signInArguments ? "Sign-in not checked" : "Signed out");
-  const offeredModels = $derived(models.filter(([, model]) => model.offered !== false).length);
-  function selectSecret(event: Event): void {
-    provider.api_key_secret_ref = (event.currentTarget as HTMLSelectElement).value || null;
+  /** Whether a saved key is one this provider's own pasted key became, which a newly pasted key replaces. */
+  function storedFor(secret: SecretResponse | undefined): boolean {
+    return secret?.backend_kind === "managed" && (secret.metadata as { provider_id?: unknown } | null)?.provider_id === id;
+  }
+  /** Where a saved key's value is kept, as a clause. */
+  function whereKept(secret: SecretResponse): string {
+    if (secret.backend_kind === "env") return secret.external_reference ? `read from the environment variable ${secret.external_reference}` : "read from an environment variable";
+    if (secret.backend_kind === "file") return secret.external_reference ? `read from the file ${secret.external_reference}` : "read from a file";
+    return "stored on this machine";
+  }
+  // The key the provider uses now, in a word or two for its heading and
+  // beside its field.
+  const credentialSource = $derived(keyRefused ? "Key refused"
+    : provider.api_key_secret_ref
+      ? selectedSecret?.backend_kind === "managed" ? "Key stored"
+        : selectedSecret?.backend_kind === "env" ? "Key from the environment"
+        : selectedSecret?.backend_kind === "file" ? "Key from a file" : "Key saved"
+      : provider.api_key_env ? "Key from the environment" : "No key");
+  // The same, in a sentence: which key it is and where it is kept.
+  const credentialInUse = $derived.by(() => {
+    if (provider.api_key) return "The key you entered is stored on this machine once it is saved, and is never shown again.";
+    if (provider.api_key_secret_ref) {
+      if (!selectedSecret) return secretsReading === "read" ? "The saved key this provider used cannot be found." : "This provider uses a saved key.";
+      if (storedFor(selectedSecret)) return `This provider's key is stored on this machine as “${selectedSecret.name}” and is never shown again.`;
+      return `This provider uses the saved key “${selectedSecret.name}”, ${whereKept(selectedSecret)}.`;
+    }
+    if (provider.api_key_env) return `This provider's key is read from the environment variable ${provider.api_key_env}.`;
+    return "This provider has no key yet.";
+  });
+  // The key in use when a pasted key began to take its place, where that
+  // key is not this provider's own: emptying the field puts it back.
+  let replaced = $state<{ reference: string | null; env: string | null } | null>(null);
+  $effect(() => {
+    if (!provider.api_key) untrack(() => { replaced = null; });
+  });
+
+  // What pasting a key does, which depends on the key in use: one stored
+  // for this provider is replaced, and any other is left where it is.
+  // A key in use that the page cannot yet say anything of is not pasted
+  // over: it may be this provider's own, which a pasted key replaces, or
+  // one kept elsewhere, which it leaves alone.
+  const canPaste = $derived(!provider.api_key_secret_ref || !!selectedSecret || secretsReading === "read");
+  const pasteGuidance = $derived(!canPaste
+    ? "A new key can be pasted once the saved keys have been read."
+    : !provider.api_key_secret_ref && !provider.api_key_env
+      ? "Paste the key from your provider's account."
+      : storedFor(selectedSecret) || replaced
+        ? "Paste a new key to replace it."
+        : selectedSecret || provider.api_key_env
+          ? "Paste a key to store one for this provider in its place; the key in use now stays where it is kept."
+          : "Paste a key to store one for this provider.");
+  const hasKeyChoice = $derived(Boolean(provider.api_key_secret_ref || provider.api_key_env));
+  // The other keys Swage holds that this provider could use in place of its own.
+  const otherSecrets = $derived(secrets.filter((secret) => secret.reference !== provider.api_key_secret_ref
+    && (secret.scope_kind === "global" || (secret.scope_kind === "provider" && secret.scope_id === id))));
+  const advancedSet = $derived((provider.plaintext_credentials ?? "warn") !== "warn");
+  /** Take what is typed in the key's field as the provider's new key. */
+  function enterKey(event: Event): void {
+    const text = (event.currentTarget as HTMLInputElement).value;
+    if (text && !replaced && hasKeyChoice && !storedFor(selectedSecret)) {
+      // A key this provider does not hold for itself is left as it is: the
+      // pasted one is stored as this provider's own.
+      replaced = { reference: provider.api_key_secret_ref ?? null, env: provider.api_key_env ?? null };
+      provider.api_key_secret_ref = null;
+      provider.api_key_env = null;
+    } else if (!text && replaced) {
+      provider.api_key_secret_ref = replaced.reference;
+      provider.api_key_env = replaced.env;
+    }
+    provider.api_key = text;
+  }
+
+  function useSavedKey(event: Event): void {
+    const reference = (event.currentTarget as HTMLSelectElement).value;
+    if (!reference) return;
+    provider.api_key_secret_ref = reference;
+    provider.api_key_env = null;
+    provider.api_key = "";
+    (event.currentTarget as HTMLSelectElement).value = "";
+  }
+
+  function removeKey(): void {
+    provider.api_key_secret_ref = null;
     provider.api_key_env = null;
     provider.api_key = "";
   }
+  const program = $derived(installedProgram(provider.protocol));
+  const signInWords = $derived(signInState?.status === "signed_in" ? "Signed in" : signInState?.status === "signing_in" ? "Sign-in pending" : signInState?.status === "expired" ? "Sign-in expired" : signInState?.status === "not_on_plan" ? "Not on a subscription" : !signInState && program?.signInArguments ? "Sign-in not checked" : "Signed out");
+  const offeredModels = $derived(models.filter(([, model]) => model.offered !== false).length);
   const missingSignIn = $derived(program && signInState?.status !== "signed_in" ? program.account : null);
 </script>
 
@@ -142,9 +219,9 @@
   <div class="setting">
     <div class="setting-text">
       <label for={`provider-${id}-base-url`}>{settingsLabels["providers.*.base_url"]}</label>
-      <small id={`provider-${id}-base-url-help`}>{provider.protocol === "anthropic"
-        ? "Where requests are sent, for example https://api.anthropic.com. Leave off /v1: Swage adds /v1/messages."
-        : baseUrlLeads ? "Where requests are sent." : "Leave empty to use the provider's own address. Set it to go through a proxy."}</small>
+      <small id={`provider-${id}-base-url-help`}>{namesItsAddress
+        ? provider.protocol === "anthropic" ? "Where requests are sent, for example https://api.anthropic.com. Leave off /v1: Swage adds /v1/messages." : "Where requests are sent."
+        : provider.protocol === "anthropic" ? "Leave empty to use the provider's own address. Set it to go through a proxy. Leave off /v1: Swage adds /v1/messages." : "Leave empty to use the provider's own address. Set it to go through a proxy."}</small>
     </div>
     <div class="setting-control">
       <input
@@ -156,7 +233,7 @@
         aria-describedby={`provider-${id}-base-url-help${baseUrlError ? ` provider-${id}-base-url-error` : ""}`}
         value={baseUrlText}
         oninput={editBaseUrl}
-        placeholder={baseUrlLeads ? "https://" : "The provider's own address"}
+        placeholder={namesItsAddress ? "https://" : "The provider's own address"}
         autocomplete="off"
       />
       {#if baseUrlError}<p id={`provider-${id}-base-url-error`} class="setting-error field-error" role="alert">{baseUrlError}</p>{/if}
@@ -173,11 +250,12 @@
         <h2>{displayName}</h2>
         <span class="provider-meta-line"><span class="meta-protocol">{kindLabel}</span>{#if provider.base_url}<span class="meta-endpoint">{provider.base_url}</span>{/if}<span>{offeredModels} {offeredModels === 1 ? "model" : "models"} offered</span></span>
       </span>
-      <span class="credential-status" class:set={provider.has_credential || signInState?.status === "signed_in"}>{program ? signInWords : credentialSource}</span>
+      <span class="credential-status" class:set={program ? signInState?.status === "signed_in" : provider.has_credential && !keyRefused}>{program ? signInWords : credentialSource}</span>
     </button>
   </div>
   {#if !collapsed}
-    <div class="provider-body">
+    <!-- Whichever provider a person is at work in is the one whose listing the page follows. -->
+    <div class="provider-body" onfocusin={() => { if (!selected) onselect(id); }}>
       {#if provider.protocol === "plugin"}
         <div class="setting">
           <div class="setting-text"><label for={`provider-${id}-adapter`}>{settingsLabels["providers.*.adapter"]}</label><small>The installed plugin that translates this endpoint's requests and replies.</small></div>
@@ -190,43 +268,49 @@
         </div>
       {/if}
       {#if !program}
-        {#if baseUrlLeads}{@render baseUrlRow()}{/if}
+        {@render baseUrlRow()}
         <div class="setting">
           <div class="setting-text">
             <label for={`provider-${id}-key`}>{settingsLabels["providers.*.api_key"]}</label>
-            <small>{credentialGuidance}</small>
+            <small id={`provider-${id}-key-help`}>{pasteGuidance}</small>
           </div>
-          <div class="setting-control key-val">
-            <input
-              id={`provider-${id}-key`}
-              aria-label={`${settingsLabels["providers.*.api_key"]} for ${displayName}`}
-              type="password"
-              class="input mono"
-              disabled={!canPasteCredential}
-              bind:value={provider.api_key}
-              placeholder={provider.api_key_secret_ref ? "•••••••• stored" : provider.api_key_env ? `Read from ${provider.api_key_env}` : "Paste the key"}
-              autocomplete="off"
-            />
-            <span class="credential-status" class:set={!!provider.api_key_secret_ref || !!provider.api_key_env}>{provider.api_key ? isPersisting ? "Saving the key…" : "Key not saved yet" : credentialSource}</span>
+          <div class="setting-control stack">
+            <p class="credential-in-use" id={`provider-${id}-key-in-use`}>{credentialInUse}</p>
+            <div class="key-val">
+              <input
+                id={`provider-${id}-key`}
+                aria-label={`${settingsLabels["providers.*.api_key"]} for ${displayName}`}
+                aria-describedby={`provider-${id}-key-in-use provider-${id}-key-help${keyRefused ? ` provider-${id}-key-refused` : ""}`}
+                aria-invalid={keyRefused}
+                type="password"
+                class="input mono"
+                disabled={!canPaste}
+                value={provider.api_key ?? ""}
+                oninput={enterKey}
+                placeholder={hasKeyChoice ? "Paste a new key" : "Paste the key"}
+                autocomplete="off"
+              />
+              <span class="credential-status" class:set={hasKeyChoice && !keyRefused && !provider.api_key}>{provider.api_key ? isPersisting ? "Saving the key…" : "Key not saved yet" : credentialSource}</span>
+            </div>
+            {#if keyRefused}
+              <p id={`provider-${id}-key-refused`} class="setting-error field-error" role="alert">{displayName} refused this key, so its models cannot be listed or used. {storedFor(selectedSecret) ? "Paste a new key here to replace it." : selectedSecret && selectedSecret.backend_kind !== "managed" ? `It is ${whereKept(selectedSecret)}: change it there, or paste a key here.` : "Paste a key here to use another."}</p>
+            {/if}
+            {#if otherSecrets.length > 0 || hasKeyChoice}
+              <div class="key-choices">
+                {#if otherSecrets.length > 0}
+                  <select class="input" aria-label={`Use another saved key for ${displayName}`} onchange={useSavedKey}>
+                    <option value="">Use another saved key…</option>
+                    {#each otherSecrets as secret (secret.id)}<option value={secret.reference}>{secret.name} — {whereKept(secret)}</option>{/each}
+                  </select>
+                {/if}
+                {#if hasKeyChoice}<button type="button" class="btn small quiet" aria-label={`Use no key for ${displayName}`} onclick={removeKey}>Use no key</button>{/if}
+              </div>
+            {/if}
+            {#if secretsError}<p class="setting-note" role="status">{secretsError} <button type="button" class="text-btn" onclick={onretrysecrets}>Try again</button></p>{/if}
           </div>
         </div>
         <details class="advanced" open={advancedSet || undefined}>
           <summary><Icon name="chevron" size={0.75} /><span>More connection options</span></summary>
-          {#if !baseUrlLeads}{@render baseUrlRow()}{/if}
-          <div class="setting">
-            <div class="setting-text">
-              <label for={`provider-${id}-secret`}>{settingsLabels["providers.*.api_key_secret_ref"]}</label>
-              <small>Use a key Swage already holds in place of pasting one: one stored for another provider, or one read from a file or the environment.</small>
-            </div>
-            <div class="setting-control">
-              <select id={`provider-${id}-secret`} class="input" aria-label={`${settingsLabels["providers.*.api_key_secret_ref"]} for ${displayName}`} value={provider.api_key_secret_ref ?? ""} onchange={selectSecret}>
-                <option value="">None chosen</option>
-                {#if provider.api_key_secret_ref && !secrets.some((secret) => secret.reference === provider.api_key_secret_ref)}<option value={provider.api_key_secret_ref}>The key in use now</option>{/if}
-                {#each offeredSecrets as secret (secret.id)}<option value={secret.reference}>{secret.name}</option>{/each}
-              </select>
-              {#if secretsError}<p class="setting-note" role="status">{secretsError} <button type="button" class="text-btn" onclick={onretrysecrets}>Try again</button></p>{/if}
-            </div>
-          </div>
           <div class="setting">
             <div class="setting-text">
               <label for={`provider-${id}-plaintext`}>{settingsLabels["providers.*.plaintext_credentials"]}</label>
@@ -252,7 +336,7 @@
         <CodexProviderAuthentication providerId={id} {saved} state={signInState} {deviceCode} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
       {#if discoveryWaiting}<p class="setting-note waiting" role="status">The provider's list of models is read as soon as these changes are saved.</p>{/if}
-      <ProviderModelManagement {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} />
+      <ProviderModelManagement {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {nameRefusal} />
 
       <div class="removal">
         {#if confirmingRemoval}
@@ -324,9 +408,26 @@
     padding: 0 var(--space-2) var(--space-5) calc(var(--space-2) + 1rem + var(--space-3));
   }
 
+  .credential-in-use {
+    max-width: var(--measure);
+    font-size: var(--font-body-sm);
+  }
+
+  .key-val,
+  .key-choices {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
   .key-val .input {
     flex: 1;
     min-width: 12rem;
+    max-width: 24rem;
+  }
+
+  .key-choices .input {
     max-width: 24rem;
   }
 

@@ -25,6 +25,21 @@ pub(super) fn listing_failure(message: impl Into<String>) -> ApiError {
     )
 }
 
+/// A listing `endpoint` would not give because it did not take the request
+/// as authorised (`status`), whether it refuses the key it was sent or was
+/// sent none and wants one. It is told apart from every other failure,
+/// since a key the endpoint accepts is what mends it and nothing else
+/// about the provider is wrong.
+pub(super) fn key_refused(endpoint: &str, status: impl std::fmt::Display) -> ApiError {
+    ApiError::new(
+        swage_protocol::client::error::ErrorCode::ProviderRefusedKey,
+        format!(
+            "{endpoint} did not give its list of models: it refuses the key it was sent, or \
+             wants one and was sent none ({status})"
+        ),
+    )
+}
+
 /// Where a listing goes and what stands around it.
 pub(super) struct ListingCall {
     provider_id: String,
@@ -229,6 +244,12 @@ impl ListingCall {
             && let Err(stopped) = swage_provider::http::failure_text(response, &self.address).await
         {
             return listing_failure(self.stopped(&stopped.reason));
+        }
+        if matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) {
+            return key_refused(&self.endpoint, format_args!("HTTP {status}"));
         }
         listing_failure(format!(
             "model discovery at {} returned HTTP {status}",
