@@ -120,11 +120,7 @@ impl EgressPolicy for SessionEgressPolicy {
                 basis: "the run has this site".into(),
             };
         }
-        let verdict = self.judged(request).await;
-        if let (Some(access), EgressVerdict::Refused { .. }) = (&self.access, &verdict) {
-            access.site_was_refused(&request.host);
-        }
-        verdict
+        self.judged(request).await
     }
 }
 
@@ -231,6 +227,24 @@ impl SessionEgressPolicy {
     }
 }
 
+/// The audit event kind of a connection attempt.
+pub(crate) const CONNECTION_EVENT: &str = "egress_connection";
+
+/// The host a recorded connection attempt was turned away from, and what the
+/// program that made it was told.
+pub(crate) fn refused_destination(metadata: &serde_json::Value) -> Option<(String, String)> {
+    let text = |field: &str| metadata[field].as_str();
+    if text("verdict") != Some("refused") {
+        return None;
+    }
+    let host = text("host")?;
+    let port = u16::try_from(metadata["port"].as_u64()?).ok()?;
+    Some((
+        host.to_owned(),
+        swage_sandbox::refused_destination(host, port, text("detail")?),
+    ))
+}
+
 /// Writes every connection attempt to the audit record, attributed to the
 /// session and turn whose sandboxed command made it. A write that fails is
 /// returned, and the proxy refuses the connection on it.
@@ -265,7 +279,7 @@ impl EgressRecorder for AuditEgressRecorder {
                 .turn_id
                 .map(|turn| turn.to_string())
                 .unwrap_or_else(|| "unattributed".into()),
-            event_kind: "egress_connection".into(),
+            event_kind: CONNECTION_EVENT.into(),
             summary: format!(
                 "{verdict} {} {}:{}: {detail}",
                 connection.method, connection.host, connection.port

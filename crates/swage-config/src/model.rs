@@ -299,13 +299,18 @@ impl ModelEndpointConfig {
     }
 
     /// What the model's effort control offers someone choosing its effort
-    /// on `protocol`, with the default its listing gives and whether a
-    /// change costs the provider's cache ([`swage_core::EffortChoices`]).
+    /// on `protocol`, with the default its listing gives, the default a
+    /// turn is served, and whether a change costs the provider's cache
+    /// ([`swage_core::EffortChoices`]).
     pub fn effort_choices(&self, protocol: &Protocol) -> swage_core::EffortChoices {
+        let served = self.served_effort(protocol);
         swage_core::EffortChoices {
             listed_default: self.listed_default_effort(protocol),
+            served_default: self
+                .default_effort_in_force(protocol)
+                .and_then(|default| swage_core::served_effort_level(default.value, &served)),
             change_costs_cache: self.effort_change_costs_cache(protocol).answer,
-            ..self.served_effort(protocol).choices()
+            ..served.choices()
         }
     }
 
@@ -2423,6 +2428,80 @@ mod tests {
         };
         assert_eq!(model.effort_choices(&Protocol::OpenAi).listed_default, None);
         assert!(model.default_effort_in_force(&Protocol::OpenAi).is_none());
+    }
+
+    #[test]
+    fn effort_choices_name_the_default_a_turn_is_served() {
+        use swage_core::{Effort, EffortCapability};
+        let levels = |levels: &[Effort]| EffortCapability::Levels {
+            levels: levels.to_vec(),
+            can_disable: false,
+        };
+        let model = |own: Option<Effort>, listed: Option<Effort>| ModelEndpointConfig {
+            default_effort: own,
+            capabilities: ModelCapabilitiesConfig {
+                effort: Some(levels(&[Effort::Low, Effort::Medium, Effort::High])),
+                ..Default::default()
+            },
+            listed: crate::ListedCapabilities {
+                effort: Some(levels(&[Effort::Low, Effort::Medium, Effort::High])),
+                default_effort: listed,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let served =
+            |model: &ModelEndpointConfig| model.effort_choices(&Protocol::OpenAi).served_default;
+
+        assert_eq!(
+            served(&model(None, Some(Effort::Medium))),
+            Some(Effort::Medium),
+            "the listing's default where the model's row names none"
+        );
+        assert_eq!(
+            served(&model(Some(Effort::High), Some(Effort::Medium))),
+            Some(Effort::High),
+            "the model's own default over its listing's"
+        );
+        assert_eq!(
+            served(&model(Some(Effort::Max), None)),
+            Some(Effort::High),
+            "a default the model lacks, as the level it is clamped to"
+        );
+        assert_eq!(
+            served(&model(None, None)),
+            None,
+            "no default named anywhere: the provider decides"
+        );
+
+        let switched = ModelEndpointConfig {
+            default_effort: Some(Effort::Low),
+            capabilities: ModelCapabilitiesConfig {
+                effort: Some(EffortCapability::Switch),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            switched
+                .effort_choices(&Protocol::OpenRouter)
+                .served_default,
+            Some(Effort::Low),
+            "a switch's default is the level asked, which reads as on"
+        );
+        let takes_none = ModelEndpointConfig {
+            default_effort: Some(Effort::High),
+            capabilities: ModelCapabilitiesConfig {
+                effort: Some(EffortCapability::None),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            served(&takes_none),
+            None,
+            "a model that takes no effort setting is sent none"
+        );
     }
 
     #[test]

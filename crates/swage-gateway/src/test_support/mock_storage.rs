@@ -11,13 +11,13 @@ use swage_protocol::client::question::RememberedAnswer;
 use swage_storage::model::{
     ActiveSkillRecord, AgentMessage, AppendMessage, ApprovalRequest, ApprovalState, Attachment,
     AttachmentScopeKind, AttachmentStatus, BackgroundJob, ChannelLink, DeviceRegistration,
-    Material, MaterialStatus, Message, NewAgentMessage, NewApprovalRequest, NewAttachment,
-    NewAuditEvent, NewBackgroundJob, NewChannelLink, NewDeviceRegistration, NewMaterial,
-    NewMessage, NewPluginRevision, NewSchedule, NewScheduleRun, NewSession, NewThread, NewToolCall,
-    NewTopic, NewTurn, NewWorkspaceAttachment, PluginEnablementRecord, PluginRevisionRecord,
-    PluginSettingsRecord, Schedule, ScheduleRun, ScheduleRunState, ScheduleRunUpdate,
-    ScheduleStatus, Session, SurfaceAnnotation, Thread, ThreadState, ToolCallRecord, Topic,
-    TopicSlug, Turn, TurnState, UpdateSchedule, WorkspaceAttachment,
+    Material, MaterialStatus, MaterialTitle, Message, NewAgentMessage, NewApprovalRequest,
+    NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelLink, NewDeviceRegistration,
+    NewMaterial, NewMessage, NewPluginRevision, NewSchedule, NewScheduleRun, NewSession, NewThread,
+    NewToolCall, NewTopic, NewTurn, NewWorkspaceAttachment, PluginEnablementRecord,
+    PluginRevisionRecord, PluginSettingsRecord, Schedule, ScheduleRun, ScheduleRunState,
+    ScheduleRunUpdate, ScheduleStatus, Session, SurfaceAnnotation, Thread, ThreadState,
+    ToolCallRecord, Topic, TopicSlug, Turn, TurnState, UpdateSchedule, WorkspaceAttachment,
 };
 use swage_storage::store::{
     ApprovalStore, AttachmentStore, BackgroundJobStore, ChannelLinkStore, ContextSnapshotStore,
@@ -2673,6 +2673,22 @@ impl MaterialStore for MockStorage {
             .collect();
         materials.sort_by_key(|material| material.created_at);
         Ok(materials)
+    }
+
+    async fn list_attached_material_titles(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<MaterialTitle>, StorageError> {
+        Ok(self
+            .list_materials_by_session(session_id)
+            .await?
+            .into_iter()
+            .filter(|material| material.status == MaterialStatus::Active)
+            .map(|material| MaterialTitle {
+                id: material.id,
+                title: material.title,
+            })
+            .collect())
     }
 
     async fn list_materials_by_topic(&self, topic_id: Uuid) -> Result<Vec<Material>, StorageError> {

@@ -139,7 +139,9 @@ global guidance in `~/.swage/AGENTS.md`.
 
 A read-only attachment still blocks writes unless a more specific trusted
 writable attachment governs the path. A remembered answer cannot override
-the read-only restriction.
+the read-only restriction, and neither can handing the work on: an agent
+given work in a folder has there what the nearest attached folder gives, in
+its commands and its file tools, whoever handed it the work.
 
 [Agents and permissions](agents-and-permissions.md#operator-guidance-agentsmd)
 explains how workspace guidance layers into the full instruction chain and

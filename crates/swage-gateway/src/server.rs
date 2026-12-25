@@ -340,6 +340,10 @@ fn api_routes() -> Router<AppState> {
             "/api/sessions/{id}/materials",
             get(handlers::materials::list_session_materials),
         )
+        .route(
+            "/api/sessions/{id}/materials/attached",
+            get(handlers::materials::list_attached_materials),
+        )
         // Topic-scoped session routes. These supplement /api/conversations
         // and allow the frontend to fetch/create sessions per topic.
         .route(

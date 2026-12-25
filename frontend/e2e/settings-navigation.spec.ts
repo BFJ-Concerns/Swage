@@ -211,10 +211,58 @@ test("keeps explicit null metadata through an invalid edit, another save and rel
     if (new URL(response.url()).pathname !== "/api/settings" || response.request().method() !== "PUT") return false;
     return (response.request().postDataJSON() as SaveSettingsRequest).generation_presets["preset-1"]?.max_tokens === 2048;
   });
-  await page.getByRole("spinbutton").first().fill("2048");
+  // A number is saved once it is finished: Enter says so without leaving
+  // the field.
+  const tokens = page.getByRole("spinbutton").first();
+  await tokens.fill("2048");
+  await tokens.press("Enter");
   expect((await updated).ok()).toBe(true);
+  await expect(tokens).toBeFocused();
   await expect.poll(savedMetadata).toBeNull();
   await expect(metadata).toHaveValue("2e");
   await page.reload();
   await expect(metadata).toHaveValue("null");
+});
+
+// A number field gives its figure when it is left, and closing the tab,
+// reloading it and going Back leave no field.
+test("keeps a number typed into a Settings field when the page is left from inside the field", async ({ page }) => {
+  const field = page.getByRole("spinbutton", { name: "Archive sessions after days" });
+  const saveState = page.getByRole("status").filter({ hasText: /^(?:All changes saved|Saving…|Changes not saved yet)$/ });
+  async function typeWithoutLeaving(digits: string): Promise<void> {
+    await expect(field).toBeVisible();
+    await field.click();
+    await page.keyboard.press("ControlOrMeta+A");
+    await page.keyboard.type(digits);
+    await expect(saveState).toHaveText("Changes not saved yet");
+  }
+
+  const tools = page.getByRole("navigation", { name: "Settings pages" }).getByRole("link", { name: "Tools", exact: true });
+  await page.goto("/settings/providers");
+  await tools.click();
+  const before = await field.inputValue();
+  try {
+    // Back takes the page away with the field still in focus.
+    await typeWithoutLeaving("44");
+    await page.goBack();
+    await expect(page).toHaveURL(/\/settings\/providers$/);
+    await expect(saveState).toHaveText("All changes saved");
+    await tools.click();
+    await expect(field).toHaveValue("44");
+
+    // Closing the tab has the browser ask, and staying saves the number.
+    await typeWithoutLeaving("45");
+    const asked = page.waitForEvent("dialog");
+    await page.close({ runBeforeUnload: true });
+    const dialog = await asked;
+    expect(dialog.type()).toBe("beforeunload");
+    await dialog.dismiss();
+    await expect(saveState).toHaveText("All changes saved");
+    await page.reload();
+    await expect(field).toHaveValue("45");
+  } finally {
+    await field.fill(before);
+    await field.blur();
+    await expect(saveState).toHaveText("All changes saved");
+  }
 });

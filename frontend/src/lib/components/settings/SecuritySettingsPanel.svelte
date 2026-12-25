@@ -12,6 +12,7 @@
   import ApprovalToolPicker from "./ApprovalToolPicker.svelte";
   import RememberedAnswers from "./RememberedAnswers.svelte";
   import WayMeaning from "../WayMeaning.svelte";
+  import StoredSecretProblems from "./StoredSecretProblems.svelte";
   import WebsitePasswords from "./WebsitePasswords.svelte";
   import { CHECK_LABELS, relaxedBy } from "../../security-settings";
   import { OFFERED_WAYS, WAYS_OF_RUNNING, type PermissionChoice } from "../../ways-of-running";
@@ -295,7 +296,7 @@
 </section>
 
 <RememberedAnswers {topicId} />
-{#if !topicId}<WebsitePasswords />{/if}
+{#if !topicId}<StoredSecretProblems /><WebsitePasswords />{/if}
 
 <style>
   .in-force {

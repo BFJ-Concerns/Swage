@@ -732,6 +732,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         if unconfined && let Some(python) = &mut gateway_ctx.python_execution {
             python.boundary = PythonBoundary::Host;
         }
+        let started = chrono::Utc::now();
         let mut result = loop {
             let open = match (&self.access, call.here) {
                 (Some(access), true) => {
@@ -783,16 +784,17 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             && !unconfined
             && tool.effect(&params) == swage_tool::session_policy::CallEffect::Run
         {
-            let services = match &self.turn_sandbox {
+            let kept = match &self.turn_sandbox {
                 Some(sandbox) => {
-                    crate::tool::sandbox_refusal::explain(&params, &mut result, sandbox).await
+                    crate::tool::sandbox_refusal::explain(&params, &mut result, sandbox, started)
+                        .await
                 }
                 None => Vec::new(),
             };
             if let Some(access) = &self.access
                 && self.call_policy.is_some_and(|policy| policy.sandboxed)
             {
-                access.explain(call, services, &mut result).await;
+                access.explain(call, kept, &mut result).await;
             }
         }
         crate::tool::result_images::save_result_images(

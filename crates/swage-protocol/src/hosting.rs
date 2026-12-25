@@ -1118,9 +1118,12 @@ pub struct CreateSecretRequest {
     /// file on its host, which needs `external_reference`. An agent stores
     /// only a `managed` secret.
     pub backend_kind: String,
-    /// What may use the secret: `global` for anything in the installation,
-    /// `plugin` or `provider` for the one `scope_id` names, or `site` for the
-    /// one website it may be entered on.
+    /// What the secret is for: `global` for anything in the installation,
+    /// `plugin` for the one plugin `scope_id` names, `site` for the one
+    /// website it may be entered on, or `provider` for a model provider's
+    /// key, which is given to no plugin or website. `provider` does not hold
+    /// the key to the provider `scope_id` names: any provider the person's
+    /// configuration points at the key sends it.
     pub scope_kind: String,
     /// The plugin or provider the scope names, or for `site` the website's
     /// address alone, such as `https://example.org`. Left out for `global`.
@@ -1163,9 +1166,12 @@ pub struct GenerateSecretRequest {
     /// Whose the secret is. An agent stores one only as `agent`, and may
     /// grant only such a secret to a plugin; `operator` is the person's own.
     pub owner_kind: String,
-    /// What may use the secret: `global` for anything in the installation,
-    /// `plugin` or `provider` for the one `scope_id` names, or `site` for the
-    /// one website it may be entered on.
+    /// What the secret is for: `global` for anything in the installation,
+    /// `plugin` for the one plugin `scope_id` names, `site` for the one
+    /// website it may be entered on, or `provider` for a model provider's
+    /// key, which is given to no plugin or website. `provider` does not hold
+    /// the key to the provider `scope_id` names: any provider the person's
+    /// configuration points at the key sends it.
     pub scope_kind: String,
     /// The plugin or provider the scope names, or for `site` the website's
     /// address alone, such as `https://example.org`. Left out for `global`.
@@ -1215,7 +1221,28 @@ pub struct SecretResponse {
 #[ts(optional_fields = nullable)]
 pub struct SecretListResponse {
     pub secrets: Vec<SecretResponse>,
+    /// The active secrets among them that need the person's attention.
+    pub problems: Vec<SecretProblem>,
     pub managed_backend: ManagedSecretEncryptionDiagnostics,
+}
+
+/// A stored secret that cannot be used, or that Swage does not hide.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct SecretProblem {
+    pub secret_id: Uuid,
+    pub name: String,
+    pub kind: SecretProblemKind,
+    /// What is wrong and what can be done about it, in words for the person.
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretProblemKind {
+    /// Its value cannot be read, so what needs it may not work.
+    Unreadable,
+    /// Its value is so short that it is left as it is wherever it appears.
+    TooShortToHide,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]

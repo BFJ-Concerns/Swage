@@ -665,6 +665,66 @@ async fn a_command_reaches_a_local_service_it_names() {
     turn.end().await;
 }
 
+/// The sandbox of these tests has no proxy in it, so what the proxy records is
+/// written while the command runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_the_proxy_turned_away_from_a_site_is_told_how_to_have_it() {
+    use swage_sandbox::EgressRecorder;
+    let Some(turn) = turn_with(PermissionPreset::TakesWhatItNeeds, None, None, |config| {
+        config.sandbox.network = swage_config::SandboxNetwork::Proxy;
+    })
+    .await
+    else {
+        return;
+    };
+    let proxy = crate::egress::AuditEgressRecorder::new(
+        turn.state.storage.clone(),
+        None,
+        Some(turn.turn_id),
+    );
+    let turned_away = swage_sandbox::EgressConnection {
+        host: "Files.example".into(),
+        port: 443,
+        method: "CONNECT".into(),
+        verdict: swage_sandbox::EgressVerdict::Refused {
+            reason: "nobody answers for it".into(),
+        },
+    };
+    let fetch = json!({ "command": "sleep 1; false # get https://files.example/a" });
+    let other = json!({ "command": "sleep 1; false" });
+    let ((), fetched, other) = tokio::join!(
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            proxy.record(turned_away).await.unwrap();
+        },
+        turn.call("shell", fetch.clone()),
+        turn.call("shell", other),
+    );
+    let fetched = fetched.unwrap();
+    assert_eq!(
+        fetched[REFUSED]["lacks"],
+        json!([{ "name": "site:files.example", "standing": "can_take" }]),
+        "{fetched}"
+    );
+    let words = fetched["sandbox_refused"].as_str().unwrap();
+    assert!(words.contains("nobody answers for it"), "{words}");
+    let other = other.unwrap();
+    assert!(other.get(REFUSED).is_none(), "it names no site: {other}");
+
+    // Named, the site is the run's.
+    let mut named = fetch;
+    named[NEEDS] = json!(["site:files.example"]);
+    turn.call("shell", named).await.unwrap();
+    assert_eq!(
+        turn.decisions().await,
+        decided(&[
+            ("site:files.example", "refused"),
+            ("site:files.example", "taken")
+        ])
+    );
+    turn.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_has_a_tool_by_calling_it_and_is_offered_it_from_then_on() {
     let narrow = |config: &mut swage_config::ResolvedConfig| {

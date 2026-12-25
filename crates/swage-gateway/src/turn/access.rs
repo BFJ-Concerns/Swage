@@ -89,9 +89,6 @@ pub(super) struct SinceItBegan {
     resources: Mutex<Vec<Resource>>,
     /// What the record already says the turn has only by how it runs.
     noted: Mutex<HashSet<Resource>>,
-    /// The sites a command was kept from since the last result was
-    /// explained: the proxy sees the connection and not the call.
-    sites_refused: Mutex<Vec<String>>,
 }
 
 impl std::fmt::Debug for TurnAccess {
@@ -553,25 +550,12 @@ impl TurnAccess {
     }
 
     /// Whether a command may connect to `host`, for the proxy its network
-    /// goes through. One it may not is kept for the result to say so.
+    /// goes through.
     pub(crate) async fn reaches_site(&self, host: &str) -> bool {
         let site = Resource::here(ResourceItem::Site {
             host: host.to_ascii_lowercase(),
         });
         self.now().await.standing(&site) == Standing::Has
-    }
-
-    /// Say with the next result that the proxy refused `host`.
-    pub(crate) fn site_was_refused(&self, host: &str) {
-        let host = host.to_ascii_lowercase();
-        let mut refused = self
-            .taken
-            .sites_refused
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !refused.contains(&host) {
-            refused.push(host);
-        }
     }
 
     /// Whether requests go to a model that judges them in the person's
@@ -583,22 +567,15 @@ impl TurnAccess {
 
     /// Say in `result` what limit of Swage's stopped the command that
     /// produced it, where its own output complains of one, and record it.
-    /// `services` are the local sockets the sandbox kept from it.
+    /// `kept` are the local sockets and sites the sandbox kept from it.
     pub(crate) async fn explain(
         &self,
         call: NamingCall<'_>,
-        services: Vec<PathBuf>,
+        kept: Vec<Resource>,
         result: &mut Value,
     ) {
         let complaint = result["output"].as_str().and_then(Complaint::in_output);
-        let sites = std::mem::take(
-            &mut *self
-                .taken
-                .sites_refused
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        if complaint.is_none() && services.is_empty() && sites.is_empty() {
+        if complaint.is_none() && kept.is_empty() {
             return;
         }
         let access = self.now().await;
@@ -607,15 +584,8 @@ impl TurnAccess {
                 .folders()
                 .map(|folder| Resource::folder(folder, LocationAccess::Write))
         });
-        let services = services
-            .iter()
-            .filter_map(|path| path_text(path))
-            .map(|path| Resource::here(ResourceItem::LocalService { path }));
-        let sites = sites
-            .into_iter()
-            .map(|host| Resource::here(ResourceItem::Site { host }));
         let mut lacks: Vec<(Resource, Standing)> = Vec::new();
-        for resource in folders.chain(services).chain(sites) {
+        for resource in folders.chain(kept) {
             let standing = access.standing(&resource);
             if standing != Standing::Has && !lacks.iter().any(|(lacked, _)| *lacked == resource) {
                 lacks.push((resource, standing));

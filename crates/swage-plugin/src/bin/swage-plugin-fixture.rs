@@ -6,7 +6,8 @@
 //! `call` runs the session tool named by `params.tool` through the host;
 //! `log` writes `params.message` to the host's log; `reach` asks the egress
 //! proxy it was given for `params.host` at `params.port` and returns the
-//! proxy's answer; `hang` never answers;
+//! proxy's answer; `reach_and_hang` asks the same, holds the connection
+//! and never answers; `hang` never answers;
 //! `exit` ends the process mid-call; `disconnect` drops the connection and
 //! keeps running. With `--stop-file <path>` it writes
 //! the reason it was stopped for to that path before exiting.
@@ -57,6 +58,7 @@ async fn main() {
                 "call",
                 "log",
                 "reach",
+                "reach_and_hang",
                 "hang",
                 "exit",
                 "disconnect",
@@ -211,7 +213,7 @@ async fn serve(
             let reply = host_call(id, "log", json!(message), out_tx, state).await;
             Some(result(json!({ "logged": reply.ok })))
         }
-        "reach" => {
+        "reach" | "reach_and_hang" => {
             let socket = std::env::var(swage_sandbox::egress::EGRESS_SOCKET_ENV)
                 .expect("SWAGE_EGRESS_SOCKET names the proxy");
             let mut proxy = UnixStream::connect(socket)
@@ -224,10 +226,14 @@ async fn serve(
                 .await
                 .expect("the proxy reads");
             let mut answer = String::new();
-            BufReader::new(proxy)
+            let mut proxy = BufReader::new(proxy);
+            proxy
                 .read_line(&mut answer)
                 .await
                 .expect("the proxy answers");
+            if tool == "reach_and_hang" {
+                std::future::pending::<()>().await;
+            }
             Some(result(json!(answer)))
         }
         "hang" => None,

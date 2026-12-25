@@ -159,7 +159,7 @@ vi.mock("../api/conversations", () => ({
 vi.mock("../api/materials", () => ({
   archiveMaterial: vi.fn(),
   createMaterial: vi.fn(),
-  listSessionMaterials: vi.fn(async () => []),
+  listAttachedMaterials: vi.fn(async () => []),
 }));
 
 vi.mock("../api/sessions", () => ({

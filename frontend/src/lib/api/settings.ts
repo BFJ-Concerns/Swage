@@ -69,8 +69,13 @@ export async function fetchProviderWrappers(): Promise<ProviderWrapperSettings> 
   return generated.getProviderWrappers();
 }
 
-export async function saveProviderWrappers(wrappers: ProviderWrapperChoice[]): Promise<ProviderWrapperSettings> {
-  return generated.saveProviderWrappers({ wrappers });
+// Saves `wrappers` in place of `replaces`, the list as it was read here, and
+// is refused where another has been saved since.
+export async function saveProviderWrappers(
+  wrappers: ProviderWrapperChoice[],
+  replaces: ProviderWrapperChoice[],
+): Promise<ProviderWrapperSettings> {
+  return generated.saveProviderWrappers({ wrappers, replaces });
 }
 
 // Security checks per scope (C69): what sessions in the install or in one

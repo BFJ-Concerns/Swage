@@ -80,6 +80,7 @@ pub(super) async fn start(
         .await
         .ok_or_else(busy)?;
     let branch = ConversationService::new(state.storage.clone(), state.topic_store.clone())
+        .with_broadcast(state.broadcast.clone())
         .create_branch(
             session.id,
             CreateConversationBranchRequest {

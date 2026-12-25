@@ -469,6 +469,11 @@ pub struct SaveProviderWrappersRequest {
     /// The wrappers in the order a request passes them; its reply passes
     /// them in reverse. An empty list places none.
     pub wrappers: Vec<ProviderWrapperChoice>,
+    /// The saved list this one was made from, as it was read. Given, the
+    /// save is refused where another list has been saved since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub replaces: Option<Vec<ProviderWrapperChoice>>,
 }
 
 /// A turn-graph placement a plugin's manifest declares (its `[graph]`

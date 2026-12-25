@@ -149,7 +149,15 @@ function choose(select: HTMLSelectElement, value: string): void {
   select.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
+// Type a value into a field. A number field is then left, as by Tab, which
+// is when the page takes the number typed into it.
 function type(input: HTMLInputElement, value: string): void {
+  keyIn(input, value);
+  if (input.type === "number") input.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+// Type into a field and stay in it.
+function keyIn(input: HTMLInputElement, value: string): void {
   input.value = value;
   input.dispatchEvent(new Event("input", { bubbles: true }));
 }
@@ -210,7 +218,7 @@ describe("SettingsPage", () => {
     window.localStorage.clear();
     vi.mocked(pluginsApi.listPlugins).mockReset().mockResolvedValue([]);
     vi.mocked(pluginsApi.readPluginListing).mockReset().mockResolvedValue(listing([]));
-    vi.mocked(settingsApi.fetchProviderSecrets).mockReset().mockResolvedValue({ secrets: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockReset().mockResolvedValue({ secrets: [], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(emptySettings());
     vi.mocked(settingsApi.saveSettings).mockImplementation(async (payload: SettingsPayload) => {
       // As the gateway does, keep each section the save does not name.
@@ -287,9 +295,7 @@ describe("SettingsPage", () => {
           input.value = "added-model";
           input.dispatchEvent(new Event("input", { bubbles: true }));
         } else if (tab === "tools") {
-          const input = document.querySelector<HTMLInputElement>('input[aria-label="Approval timeout"]')!;
-          input.value = "301";
-          input.dispatchEvent(new Event("input", { bubbles: true }));
+          type(document.querySelector<HTMLInputElement>('input[aria-label="Approval timeout"]')!, "301");
         } else if (tab === "voice") {
           const input = document.querySelector<HTMLInputElement>('input[aria-label="Transcription model"]')!;
           input.value = "transcribe";
@@ -399,8 +405,7 @@ describe("SettingsPage", () => {
     vi.useFakeTimers();
     flushSync(() => {
       const input = document.querySelector<HTMLInputElement>('input[aria-label="Approval timeout"]')!;
-      input.value = "";
-      input.dispatchEvent(new Event("input", { bubbles: true }));
+      type(input, "");
     });
     await vi.advanceTimersByTimeAsync(700);
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
@@ -416,8 +421,7 @@ describe("SettingsPage", () => {
     expect(document.querySelector(".kind-timers")).toBeNull();
     flushSync(() => {
       const input = document.querySelector<HTMLInputElement>('input[aria-label="Approval timeout"]')!;
-      input.value = "";
-      input.dispatchEvent(new Event("input", { bubbles: true }));
+      type(input, "");
     });
     const note = document.querySelector(".kind-timers")?.textContent ?? "";
     expect(note).toContain("a location outside the granted ones");
@@ -436,7 +440,7 @@ describe("SettingsPage", () => {
 
   it.each(["environment", "stored", "none"] as const)("reports %s credential source truthfully", async (source) => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider(source));
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: source === "stored" ? [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }] : [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: source === "stored" ? [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }] : [], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     const header = document.querySelector('button[aria-label^="Provider Homelab proxy"]')!;
@@ -1002,7 +1006,7 @@ describe("SettingsPage", () => {
     const reference = "secret://" + backend + "/chosen";
     settings.providers.proxy.api_key_secret_ref = reference;
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference, material_kind: "provider_key", owner_kind: "provider", backend_kind: backend, scope_kind: "global", scope_id: null, external_reference: backend === "env" ? "PROXY_KEY" : "/run/keys/proxy", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference, material_kind: "provider_key", owner_kind: "provider", backend_kind: backend, scope_kind: "global", scope_id: null, external_reference: backend === "env" ? "PROXY_KEY" : "/run/keys/proxy", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     const source = backend === "env" ? "Key from the environment" : "Key from a file";
@@ -1023,7 +1027,7 @@ describe("SettingsPage", () => {
     const settings = configuredProvider("stored");
     settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     const input = document.querySelector<HTMLInputElement>('input[type="password"]')!;
@@ -1190,7 +1194,7 @@ describe("SettingsPage", () => {
     expect(saved()).toEqual(["sealed · sealed-calls · revision 3", "attested · attested-calls · revision 3"]);
     buttonNamed("Save the list").click();
     await flushUi();
-    expect(settingsApi.saveProviderWrappers).toHaveBeenCalledWith([sealed, newer]);
+    expect(settingsApi.saveProviderWrappers).toHaveBeenCalledWith([sealed, newer], [attested]);
     expect(placement.textContent).toContain("It takes effect when Swage restarts");
 
     // The page waits for the new run, through the requests that fail while
@@ -1212,6 +1216,51 @@ describe("SettingsPage", () => {
     expect(settingsApi.restartGateway).toHaveBeenCalledTimes(1);
     expect(document.querySelector('[aria-label="Around every provider call"] .name')?.textContent).toBe("sealed · sealed-calls · revision 3");
     expect(document.body.textContent).not.toContain("It takes effect when Swage restarts");
+  });
+
+  it("follows a save and a restart made elsewhere, and says when the list it changed has moved on", async () => {
+    const attested = { plugin: "attested-calls", wrapper: "attested", revision: 2 };
+    const sealed = { plugin: "sealed-calls", wrapper: "sealed", revision: 3 };
+    const file = "/home/person/.swage/provider-calls.toml";
+    const read = (saved: typeof attested[], restart_required: boolean) =>
+      vi.mocked(settingsApi.fetchProviderWrappers).mockResolvedValue({ file, saved, restart_required, offered: [attested, sealed] });
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([], { file, wrappers: [] }));
+    read([], false);
+    const revision = writable(0);
+    const revisionValue = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body, props: { tab: "providers", get settingsRevision() { return revisionValue.current; } },
+    });
+    await flushUi();
+    const placement = document.querySelector<HTMLElement>('[aria-label="Around every provider call"]')!;
+    const saved = () => [...placement.querySelectorAll('[aria-label="Saved provider call wrappers"] .name')].map((name) => name.textContent);
+    const choices = placement.querySelector<HTMLSelectElement>('[aria-label="Wrapper to add"]')!;
+    choose(choices, [...choices.options].find((option) => option.textContent?.startsWith("sealed"))!.value);
+    await flushUi();
+    buttonNamed("Add wrapper").click();
+    await flushUi();
+
+    // Another page places a wrapper while this one's change is unsaved.
+    read([attested], true);
+    revision.update((count) => count + 1);
+    await flushUi();
+    expect(placement.textContent).toContain("It takes effect when Swage restarts");
+    expect(saved()).toEqual(["sealed · sealed-calls · revision 3"]);
+    vi.mocked(settingsApi.saveProviderWrappers).mockRejectedValueOnce(new Error("Nothing was saved: the saved list has changed."));
+    buttonNamed("Save the list").click();
+    await flushUi();
+    expect(settingsApi.saveProviderWrappers).toHaveBeenLastCalledWith([sealed], []);
+    expect(placement.textContent).toContain("Nothing was saved: the saved list has changed.");
+    expect(saved()).toEqual(["attested · attested-calls · revision 2"]);
+
+    // And restarts Swage, which this page hears of as it reconnects.
+    read([attested], false);
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([], { file, wrappers: [attested] }));
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue({ ...emptySettings(), revision: { gateway_run: "second-run", number: 0 } });
+    revision.update((count) => count + 1);
+    await flushUi();
+    expect(placement.textContent).not.toContain("No provider call wrappers placed");
+    expect(placement.textContent).not.toContain("It takes effect when Swage restarts");
   });
 
   it("says what stands around provider calls is unknown where the listing fails, and reads it again", async () => {
@@ -1304,8 +1353,7 @@ describe("SettingsPage", () => {
   }
   const field = (label: string) => document.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
   function edit(label: string, value: string) {
-    field(label).value = value;
-    field(label).dispatchEvent(new Event("input", { bubbles: true }));
+    type(field(label), value);
   }
 
   it("shows a runtime setting an agent changed and never sends the old value back", async () => {
@@ -1459,7 +1507,7 @@ describe("SettingsPage", () => {
 
   it("refreshes discovery after rotating a credential under the same reference", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     const revision = writable(0);
     const revisionValue = fromStore(revision);
     component = mount(SettingsPage, {
@@ -1531,7 +1579,7 @@ describe("SettingsPage", () => {
 
   it("keeps managed credential labels and pasted rotation", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     expect(document.querySelector('button[aria-label^="Provider Homelab proxy"]')?.textContent).toContain("Key stored");
@@ -1551,9 +1599,9 @@ describe("SettingsPage", () => {
     const reference = "secret://managed/00000000-0000-4000-8000-000000000004";
     const managedBackend = { status: "ready", detail: "", key_source: null };
     vi.mocked(settingsApi.fetchProviderSecrets)
-      .mockResolvedValueOnce({ secrets: [], managed_backend: managedBackend })
-      .mockResolvedValue({ secrets: [{ id: "00000000-0000-4000-8000-000000000004", name: "provider:proxy:api-key", reference, material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: { provider_id: "proxy" }, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: managedBackend });
-    if (record === "missing") vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [], managed_backend: managedBackend });
+      .mockResolvedValueOnce({ secrets: [], problems: [], managed_backend: managedBackend })
+      .mockResolvedValue({ secrets: [{ id: "00000000-0000-4000-8000-000000000004", name: "provider:proxy:api-key", reference, material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: { provider_id: "proxy" }, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: managedBackend });
+    if (record === "missing") vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [], problems: [], managed_backend: managedBackend });
     if (record === "failed") vi.mocked(settingsApi.fetchProviderSecrets).mockRejectedValue(new Error("List unavailable"));
     const save = vi.mocked(settingsApi.saveSettings).getMockImplementation()!;
     vi.mocked(settingsApi.saveSettings).mockImplementation(async (payload) => {
@@ -1612,7 +1660,7 @@ describe("SettingsPage", () => {
     const settings = configuredProvider("stored");
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     vi.mocked(settingsApi.fetchProviderSecrets).mockRejectedValueOnce(new Error("Service unavailable"));
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     const input = document.querySelector<HTMLInputElement>('input[type="password"]')!;
@@ -1816,7 +1864,7 @@ describe("SettingsPage", () => {
 
   it("binds an existing governed secret by reference without putting its value in the key input", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference: "secret:chosen", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01", revoked_at: null, revealed_value: null }], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference: "secret:chosen", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01", revoked_at: null, revealed_value: null }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } }); await flushUi();
     const select = document.querySelector<HTMLSelectElement>('select[aria-label="Governed credential for Homelab proxy"]');
     expect(select).not.toBeNull();
@@ -1831,7 +1879,7 @@ describe("SettingsPage", () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
     const global = { id: "global", name: "Global key", reference: "secret://managed/00000000-0000-4000-8000-000000000001", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01", revoked_at: null, revealed_value: null };
     const owned = { ...global, id: "owned", name: "Owned key", reference: "secret://file/00000000-0000-4000-8000-000000000002", backend_kind: "file", scope_kind: "provider", scope_id: "proxy" };
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [global, owned, { ...owned, id: "other", name: "Other provider key", scope_id: "other" }, { ...owned, id: "revoked", name: "Revoked key", status: "revoked" }], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [global, owned, { ...owned, id: "other", name: "Other provider key", scope_id: "other" }, { ...owned, id: "revoked", name: "Revoked key", status: "revoked" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } }); await flushUi();
     const select = document.querySelector<HTMLSelectElement>('select[aria-label="Governed credential for Homelab proxy"]')!;
     const labels = [...select.options].map((option) => option.textContent);
@@ -1935,7 +1983,7 @@ describe("SettingsPage", () => {
     await flushUi();
     try {
       const depth = document.querySelector<HTMLInputElement>('[aria-label="Maximum delegation depth"]')!;
-      depth.value = "0"; depth.dispatchEvent(new Event("input", { bubbles: true }));
+      type(depth, "0");
       await flushUi();
       page.$set({ tab: "security" }); await flushUi();
       const unsandboxed = emptySettings();
@@ -2099,11 +2147,9 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { get tab() { return currentTab.current; } } });
     await flushUi();
     const idle = document.querySelector<HTMLInputElement>('[aria-label="Curate memory after idle minutes"]')!;
-    idle.value = "";
-    idle.dispatchEvent(new Event("input", { bubbles: true }));
+    type(idle, "");
     const depth = document.querySelector<HTMLInputElement>('[aria-label="Maximum delegation depth"]')!;
-    depth.value = "0";
-    depth.dispatchEvent(new Event("input", { bubbles: true }));
+    type(depth, "0");
     await new Promise((resolve) => setTimeout(resolve, 850));
     await flushUi();
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
@@ -2154,11 +2200,9 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
     await flushUi();
     const delay = document.querySelector<HTMLInputElement>('[aria-label="Archive sessions after days"]')!;
-    delay.value = "8";
-    delay.dispatchEvent(new Event("input", { bubbles: true }));
+    type(delay, "8");
     await waitForSaveCall();
-    delay.value = "9";
-    delay.dispatchEvent(new Event("input", { bubbles: true }));
+    type(delay, "9");
     await new Promise((resolve) => setTimeout(resolve, 850));
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
     release();
@@ -2283,8 +2327,7 @@ describe("SettingsPage", () => {
     await flushUi();
     document.querySelector<HTMLInputElement>('[aria-label="Enable web search"]')!.click();
     const delay = document.querySelector<HTMLInputElement>('[aria-label="Archive sessions after days"]')!;
-    delay.value = "8";
-    delay.dispatchEvent(new Event("input", { bubbles: true }));
+    type(delay, "8");
     await new Promise((resolve) => setTimeout(resolve, 850));
     await flushUi();
     expect(settingsApi.saveSettings, "an incomplete search draft must not block other settings").toHaveBeenCalled();
@@ -2306,8 +2349,7 @@ describe("SettingsPage", () => {
     vi.mocked(settingsApi.saveSettings).mockClear();
     document.querySelector<HTMLInputElement>('[aria-label="Search base URL"]')!.value = "";
     document.querySelector<HTMLInputElement>('[aria-label="Search base URL"]')!.dispatchEvent(new Event("input", { bubbles: true }));
-    delay.value = "9";
-    delay.dispatchEvent(new Event("input", { bubbles: true }));
+    type(delay, "9");
     await new Promise((resolve) => setTimeout(resolve, 850));
     await flushUi();
     expect(settingsApi.saveSettings).toHaveBeenCalled();
@@ -2742,8 +2784,7 @@ describe("SettingsPage", () => {
     });
     await flushUi();
     const depth = document.querySelector<HTMLInputElement>('input[aria-label="Maximum delegation depth"]')!;
-    depth.value = value;
-    depth.dispatchEvent(new Event("input", { bubbles: true }));
+    type(depth, value);
     await new Promise((resolve) => setTimeout(resolve, 850));
     await flushUi();
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
@@ -2770,8 +2811,7 @@ describe("SettingsPage", () => {
     schemes.value = "https:\ndata";
     schemes.dispatchEvent(new Event("input", { bubbles: true }));
     const idle = document.querySelector<HTMLInputElement>('input[aria-label="Curate memory after idle minutes"]')!;
-    idle.value = "27";
-    idle.dispatchEvent(new Event("input", { bubbles: true }));
+    type(idle, "27");
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.memory?.curator_idle_minutes).toBe(27);
@@ -2922,12 +2962,115 @@ describe("SettingsPage", () => {
     expect(Object.values(payload.providers)[0].base_url).toBe("http://127.0.0.1:9000/v1");
   });
 
+  // The page saves by itself a moment after an edit, so a number is not an
+  // edit until the person has finished typing it: the 2 of a 25 would
+  // otherwise be saved, and acted on, in a pause between the two digits.
+  it("saves a number typed into a field once the person leaves it, and nothing while it is half typed", async () => {
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
+    await flushUi();
+    const idle = document.querySelector<HTMLInputElement>('input[aria-label="Curate memory after idle minutes"]')!;
+    keyIn(idle, "2");
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    // The figure typed is not saved, and the page does not say that it is.
+    expect(saveState()).toBe("Changes not saved yet");
+
+    keyIn(idle, "25");
+    // Leaving the field, or pressing Enter in it, raises its change event.
+    idle.dispatchEvent(new Event("change", { bubbles: true }));
+    await waitForSaveCall();
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].memory?.curator_idle_minutes).toBe(25);
+  });
+
+  // Closing the tab, reloading it and going Back leave no field, so a
+  // number typed and not yet left would go with the page.
+  it("takes a number typed and not yet left when another Settings page or another place is opened", async () => {
+    const page = createClassComponent({
+      component: SettingsPage, target: document.body,
+      props: { tab: "tools" as "tools" | "providers", topicId: null, active: true },
+    });
+    try {
+      await flushUi();
+      const idle = () => document.querySelector<HTMLInputElement>('input[aria-label="Curate memory after idle minutes"]')!;
+      keyIn(idle(), "25");
+      page.$set({ tab: "providers" });
+      await waitForSaveCall();
+      expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].memory?.curator_idle_minutes).toBe(25);
+
+      vi.mocked(settingsApi.saveSettings).mockClear();
+      page.$set({ tab: "tools" });
+      await flushUi();
+      keyIn(idle(), "40");
+      page.$set({ active: false });
+      await waitForSaveCall();
+      expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].memory?.curator_idle_minutes).toBe(40);
+    } finally {
+      page.$destroy();
+    }
+  });
+
+  it("has the browser ask before a tab is closed on a number typed and not yet left, and saves it if the person stays", async () => {
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
+    await flushUi();
+    const idle = document.querySelector<HTMLInputElement>('input[aria-label="Curate memory after idle minutes"]')!;
+    const leaving = () => {
+      const event = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(leaving()).toBe(false);
+
+    keyIn(idle, "25");
+    expect(leaving()).toBe(true);
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].memory?.curator_idle_minutes).toBe(25);
+    await vi.waitFor(() => expect(saveState()).toBe("All changes saved"));
+    expect(leaving()).toBe(false);
+  });
+
+  it("counts nothing as unsaved once a number typed is put back and the field left", async () => {
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
+    await flushUi();
+    const idle = document.querySelector<HTMLInputElement>('input[aria-label="Curate memory after idle minutes"]')!;
+    const before = idle.value;
+    keyIn(idle, "25");
+    keyIn(idle, before);
+    // The browser raises no change for a field left as it was found.
+    idle.dispatchEvent(new Event("focusout", { bubbles: true }));
+    await flushUi();
+    expect(saveState()).toBe("All changes saved");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("saves a preset's number once the person leaves its field, and nothing while it is half typed", async () => {
+    const settings = emptySettings();
+    settings.generation_presets = { warm: { max_tokens: 256, temperature: 0.5, stop_sequences: [] } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation", topicId: null } });
+    await flushUi();
+    const [maxTokens, temperature] = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="number"]'));
+    keyIn(maxTokens, "4");
+    keyIn(temperature, "1");
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+
+    keyIn(maxTokens, "4096");
+    maxTokens.dispatchEvent(new Event("change", { bubbles: true }));
+    keyIn(temperature, "1.2");
+    temperature.dispatchEvent(new Event("change", { bubbles: true }));
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].generation_presets.warm)
+      .toEqual({ max_tokens: 4096, temperature: 1.2, stop_sequences: [] });
+  });
+
   it.each(["0", "1.5", "", "20000"])("refuses invalid memory curation idle minutes %s without saving", async (value) => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
     await flushUi();
     const idle = document.querySelector<HTMLInputElement>('input[aria-label="Curate memory after idle minutes"]')!;
-    idle.value = value;
-    idle.dispatchEvent(new Event("input", { bubbles: true }));
+    type(idle, value);
     await new Promise((resolve) => setTimeout(resolve, 850));
     await flushUi();
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
@@ -2940,11 +3083,9 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
     await flushUi();
     const idle = document.querySelector<HTMLInputElement>('input[aria-label="Curate memory after idle minutes"]')!;
-    idle.value = "20000";
-    idle.dispatchEvent(new Event("input", { bubbles: true }));
+    type(idle, "20000");
     const delay = document.querySelector<HTMLInputElement>('input[aria-label="Archive sessions after days"]')!;
-    delay.value = "5000";
-    delay.dispatchEvent(new Event("input", { bubbles: true }));
+    type(delay, "5000");
     const judge = document.querySelector<HTMLInputElement>('input[aria-label="Judge model"]')!;
     judge.value = "haiku";
     judge.dispatchEvent(new Event("input", { bubbles: true }));
@@ -2983,8 +3124,7 @@ describe("SettingsPage", () => {
     await flushUi();
     const [maxTokens, temperature] = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="number"]'));
     for (const value of ["-5", "2.5"]) {
-      maxTokens.value = value;
-      maxTokens.dispatchEvent(new Event("input", { bubbles: true }));
+      type(maxTokens, value);
       await new Promise((resolve) => setTimeout(resolve, 850));
       await flushUi();
       expect(settingsApi.saveSettings).not.toHaveBeenCalled();
@@ -2993,8 +3133,7 @@ describe("SettingsPage", () => {
       expect(saveState()).toBe("Changes not saved yet");
     }
 
-    temperature.value = "0.7";
-    temperature.dispatchEvent(new Event("input", { bubbles: true }));
+    type(temperature, "0.7");
     await new Promise((resolve) => setTimeout(resolve, 850));
     await flushUi();
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
@@ -3015,8 +3154,7 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "generation", topicId: null } });
     await flushUi();
     const [maxTokens, temperature] = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="number"]'));
-    temperature.value = "";
-    temperature.dispatchEvent(new Event("input", { bubbles: true }));
+    type(temperature, "");
     await new Promise((resolve) => setTimeout(resolve, 850));
     await flushUi();
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
@@ -3024,8 +3162,7 @@ describe("SettingsPage", () => {
       .toContain("Preset warm holds no parameter, so it stays as last saved: give it one, or delete it.");
     expect(saveState()).toBe("Changes not saved yet");
 
-    maxTokens.value = "512";
-    maxTokens.dispatchEvent(new Event("input", { bubbles: true }));
+    type(maxTokens, "512");
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.generation_presets.warm).toEqual({ max_tokens: 512, temperature: null, stop_sequences: [] });
@@ -3040,8 +3177,7 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
     await flushUi();
     const temperature = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="number"]'))[1];
-    temperature.value = "";
-    temperature.dispatchEvent(new Event("input", { bubbles: true }));
+    type(temperature, "");
     await flushUi();
     buttonNamed("Duplicate").click();
     await flushUi();
@@ -3059,8 +3195,7 @@ describe("SettingsPage", () => {
     expect(saveState()).toBe("Changes not saved yet");
 
     const maxTokens = document.querySelector<HTMLInputElement>('input[type="number"]')!;
-    maxTokens.value = "0";
-    maxTokens.dispatchEvent(new Event("input", { bubbles: true }));
+    type(maxTokens, "0");
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.generation_presets["warm-copy"]).toEqual({ max_tokens: 0, temperature: null, stop_sequences: [] });
@@ -3153,8 +3288,7 @@ describe("SettingsPage", () => {
     const budget = named("Context token budget");
     const approval = named("Approval timeout");
     for (const [input, value] of [[approval, approvalTimeout], [assembly, " "], [timeout, ""], [budget, "0"]] as const) {
-      input.value = value;
-      input.dispatchEvent(new Event("input", { bubbles: true }));
+      type(input, value);
     }
     await new Promise((resolve) => setTimeout(resolve, 850));
     await flushUi();
@@ -3185,8 +3319,7 @@ describe("SettingsPage", () => {
     const depth = document.querySelector<HTMLInputElement>('input[aria-label="Maximum delegation depth"]');
     expect(depth, "Automation exposes the delegation limit").not.toBeNull();
     expect(depth!.value).toBe("4");
-    depth!.value = "2";
-    depth!.dispatchEvent(new Event("input", { bubbles: true }));
+    type(depth!, "2");
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.sessions?.max_delegation_depth).toBe(2);
@@ -3227,8 +3360,7 @@ describe("SettingsPage", () => {
     );
     if (!delay) throw new Error("Archive delay input was not rendered");
     expect(delay.value).toBe("7");
-    delay.value = "14";
-    delay.dispatchEvent(new Event("input", { bubbles: true }));
+    type(delay, "14");
     await vi.advanceTimersByTimeAsync(700);
 
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
@@ -3270,9 +3402,9 @@ describe("SettingsPage", () => {
     const delay = document.querySelector<HTMLInputElement>(
       'input[aria-label="Archive sessions after days"]',
     )!;
-    delay.value = String(days);
-    delay.dispatchEvent(new Event("input", { bubbles: true }));
-    // No blur: input alone triggers the real autosave timer.
+    type(delay, String(days));
+    // The number is typed and the field left, which starts the real
+    // autosave timer.
     await vi.advanceTimersByTimeAsync(700);
 
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
@@ -3305,13 +3437,11 @@ describe("SettingsPage", () => {
     const delay = document.querySelector<HTMLInputElement>(
       'input[aria-label="Archive sessions after days"]',
     )!;
-    delay.value = "0";
-    delay.dispatchEvent(new Event("input", { bubbles: true }));
+    type(delay, "0");
     await vi.advanceTimersByTimeAsync(700);
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
 
-    delay.value = "14";
-    delay.dispatchEvent(new Event("input", { bubbles: true }));
+    type(delay, "14");
     await vi.advanceTimersByTimeAsync(700);
 
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
@@ -3320,8 +3450,7 @@ describe("SettingsPage", () => {
     expect(fieldError(delay)).toBeNull();
     expect(document.body.textContent).toContain("Archive delay saved as 14 days.");
 
-    delay.value = "1";
-    delay.dispatchEvent(new Event("input", { bubbles: true }));
+    type(delay, "1");
     await vi.advanceTimersByTimeAsync(700);
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(2);
     expect(vi.mocked(settingsApi.saveSettings).mock.calls[1][0].sessions)
@@ -3342,8 +3471,7 @@ describe("SettingsPage", () => {
     const delay = document.querySelector<HTMLInputElement>(
       'input[aria-label="Archive sessions after days"]',
     )!;
-    delay.value = "0";
-    delay.dispatchEvent(new Event("input", { bubbles: true }));
+    type(delay, "0");
     await vi.advanceTimersByTimeAsync(700);
 
     tab.set("voice");
@@ -3368,8 +3496,7 @@ describe("SettingsPage", () => {
     const correction = document.querySelector<HTMLInputElement>(
       'input[aria-label="Archive sessions after days"]',
     )!;
-    correction.value = "14";
-    correction.dispatchEvent(new Event("input", { bubbles: true }));
+    type(correction, "14");
     await vi.advanceTimersByTimeAsync(700);
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(2);
     const [corrected] = vi.mocked(settingsApi.saveSettings).mock.lastCall!;

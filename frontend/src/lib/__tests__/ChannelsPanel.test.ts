@@ -176,9 +176,11 @@ describe("Channel linking controls", () => {
     const topicLabel = Array.from(linkedChat?.querySelectorAll("dt") ?? []).find((label) => label.textContent === "Topic");
     expect(topicLabel?.nextElementSibling?.textContent).toBe("Witness links");
 
-    fetchSpy.mockImplementationOnce(async () => Response.json({ integration: "telegram", link_code: "chosen-topic-code", expires_at: expiry }));
+    fetchSpy.mockImplementationOnce(async () => Response.json({ integration: "telegram", link_code: "chosen-topic-code", expires_at: expiry, topic_id: topic.id }));
     clickButton("Issue link code");
     await vi.waitFor(() => expect(document.querySelector("code")?.textContent).toBe("/link chosen-topic-code"));
+    const issued = document.querySelector('[aria-label="Unredeemed link codes"] article');
+    expect(issued?.textContent).toContain("link your chat to Witness links.");
     expect(fetchSpy).toHaveBeenLastCalledWith("/api/onboarding/channels/link-codes", expect.objectContaining({
       method: "POST",
       body: JSON.stringify({ integration: "telegram", topic_id: topic.id }),
@@ -205,7 +207,7 @@ describe("Channel linking controls", () => {
       "Telegram", "Development direct messages", "Development threads",
     ]);
     expect(articles[0].querySelector("code")?.textContent).toBe("/link telegram-code");
-    expect(articles[0].textContent).toContain("Telegram bot");
+    expect(articles[0].textContent).toContain("Telegram bot to link your chat to General.");
     expect(articles[1].textContent).toContain("development direct-message integration");
     expect(articles[2].textContent).toContain("development thread integration");
     for (const article of articles.slice(1)) {

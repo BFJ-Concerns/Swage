@@ -1119,6 +1119,9 @@ impl ConversationService {
                 self.made_by.clone(),
             )
             .await?;
+        // An open view of the conversation lists its branches, whoever made
+        // this one.
+        super::announce_session_updated(&self.broadcast, session_id);
 
         // The branch is made, with its lineage in the audit trail: a read
         // that fails now still answers, so a retry never makes a second.
@@ -1179,6 +1182,9 @@ impl ConversationService {
         self.storage
             .update_state(thread.id, ThreadState::Abandoned)
             .await?;
+        // An open view of the conversation shows the branch closed, whoever
+        // closed it.
+        super::announce_session_updated(&self.broadcast, thread.session_id);
         let mut metadata = serde_json::json!({
             "child_thread_id": branch.child_thread_id,
             "parent_thread_id": branch.parent_thread_id,

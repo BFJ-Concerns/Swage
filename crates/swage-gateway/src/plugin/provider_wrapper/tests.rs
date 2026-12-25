@@ -825,6 +825,7 @@ async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() 
     let sealed = choice("sealed-calls", "sealed", 1);
     let request = |wrappers: &[ProviderWrapperChoice]| SaveProviderWrappersRequest {
         wrappers: wrappers.to_vec(),
+        replaces: None,
     };
     let person = RouteCaller::default();
 
@@ -841,7 +842,7 @@ async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() 
     .await
     .unwrap();
     assert!(!saved.restart_required, "what is saved is in force");
-    assert!(!state.restart_required());
+    assert!(!state.restart_required().await.unwrap());
 
     let topic = TopicStore::create(
         storage.as_ref(),
@@ -865,7 +866,7 @@ async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() 
     let saved = save(&state, request(&both), agent.config_change())
         .await
         .unwrap();
-    assert!(saved.restart_required && state.restart_required());
+    assert!(saved.restart_required && state.restart_required().await.unwrap());
     assert_eq!(
         saved
             .saved
@@ -897,6 +898,32 @@ async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() 
             placed("attested-calls", "attested", 1)
         ]
     );
+
+    // A list made from one that another save has replaced does not undo it.
+    let stale = SaveProviderWrappersRequest {
+        wrappers: vec![],
+        replaces: Some(vec![attested.clone()]),
+    };
+    let refusal = save(&state, stale, person.config_change())
+        .await
+        .expect_err("a list made from an older one");
+    assert!(
+        refusal.to_string().contains("has changed since"),
+        "{refusal}"
+    );
+    assert_eq!(
+        ProviderCallPlacement::load(&state.config_root).unwrap(),
+        kept
+    );
+    // An edit to the file is told of as a save is.
+    ProviderCallPlacement {
+        wrappers: vec![placed("attested-calls", "attested", 1)],
+    }
+    .save(&state.config_root)
+    .unwrap();
+    assert!(!state.restart_required().await.unwrap());
+    kept.save(&state.config_root).unwrap();
+    assert!(state.restart_required().await.unwrap());
 
     // The record holds each save under its author, and a start that reads
     // the saved list adds nothing to it.

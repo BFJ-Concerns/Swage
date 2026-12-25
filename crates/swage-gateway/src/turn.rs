@@ -95,6 +95,7 @@ pub(crate) use delegated_model::{
 pub(crate) use delegation::*;
 pub(crate) use detached_delivery::ThreadDeliveries;
 use detached_delivery::{DeliveryPoint, deliver_detached_results};
+pub(crate) use dispatcher::session_runtime_directory;
 pub(crate) use dispatcher::*;
 use dispatcher_settlement::{DispatcherSettlement, SettledDispatcher, settle_turn_dispatcher};
 pub use entry_points::process_turn;

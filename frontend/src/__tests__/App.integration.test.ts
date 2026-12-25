@@ -166,7 +166,7 @@ vi.mock("../lib/api/agent-definitions", () => ({
 
 vi.mock("../lib/api/materials", () => ({
   listTopicMaterials: vi.fn(),
-  listSessionMaterials: vi.fn(),
+  listAttachedMaterials: vi.fn(),
   createMaterial: vi.fn(),
 }));
 
@@ -508,7 +508,7 @@ describe("App", () => {
     delete window.swageDesktop;
     localStorage.clear();
     vi.mocked(materialsApi.listTopicMaterials).mockResolvedValue([]);
-    vi.mocked(materialsApi.listSessionMaterials).mockResolvedValue([]);
+    vi.mocked(materialsApi.listAttachedMaterials).mockResolvedValue([]);
     // Selecting a conversation lists its branches beside its detail; these
     // journeys run on conversations that have none.
     vi.mocked(conversationsApi.listBranches).mockResolvedValue([]);
@@ -522,7 +522,7 @@ describe("App", () => {
     );
     vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({
       secrets: [],
-      managed_backend: { status: "ready", detail: "", key_source: null },
+      problems: [], managed_backend: { status: "ready", detail: "", key_source: null },
     });
     vi.mocked(settingsApi.fetchSettings).mockRejectedValue(
       new Error("settings are not configured in this test"),
@@ -3295,6 +3295,56 @@ describe("App", () => {
     );
     expect(topicsApi.detachTopicWorkspace).not.toHaveBeenCalled();
     expect(topicsApi.attachTopicWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("shows a topic and a folder made by anyone else, in each view already open, once the gateway signals the change", async () => {
+    const listeners: Array<(event: ServerEvent) => void> = [];
+    const signals = vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({
+      onSignal: (listener) => { listeners.push(listener); },
+      onReconnect: () => {},
+      close: () => {},
+    });
+    const settingsChanged = () => { for (const listener of listeners) listener({ type: "settings_changed" }); };
+    const indexTopics = () => Array.from(
+      document.querySelectorAll<HTMLAnchorElement>('nav[aria-label="Settings pages"] a[href^="/settings/topic/"]'),
+      (link) => link.textContent?.trim(),
+    );
+    const filterTopics = () => Array.from(
+      document.querySelector<HTMLSelectElement>('select[aria-label="Show sessions from"]')?.options ?? [],
+      (option) => option.textContent?.trim(),
+    );
+    try {
+      const garden = makeTopic({ name: "Garden" });
+      const atlas = makeTopic({ id: "proj-atlas", name: "Atlas", slug: "atlas" });
+      vi.mocked(topicsApi.listTopics).mockResolvedValue([garden]);
+      setPath("/settings/topic/default/workspaces");
+      component = mount(App, { target: document.body });
+      await vi.waitFor(() => expect(indexTopics()).toEqual(["Garden"]));
+      expect(document.body.textContent).not.toContain("/srv/atlas-files");
+
+      // An agent makes a topic and attaches a folder to the one in view.
+      vi.mocked(topicsApi.listTopics).mockResolvedValue([garden, atlas]);
+      vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValue([
+        makeWorkspaceAttachment({ label: "AtlasFiles", path: "/srv/atlas-files", canonical_path: "/srv/atlas-files" }),
+      ]);
+      settingsChanged();
+      await vi.waitFor(() => expect(indexTopics()).toEqual(["Garden", "Atlas"]));
+      await waitForText("/srv/atlas-files");
+
+      // The Sessions list, opened afterwards with no reload, offers the topic.
+      const sessions = Array.from(document.querySelectorAll<HTMLButtonElement>('nav[aria-label="Places"] button'))
+        .find((place) => place.textContent?.trim() === "Sessions");
+      if (!sessions) throw new Error("The places have no Sessions entry");
+      flushSync(() => sessions.click());
+      await vi.waitFor(() => expect(filterTopics()).toEqual(["All topics", "Garden", "Atlas"]));
+
+      // The agent deletes the topic while the list is open.
+      vi.mocked(topicsApi.listTopics).mockResolvedValue([garden]);
+      settingsChanged();
+      await vi.waitFor(() => expect(filterTopics()).toEqual(["All topics", "Garden"]));
+    } finally {
+      signals.mockRestore();
+    }
   });
 
   it("reaches the voice settings from the settings navigation", async () => {

@@ -651,16 +651,19 @@
 
   // A conversation open in this tab while another tab holds its socket follows
   // the gateway's session signal, so a turn stopped or settled elsewhere — or
-  // by this tab's own Stop — shows here too.
+  // by this tab's own Stop — shows here too. Its branches follow that signal
+  // whichever tab holds the socket.
   onMount(() =>
     watchOpenConversation({
       openConversationId: () => conversationStore.activeConversation?.id ?? null,
+      openingConversationId: () => conversationStore.openingConversationId ?? null,
       holdsSocket: () => {
         const id = conversationStore.activeConversation?.id;
         return connectionStore.status === "connected" && !conversationStore.historyRecoveryIncomplete &&
           (id === undefined || recoveringTurn(id) === undefined);
       },
       refresh: refreshObservedConversation,
+      refreshBranches: () => conversationStore.refreshBranches!(),
     }),
   );
 

@@ -1039,3 +1039,76 @@ fn worker_placement_replaces_other_filesystem_authority() {
     append_remembered_write_locations(&mut allowed_paths, &answers, Some(&metadata));
     assert_eq!(allowed_paths, vec![placement]);
 }
+
+/// A worker's commands write where the attached folder nearest to a file lets
+/// agents write: in a folder attached inside its directory, and not in one
+/// made read-only since the worker was placed.
+#[test]
+fn a_placed_worker_keeps_the_access_of_the_folders_nearest_to_its_files() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let project = root.join("project");
+    let reference = project.join("reference");
+    let output = reference.join("output");
+    let part = reference.join("part");
+    std::fs::create_dir_all(&output).unwrap();
+    std::fs::create_dir_all(&part).unwrap();
+    let roots = PolicyRoots {
+        home: root.join("home"),
+        data_root: root.join("data-root"),
+        environment: Default::default(),
+    };
+    let attached = |path: &Path| TrustedWorkspacePath {
+        path: path.to_path_buf(),
+        is_trusted: true,
+        can_read: true,
+        can_write: path != reference,
+    };
+    for (placement, writes, reads) in [
+        (&project, vec![&project, &output], vec![&reference]),
+        (&reference, vec![&output], vec![&reference]),
+        (&part, vec![], vec![&part]),
+    ] {
+        let agent_config =
+            AgentConfig::new("worker").with_workspace(placement, vec![placement.clone()]);
+        // The folder inside the read-only one is the topic's working folder.
+        let mut policy = TrustedWorkspacePolicy {
+            active_workspace: Some(attached(&output)),
+            attachments: vec![attached(&project), attached(&reference)],
+            read_only_limits: vec![reference.clone()],
+            ..Default::default()
+        };
+        apply_worker_placement_permission(
+            &mut policy,
+            &agent_config,
+            Some(&serde_json::json!({
+                "worker_placement_cwd": placement,
+                "worker_placement_can_write": true,
+            })),
+        );
+        let sandbox = build_sandbox_config(
+            &agent_config,
+            Some(&policy),
+            &roots,
+            &swage_config::ResolvedConfig::default(),
+        )
+        .unwrap();
+        for folder in [&project, &reference, &output, &part] {
+            assert_eq!(
+                sandbox.write_paths.contains(folder),
+                writes.contains(&folder),
+                "{} writes {}",
+                placement.display(),
+                folder.display()
+            );
+        }
+        for folder in reads {
+            assert!(
+                sandbox.read_only_paths.contains(folder),
+                "{} reads {}",
+                placement.display(),
+                folder.display()
+            );
+        }
+    }
+}

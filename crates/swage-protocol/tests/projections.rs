@@ -232,6 +232,8 @@ fn typescript_bindings_are_regenerated() {
     client::material::CreateMaterialRequest::export_all(&cfg).expect("export material request");
     client::material::PromoteMaterialRequest::export_all(&cfg).expect("export material promotion");
     client::material::MaterialListResponse::export_all(&cfg).expect("export materials");
+    client::material::AttachedMaterialsResponse::export_all(&cfg)
+        .expect("export attached materials");
     client::recovery::RecoveryExportListResponse::export_all(&cfg).expect("export recovery list");
     client::topic::SetDefaultAgentRequest::export_all(&cfg).expect("export default agent choice");
     client::topic::DirectoryListing::export_all(&cfg).expect("export directory listing");
