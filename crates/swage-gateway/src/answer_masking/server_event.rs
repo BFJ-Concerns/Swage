@@ -180,6 +180,7 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
                 } => mask_record_text(name, secrets) | mask_record_text(directory, secrets),
                 QuestionSubject::Location { path, .. } => mask_record_text(path, secrets),
                 QuestionSubject::Site { host } => mask_record_text(host, secrets),
+                QuestionSubject::SignIn { site, .. } => mask_record_text(site, secrets),
                 QuestionSubject::Secret { name, site, .. } => {
                     mask_record_text(name, secrets) | mask_record_text(site, secrets)
                 }

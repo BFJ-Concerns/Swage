@@ -231,6 +231,7 @@ pub(crate) async fn forget_remembered_answer(
         QuestionSubject::ToolCall { .. }
         | QuestionSubject::Skill { .. }
         | QuestionSubject::Secret { .. }
+        | QuestionSubject::SignIn { .. }
         | QuestionSubject::Unrestricted => {}
     }
     Ok(axum::http::StatusCode::NO_CONTENT)
@@ -251,6 +252,9 @@ impl SessionAnswers {
     /// every session of `topic_id` and for every session everywhere, and
     /// nothing allowed for one particular session. A store that cannot be
     /// read remembers nothing, so the person is asked again.
+    ///
+    /// A site whose page the person handed the session's agent is among what
+    /// they allowed it.
     ///
     /// An answer that leaves work out is weighed against the session's
     /// lineage, read only where such an answer is among those kept for the
@@ -299,13 +303,24 @@ impl SessionAnswers {
             }
             _ => None,
         };
-        Self::applying(
+        let mut answers = Self::applying(
             stored.into_iter().map(|stored| stored.answer),
             &place,
             lineage
                 .as_deref()
                 .map_or(AskingWork::Unread, AskingWork::Lineage),
-        )
+        );
+        if let Some(session_id) = session_id
+            && let Some(browser) = state.browser_runtime.host().await
+        {
+            answers.allowed.extend(
+                browser
+                    .given_sites(&session_id.to_string())
+                    .into_iter()
+                    .map(|host| QuestionSubject::Site { host }),
+            );
+        }
+        answers
     }
 
     /// The answers among `answers` that apply to a question asked at
@@ -382,6 +397,7 @@ impl SessionAnswers {
                 | QuestionSubject::Site { .. }
                 | QuestionSubject::Secret { .. }
                 | QuestionSubject::Resource { .. }
+                | QuestionSubject::SignIn { .. }
                 | QuestionSubject::Unsandboxed
                 | QuestionSubject::Unrestricted => None,
             })

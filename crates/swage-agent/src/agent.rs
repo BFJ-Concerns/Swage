@@ -1890,6 +1890,14 @@ impl TurnApprovalScope {
         self.unattended || self.allows(asked)
     }
 
+    /// Whether a tool's question about `asked` is put to the person of an
+    /// `attended` turn. A session that asks for no permission is asked for none,
+    /// but a step only the person can take is no permission: they are asked
+    /// to take it whatever the session may do by itself.
+    pub(crate) fn asks_for_a_tool(&self, asked: &QuestionSubject, attended: bool) -> bool {
+        self.asks_the_person() || attended && matches!(asked, QuestionSubject::SignIn { .. })
+    }
+
     /// A request beyond the session's grants in an unattended turn has no
     /// person to ask: the judge decides it.
     fn routes_reach_to_judge(&self) -> bool {
@@ -3764,7 +3772,7 @@ impl Agent {
     ) -> Result<Result<ToolOutput, swage_core::ToolError>, AgentError> {
         let (questions, mut requests) = crate::tool_questions::channel();
         let mut ctx = ctx.clone();
-        ctx.questions = approval_scope.asks_the_person().then_some(questions);
+        ctx.questions = (!approval_scope.unattended).then_some(questions);
         let stopped = {
             let dispatch = async {
                 if reviewed {
@@ -5177,22 +5185,21 @@ impl Agent {
         hook_name: Option<String>,
         prompt: String,
         context: Option<serde_json::Value>,
-        timer: Option<swage_core::QuestionTimer>,
+        clock: impl Into<swage_tool::question::QuestionClock>,
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
     ) -> Result<crate::approval::ApprovalGateOutcome, AgentError> {
         use crate::approval::ApprovalGateOutcome;
         use swage_storage::model::{ApprovalState, NewApprovalRequest};
+        use swage_tool::question::ClockChange;
 
         // A question with no timer waits until it is answered or the turn
         // is stopped. A timer too long to end on a date is no timer.
-        let deadline = timer.as_ref().and_then(|timer| {
-            chrono::Utc::now().checked_add_signed(chrono::Duration::from_std(timer.after).ok()?)
-        });
-        let timer = timer.filter(|_| deadline.is_some());
-        let timeout_at = deadline;
-        let timeout_policy = timer
+        let mut clock = clock.into();
+        let timeout_at = clock.deadline();
+        let timeout_policy = clock
+            .timer
             .as_ref()
             .map(|timer| timer.policy.clone())
             .unwrap_or_default();
@@ -5278,7 +5285,7 @@ impl Agent {
             timeout_policy: timeout_policy.clone(),
         });
 
-        // 5. Race the oneshot receiver against the timeout and cancellation.
+        // 5. Race the oneshot receiver against the clock and cancellation.
         // Three outcomes: human decision arrives, timeout fires, or the turn
         // is cooperatively cancelled (e.g. inter-agent Cancel message).
         enum GateResult {
@@ -5287,22 +5294,27 @@ impl Agent {
             Cancelled,
         }
 
-        let gate_result = tokio::select! {
-            biased;
-            _ = cancel_token.cancelled() => GateResult::Cancelled,
-            result = &mut rx => {
-                match result {
+        let gate_result = loop {
+            tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => break GateResult::Cancelled,
+                result = &mut rx => break match result {
                     Ok(d) => GateResult::Decision(d),
                     // Sender dropped — treat as timeout (request abandoned).
                     Err(_) => GateResult::Timeout,
-                }
+                },
+                change = clock.change() => if change == ClockChange::RanOut {
+                    break GateResult::Timeout;
+                },
             }
-            _ = async {
-                match &timer {
-                    Some(timer) => tokio::time::sleep(timer.after).await,
-                    None => std::future::pending().await,
-                }
-            } => GateResult::Timeout,
+            // An answer is weighed against the stored deadline too.
+            if let Err(error) = self
+                .storage
+                .set_approval_deadline(approval.id, clock.deadline())
+                .await
+            {
+                tracing::warn!(approval_id = %approval.id, %error, "could not move a question's deadline");
+            }
         };
 
         // Expiry competes with the durable decision, not merely delivery on
@@ -6242,6 +6254,120 @@ mod judge_seam_tests {
             .await
             .expect("audit read");
         assert_eq!(reached.len(), 2, "{reached:?}");
+    }
+
+    /// Asks the person about the subject its call names.
+    struct AsksThePerson;
+
+    #[async_trait]
+    impl Tool for AsksThePerson {
+        fn name(&self) -> &str {
+            "asks_the_person"
+        }
+        fn description(&self) -> &str {
+            "asks the person (test double)"
+        }
+        fn parameters(&self) -> Value {
+            json!({ "type": "object", "properties": {} })
+        }
+        async fn execute(&self, asked: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+            ctx.ask(swage_tool::question::ToolQuestion {
+                subject: serde_json::from_value(asked.clone()).expect("a question's subject"),
+                tool_name: self.name().into(),
+                arguments: asked,
+                prompt: "Will you?".into(),
+                context: None,
+                timeout_secs: None,
+                timeout_policy: None,
+                under_way: None,
+            })
+            .await?;
+            Ok(json!({ "answered": true }))
+        }
+    }
+
+    /// A step only the person can take is asked of them in every session
+    /// they attend. One that asks for no permission still asks for none, and
+    /// where nobody attends nobody is asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_only_the_person_can_take_is_asked_of_them_whatever_the_session_may_do() {
+        use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
+        for (preset, ask_before_changes, skip_permissions, asks_permission) in [
+            (PermissionPreset::Workspace, true, false, true),
+            (PermissionPreset::Workspace, false, false, true),
+            (PermissionPreset::Workspace, false, true, false),
+            (PermissionPreset::Unrestricted, false, false, false),
+        ] {
+            let choice = PermissionChoice {
+                preset,
+                ask_before_changes,
+            };
+            for attended in [true, false] {
+                let (mut agent, execution, _storage) = unattended_fixture(None).await;
+                Arc::make_mut(&mut agent.config).approval_prompts_enabled = attended;
+                agent.tool_dispatcher = Some(ToolDispatcher::allow_all(vec![
+                    Arc::new(AsksThePerson) as Arc<dyn Tool>,
+                ]));
+                agent.approval_registrar = Some(Arc::new(|_, sender| {
+                    sender
+                        .send(crate::approval::ApprovalDecision {
+                            decision: crate::approval::ApprovalDecisionValue::Approved,
+                            scope: crate::approval::AnswerScope::Once,
+                            reason: None,
+                        })
+                        .unwrap();
+                    crate::approval::ApprovalChannelRegistration::default()
+                }));
+                for (subject, expected) in [
+                    (
+                        QuestionSubject::SignIn {
+                            site: "example.org".into(),
+                            session_id: execution.session_id,
+                        },
+                        attended,
+                    ),
+                    (
+                        QuestionSubject::Site {
+                            host: "example.org".into(),
+                        },
+                        attended && asks_permission,
+                    ),
+                ] {
+                    let case =
+                        format!("{choice:?}, skipping {skip_permissions}, {attended}: {subject:?}");
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    let mut scope = TurnApprovalScope::for_choice(
+                        Vec::new(),
+                        choice,
+                        skip_permissions,
+                        attended,
+                    );
+                    let result = agent
+                        .dispatch_tool_call(
+                            &ToolCall {
+                                call_id: "ask".into(),
+                                name: "asks_the_person".into(),
+                                arguments: serde_json::to_value(&subject).expect("subject"),
+                            },
+                            &execution,
+                            &[],
+                            &tx,
+                            &tokio_util::sync::CancellationToken::new(),
+                            &mut scope,
+                            None,
+                            &swage_tool::admission::Admission::default(),
+                        )
+                        .await
+                        .expect("dispatch settles");
+                    let mut asked = false;
+                    while let Ok(event) = rx.try_recv() {
+                        asked |= matches!(event, AgentEvent::ApprovalRequired { .. });
+                    }
+                    assert_eq!(asked, expected, "{case}: {}", result.content);
+                    assert_eq!(!result.is_error, expected, "{case}: {}", result.content);
+                }
+            }
+        }
     }
 
     /// A call a hook rewrote into a gated tool, which once approved asks

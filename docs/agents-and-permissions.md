@@ -765,8 +765,9 @@ The one that does the work keeps the folder Swage makes for it, and any limits
 of its own that are narrower still. So does whatever that one hands on in
 turn.
 
-What you gave the conversation that does the work is for your own work in it.
-Where it was given a tool, a folder or a website that the agent handing it
+What you gave the conversation that does the work is for your own work in it,
+a website whose [page you handed
+back](interfaces-and-tooling.md#using-a-website-yourself) included. Where it was given a tool, a folder or a website that the agent handing it
 work was not, it has that thing as the other agent would have had to: with
 nobody asked, by asking you, or not at all where nobody attends. You are asked
 once for a piece of work, and can let your yes stand for the topic or
@@ -1442,6 +1443,7 @@ you also choose how far your answer reaches.
 | Running without the sandbox | The sandbox could not start (see above) |
 | A secret, on a website | The agent asks the browser to type a stored secret, and the browser's typing needs review |
 | A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
+| Using a page yourself | The agent asks you to do something on a website that only you can, such as signing in with a code (see [Using a website yourself](interfaces-and-tooling.md#using-a-website-yourself)). It is asked however the session runs, since nobody else can do it |
 | Switching to no limits | You choose **No limits** from the conversation's **Permissions** menu |
 
 ### How far an answer reaches
@@ -1519,7 +1521,8 @@ turn: it stays open across a restart unless its timer ran out meanwhile.
 
 Each kind of question can have a timer of its own, in a table named for the
 kind — `tool_call` (which also times questions about loading a skill, running
-its scripts, or typing a secret into a website), `location`, `site`,
+its scripts, or typing a secret into a website), `location`, `site` (which
+also times being asked to use a page yourself, and stops while you have it),
 `unsandboxed` or `unrestricted` (the confirmation of a switch to no
 limits). A field the table leaves out is taken from `[hitl]`:
 

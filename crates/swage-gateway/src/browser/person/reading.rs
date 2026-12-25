@@ -1,0 +1,368 @@
+//! A page's content and controls, read for the person who is using it.
+//!
+//! Each document of the page is read by a script in a world of Swage's own,
+//! where the page's scripts cannot see it or stand in for what it calls. A
+//! control's reference names that world, so a later input finds the control
+//! again, and finds nothing once its document has gone.
+
+use chromiumoxide::Page;
+use chromiumoxide::cdp::browser_protocol::dom::{BackendNodeId, ResolveNodeParams};
+use chromiumoxide::cdp::browser_protocol::page::{
+    CreateIsolatedWorldParams, FrameId, FrameTree, GetFrameTreeParams,
+};
+use chromiumoxide::cdp::js_protocol::runtime::{
+    CallFunctionOnParams, EvaluateParams, ExecutionContextId,
+};
+use chromiumoxide::error::CdpError;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use swage_protocol::client::browser_page::BrowserPagePart;
+use tracing::debug;
+
+const READ_PARTS: &str = include_str!("read_parts.js");
+const USE_PART: &str = include_str!("use_part.js");
+const CURSOR_FIELD: &str = include_str!("cursor_field.js");
+const FIELD_KIND: &str = include_str!("field_kind.js");
+const WORLD: &str = "swage";
+
+/// The most parts of a page one view carries. A page with more is told as
+/// having some in its picture alone.
+const MOST_PARTS: usize = 600;
+
+/// What a page says and offers, over all its documents that can be read.
+#[derive(Default)]
+pub(super) struct Reading {
+    pub(super) title: String,
+    pub(super) parts: Vec<BrowserPagePart>,
+    pub(super) parts_missing: bool,
+}
+
+#[derive(Deserialize)]
+struct DocumentReading {
+    title: String,
+    parts: Vec<BrowserPagePart>,
+    /// Whether the document holds something that was left out.
+    missing: bool,
+    /// How many frames it shows.
+    frames: usize,
+    /// Whether the document itself is large enough to see.
+    shown: bool,
+}
+
+/// Read `page`: its own document, then those of the frames in it. A frame
+/// whose site Chromium keeps in a process of its own is not among them.
+pub(super) async fn read(page: &Page) -> Result<Reading, CdpError> {
+    let tree = page
+        .execute(GetFrameTreeParams::default())
+        .await?
+        .result
+        .frame_tree;
+    let main = read_document(page, &tree.frame.id, MOST_PARTS).await?;
+    let mut reading = Reading {
+        title: main.title,
+        parts: main.parts,
+        parts_missing: main.missing,
+    };
+    let mut frames_shown = main.frames;
+    let mut frames_read = 0;
+    for frame in frames_inside(&tree) {
+        let room = MOST_PARTS.saturating_sub(reading.parts.len());
+        // A frame can go while the page is being read.
+        let Ok(inside) = read_document(page, frame, room).await else {
+            continue;
+        };
+        if !inside.shown {
+            continue;
+        }
+        frames_read += 1;
+        frames_shown += inside.frames;
+        reading.parts.extend(inside.parts);
+        reading.parts_missing |= inside.missing;
+    }
+    reading.parts_missing |= frames_shown > frames_read;
+    Ok(reading)
+}
+
+fn frames_inside(tree: &FrameTree) -> Vec<&FrameId> {
+    let mut frames = Vec::new();
+    for child in tree.child_frames.iter().flatten() {
+        frames.push(&child.frame.id);
+        frames.extend(frames_inside(child));
+    }
+    frames
+}
+
+async fn read_document(
+    page: &Page,
+    frame: &FrameId,
+    room: usize,
+) -> Result<DocumentReading, CdpError> {
+    let context = world_in(page, frame).await?;
+    let read = format!("({READ_PARTS})({}, {room}, {FIELD_KIND})", context.inner());
+    let read = run(page, context, read, false).await?;
+    Ok(serde_json::from_value(read)?)
+}
+
+async fn world_in(page: &Page, frame: &FrameId) -> Result<ExecutionContextId, CdpError> {
+    let mut world = CreateIsolatedWorldParams::new(frame.clone());
+    // Chromium answers with the world it already made under this name, for
+    // as long as the document lasts.
+    world.world_name = Some(WORLD.to_owned());
+    Ok(page.execute(world).await?.result.execution_context_id)
+}
+
+/// Whether what is typed in a field is kept from the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FieldKind {
+    /// An ordinary field, which the agent reads as it reads the page.
+    Open,
+    /// One for a password or a code, or whose kind cannot be told.
+    Kept,
+}
+
+impl FieldKind {
+    /// The kind as `field_kind.js` names it.
+    pub(super) fn told(answer: Option<&Value>) -> Self {
+        match answer.and_then(Value::as_str) {
+            Some("open") => Self::Open,
+            _ => Self::Kept,
+        }
+    }
+}
+
+/// The field that has the page's cursor.
+pub(super) struct CursorField {
+    pub(super) kind: FieldKind,
+    /// What it holds, for one that is kept from the agent and tells.
+    pub(super) kept: Option<String>,
+    /// The most characters it takes, for one that is kept and has a limit.
+    pub(super) room: Option<usize>,
+    /// Whether it is in a frame of the page, whether or not that can be read.
+    pub(super) framed: bool,
+}
+
+impl CursorField {
+    /// One in a document a script cannot enter, such as a frame of another
+    /// site.
+    pub(super) const UNTOLD: Self = Self {
+        kind: FieldKind::Kept,
+        kept: None,
+        room: None,
+        framed: true,
+    };
+}
+
+pub(super) async fn cursor_field(page: &Page) -> Result<CursorField, CdpError> {
+    let tree = page
+        .execute(GetFrameTreeParams::default())
+        .await?
+        .result
+        .frame_tree;
+    let documents = std::iter::once((&tree.frame.id, false))
+        .chain(frames_inside(&tree).into_iter().map(|frame| (frame, true)));
+    for (frame, framed) in documents {
+        // A frame can go while the page is being read.
+        let Ok(context) = world_in(page, frame).await else {
+            continue;
+        };
+        let asked = format!("({CURSOR_FIELD})({FIELD_KIND})");
+        let field = run(page, context, asked, false).await?;
+        if !matches!(field["kind"].as_str(), Some("elsewhere" | "frame")) {
+            return Ok(CursorField {
+                kind: FieldKind::told(field.get("kind")),
+                kept: field["value"].as_str().map(str::to_owned),
+                room: room_told(&field),
+                framed,
+            });
+        }
+    }
+    Ok(CursorField::UNTOLD)
+}
+
+fn room_told(field: &Value) -> Option<usize> {
+    field["room"]
+        .as_u64()
+        .and_then(|room| usize::try_from(room).ok())
+}
+
+/// A field of the page's own document, asked its kind.
+pub(super) struct FieldTold {
+    pub(super) kind: FieldKind,
+    /// The most characters it takes, where it sets a limit.
+    pub(super) room: Option<usize>,
+}
+
+/// Ask `field`, of the page's own document, for its kind in Swage's world of
+/// that document: the page's scripts neither see it asked nor can answer, and
+/// the fields that world knows to be kept are kept whatever they say now. One
+/// that does not answer is kept.
+pub(super) async fn field_told(page: &Page, main: &FrameId, field: BackendNodeId) -> FieldTold {
+    let asked = async {
+        let world = world_in(page, main).await?;
+        let object = page
+            .execute(
+                ResolveNodeParams::builder()
+                    .backend_node_id(field)
+                    .execution_context_id(world)
+                    .build(),
+            )
+            .await?
+            .result
+            .object
+            .object_id
+            .ok_or_else(|| CdpError::msg("the field is no longer on the page"))?;
+        let ask = CallFunctionOnParams::builder()
+            .function_declaration(format!(
+                "function () {{ return {{ kind: ({FIELD_KIND})(this), \
+                 room: this.maxLength > 0 ? this.maxLength : null }}; }}"
+            ))
+            .object_id(object)
+            .return_by_value(true)
+            .build()
+            .map_err(CdpError::msg)?;
+        page.execute(ask).await
+    };
+    let told = match asked.await {
+        Ok(answer) => answer.result.result.value.clone().unwrap_or_default(),
+        Err(error) => {
+            debug!(%error, "a filled field did not tell its kind");
+            Value::Null
+        }
+    };
+    FieldTold {
+        kind: FieldKind::told(told.get("kind")),
+        room: room_told(&told),
+    }
+}
+
+async fn run(
+    page: &Page,
+    context: ExecutionContextId,
+    script: String,
+    by_person: bool,
+) -> Result<Value, CdpError> {
+    let script = EvaluateParams::builder()
+        .expression(script)
+        .context_id(context)
+        .return_by_value(true)
+        .user_gesture(by_person)
+        .build()
+        .map_err(CdpError::msg)?;
+    let ran = page.execute(script).await?.result;
+    if let Some(exception) = ran.exception_details {
+        return Err(CdpError::msg(exception.text));
+    }
+    Ok(ran.result.value.unwrap_or_default())
+}
+
+/// What to do with a control.
+pub(super) enum Act<'a> {
+    Press,
+    Fill(&'a str),
+    Choose(u32),
+}
+
+/// What is left to do once the page has taken an [`Act`].
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Next {
+    /// Nothing.
+    Done,
+    /// Type over what is selected in the field.
+    Type,
+    /// Press the key named, which uses the control as from a keyboard.
+    Key(&'static str),
+    /// The control is no longer on the page.
+    Gone,
+}
+
+/// Act on the control `reference` names. An error is one of the control's
+/// document having gone, as after a move to another page.
+pub(super) async fn act(page: &Page, reference: &str, act: Act<'_>) -> Result<Next, CdpError> {
+    let Some(control) = Reference::parse(reference) else {
+        return Ok(Next::Gone);
+    };
+    let (name, value) = match act {
+        Act::Press => ("press", Value::Null),
+        Act::Fill(text) => ("fill", json!(text)),
+        Act::Choose(position) => ("choose", json!(position)),
+    };
+    let script = format!(
+        "({USE_PART})({}, {}, {}, {value})",
+        json!(control.mark),
+        control.number,
+        json!(name),
+    );
+    let answer = run(page, ExecutionContextId::new(control.context), script, true).await?;
+    Ok(match answer.as_str() {
+        Some("done") => Next::Done,
+        Some("type") => Next::Type,
+        Some("Enter") => Next::Key("Enter"),
+        Some(" ") => Next::Key(" "),
+        _ => Next::Gone,
+    })
+}
+
+/// The name `read_parts.js` gives a control: the world it was read in, the
+/// mark of that world, since Chromium numbers worlds afresh in each of its
+/// processes, and the control's number there.
+struct Reference<'a> {
+    context: i64,
+    mark: &'a str,
+    number: u64,
+}
+
+impl<'a> Reference<'a> {
+    fn parse(reference: &'a str) -> Option<Self> {
+        let mut pieces = reference.splitn(3, '-');
+        Some(Self {
+            context: pieces.next()?.parse().ok()?,
+            mark: pieces.next()?,
+            number: pieces.next()?.parse().ok()?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reference_names_the_world_and_the_control() {
+        let reference = Reference::parse("7-00ff-12").unwrap();
+        assert_eq!(
+            (reference.context, reference.mark, reference.number),
+            (7, "00ff", 12)
+        );
+        for broken in ["", "7", "7-00ff", "7-00ff-", "seven-00ff-12", "7-00ff-1-2"] {
+            assert!(Reference::parse(broken).is_none(), "{broken}");
+        }
+    }
+
+    /// The parts as the script names them are the ones the wire carries.
+    #[test]
+    fn a_document_reads_as_the_parts_a_client_is_sent() {
+        let read: DocumentReading = serde_json::from_value(json!({
+            "title": "Sign in",
+            "missing": false,
+            "frames": 0,
+            "shown": true,
+            "parts": [
+                {"kind": "heading", "level": 1, "text": "Sign in"},
+                {"kind": "field", "reference": "1-a-1", "label": "Password", "hint": null,
+                 "value": null, "filled": true, "secret": true, "input_type": "password",
+                 "autocomplete": "current-password", "input_mode": null, "multiline": false,
+                 "required": true, "disabled": false, "invalid": false, "focused": false},
+                {"kind": "check", "reference": "1-a-2", "label": "Keep me signed in",
+                 "checked": false, "single": false, "disabled": false},
+                {"kind": "choice", "reference": "1-a-3", "label": "Country", "disabled": false,
+                 "options": [{"text": "Japan", "chosen": true, "disabled": false}]},
+                {"kind": "button", "reference": "1-a-4", "text": "Next", "disabled": false},
+                {"kind": "link", "reference": "1-a-5", "text": "Forgotten it?"},
+                {"kind": "alert", "text": "That was not right"},
+                {"kind": "text", "text": "Welcome back"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(read.parts.len(), 8);
+    }
+}

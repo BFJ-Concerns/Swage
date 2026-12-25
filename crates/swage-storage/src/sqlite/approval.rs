@@ -465,6 +465,23 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
+    async fn set_approval_deadline(
+        &self,
+        id: Uuid,
+        timeout_at: Option<chrono::DateTime<Utc>>,
+    ) -> Result<(), StorageError> {
+        let timeout_at = timeout_at.map(|at| at.to_rfc3339());
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE approval_requests SET timeout_at = ?1
+                 WHERE id = ?2 AND state = 'pending'",
+                params![timeout_at, id.to_string()],
+            )
+            .map(drop)
+        })
+        .await
+    }
+
     async fn record_turn_questions_stopped(
         &self,
         turn_id: Uuid,
@@ -874,6 +891,35 @@ mod tests {
         // State must still be Approved — the second attempt must not overwrite.
         let fetched = storage.get_approval(req.id).await.unwrap().unwrap();
         assert_eq!(fetched.state, ApprovalState::Approved);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deadline_moves_only_while_its_question_is_pending() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let turn_id = make_turn(&storage).await;
+        let question = storage
+            .create_approval(tool_request(turn_id))
+            .await
+            .unwrap();
+        let deadline = Utc::now() + chrono::Duration::minutes(5);
+        for timeout_at in [None, Some(deadline)] {
+            storage
+                .set_approval_deadline(question.id, timeout_at)
+                .await
+                .unwrap();
+            let moved = storage.get_approval(question.id).await.unwrap().unwrap();
+            assert_eq!(moved.timeout_at, timeout_at);
+        }
+        storage
+            .update_approval_state(question.id, ApprovalState::Approved, None)
+            .await
+            .unwrap();
+        storage
+            .set_approval_deadline(question.id, None)
+            .await
+            .unwrap();
+        let decided = storage.get_approval(question.id).await.unwrap().unwrap();
+        assert_eq!(decided.timeout_at, Some(deadline));
     }
 
     /// A Stop's reason reaches every question its turn left unanswered,

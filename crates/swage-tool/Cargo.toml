@@ -22,6 +22,7 @@ serde_json.workspace = true
 jsonschema.workspace = true
 glob = "0.3"
 base64.workspace = true
+chrono.workspace = true
 libc.workspace = true
 tokio = { workspace = true, features = ["time", "sync"] }
 tracing.workspace = true

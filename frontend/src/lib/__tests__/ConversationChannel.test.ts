@@ -32,6 +32,7 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   listReplyControls: async () => ({ controls: [] }),
   listRememberedAnswers: vi.fn(async () => ({ answers: [] })),
   hostSandbox: async () => ({ sandbox_enabled: true, allow_degraded_execution: false }),
+  openBrowserPage: async ({ session_id }: { session_id: string }) => ({ id: `page-of-${session_id}` }),
 }));
 
 // The delete question reads the schedules to name those that run in the
@@ -482,6 +483,15 @@ describe("ConversationChannel session header controls", () => {
     flushSync(() => buttonWithText("Topic settings")!.click());
     expect(onOpenTopicSettings).toHaveBeenCalledTimes(2);
     expect(actions.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("leads to the session's browser page from its actions", async () => {
+    const onNavigate = vi.fn();
+    const store = makeConversationStore([], null);
+    component = mountChannel(store, undefined, { onNavigate });
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Use its browser yourself")!.click());
+    await vi.waitFor(() => expect(onNavigate).toHaveBeenCalledWith(`/browser/page-of-${store.activeConversation!.id}`));
   });
 
   it("opens the record of the session's model calls from the session actions", () => {

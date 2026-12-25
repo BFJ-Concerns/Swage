@@ -29,7 +29,9 @@ use crate::turn::{RecordedCall, TurnAccess, answered};
 
 mod act_definition;
 mod audit;
+pub(crate) mod hand_over_definition;
 
+pub(crate) use audit::store_browser_audit;
 use audit::{BrowserAudit, finish_audit};
 
 const TEXT_SECRET_KEYS: &[&str] = &["text"];
@@ -38,7 +40,10 @@ pub fn browser_tools(browser: Option<Arc<BrowserTurn>>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(BrowserNavigateTool::new(browser.clone())),
         Arc::new(BrowserSnapshotTool::new(browser.clone())),
-        Arc::new(BrowserActTool { browser }),
+        Arc::new(BrowserActTool {
+            browser: browser.clone(),
+        }),
+        Arc::new(BrowserHandOverTool { browser }),
     ]
 }
 
@@ -189,6 +194,7 @@ async fn reach_site(
                 context: None,
                 timeout_secs: None,
                 timeout_policy: None,
+                under_way: None,
             })))
         }
         Standing::CanTake | Standing::MustAsk => {
@@ -243,6 +249,38 @@ async fn ask_for_site(
         }
     }
     answer.map(drop)
+}
+
+/// Have `host`, whose page the person just handed back, for the rest of the
+/// turn. Their own work in the conversation has it already, by having been
+/// handed the page; work another agent sent there has it because the page was
+/// handed to that work.
+async fn have_site_handed_back(
+    browser: &BrowserTurn,
+    host: &str,
+    tool_name: &str,
+    ctx: &dyn ToolContext,
+) -> Result<(), ToolError> {
+    let Some((access, _)) = turn_access(ctx) else {
+        return Ok(());
+    };
+    let site = |host: &str| Resource::here(ResourceItem::Site { host: host.into() });
+    let standing = access.now().await.standing(&site(host));
+    if matches!(standing, Standing::Has | Standing::CannotHave) {
+        return Ok(());
+    }
+    let mut reported = host.to_owned();
+    mask_record_text(&mut reported, &browser.registered_values());
+    access
+        .record(
+            &site(&reported),
+            standing,
+            &Decision::Allowed(swage_protocol::client::question::AnswerScope::Once),
+            &RecordedCall::new(tool_name, ctx),
+        )
+        .await?;
+    access.keep(site(host)).await;
+    Ok(())
 }
 
 /// Decide a site as a browser action's held request is decided, asking in
@@ -562,6 +600,108 @@ impl Tool for BrowserActTool {
     }
 }
 
+/// Asks the person to use the page themselves, waits until they hand it back,
+/// and returns what it then shows.
+struct BrowserHandOverTool {
+    browser: Option<Arc<BrowserTurn>>,
+}
+
+#[async_trait]
+impl Tool for BrowserHandOverTool {
+    /// The agent reads the page. What is done on it is done by the person.
+    fn effect(&self, _params: &Value) -> CallEffect {
+        CallEffect::Observe
+    }
+
+    fn name(&self) -> &str {
+        hand_over_definition::NAME
+    }
+
+    fn description(&self) -> &str {
+        hand_over_definition::DESCRIPTION
+    }
+
+    fn parameters(&self) -> Value {
+        hand_over_definition::parameters()
+    }
+
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+        let refused = |message: &str| {
+            ToolError::ExecutionFailed {
+                name: self.name().into(),
+                message: message.into(),
+            }
+            .before_execution()
+        };
+        let reason = string_param(&params, "reason", self.name())?.trim();
+        if reason.is_empty() {
+            return Err(ToolError::InvalidParameters {
+                name: self.name().into(),
+                message: "reason must be a non-empty string".into(),
+            });
+        }
+        let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
+        let attended = ctx
+            .as_any()
+            .downcast_ref::<GatewayToolContext>()
+            .and_then(GatewayToolContext::call_policy)
+            .is_some_and(|policy| policy.attendance == TurnAttendance::Attended);
+        let (person, session_id) = ctx
+            .questions()
+            .filter(|_| attended)
+            .zip(uuid::Uuid::parse_str(ctx.session_id()).ok())
+            .ok_or_else(|| refused(hand_over_definition::NOBODY_THERE))?;
+        // Kept while the question waits, so that the page is still there to
+        // be shown however long the person takes to come to it.
+        let page = browser.page_for_person(self.name()).await?;
+        // Whatever the session may do unasked, this is asked: nobody but the
+        // person can do it.
+        let question = ToolQuestion {
+            subject: QuestionSubject::SignIn {
+                site: page.site.clone(),
+                session_id,
+            },
+            tool_name: self.name().into(),
+            arguments: json!({ "reason": reason }),
+            prompt: format!(
+                "The agent asks you to do something yourself in its browser, on {}: {reason}\n\n{}",
+                page.site,
+                hand_over_definition::BEFORE_HANDING_BACK
+            ),
+            context: None,
+            timeout_secs: None,
+            timeout_policy: None,
+            under_way: Some(page.with_person.clone()),
+        };
+        person.ask(question).await.map_err(|error| {
+            refused(match error {
+                QuestionError::Rejected => hand_over_definition::NOT_DONE,
+                QuestionError::Expired => hand_over_definition::UNANSWERED,
+                QuestionError::Unavailable | QuestionError::UnsupportedSubject => {
+                    hand_over_definition::NOBODY_THERE
+                }
+            })
+        })?;
+        drop(page);
+        if let Some(host) = browser.site_handed_back().await {
+            have_site_handed_back(&browser, &host, self.name(), ctx).await?;
+        }
+        let mut record = BrowserAudit::new(self.name(), None, ctx);
+        let observation = with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
+            browser
+                .snapshot_with_sites(sites, &mut record.receipt)
+                .await
+        })
+        .await
+        .map_err(|error| record.fail(error))?;
+        finish_read_call(record, ctx, &browser, observation).await
+    }
+}
+
 async fn finish_read_call(
     mut record: BrowserAudit,
     ctx: &dyn ToolContext,
@@ -782,7 +922,12 @@ mod tests {
         names.sort_unstable();
         assert_eq!(
             names,
-            ["browser_act", "browser_navigate", "browser_snapshot"]
+            [
+                "browser_act",
+                "browser_hand_over",
+                "browser_navigate",
+                "browser_snapshot"
+            ]
         );
 
         let tool = super::BrowserActTool { browser: None };
@@ -1086,6 +1231,45 @@ mod tests {
         QuestionSubject::Site { host: host.into() }
     }
 
+    /// Nobody is asked to use a page where there is none, or where nobody is
+    /// there to use it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_person_is_asked_to_use_a_page_only_where_there_is_one_and_they_are_there() {
+        let fixture = fixture().await;
+        let tool = BrowserHandOverTool {
+            browser: fixture.tool.browser.clone(),
+        };
+        for (attendance, refusal) in [
+            (TurnAttendance::Attended, hand_over_definition::NO_PAGE),
+            (
+                TurnAttendance::Unattended,
+                hand_over_definition::NOBODY_THERE,
+            ),
+        ] {
+            let person = Arc::new(Person {
+                answer: Ok(AnswerScope::Once),
+                asked: Mutex::new(Vec::new()),
+            });
+            let ctx = fixture.call_context(
+                Arc::clone(&person) as Arc<dyn AskQuestion>,
+                PermissionPreset::Unrestricted,
+                attendance,
+            );
+            let error = tool
+                .execute(json!({"reason": "Sign in"}), &ctx)
+                .await
+                .unwrap_err();
+            let ToolError::BeforeExecution { source } = error else {
+                panic!("{attendance:?}: {error}");
+            };
+            assert!(
+                matches!(*source, ToolError::ExecutionFailed { ref message, .. } if message == refusal),
+                "{attendance:?}: {source}"
+            );
+            assert!(person.asked.lock().unwrap().is_empty(), "{attendance:?}");
+        }
+    }
+
     /// Lets a question's timer run out after `after`, as a turn's does.
     struct NobodyAnswers {
         after: std::time::Duration,
@@ -1183,6 +1367,77 @@ mod tests {
             result.is_ok() && asked.is_empty(),
             "a kept answer opens the site"
         );
+    }
+
+    /// Handing the agent a page allows the conversation the site it is on, for
+    /// the person's own work there, whatever the preset. Work another agent
+    /// sent there is asked about it, unless the page was handed to that work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_site_handed_back_opens_unasked_for_the_work_it_was_handed_to() {
+        let fixture = fixture().await;
+        let browser = fixture.tool.browser.as_deref().unwrap();
+        let strict = PermissionPreset::Workspace;
+        let page = fixture.session_id.to_string();
+        let pages = fixture.state.browser_runtime.host().await.unwrap();
+        // The second is on the person's own network.
+        let handed_back = ["example.org", "192.168.1.1"];
+        pages.give_site("elsewhere", handed_back[0].into());
+        let ask = |host: &'static str, limits: crate::turn::Limits| {
+            let person = Arc::new(Person {
+                answer: Err(()),
+                asked: Mutex::new(Vec::new()),
+            });
+            let mut ctx = fixture.call_context(
+                Arc::clone(&person) as Arc<dyn AskQuestion>,
+                strict,
+                TurnAttendance::Attended,
+            );
+            ctx.access = Some(Arc::new(
+                TurnAccess::for_tests(&fixture.state, fixture.session_id, strict).under(limits),
+            ));
+            (ctx, person, format!("https://{host}/a"), host)
+        };
+        let opens = async |(ctx, person, url, host): &(
+            GatewayToolContext,
+            Arc<Person>,
+            String,
+            &'static str,
+        )| {
+            let result = decide_site(browser, "browser_navigate", url, ctx).await;
+            let asked = std::mem::take(&mut *person.asked.lock().unwrap());
+            assert_eq!(
+                asked,
+                if result.is_ok() {
+                    vec![]
+                } else {
+                    vec![site(host)]
+                }
+            );
+            result.is_ok()
+        };
+        let sender = || {
+            crate::turn::Limits::of(swage_tool::run_access::RunAccess {
+                preset: PermissionPreset::Workspace,
+                ..Default::default()
+            })
+        };
+        for host in handed_back {
+            let own = ask(host, crate::turn::Limits::NONE);
+            assert!(!opens(&own).await, "only another conversation has {host}");
+            pages.give_site(&page, host.into());
+            assert!(opens(&own).await, "{host} is the conversation's");
+
+            let sent = ask(host, sender());
+            assert!(!opens(&sent).await, "{host} is not the sender's");
+            have_site_handed_back(browser, host, "browser_hand_over", &sent.0)
+                .await
+                .unwrap();
+            assert!(opens(&sent).await, "{host} was handed to this work");
+            assert!(!opens(&ask(host, sender())).await, "and to no other");
+
+            pages.forget_site(host, Some(&page));
+            assert!(!opens(&own).await, "{host} was forgotten");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

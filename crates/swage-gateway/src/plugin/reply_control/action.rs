@@ -21,7 +21,7 @@ use swage_tool::{
     admission::Admission,
     call_stop::CallStop,
     output::ToolOutput,
-    question::{AskQuestion, QuestionError, ToolQuestion},
+    question::{AskQuestion, ClockChange, QuestionClock, QuestionError, ToolQuestion},
 };
 use uuid::Uuid;
 
@@ -573,7 +573,7 @@ pub(crate) struct ActionQuestion<'a> {
     pub each_time: bool,
     /// How long the question waits, and what its running out means; `None`
     /// where it waits until answered.
-    pub timer: Option<swage_core::QuestionTimer>,
+    pub clock: QuestionClock,
 }
 
 /// What the person answered a reply action's question.
@@ -755,7 +755,7 @@ impl ReplyAction {
                         prompt,
                         context: None,
                         each_time,
-                        timer,
+                        clock: timer.into(),
                     },
                 )
                 .await
@@ -838,6 +838,7 @@ impl ReplyAction {
             offered.retain(AnswerScope::is_once);
         }
         let timeout_policy = question
+            .clock
             .timer
             .as_ref()
             .map(|timer| timer.policy.clone())
@@ -862,7 +863,7 @@ impl ReplyAction {
                 tool_arguments: question.tool_arguments,
                 prompt: format!("{} — {}", self.label, question.prompt),
                 context,
-                timer: question.timer,
+                clock: question.clock,
                 open: None,
             })
             .await?;
@@ -903,6 +904,7 @@ impl AskQuestion for ReplyActionQuestions {
                 | QuestionSubject::Skill { .. }
                 | QuestionSubject::Location { .. }
                 | QuestionSubject::Site { .. }
+                | QuestionSubject::SignIn { .. }
                 | QuestionSubject::Secret { .. }
                 | QuestionSubject::Resource { .. }
         ) {
@@ -925,7 +927,7 @@ impl AskQuestion for ReplyActionQuestions {
                     prompt: question.prompt,
                     context: question.context,
                     each_time: false,
-                    timer,
+                    clock: QuestionClock::new(timer, question.under_way),
                 },
             )
             .await
@@ -957,7 +959,7 @@ struct QuestionWait {
     tool_arguments: Option<Value>,
     prompt: String,
     context: Value,
-    timer: Option<swage_core::QuestionTimer>,
+    clock: QuestionClock,
     /// The stored question and its timeout policy while it waits; taken
     /// once its answer or timer has settled it.
     open: Option<(Uuid, String)>,
@@ -974,10 +976,9 @@ impl InvocationEffect for QuestionWait {
         };
         let state = self.state.clone();
         let session_id = self.session_id;
-        let timeout_at = self.timer.as_ref().and_then(|timer| {
-            chrono::Utc::now().checked_add_signed(chrono::Duration::from_std(timer.after).ok()?)
-        });
+        let timeout_at = self.clock.deadline();
         let timeout_policy = self
+            .clock
             .timer
             .as_ref()
             .map(|timer| timer.policy.clone())
@@ -1031,15 +1032,22 @@ impl InvocationEffect for QuestionWait {
             .await;
         crate::service::announce_session_updated(&state.broadcast, session_id);
 
-        let after = self.timer.as_ref().map(|timer| timer.after);
-        let decision = tokio::select! {
-            decision = decision_rx => decision.ok(),
-            () = async {
-                match after {
-                    Some(after) => tokio::time::sleep(after).await,
-                    None => std::future::pending().await,
-                }
-            } => None,
+        let mut decision_rx = decision_rx;
+        let decision = loop {
+            tokio::select! {
+                decision = &mut decision_rx => break decision.ok(),
+                change = self.clock.change() => if change == ClockChange::RanOut {
+                    break None;
+                },
+            }
+            // An answer is weighed against the stored deadline too.
+            if let Err(error) = state
+                .storage
+                .set_approval_deadline(approval.id, self.clock.deadline())
+                .await
+            {
+                tracing::warn!(approval_id = %approval.id, %error, "could not move a question's deadline");
+            }
         };
         let waited = match decision {
             // The decision route settled the row and kept any remembered

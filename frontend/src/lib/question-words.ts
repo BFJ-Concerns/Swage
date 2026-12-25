@@ -45,6 +45,8 @@ function resourceWords({ machine, item }: Resource): string {
 
 /** The card's button for allowing `subject` with `scope`. */
 export function allowLabel(subject: QuestionSubject, scope: AnswerScope): string {
+  // Asked for something only the person can do, they go and do it.
+  if (subject.kind === "sign_in") return "Open the page";
   if (scope === "once") return subject.kind === "unrestricted" ? "Switch" : "Allow once";
   const reach = REACH[scope];
   switch (subject.kind) {
@@ -67,6 +69,12 @@ export function allowLabel(subject: QuestionSubject, scope: AnswerScope): string
   }
 }
 
+/** The button for not allowing `subject`, at rest and while the answer is on its way. */
+export function refuseLabel(subject: QuestionSubject, sending: boolean): string {
+  if (subject.kind === "sign_in") return sending ? "Telling the agent…" : "Not now";
+  return sending ? "Denying…" : "Deny";
+}
+
 /** What a remembered answer allows, in a line of the list. */
 export function allowedWords(subject: QuestionSubject): string {
   switch (subject.kind) {
@@ -86,6 +94,8 @@ export function allowedWords(subject: QuestionSubject): string {
     }
     case "unsandboxed":
       return "Run commands without the sandbox";
+    case "sign_in":
+      return `Use ${subject.site} yourself when an agent asks`;
     case "unrestricted":
       return "Switch a session to no limits without confirming";
   }

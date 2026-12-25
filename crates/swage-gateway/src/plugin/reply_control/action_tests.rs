@@ -1426,7 +1426,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
                                 prompt: "Run tool: file_write".into(),
                                 context: Some(json!({ "destination": "notes" })),
                                 each_time: false,
-                                timer: None,
+                                clock: None.into(),
                             },
                         )
                         .await;

@@ -60,6 +60,19 @@ const THE_PERSONS_ALONE: &[(&str, &str)] = &[
         "A new install asks the person how its agents run, and an agent's \
          answer would leave them unasked.",
     ),
+    (
+        "open_browser_page",
+        "The person takes the browser to do what is theirs alone, such as signing in. \
+         An agent has its own browser tools.",
+    ),
+    (
+        "use_browser_page",
+        "What the person does on a page they have taken, whose agent sees nothing of it.",
+    ),
+    (
+        "close_browser_page",
+        "Only the person using a page can say that they are done with it.",
+    ),
 ];
 
 /// Changing routes no resource here calls. A person can make each of these

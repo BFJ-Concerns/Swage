@@ -733,15 +733,20 @@ async fn run_admitted(
         )
     };
     let browser_idle_handle = {
-        let browser_runtime = Arc::clone(&state.browser_runtime);
+        let state = state.clone();
         crate::background_loop::spawn_periodic_loop(
             std::time::Duration::from_secs(30),
             background_shutdown.clone(),
             "browser idle sweep failed",
             move || {
-                let browser_runtime = Arc::clone(&browser_runtime);
+                let state = state.clone();
                 async move {
-                    browser_runtime.sweep_idle().await;
+                    crate::handlers::browser_pages::close_unseen_pages(
+                        &state,
+                        std::time::Instant::now(),
+                    )
+                    .await;
+                    state.browser_runtime.sweep_idle().await;
                     Ok(())
                 }
             },
@@ -1210,10 +1215,35 @@ fn log_level_to_directive(level: &LogLevel) -> &'static str {
 ///
 /// Accepts an explicit override rather than reading the env directly so that
 /// unit tests can exercise the logic without mutating process environment.
+///
+/// Whatever is asked for, the browser's connection never logs what passes
+/// over it: the libraries that carry it do so below `info`, a password typed
+/// on a page among it.
 fn build_log_filter(config_level: &LogLevel, override_directive: Option<&str>) -> EnvFilter {
-    override_directive
+    const CARRIES_WHAT_IS_TYPED: [&str; 3] = ["chromiumoxide", "tungstenite", "tokio_tungstenite"];
+    // A directive for part of one of them would outweigh the one added below.
+    let override_directive = override_directive.map(|directives| {
+        directives
+            .split(',')
+            .filter(|directive| {
+                !CARRIES_WHAT_IS_TYPED
+                    .iter()
+                    .any(|target| directive.trim_start().starts_with(target))
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    let filter = override_directive
+        .filter(|directives| !directives.is_empty())
         .and_then(|d| EnvFilter::try_new(d).ok())
-        .unwrap_or_else(|| EnvFilter::new(log_level_to_directive(config_level)))
+        .unwrap_or_else(|| EnvFilter::new(log_level_to_directive(config_level)));
+    CARRIES_WHAT_IS_TYPED.iter().fold(filter, |filter, target| {
+        filter.add_directive(
+            format!("{target}=info")
+                .parse()
+                .expect("a log directive naming a crate"),
+        )
+    })
 }
 
 fn select_log_override<'a>(
@@ -3513,6 +3543,33 @@ mod tests {
             filter.to_string().contains("warn"),
             "expected 'warn' in filter, got: {filter}",
         );
+    }
+
+    // What a person types on a page passes through these libraries, which
+    // write it out at the levels held back here.
+    #[test]
+    fn no_log_level_writes_what_passes_to_the_browser() {
+        for filter in [
+            build_log_filter(&LogLevel::Trace, None),
+            build_log_filter(&LogLevel::Info, Some("trace")),
+            build_log_filter(
+                &LogLevel::Info,
+                Some("info,chromiumoxide::handler=trace,tungstenite=debug"),
+            ),
+        ] {
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::io::sink)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(
+                    !tracing::enabled!(target: "chromiumoxide::handler", tracing::Level::DEBUG)
+                );
+                assert!(!tracing::enabled!(target: "chromiumoxide::conn", tracing::Level::TRACE));
+                assert!(!tracing::enabled!(target: "tungstenite::protocol", tracing::Level::DEBUG));
+                assert!(tracing::enabled!(target: "chromiumoxide::handler", tracing::Level::WARN));
+            });
+        }
     }
 
     // An unparseable override should fall back to the config level.

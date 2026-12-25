@@ -801,6 +801,24 @@ fn api_routes() -> Router<AppState> {
             "/api/voice/speech",
             post(handlers::voice::synthesise_speech),
         )
+        // Pages of the browser the person uses themselves.
+        .route(
+            "/api/browser-pages",
+            get(handlers::browser_pages::list_browser_pages)
+                .post(handlers::browser_pages::open_browser_page),
+        )
+        .route(
+            "/api/browser-pages/{id}/view",
+            get(handlers::browser_pages::view_browser_page),
+        )
+        .route(
+            "/api/browser-pages/{id}/input",
+            post(handlers::browser_pages::use_browser_page),
+        )
+        .route(
+            "/api/browser-pages/{id}/close",
+            post(handlers::browser_pages::close_browser_page),
+        )
         // Approval decisions via REST (same path for the web UI, CLI and external scripts).
         .route("/api/approvals", get(handlers::approvals::list_approvals))
         .route(

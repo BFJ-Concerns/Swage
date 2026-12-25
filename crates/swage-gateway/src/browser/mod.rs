@@ -7,6 +7,7 @@
 mod devtools_pipe;
 pub(crate) mod lifecycle;
 mod own_address;
+pub(crate) mod person;
 mod render;
 mod session_pages;
 
@@ -270,6 +271,9 @@ struct SiteGate {
     /// still waits on that navigation and holds the page's next one behind
     /// it until the next call releases it.
     unfinished_navigation: bool,
+    /// The person has the page: they open what they choose, and only the
+    /// gateway's own address stays shut to it.
+    with_person: bool,
     /// The document a running action acts on. While one runs, child-frame
     /// document requests meet the same site checks as top-level ones, so a
     /// form posting into a frame cannot reach a site the session has not
@@ -277,7 +281,9 @@ struct SiteGate {
     acting: Option<LoaderId>,
     held: usize,
     released: u64,
-    // Keep values for the page's lifetime, including after rotation.
+    /// What was typed on the page that no agent may see: registered secrets,
+    /// and passwords and codes the person typed. Kept for the page's
+    /// lifetime, including after rotation.
     typed_secrets: Vec<String>,
     /// Woken when a refusal is recorded in `stopped`. A request failed as
     /// aborted keeps the page's document, so a navigation command waiting
@@ -687,6 +693,12 @@ pub struct BrowserHost {
     registered_secrets: RegisteredSecretValues,
     /// The gateway's port, which every page is refused on this machine.
     own_port: OwnPort,
+    /// The pages the person is using themselves.
+    with_person: Mutex<person::PersonPages>,
+    /// The hosts whose pages the person handed to each session's agent, which
+    /// are among what they allowed that session
+    /// ([`crate::question::SessionAnswers::load`]).
+    given_sites: std::sync::Mutex<HashMap<String, HashSet<String>>>,
 }
 
 /// Process selection and page reservation change together under this lock.
@@ -754,6 +766,15 @@ struct PageSession {
     refs: RefTable,
     masked_backend_nodes: HashSet<BackendNodeId>,
     masked_selectors: HashSet<String>,
+    /// Fields that hold a password or a code the person typed. No picture is
+    /// taken of the page while one is on it.
+    kept_fields: HashSet<BackendNodeId>,
+    /// What the person hid on the document they handed back, while the page
+    /// is on it.
+    hidden: Option<person::HiddenOnDocument>,
+    /// No picture is taken for as long as the page is open: something the
+    /// person hid could be in one unnoticed.
+    no_pictures: bool,
     snapshot_seq: u64,
 }
 
@@ -781,6 +802,8 @@ impl BrowserHost {
             sites: Arc::new(std::sync::Mutex::new(HashMap::new())),
             registered_secrets,
             own_port,
+            with_person: Mutex::default(),
+            given_sites: std::sync::Mutex::default(),
         })
     }
 
@@ -933,8 +956,40 @@ impl BrowserHost {
         }
     }
 
+    /// The person handed `session_id`'s agent a page on `host`, which allows
+    /// that session the host, whatever its preset would decide, until the
+    /// person forgets their answer about it.
+    pub(crate) fn give_site(&self, session_id: &str, host: String) {
+        self.given_sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(session_id.to_owned())
+            .or_default()
+            .insert(host);
+    }
+
+    /// The hosts whose pages the person handed to `session_id`'s agent.
+    pub(crate) fn given_sites(&self, session_id: &str) -> Vec<String> {
+        self.given_sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .map(|hosts| hosts.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Reconsider a forgotten host in the affected sessions on their next hop.
     pub(crate) fn forget_site(&self, host: &str, session_id: Option<&str>) {
+        for (session, given) in self
+            .given_sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+        {
+            if session_id.is_none_or(|id| session == id) {
+                given.remove(host);
+            }
+        }
         let mut authorities = self.sites.lock().unwrap_or_else(|e| e.into_inner());
         for (session, authority) in authorities.iter_mut() {
             if session_id.is_none_or(|id| session == id)
@@ -1180,6 +1235,7 @@ impl BrowserTurn {
                 if !same_document {
                     page.masked_backend_nodes.clear();
                     page.masked_selectors.clear();
+                    page.kept_fields.clear();
                 }
                 let (observation, _) = self.observe_locked(page, BrowserActionKind::Read).await
                     .map_err(|error| mask_browser_error(error, &self.page_secrets(page)))?;
@@ -1820,6 +1876,12 @@ impl BrowserTurn {
         if nodes.len() <= 1 {
             nodes = query_accessibility_tree(&page.page).await?;
         }
+        person::keep_fields_drawn_again(page, &nodes)
+            .await
+            .map_err(browser_error(
+                "browser_snapshot",
+                "failed to read the page's fields",
+            ))?;
         let actual_url = current_url(&page.page).await?;
         let mut url = actual_url.clone();
         let mut title = current_title(&page.page).await?;
@@ -2362,6 +2424,20 @@ fn snapshot_may_hold(
         })
 }
 
+fn snapshot_holds_field(
+    snapshot: &chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotReturns,
+    fields: &HashSet<BackendNodeId>,
+) -> bool {
+    snapshot.documents.iter().any(|document| {
+        document
+            .nodes
+            .backend_node_id
+            .iter()
+            .flatten()
+            .any(|node| fields.contains(node))
+    })
+}
+
 const NO_PAGE: &str = "navigate first with browser_navigate before acting on the page";
 
 /// What the browser enters when typing: text the call gave, or a registered
@@ -2542,15 +2618,16 @@ impl Hop {
             return Some(stopped);
         }
         let host = parsed.host_str()?.to_ascii_lowercase();
-        if self
-            .gate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .configured
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&host))
         {
-            return None;
+            let gate = self.gate.lock().unwrap_or_else(|error| error.into_inner());
+            if gate.with_person
+                || gate
+                    .configured
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(&host))
+            {
+                return None;
+            }
         }
         let stopped = |refusal| {
             Some(StoppedNavigation {
@@ -2672,6 +2749,9 @@ impl PageSession {
             refs: HashMap::new(),
             masked_backend_nodes: HashSet::new(),
             masked_selectors: HashSet::new(),
+            kept_fields: HashSet::new(),
+            hidden: None,
+            no_pictures: false,
             snapshot_seq: 0,
         })
     }
@@ -2862,7 +2942,10 @@ impl PageSession {
     /// its readable content is clear.
     async fn may_show_secret(&self, secrets: &[String]) -> bool {
         use chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotParams;
-        if secrets.is_empty() {
+        if self.no_pictures {
+            return true;
+        }
+        if secrets.is_empty() && self.kept_fields.is_empty() {
             return false;
         }
         // Chromium requires the style list, and the client leaves an empty
@@ -2876,7 +2959,8 @@ impl PageSession {
                     .unwrap_or_else(|e| e.into_inner())
                     .typed_secrets
                     .is_empty();
-                snapshot_may_hold(&snapshot.result, secrets, typed_secret)
+                snapshot_holds_field(&snapshot.result, &self.kept_fields)
+                    || snapshot_may_hold(&snapshot.result, secrets, typed_secret)
             }
             Err(error) => {
                 debug!(%error, "the page could not be read for secrets");
@@ -2928,6 +3012,7 @@ async fn spawn_browser(
         })?;
     tighten_profile_permissions(&profile).await?;
     fetch_nothing_ahead(&profile).await?;
+    forget_open_tabs(&profile).await?;
 
     let mut command = chromium_command(&binary, &profile, no_sandbox);
     command.stderr(Stdio::piped());
@@ -3032,6 +3117,10 @@ pub fn chromium_command(
         .arg("--force-renderer-accessibility")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
+        // Many sites keep a sign-in in a cookie that lasts for the browser's
+        // session, which Chromium drops as it starts unless it is carrying on
+        // from where it left off.
+        .arg("--restore-last-session")
         .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -3241,6 +3330,26 @@ async fn fetch_nothing_ahead(profile: &std::path::Path) -> Result<(), ToolError>
             path.display()
         ),
     })
+}
+
+/// Delete the record of the tabs that were open when the browser last ran.
+/// It starts as one carrying on from where it left off
+/// (`chromium_command`), for the sake of its cookies, and would otherwise
+/// open those tabs again: pages of nobody's, loaded with no hold on them.
+async fn forget_open_tabs(profile: &std::path::Path) -> Result<(), ToolError> {
+    let tabs = profile.join("Default").join("Sessions");
+    match tokio::fs::remove_dir_all(&tabs).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(ToolError::ExecutionFailed {
+                name: "browser".to_string(),
+                message: format!(
+                    "failed to clear the browser's last open tabs at '{}': {error}",
+                    tabs.display()
+                ),
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 async fn resolve_object(
@@ -3700,6 +3809,33 @@ pub(crate) mod tests {
             assert!(!request.reported_url.contains("184.216"));
             request.answer(Ok(()));
             assert!(hop.await.is_none());
+        }
+
+        /// The person opens what they choose, with nobody asked, and never
+        /// the gateway.
+        #[tokio::test]
+        async fn the_person_opens_any_site_but_the_gateways_own_address() {
+            let root = tempfile::tempdir().unwrap();
+            let browser = host(root.path());
+            browser.own_port.serve(4917);
+            let decider = Hop {
+                gate: Arc::new(std::sync::Mutex::new(SiteGate {
+                    with_person: true,
+                    ..Default::default()
+                })),
+                session_id: "session".into(),
+                authorities: Arc::clone(&browser.sites),
+                registered_secrets: browser.registered_secrets.clone(),
+                own_port: browser.own_port.clone(),
+            };
+            assert!(decider.decide(PAGE).await.is_none());
+            assert!(decider.decide("http://192.168.1.1/").await.is_none());
+            assert!(
+                decider
+                    .decide("http://127.0.0.1:4917/settings")
+                    .await
+                    .is_some()
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4260,6 +4396,21 @@ pub(crate) mod tests {
             kept(),
             serde_json::json!({"net": {"a": 1, "network_prediction_options": 2}, "b": [2]})
         );
+    }
+
+    #[tokio::test]
+    async fn the_tabs_last_open_are_forgotten_and_the_cookies_kept() {
+        let profile = tempfile::tempdir().unwrap();
+        super::forget_open_tabs(profile.path()).await.unwrap();
+
+        let tabs = profile.path().join("Default/Sessions");
+        let cookies = profile.path().join("Default/Cookies");
+        std::fs::create_dir_all(&tabs).unwrap();
+        std::fs::write(tabs.join("Session_1"), "tabs").unwrap();
+        std::fs::write(&cookies, "cookies").unwrap();
+        super::forget_open_tabs(profile.path()).await.unwrap();
+        assert!(!tabs.exists());
+        assert!(cookies.exists());
     }
 
     #[tokio::test]
