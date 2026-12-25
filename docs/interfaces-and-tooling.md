@@ -1730,8 +1730,8 @@ the command, and you are asked before the command starts. **Allow once**
 covers that command: the next one that uses the login asks again. A login kept
 for one website is typed there and given to no program. Each fetch is in the
 audit trail and counts as the login's last use. What a program prints has the
-login blanked before the model reads it. A one-time code is blanked for ten
-minutes, by when it is of no use.
+login blanked before the model reads it. A one-time code is blanked until ten
+minutes after the next has taken its place, by when it is of no use.
 
 A command that a Codex, Claude Code or Antigravity model runs in that
 provider's own sandbox cannot fetch a login, nor can a command on another

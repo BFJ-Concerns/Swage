@@ -65,9 +65,10 @@ pub const COMMAND_BACKEND: &str = "command";
 /// gives the code that holds at the moment.
 const ONE_TIME_CODES: &str = "totp_secret";
 
-/// How long a one-time code is masked once it has been given. It is of no use
-/// to anyone by then.
-const CODE_MASKED_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How long a one-time code is masked after the next has taken its place. A
+/// site goes on taking the last code for a little while, and it is of no use to
+/// anyone by then.
+const CODE_MASKED_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// The `metadata` key under which a `file` secret names the JSON field to
 /// read. Absent, the whole file (trimmed) is the value.
@@ -1454,10 +1455,13 @@ impl ResolvedSecret {
     /// use.
     fn into_entered(mut self, masked: &RegisteredSecretValues) -> Result<Self, GatewayError> {
         if self.record.material_kind == ONE_TIME_CODES {
-            self.value = one_time_codes(&self.value)?.at(Utc::now());
+            let codes = one_time_codes(&self.value)?;
+            let now = Utc::now();
+            self.value = codes.at(now);
             let held = masked.hold(&self.value);
+            let masked_for = codes.left_at(now) + CODE_MASKED_AFTER;
             tokio::spawn(async move {
-                tokio::time::sleep(CODE_MASKED_FOR).await;
+                tokio::time::sleep(masked_for).await;
                 drop(held);
             });
         }

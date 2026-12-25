@@ -97,6 +97,12 @@ impl OneTimeCodes {
         let code = u64::from(taken) % 10_u64.pow(self.digits);
         format!("{code:0width$}", width = self.digits as usize)
     }
+
+    /// How long after `moment` the code that holds then goes on holding.
+    pub(super) fn left_at(&self, moment: DateTime<Utc>) -> std::time::Duration {
+        let seconds = u64::try_from(moment.timestamp()).unwrap_or_default();
+        std::time::Duration::from_secs(self.period - seconds % self.period)
+    }
 }
 
 /// The bytes of a Base32 key, written with spaces, dashes or padding or not,
@@ -168,6 +174,20 @@ mod tests {
                 assert_eq!(at(&made, seconds), code, "{algorithm} at {seconds}");
             }
         }
+    }
+
+    #[test]
+    fn a_code_holds_until_the_next_begins() {
+        let codes = OneTimeCodes::parse(
+            "otpauth://totp/Example:me?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&period=3600",
+        )
+        .unwrap();
+        let given = 3600 * 5 + 60;
+        let left = codes.left_at(DateTime::from_timestamp(given, 0).unwrap());
+        assert_eq!(left.as_secs(), 3600 - 60);
+        let changes = given + i64::try_from(left.as_secs()).unwrap();
+        assert_eq!(at(&codes, changes - 1), at(&codes, given));
+        assert_ne!(at(&codes, changes), at(&codes, given));
     }
 
     #[test]
