@@ -328,14 +328,15 @@ fn policy_command_covering(
     // process holds a checked file for shows that file, read from its
     // descriptor and not from the path (`crate::held_file`).
     let reachable_sockets = crate::local_sockets::named(config);
-    for (path, kind) in policy_mounts(
+    let mounts = policy_mounts(
         config,
         sockets,
         executables,
         egress_socket,
         &reachable_sockets,
         covered_sockets,
-    ) {
+    );
+    for (path, kind) in &mounts {
         let p = path.as_os_str();
         match kind {
             PolicyMount::Write => cmd.arg("--bind").arg(p).arg(p),
@@ -350,6 +351,15 @@ fn policy_command_covering(
             PolicyMount::MaskFile => cmd.arg("--ro-bind").arg("/dev/null").arg(p),
             PolicyMount::Substitute(source) => cmd.arg("--ro-bind").arg(source).arg(p),
         };
+    }
+    // The empty directory in place of a masked one is thrown away with the
+    // sandbox, so a write to it fails and is not lost unsaid. It is closed
+    // once every grant inside it has its place, and closing it leaves those
+    // as they are.
+    for (path, kind) in &mounts {
+        if matches!(kind, PolicyMount::MaskDirectory) && hidden_by(&mounts, path) == Some(*path) {
+            cmd.arg("--remount-ro").arg(path);
+        }
     }
 
     let mut inside = config.clone();
@@ -1416,6 +1426,11 @@ mod tests {
             write < dir_mask && write < file_mask,
             "masks follow the write set"
         );
+        let closed = args
+            .windows(2)
+            .position(|w| w == [OsStr::new("--remount-ro"), ssh.as_os_str()])
+            .expect("nothing can be written where it would be lost");
+        assert!(dir_mask < closed);
         assert!(
             !args.contains(&absent.as_os_str()),
             "a masked path that does not exist needs no mask; args: {args:?}"

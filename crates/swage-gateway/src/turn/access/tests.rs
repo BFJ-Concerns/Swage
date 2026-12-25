@@ -607,6 +607,15 @@ async fn a_run_that_only_asks_about_the_list_has_the_machine_but_the_list() {
         .await;
     let refusal = Turn::refusal(result.unwrap_err());
     assert_eq!(refusal["lacks"][0]["standing"], "must_ask");
+    // What a command would write there fails and says so. It is not lost.
+    let lost = json!({ "command": format!("echo b > '{}'", private.join("lost").display()) });
+    let result = turn.call("shell", lost).await.unwrap();
+    assert_eq!(result["success"], false, "{result}");
+    assert_eq!(
+        result[REFUSED]["lacks"],
+        json!([{ "name": format!("folder:{}", private.display()), "standing": "must_ask" }]),
+        "{result}"
+    );
     // The person's own temporary folder is part of the machine.
     let shared = tempfile::NamedTempFile::new().unwrap();
     let seen = json!({ "command": format!("ls '{}'", shared.path().display()) });
@@ -853,7 +862,7 @@ async fn a_program_is_told_to_hold_what_each_way_of_running_holds() {
         (TakesWhatItNeeds, false, true, false),
         (Workspace, false, true, false),
     ] {
-        let Some(turn) = turn(preset, None).await else {
+        let Some(turn) = turn_with(preset, None, Some(4180), |_| {}).await else {
             return;
         };
         let granted = turn.reach.clone().unwrap();
