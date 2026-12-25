@@ -2745,7 +2745,11 @@ async fn read_gate_state_digest(
                 detail,
             };
             observations.push(match &workspace {
-                _ if withheld.contains(path) => unobservable(None),
+                _ if withheld.contains(path) => unobservable(Some(
+                    "this schedule may not read the file, so whether it exists and what it holds \
+                     are not known"
+                        .into(),
+                )),
                 Some(root) => observe_file(root, path).await,
                 None => unobservable(Some(
                     "the scheduled session has no trusted, readable workspace".into(),
@@ -2962,9 +2966,10 @@ fn build_gate_prompt(schedule: &Schedule, gate: &GateConfig, digest: &GateStateD
          again.\n\
          - `observations`: where this gate declares files to observe, each file as it stands in \
          the session's workspace right now. Its status is found (with its size and opening \
-         excerpt), empty, missing, outside_workspace, unobservable or unreadable, with the \
-         reason where there is one. A criterion about a file is decided against that reading, \
-         never assumed.\n\
+         excerpt), empty, missing, outside_workspace, unobservable (it was not looked at, so \
+         nothing is known of it, not even whether it exists) or unreadable, with the reason \
+         where there is one. A criterion about a file is decided against that reading, never \
+         assumed.\n\
          - `script_output`: where this schedule has a script, what it wrote when it ran just \
          before this check. A criterion about something it reports is decided against what it \
          says. An empty string means that it wrote nothing, which by itself shows neither that \
