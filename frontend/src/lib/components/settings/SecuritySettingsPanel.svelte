@@ -14,7 +14,7 @@
   import WaitsForYesList from "./WaitsForYesList.svelte";
   import WebsitePasswords from "./WebsitePasswords.svelte";
   import { CHECK_LABELS, relaxedBy } from "../../security-settings";
-  import { ALWAYS_WAITS, waitsWords } from "../../waits-for-yes";
+  import { waitsUnder } from "../../waits-for-yes";
   import { latestSecurityRequest, savedInstallSecurity, securityRequestOrder } from "../../stores/install-security";
 
   let { topicId = null, onSaved }: { topicId?: string | null; onSaved?: () => void | Promise<void> } = $props();
@@ -188,9 +188,9 @@
       {#if security.effective.permission_preset === "workspace" && !security.effective.questions_skipped}
         <p>Configured approval rules: {security.effective.require_approval.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"}</p>
       {:else}
-        <p>Approval prompts for new sessions: none</p>
+        <p>Tools new sessions ask about: none</p>
       {/if}
-      <p>{labels.waits_for_yes}: {[ALWAYS_WAITS, ...security.effective.waits_for_yes.map(waitsWords)].join("; ")}</p>
+      <p>{labels.waits_for_yes} in new sessions: {security.effective.questions_skipped ? "nothing" : waitsUnder(security.effective.permission_preset, security.effective.waits_for_yes).join("; ")}</p>
       <p>Access gate: {security.effective.access_gate}{topicId ? " (install setting)" : ""}</p>
       {#if security.effective.questions_skipped}<p>Questions: skipped (dangerously_skip_permissions)</p>{/if}
     </div>

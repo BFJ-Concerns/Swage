@@ -1925,7 +1925,7 @@ mod tests {
         let (state, storage, _root) = fixture().await;
         for list in [
             serde_json::json!(["administrator", "private"]),
-            serde_json::json!(["administrator", "private", "site:example.org"]),
+            serde_json::json!(["administrator", "private", "login:Bank"]),
         ] {
             save_security_settings(
                 &state,
@@ -1942,7 +1942,7 @@ mod tests {
         assert_eq!(
             summaries,
             [
-                "security settings saved for the install: site:example.org now waits for a yes",
+                "security settings saved for the install: login:Bank now waits for a yes",
                 "security settings saved for the install: unconfined no longer waits for a yes",
             ]
         );

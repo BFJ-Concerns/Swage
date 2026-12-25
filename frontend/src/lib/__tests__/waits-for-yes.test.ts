@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import WaitsForYesList from "../components/settings/WaitsForYesList.svelte";
-import { waitsWords } from "../waits-for-yes";
+import { ALWAYS_WAITS, waitsUnder, waitsWords } from "../waits-for-yes";
 
 let component: ReturnType<typeof mount> | undefined;
 afterEach(() => {
@@ -16,11 +16,19 @@ describe("what waits for a yes, in words", () => {
     ["administrator", "Run commands as an administrator"],
     ["private", "Open private keys, stored logins or Swage’s own data"],
     ["login:Bank", "Use the login Bank"],
-    ["folder:/srv/a::b", "Read and write /srv/a::b"],
-    ["folder.read:/srv/notes", "Read /srv/notes"],
-    ["nas::folder:/srv/notes", "Read and write /srv/notes on nas"],
+    ["unconfined", "Run something outside Swage's limits"],
     ["something:else", "something:else"],
   ])("%s", (entry, words) => expect(waitsWords(entry)).toBe(words));
+});
+
+describe("what waits in a new session", () => {
+  it("is the whole list only where the session asks", () => {
+    const listed = ["administrator", "login:Bank"];
+    expect(waitsUnder("workspace", listed)).toEqual([ALWAYS_WAITS, ...listed.map(waitsWords)]);
+    expect(waitsUnder("unrestricted_but_asks", listed)).toHaveLength(3);
+    expect(waitsUnder("unrestricted", listed)).toEqual([ALWAYS_WAITS]);
+    expect(waitsUnder("read_only", listed)).toEqual([ALWAYS_WAITS]);
+  });
 });
 
 describe("the list in Settings", () => {

@@ -328,6 +328,11 @@ pub enum UnreadableWaitsForYes {
     Name(#[from] UnreadableName),
     #[error("`{0}` is a tool: a tool that waits for approval goes in `require_approval`")]
     Tool(String),
+    #[error(
+        "`{0}` cannot be made to wait for a yes: the list holds `administrator`, `unconfined`, \
+         `private` and `login:<name>`"
+    )]
+    NotHeld(String),
 }
 
 impl FromStr for WaitsForYes {
@@ -338,9 +343,15 @@ impl FromStr for WaitsForYes {
             return Ok(Self::PrivatePlaces);
         }
         let resource: Resource = text.parse()?;
-        match resource.item {
-            ResourceItem::Tool { .. } => Err(UnreadableWaitsForYes::Tool(text.to_owned())),
-            _ => Ok(Self::Resource(resource)),
+        match (&resource.machine, &resource.item) {
+            (_, ResourceItem::Tool { .. }) => Err(UnreadableWaitsForYes::Tool(text.to_owned())),
+            (
+                None,
+                ResourceItem::Administrator | ResourceItem::Unconfined | ResourceItem::Login { .. },
+            ) => Ok(Self::Resource(resource)),
+            // Nothing asks about these where an agent has them already, and
+            // an entry would say that something does.
+            _ => Err(UnreadableWaitsForYes::NotHeld(text.to_owned())),
         }
     }
 }
@@ -373,16 +384,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             listed
         );
-        for name in listed
-            .into_iter()
-            .chain(["login:Bank", "folder:/srv/notes"])
-        {
+        for name in listed.into_iter().chain(["login:Bank"]) {
             let read: WaitsForYes = serde_json::from_value(name.into()).unwrap();
             assert_eq!(serde_json::to_value(read).unwrap(), name);
         }
         let tool = "tool:web_fetch".parse::<WaitsForYes>().unwrap_err();
         assert!(tool.to_string().contains("require_approval"), "{tool}");
-        assert!("notes".parse::<WaitsForYes>().is_err());
+        for name in [
+            "notes",
+            "folder:/srv/notes",
+            "setting:voice",
+            "site:example.org",
+            "service:/run/docker.sock",
+            "desktop::administrator",
+        ] {
+            assert!(name.parse::<WaitsForYes>().is_err(), "{name}");
+        }
     }
 
     fn named(name: &str) -> Resource {

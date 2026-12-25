@@ -718,14 +718,13 @@ under **Settings → Security → What waits for your yes**, for the installatio
 or for one topic. In `config.toml` it is `waits_for_yes`, a list of names:
 
 ```toml
-waits_for_yes = ["administrator", "unconfined", "private", "login:Bank", "folder:/srv/accounts"]
+waits_for_yes = ["administrator", "unconfined", "private", "login:Bank"]
 ```
 
-A name is its kind, a colon and which one: `folder:`, `folder.read:`,
-`login:`, `setting:`, `site:` or `service:` (a socket on this machine).
-`administrator`, `unconfined` and `private` stand alone. To be asked about a
-tool, put it in `require_approval`, which can also set how long its question
-waits.
+The list holds those three names and logins, each as `login:` and the name you
+gave it. To be asked about a tool, put it in `require_approval`, which can
+also set how long its question waits. A Docker or Podman socket you add to
+**Local sockets** yourself is allowed by that, and is not asked about again.
 
 A login on the list is asked about each time an agent would enter it, on its
 own site too, until you say yes for longer than the one time. One that is not

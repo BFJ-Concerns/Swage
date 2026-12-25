@@ -894,7 +894,9 @@ Three things make a call wait for the person's yes, whoever attends:
   [`Resource`] name, or `private` for the private places together. Shipped:
   `administrator`, `unconfined`, `private`. `turn/access.rs::waits_for_a_yes`
   adds `the_limits()`, and with `administrator` the root sockets of Docker
-  and Podman. A `tool:` entry is refused in favour of `require_approval`. A
+  and Podman. A `tool:` entry is refused in favour of `require_approval`, and
+  any other kind but `login:` is refused because no gate reads the list for a
+  thing of that kind an agent already has (`WaitsForYes::from_str`). A
   `login:` entry is asked about where the secret would be resolved
   (`TurnAccess::obtain_login`), with a `secret` question; a review of the call
   that asked just that is not repeated.

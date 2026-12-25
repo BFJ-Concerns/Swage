@@ -152,7 +152,9 @@ it("shows the confinement and questions new unrestricted sessions use", async ()
   await settle();
   const readout = document.querySelector('[aria-label="Effective security checks"]')!;
   expect(readout.textContent).toContain("Sandbox for new sessions: Off");
-  expect(readout.textContent).toContain("Approval prompts for new sessions: none");
+  expect(readout.textContent).toContain("Tools new sessions ask about: none");
+  expect(readout.textContent).toContain("What waits for your yes in new sessions: Change how freely an agent runs, or this list");
+  expect(readout.textContent).not.toContain("administrator");
 });
 
 it("confines the sandbox network for the install", async () => {
