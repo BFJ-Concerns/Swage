@@ -4,21 +4,31 @@
 //! Everything here is translation. A call runs, and a command or change is
 //! judged, by the turn itself ([`HostedTurn`]), on the same grants, preset,
 //! remembered answers and questions as any other turn's. This module says
-//! which of the session's tools a request amounts to, declines what Codex is
-//! never given, and records and sends the answer.
+//! which of the session's tools a request amounts to and which resources it
+//! names, and records and sends the answer.
+//!
+//! Codex's model names a folder it lacks for one command
+//! (`additionalPermissions` on the command's request) or for the rest of the
+//! turn (`item/permissions/requestApproval`). Either way the run has it as
+//! one a call names in `needs`, and Codex adds that
+//! folder and nothing else to its sandbox. What its sandbox started with
+//! stays as it was: a place hidden from it stays hidden until its next turn.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use swage_agent::{ActionReview, AgentError, HostedTurn, ProposedAction};
 use swage_codex::{AppServerClient, ContentItem, RequestId, ServerRequest, ToolCallResponse};
-use swage_core::ToolCall;
+use swage_core::{ToolCall, ToolError};
+use swage_protocol::client::question::LocationAccess;
+use swage_protocol::client::resource::{Resource, ResourceRefusal};
 use tokio::sync::mpsc;
 
 use super::confinement::may_write;
+use super::limits::{self, Limits};
 use super::record_audit;
 use crate::state::AppState;
-use crate::turn::GrantedReach;
+use crate::turn::{GrantedReach, ProgramAction, resolved, unconfined};
 
 /// Codex's own command runs as this tool of the session would.
 pub(super) const COMMAND_TOOL: &str = "shell";
@@ -42,8 +52,7 @@ pub(super) struct Asked {
 pub(super) async fn serve(
     state: &AppState,
     client: &AppServerClient,
-    turn: &HostedTurn,
-    reach: Option<&dyn GrantedReach>,
+    judging: Judging<'_>,
     mut asked: mpsc::UnboundedReceiver<Asked>,
 ) -> Result<(), AgentError> {
     while let Some(Asked {
@@ -53,10 +62,10 @@ pub(super) async fn serve(
     }) = asked.recv().await
     {
         if request.method == "item/tool/call" {
-            let response = call_tool(turn, &request.params, round).await?;
+            let response = call_tool(judging.turn, &request.params, round).await?;
             answer(client, request.id, response);
         } else {
-            answer_approval(state, client, turn, reach, request, item.as_ref()).await?;
+            answer_approval(state, client, judging, request, item.as_ref()).await?;
         }
     }
     Ok(())
@@ -86,23 +95,83 @@ async fn call_tool(turn: &HostedTurn, params: &Value, round: usize) -> Result<Va
     }))
 }
 
+/// Where a request is judged: the turn, what it may use, and what Codex was
+/// started with.
+#[derive(Clone, Copy)]
+pub(super) struct Judging<'a> {
+    pub(super) turn: &'a HostedTurn,
+    pub(super) reach: Option<&'a dyn GrantedReach>,
+    pub(super) limits: &'a Limits<'a>,
+}
+
+/// Why Codex is given no leave, or not all that it asked for.
+struct Refused {
+    /// In words for the record.
+    reason: String,
+    /// What the session lacked, for Codex's model.
+    lacked: Option<ResourceRefusal>,
+    /// Whether naming it could give it to Codex's own commands in this turn.
+    can_be_given: bool,
+}
+
+impl From<&str> for Refused {
+    fn from(reason: &str) -> Self {
+        Self {
+            reason: reason.to_owned(),
+            lacked: None,
+            can_be_given: true,
+        }
+    }
+}
+
+impl From<ToolError> for Refused {
+    fn from(error: ToolError) -> Self {
+        Self {
+            reason: error.to_string(),
+            lacked: match error {
+                ToolError::ResourceRefused { refusal, .. } => Some(*refusal),
+                _ => None,
+            },
+            can_be_given: true,
+        }
+    }
+}
+
+/// How a request was judged.
+struct Judged {
+    /// The calls of the session's tools it was judged as.
+    reviewed: Option<Value>,
+    /// Why it goes ahead, or why not.
+    outcome: Result<String, Refused>,
+    /// What a request for more in the rest of the turn is given.
+    given: Value,
+    /// What of such a request it is not given though the rest is.
+    withheld: Option<Refused>,
+}
+
+impl Judged {
+    fn new(reviewed: Option<Value>, outcome: Result<String, Refused>) -> Self {
+        Self {
+            reviewed,
+            outcome,
+            given: json!({}),
+            withheld: None,
+        }
+    }
+}
+
 async fn answer_approval(
     state: &AppState,
     client: &AppServerClient,
-    turn: &HostedTurn,
-    reach: Option<&dyn GrantedReach>,
+    judging: Judging<'_>,
     request: ServerRequest,
     item: Option<&Value>,
 ) -> Result<(), AgentError> {
-    let roots = &turn.config().allowed_paths;
-    let proposed = match request.method.as_str() {
-        "item/commandExecution/requestApproval" => {
-            command(&request.params, roots).map(|command| vec![command])
-        }
-        "item/fileChange/requestApproval" => writable_changes(&request.params, item, roots, reach)
-            .await
-            .map(|changes| file_change(&request.params, changes)),
-        "item/permissions/requestApproval" => Err("sandbox widening is never granted mid-turn"),
+    let turn = judging.turn;
+    let judged = match request.method.as_str() {
+        "item/commandExecution/requestApproval" => judging.command(&request.params).await?,
+        "item/fileChange/requestApproval" => judging.change(&request.params, item).await?,
+        "item/permissions/requestApproval" => judging.more(&request.params).await?,
         _ => {
             let _ = record_answer(
                 state,
@@ -121,30 +190,16 @@ async fn answer_approval(
             return Ok(());
         }
     };
-    let (reviewed, review) = match proposed {
-        Ok(parts) => {
-            let reviewed = parts
-                .iter()
-                .map(|part| json!({"tool": part.tool, "arguments": part.arguments}))
-                .collect();
-            let mut review = turn.review_all(parts).await?;
-            // The person may have taken their time, and the folder's access
-            // may have changed meanwhile.
-            if request.method == "item/fileChange/requestApproval"
-                && matches!(review, ActionReview::Allowed(_))
-                && let Err(reason) = writable_changes(&request.params, item, roots, reach).await
-            {
-                review = ActionReview::Declined(reason.to_owned());
-            }
-            (Some(reviewed), review)
-        }
-        Err(reason) => (None, ActionReview::Declined(reason.to_owned())),
+    let Judged {
+        reviewed,
+        outcome,
+        given,
+        withheld,
+    } = judged;
+    let (decision, reason) = match &outcome {
+        Ok(reason) => ("accept", reason),
+        Err(refused) => ("decline", &refused.reason),
     };
-    let (allowed, reason) = match &review {
-        ActionReview::Allowed(reason) => (true, reason),
-        ActionReview::Declined(reason) => (false, reason),
-    };
-    let decision = if allowed { "accept" } else { "decline" };
     // A Stop that came while the request was judged is owed to the person
     // before any answer is to Codex, which would act on a leave at once.
     let recorded = tokio::select! {
@@ -152,63 +207,266 @@ async fn answer_approval(
         () = turn.stopped() => return Err(AgentError::Cancelled),
         recorded = record_answer(state, turn, &request, reviewed, decision, reason) => recorded,
     };
-    if turn.is_stopped() {
-        return Err(AgentError::Cancelled);
-    }
     // An approval without a durable audit record would make this path less
     // strict than a call the session runs itself, so a failed write narrows
     // the answer to a refusal.
-    let decision = if recorded { decision } else { "decline" };
+    let allowed = outcome.is_ok() && recorded;
     let response = if request.method == "item/permissions/requestApproval" {
-        json!({"permissions":{"fileSystem":null,"network":null},"scope":"turn"})
+        let given = if allowed { given } else { json!({}) };
+        json!({ "permissions": given, "scope": "turn" })
     } else {
-        json!({ "decision": decision })
+        json!({ "decision": if allowed { "accept" } else { "decline" } })
     };
+    // Before the answer, on which Codex goes back to its model.
+    if let Some(Refused {
+        lacked: Some(lacked),
+        can_be_given,
+        ..
+    }) = outcome.err().or(withheld)
+        && let Some(thread_id) = request.params["threadId"].as_str()
+    {
+        limits::tell(client, thread_id, lacked, can_be_given).await;
+    }
+    if turn.is_stopped() {
+        return Err(AgentError::Cancelled);
+    }
     answer(client, request.id, response);
     Ok(())
 }
 
-/// A command Codex asks to run, as a call of the session's shell.
-///
-/// Codex runs a command it has been given leave for outside its sandbox
-/// where the command asks for that, and under some approval policies
-/// wherever it was asked about, so every such command counts as one nothing
-/// confines.
-fn command(params: &Value, roots: &[PathBuf]) -> Result<ProposedAction, &'static str> {
-    let given = |key: &str| params.get(key).filter(|value| !value.is_null());
-    if given("cwd")
-        .and_then(Value::as_str)
-        .is_some_and(|cwd| path_within(Path::new(cwd), roots).is_none())
-    {
-        return Err("the command would run outside the workspace");
+impl<'a> Judging<'a> {
+    /// What Codex asks, as a call of the session's `tool`.
+    fn action(
+        self,
+        tool: &str,
+        params: &Value,
+        arguments: Value,
+    ) -> Result<ProgramAction<'a>, Refused> {
+        let reach = self
+            .reach
+            .ok_or("the session's commands and files are on another machine")?;
+        let id = params["itemId"].as_str().unwrap_or_default();
+        ProgramAction::new(self.turn, reach, tool, id, arguments)
+            .ok_or_else(|| "the session has no tool that does this".into())
     }
-    if given("networkApprovalContext").is_some() {
-        return Err("network access is never granted mid-turn");
+
+    /// A command Codex asks to run, as a call of the session's shell. One
+    /// that names folders has them as that shell would, and stays in Codex's
+    /// sandbox. One that would leave it waits for the yes that running
+    /// outside Swage's limits does, whatever is allowed of the shell.
+    async fn command(self, params: &Value) -> Result<Judged, AgentError> {
+        let arguments = shown_of(params);
+        let reviewed = json!([{ "tool": COMMAND_TOOL, "arguments": arguments }]);
+        let refuse = |refused| Ok(Judged::new(Some(reviewed.clone()), Err(refused)));
+        let action = match self.action(COMMAND_TOOL, params, arguments.clone()) {
+            Ok(action) => action,
+            Err(refused) => return refuse(refused),
+        };
+        let named = Named::in_permissions(&params["additionalPermissions"]);
+        if let Err(refused) = self.have(&action, &named).await? {
+            return refuse(refused);
+        }
+        let review = self
+            .turn
+            .review(ProposedAction {
+                tool: COMMAND_TOOL.to_owned(),
+                arguments,
+                confined: true,
+                note: None,
+            })
+            .await?;
+        let reason = match review {
+            ActionReview::Allowed(reason) => reason,
+            ActionReview::Declined(reason) => return refuse(reason.as_str().into()),
+        };
+        // Codex cannot open the network to a command and keep the gateway's
+        // own address shut to it, so that too is running outside the limits.
+        let to_the_network = named.network || !params["networkApprovalContext"].is_null();
+        if (to_the_network || self.limits.leaves_the_sandbox(params))
+            && let Err(error) = action.run_unconfined().await?
+        {
+            return refuse(error.into());
+        }
+        Ok(Judged::new(Some(reviewed), Ok(reason)))
     }
-    let mut arguments = serde_json::Map::new();
-    for (shown_as, key) in [
+
+    /// What Codex asks to have for the rest of its turn.
+    async fn more(self, params: &Value) -> Result<Judged, AgentError> {
+        let refuse = |refused| Ok(Judged::new(None, Err(refused)));
+        let action = match self.action(COMMAND_TOOL, params, shown_of(params)) {
+            Ok(action) => action,
+            Err(refused) => return refuse(refused),
+        };
+        let mut given = params["permissions"].clone();
+        let named = Named::in_permissions(&given);
+        let mut withheld = None;
+        if named.network && !action.has(&unconfined()).await {
+            // Every command after this one would run outside the limits, and
+            // no one yes is for that.
+            given["network"] = Value::Null;
+            let network: Refused = action.not_offered(&unconfined()).await.into();
+            if named.folders.is_empty() && !named.unreadable {
+                return refuse(network);
+            }
+            withheld = Some(network);
+        }
+        let outcome = self.have(&action, &named).await?;
+        Ok(Judged {
+            given,
+            withheld,
+            ..Judged::new(
+                None,
+                outcome.map(|()| "the session has what was named".to_owned()),
+            )
+        })
+    }
+
+    /// Have the folders Codex names for commands in its sandbox.
+    async fn have(
+        self,
+        action: &ProgramAction<'_>,
+        named: &Named,
+    ) -> Result<Result<(), Refused>, AgentError> {
+        // A pattern, or a place Codex has a word for, is no one thing.
+        if named.unreadable {
+            return Ok(Err(action.not_offered(&unconfined()).await.into()));
+        }
+        let confinement = self.limits.confinement;
+        let mut wanted = Vec::new();
+        for (path, access) in &named.folders {
+            let resolved = resolved(path, &self.turn.config().working_directory);
+            let Some((resolved, resource)) = resolved.and_then(|path| {
+                let resource = Resource::folder(path.to_str()?, *access);
+                Some((path, resource))
+            }) else {
+                return Ok(Err("a folder it names cannot be found".into()));
+            };
+            if confinement.hides(&resolved) {
+                return Ok(Err(Refused {
+                    can_be_given: false,
+                    ..action.not_offered(&resource).await.into()
+                }));
+            }
+            // Its sandbox shows a command whatever it does not hide.
+            if *access == LocationAccess::Write && !confinement.may_write(&resolved) {
+                wanted.push((resolved, resource));
+            }
+        }
+        Ok(action
+            .have(&wanted, may_write)
+            .await?
+            .map_err(Refused::from))
+    }
+
+    /// A patch Codex asks to apply. It applies one it is given leave for
+    /// wherever the patch reaches, its own sandbox notwithstanding, so
+    /// everything the patch touches has to be the session's to write. A
+    /// patch says where its files are, which names their folders.
+    async fn change(self, params: &Value, item: Option<&Value>) -> Result<Judged, AgentError> {
+        let touched = match touched(params, item, &self.turn.config().working_directory) {
+            Ok(touched) => touched,
+            Err(reason) => return Ok(Judged::new(None, Err(reason.into()))),
+        };
+        let parts = file_change(params, touched.changes);
+        let reviewed: Value = parts
+            .iter()
+            .map(|part| json!({"tool": part.tool, "arguments": part.arguments}))
+            .collect();
+        let refuse = |refused| Ok(Judged::new(Some(reviewed.clone()), Err(refused)));
+        let Some(part) = parts.first() else {
+            return refuse("it amounts to no tool's call".into());
+        };
+        let action = match self.action(&part.tool, params, part.arguments.clone()) {
+            Ok(action) => action,
+            Err(refused) => return refuse(refused),
+        };
+        if let Err(error) = action
+            .have_files(&touched.paths, LocationAccess::Write, may_write)
+            .await?
+        {
+            return refuse(error.into());
+        }
+        let reason = match self.turn.review_all(parts).await? {
+            ActionReview::Allowed(reason) => reason,
+            ActionReview::Declined(reason) => return refuse(reason.as_str().into()),
+        };
+        // The person may have taken their time, and what the session may
+        // write may have changed meanwhile.
+        let now = action.reach_now().await;
+        if !now.is_ok_and(|now| touched.paths.iter().all(|path| may_write(&now, path))) {
+            return refuse("the change reaches a place the session may only read".into());
+        }
+        Ok(Judged::new(Some(reviewed), Ok(reason)))
+    }
+}
+
+/// A command, or a request for more, as the person is shown it.
+fn shown_of(params: &Value) -> Value {
+    let mut arguments: serde_json::Map<_, _> = [
         ("command", "command"),
         ("cwd", "cwd"),
         ("permissions", "additionalPermissions"),
+        ("permissions", "permissions"),
         ("justification", "reason"),
-    ] {
-        if let Some(value) = given(key) {
-            arguments.insert(shown_as.to_owned(), value.clone());
-        }
-    }
-    let to_terminal = params["kind"] == "writeStdin";
-    if to_terminal {
+    ]
+    .into_iter()
+    .filter_map(|(shown_as, key)| Some((shown_as.to_owned(), params.get(key)?.clone())))
+    .filter(|(_, value)| !value.is_null())
+    .collect();
+    if params["kind"] == "writeStdin" {
         arguments.insert("input_to_running_command".to_owned(), true.into());
     }
-    Ok(ProposedAction {
-        tool: COMMAND_TOOL.to_owned(),
-        arguments: arguments.into(),
-        confined: false,
-        note: Some(
-            "Codex runs the command itself. A command you allow may run outside its sandbox."
-                .to_owned(),
-        ),
-    })
+    arguments.into()
+}
+
+/// What Codex's words for permissions name.
+#[derive(Default)]
+struct Named {
+    folders: Vec<(PathBuf, LocationAccess)>,
+    network: bool,
+    /// Whether it names something that is not one folder.
+    unreadable: bool,
+}
+
+impl Named {
+    fn in_permissions(permissions: &Value) -> Self {
+        let mut named = Self {
+            network: permissions["network"]["enabled"] == true,
+            ..Self::default()
+        };
+        let files = &permissions["fileSystem"];
+        let list = |key: &str| files[key].as_array().into_iter().flatten();
+        let entries = list("entries").map(|entry| {
+            let path = (entry["path"]["type"] == "path").then(|| &entry["path"]["path"]);
+            (path, entry["access"].as_str())
+        });
+        for (path, access) in list("read")
+            .map(|path| (Some(path), Some("read")))
+            .chain(list("write").map(|path| (Some(path), Some("write"))))
+            .chain(entries)
+        {
+            let access = match access {
+                Some("read") => LocationAccess::Read,
+                Some("write") => LocationAccess::Write,
+                // What it would have closed to it, it has no need to ask for.
+                Some("deny") => continue,
+                _ => {
+                    named.unreadable = true;
+                    continue;
+                }
+            };
+            match path.and_then(Value::as_str) {
+                Some(path) => {
+                    let folder = (PathBuf::from(path), access);
+                    if !named.folders.contains(&folder) {
+                        named.folders.push(folder);
+                    }
+                }
+                None => named.unreadable = true,
+            }
+        }
+        named
+    }
 }
 
 /// A patch Codex asks to apply, as the calls of the session's file tools it
@@ -280,49 +538,35 @@ fn writes_a_file(change: &Value) -> bool {
     !updates_a_file(change) || moved_to(change).is_some()
 }
 
-/// The changes of the patch `params` asks about, where every path it touches
-/// lies in the workspace and somewhere the session may write as the record
-/// stands now. Codex applies a patch it is given leave for wherever it
-/// reaches, its own sandbox notwithstanding.
-async fn writable_changes<'a>(
+/// The changes of a patch, and every path they touch.
+struct Touched<'a> {
+    changes: &'a [Value],
+    paths: Vec<PathBuf>,
+}
+
+/// What the patch `params` asks about touches: its files, the places it moves
+/// them to, and the folder Codex asks to have with it.
+fn touched<'a>(
     params: &Value,
     item: Option<&'a Value>,
-    roots: &[PathBuf],
-    reach: Option<&dyn GrantedReach>,
-) -> Result<&'a [Value], &'static str> {
-    let reach = reach.ok_or("the session's files are on another machine")?;
-    let reach = reach.reach().await.map_err(|error| {
-        tracing::warn!(%error, "cannot settle where a Codex patch may write");
-        "where the session may write could not be settled"
-    })?;
+    working_directory: &Path,
+) -> Result<Touched<'a>, &'static str> {
+    const NOT_KNOWN: &str = "the files the change would touch are not known";
     let changes = item
         .and_then(|item| item["changes"].as_array())
         .filter(|changes| {
             !changes.is_empty() && changes.iter().all(|change| change["path"].is_string())
         })
-        .ok_or("the files the change would touch are not known")?;
-    let touched = changes
+        .ok_or(NOT_KNOWN)?;
+    let paths = changes
         .iter()
         .flat_map(|change| [change.get("path"), moved_to(change)])
         .chain([params.get("grantRoot").filter(|root| !root.is_null())])
-        .flatten();
-    for path in touched {
-        let path = path
-            .as_str()
-            .and_then(|path| path_within(Path::new(path), roots))
-            .ok_or("the change reaches outside the workspace")?;
-        if !may_write(&reach, &path) {
-            return Err("the change reaches a place the session may only read");
-        }
-    }
-    Ok(changes)
-}
-
-/// `path` with its links resolved, where it lies in one of `roots`.
-pub(super) fn path_within(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
-    roots
-        .iter()
-        .find_map(|root| crate::tool::workspace::validate_path(root, path).ok())
+        .flatten()
+        .map(|path| resolved(Path::new(path.as_str()?), working_directory))
+        .collect::<Option<_>>()
+        .ok_or(NOT_KNOWN)?;
+    Ok(Touched { changes, paths })
 }
 
 /// Record what was asked and how it was answered, before it is answered.

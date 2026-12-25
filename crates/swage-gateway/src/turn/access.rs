@@ -23,6 +23,9 @@
 //!    [`TurnAccess::folders`], which now has it, so the same call's command
 //!    can write there, and so can a file tool called after it.
 //!
+//! A program that runs the turn's model and carries out commands and changes
+//! of its own asks here too ([`program`]).
+//!
 //! Another kind of thing gets an arm in [`TurnAccess::settle`], and whatever
 //! opens it reads `now()` as the sandbox policy does.
 
@@ -83,6 +86,27 @@ enum Decision {
     /// The person said yes, for as long as the scope says.
     Allowed(AnswerScope),
     Refused(Option<RefusedBecause>),
+}
+
+#[cfg(test)]
+impl TurnAccess {
+    /// What a turn under `agent_config` may use in a session with no topic.
+    pub(crate) fn of_test_turn(state: &AppState, agent_config: &AgentConfig) -> Self {
+        Self {
+            state: state.clone(),
+            config: swage_config::ResolvedConfig {
+                permission_preset: agent_config.permission_preset,
+                ..state.config.clone()
+            },
+            agent_config: agent_config.clone(),
+            session_metadata: None,
+            topic_id: None,
+            active_workspace_attachment_id: None,
+            session_id: None,
+            handed_on: None,
+            taken: Mutex::default(),
+        }
+    }
 }
 
 impl TurnAccess {
@@ -207,9 +231,7 @@ impl TurnAccess {
                 lacks.push(lacked);
             }
         }
-        // A complaint that names no path is put down to Swage only where
-        // the words can mean nothing else here.
-        if lacks.is_empty() && !(complaint.paths.is_empty() && complaint.of_a_read_only_mount) {
+        if lacks.is_empty() && !complaint.is_of_the_sandbox_alone() {
             return;
         }
         let refusal = refusal(tool, lacks, &access);
@@ -418,6 +440,9 @@ impl TurnAccess {
                     }),
             )
             .collect();
+        // With the sandbox switched off, no command of the run is confined.
+        let unconfined =
+            (!self.config.sandbox.enabled).then(|| Resource::here(ResourceItem::Unconfined));
         // A folder's answer stands as the policy takes it, not as given.
         let held = policy
             .remembered_locations
@@ -430,6 +455,7 @@ impl TurnAccess {
                     .filter(|subject| !matches!(subject, QuestionSubject::Location { .. }))
                     .filter_map(QuestionSubject::resource),
             )
+            .chain(unconfined)
             .collect();
         let own_directory = (self.agent_config.working_directory_source
             == Some(ToolRootSource::ManagedScratch))
@@ -572,6 +598,12 @@ impl Complaint {
         found.then_some(complaint)
     }
 
+    /// Whether it can be put down to Swage though it names no folder: only
+    /// where it names no path at all and its words can mean nothing else here.
+    fn is_of_the_sandbox_alone(&self) -> bool {
+        self.paths.is_empty() && self.of_a_read_only_mount
+    }
+
     /// The folder each path is in, where it is one this machine would let
     /// the person write to: what they could not write themselves, Swage did
     /// not withhold.
@@ -579,7 +611,9 @@ impl Complaint {
         self.paths.iter().filter_map(|path| {
             let folder = path.ancestors().find(|folder| folder.is_dir())?;
             let folder = folder.canonicalize().ok()?;
-            may_write(&folder).then(|| path_text(&folder)).flatten()
+            may_write_here(&folder)
+                .then(|| path_text(&folder))
+                .flatten()
         })
     }
 }
@@ -602,7 +636,8 @@ fn absolute_path_in(line: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn may_write(folder: &Path) -> bool {
+/// Whether the machine itself lets this process write in `folder`.
+pub(crate) fn may_write_here(folder: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     std::ffi::CString::new(folder.as_os_str().as_bytes()).is_ok_and(|path| {
         // Safety: `path` is a valid C string for the length of the call.
@@ -610,5 +645,6 @@ fn may_write(folder: &Path) -> bool {
     })
 }
 
+pub(crate) mod program;
 #[cfg(test)]
 mod tests;

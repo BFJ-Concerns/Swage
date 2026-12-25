@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::tool::workspace::led_elsewhere;
 use tokio::sync::{RwLock, RwLockReadGuard, watch};
 
+use super::access::program::program_reach;
 use super::dispatcher::{
     PolicyRoots, SandboxBackend, build_sandbox_config_with_placement, build_turn_sandbox,
 };
@@ -180,6 +181,9 @@ impl TurnPolicy {
 #[async_trait::async_trait]
 pub(crate) trait GrantedReach: Send + Sync {
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError>;
+
+    /// What `reach` is derived from, for the program to be given more by.
+    fn access(&self) -> &TurnAccess;
 }
 
 #[async_trait::async_trait]
@@ -188,7 +192,12 @@ impl GrantedReach for TurnSandbox {
     /// confines itself is told where that sandbox is switched off too, and
     /// without waiting for a call that is running in it.
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
-        self.source.reach().await
+        let reach = self.source.reach().await?;
+        Ok(program_reach(reach, &self.source.access.now().await))
+    }
+
+    fn access(&self) -> &TurnAccess {
+        &self.source.access
     }
 }
 

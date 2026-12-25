@@ -1,0 +1,210 @@
+//! Where Codex's own commands meet the session's limits, and what its model
+//! is told there.
+//!
+//! Codex says what it does as items, and asks leave in requests that do not
+//! say everything. A thread started with raw events also says what its model
+//! called and was answered. From those this module tells whether a command
+//! Codex asks about would leave its sandbox, and finds the commands its
+//! sandbox stopped. What a limit withheld is put to its model as the session's
+//! own shell puts it, in a message Codex places after the command's output.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use serde_json::{Value, json};
+use swage_agent::HostedTurn;
+use swage_codex::{AppServerClient, ServerEvent};
+use swage_protocol::client::resource::ResourceRefusal;
+use swage_tool::run_access::REFUSED;
+
+use super::confinement::Confinement;
+use super::requests::COMMAND_TOOL;
+use crate::turn::{GrantedReach, ProgramAction};
+
+/// Codex's tools that run a command, as its model calls them.
+const COMMAND_CALLS: [&str; 2] = ["exec_command", "shell_command"];
+/// The parameter in which a call of one names a folder it needs.
+const NAMES_FOLDERS_IN: &str = "additional_permissions";
+
+// Placeholders, one plain fact each.
+// This says that a limit of the session, and not the person, stopped or
+// refused what the model just did, and that the JSON after it is what it
+// lacked, what is open, and the parameter of its own command tool, or the
+// tool `request_permissions`, that names a folder.
+const LACKED: &str =
+    "A limit on this conversation stopped or refused what you just did. What it lacked:";
+// This says besides that the model's own commands cannot be given the place
+// before the next turn, and that a call of the tool `shell` can, by its
+// parameter `needs`.
+const LACKED_BY_OWN_COMMANDS: &str = "This place cannot be opened to your own commands during this turn. The `shell` tool can be given it. What it lacked:";
+
+/// A thread, and the id of a call on it, which the item and the request about
+/// the call have too.
+type Key = (String, String);
+
+fn key(params: &Value, id_path: &str) -> Option<Key> {
+    Some((
+        params["threadId"].as_str()?.to_owned(),
+        params.pointer(id_path)?.as_str()?.to_owned(),
+    ))
+}
+
+/// A command of Codex's that ended inside its sandbox, with what it said.
+pub(super) struct Ended {
+    thread_id: String,
+    call_id: String,
+    output: String,
+}
+
+#[derive(Default)]
+struct Calls {
+    /// The commands its model called, and whether each stays in the sandbox.
+    confined: HashMap<Key, bool>,
+    ended: HashSet<Key>,
+}
+
+/// What Codex's own actions may do in the turn, and what it has tried.
+pub(super) struct Limits<'a> {
+    pub(super) confinement: &'a Confinement,
+    calls: Mutex<Calls>,
+}
+
+impl<'a> Limits<'a> {
+    pub(super) fn new(confinement: &'a Confinement) -> Self {
+        Self {
+            confinement,
+            calls: Mutex::default(),
+        }
+    }
+
+    fn calls(&self) -> MutexGuard<'_, Calls> {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Note what `event` says of a command. Gives back one that has ended.
+    pub(super) fn note(&self, event: &ServerEvent) -> Option<Ended> {
+        let params = &event.params;
+        let item = &params["item"];
+        let (key, output) = match (event.method.as_str(), item["type"].as_str()?) {
+            ("rawResponseItem/completed", "function_call") => {
+                if COMMAND_CALLS.contains(&item["name"].as_str()?) {
+                    let key = key(params, "/item/call_id")?;
+                    self.calls().confined.insert(key, stays_confined(item));
+                }
+                return None;
+            }
+            ("rawResponseItem/completed", "function_call_output") => {
+                let key = key(params, "/item/call_id")?;
+                if !self.calls().confined.contains_key(&key) {
+                    return None;
+                }
+                (key, text_of(&item["output"]))
+            }
+            ("item/completed", "commandExecution") => (
+                key(params, "/item/id")?,
+                item["aggregatedOutput"].as_str()?.to_owned(),
+            ),
+            _ => return None,
+        };
+        let mut calls = self.calls();
+        if calls.confined.get(&key) == Some(&false) || !calls.ended.insert(key.clone()) {
+            return None;
+        }
+        let (thread_id, call_id) = key;
+        Some(Ended {
+            thread_id,
+            call_id,
+            output,
+        })
+    }
+
+    /// Whether the command `params` asks leave for would run outside Codex's
+    /// sandbox. The request says so only of one that names what it lacks. Of
+    /// any other the model's call says it, and one whose call is not known
+    /// is taken to leave.
+    pub(super) fn leaves_the_sandbox(&self, params: &Value) -> bool {
+        if params["additionalPermissions"].is_object() {
+            return false;
+        }
+        let confined =
+            key(params, "/itemId").and_then(|key| self.calls().confined.get(&key).copied());
+        params["kind"] == "writeStdin" || confined != Some(true)
+    }
+}
+
+/// Whether the command `call` runs is kept in the sandbox when it is allowed.
+fn stays_confined(call: &Value) -> bool {
+    call["arguments"]
+        .as_str()
+        .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
+        .is_some_and(|arguments| {
+            matches!(
+                arguments["sandbox_permissions"].as_str(),
+                None | Some("use_default" | "with_additional_permissions")
+            )
+        })
+}
+
+/// What a call's answer says, which is text or a list of parts.
+fn text_of(output: &Value) -> String {
+    match output {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Record what a limit withheld from a command that has ended, and tell
+/// Codex's model.
+pub(super) async fn explain(
+    client: &AppServerClient,
+    turn: &HostedTurn,
+    reach: Option<&dyn GrantedReach>,
+    limits: &Limits<'_>,
+    ended: &Ended,
+) {
+    let action = reach.and_then(|reach| {
+        ProgramAction::new(turn, reach, COMMAND_TOOL, &ended.call_id, Value::Null)
+    });
+    let Some(action) = action else {
+        return;
+    };
+    let open = |folder: &Path| limits.confinement.may_write(folder);
+    if let Some(refusal) = action.stopped(&ended.output, open).await {
+        tell(client, &ended.thread_id, refusal, true).await;
+    }
+}
+
+/// Tell the model on `thread_id` what it lacked. `can_be_given` says whether
+/// its own commands could have it in this turn by naming it.
+pub(super) async fn tell(
+    client: &AppServerClient,
+    thread_id: &str,
+    mut refusal: ResourceRefusal,
+    can_be_given: bool,
+) {
+    let says = if can_be_given {
+        refusal.name_in = Some(NAMES_FOLDERS_IN.to_owned());
+        LACKED
+    } else {
+        LACKED_BY_OWN_COMMANDS
+    };
+    let text = format!("{says}\n{}", json!({ REFUSED: refusal }));
+    let message = json!({
+        "threadId": thread_id,
+        "items": [{
+            "type": "message",
+            "role": "developer",
+            "content": [{ "type": "input_text", "text": text }],
+        }],
+    });
+    // The refusal stands and is recorded whether or not its model hears why.
+    if let Err(error) = client.request("thread/inject_items", message).await {
+        tracing::warn!(%error, "Codex's model was not told what it lacked");
+    }
+}

@@ -1,8 +1,10 @@
 //! Gateway policy adapter for Codex App Server turns.
 
 mod confinement;
+mod limits;
 mod requests;
 mod turns;
+mod whole_machine;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -452,6 +454,7 @@ async fn open_thread(
         "cwd": request.turn.config().working_directory,
         "developerInstructions": developer_instructions,
         "ephemeral": false,
+        "experimentalRawEvents": true,
         "dynamicTools": tools,
     });
     let response = request.ask_codex(client, 0, "thread/start", params).await?;
@@ -559,6 +562,7 @@ async fn run_model(
     // Items by the thread that has them and their id. A request names the
     // item it is about, which was announced before it.
     let mut items = HashMap::<(String, String), Value>::new();
+    let limits = limits::Limits::new(&confinement);
     for attempt in 0..=config.max_output_retries {
         reply.awaits_steps = request.serves_after();
         let round = attempt as usize + 1;
@@ -633,7 +637,12 @@ async fn run_model(
         let mut streamed_messages = HashSet::<String>::new();
 
         let (asked, asks) = mpsc::unbounded_channel();
-        let serving = requests::serve(state, &client, turn, request.reach.as_deref(), asks);
+        let judging = requests::Judging {
+            turn,
+            reach: request.reach.as_deref(),
+            limits: &limits,
+        };
+        let serving = requests::serve(state, &client, judging, asks);
         tokio::pin!(serving);
         let mut served = None;
         let outcome = loop {
@@ -686,6 +695,9 @@ async fn run_model(
             if !codex_turns.include(params) {
                 tracing::debug!(method = %notification.method, "ignoring a Codex notification of another turn");
                 continue;
+            }
+            if let Some(ended) = limits.note(&notification) {
+                limits::explain(&client, turn, request.reach.as_deref(), &limits, &ended).await;
             }
             match notification.method.as_str() {
                 "item/started" | "item/updated" => {
@@ -1088,7 +1100,6 @@ async fn record_cache_use(
 }
 #[cfg(test)]
 mod tests {
-    use super::requests::path_within;
     use super::*;
     use std::path::Path;
     use swage_agent::AgentConfig;
@@ -1103,6 +1114,8 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::test_support::NamedTool;
+
+    mod asking_for_more;
 
     fn permissions(allow: &[&str], approval: &[&str]) -> PermissionConfig {
         PermissionConfig {
@@ -1173,6 +1186,8 @@ mod tests {
         reach: swage_sandbox::SandboxConfig,
         once_asked: Option<swage_sandbox::SandboxConfig>,
         asked: Arc<std::sync::atomic::AtomicBool>,
+        /// What the turn takes is added to either.
+        access: crate::turn::TurnAccess,
     }
 
     #[async_trait::async_trait]
@@ -1180,7 +1195,14 @@ mod tests {
         async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
             let asked = self.asked.load(std::sync::atomic::Ordering::SeqCst);
             let once_asked = self.once_asked.as_ref().filter(|_| asked);
-            Ok(once_asked.unwrap_or(&self.reach).clone())
+            let mut reach = once_asked.unwrap_or(&self.reach).clone();
+            let taken = self.access.taken_folders().into_iter();
+            reach.write_paths.extend(taken.map(|(folder, _)| folder));
+            Ok(reach)
+        }
+
+        fn access(&self) -> &crate::turn::TurnAccess {
+            &self.access
         }
     }
 
@@ -1328,6 +1350,7 @@ mod tests {
             });
             let (event_tx, mut events) = mpsc::unbounded_channel();
             let failure_wording = crate::turn::TurnFailureWording::new("fake-codex", None);
+            let access = crate::turn::TurnAccess::of_test_turn(&state, &self.config);
             let mut agent = swage_agent::AgentBuilder::new()
                 .config(self.config)
                 .provider(Arc::new(swage_provider::UnsupportedLlmProvider::new(
@@ -1360,6 +1383,7 @@ mod tests {
                     reach: self.reach,
                     once_asked: self.reach_once_asked,
                     asked: Arc::clone(&asked),
+                    access,
                 })),
                 model: "fake-codex".to_string(),
                 provider_id: Some("test-codex".into()),
@@ -2611,9 +2635,10 @@ mod tests {
             .unwrap()
             .unwrap()
             .into_policy();
-            let dispatcher = ToolDispatcher::allow_all([
-                Arc::new(NamedTool::echoing("file_read")) as Arc<dyn Tool>
-            ])
+            let dispatcher = ToolDispatcher::allow_all(
+                ["file_read", "shell"]
+                    .map(|name| Arc::new(NamedTool::echoing(name)) as Arc<dyn Tool>),
+            )
             .with_call_hook(Arc::new(StopOnTool(policy.clone())));
             let scenario = json!({"steps":[
                 {
@@ -2771,7 +2796,8 @@ mod tests {
                 "receive":{"method":"turn/start"},
                 "send":[
                     {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
-                    {"jsonrpc":"2.0","id":"in-grant","method":"item/commandExecution/requestApproval","params":{"cwd":"/work"}}
+                    called_with("in-grant", "use_default"),
+                    {"jsonrpc":"2.0","id":"in-grant","method":"item/commandExecution/requestApproval","params":{"itemId":"item-in-grant","cwd":"/work"}}
                 ]
             },
             {
@@ -2782,11 +2808,13 @@ mod tests {
                     {"jsonrpc":"2.0","id":"out-of-grant","method":"item/fileChange/requestApproval","params":{"itemId":"outside-edit"}}
                 ]
             },
+            told(),
             {
                 "receiveExact":true,
                 "receive":{"jsonrpc":"2.0","id":"out-of-grant","result":{"decision":"decline"}},
                 "send":[{"jsonrpc":"2.0","id":"network","method":"item/commandExecution/requestApproval","params":{"cwd":"/work","networkApprovalContext":{"host":"example.test"}}}]
             },
+            told(),
             {
                 "receiveExact":true,
                 "receive":{"jsonrpc":"2.0","id":"network","result":{"decision":"decline"}},
@@ -2798,10 +2826,25 @@ mod tests {
                 "send":final_notifications
             }
         ]});
-        let dispatcher = ToolDispatcher::allow_all(own_action_tools());
-
-        let (result, _, _, _) = run_scripted_turn(scenario, dispatcher).await;
-        assert_eq!(result.expect("approval scenario succeeds").response, "done");
+        let ran = Scripted {
+            dispatcher: dispatcher_for(
+                own_action_tools(),
+                permissions(&["*"], &[]),
+                PermissionPreset::Workspace,
+                TurnAttendance::Unattended,
+            ),
+            config: AgentConfig {
+                approval_prompts_enabled: false,
+                ..workspace_config()
+            },
+            ..Scripted::new(scenario)
+        }
+        .run()
+        .await;
+        assert_eq!(
+            ran.result.expect("approval scenario succeeds").response,
+            "done"
+        );
     }
 
     /// A read-only session declines every command and file change Codex
@@ -2869,7 +2912,8 @@ mod tests {
                 "receive":{"method":"turn/start"},
                 "send":[
                     {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
-                    {"jsonrpc":"2.0","id":"approval","method":"item/commandExecution/requestApproval","params":{"cwd":"/work"}}
+                    called_with("approval", "use_default"),
+                    {"jsonrpc":"2.0","id":"approval","method":"item/commandExecution/requestApproval","params":{"itemId":"item-approval","cwd":"/work"}}
                 ]
             },
             {
@@ -3150,30 +3194,6 @@ mod tests {
         assert_eq!(names, ["authenticated_post", "file_read"]);
     }
 
-    #[test]
-    fn paths_outside_the_workspace_are_rejected() {
-        assert!(path_within(Path::new("/work/file"), &["/work".into()]).is_some());
-        assert!(path_within(Path::new("/elsewhere/file"), &["/work".into()]).is_none());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn paths_beneath_a_symlinked_parent_outside_the_workspace_are_rejected() {
-        use std::os::unix::fs::symlink;
-
-        let workspace = tempfile::tempdir().expect("create workspace");
-        let outside = tempfile::tempdir().expect("create outside directory");
-        symlink(outside.path(), workspace.path().join("escape")).expect("create escape symlink");
-
-        assert!(
-            path_within(
-                &workspace.path().join("escape/new-file.txt"),
-                &[workspace.path().to_path_buf()],
-            )
-            .is_none()
-        );
-    }
-
     /// The grants of a session that asks about each of Codex's own actions.
     fn asked_about() -> PermissionConfig {
         permissions(&["*"], &["shell", "file_write", "file_edit"])
@@ -3215,6 +3235,35 @@ mod tests {
         }})
     }
 
+    /// Its model called for `command_request(id, _)`, asking for `sandbox`.
+    fn called_with(id: &str, sandbox: &str) -> Value {
+        json!({"jsonrpc":"2.0","method":"rawResponseItem/completed","params":{"item":{
+            "type":"function_call","name":"exec_command","call_id":format!("item-{id}"),
+            "arguments":json!({"cmd":"a","sandbox_permissions":sandbox}).to_string()
+        }}})
+    }
+
+    /// Codex asks to run a command its sandbox goes on holding.
+    fn asks_to_run(id: &str, command: &str) -> Vec<Value> {
+        vec![called_with(id, "use_default"), command_request(id, command)]
+    }
+
+    /// Codex asks to run a command outside its sandbox.
+    fn asks_to_run_outside(id: &str, command: &str) -> Vec<Value> {
+        vec![
+            called_with(id, "require_escalated"),
+            command_request(id, command),
+        ]
+    }
+
+    /// Codex is told what its model lacked, on the thread it lacked it.
+    fn told() -> Value {
+        json!({
+            "receive":{"method":"thread/inject_items","params":{"threadId":"fake-thread"}},
+            "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+        })
+    }
+
     fn answered(id: &str, decision: &str, then: Vec<Value>) -> Value {
         json!({
             "receiveExact":true,
@@ -3250,7 +3299,7 @@ mod tests {
                         }},
                         "send":opening()["send"]
                     },
-                    under("untrusted", turn_sending([command_request("command", "make")])),
+                    under("untrusted", turn_sending(asks_to_run("command", "make"))),
                     answered("command", decision, vec![
                         json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"patch","type":"fileChange","changes":changes}}}),
                         json!({"jsonrpc":"2.0","id":"change","method":"item/fileChange/requestApproval","params":{"itemId":"patch"}}),
@@ -3299,8 +3348,8 @@ mod tests {
             ],
             ..Scripted::new(json!({"keepOpen":true,"steps":[
                 opening(),
-                turn_sending([command_request("first", "ls")]),
-                answered("first", "accept", vec![command_request("second", "make")]),
+                turn_sending(asks_to_run("first", "ls")),
+                answered("first", "accept", asks_to_run("second", "make")),
                 answered("second", "accept", vec![
                     json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"patch","type":"fileChange","changes":[{"path":"/work/new","kind":{"type":"add"},"diff":""}]}}}),
                     json!({"jsonrpc":"2.0","id":"change","method":"item/fileChange/requestApproval","params":{"itemId":"patch"}}),
@@ -3319,10 +3368,8 @@ mod tests {
     /// the order Codex asked, while its events go on being read.
     #[tokio::test]
     async fn questions_that_arrive_together_are_put_one_at_a_time() {
-        let mut together = vec![
-            command_request("first", "one"),
-            command_request("second", "two"),
-        ];
+        let mut together = asks_to_run("first", "one");
+        together.extend(asks_to_run("second", "two"));
         together.push(
             json!({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"working, "}}),
         );
@@ -3370,7 +3417,8 @@ mod tests {
                     }},
                     "send":opening()["send"]
                 },
-                under("on-request", turn_sending([command_request("command", "make")])),
+                under("on-request", turn_sending(asks_to_run_outside("command", "make"))),
+                told(),
                 answered("command", "decline", successful_turn_notifications()),
             ]}))
         }
@@ -3401,25 +3449,31 @@ mod tests {
             ..Scripted::new(json!({"keepOpen":true,"steps":[
                 opening(),
                 turn_sending(patch("outside", json!({"path":"/elsewhere/a","kind":{"type":"update"}}))),
+                told(),
                 answered("outside", "decline", patch("moved", json!({
                     "path":"/work/a","kind":{"type":"update","move_path":"/elsewhere/a"}
                 }))),
+                told(),
                 answered("moved", "decline", patch("reference", json!({
                     "path":"/work/reference/a","kind":{"type":"update"}
                 }))),
+                told(),
                 answered("reference", "decline", patch("into-reference", json!({
                     "path":"/work/a","kind":{"type":"update","move_path":"/work/reference/a"}
                 }))),
                 // A patch is judged whole and as it was last told.
+                told(),
                 answered("into-reference", "decline", vec![
                     json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"grown","type":"fileChange","changes":[inside]}}}),
                     json!({"jsonrpc":"2.0","method":"item/fileChange/patchUpdated","params":{"itemId":"grown","changes":[inside, {"path":"/work/reference/a","kind":{"type":"update"}}]}}),
                     json!({"jsonrpc":"2.0","id":"grown","method":"item/fileChange/requestApproval","params":{"itemId":"grown"}}),
                 ]),
+                told(),
                 answered("grown", "decline", vec![
                     json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"root","type":"fileChange","changes":[inside]}}}),
                     json!({"jsonrpc":"2.0","id":"root","method":"item/fileChange/requestApproval","params":{"itemId":"root","grantRoot":"/work/reference"}}),
                 ]),
+                told(),
                 answered("root", "decline", vec![
                     json!({"jsonrpc":"2.0","id":"unknown","method":"item/fileChange/requestApproval","params":{"itemId":"never-announced"}}),
                 ]),
@@ -3912,6 +3966,11 @@ mod tests {
                 turn_sending([
                     started("fake-thread", "fake-turn"),
                     started("agent-thread", "agent-turn"),
+                    json!({"jsonrpc":"2.0","method":"rawResponseItem/completed","params":{
+                        "threadId":"agent-thread","turnId":"agent-turn","item":{
+                            "type":"function_call","name":"exec_command","call_id":"c","arguments":"{\"cmd\":\"make\"}"
+                        }
+                    }}),
                     json!({"jsonrpc":"2.0","id":"command","method":"item/commandExecution/requestApproval","params":{
                         "threadId":"agent-thread","turnId":"agent-turn","itemId":"c","command":"make","cwd":"/work"
                     }}),
