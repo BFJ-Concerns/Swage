@@ -1074,6 +1074,12 @@ impl SecretManager {
     ) -> Result<ResolvedSecret, GatewayError> {
         let BackendValue { value, observed_at } = self.read_backend_value(&record).await?;
         validate_resolved_material(&record.material_kind, &value)?;
+        // It is masked before anything is given it. What the last reading of
+        // every value found can be out of date: a file may have been
+        // rewritten since.
+        self.storage
+            .registered_secret_values()
+            .keep_read(record.id, &value);
         used["observed_at"] = json!(observed_at);
         self.audit_secret_event_for_session(
             &record,
@@ -1170,7 +1176,12 @@ impl SecretManager {
     /// say whether it could be.
     async fn read_from_its_store(&self, record: &SecretRecord) -> bool {
         match self.read_backend_value(record).await {
-            Ok(_) => true,
+            Ok(read) => {
+                self.storage
+                    .registered_secret_values()
+                    .keep_read(record.id, &read.value);
+                true
+            }
             Err(error) => {
                 tracing::warn!(secret = %record.id, %error, "a login in the person's password store could not be read, so it is not masked until it is used");
                 false
@@ -1361,16 +1372,10 @@ impl SecretManager {
                 })
             }
             FILE_BACKEND => read_file_backend(record).await,
-            COMMAND_BACKEND => {
-                let value = other_store::read(record).await?;
-                self.storage
-                    .registered_secret_values()
-                    .keep_read(record.id, &value);
-                Ok(BackendValue {
-                    value,
-                    observed_at: None,
-                })
-            }
+            COMMAND_BACKEND => Ok(BackendValue {
+                value: other_store::read(record).await?,
+                observed_at: None,
+            }),
             other => Err(GatewayError::ValidationError(format!(
                 "unsupported secret backend '{other}'"
             ))),
@@ -2320,6 +2325,29 @@ pub(crate) mod tests {
             values,
             vec!["file-value".to_string(), "managed-value".to_string()]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_rewritten_since_the_last_reading_is_masked_as_it_is_given() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "the-first-value").unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage.clone());
+        let mail = manager
+            .create_secret(CreateSecretRequest {
+                material_kind: "password".into(),
+                ..file_secret("mail", file.path(), None)
+            })
+            .await
+            .unwrap();
+        manager.known_values().await.unwrap();
+        std::fs::write(file.path(), "a-second-value").unwrap();
+
+        let given = manager.login_value(mail.id, None, json!({})).await.unwrap();
+        assert_eq!(given.value, "a-second-value");
+        let mut printed = "it printed a-second-value".to_string();
+        assert!(storage.registered_secret_values().mask(&mut printed));
+        assert_eq!(printed, "it printed [REDACTED_SECRET]");
     }
 
     #[tokio::test(flavor = "multi_thread")]

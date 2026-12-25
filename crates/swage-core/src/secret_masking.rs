@@ -120,9 +120,13 @@ impl SecretValuesRead {
                 .into_iter()
                 .filter_map(|(id, value)| {
                     let began = self.began;
-                    let last = value
-                        .map(|value| ReadValue { value, began })
-                        .or_else(|| earlier.remove(&id))?;
+                    // One read on its own since this reading began is newer.
+                    let last = match (value, earlier.remove(&id)) {
+                        (Some(value), last) if last.as_ref().is_none_or(|it| it.began < began) => {
+                            ReadValue { value, began }
+                        }
+                        (_, last) => last?,
+                    };
                     Some((id, last))
                 })
                 .collect();
@@ -1399,6 +1403,24 @@ mod tests {
         // Once the secret is gone, so is its value.
         drop(values.begin_read().finish(Vec::new()));
         assert!(!values.holds_any("a correct horse"));
+    }
+
+    #[test]
+    fn a_value_read_on_its_own_outlasts_a_reading_that_found_the_one_before_it() {
+        let values = RegisteredSecretValues::default();
+        let mail = Uuid::new_v4();
+        let begun_before = values.begin_read();
+        values.keep_read(mail, "battery staple");
+        drop(begun_before.finish(vec![(mail, Some("correct horse".into()))]));
+        assert!(values.holds_any("a battery staple"));
+        // A reading begun since has the newer value.
+        drop(
+            values
+                .begin_read()
+                .finish(vec![(mail, Some("a third value".into()))]),
+        );
+        assert!(values.holds_any("a third value"));
+        assert!(!values.holds_any("a battery staple"));
     }
 
     #[test]
