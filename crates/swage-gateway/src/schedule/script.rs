@@ -297,6 +297,18 @@ async fn keep(state: &AppState, run_id: Uuid, record: &ScriptRun) -> Result<(), 
     Ok(())
 }
 
+/// Where what a schedule does with no model involved runs.
+pub(super) fn command_place(schedule: &Schedule) -> CommandPlace {
+    match &schedule.session_policy {
+        SessionPolicy::Fresh { topic_id, agent_id } => CommandPlace::Topic {
+            topic_id: topic_id.expect("stored fresh policy has a scope id"),
+            agent_id: agent_id.clone(),
+            folder: schedule.id,
+        },
+        SessionPolicy::Continuation { session_id } => CommandPlace::Session(*session_id),
+    }
+}
+
 /// Run the script until it ends, is stopped, or its run is gone with the
 /// schedule it belonged to.
 async fn run_to_its_end(
@@ -307,14 +319,7 @@ async fn run_to_its_end(
     work: &HandedWork,
 ) -> Result<CommandEnding, GatewayError> {
     let RunningScript { run_id, stop, .. } = running;
-    let place = match &schedule.session_policy {
-        SessionPolicy::Fresh { topic_id, agent_id } => CommandPlace::Topic {
-            topic_id: topic_id.expect("stored fresh policy has a scope id"),
-            agent_id: agent_id.clone(),
-            folder: schedule.id,
-        },
-        SessionPolicy::Continuation { session_id } => CommandPlace::Session(*session_id),
-    };
+    let place = command_place(schedule);
     let mut command = crate::heap_future::build(|| {
         run_unattended_command(
             state,

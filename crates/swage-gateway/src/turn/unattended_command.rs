@@ -234,11 +234,37 @@ pub(crate) async fn run_unattended_command(
     ending
 }
 
-async fn resolve(
+/// The limits that `work` puts on what is done for an agent at `place` before
+/// it is woken, and how freely the place then runs. `None` where nobody
+/// handed on the work.
+pub(crate) async fn handed_on_at(
     state: &AppState,
     place: CommandPlace,
-    command: &UnattendedCommand<'_>,
-) -> Result<Resolved, GatewayError> {
+    work: &HandedWork,
+) -> Result<Option<(HandedOn, PermissionChoice)>, GatewayError> {
+    let at = configure(state, place, work).await?;
+    let permission = at.config.permission_choice();
+    Ok(at.handed_on.map(|handed_on| (handed_on, permission)))
+}
+
+/// How an agent runs at a place, held to the limits of its work.
+struct Configured {
+    topic: swage_storage::model::Topic,
+    session: Option<swage_storage::Session>,
+    agent_id: String,
+    folder: Uuid,
+    /// How freely the place runs of itself; none for a session that has not
+    /// settled it yet.
+    own: Option<PermissionChoice>,
+    config: swage_config::ResolvedConfig,
+    handed_on: Option<HandedOn>,
+}
+
+async fn configure(
+    state: &AppState,
+    place: CommandPlace,
+    work: &HandedWork,
+) -> Result<Configured, GatewayError> {
     match place {
         CommandPlace::Session(session_id) => {
             let mut session = state
@@ -249,37 +275,15 @@ async fn resolve(
             reauthorise_worker_placement_for_turn(state, &mut session).await?;
             let topic = topic(state, session.topic_id).await?;
             let (config, _, handed_on) =
-                resolve_turn_config_within(state, &topic.location(), &session, None, command.work)
-                    .await?;
-            // As for a turn, the first use of a session settles its preset.
-            if let Some(own) = session.permission_choice() {
-                record_held(state, command.audited_to(Some(session.id)), own, &config).await?;
-            }
-            let (mut agent_config, _) = build_agent_config_for_topic_workspace(
-                state,
-                session.agent_id.clone(),
-                &config,
-                None,
-                &topic,
-                session.id,
-                session.active_workspace_attachment_id,
-            )
-            .await;
-            if let Some(path) = worker_placement_path(session.metadata.as_ref()) {
-                agent_config = in_placement(agent_config, path);
-            }
-            agent_config.tool_output_directory = Some(session_tool_output_directory(
-                &state.config_root,
-                &topic.location(),
-                session.id,
-                session.metadata.as_ref(),
-            ));
-            Ok(Resolved {
+                resolve_turn_config_within(state, &topic.location(), &session, None, work).await?;
+            Ok(Configured {
                 topic,
+                agent_id: session.agent_id.clone(),
                 folder: session.id,
+                // As for a turn, the first use of a session settles its preset.
+                own: session.permission_choice(),
                 session: Some(session),
                 config,
-                agent_config,
                 handed_on,
             })
         }
@@ -291,23 +295,70 @@ async fn resolve(
             let topic = topic(state, topic_id).await?;
             let mut config =
                 load_agent_config(state, &topic.location(), &agent_id, topic_id, None).await?;
-            let own = config.permission_choice();
-            let handed_on = command.work.take_up(state, None, &mut config).await?;
-            record_held(state, command.audited_to(None), own, &config).await?;
-            let (agent_config, _) = build_agent_config_for_topic_workspace(
-                state, agent_id, &config, None, &topic, folder, None,
-            )
-            .await;
-            Ok(Resolved {
+            let own = Some(config.permission_choice());
+            let handed_on = work.take_up(state, None, &mut config).await?;
+            Ok(Configured {
                 topic,
                 session: None,
+                agent_id,
                 folder,
+                own,
                 config,
-                agent_config,
                 handed_on,
             })
         }
     }
+}
+
+async fn resolve(
+    state: &AppState,
+    place: CommandPlace,
+    command: &UnattendedCommand<'_>,
+) -> Result<Resolved, GatewayError> {
+    let Configured {
+        topic,
+        session,
+        agent_id,
+        folder,
+        own,
+        config,
+        handed_on,
+    } = configure(state, place, command.work).await?;
+    if let Some(own) = own {
+        let audited_to = command.audited_to(session.as_ref().map(|session| session.id));
+        record_held(state, audited_to, own, &config).await?;
+    }
+    let (mut agent_config, _) = build_agent_config_for_topic_workspace(
+        state,
+        agent_id,
+        &config,
+        None,
+        &topic,
+        folder,
+        session
+            .as_ref()
+            .and_then(|session| session.active_workspace_attachment_id),
+    )
+    .await;
+    if let Some(session) = &session {
+        if let Some(path) = worker_placement_path(session.metadata.as_ref()) {
+            agent_config = in_placement(agent_config, path);
+        }
+        agent_config.tool_output_directory = Some(session_tool_output_directory(
+            &state.config_root,
+            &topic.location(),
+            session.id,
+            session.metadata.as_ref(),
+        ));
+    }
+    Ok(Resolved {
+        topic,
+        session,
+        folder,
+        config,
+        agent_config,
+        handed_on,
+    })
 }
 
 /// Record that a command runs under less than its place does, where it does.

@@ -233,6 +233,11 @@ impl HandedWork {
 }
 
 impl HandedOn {
+    /// How the run that handed on the work stands towards `asked`.
+    pub(crate) fn standing(&self, asked: &Resource) -> Standing {
+        self.access.standing(asked)
+    }
+
     /// Whether an answer kept for the turn's own conversation still opens
     /// `subject`. The answer was not given to the run that handed on the
     /// work.

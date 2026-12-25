@@ -77,7 +77,7 @@ mod turn_input;
 pub(crate) mod turn_release;
 mod unattended_command;
 pub(crate) use unattended_command::{
-    CommandEnding, CommandPlace, UnattendedCommand, run_unattended_command,
+    CommandEnding, CommandPlace, UnattendedCommand, handed_on_at, run_unattended_command,
 };
 mod workspace;
 pub(crate) use workspace::expand_require_approval_entries;

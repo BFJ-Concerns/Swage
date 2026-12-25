@@ -27,13 +27,15 @@ use uuid::Uuid;
 
 use std::sync::{Arc, OnceLock};
 use swage_core::{ChatMessage, CompletionRequest, GatewayError, Role, StorageError};
+use swage_protocol::client::question::LocationAccess;
+use swage_protocol::client::resource::{RefusedBecause, Resource, Standing};
 use swage_protocol::client::schedule as wire;
 
 use swage_storage::{
-    GateConfig, GateDecision, GateVerdict, NewAuditEvent, NewSchedule, NewScheduleRun, Schedule,
-    ScheduleCreator, ScheduleKind, ScheduleRun, ScheduleRunState, ScheduleRunTrigger,
-    ScheduleRunUpdate, ScheduleScript, ScheduleStatus, ScriptFollowUp, ScriptRun, SessionPolicy,
-    SkipReason, Storage, UpdateSchedule,
+    DecidedFor, Decision, GateConfig, GateDecision, GateVerdict, NewAuditEvent, NewSchedule,
+    NewScheduleRun, ResourceDecision, Schedule, ScheduleCreator, ScheduleKind, ScheduleRun,
+    ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleScript, ScheduleStatus,
+    ScriptFollowUp, ScriptRun, SessionPolicy, SkipReason, Storage, UpdateSchedule,
 };
 
 use crate::channel_gateway::{
@@ -1702,7 +1704,8 @@ async fn run_body(
     };
 
     if let Some(gate) = &schedule.gate {
-        let decision = run_gate_check(state, schedule, gate, script_output.as_deref())
+        let withheld = withheld_from_gate(state, schedule, gate, run.id, &work).await?;
+        let decision = run_gate_check(state, schedule, gate, &withheld, script_output.as_deref())
             .await
             .map_err(|error| RunFailure {
                 // Fail closed: an unreachable gate fails the run visibly
@@ -2372,7 +2375,8 @@ enum FileObservationStatus {
     /// The path leaves the trusted workspace (a symlink out, a parent
     /// segment), so it is not read.
     OutsideWorkspace,
-    /// The session has no trusted, readable workspace to read it from.
+    /// The session has no trusted, readable workspace to read it from, or the
+    /// agent that made the schedule was not given it to read.
     Unobservable,
     /// Present but not a regular file, or unreadable; `detail` says why.
     Unreadable,
@@ -2601,9 +2605,11 @@ async fn digest_transition_hook(storage: &Arc<dyn Storage>, schedule_id: Uuid) {
 }
 
 /// Read the gate's state digest and acknowledge the workflow endings it includes.
+/// The files in `withheld` are not looked at ([`withheld_from_gate`]).
 async fn read_gate_state_digest(
     storage: &Arc<dyn Storage>,
     schedule: &Schedule,
+    withheld: &[String],
 ) -> Result<GateStateDigest, GatewayError> {
     let runs = storage.list_schedule_runs(schedule.id).await?;
     let recent_runs = runs
@@ -2730,16 +2736,20 @@ async fn read_gate_state_digest(
         let workspace = scheduled_session_workspace(storage, schedule).await?;
         for observation in declared {
             let swage_storage::GateObservation::File { path } = observation;
+            let unobservable = |detail| DigestObservation::File {
+                path: path.clone(),
+                status: FileObservationStatus::Unobservable,
+                size_bytes: None,
+                modified_at: None,
+                excerpt: None,
+                detail,
+            };
             observations.push(match &workspace {
+                _ if withheld.contains(path) => unobservable(None),
                 Some(root) => observe_file(root, path).await,
-                None => DigestObservation::File {
-                    path: path.clone(),
-                    status: FileObservationStatus::Unobservable,
-                    size_bytes: None,
-                    modified_at: None,
-                    excerpt: None,
-                    detail: Some("the scheduled session has no trusted, readable workspace".into()),
-                },
+                None => unobservable(Some(
+                    "the scheduled session has no trusted, readable workspace".into(),
+                )),
             });
         }
     }
@@ -2779,10 +2789,74 @@ fn excerpt(text: &str, limit: usize) -> String {
     excerpt
 }
 
+/// Of the files `gate` looks at, those that whoever handed on the schedule
+/// was not given to read and could not have had by naming them: nobody is
+/// there to ask. Each is recorded on the run as refused.
+async fn withheld_from_gate(
+    state: &AppState,
+    schedule: &Schedule,
+    gate: &GateConfig,
+    run_id: Uuid,
+    work: &HandedWork,
+) -> Result<Vec<String>, GatewayError> {
+    if gate.observations.is_empty() {
+        return Ok(Vec::new());
+    }
+    let place = script::command_place(schedule);
+    let Some((handed_on, permission)) = crate::turn::handed_on_at(state, place, work).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(root) = scheduled_session_workspace(&state.storage, schedule).await? else {
+        return Ok(Vec::new());
+    };
+    let mut withheld = Vec::new();
+    for swage_storage::GateObservation::File { path } in &gate.observations {
+        let file = root.join(path);
+        let resolved = file
+            .canonicalize()
+            .ok()
+            .or_else(|| crate::tool::workspace::resolve_missing(&file));
+        // One that leads out of the workspace is not read for anybody.
+        let Some(resource) = resolved
+            .filter(|_| gate_observation_path_is_relative(path))
+            .and_then(|file| Some(Resource::folder(file.to_str()?, LocationAccess::Read)))
+        else {
+            continue;
+        };
+        let standing = handed_on.standing(&resource);
+        if standing <= Standing::CanTake {
+            continue;
+        }
+        let because = (standing == Standing::MustAsk).then_some(RefusedBecause::NobodyToAsk);
+        state
+            .storage
+            .create_audit_event(
+                ResourceDecision {
+                    session_id: continued_session(&schedule.session_policy),
+                    owner: DecidedFor::ScheduleRun {
+                        schedule_run_id: run_id,
+                    },
+                    tool: "schedule",
+                    call_id: None,
+                    resource: Some(&resource),
+                    standing,
+                    decision: &Decision::Refused(because),
+                    permission,
+                    limits_handed_on: Some(true),
+                }
+                .into(),
+            )
+            .await?;
+        withheld.push(path.clone());
+    }
+    Ok(withheld)
+}
+
 async fn run_gate_check(
     state: &AppState,
     schedule: &Schedule,
     gate: &GateConfig,
+    withheld: &[String],
     script_output: Option<&str>,
 ) -> Result<GateDecision, GatewayError> {
     let config = state.active_config();
@@ -2796,7 +2870,7 @@ async fn run_gate_check(
                 ))
             })?;
 
-    let mut digest = read_gate_state_digest(&state.storage, schedule).await?;
+    let mut digest = read_gate_state_digest(&state.storage, schedule, withheld).await?;
     digest.script_output = script_output.map(|output| excerpt(output, SCRIPT_EXCERPT_CHARS));
     let prompt = build_gate_prompt(schedule, gate, &digest);
     // The check runs before any turn of the schedule's, so in no session:
@@ -3127,6 +3201,9 @@ fn map_run(run: ScheduleRun) -> wire::ScheduleRun {
 }
 
 #[cfg(test)]
+mod gate_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3426,7 +3503,7 @@ mod tests {
             .await
             .expect("pending run");
 
-        let digest = read_gate_state_digest(&dyn_storage, &schedule)
+        let digest = read_gate_state_digest(&dyn_storage, &schedule, &[])
             .await
             .expect("digest");
 
@@ -3627,7 +3704,7 @@ mod tests {
             .await
             .expect("schedule");
 
-        let digest = read_gate_state_digest(&dyn_storage, &schedule)
+        let digest = read_gate_state_digest(&dyn_storage, &schedule, &[])
             .await
             .expect("digest");
         let statuses: Vec<(&str, FileObservationStatus)> = digest
@@ -3686,7 +3763,7 @@ mod tests {
             .delete_workspace_attachment(attachment.id)
             .await
             .expect("detach");
-        let digest = read_gate_state_digest(&dyn_storage, &bare)
+        let digest = read_gate_state_digest(&dyn_storage, &bare, &[])
             .await
             .expect("digest");
         assert!(digest.observations.iter().all(|observation| {
@@ -3797,7 +3874,9 @@ mod tests {
             .unwrap()
             .insert(schedule.id, ending.id);
         let storage: Arc<dyn Storage> = storage;
-        let digest = read_gate_state_digest(&storage, &schedule).await.unwrap();
+        let digest = read_gate_state_digest(&storage, &schedule, &[])
+            .await
+            .unwrap();
         let count = digest
             .open_workflow_runs
             .iter()
@@ -3865,7 +3944,9 @@ mod tests {
             .unwrap()
             .insert(schedule.id, ending.id);
         let storage: Arc<dyn Storage> = storage;
-        let digest = read_gate_state_digest(&storage, &schedule).await.unwrap();
+        let digest = read_gate_state_digest(&storage, &schedule, &[])
+            .await
+            .unwrap();
         assert!(
             digest
                 .open_workflow_runs
@@ -3877,7 +3958,9 @@ mod tests {
 
         let mut later = Vec::new();
         loop {
-            let next = read_gate_state_digest(&storage, &schedule).await.unwrap();
+            let next = read_gate_state_digest(&storage, &schedule, &[])
+                .await
+                .unwrap();
             later.extend(next.ended_workflow_runs.iter().map(|run| run.run_id));
             if !next.more_ended_workflow_runs {
                 break;
@@ -4005,7 +4088,7 @@ mod tests {
             .await
             .expect("schedule");
 
-        let digest = read_gate_state_digest(&dyn_storage, &schedule)
+        let digest = read_gate_state_digest(&dyn_storage, &schedule, &[])
             .await
             .expect("digest");
 
@@ -4029,7 +4112,7 @@ mod tests {
             serde_json::json!(ended.id),
             "the gate includes the earliest unseen ending first"
         );
-        let next = read_gate_state_digest(&dyn_storage, &schedule)
+        let next = read_gate_state_digest(&dyn_storage, &schedule, &[])
             .await
             .expect("next digest");
         assert_eq!(next.ended_workflow_runs.len(), 1);
@@ -4100,7 +4183,7 @@ mod tests {
             .mark_workflow_run_event_delivered(holding.id, extra.seq, 0)
             .await
             .unwrap();
-        let exact = read_gate_state_digest(&dyn_storage, &schedule)
+        let exact = read_gate_state_digest(&dyn_storage, &schedule, &[])
             .await
             .unwrap();
         assert_eq!(exact.open_workflow_runs.len(), GATE_DIGEST_RUNS);
