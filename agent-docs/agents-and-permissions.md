@@ -698,7 +698,9 @@ changes apply to new turns.
 `PermissionPreset` (`swage-protocol/src/client/permission.rs`) is one of
 `read_only`, `workspace` (default), `takes_what_it_needs`,
 `unrestricted_but_asks` or `unrestricted`, from the narrowest
-(`is_narrower_than`). The scope default is
+(`is_narrower_than`). `takes_what_it_needs` and `unrestricted_but_asks` are
+offered on no page and by no tool until every gate asks `RunAccess`: sites and
+file tools still ask about what is not listed, and the sandbox stays. The scope default is
 `permission_preset` at the top level of the configuration, a topic's over
 the install's. A session stores its own in `sessions.permission_preset`,
 settled from the scope default the first time the session is resolved
@@ -880,13 +882,19 @@ Three things make a call wait for the person's yes, whoever attends:
 - `Tool::changes_limits`: the call changes what holds an agent. It asks in
   every preset, by itself each time (`Resource::is_the_limits`), and offers
   `once` alone. A resource tool names such operations in its `limits`. Only
-  `dangerously_skip_permissions` passes it.
+  `dangerously_skip_permissions` passes it. Where only what is stored tells
+  whether a call does so, the tool asks as it runs: `agent_definition` does
+  for a `create` or `delete` that changes the tools an existing agent of that
+  id may call (`changed_tools`).
 - The list `waits_for_yes` (install, topic; `WaitsForYes` in
   `swage-protocol/src/client/resource.rs`): resources by their
   [`Resource`] name, or `private` for the private places together. Shipped:
   `administrator`, `unconfined`, `private`. `turn/access.rs::waits_for_a_yes`
   adds `the_limits()`, and with `administrator` the root sockets of Docker
-  and Podman. A `tool:` entry is refused in favour of `require_approval`.
+  and Podman. A `tool:` entry is refused in favour of `require_approval`. A
+  `login:` entry is asked about where the secret would be resolved
+  (`TurnAccess::obtain_login`), with a `secret` question; a review of the call
+  that asked just that is not repeated.
 
 `RunAccess::asks` holds the list as a turn reads it. `RunAccess::apart` holds
 the private places whether or not they are listed, so a folder around one
@@ -1500,6 +1508,12 @@ closed `<details>`.
 | The person sends another message while a turn waits | `waiting::let_go` hands the question to the session and the turn goes on |
 | The gateway stops | `waiting::keep_through_restart` does the same; `unsandboxed` and hook questions expire instead |
 | The answer comes | `waiting::decide` remembers it, or keeps it on the row for `use_answer` to spend once, and queues a platform message that starts the work again |
+
+Several questions can be open at once. An answer in words goes to one a turn
+waits on before any the conversation keeps, and to the first asked of either
+(`in_words::open_in`); the page's card shows the same one. The inbox of the
+linked chats is read by one drain at a time, and a reply leaves it before its
+answer is given, so no reply answers two questions.
 
 A person's message that is an answer and nothing more is taken as one
 (`question/in_words.rs`): over the WebSocket, from a channel and from

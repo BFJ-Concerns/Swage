@@ -623,7 +623,7 @@ turns.
 
 ### Permission presets
 
-Every session runs under one of five presets. The grants still decide which
+Every session runs under one of three presets. The grants still decide which
 tools a session may call; a preset decides how those granted calls are
 reviewed and confined.
 
@@ -645,15 +645,10 @@ reviewed and confined.
   asks you about one thing: a change to how freely agents run or to the list
   of [what waits for your yes](#what-waits-for-your-yes). So you can tell its
   agent to let itself do more, and say yes.
-- **Gets what it needs** runs commands inside the sandbox and lets the agent
-  have any folder, site or tool it names, without asking, except what is on
-  the list of [what waits for your yes](#what-waits-for-your-yes).
-- **No limits, but the list asks** runs commands without the sandbox and asks
-  only for what is on that list.
 - **Unrestricted** asks nothing and runs commands without the sandbox. A
   location or site it reaches without asking is still recorded in the audit
   trail. The one thing it still asks about is a change to how freely agents
-  run or to the list.
+  run or to the list of [what waits for your yes](#what-waits-for-your-yes).
 
 A new session takes its scope's default: `permission_preset` in a topic's
 configuration over the install's, which can also be set under **Settings →
@@ -732,8 +727,12 @@ A name is its kind, a colon and which one: `folder:`, `folder.read:`,
 tool, put it in `require_approval`, which can also set how long its question
 waits.
 
-Taking `private` off lets an agent name a private place and have it. A folder
-around one still never opens it.
+A login on the list is asked about each time an agent would enter it, on its
+own site too, until you say yes for longer than the one time. One that is not
+listed is entered on the site you stored it for.
+
+A folder an agent has never opens a private place inside it, whether or not
+`private` is on the list.
 
 ### Tools a definition names but does not get
 
