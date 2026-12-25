@@ -1515,7 +1515,8 @@ closed `<details>`.
 
 Several questions can be open at once. An answer in words goes to one a turn
 waits on before any the conversation keeps, and to the first asked of either
-(`in_words::open_in`); the page's card shows the same one. The inbox of the
+(`in_words::open_in`); the page's card shows the same one. `unrestricted` is
+answered in the control that raised it, never in words. The inbox of the
 linked chats is read by one drain at a time, and a reply leaves it before its
 answer is given, so no reply answers two questions.
 

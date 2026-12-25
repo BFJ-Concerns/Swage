@@ -616,7 +616,8 @@ impl QuestionSubject {
 
     /// Whether an answer in words, spoken, typed or sent from a linked chat,
     /// may allow this. Every question that asks for a yes and nothing more
-    /// can be; one that asks the person to do something themselves cannot.
+    /// can be, but for the switch to unrestricted, which is confirmed where it
+    /// is made; one that asks the person to do something themselves cannot.
     pub fn allowed_by_word(&self) -> bool {
         match self {
             Self::ToolCall { .. }
@@ -627,8 +628,8 @@ impl QuestionSubject {
             | Self::Resource { .. }
             | Self::KeepChange { .. }
             | Self::ScheduleNeeds { .. }
-            | Self::Unsandboxed
-            | Self::Unrestricted => true,
+            | Self::Unsandboxed => true,
+            Self::Unrestricted => false,
         }
     }
 

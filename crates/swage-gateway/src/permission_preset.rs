@@ -742,6 +742,22 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn words_in_the_conversation_do_not_answer_the_switch_to_unrestricted() {
+        let gateway = crate::question::fixture::started().await;
+        let (state, session_id) = (&gateway.state, gateway.session_id);
+        ask(state, session_id, PermissionPreset::Workspace).await;
+        let id = approval_id(&ask(state, session_id, PermissionPreset::Unrestricted).await);
+        for words in ["allow", "yes", "no"] {
+            let taken = crate::question::in_words::answer(state, session_id, words)
+                .await
+                .unwrap();
+            assert!(taken.is_none(), "{words}");
+        }
+        let [waiting] = gateway.waiting().await.try_into().unwrap();
+        assert_eq!(waiting.id, id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn an_unrestricted_confirmation_expires_and_refuses_a_late_answer() {
         let (state, storage, session_id, _root) = fixture(PermissionPreset::Workspace).await;
         state.runtime_config.write().unwrap().runtime.hitl.timeout = Some(1);

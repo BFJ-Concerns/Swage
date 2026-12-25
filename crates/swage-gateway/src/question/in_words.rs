@@ -206,6 +206,12 @@ impl Said {
         if self.of_a_change && !matches!(question.subject, QuestionSubject::KeepChange { .. }) {
             return None;
         }
+        // The switch is confirmed in the control the person makes it with. No
+        // conversation or chat shows the question, so words said there, a no
+        // included, are about something else.
+        if question.subject == QuestionSubject::Unrestricted {
+            return None;
+        }
         let scope = if self.allows {
             if !question.subject.allowed_by_word() {
                 return None;
