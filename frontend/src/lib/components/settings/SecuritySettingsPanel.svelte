@@ -263,7 +263,7 @@
         {#if proxied}
           {@render reachList("egress_hosts", "Hosts a command reaches through the recording proxy without the request being judged first, one to a line. *.example.org covers example.org and every name under it.", "*.example.org")}
         {/if}
-        {@render reachList("browser_hosts", "Sites an agent's browser opens without asking you, one to a line, including ones on this machine or your own network. Name the whole host, with no https:// and no *.", "wiki.example.org")}
+        {@render reachList("browser_hosts", "Sites an agent's browser opens without asking you, one to a line, including ones on this machine or your own network. Name the whole host, with no https:// and no *. An agent can also fetch a page from a listed site without a browser.", "wiki.example.org")}
         <div class="setting" class:stacked={approvalMode === "own"}>
           <label class="setting-text" for="security-approvals">{labels.require_approval}</label>
           <div class="setting-control stack">

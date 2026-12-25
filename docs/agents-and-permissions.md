@@ -709,8 +709,11 @@ agent's browser opens without asking you (`tools.browser.allow_hosts`), one
 to a line, including ones on this machine or your own network. An entry is
 one whole host, such as `wiki.example.org`, `192.168.1.20` or `[::1]`, with
 no scheme, port, path or `*`. A topic's own list stands in place of the
-install's. Swage's own address is refused whatever the list says. An agent
-you grant `security_settings` can change the list for you.
+install's. Swage's own address is refused whatever the list says. A listed
+site is also open to `url_fetch` and, where the sandbox's network is `proxy`,
+to commands. A whole host listed under `sandbox.egress_hosts` opens in the
+browser in the same way. An agent you grant `security_settings` can change
+the list for you.
 
 ### Asking before changes
 
