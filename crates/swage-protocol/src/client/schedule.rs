@@ -194,8 +194,9 @@ pub enum ScriptResult {
     Done,
     /// It ended badly, ran out of time, or could not be run.
     Failed,
-    /// It was stopped before it ended, because the gateway stopped or what
-    /// it belonged to was deleted or changed under it.
+    /// It was stopped before it ended: by a person or an agent, by the
+    /// gateway stopping, or because what it belonged to was deleted or
+    /// changed under it.
     Stopped,
 }
 

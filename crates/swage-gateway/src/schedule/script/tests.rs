@@ -480,41 +480,190 @@ async fn output_that_reads_like_an_error_label_is_sent_whole() {
     );
 }
 
+impl Fixture {
+    /// Fire `schedule_id` and answer once its script is running, with the
+    /// firing to await.
+    async fn begin(
+        &self,
+        schedule_id: Uuid,
+    ) -> tokio::task::JoinHandle<Result<wire::TriggerScheduleResponse, GatewayError>> {
+        let state = self.state.clone();
+        let firing =
+            tokio::spawn(
+                async move { crate::schedule::trigger_schedule(&state, schedule_id).await },
+            );
+        let begun = async {
+            while !self.marks(schedule_id).exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), begun)
+            .await
+            .expect("the script begins");
+        firing
+    }
+
+    /// Where a schedule's long script leaves its marks.
+    fn marks(&self, name: Uuid) -> std::path::PathBuf {
+        self._dir.path().join(format!("marks-{name}"))
+    }
+
+    /// Have `schedule_id` run a script that writes something, leaves a mark
+    /// and would leave another long after a test has ended it.
+    async fn give_long_script(&self, schedule_id: Uuid) {
+        let marks = self.marks(schedule_id);
+        let marks = marks.display();
+        crate::schedule::update_schedule(
+            &self.state,
+            schedule_id,
+            wire::UpdateScheduleRequest {
+                script: Some(wire::ScheduleScriptUpdate::Set(ScheduleScript {
+                    command: format!(
+                        "echo half; echo begun >> '{marks}'; sleep 2; echo went-on >> '{marks}'; sleep 120"
+                    ),
+                    then: ScriptFollowUp::DeliverOutput,
+                    timeout_secs: None,
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn ended(
+        firing: tokio::task::JoinHandle<Result<wire::TriggerScheduleResponse, GatewayError>>,
+    ) -> Result<wire::TriggerScheduleResponse, GatewayError> {
+        tokio::time::timeout(std::time::Duration::from_secs(30), firing)
+            .await
+            .expect("the run ends")
+            .unwrap()
+    }
+
+    /// That nothing of the script went on once its run had ended.
+    async fn assert_the_script_is_gone(&self, schedule_id: Uuid) {
+        tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+        let marks = tokio::fs::read_to_string(self.marks(schedule_id))
+            .await
+            .unwrap();
+        assert_eq!(marks, "begun\n");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_schedule_stops_its_script() {
     let fixture = fixture(0, |_| {}).await;
     let schedule = fixture
-        .schedule("sleep 120", ScriptFollowUp::DeliverOutput)
+        .schedule("true", ScriptFollowUp::DeliverOutput)
         .await;
-    let running = tokio::spawn({
-        let state = fixture.state.clone();
-        async move { crate::schedule::trigger_schedule(&state, schedule).await }
-    });
-    let begun = async {
-        while fixture
-            .storage
-            .latest_script_run(schedule)
-            .await
-            .unwrap()
-            .is_none()
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(20), begun)
-        .await
-        .expect("the script begins");
+    fixture.give_long_script(schedule).await;
+    let firing = fixture.begin(schedule).await;
 
     crate::schedule::delete_schedule(&fixture.state, schedule)
         .await
         .unwrap();
 
-    tokio::time::timeout(std::time::Duration::from_secs(30), running)
-        .await
-        .expect("the script ends with its schedule")
-        .unwrap()
-        .ok();
+    Fixture::ended(firing).await.ok();
     assert!(fixture.sent().await.is_empty());
+    assert!(
+        fixture
+            .state
+            .running_scripts
+            .stop(schedule, &RouteCaller::PERSON)
+            .is_none()
+    );
+}
+
+/// A script stopped by hand ends at once with its run, its schedule stays as
+/// it was, and nobody is sent word of a failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_script_is_stopped_and_its_schedule_stays() {
+    let fixture = fixture(0, |_| {}).await;
+    let schedule = fixture
+        .schedule("true", ScriptFollowUp::DeliverOutput)
+        .await;
+    fixture.give_long_script(schedule).await;
+    let stop = || crate::schedule::stop_script(&fixture.state, schedule, RouteCaller::PERSON);
+    stop().await.expect_err("nothing is running yet");
+    let firing = fixture.begin(schedule).await;
+
+    let answered = stop().await.unwrap();
+    let run = Fixture::ended(firing).await.unwrap().run;
+
+    assert_eq!(answered.id, run.id);
+    assert_eq!(run.state, ScheduleRunState::Failed, "{run:?}");
+    assert_eq!(
+        run.error_message.as_deref(),
+        Some("You stopped the script before it finished.")
+    );
+    let script = run.script.expect("the run keeps its script");
+    assert_eq!(script.result, Some(ScriptResult::Stopped));
+    assert_eq!(script.output, "half\n", "what it had written is kept");
+    fixture.assert_the_script_is_gone(schedule).await;
+    assert!(fixture.sent().await.is_empty());
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    let ended = events
+        .iter()
+        .find(|event| event.event_kind == "script_ended")
+        .expect("the ending's audit event");
+    assert_eq!(ended.metadata["stopped_by"], "user");
+
+    stop().await.expect_err("it is over");
+    let listed = crate::schedule::get_schedule_wire(&fixture.state, schedule)
+        .await
+        .unwrap();
+    assert_eq!(listed.status, wire::ScheduleStatus::Active);
+    assert!(listed.next_run_at.is_some());
+}
+
+/// An agent the person allows can stop one too, and the run says it was the
+/// agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_stops_a_running_script_as_itself() {
+    use swage_tool::tool::Tool as _;
+
+    let fixture = fixture(0, |_| {}).await;
+    let schedule = fixture
+        .schedule("true", ScriptFollowUp::DeliverOutput)
+        .await;
+    fixture.give_long_script(schedule).await;
+    let firing = fixture.begin(schedule).await;
+    let topic = fixture.storage.general_scope().await.unwrap();
+    let session = swage_storage::SessionStore::create_session(
+        fixture.storage.as_ref(),
+        swage_storage::fixtures::new_session(topic.id),
+    )
+    .await
+    .unwrap();
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let context = crate::tool_executor::GatewayToolContext::new(
+        &swage_tool::context::MockToolContext::new("gateway", session.id.to_string()),
+        events,
+        Arc::clone(&fixture.storage) as Arc<dyn Storage>,
+    )
+    .with_app_state(Some(fixture.state.clone()));
+
+    let answer = crate::tool::schedule::ScheduleTool
+        .execute(
+            json!({ "action": "stop_script", "schedule_id": schedule }),
+            &context,
+        )
+        .await
+        .unwrap();
+    let run = Fixture::ended(firing).await.unwrap().run;
+
+    assert_eq!(answer["run_id"], run.id.to_string());
+    assert_eq!(
+        run.error_message.as_deref(),
+        Some("An agent stopped the script before it finished.")
+    );
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.metadata["action"] == "stop_schedule_script"),
+        "{events:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

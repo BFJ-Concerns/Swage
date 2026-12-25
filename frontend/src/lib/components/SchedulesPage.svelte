@@ -15,6 +15,7 @@
     listSchedules,
     pauseSchedule,
     resumeSchedule,
+    stopScheduleScript,
     triggerSchedule,
     updateSchedule,
   } from "../api/operator";
@@ -27,6 +28,7 @@
   import { passedOneShot, runUnsettled, UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
   import { conversationPath } from "../router";
   import {
+    atItsScript,
     INTERVAL_UNITS,
     intervalParts,
     intervalText,
@@ -180,6 +182,13 @@
       const { run } = await triggerSchedule(schedule.id);
       openRunsId = schedule.id;
       return runNowWords(run);
+    });
+  }
+
+  function stopScript(schedule: Schedule): Promise<void> {
+    return act(schedule, async () => {
+      await stopScheduleScript(schedule.id);
+      return "Script stopped. The schedule goes on as before.";
     });
   }
 
@@ -528,6 +537,12 @@
   }
 </script>
 
+{#snippet stopControl(schedule: Schedule)}
+  <button type="button" class="btn small" onclick={() => stopScript(schedule)} disabled={busyId === schedule.id}>
+    <Icon name="stop" /><span>Stop the script</span>
+  </button>
+{/snippet}
+
 <div class="page-column schedules-page">
   <header class="page-head">
     <div>
@@ -780,7 +795,15 @@
             </div>
             {#if schedule.script}
               <div><dt>Script</dt><dd>{scriptWords(schedule.script)}</dd></div>
-              <div><dt>Script last ran</dt><dd>{lastScript ? scriptRunWords(lastScript) : "Not yet"}</dd></div>
+              <div>
+                <dt>Script last ran</dt>
+                <dd class="with-control">
+                  {lastScript ? scriptRunWords(lastScript) : "Not yet"}
+                  {#if lastScript && !lastScript.result}
+                    {@render stopControl(schedule)}
+                  {/if}
+                </dd>
+              </div>
             {/if}
             {#if schedule.gate}
               <div><dt>Check</dt><dd>{gateWords(schedule.gate)}</dd></div>
@@ -870,9 +893,12 @@
                     {#if run.session_id}
                       <a href={conversationPath(run.session_id)} onclick={follow}>Open its session</a>
                     {/if}
+                    {#if atItsScript(run)}
+                      {@render stopControl(schedule)}
+                    {/if}
                   </div>
                   {#if outcome}
-                    <p class="run-outcome" class:failed={run.state === "failed"}>{outcome}</p>
+                    <p class="run-outcome" class:failed={runRegister(run) === "trouble"}>{outcome}</p>
                   {/if}
                   {#if run.script?.result === "wake_agent"}
                     <p class="run-check">The script ran first and handed on to the agent.</p>
@@ -1025,12 +1051,14 @@
   .schedule-facts {
     display: flex;
     flex-wrap: wrap;
+    align-items: baseline;
     gap: var(--space-1) var(--space-5);
     font-size: var(--font-body-sm);
   }
 
   .schedule-facts div {
     display: flex;
+    align-items: baseline;
     gap: var(--space-2);
   }
 
@@ -1040,6 +1068,13 @@
 
   .schedule-facts dd {
     color: var(--ink-soft);
+  }
+
+  .schedule-facts .with-control {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
   }
 
   .script-reading {

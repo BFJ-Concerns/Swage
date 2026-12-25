@@ -43,6 +43,7 @@ use crate::config_change::{ConfigChange, RouteCaller, config_change_event, write
 use crate::service::ConversationService;
 use crate::state::AppState;
 use crate::work_behind::Behind;
+pub(crate) use script::RunningScripts;
 use script::ScriptOutcome;
 
 const SCHEDULE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
@@ -876,6 +877,36 @@ pub(crate) async fn fire_now(
     .await
 }
 
+/// Stop the script a schedule is running, for `caller`, and leave the
+/// schedule as it is. Its run ends unfinished and wakes no agent. Answers
+/// with the run as it stands, which is recorded as ended a moment later.
+pub(crate) async fn stop_script(
+    state: &AppState,
+    schedule_id: Uuid,
+    caller: RouteCaller,
+) -> Result<wire::ScheduleRun, GatewayError> {
+    let schedule = get_schedule(state, schedule_id).await?;
+    let run_id = state
+        .running_scripts
+        .stop(schedule_id, &caller)
+        .ok_or_else(|| {
+            GatewayError::ValidationError(
+                "This schedule is running no script now. It may have just ended.".into(),
+            )
+        })?;
+    let run = fetch_run(state, run_id).await?;
+    record_act(
+        state,
+        &caller,
+        &schedule,
+        &run,
+        "stop_schedule_script",
+        format!("{} stopped a schedule's script", caller.author()),
+    )
+    .await;
+    Ok(map_run(run))
+}
+
 async fn get_schedule(state: &AppState, schedule_id: Uuid) -> Result<Schedule, GatewayError> {
     state
         .storage
@@ -1397,6 +1428,26 @@ async fn record_firing(
     schedule: &Schedule,
     run: &ScheduleRun,
 ) {
+    record_act(
+        state,
+        caller,
+        schedule,
+        run,
+        "trigger_schedule",
+        format!("{} ran a schedule outside its timing", caller.author()),
+    )
+    .await;
+}
+
+/// Record what an agent did to a run as that agent's.
+async fn record_act(
+    state: &AppState,
+    caller: &RouteCaller,
+    schedule: &Schedule,
+    run: &ScheduleRun,
+    action: &'static str,
+    summary: String,
+) {
     let recorded = crate::stand_in::record(
         state,
         caller,
@@ -1405,14 +1456,14 @@ async fn record_firing(
             outlasts_session: true,
             entity_kind: "schedule_run",
             entity_id: run.id.to_string(),
-            action: "trigger_schedule",
-            summary: format!("{} ran a schedule outside its timing", caller.author()),
+            action,
+            summary,
             detail: serde_json::json!({ "schedule_id": schedule.id }),
         },
     )
     .await;
     if let Err(error) = recorded {
-        tracing::warn!(run_id = %run.id, error = error.message(), "a run's firing was not recorded");
+        tracing::warn!(run_id = %run.id, error = error.message(), action, "what an agent did to a run was not recorded");
     }
 }
 

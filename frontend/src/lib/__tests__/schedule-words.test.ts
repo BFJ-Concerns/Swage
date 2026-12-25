@@ -6,6 +6,7 @@ import {
   intervalParts,
   intervalText,
   momentWords,
+  runNowWords,
   runOutcomeWords,
   runRegister,
   runStateWords,
@@ -226,6 +227,20 @@ describe("run words", () => {
     expect(runStateWords(atItsScript)).toBe("Running its script");
     expect(runRegister(atItsScript)).toBe("in-motion");
     expect(runStateWords({ ...RUN, script: { ...SCRIPT_RUN, result: "wake_agent" } })).toBe("Waiting to start");
+  });
+
+  it("shows a run whose script was stopped as stopped and not as trouble", () => {
+    const stopped = {
+      ...RUN,
+      state: "failed",
+      error_message: "You stopped the script before it finished.",
+      script: { ...SCRIPT_RUN, result: "stopped" },
+    } as const;
+
+    expect(runStateWords(stopped)).toBe("Stopped");
+    expect(runRegister(stopped)).toBe("not-yet");
+    expect(runOutcomeWords(stopped)).toBe("You stopped the script before it finished.");
+    expect(runNowWords(stopped)).toBe("You stopped the script before it finished.");
   });
 
   it("explains a run that finished without a reply", () => {

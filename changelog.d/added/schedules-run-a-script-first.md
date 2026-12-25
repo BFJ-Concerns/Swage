@@ -3,5 +3,6 @@
   what it found to the agent, or be the whole job and have its output sent
   as it stands. Set one on the **Schedules** page under **Run a script
   first**, which also shows when it last ran and what it wrote, or ask an
-  agent to write one for you. A script that fails is reported on the page,
+  agent to write one for you. A running script can be stopped there without
+  deleting its schedule. A script that fails is reported on the page,
   under **Activity** and where the schedule delivers.

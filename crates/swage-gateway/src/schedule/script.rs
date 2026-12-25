@@ -15,6 +15,9 @@
 //! The run's row keeps the script as it ran and what it wrote, from its
 //! start, and its ending also lands in `audit_events`.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use chrono::Utc;
 use serde_json::Value;
 use swage_core::GatewayError;
@@ -23,9 +26,11 @@ use swage_storage::{
     NewAuditEvent, Schedule, ScheduleKind, ScheduleRunUpdate, ScheduleScript, ScriptFollowUp,
     ScriptResult, ScriptRun, SessionPolicy,
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::channel_gateway::{DeliveryAttribution, ScheduleRunAttribution};
+use crate::config_change::RouteCaller;
 use crate::state::AppState;
 use crate::tool::program_output::split_streams;
 use crate::turn::{
@@ -94,6 +99,18 @@ pub(super) fn validate_script(script: &ScheduleScript) -> Result<(), GatewayErro
     Ok(())
 }
 
+/// A script's place among those running, given up when dropped.
+struct EnteredScript {
+    scripts: RunningScripts,
+    schedule_id: Uuid,
+}
+
+impl Drop for EnteredScript {
+    fn drop(&mut self) {
+        self.scripts.entries().remove(&self.schedule_id);
+    }
+}
+
 /// Refuse a script that holds the value of a stored secret. Swage masks such
 /// a value in everything it saves, so the script kept would be another one,
 /// which could only fail.
@@ -117,6 +134,58 @@ pub(super) fn refuse_stored_secret(
     ))
 }
 
+/// The scripts running now, by schedule: each schedule has one run in flight
+/// at most, and so one script.
+#[derive(Clone, Default)]
+pub(crate) struct RunningScripts(Arc<Mutex<HashMap<Uuid, Arc<RunningScript>>>>);
+
+struct RunningScript {
+    run_id: Uuid,
+    stop: CancellationToken,
+    /// Who asked for it to stop.
+    stopped_by: Mutex<Option<RouteCaller>>,
+}
+
+impl RunningScript {
+    fn stopped_by(&self) -> Option<RouteCaller> {
+        self.stopped_by
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+}
+
+impl RunningScripts {
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Arc<RunningScript>>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Hold `script` as running until what is returned is dropped.
+    fn enter(&self, schedule_id: Uuid, script: Arc<RunningScript>) -> EnteredScript {
+        self.entries().insert(schedule_id, script);
+        EnteredScript {
+            scripts: self.clone(),
+            schedule_id,
+        }
+    }
+
+    /// Stop the schedule's script for `by`, and answer with the run it is
+    /// part of; `None` where the schedule is running no script. The script
+    /// is held as running meanwhile, so one stopped is never one already
+    /// judged.
+    pub(super) fn stop(&self, schedule_id: Uuid, by: &RouteCaller) -> Option<Uuid> {
+        let entries = self.entries();
+        let running = entries.get(&schedule_id)?;
+        running
+            .stopped_by
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_or_insert_with(|| by.clone());
+        running.stop.cancel();
+        Some(running.run_id)
+    }
+}
+
 /// Run the schedule's script for `run_id`, record it, and say what it came
 /// to. An error here is a record that could not be written: a script that
 /// went wrong is an outcome.
@@ -136,11 +205,27 @@ pub(super) async fn run_script(
         errors: String::new(),
         problem: None,
     };
+    let running = Arc::new(RunningScript {
+        run_id,
+        stop: state.shutdown_signal.child_token(),
+        stopped_by: Mutex::default(),
+    });
+    // Before the record says it runs, so that whoever reads it there can
+    // stop it.
+    let entered = state
+        .running_scripts
+        .enter(schedule.id, Arc::clone(&running));
     keep(state, run_id, &record).await?;
     super::notify_schedules_changed(state);
 
-    let ending = run_to_its_end(state, schedule, script, run_id).await;
-    let judged = judge(script.then, ending);
+    let ending = run_to_its_end(state, schedule, script, &running).await;
+    drop(entered);
+    let mut judged = judge(script.then, ending);
+    // Whoever stopped it was told so, and it may have ended that same moment.
+    if running.stopped_by().is_some() {
+        judged.result = ScriptResult::Stopped;
+        judged.problem = None;
+    }
     record.ended_at = Some(Utc::now());
     record.result = Some(judged.result);
     record.exit_code = judged.exit_code;
@@ -152,7 +237,7 @@ pub(super) async fn run_script(
     secrets.mask(&mut record.errors);
     secrets.mask_option(&mut record.problem);
     keep(state, run_id, &record).await?;
-    record_ending(state, schedule, run_id, &record).await?;
+    record_ending(state, schedule, &running, &record).await?;
 
     Ok(match judged.result {
         ScriptResult::NothingToDo => ScriptOutcome::NothingToDo,
@@ -172,10 +257,26 @@ pub(super) async fn run_script(
         }
         // Nothing went wrong with the script, so nobody is sent word of it.
         ScriptResult::Stopped => ScriptOutcome::Failed {
-            message: "The schedule's script was stopped before it finished.".into(),
+            message: stopped_words(state, &running),
             told: false,
         },
     })
+}
+
+/// Why a script was stopped, for the run it was part of.
+fn stopped_words(state: &AppState, running: &RunningScript) -> String {
+    match running.stopped_by() {
+        Some(by) if by.agent().is_some() => {
+            "An agent stopped the script before it finished.".into()
+        }
+        Some(_) => "You stopped the script before it finished.".into(),
+        None if state.shutdown_signal.is_cancelled() => {
+            crate::shutdown::SCHEDULE_INTERRUPTION_REASON.into()
+        }
+        None => "The script was stopped before it finished, because what its agent may do was \
+                 changed while it ran."
+            .into(),
+    }
 }
 
 async fn keep(state: &AppState, run_id: Uuid, record: &ScriptRun) -> Result<(), GatewayError> {
@@ -192,14 +293,15 @@ async fn keep(state: &AppState, run_id: Uuid, record: &ScriptRun) -> Result<(), 
     Ok(())
 }
 
-/// Run the script until it ends, the gateway stops, or its run is gone with
-/// the schedule it belonged to.
+/// Run the script until it ends, is stopped, or its run is gone with the
+/// schedule it belonged to.
 async fn run_to_its_end(
     state: &AppState,
     schedule: &Schedule,
     script: &ScheduleScript,
-    run_id: Uuid,
+    running: &RunningScript,
 ) -> Result<CommandEnding, GatewayError> {
+    let RunningScript { run_id, stop, .. } = running;
     let place = match &schedule.session_policy {
         SessionPolicy::Fresh { topic_id, agent_id } => CommandPlace::Topic {
             topic_id: topic_id.expect("stored fresh policy has a scope id"),
@@ -208,7 +310,6 @@ async fn run_to_its_end(
         },
         SessionPolicy::Continuation { session_id } => CommandPlace::Session(*session_id),
     };
-    let stop = state.shutdown_signal.child_token();
     let mut command = crate::heap_future::build(|| {
         run_unattended_command(
             state,
@@ -216,10 +317,10 @@ async fn run_to_its_end(
             UnattendedCommand {
                 command: &script.command,
                 timeout_secs: script.timeout_secs,
-                asked_for_by: BuildAuditSubject::ScheduleRun(run_id),
+                asked_for_by: BuildAuditSubject::ScheduleRun(*run_id),
                 called: "scheduled script",
             },
-            &stop,
+            stop,
         )
     });
     loop {
@@ -227,7 +328,7 @@ async fn run_to_its_end(
             biased;
             ending = &mut command => return ending,
             () = tokio::time::sleep(RUN_LOOKUP_INTERVAL) => {
-                if matches!(state.storage.get_schedule_run(run_id).await, Ok(None)) {
+                if matches!(state.storage.get_schedule_run(*run_id).await, Ok(None)) {
                     stop.cancel();
                 }
             }
@@ -343,7 +444,7 @@ fn read_wake_line(output: &str) -> (Option<bool>, &str) {
 async fn record_ending(
     state: &AppState,
     schedule: &Schedule,
-    run_id: Uuid,
+    running: &RunningScript,
     record: &ScriptRun,
 ) -> Result<(), GatewayError> {
     let took = record.ended_at.map(|ended| ended - record.started_at);
@@ -360,7 +461,7 @@ async fn record_ending(
             id: Uuid::new_v4().to_string(),
             session_id: None,
             entity_kind: "schedule_run".into(),
-            entity_id: run_id.to_string(),
+            entity_id: running.run_id.to_string(),
             event_kind: "script_ended".into(),
             summary: summary.into(),
             metadata: serde_json::json!({
@@ -369,6 +470,7 @@ async fn record_ending(
                 "then": record.script.then,
                 "exit_code": record.exit_code,
                 "problem": record.problem,
+                "stopped_by": running.stopped_by().map(|by| by.author().to_owned()),
                 "duration_ms": took.map(|took| took.num_milliseconds()),
             }),
         })

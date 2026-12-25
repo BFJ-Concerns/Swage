@@ -81,8 +81,13 @@ export function scriptTrouble(schedule: Schedule): string | null {
 }
 
 /** Whether a run is at its script, which comes before anything else it does. */
-function atItsScript(run: ScheduleRun): boolean {
+export function atItsScript(run: ScheduleRun): boolean {
   return run.state === "pending" && Boolean(run.script) && !run.script?.result;
+}
+
+/** Whether a run ended because its script was stopped, which is no failure of the script's. */
+function scriptStopped(run: ScheduleRun): boolean {
+  return run.state === "failed" && run.script?.result === "stopped";
 }
 
 const RUN_STATE_WORDS: Record<ScheduleRun["state"], string> = {
@@ -95,18 +100,21 @@ const RUN_STATE_WORDS: Record<ScheduleRun["state"], string> = {
 };
 
 export function runStateWords(run: ScheduleRun): string {
-  return atItsScript(run) ? "Running its script" : RUN_STATE_WORDS[run.state];
+  if (atItsScript(run)) return "Running its script";
+  return scriptStopped(run) ? "Stopped" : RUN_STATE_WORDS[run.state];
 }
 
 /** What came of asking for a run now: a run goes on after the answer, so only one that never began has an outcome to tell. */
 export function runNowWords(run: ScheduleRun): string {
   if (run.state === "skipped") return `The run was skipped. ${runOutcomeWords(run)}`;
+  if (scriptStopped(run)) return runOutcomeWords(run);
   if (run.state === "failed") return `The run failed. ${runOutcomeWords(run)}`;
   return "Run started.";
 }
 
 export function runRegister(run: ScheduleRun): Register {
   if (run.state === "completed" || run.state === "completed_empty") return "calm";
+  if (scriptStopped(run)) return "not-yet";
   if (run.state === "failed") return "trouble";
   if (run.state === "running" || atItsScript(run)) return "in-motion";
   return "not-yet";

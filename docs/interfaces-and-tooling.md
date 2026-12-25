@@ -1797,6 +1797,14 @@ wrote, the **Activity** page names the schedule, and a message goes where
 the schedule delivers. While the script goes on failing no further message
 is sent until it has worked again.
 
+**Stop the script** ends a script that is running. It stands beside the
+script on the schedule's card and beside the run in **Show its runs**. The run
+is recorded as stopped, no agent is woken, nothing is sent, and the schedule
+keeps its timing. A script that was running when Swage stopped or lost power is
+ended too. When Swage starts again its run is recorded as stopped and is not
+repeated: the script next runs at the schedule's next time, or when you choose
+**Run now** or **Run again**. Whatever it had already changed stays changed.
+
 A script that holds the value of a [secret stored in
 Swage](#secret-manager-and-backends) is refused when you save it, because
 Swage would blank the value out and leave a script that can only fail. Have

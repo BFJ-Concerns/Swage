@@ -9551,7 +9551,7 @@
         },
         {
           "const": "stopped",
-          "description": "It was stopped before it ended, because the gateway stopped or what\nit belonged to was deleted or changed under it.",
+          "description": "It was stopped before it ended: by a person or an agent, by the\ngateway stopping, or because what it belonged to was deleted or\nchanged under it.",
           "type": "string"
         }
       ]

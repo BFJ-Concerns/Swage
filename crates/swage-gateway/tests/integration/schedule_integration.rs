@@ -2306,7 +2306,9 @@ async fn assert_shutdown_accounts_for_in_flight_schedule(
     assert_eq!(run.output_text.as_deref(), partial_output);
     assert_eq!(
         run.error_message.as_deref(),
-        Some("gateway stopped while schedule run was running"),
+        Some(
+            "Swage stopped while this run was going, so it did not finish. It is not run again by itself."
+        ),
         "a shutdown-cancelled schedule must name the interruption"
     );
     let deliveries = state.storage.list_delivery_records().await.unwrap();
@@ -2484,7 +2486,7 @@ async fn restart_recovery_fails_runs_orphaned_by_a_previous_process() {
             run.error_message
                 .as_deref()
                 .unwrap()
-                .contains("gateway stopped")
+                .contains("Swage stopped")
         );
         assert!(run.completed_at.is_some());
         let records: Vec<_> = deliveries
@@ -2503,7 +2505,9 @@ async fn restart_recovery_fails_runs_orphaned_by_a_previous_process() {
         assert_eq!(record.error, run.error_message);
         assert_eq!(
             record.error.as_deref(),
-            Some("gateway stopped while schedule run was running")
+            Some(
+                "Swage stopped while this run was going, so it did not finish. It is not run again by itself."
+            )
         );
     }
     let existing: Vec<_> = deliveries

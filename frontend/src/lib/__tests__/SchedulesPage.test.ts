@@ -38,6 +38,7 @@ vi.mock("../api/operator", () => ({
   triggerSchedule: vi.fn(),
   pauseSchedule: vi.fn(),
   resumeSchedule: vi.fn(),
+  stopScheduleScript: vi.fn(),
   fetchScheduleRuns: vi.fn(),
   updateSchedule: vi.fn(),
   deleteSchedule: vi.fn(),
@@ -838,6 +839,43 @@ describe("SchedulesPage", () => {
     for (const signal of gatewaySignals) signal({ type: "schedules_changed" });
     await flushUi();
     expect(fact(item, "Script last ran")).toBe(`${momentWords(failed.started_at)}, found nothing to do`);
+    expect(item.querySelector(".notice.error")).toBeNull();
+  });
+
+  it("stops a running script from the schedule and from its run, and keeps the schedule", async () => {
+    const script = { command: "./long.sh", then: "deliver_output" } as const;
+    const running: ScriptRun = {
+      script, started_at: "2026-01-01T00:30:00Z", ended_at: null, result: null, exit_code: null, output: "", errors: "",
+    };
+    const stopped: ScriptRun = { ...running, ended_at: "2026-01-01T00:31:00Z", result: "stopped" };
+    const list = (last: ScriptRun, run: Partial<ScheduleRun>) => {
+      vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, script, last_script_run: last }] });
+      vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+        runs: [{ ...RUN, session_id: null, output_text: null, script: last, ...run }],
+      });
+    };
+    list(running, { state: "pending" });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Show its runs")!.click();
+    await flushUi();
+
+    const controls = () => [...item.querySelectorAll("button")].filter((button) => button.textContent?.trim() === "Stop the script");
+    expect(controls().map((button) => Boolean(button.closest("ol")))).toEqual([false, true]);
+    vi.mocked(operatorApi.stopScheduleScript).mockImplementation(async () => {
+      list(stopped, { state: "failed", error_message: "You stopped the script before it finished." });
+    });
+    controls()[1].click();
+    await flushUi();
+
+    expect(operatorApi.stopScheduleScript).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id);
+    expect(controls()).toEqual([]);
+    expect(document.querySelector("[role='status']")?.textContent).toContain("The schedule goes on as before");
+    const run = item.querySelector("ol li")!;
+    expect(run.textContent).toContain("Stopped");
+    expect(run.querySelector(".run-outcome")?.classList.contains("failed")).toBe(false);
+    expect(fact(item, "Script last ran")).toBe(`${momentWords(running.started_at)}, was stopped before it finished`);
     expect(item.querySelector(".notice.error")).toBeNull();
   });
 

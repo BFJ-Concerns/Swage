@@ -243,7 +243,7 @@ impl Tool for ScheduleTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["create", "list", "update", "pause", "resume", "remove", "run_now", "runs"],
+                    "enum": ["create", "list", "update", "pause", "resume", "remove", "run_now", "stop_script", "runs"],
                     "description": "create: define a new schedule. list: return every schedule \
                                     with its status, next run time, and creator. update: change an \
                                     existing schedule's task, timing, script, or gate (a gate may name files under the session's workspace to look at before deciding). pause: stop future \
@@ -493,12 +493,16 @@ impl Tool for ScheduleTool {
                 let caller = AgentCaller::from_tool(SCHEDULE_TOOL, ctx)?;
                 self.run_now(state, &params, caller).await
             }
+            "stop_script" => {
+                let caller = AgentCaller::from_tool(SCHEDULE_TOOL, ctx)?;
+                self.stop_script(state, &params, caller).await
+            }
             "runs" => self.runs(state, &params).await,
             other => Err(invalid(
                 SCHEDULE_TOOL,
                 format!(
                     "unknown action '{other}': use create, list, update, pause, resume, remove, \
-                     run_now, or runs"
+                     run_now, stop_script, or runs"
                 ),
             )),
         }
@@ -708,6 +712,21 @@ impl ScheduleTool {
             wire::ScheduleRunState::Skipped => "skipped",
         };
         Ok(json!({ "status": status, "schedule_id": schedule_id, "run": run }))
+    }
+
+    /// Stop the script a schedule is running, as the Schedules page does, and
+    /// leave the schedule as it is.
+    async fn stop_script(
+        &self,
+        state: &AppState,
+        params: &Value,
+        caller: AgentCaller,
+    ) -> Result<Value, ToolError> {
+        let schedule_id = schedule_id(params)?;
+        let run = crate::schedule::stop_script(state, schedule_id, caller.into())
+            .await
+            .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+        Ok(json!({ "status": "stopped", "schedule_id": schedule_id, "run_id": run.id }))
     }
 
     /// The schedule's recorded runs in the order they ran, as the Schedules
