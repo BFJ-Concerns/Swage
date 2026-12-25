@@ -4,7 +4,7 @@ The size of each part of a new session's first request, in tokens as the gateway
 estimates them. `just measure-opening --parts` takes the figures again; write them
 over these, and `git diff` sets the two beside each other.
 
-Taken on 24 December 2026 at `345fe8d15`, on Linux, from a data root made for the
+Taken on 25 December 2026 at `263350526`, on Linux, from a data root made for the
 measurement, with no search service set up:
 
 - **Fresh install**: the shipped settings.
@@ -18,21 +18,21 @@ A provider counts its own way, so what it charges for differs from these.
 
 | Part | What it holds | Fresh install | Everything on |
 |---|---|---:|---:|
-| orientation | what Swage is, where the session is, the skills it can load | 1,191 | 2,059 |
+| orientation | what Swage is, where the session is, the skills it can load | 1,308 | 2,178 |
 | working_norms | how to work | 202 | 202 |
 | memory | the index of what is remembered, empty here | 450 | 450 |
 | prompts | instructions and guidance files, none here | 0 | 0 |
 | skills | skills in use, none here | 0 | 0 |
 | history | the words "Hello." and the time they were sent | 36 | 36 |
-| tool definitions | 54 tools, each below | 37,419 | 37,419 |
-| **everything** | | 39,298 | 40,166 |
+| tool definitions | 54 tools, each below | 37,494 | 37,494 |
+| **everything** | | 39,490 | 40,360 |
 
 ## The tools
 
 | Tool | Fresh install | Everything on |
 |---|---:|---:|
 | `model_provider` | 5,111 | 5,111 |
-| `topic` | 2,430 | 2,430 |
+| `topic` | 2,409 | 2,409 |
 | `agent_definition` | 2,292 | 2,292 |
 | `conversation` | 1,944 | 1,944 |
 | `schedule` | 1,875 | 1,875 |
@@ -71,6 +71,7 @@ A provider counts its own way, so what it charges for differs from these.
 | `docs_read` | 255 | 255 |
 | `browser_navigate` | 251 | 251 |
 | `material_read` | 227 | 227 |
+| `skill_activate` | 222 | 222 |
 | `knowledge_search` | 220 | 220 |
 | `surface_read` | 219 | 219 |
 | `memory_read` | 211 | 211 |
@@ -82,6 +83,5 @@ A provider counts its own way, so what it charges for differs from these.
 | `workflow_hold` | 151 | 151 |
 | `knowledge_cite` | 144 | 144 |
 | `session_values` | 127 | 127 |
-| `skill_activate` | 126 | 126 |
 | `knowledge_orient` | 123 | 123 |
 | `browser_snapshot` | 86 | 86 |
