@@ -104,9 +104,9 @@ impl Tool for ShellTool {
          `swage-login --username NAME` prints the user name kept with it. NAME is what `login` \
          lists after `login:`, in quotes where it holds a space. Have the program call it, as \
          its password command or as `$(swage-login NAME)` where it takes the value, so that no \
-         copy is written to a file or printed. A printed password, token or key is blanked \
-         before you read it, and a one-time code is not. It works in programs that `shell` and \
-         `python_execute` start on the machine Swage runs on, until your turn ends, and not on \
+         copy is written to a file or printed. A printed password, token, key or code is blanked \
+         before you read it. It works in programs that `shell` and `python_execute` start on the \
+         machine Swage runs on, until your turn ends, and not on \
          another device. A login kept for one website is given to no program: the browser types \
          it from its reference. The fetch asks nobody, so name a login that waits for the \
          person's yes in `needs`, and they are asked before the command starts.\n\n\

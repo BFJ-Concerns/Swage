@@ -305,6 +305,9 @@ async fn run_admitted(
         config.sandbox.environment_passthrough.clone(),
     );
     info!(root = %root.display(), "Swage data root resolved");
+    // Beside the start, which a locked password store must not hold up.
+    let other_stores = startup_secret_manager.clone();
+    tokio::spawn(async move { other_stores.read_other_stores().await });
     if let Err(problem) = swage_config::ModelListings::load(&root) {
         warn!(%problem, "the saved model listings could not be read");
     }

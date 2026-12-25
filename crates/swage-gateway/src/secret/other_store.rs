@@ -11,10 +11,11 @@
 //! alone, and cannot change the `[logins]` settings, which are marked as
 //! reaching the host.
 //!
-//! A command is run when a login is used and at no other time, so a store
-//! that asks to be unlocked asks when something wants a login. The value last
-//! read is kept in memory, so that it goes on being blanked from what Swage
-//! records.
+//! A login is read when it is used, and otherwise only as the gateway starts
+//! and as a revoked one is restored, so that it is blanked from what Swage
+//! records from then on. The value last read is kept in memory for that. A
+//! store that asks to be unlocked is asked for one login as the gateway starts,
+//! and for no more until something wants one.
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -58,6 +59,16 @@ pub(super) async fn read(record: &SecretRecord) -> Result<String, GatewayError> 
         })?;
     let value = run(command, record.id, &record.name, None, "read").await?;
     Ok(value.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+/// The command that reads `record`, as the person can run it themselves: the
+/// login's id stands where the command names the variable that holds it.
+pub(super) fn read_by_hand(record: &SecretRecord) -> String {
+    let id = record.id.to_string();
+    let command = record.external_reference.as_deref().unwrap_or_default();
+    command
+        .replace("${SWAGE_LOGIN_ID}", &id)
+        .replace("$SWAGE_LOGIN_ID", &id)
 }
 
 /// Save a login's value in the store, replacing the one it has.

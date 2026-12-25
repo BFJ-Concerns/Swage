@@ -1422,7 +1422,7 @@ because it occurs by chance in ordinary text.
 secret that is `unreadable` or `too_short_to_hide`, with `secret_id`, `name`
 and a `detail` for the person. Secrets owned by `harness` are left out, since
 an installed program that nobody has signed in to has none to read. Settings
-→ Security shows them (`StoredSecretProblems.svelte`).
+→ Logins shows them (`StoredSecretProblems.svelte`).
 
 ### File backend
 
@@ -1509,7 +1509,9 @@ login the `[logins]` store keeps, whose new `value` is saved there.
 `PUT /api/secrets/{id}/details` (`ChangeSecretRequest`: `name`, `details`)
 replaces the name and every detail, recorded as `changed` with both states.
 `DELETE /api/secrets/{id}` removes the row and its value, recorded as
-`removed`, and answers a `SecretRemovalResponse`.
+`removed`, and answers a `SecretRemovalResponse`, whose `value_left_in` says
+where the value still is for a secret read from the environment, from a file
+or with a command that is not the `[logins]` store's in force.
 
 `POST /api/secrets/generate` (`GenerateSecretRequest`: `name`,
 `material_kind`, `owner_kind`, `scope_kind`, `scope_id?`, `length?`,
@@ -1594,7 +1596,7 @@ program named it in `needs`. A login at the `site` scope, or any scope but
 refusal is a `resource_decided` event and is told in the `refused` field of
 the result of the command whose output names the login. The value is
 registered for masking when it is stored, so a printed one is blanked. A
-one-time code is not registered.
+one-time code is registered for ten minutes from when it is given.
 
 #### Asking the person for one
 
@@ -1621,8 +1623,11 @@ approval stands, and rereads the list on `session_updated`. The same
 `remove_command`, all or none, which only the person sets. Where they are set,
 a managed login that is created is saved with the first and listed with
 `backend_kind` `command` and `read_command` as its `external_reference`. Its
-value is read at each use and at no other time, and the last value read stays
-in memory for masking. Logins stored earlier stay where they are.
+value is read at each use, once as the gateway starts and as it is restored
+(`SecretManager::read_other_stores`), and the last value read stays in memory
+for masking. Listing the secrets reads none. Logins stored earlier stay where
+they are. One saved with commands that are no longer set is not removed at its
+end: `SecretListResponse.problems` names it as `left_in_own_store`.
 
 ### Codex auth store registration
 

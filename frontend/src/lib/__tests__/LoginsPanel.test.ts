@@ -23,7 +23,7 @@ const secret = (over: object = {}) => ({
   scope_kind: "global", scope_id: null, reference: "secret://managed/l1", metadata: {}, details: {},
   status: "active", created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z", ...over,
 });
-const holds = (...secrets: object[]) => vi.mocked(generated.listSecrets).mockResolvedValue({ secrets } as never);
+const holds = (...secrets: object[]) => vi.mocked(generated.listSecrets).mockResolvedValue({ secrets, problems: [] } as never);
 const asks = (...requests: object[]) => vi.mocked(generated.listLoginRequests).mockResolvedValue({ requests } as never);
 
 let component: ReturnType<typeof mount>;
@@ -183,4 +183,29 @@ it("takes the login an agent waits for, and tells the agent no", async () => {
   button("Don’t store bank").click();
   await settle();
   expect(generated.declineLoginRequest).toHaveBeenCalledWith("r2");
+});
+
+it("says where the value of a removed login still is", async () => {
+  holds(secret({ backend_kind: "command", external_reference: "pass show mine" }));
+  vi.mocked(generated.removeSecret).mockResolvedValue({
+    id: "l1", name: "Library card", value_left_in: "your password store, where this command reads it: pass show mine",
+  } as never);
+  await open();
+  button("Remove Library card").click();
+  await settle();
+  expect(document.body.textContent).toContain("Its value stays where it is kept");
+  button("Remove login").click();
+  await settle();
+  expect(document.querySelector("[role=status]")!.textContent).toBe(
+    "Library card is removed from Swage. Its value is still in your password store, where this command reads it: pass show mine",
+  );
+});
+
+it("puts a secret that needs attention above the logins", async () => {
+  vi.mocked(generated.listSecrets).mockResolvedValue({
+    secrets: [secret()],
+    problems: [{ secret_id: "l1", name: "Library card", kind: "unreadable", detail: "Swage cannot read it." }],
+  } as never);
+  await open();
+  expect(document.querySelector('[aria-label="Stored secrets that need attention"]')!.textContent).toContain("Swage cannot read it.");
 });

@@ -1655,7 +1655,9 @@ conversation. For each you can say:
   last run. A login that has reached its end cannot be used from that moment,
   and is removed within a minute.
 
-Two logins cannot have the same name. Removing a login deletes its value.
+Two logins cannot have the same name. Removing a login deletes its value,
+unless the value is somewhere Swage does not reach: Swage then says where it
+still is.
 Revoking one keeps the value and stops everything from using it until you
 restore it.
 
@@ -1699,8 +1701,8 @@ agent may use it. Where a login waits for your yes, the agent names it with
 the command, and you are asked before the command starts. A login kept for one
 website is typed there and given to no program. Each fetch is in the audit
 trail and counts as the login's last use. What a program prints has the login
-blanked before the model reads it, except for a one-time code, which is spent
-or out of date within a minute.
+blanked before the model reads it. A one-time code is blanked for ten minutes,
+by when it is of no use.
 
 A command that a Codex, Claude Code or Antigravity model runs in that
 provider's own sandbox cannot fetch a login, nor can a command on another
@@ -1721,11 +1723,19 @@ remove_command = 'pass rm --force "swage/$SWAGE_LOGIN_ID"'
 
 The gateway runs them with a shell on its host, outside the sandbox. The first
 is given the login on its standard input, and each finds the login's id in
-`SWAGE_LOGIN_ID` and its name in `SWAGE_LOGIN_NAME`. File a login under its
-id, since you can rename it later. All three are needed, and
-an agent cannot change them. Each has a minute to finish, so a store that asks
-to be unlocked has time to be answered. Logins stored before you set them stay
-in Swage.
+`SWAGE_LOGIN_ID` and its name in `SWAGE_LOGIN_NAME`. File a login under its id,
+since you can rename it later. All three are needed, and an agent cannot change
+them. Each has a minute to finish, so a store that asks to be unlocked has time
+to be answered. Swage reads a login when something uses it. It also reads them
+once as it starts, so that it can blank them in what it records. If your store
+is locked then, it asks you once, and a login Swage could not read is blanked
+from its first use. Logins stored before you set the commands stay in Swage.
+
+If you change the commands later, the logins you saved with the old ones are
+still read as they were. The new commands cannot remove them, so when you
+remove one Swage tells you which command still reads its value. One that
+reaches its end is no longer used, and is listed under **Stored secrets that
+need attention** until you remove it.
 
 ### Where a tool may use a secret
 

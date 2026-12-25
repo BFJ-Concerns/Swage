@@ -14,19 +14,21 @@
   import { listSchedules } from "../../api/operator";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../../api/work-surface";
   import {
-    answer, creation, draftDetails, draftFor, draftName, draftOf, emptyDraft, endWords, fetchCommand, kindWords, LOGIN_KINDS,
-    whoWords, type LoginAgent, type LoginDraft,
+    answer, creation, draftDetails, draftFor, draftName, draftOf, emptyDraft, endWords, fetchCommand, kindWords,
+    LOGIN_KINDS, removalWords, whoWords, type LoginAgent, type LoginDraft,
   } from "../../logins";
   import { messagePreview } from "../../message-preview";
   import * as generated from "../../protocol/client";
   import type { LoginRequest } from "../../protocol/LoginRequest";
   import type { Schedule } from "../../protocol/Schedule";
+  import type { SecretProblem } from "../../protocol/SecretProblem";
   import type { SecretResponse } from "../../protocol/SecretResponse";
   import type { RuntimeRefusals } from "../../runtime-settings";
   import { momentWords } from "../../schedule-words";
   import type { SettingsResponse } from "../../types";
   import LoginForm from "../LoginForm.svelte";
   import RuntimeSettingsFields from "./RuntimeSettingsFields.svelte";
+  import StoredSecretProblems from "./StoredSecretProblems.svelte";
 
   interface Props {
     settings: SettingsResponse;
@@ -37,6 +39,7 @@
   let { settings = $bindable(), refusals, openChannel = openSharedWorkSurfaceChannel }: Props = $props();
 
   let kept = $state<SecretResponse[] | null>(null);
+  let problems = $state<SecretProblem[]>([]);
   let waiting = $state<LoginRequest[]>([]);
   let agents = $state<LoginAgent[]>([]);
   let schedules = $state<Schedule[]>([]);
@@ -70,9 +73,10 @@
   async function load(): Promise<void> {
     const turn = ++asked;
     try {
-      const [{ secrets }, { requests }] = await Promise.all([generated.listSecrets(), generated.listLoginRequests()]);
+      const [listed, { requests }] = await Promise.all([generated.listSecrets(), generated.listLoginRequests()]);
       if (turn !== asked) return;
-      kept = secrets;
+      kept = listed.secrets;
+      problems = listed.problems;
       waiting = requests;
       loadError = null;
     } catch (err) {
@@ -115,15 +119,18 @@
     open = { id, as };
   }
 
-  /** Make one change, then show the list as the gateway holds it. */
-  async function change(act: () => Promise<unknown>, done: string, failed: string): Promise<void> {
+  /**
+   * Make one change, say what came of it, and show the list as the gateway
+   * holds it.
+   */
+  async function change<T>(act: () => Promise<T>, done: string | ((came: T) => string), failed: string): Promise<void> {
     if (busy) return;
     busy = true;
     error = null;
     notice = "";
     try {
-      await act();
-      notice = done;
+      const came = await act();
+      notice = typeof done === "string" ? done : done(came);
       close();
       await load();
     } catch (err) {
@@ -163,6 +170,8 @@
 {#snippet lastUse(secret: SecretResponse)}
   {secret.last_used_at ? `Last used ${momentWords(secret.last_used_at)}` : "Not used yet"}
 {/snippet}
+
+<StoredSecretProblems {problems} secrets={kept ?? []} changed={load} />
 
 {#if waiting.length}
   <section class="settings-group" aria-label="Logins agents are waiting for">
@@ -297,7 +306,7 @@
               <div class="actions">
                 <button
                   type="button" class="btn small danger" disabled={busy}
-                  onclick={() => change(() => generated.removeSecret(login.id), `${login.name} is removed.`, `${login.name} was not removed. Try again.`)}
+                  onclick={() => change(() => generated.removeSecret(login.id), removalWords, `${login.name} was not removed. Try again.`)}
                 >Remove login</button>
                 <button type="button" class="btn small" disabled={busy} onclick={close}>Keep it</button>
               </div>

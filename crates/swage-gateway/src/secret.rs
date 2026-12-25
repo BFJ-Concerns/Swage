@@ -36,7 +36,9 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use swage_core::secret_masking::{SHORTEST_MASKED_SECRET, is_long_enough_to_mask};
+use swage_core::secret_masking::{
+    RegisteredSecretValues, SHORTEST_MASKED_SECRET, is_long_enough_to_mask,
+};
 use swage_core::{GatewayError, StorageError};
 use swage_storage::{
     NewAuditEvent, NewSecretRecord, SecretRecord, managed_secret_encryption_diagnostics,
@@ -62,6 +64,10 @@ pub const COMMAND_BACKEND: &str = "command";
 /// The kind of login whose stored value is a site's setup key and whose use
 /// gives the code that holds at the moment.
 const ONE_TIME_CODES: &str = "totp_secret";
+
+/// How long a one-time code is masked once it has been given. It is of no use
+/// to anyone by then.
+const CODE_MASKED_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// The `metadata` key under which a `file` secret names the JSON field to
 /// read. Absent, the whole file (trimmed) is the value.
@@ -558,19 +564,47 @@ impl SecretManager {
         self.refresh_registered_values().await;
         Ok(SecretRemovalResponse {
             id,
+            value_left_in: self.outlives_removal(&record),
             name: record.name,
         })
     }
 
+    /// Where the value of `record` stays when it is removed from Swage, in
+    /// words for the person.
+    fn outlives_removal(&self, record: &SecretRecord) -> Option<String> {
+        let from = record.external_reference.as_deref().unwrap_or_default();
+        match record.backend_kind.as_str() {
+            ENV_BACKEND => Some(format!("the environment variable {from}")),
+            FILE_BACKEND => Some(format!("the file {from}")),
+            COMMAND_BACKEND if !other_store::keeps(&self.store, record) => Some(format!(
+                "your password store, where this command reads it: {}",
+                other_store::read_by_hand(record)
+            )),
+            _ => None,
+        }
+    }
+
+    /// Whether `record` is in the person's own password store and the commands
+    /// they have set no longer remove it from there.
+    fn is_stranded(&self, record: &SecretRecord) -> bool {
+        record.backend_kind == COMMAND_BACKEND && !other_store::keeps(&self.store, record)
+    }
+
     /// Remove each login whose date has come or whose conversation or schedule
     /// has ended. One that cannot be removed stays, unusable, for the next
-    /// attempt ([`Self::active_secret`]).
+    /// attempt ([`Self::active_secret`]). So does one whose value would be left
+    /// in the person's password store, where nobody would be told of it: it is
+    /// listed as needing attention until they remove it.
     pub(crate) async fn remove_ended(&self) -> Result<(), GatewayError> {
         let ended = self
             .storage
             .ended_secrets(Utc::now())
             .await
             .map_err(GatewayError::Storage)?;
+        let ended: Vec<_> = ended
+            .into_iter()
+            .filter(|record| !self.is_stranded(record))
+            .collect();
         if ended.is_empty() {
             return Ok(());
         }
@@ -688,7 +722,26 @@ impl SecretManager {
             .list_secrets()
             .await
             .map_err(GatewayError::Storage)?;
-        let problems = self.problems(&records).await;
+        let ended = self
+            .storage
+            .ended_secrets(Utc::now())
+            .await
+            .map_err(GatewayError::Storage)?;
+        let mut problems = self.problems(&records).await;
+        for record in ended.iter().filter(|record| self.is_stranded(record)) {
+            problems.retain(|problem| problem.secret_id != record.id);
+            problems.push(SecretProblem {
+                secret_id: record.id,
+                name: record.name.clone(),
+                kind: SecretProblemKind::LeftInOwnStore,
+                detail: format!(
+                    "It was kept only until now, so nothing can use it. The commands you have set \
+                     do not remove it from the password store it is in, where this command reads \
+                     it: {}. Remove it there, then remove it here.",
+                    other_store::read_by_hand(record)
+                ),
+            });
+        }
         Ok(SecretListResponse {
             secrets: records
                 .into_iter()
@@ -792,6 +845,9 @@ impl SecretManager {
             .restore_secret(id)
             .await
             .map_err(GatewayError::Storage)?;
+        if record.backend_kind == COMMAND_BACKEND {
+            self.read_from_its_store(&record).await;
+        }
         self.audit_secret_event(&record, "restored", "secret restored")
             .await?;
         self.refresh_registered_values().await;
@@ -887,7 +943,7 @@ impl SecretManager {
         let record = self.secret_for_site(reference, session_id, site).await?;
         self.access(record, session_id, json!({"site": site}))
             .await?
-            .as_entered()
+            .into_entered(&self.storage.registered_secret_values())
     }
 
     /// The value of a login as whatever signs in with it takes it, for a
@@ -901,7 +957,9 @@ impl SecretManager {
     ) -> Result<ResolvedSecret, GatewayError> {
         let reference = self.required_secret(id).await?.reference;
         let record = self.active_secret(&reference, session_id).await?;
-        self.access(record, session_id, used).await?.as_entered()
+        self.access(record, session_id, used)
+            .await?
+            .into_entered(&self.storage.registered_secret_values())
     }
 
     /// Record that the user name kept with a login was given to a program of
@@ -1041,7 +1099,20 @@ impl SecretManager {
             .iter()
             .filter(|record| record.status == "active" && record.owner_kind != HARNESS_OWNER)
         {
-            let (kind, detail) = match self.read_backend_value(record).await {
+            // Reading one from the person's password store runs their command,
+            // which waits until something uses the login.
+            let read = if record.backend_kind == COMMAND_BACKEND {
+                match self.storage.registered_secret_values().last_read(record.id) {
+                    Some(value) => Ok(BackendValue {
+                        value,
+                        observed_at: None,
+                    }),
+                    None => continue,
+                }
+            } else {
+                self.read_backend_value(record).await
+            };
+            let (kind, detail) = match read {
                 Ok(BackendValue { value, .. }) if is_long_enough_to_mask(&value) => continue,
                 Ok(BackendValue { value, .. }) if !value.is_empty() => (
                     SecretProblemKind::TooShortToHide,
@@ -1070,6 +1141,41 @@ impl SecretManager {
             tracing::warn!(secret = %problem.name, "a stored secret needs attention: {}", problem.detail);
         }
         Ok(())
+    }
+
+    /// Read each login kept in the person's own password store, so that it is
+    /// masked from here on though nothing has used it since the gateway
+    /// started. The first that cannot be read ends this: their store may be
+    /// locked, and would ask them again for each of the rest. Those are masked
+    /// from when they are next read.
+    pub(crate) async fn read_other_stores(&self) {
+        let records = match self.storage.list_secrets().await {
+            Ok(records) => records,
+            Err(error) => {
+                tracing::warn!(%error, "the logins in the person's password store could not be listed, so none is masked until it is used");
+                return;
+            }
+        };
+        for record in records
+            .iter()
+            .filter(|record| record.status == "active" && record.backend_kind == COMMAND_BACKEND)
+        {
+            if !self.read_from_its_store(record).await {
+                break;
+            }
+        }
+    }
+
+    /// Read `record` from the person's password store to have it masked, and
+    /// say whether it could be.
+    async fn read_from_its_store(&self, record: &SecretRecord) -> bool {
+        match self.read_backend_value(record).await {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(secret = %record.id, %error, "a login in the person's password store could not be read, so it is not masked until it is used");
+                false
+            }
+        }
     }
 
     /// Read every active secret's current value from its backend and make
@@ -1338,10 +1444,17 @@ impl SecretManager {
 
 impl ResolvedSecret {
     /// The value as it is entered to sign in: for one-time codes, the code
-    /// that holds now in place of the key it is made from.
-    fn as_entered(mut self) -> Result<Self, GatewayError> {
+    /// that holds now in place of the key it is made from. The code is in
+    /// `masked` before anything is given it, and for as long as it could be of
+    /// use.
+    fn into_entered(mut self, masked: &RegisteredSecretValues) -> Result<Self, GatewayError> {
         if self.record.material_kind == ONE_TIME_CODES {
             self.value = one_time_codes(&self.value)?.at(Utc::now());
+            let held = masked.hold(&self.value);
+            tokio::spawn(async move {
+                tokio::time::sleep(CODE_MASKED_FOR).await;
+                drop(held);
+            });
         }
         Ok(self)
     }
@@ -1555,7 +1668,10 @@ pub(crate) fn site_scope_origin(scope_id: Option<&str>) -> Result<String, Gatewa
         })
 }
 
-fn secret_response(record: SecretRecord, revealed_value: Option<String>) -> SecretResponse {
+pub(crate) fn secret_response(
+    record: SecretRecord,
+    revealed_value: Option<String>,
+) -> SecretResponse {
     SecretResponse {
         presented_by_swage: presented_by_swage(&record.material_kind).map(str::to_owned),
         details: record.details,
@@ -2557,6 +2673,7 @@ pub(crate) mod tests {
             })
             .await
             .unwrap();
+        let masked = manager.storage.registered_secret_values();
         for given in [
             manager
                 .resolve_for_site(&codes.reference, None, "https://example.org")
@@ -2573,6 +2690,7 @@ pub(crate) mod tests {
                 given.len() == 6 && given.bytes().all(|digit| digit.is_ascii_digit()),
                 "a code and not the key"
             );
+            assert!(masked.holds_any(&given), "a code given is masked too");
         }
         let no_key = manager
             .create_secret(CreateSecretRequest {
@@ -2631,7 +2749,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "another-value");
-        manager.remove_secret(mail.id).await.unwrap();
+        let removed = manager.remove_secret(mail.id).await.unwrap();
+        assert_eq!(removed.value_left_in, None);
         assert!(!kept.exists());
 
         // What Swage presents for itself stays where it can always read it.
@@ -2649,5 +2768,106 @@ pub(crate) mod tests {
         let refused = broken.create_secret(login("post")).await.unwrap_err();
         assert!(refused.to_string().contains("password store"), "{refused}");
         assert_eq!(storage.list_secrets().await.unwrap().len(), 1);
+    }
+
+    /// The person has moved to another store, whose commands do not reach what
+    /// the first one holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_value_left_in_the_persons_store_is_said_to_be_there() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let store = |folder: &str| {
+            let file = format!("'{}/{folder}/'$SWAGE_LOGIN_ID", root.path().display());
+            std::fs::create_dir(root.path().join(folder)).unwrap();
+            LoginsConfig {
+                save_command: format!("cat > {file}"),
+                read_command: format!("cat {file}"),
+                remove_command: format!("rm {file}"),
+            }
+        };
+        let first = SecretManager::new(storage.clone()).storing_in(&store("first"));
+        let mail = first.create_secret(login("mail")).await.unwrap();
+        let bank = first.create_secret(login("bank")).await.unwrap();
+        let second = SecretManager::new(storage.clone()).storing_in(&store("second"));
+
+        let removed = second.remove_secret(mail.id).await.unwrap();
+        let left = removed.value_left_in.expect("its value is still there");
+        let command = left.split_once(": ").unwrap().1;
+        let read = std::process::Command::new("sh")
+            .args(["-c", command])
+            .output()
+            .unwrap();
+        assert_eq!(read.stdout, b"the-value", "{left}");
+
+        // The other comes to its end with nobody there to be told.
+        storage
+            .set_secret_details(
+                bank.id,
+                "bank".into(),
+                LoginDetails {
+                    kept_until: Some(KeptUntil::Date {
+                        at: Utc::now() - chrono::Duration::hours(1),
+                    }),
+                    ..LoginDetails::default()
+                },
+            )
+            .await
+            .unwrap();
+        second.remove_ended().await.unwrap();
+        assert!(second.usable_logins().await.unwrap().is_empty());
+        let problems = second.list_secrets().await.unwrap().problems;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].kind, SecretProblemKind::LeftInOwnStore);
+        assert!(
+            problems[0].detail.contains(&bank.id.to_string()),
+            "{problems:?}"
+        );
+        // With the commands that reach it back, it goes, and its value too.
+        first.remove_ended().await.unwrap();
+        assert!(storage.list_secrets().await.unwrap().is_empty());
+        assert!(!root.path().join("first").join(bank.id.to_string()).exists());
+    }
+
+    /// Listing the logins runs none of the person's commands: their store
+    /// would ask to be unlocked whenever the page is opened.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_persons_store_is_read_as_the_gateway_starts_and_by_no_listing() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let at = root.path().display();
+        let commands = LoginsConfig {
+            save_command: format!("cat > '{at}/'$SWAGE_LOGIN_ID"),
+            read_command: format!("echo read >> '{at}/reads'; cat '{at}/'$SWAGE_LOGIN_ID"),
+            remove_command: "true".into(),
+        };
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let before = SecretManager::new(storage.clone()).storing_in(&commands);
+        before.create_secret(login("mail")).await.unwrap();
+        before.create_secret(login("post")).await.unwrap();
+        let reads = || {
+            std::fs::read_to_string(root.path().join("reads"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        assert!(before.list_secrets().await.unwrap().problems.is_empty());
+        assert_eq!(reads(), 0);
+
+        // A gateway starting knows no value yet.
+        let masked = storage.registered_secret_values();
+        masked.replace(Vec::new());
+        before.read_other_stores().await;
+        assert_eq!(reads(), 2);
+        assert!(masked.holds_any("it printed the-value"));
+
+        // A store that stays locked is asked once.
+        std::fs::remove_file(root.path().join("reads")).unwrap();
+        for entry in std::fs::read_dir(root.path()).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        before.read_other_stores().await;
+        assert_eq!(reads(), 1);
+        assert!(masked.holds_any("it printed the-value"));
     }
 }

@@ -1168,11 +1168,16 @@ pub struct ChangeSecretRequest {
     pub details: LoginDetails,
 }
 
-/// The secret that was removed, with its value.
+/// The secret that was removed.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
 pub struct SecretRemovalResponse {
     pub id: Uuid,
     pub name: String,
+    /// Where its value still is, in words for the person: the password store,
+    /// file or environment variable it was read from, which Swage did not
+    /// clear. Absent where the value was removed too.
+    pub value_left_in: Option<String>,
 }
 
 /// What became of an agent's request for a login.
@@ -1427,6 +1432,10 @@ pub enum SecretProblemKind {
     Unreadable,
     /// Its value is so short that it is left as it is wherever it appears.
     TooShortToHide,
+    /// It was kept only until a time that has come, and nothing can use it,
+    /// but its value is still in the person's own password store: the
+    /// commands that work the store have changed since it was saved there.
+    LeftInOwnStore,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]

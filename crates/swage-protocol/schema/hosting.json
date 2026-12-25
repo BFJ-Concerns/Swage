@@ -4295,11 +4295,16 @@
           "const": "too_short_to_hide",
           "description": "Its value is so short that it is left as it is wherever it appears.",
           "type": "string"
+        },
+        {
+          "const": "left_in_own_store",
+          "description": "It was kept only until a time that has come, and nothing can use it,\nbut its value is still in the person's own password store: the\ncommands that work the store have changed since it was saved there.",
+          "type": "string"
         }
       ]
     },
     "SecretRemovalResponse": {
-      "description": "The secret that was removed, with its value.",
+      "description": "The secret that was removed.",
       "properties": {
         "id": {
           "format": "uuid",
@@ -4307,6 +4312,13 @@
         },
         "name": {
           "type": "string"
+        },
+        "value_left_in": {
+          "description": "Where its value still is, in words for the person: the password store,\nfile or environment variable it was read from, which Swage did not\nclear. Absent where the value was removed too.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

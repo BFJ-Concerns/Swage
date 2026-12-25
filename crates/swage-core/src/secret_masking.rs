@@ -174,8 +174,13 @@ impl Drop for HeldSecretValue {
 }
 
 /// `values` as the set holds them: those long enough to mask, longest first
-/// so that a value containing another is masked whole.
+/// so that a value containing another is masked whole. A key file ends in a
+/// line ending that is lost where the key is quoted, so the set holds each
+/// without it.
 fn masked_values(mut values: Vec<String>) -> Vec<String> {
+    for value in &mut values {
+        value.truncate(value.trim_end_matches(['\r', '\n']).len());
+    }
     values.retain(|value| is_long_enough_to_mask(value));
     values.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     values.dedup();
@@ -1376,6 +1381,37 @@ mod tests {
         }
         let _ = set.begin_read().finish(vec![(never_read, None)]);
         assert!(set.current().is_empty(), "a revoked secret leaves the set");
+    }
+
+    #[test]
+    fn a_value_read_on_its_own_stays_masked_while_readings_leave_it_out() {
+        let values = RegisteredSecretValues::default();
+        let mail = Uuid::new_v4();
+        assert_eq!(values.last_read(mail), None);
+        let begun_before = values.begin_read();
+        values.keep_read(mail, "correct horse");
+        assert!(values.holds_any("a correct horse"));
+        assert_eq!(values.last_read(mail).as_deref(), Some("correct horse"));
+        // What such a reading knows of the secret is that it was not read.
+        drop(begun_before.finish(vec![(mail, None)]));
+        drop(values.begin_read().finish(vec![(mail, None)]));
+        assert!(values.holds_any("a correct horse"));
+        // Once the secret is gone, so is its value.
+        drop(values.begin_read().finish(Vec::new()));
+        assert!(!values.holds_any("a correct horse"));
+    }
+
+    #[test]
+    fn a_key_file_is_masked_with_and_without_its_line_ending() {
+        let values = RegisteredSecretValues::default();
+        values.replace(vec![
+            "-----BEGIN KEY-----\nabcd\n-----END KEY-----\n".into(),
+        ]);
+        for ending in ["", "\n", "\r\n"] {
+            let mut printed = format!("-----BEGIN KEY-----\nabcd\n-----END KEY-----{ending}");
+            assert!(values.mask(&mut printed), "{ending:?}");
+            assert!(!printed.contains("abcd"));
+        }
     }
 
     #[test]

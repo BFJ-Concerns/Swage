@@ -34,7 +34,18 @@ use crate::{
 pub async fn list_secrets(
     State(state): State<AppState>,
 ) -> Result<Json<SecretListResponse>, ApiError> {
-    Ok(Json(state.secret_manager.list_secrets().await?))
+    let logins = &state.active_config().runtime.logins;
+    let secrets = state.secret_manager.as_ref().clone().storing_in(logins);
+    Ok(Json(secrets.list_secrets().await?))
+}
+
+/// An agent may be waiting for the login `secret` now is, in a box that shows
+/// elsewhere.
+async fn settle_requests_met_by(state: &AppState, secret: &SecretResponse) -> Result<(), ApiError> {
+    if secret.presented_by_swage.is_none() {
+        crate::login::request::settle_met(state).await?;
+    }
+    Ok(())
 }
 
 /// `POST /api/secrets` — create a governed secret.

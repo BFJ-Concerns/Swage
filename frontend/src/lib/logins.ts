@@ -5,6 +5,7 @@ import type { CreateSecretRequest } from "./protocol/CreateSecretRequest";
 import type { KeptUntil } from "./protocol/KeptUntil";
 import type { LoginDetails } from "./protocol/LoginDetails";
 import type { LoginRequest } from "./protocol/LoginRequest";
+import type { SecretRemovalResponse } from "./protocol/SecretRemovalResponse";
 import type { SecretResponse } from "./protocol/SecretResponse";
 import type { StoreRequestedLoginRequest } from "./protocol/StoreRequestedLoginRequest";
 import { websiteOf } from "./website-address";
@@ -183,6 +184,11 @@ export function whoWords(details: LoginDetails, agents: readonly LoginAgent[]): 
   if (details.agents.length === 0) return "No agent";
   const names = details.agents.map((id) => agentWords(id, agents));
   return `${new Intl.ListFormat("en-GB").format(names)} only${asks}`;
+}
+
+/** What came of removing a login: where its value still is, when Swage could not remove that too. */
+export function removalWords({ name, value_left_in: left }: SecretRemovalResponse): string {
+  return left ? `${name} is removed from Swage. Its value is still in ${left}` : `${name} is removed.`;
 }
 
 /** How long a login is kept, or null for one kept until it is removed. */
