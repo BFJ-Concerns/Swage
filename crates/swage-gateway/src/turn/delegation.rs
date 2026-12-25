@@ -1938,6 +1938,10 @@ impl DelegationHandler for GatewayDelegationHandler {
         )
         .await
         .map_err(|error| {
+            // As for a turn of its own that may not run (`coordinate_turn`).
+            if let Some(existing) = existing_named_child.as_ref() {
+                self.state.plugins.stop_outdated([existing.session.id]);
+            }
             AgentError::InvalidConfig(format!("failed to build delegated sandbox: {error}"))
         })?;
         let target_sandbox_guard = target_dispatcher_build.sandbox_guard;

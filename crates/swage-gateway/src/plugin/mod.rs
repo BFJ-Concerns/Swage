@@ -509,10 +509,10 @@ impl PluginService {
             .collect()
     }
 
-    /// Stop the processes kept for `sessions`, whose limits have changed,
-    /// without waiting for them to go. The next call of each starts one
-    /// under the limits there are then.
-    fn stop_outdated(&self, sessions: impl IntoIterator<Item = Uuid>) {
+    /// Stop the processes kept for `sessions` under limits that no longer
+    /// hold, without waiting for them to go. The next call of each starts
+    /// one under the limits there are then.
+    pub(crate) fn stop_outdated(&self, sessions: impl IntoIterator<Item = Uuid>) {
         let plugins = self.process_plugins();
         for session in sessions {
             for plugin in &plugins {

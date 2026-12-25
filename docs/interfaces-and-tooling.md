@@ -2754,11 +2754,13 @@ plugin's tools, keeps for that session, and stops when the session closes,
 after `idle_secs` without a call (300 by default), when a newer revision of
 the plugin is installed, when the plugin is removed, when what it may reach
 changes, or when the gateway stops. What it may reach changes when you save
-the sandbox's settings, switch the session's permissions, forget a folder you
-had allowed or change a topic's folders. The process then stops at once or, if
+the sandbox's settings, switch the session's permissions, change a topic's
+folders, or forget a folder or running without the sandbox that you had
+allowed. The process then stops at once or, if
 the session is in a turn, within a minute of that turn ending. It starts under
 the new limits when the plugin is next called. A process whose limits no longer
-match the session's also stops as the session's next turn starts.
+match the session's also stops as the session's next turn starts, or when that
+turn cannot run because the sandbox did not start.
 Each stop is announced to the process with its reason (`session_closed`,
 `idle`, `superseded`, `removed`, `boundary_changed` or
 `gateway_stopping`). The audit trail records a start as

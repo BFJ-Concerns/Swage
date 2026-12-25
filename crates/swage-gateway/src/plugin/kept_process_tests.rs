@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use swage_core::StreamChunk;
+use swage_agent::delegation::DelegationHandler as _;
+use swage_core::{DelegateCompletionMode, StreamChunk};
 use swage_plugin::{
     HostCallFailure, InvocationContext, PlainLauncher, PluginError, PluginHost, ProcessLauncher,
     ProcessSpec,
@@ -16,8 +17,10 @@ use swage_protocol::client::question::{
 };
 use swage_protocol::client::security_settings::SettingsScope;
 use swage_protocol::client::topic::CreateWorkspaceAttachmentRequest;
-use swage_storage::store::{ApprovalStore, AuditStore, SessionStore, ThreadStore, TopicStore};
-use swage_storage::{NewThread, SqliteStorage, Storage};
+use swage_storage::store::{
+    ApprovalStore, AuditStore, SessionStore, ThreadStore, TopicStore, TurnStore,
+};
+use swage_storage::{NewThread, NewTurn, SqliteStorage, Storage, TurnState};
 use uuid::Uuid;
 
 use super::process_tests::write_package;
@@ -186,6 +189,46 @@ impl Kept {
         .expect("the process is stopped and the record says why");
     }
 
+    /// The person sends `session` a message.
+    async fn sends(&self, session: Uuid) {
+        crate::handlers::turns::submit_turn(
+            State(self.state.clone()),
+            RouteCaller::default(),
+            crate::error::Json(
+                serde_json::from_value(serde_json::json!({
+                    "conversation_id": session, "thread_id": null, "message": "Hello.",
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .map(drop)
+        .expect("the message is taken");
+    }
+
+    async fn remembers_and_forgets(&self, subject: QuestionSubject, remembered_for: RememberedFor) {
+        let answer = self
+            .storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject,
+                    remembered_for,
+                    leaves_out: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        crate::question::forget_remembered_answer(
+            State(self.state.clone()),
+            RouteCaller::default(),
+            axum::extract::Path(answer.id),
+        )
+        .await
+        .map(drop)
+        .expect("forgotten");
+    }
+
     async fn save(&self, scope: SettingsScope, overrides: serde_json::Value) {
         crate::security_settings::save_security_settings(
             &self.state,
@@ -263,19 +306,7 @@ async fn a_turn_stops_a_process_kept_under_other_limits_as_it_starts() {
     let on = Kept::new().await;
     let session = on.conversation(on.general().await).await;
 
-    crate::handlers::turns::submit_turn(
-        State(on.state.clone()),
-        RouteCaller::default(),
-        crate::error::Json(
-            serde_json::from_value(serde_json::json!({
-                "conversation_id": session, "thread_id": null, "message": "Hello.",
-            }))
-            .unwrap(),
-        ),
-    )
-    .await
-    .map(drop)
-    .expect("the message is taken");
+    on.sends(session).await;
 
     on.goes(session).await;
 }
@@ -306,34 +337,110 @@ async fn a_switched_preset_stops_the_conversations_processes() {
 async fn a_forgotten_folder_stops_the_processes_that_could_reach_it() {
     let on = Kept::new().await;
     let session = on.conversation(on.general().await).await;
-    let answer = on
-        .storage
-        .remember_answer(
-            RememberedAnswer {
-                subject: QuestionSubject::Location {
-                    path: on.root.path().display().to_string(),
-                    access: LocationAccess::Write,
-                },
-                remembered_for: RememberedFor::Session {
-                    session_id: session,
-                },
-                leaves_out: Vec::new(),
-            },
-            None,
-        )
+    on.remembers_and_forgets(
+        QuestionSubject::Location {
+            path: on.root.path().display().to_string(),
+            access: LocationAccess::Write,
+        },
+        RememberedFor::Session {
+            session_id: session,
+        },
+    )
+    .await;
+    on.goes(session).await;
+}
+
+/// Leave to run without the sandbox, once forgotten, is gone for a process
+/// that was started under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forgotten_leave_to_run_unsandboxed_stops_the_processes_it_covers() {
+    let on = Kept::new().await;
+    let general = on.general().await;
+    let session = on.conversation(general).await;
+    let other = on.conversation(general).await;
+    on.remembers_and_forgets(
+        QuestionSubject::Unsandboxed,
+        RememberedFor::Session {
+            session_id: session,
+        },
+    )
+    .await;
+    on.goes(session).await;
+    assert!(on.serves(other), "another conversation's stays");
+
+    on.remembers_and_forgets(QuestionSubject::Unsandboxed, RememberedFor::Everywhere)
+        .await;
+    on.goes(other).await;
+}
+
+/// A turn whose sandbox cannot start never gets as far as placing a process,
+/// and leaves none running from an earlier turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_that_may_not_run_stops_its_conversations_processes() {
+    let on = Kept::new().await;
+    let session = on.conversation(on.general().await).await;
+    on.storage
+        .set_session_permission_preset(session, PermissionPreset::ReadOnly)
         .await
         .unwrap();
-
-    crate::question::forget_remembered_answer(
-        State(on.state.clone()),
-        RouteCaller::default(),
-        axum::extract::Path(answer.id),
-    )
-    .await
-    .map(drop)
-    .expect("forgotten");
-
+    on.state.fail_next_dispatcher_builds(1);
+    on.sends(session).await;
     on.goes(session).await;
+}
+
+/// The same holds of a helper, whose turn its starter's agent begins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_helpers_turn_that_may_not_run_stops_its_processes() {
+    let on = Kept::new().await;
+    let general = on.general().await;
+    let starter = on.conversation(general).await;
+    let thread = on.storage.list_by_session(starter).await.unwrap()[0].id;
+    let turn = on
+        .storage
+        .create_turn(NewTurn {
+            thread_id: thread,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    crate::test_support::register_test_agent(on.storage.as_ref(), "helper").await;
+    let handler = crate::turn::GatewayDelegationHandler::new(on.state.clone());
+    let delegate = |call: &'static str| {
+        handler.handle_delegation(
+            "helper",
+            "see to it",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("kept"),
+            Default::default(),
+            call,
+            "gateway",
+            turn,
+            general,
+            tokio_util::sync::CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+            false,
+        )
+    };
+    delegate("first").await.expect("the helper answers");
+    let helper = on
+        .storage
+        .list_sessions_by_agent_id("helper")
+        .await
+        .unwrap()[0]
+        .id;
+    on.calls(helper, &StandInBoundary).await;
+
+    on.state.fail_next_dispatcher_builds(1);
+    assert!(delegate("second").await.is_err());
+    on.goes(helper).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

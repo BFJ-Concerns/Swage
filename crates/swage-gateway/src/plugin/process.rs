@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use swage_plugin::{PlainLauncher, PluginError, ProcessLauncher, ProcessObserver, ProcessSpec};
+use swage_protocol::client::question::RememberedFor;
 use swage_protocol::plugin::{PLUGIN_SOCKET_ENV, PluginProcessStopReason};
 use swage_sandbox::{SandboxConfig, TurnEgress};
 use swage_storage::model::NewAuditEvent;
@@ -65,6 +66,16 @@ pub(crate) enum LimitsChangedFor {
     Everywhere,
     Topic(Uuid),
     Session(Uuid),
+}
+
+impl From<RememberedFor> for LimitsChangedFor {
+    fn from(remembered_for: RememberedFor) -> Self {
+        match remembered_for {
+            RememberedFor::Session { session_id } => Self::Session(session_id),
+            RememberedFor::Topic { topic_id } => Self::Topic(topic_id),
+            RememberedFor::Everywhere => Self::Everywhere,
+        }
+    }
 }
 
 impl LimitsChangedFor {

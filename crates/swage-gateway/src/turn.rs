@@ -1737,7 +1737,7 @@ async fn coordinate_turn(
 
     // Orientation describes what commands can actually reach. A sandbox
     // request alone cannot tell us whether this turn will run isolated.
-    let dispatcher_build = match heap_future::build(|| {
+    let settled = heap_future::build(|| {
         settle_turn_dispatcher(
             state,
             DispatcherSettlement {
@@ -1758,8 +1758,13 @@ async fn coordinate_turn(
             },
         )
     })
-    .await?
-    {
+    .await;
+    // A turn that may not run gives the session's plugins nowhere to keep a
+    // process either.
+    if !matches!(settled, Ok(SettledDispatcher::Ready(_))) {
+        state.plugins.stop_outdated([session_id]);
+    }
+    let dispatcher_build = match settled? {
         SettledDispatcher::Ready(build) => *build,
         SettledDispatcher::Ended => return Ok(()),
     };
