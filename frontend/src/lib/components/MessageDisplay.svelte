@@ -414,7 +414,14 @@
   const awaitingApproval = $derived(
     streamInView && (stream?.turnAwaitingAnswer ?? streamingStore?.turnAwaitingAnswer ?? false),
   );
-  const isGenerating = $derived(isStreaming && !awaitingApproval && !stopping);
+  const NOT_SENT_YET =
+    "This message has not been sent yet. It goes as soon as it can, and comes back to you to send again if it cannot.";
+  // The messages sent here that have not gone yet: each waits for the
+  // conversation's connection, and no reply is being prepared for it.
+  const notYetSent = $derived(stream?.awaitingConnection ?? new Set<string>());
+  const requestNotYetSent = $derived(streamInView && messages.some((message) =>
+    message.id === undefined && message.client_id !== undefined && notYetSent.has(message.client_id)));
+  const isGenerating = $derived(isStreaming && !awaitingApproval && !stopping && !requestNotYetSent);
   // The cursor follows the answer. Active reasoning has its own indicator.
   const preparingTools = $derived(isGenerating ? stream?.preparingTools ?? [] : []);
   const preparingTool = $derived(preparingTools.map((tool) => tool.tool).join(", "));
@@ -687,6 +694,8 @@
           ? errorSummary(turnError.message, undefined, liveInterruption)
           : providerRetry
             ? `Asking the provider again: attempt ${providerRetry.attempt} of ${providerRetry.max_retries}`
+            : requestNotYetSent
+              ? "Your message has not been sent yet"
             : isStreaming
               ? preparing ? preparation : running ? `Running ${displayedTool(running)}` : thinking ? "Thinking" : "Writing a reply"
               : liveParts.some((part) => part.type === "text")
@@ -758,7 +767,11 @@
              so a brief the platform wrote is not shown as the person's words. -->
         <header class="margin">
           <span class="role-label">{authorLabel(message)}</span>
-          {@render sentAt(message.timestamp)}
+          {#if message.id === undefined && message.client_id !== undefined && notYetSent.has(message.client_id)}
+            <span class="margin-note">not sent yet</span>
+          {:else}
+            {@render sentAt(message.timestamp)}
+          {/if}
         </header>
         <div class="body" class:route={!isPersonsMessage(message)}>
         {#if isPersonsMessage(message)}
@@ -782,6 +795,9 @@
               {message.content}
               {@render attachedImages(message.attachments)}
             </div>
+            {#if message.id === undefined && message.client_id !== undefined && notYetSent.has(message.client_id)}
+              <p class="waiting-note" role="status">{NOT_SENT_YET} Stop takes it back now.</p>
+            {/if}
           {/if}
         {:else}
           <!-- A reply is drawn as it happened: each passage, and between
@@ -989,10 +1005,13 @@
       <article class="message queued user" aria-label="Waiting message">
         <header class="margin">
           <span class="role-label">You</span>
-          <span class="margin-note">{send.unconfirmed ? "not confirmed" : "sending"}</span>
+          <span class="margin-note">{send.unconfirmed ? "not sent" : notYetSent.has(send.client_id) ? "not sent yet" : "sending"}</span>
         </header>
         <div class="body">
           <div class="message-content user-content slip queued-content">{send.content}{@render attachedImages(send.attachments)}</div>
+          {#if notYetSent.has(send.client_id)}
+            <p class="waiting-note" role="status">{NOT_SENT_YET}</p>
+          {/if}
           {#if send.unconfirmed}
             <p class="waiting-note" role="status">{send.unconfirmed}</p>
             <div class="error-actions">

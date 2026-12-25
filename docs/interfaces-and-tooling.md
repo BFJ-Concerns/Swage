@@ -556,6 +556,47 @@ from no longer exists, or has no text, the entry shows the branch's number
 and creation time alone. Hover over the switcher to read the
 active thread's whole label where it is cut short.
 
+## A message until it is sent
+
+What you type in the message box is yours until you send it or clear it.
+Each session keeps its own draft, the text and any pictures attached to it,
+and so does the new session that has not started. The draft is still there
+when you look at another session or at Settings and come back, when the
+page is reloaded, and when the browser or the gateway is restarted. It is
+kept in the browser you typed it in and nowhere else: another browser or
+device does not show it, and neither does the gateway's record.
+
+Where a branch is abandoned while you are writing on it, by an agent or
+from another tab, the message box stays with what you wrote in it. Sending
+is off there, since the branch takes no more messages, and the draft goes
+with you to the main thread or another branch of the same session.
+
+A browser keeps drafts for one install and one pairing. Pairing a browser
+again, or opening another install at the same address, removes what it
+kept before showing anything. A private window keeps a draft for as long
+as it stays open. The boxes that take a secret, such as a provider's API
+key, are never kept.
+
+A message you have sent is kept the same way until Swage has answered for
+it:
+
+- **not sent yet** beside a message means it is waiting for the page's
+  connection to the gateway. It goes as soon as it can. **Stop** takes a
+  first message back, and a message that cannot go within twenty seconds
+  comes back by itself.
+- A message that comes back returns to the message box with the reason
+  beneath it. Where you have typed something else since, it is shown by
+  the box with **Add to draft**.
+- **not sent** beside a message means it was written to a connection that
+  was lost, and Swage has no record of it. **Send again** sends it, and
+  **Clear** removes it.
+- Where this happens in a session you have since left, a notice says that
+  a message there did not go, and **Open the session** takes you to it.
+
+After a reload, a message that had not gone is back in the message box
+with the reason, and is not sent for you. One that may have gone is looked
+for in the session's record, which says whether it arrived.
+
 ## Commands and skills
 
 Type `/` at the start of a word anywhere in a message to see the skills

@@ -471,6 +471,40 @@ a branch is taken from (`from_message_id` in the branch request).
 
 Both branching and abandoning land in the session's audit trail.
 
+## A message until it is sent
+
+The web client keeps what a person has written and not sent, and what they
+have sent that the gateway has not answered for, in the browser's IndexedDB
+(database `swage-kept`, `frontend/src/lib/kept-in-browser.ts`). The gateway
+stores none of it.
+
+`GET /api/access` (`AccessStatusResponse`) carries `kept_for` on an
+admitted request: a name for the install and its token together, derived
+one way from the token (SHA-384, `AccessGate::kept_for`). The page opens
+its store under that name and clears a store kept under another before
+reading it, so a browser shows what it kept only to the install and pairing
+it was written under. Redeeming a pairing code in the page deletes the
+store. Absent `kept_for`, or where the browser refuses storage, the page
+keeps the same things in memory until it is closed.
+
+- **Drafts** (`frontend/src/lib/stores/drafts.ts`): one for each
+  conversation, shared by its threads, and one for the session not yet
+  started, as `draft-text:<conversation>` and `draft-pictures:<conversation>`.
+  A component that takes a secret does not use this store.
+- **Sent messages** (`KeptSend`, `sent:<client_id>`): each `send_message`
+  from the send until a frame naming its `client_id` accounts for it. Its
+  `state` is `waiting` before it is written to a socket, `written` after,
+  and `returned` once it is given back with a reason. On load, `waiting`
+  becomes a returned message and is not sent; `written` is looked for by
+  `client_id` in its thread's record, and shown as not sent where an idle
+  record lacks it.
+
+The conversation socket client reports on admission which waiting
+`send_message` frames it wrote. A reconnect reads the record for every
+message sent before that connection and not among them, and the page keeps
+a conversation's socket open after the person leaves it while a message
+written there has no answer.
+
 ## Image attachments
 
 A message may carry content parts beside its text, submitted as the
