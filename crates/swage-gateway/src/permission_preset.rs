@@ -13,7 +13,7 @@ use swage_config::QuestionTimers;
 use swage_core::GatewayError;
 use swage_protocol::client::approval::ApprovalDecision;
 use swage_protocol::client::permission::{
-    PermissionPreset, PermissionPresetResponse, SwitchPermissionPresetRequest,
+    PermissionPreset, PermissionPresetResponse, SelfConfiningProgram, SwitchPermissionPresetRequest,
 };
 use swage_protocol::client::question::{
     AnswerScope, QuestionOwner, QuestionSubject, RememberedAnswer,
@@ -84,7 +84,35 @@ pub(crate) async fn read(
     if let Some(question) = pending_confirmation(state, session_id).await? {
         return Ok(confirmation_required(&question, preset));
     }
-    Ok(PermissionPresetResponse::Current { preset })
+    Ok(PermissionPresetResponse::Current {
+        preset,
+        program: self_confining_program(state, &session).await,
+    })
+}
+
+/// The program `session`'s model runs in, where that one runs commands of its
+/// own in a sandbox of its own. Claude Code has no tools but Swage's.
+async fn self_confining_program(
+    state: &AppState,
+    session: &Session,
+) -> Option<SelfConfiningProgram> {
+    use crate::turn::ModelStanding;
+    let model = crate::turn::conversation_model(state, session)
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "cannot tell which program runs a session"))
+        .ok()??;
+    let ModelStanding::Offered {
+        provider: Some(provider),
+        ..
+    } = model.standing
+    else {
+        return None;
+    };
+    match provider.protocol {
+        swage_config::Protocol::Codex => Some(SelfConfiningProgram::Codex),
+        swage_config::Protocol::Antigravity => Some(SelfConfiningProgram::Antigravity),
+        _ => None,
+    }
 }
 
 /// Switch a session's preset at the person's request. A switch to
@@ -132,7 +160,10 @@ pub(crate) async fn switch(
         publish_switch(state, session_id, prior, next, None).await?;
     }
     crate::service::announce_session_updated(&state.broadcast, session_id);
-    Ok(PermissionPresetResponse::Current { preset: next })
+    Ok(PermissionPresetResponse::Current {
+        preset: next,
+        program: self_confining_program(state, &session).await,
+    })
 }
 
 /// Refuse an agent an answer that would switch a session's preset: one
@@ -432,7 +463,10 @@ mod tests {
     }
 
     fn current(preset: PermissionPreset) -> PermissionPresetResponse {
-        PermissionPresetResponse::Current { preset }
+        PermissionPresetResponse::Current {
+            preset,
+            program: None,
+        }
     }
 
     async fn ask(
@@ -497,6 +531,33 @@ mod tests {
             .filter(|event| event.metadata["action"] == "switch_permission_preset")
             .map(|event| event.metadata)
             .collect()
+    }
+
+    /// A session whose model runs in a program that confines commands of its
+    /// own is said to, and one whose program has only Swage's tools is not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_names_the_program_that_confines_itself() {
+        use swage_config::Protocol::{Antigravity, ClaudeSubscription, Codex};
+        for (protocol, program) in [
+            (Codex, Some(SelfConfiningProgram::Codex)),
+            (Antigravity, Some(SelfConfiningProgram::Antigravity)),
+            (ClaudeSubscription, None),
+        ] {
+            let mut config = crate::test_support::codex_turn_config();
+            config.providers.entries.get_mut("codex").unwrap().protocol = protocol.clone();
+            let (state, session_id) = crate::test_support::make_state_with_config_and_storage(
+                Vec::new(),
+                config,
+                Arc::new(crate::test_support::MockStorage::new()),
+            )
+            .await;
+            let PermissionPresetResponse::Current { program: named, .. } =
+                read(&state, session_id).await.unwrap()
+            else {
+                panic!("no switch is waiting");
+            };
+            assert_eq!(named, program, "{protocol:?}");
+        }
     }
 
     /// A switch reaches a page the session left open: a site the old preset

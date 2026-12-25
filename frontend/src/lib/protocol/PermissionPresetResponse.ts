@@ -2,11 +2,17 @@
 import type { AnswerScope } from "./AnswerScope";
 import type { PermissionPreset } from "./PermissionPreset";
 import type { QuestionSubject } from "./QuestionSubject";
+import type { SelfConfiningProgram } from "./SelfConfiningProgram";
 
 /**
  * A session's preset, or the confirmation a switch is waiting on.
  */
-export type PermissionPresetResponse = { "status": "current", preset: PermissionPreset, } | { "status": "confirmation_required",
+export type PermissionPresetResponse = { "status": "current", preset: PermissionPreset,
+/**
+ * The program the session's model runs in, where that one confines
+ * commands of its own.
+ */
+program?: SelfConfiningProgram | null, } | { "status": "confirmation_required",
 /**
  * The preset the session runs under while it waits.
  */

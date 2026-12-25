@@ -96,12 +96,33 @@ pub struct SwitchPermissionPresetRequest {
     pub preset: PermissionPreset,
 }
 
+/// A program installed on Swage's computer that runs the session's model and
+/// carries out commands of its own, which its sandbox confines and not
+/// Swage's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfConfiningProgram {
+    /// Told every limit of the session's, and holds its commands to them.
+    /// They have no network unless the session has no limits.
+    Codex,
+    /// Told which folders its commands may change, and nothing of the
+    /// private places or the network.
+    Antigravity,
+}
+
 /// A session's preset, or the confirmation a switch is waiting on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PermissionPresetResponse {
     /// The preset the session now runs under.
-    Current { preset: PermissionPreset },
+    Current {
+        preset: PermissionPreset,
+        /// The program the session's model runs in, where that one confines
+        /// commands of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        program: Option<SelfConfiningProgram>,
+    },
     /// The switch waits on the person's answer to the question `approval_id`,
     /// with this subject and these scopes. It stays pending, for every
     /// client, until the question is answered.

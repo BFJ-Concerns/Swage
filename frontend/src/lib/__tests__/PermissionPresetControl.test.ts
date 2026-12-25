@@ -155,3 +155,27 @@ it("refreshes after a switch without surfacing an older read or its question", a
   expect(shown()).toBe("read_only");
   expect(document.querySelector("[aria-label='Approval required']")).toBeNull();
 });
+
+it("says what a program with a sandbox of its own holds, and nothing where there are no limits", async () => {
+  const fake = fakeChannel();
+  const reply = (preset: "workspace" | "unrestricted", program?: "antigravity") =>
+    vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset, program });
+  const said = () => (document.querySelector("label.preset") as HTMLElement).title;
+  reply("workspace", "antigravity");
+  component = mount(PermissionPresetControl, {
+    target: document.body,
+    props: { sessionId: "s1", openChannel: () => fake.channel },
+  });
+  await settle();
+  expect(said()).toContain("Antigravity's own sandbox, not Swage, decides");
+
+  reply("unrestricted", "antigravity");
+  fake.signal({ type: "session_updated", session_id: "s1" });
+  await settle();
+  expect(said()).not.toContain("Antigravity");
+
+  reply("workspace");
+  fake.signal({ type: "session_updated", session_id: "s1" });
+  await settle();
+  expect(said()).not.toContain("sandbox");
+});

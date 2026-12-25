@@ -13,6 +13,7 @@
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import type { PermissionPreset } from "../protocol/PermissionPreset";
   import type { PermissionPresetResponse } from "../protocol/PermissionPresetResponse";
+  import type { SelfConfiningProgram } from "../protocol/SelfConfiningProgram";
 
   interface Props {
     sessionId: string;
@@ -33,13 +34,26 @@
   };
   const OFFERED: PermissionPreset[] = ["workspace", "read_only", "unrestricted"];
 
+  /** What a program that runs commands of its own holds them to, or does not. */
+  const HELD_BY_PROGRAM: Record<SelfConfiningProgram, string> = {
+    codex:
+      "Codex holds its own commands to these limits, and they have no network unless you allow one of them out of its sandbox. A private folder you allow opens to them from your next message.",
+    antigravity:
+      "Swage tells Antigravity which folders its own commands can change. Antigravity's own sandbox, not Swage, decides whether they can read your private files or use the network.",
+  };
+
+  const controlId = $props.id();
   let preset = $state<PermissionPreset | null>(null);
+  let program = $state<SelfConfiningProgram | null>(null);
+  // Without limits there is none to hold.
+  const heldByProgram = $derived(program !== null && preset !== "unrestricted" ? HELD_BY_PROGRAM[program] : null);
   let pending = $state<Extract<PermissionPresetResponse, { status: "confirmation_required" }> | null>(null);
   let error = $state<string | null>(null);
 
   function settle(response: PermissionPresetResponse): void {
     if (response.status === "current") {
       preset = response.preset;
+      program = response.program ?? null;
       pending = null;
     } else if (response.status === "confirmation_required") {
       preset = response.current_preset;
@@ -77,6 +91,7 @@
     const seed = untrack(() => initial);
     activeSessionId = id;
     preset = seed ?? null;
+    program = null;
     pending = null;
     error = null;
     switching = false;
@@ -122,11 +137,15 @@
   }
 </script>
 
-<label class="preset" title="What this session may read and change without asking you first">
+<label
+  class="preset"
+  title={["What this session may read and change without asking you first", heldByProgram].filter(Boolean).join(". ")}
+>
   <span class="preset-label">Permissions</span>
   <select
     class="input"
     aria-label="Permission preset"
+    aria-describedby={heldByProgram ? `${controlId}-held` : undefined}
     value={preset ?? "workspace"}
     disabled={preset === null || pending !== null}
     onchange={(event) => {
@@ -143,6 +162,7 @@
     {/each}
   </select>
 </label>
+{#if heldByProgram}<p class="sr-only" id={`${controlId}-held`}>{heldByProgram}</p>{/if}
 {#if error}<p class="preset-error" role="alert">{error}</p>{/if}
 {#if pending}
   <div class="preset-question">
