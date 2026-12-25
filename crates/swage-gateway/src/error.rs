@@ -432,7 +432,7 @@ mod tests {
         let (status, body) = read_probe_failure("/runtime-failure").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(serde_json::to_value(body.code).unwrap(), "runtime_error");
-        assert_eq!(body.message, "runtime error: automated response missing");
+        assert_eq!(body.message, "automated response missing");
     }
 
     #[tokio::test]

@@ -2377,7 +2377,7 @@ async fn provider_failure_without_reply_keeps_its_existing_error() {
         assert!(turn.assistant_response.is_none());
         assert_eq!(
             run.error_message.as_deref(),
-            Some("runtime error: automated turn completed without assistant response")
+            Some("automated turn completed without assistant response")
         );
         let records = state.storage.list_delivery_records().await.unwrap();
         assert_eq!(records.len(), 1);

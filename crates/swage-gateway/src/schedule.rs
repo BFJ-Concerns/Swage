@@ -1214,7 +1214,11 @@ struct RunFailure {
 impl From<GatewayError> for RunFailure {
     fn from(error: GatewayError) -> Self {
         Self {
-            message: error.to_string(),
+            message: match error {
+                // Its words answer a refused request; here nobody made one.
+                GatewayError::ValidationError(reason) => reason,
+                error => error.to_string(),
+            },
             output: None,
             delivery_attempted: false,
         }
@@ -1965,7 +1969,7 @@ async fn fetch_run(state: &AppState, run_id: Uuid) -> Result<ScheduleRun, Gatewa
         .await?
         .ok_or_else(|| {
             GatewayError::ValidationError(
-                "the schedule was deleted while its run was under way".into(),
+                "The schedule was deleted while its run was under way.".into(),
             )
         })
 }
