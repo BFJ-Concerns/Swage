@@ -70,6 +70,7 @@ impl ToolContext for CallContext {
 /// A turn with a folder of its own, and `notes`, a folder outside it.
 struct Turn {
     state: AppState,
+    config: swage_config::ResolvedConfig,
     dispatcher: ToolDispatcher,
     ctx: CallContext,
     own: PathBuf,
@@ -77,7 +78,7 @@ struct Turn {
     turn_id: Uuid,
     reach: Option<Arc<dyn crate::turn::GrantedReach>>,
     guard: Option<SandboxGuard>,
-    _directories: [tempfile::TempDir; 2],
+    directories: [tempfile::TempDir; 2],
 }
 
 /// `None` where this machine cannot run a sandbox at all.
@@ -143,12 +144,40 @@ async fn turn_with(
     if let Some(port) = port {
         state.serve_on_port(port);
     }
+    let person = answer.map(|answer| {
+        Arc::new(Person {
+            answer,
+            asked: Mutex::default(),
+        })
+    });
+    Some(started(state, config, session.id, own, notes, person, directories).await)
+}
+
+/// A turn of `session_id`, with what the person has allowed for it so far.
+async fn started(
+    state: AppState,
+    config: swage_config::ResolvedConfig,
+    session_id: Uuid,
+    own: PathBuf,
+    notes: PathBuf,
+    person: Option<Arc<Person>>,
+    directories: [tempfile::TempDir; 2],
+) -> Turn {
+    let topic = state.topic_store.general_scope().await.unwrap();
+    let answers =
+        crate::question::SessionAnswers::load(&state, Some(session_id), Some(topic.id)).await;
+    let mut allowed_paths = vec![own.clone()];
+    crate::turn::configuration::append_remembered_write_locations(
+        &mut allowed_paths,
+        &answers,
+        None,
+    );
     let mut agent_config = AgentConfig::new("gateway").with_tool_root(
         &own,
-        vec![own.clone()],
+        allowed_paths.clone(),
         ToolRootSource::ManagedScratch,
     );
-    agent_config.approval_prompts_enabled = answer.is_some();
+    agent_config.approval_prompts_enabled = person.is_some();
     let turn_id = Uuid::new_v4();
     let build = build_gateway_dispatcher(
         &state,
@@ -162,7 +191,7 @@ async fn turn_with(
             topic_id: Some(topic.id),
             active_workspace_attachment_id: None,
             ws_tx: tokio::sync::mpsc::unbounded_channel().0,
-            session_id: Some(session.id),
+            session_id: Some(session_id),
             turn_id: Some(turn_id),
             call_hook: None,
             conversation_position: None,
@@ -171,29 +200,22 @@ async fn turn_with(
     )
     .await
     .unwrap();
-    let mut base = MockToolContext::new("gateway", session.id.to_string());
+    let mut base = MockToolContext::new("gateway", session_id.to_string());
     base.working_directory = own.clone();
-    base.allowed_paths = vec![own.clone()];
+    base.allowed_paths = allowed_paths;
     base.turn_id = Some(turn_id);
-    Some(Turn {
+    Turn {
         state,
+        config,
         dispatcher: build.dispatcher,
-        ctx: CallContext {
-            base,
-            person: answer.map(|answer| {
-                Arc::new(Person {
-                    answer,
-                    asked: Mutex::default(),
-                })
-            }),
-        },
+        ctx: CallContext { base, person },
         own,
         notes,
         turn_id,
         reach: build.reach,
         guard: build.sandbox_guard,
-        _directories: directories,
-    })
+        directories,
+    }
 }
 
 impl Turn {
@@ -257,6 +279,48 @@ impl Turn {
 
     async fn end(self) {
         self.guard.unwrap().shutdown().await.unwrap();
+    }
+
+    /// The next turn of the same session, begun after the person's yes to
+    /// `resource` was kept for the session.
+    async fn next_remembering(self, resource: &Resource) -> Self {
+        use swage_protocol::client::question::{RememberedAnswer, RememberedFor};
+        self.guard.unwrap().shutdown().await.unwrap();
+        let session_id = self.ctx.base.session_id().parse().unwrap();
+        let answer = RememberedAnswer {
+            subject: QuestionSubject::for_resource(resource),
+            remembered_for: RememberedFor::Session { session_id },
+            leaves_out: Vec::new(),
+        };
+        let storage = &self.state.storage;
+        storage.remember_answer(answer, None).await.unwrap();
+        Box::pin(started(
+            self.state,
+            self.config,
+            session_id,
+            self.own,
+            self.notes,
+            self.ctx.person,
+            self.directories,
+        ))
+        .await
+    }
+
+    /// A service listening where the sandbox does not show it, and the
+    /// command that connects to it. The machine's older kernels cover each
+    /// socket that a sandbox shows as it starts, so one in the checkout that
+    /// goes meanwhile would stop the command of another test.
+    fn service(&self) -> (std::os::unix::net::UnixListener, String, Value) {
+        let socket = self.directories[0].path().canonicalize().unwrap();
+        let socket = socket.join("engine.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let connect = format!(
+            "python3 -c \"import socket; socket.socket(socket.AF_UNIX).connect('{}')\"",
+            socket.display()
+        );
+        let name = format!("service:{}", socket.display());
+        (listener, name, json!({ "command": connect }))
     }
 }
 
@@ -635,34 +699,41 @@ async fn a_command_reaches_a_local_service_it_names() {
     let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
         return;
     };
-    let socket = turn.notes.join("engine.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let connect = format!(
-        "python3 -c \"import socket; socket.socket(socket.AF_UNIX).connect('{}')\"",
-        socket.display()
-    );
-    let result = turn.call("shell", json!({ "command": connect })).await;
-    let result = result.unwrap();
-    if result["success"] == true {
-        // Neither the kernel nor the mounts here keep a socket from it.
-        return turn.end().await;
-    }
-    let name = format!("service:{}", socket.display());
+    let (listener, name, mut connect) = turn.service();
+    let result = turn.call("shell", connect.clone()).await.unwrap();
     let lacks = &result[REFUSED]["lacks"];
     assert_eq!(
         lacks,
         &json!([{ "name": name, "standing": "can_take" }]),
         "{result}"
     );
-    let named = json!({ "command": connect, "needs": [name] });
-    let result = turn.call("shell", named).await.unwrap();
+    connect[NEEDS] = json!([name]);
+    let result = turn.call("shell", connect).await.unwrap();
     assert_eq!(result["success"], true, "{result}");
     assert!(listener.accept().is_ok(), "the command connected");
     assert_eq!(
         turn.decisions().await,
         decided(&[(&name, "refused"), (&name, "taken")])
     );
+    turn.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_the_person_allowed_for_the_session_is_open_to_its_later_turns() {
+    let Some(turn) = turn(PermissionPreset::Workspace, None).await else {
+        return;
+    };
+    let (listener, name, mut connect) = turn.service();
+    let result = turn.call("shell", connect.clone()).await.unwrap();
+    assert_eq!(result[REFUSED]["lacks"][0]["name"], name, "{result}");
+
+    let turn = turn.next_remembering(&name.parse().unwrap()).await;
+    let result = turn.call("shell", connect.clone()).await.unwrap();
+    assert_eq!(result["success"], true, "{result}");
+    assert!(listener.accept().is_ok(), "the command connected");
+    connect[NEEDS] = json!([name]);
+    let result = turn.call("shell", connect).await.unwrap();
+    assert_eq!(result["success"], true, "{result}");
     turn.end().await;
 }
 

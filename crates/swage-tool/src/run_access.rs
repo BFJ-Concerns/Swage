@@ -155,6 +155,24 @@ impl RunAccess {
         open
     }
 
+    /// The local services of this machine open to the run: those it was given
+    /// or took, then those the run that handed on its work had.
+    pub fn open_services(&self) -> Vec<PathBuf> {
+        let mut open = Vec::new();
+        for account in std::iter::once(self).chain(self.handed_on.as_deref()) {
+            for service in account.held.iter().chain(&account.own) {
+                if let (ResourceItem::LocalService { path }, None) =
+                    (&service.item, &service.machine)
+                    && !open.contains(&PathBuf::from(path))
+                    && self.standing(service) == Standing::Has
+                {
+                    open.push(path.into());
+                }
+            }
+        }
+        open
+    }
+
     /// Whether anything the run may use waits for the person's yes.
     pub fn asks_a_person(&self) -> bool {
         self.holds_changes()

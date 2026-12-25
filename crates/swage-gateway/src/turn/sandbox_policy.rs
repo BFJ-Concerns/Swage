@@ -109,9 +109,11 @@ impl PolicySource {
                 policy.read_only_paths.push(path);
             }
         }
-        policy
-            .reachable_sockets
-            .extend(self.access.taken_services());
+        for service in access.open_services() {
+            if !policy.reachable_sockets.contains(&service) {
+                policy.reachable_sockets.push(service);
+            }
+        }
         shut_what_waits(&mut policy, &access);
         // The gateway takes a request from its own machine as the person's.
         policy.refused_ports.extend(state.gateway_port);
@@ -423,9 +425,13 @@ impl TurnSandbox {
     /// Whether a command is kept from the local sockets the policy does not
     /// name: by the kernel, or by the mounts of a sandbox that has them.
     pub(crate) fn refuses_sockets(&self) -> bool {
-        self.live.is_some()
-            && (self.backend == SandboxBackend::Bubblewrap
-                || swage_sandbox::KernelRefusals::here().socket_paths)
+        let by_its_mounts = match self.backend {
+            SandboxBackend::Bubblewrap => true,
+            // A test's sandbox, where it has one, is bubblewrap's.
+            SandboxBackend::TestHarness => self.runs_tools,
+            SandboxBackend::None | SandboxBackend::Fallback => false,
+        };
+        self.live.is_some() && (by_its_mounts || swage_sandbox::KernelRefusals::here().socket_paths)
     }
 
     /// The hosts the recording proxy has turned the turn's commands away

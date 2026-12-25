@@ -514,17 +514,6 @@ impl TurnAccess {
             .collect()
     }
 
-    /// The local services the turn took or was allowed since it began.
-    pub(super) fn taken_services(&self) -> Vec<PathBuf> {
-        self.taken()
-            .iter()
-            .filter_map(|resource| match &resource.item {
-                ResourceItem::LocalService { path } => Some(path.into()),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Record, once in a turn, that the run has `resource` only because of
     /// how it runs. What it was given or took is on the record already.
     pub(crate) async fn note_had(
