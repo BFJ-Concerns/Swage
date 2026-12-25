@@ -4,8 +4,8 @@
 //! makes it names what its runs will use, and what of that waits for a yes is
 //! put to the person as one question. The yes is remembered for the schedule
 //! (`RememberedFor::Schedule`), so it belongs to the schedule and not to the
-//! words it was made with: a schedule whose instructions change keeps it, and
-//! the person is told so ([`say_kept`]). A run that comes upon something
+//! words it was made with: a schedule whose instructions or script change
+//! keeps it, and the person is told so ([`say_kept`]). A run that comes upon something
 //! nobody named asks for it then, and that answer is the schedule's too
 //! (`super::waiting::leave`).
 
@@ -16,7 +16,7 @@ use swage_protocol::client::question::{
 };
 use swage_protocol::client::resource::{Resource, Standing};
 use swage_protocol::client::schedule::SessionPolicy;
-use swage_storage::{MessageOrigin, NewApprovalRequest, Schedule};
+use swage_storage::{ApprovalRequest, MessageOrigin, NewApprovalRequest, Schedule};
 use swage_tool::run_access::RunAccess;
 use uuid::Uuid;
 
@@ -38,9 +38,22 @@ pub(crate) async fn allowed(
         .collect())
 }
 
-/// Ask the person, once and for every run of `schedule`, for what of `needs`
-/// waits for their yes, and return what was asked for. `call` is the call of
-/// `agent_id` in `session_id` that named it, made in `turn_id`.
+/// Who puts a question about a schedule, and where.
+#[derive(Clone)]
+struct Asker {
+    conversation: Uuid,
+    agent_id: String,
+    call: (Option<String>, Option<Value>),
+    place: QuestionPlace,
+}
+
+/// Ask the person, once and for every run of `schedule` as it now is, for
+/// what of `needs` waits for their yes, and return what was asked for. `call`
+/// is the call of `agent_id` in `session_id` that named it, made in `turn_id`.
+///
+/// A schedule has one such question open at most: one still waiting is
+/// replaced by one that says what the schedule now does and asks for
+/// everything it is waiting for.
 pub(crate) async fn ask(
     state: &AppState,
     session_id: Uuid,
@@ -50,7 +63,18 @@ pub(crate) async fn ask(
     needs: &[Resource],
     call: (String, Value),
 ) -> Result<Vec<Resource>, GatewayError> {
-    let (place, access) = runs_as(state, session_id, schedule).await?;
+    if needs.is_empty() {
+        let asked = put_together(state, schedule, &[], None).await?;
+        return Ok(asked.unwrap_or_default());
+    }
+    let RunsAs {
+        place,
+        access,
+        switched_off,
+    } = runs_as(state, session_id, schedule).await?;
+    if switched_off {
+        return Ok(Vec::new());
+    }
     let remembered = state.storage.remembered_answers(place.clone()).await?;
     let mut waits: Vec<Resource> = Vec::new();
     for named in needs {
@@ -65,33 +89,181 @@ pub(crate) async fn ask(
             waits.push(needed);
         }
     }
-    if waits.is_empty() {
-        return Ok(waits);
-    }
-    let conversation = waiting::conversation_of(state, session_id).await?;
-    let subject = QuestionSubject::ScheduleNeeds {
-        schedule_id: schedule.id,
-        needs: waits.clone(),
+    let asker = Asker {
+        conversation: waiting::conversation_of(state, session_id).await?,
+        agent_id: agent_id.to_owned(),
+        call: (Some(call.0), Some(call.1)),
+        place: QuestionPlace {
+            // A fresh run opens a session of its own; until there is one,
+            // the question is the maker's.
+            session_id: match place.session_id {
+                own if own.is_nil() => session_id,
+                continued => continued,
+            },
+            turn_id,
+            ..place
+        },
     };
-    let question = state
-        .storage
-        .create_approval(NewApprovalRequest {
-            owner: QuestionOwner::Session(conversation),
-            agent_id: agent_id.to_owned(),
-            offered: subject.offered_scopes(&place),
-            prompt: wording::schedule_needs(&schedule.message, &waits),
+    let asked = put_together(state, schedule, &waits, Some(asker)).await?;
+    Ok(asked.unwrap_or(waits))
+}
+
+/// Say what `schedule` now does in the question open about it, where there is
+/// one: the person who changed it has not answered it by that.
+pub(crate) async fn ask_as_it_now_is(
+    state: &AppState,
+    schedule: &Schedule,
+) -> Result<(), GatewayError> {
+    put_together(state, schedule, &[], None).await?;
+    Ok(())
+}
+
+/// Why a question about a schedule ended without an answer.
+const CHANGED: &str = "the schedule was changed before an answer";
+const DELETED: &str = "the schedule was deleted before an answer";
+
+/// The open questions about the schedules `ids` name that no turn waits on,
+/// each with the conversation it belongs to.
+async fn open_about(
+    state: &AppState,
+    ids: &[Uuid],
+) -> Result<Vec<(Uuid, ApprovalRequest)>, GatewayError> {
+    let pending = state.storage.list_all_pending().await?;
+    Ok(pending
+        .into_iter()
+        .filter_map(|question| {
+            let about = question.place.as_ref()?.schedule_id?;
+            match question.owner {
+                QuestionOwner::Session(asked_in) if ids.contains(&about) => {
+                    Some((asked_in, question))
+                }
+                _ => None,
+            }
+        })
+        .collect())
+}
+
+/// Put one question for everything `schedule` waits for, `more` included, in
+/// place of the one open about it, and return what it asks for. `None` where
+/// the question that is open already says and asks all of it, or where there
+/// is nothing to ask.
+///
+/// What a run came upon and asked for by itself has its own question, which
+/// covers every later run too, so it is not asked for again here.
+async fn put_together(
+    state: &AppState,
+    schedule: &Schedule,
+    more: &[Resource],
+    asker: Option<Asker>,
+) -> Result<Option<Vec<Resource>>, GatewayError> {
+    let question = loop {
+        let open = open_about(state, &[schedule.id]).await?;
+        let mut needs: Vec<Resource> = Vec::new();
+        let (mut earlier, mut by_themselves) = (Vec::new(), Vec::new());
+        for (asked_in, question) in open {
+            match &question.subject {
+                QuestionSubject::ScheduleNeeds { needs: asked, .. } => {
+                    for need in asked {
+                        if !needs.contains(need) {
+                            needs.push(need.clone());
+                        }
+                    }
+                    earlier.push((asked_in, question));
+                }
+                subject => by_themselves.push(subject.clone()),
+            }
+        }
+        let before = needs.len();
+        for need in more {
+            let subject = QuestionSubject::for_resource(need);
+            if !needs.contains(need) && !by_themselves.iter().any(|asked| asked.covers(&subject)) {
+                needs.push(need.clone());
+            }
+        }
+        let script = schedule.script.as_ref().map(|script| &*script.command);
+        let prompt = wording::schedule_needs(&schedule.message, script, &needs);
+        let says_it_all = needs.len() == before
+            && matches!(&earlier[..], [(_, question)] if question.prompt == prompt);
+        if needs.is_empty() || says_it_all {
+            return Ok(None);
+        }
+        let asker = match (&asker, earlier.last()) {
+            (Some(asker), _) => asker.clone(),
+            (None, Some((conversation, question))) => Asker {
+                conversation: *conversation,
+                agent_id: question.agent_id.clone(),
+                call: (question.tool_name.clone(), question.tool_arguments.clone()),
+                place: question.place.clone().unwrap_or_default(),
+            },
+            (None, None) => return Ok(None),
+        };
+        let subject = QuestionSubject::ScheduleNeeds {
+            schedule_id: schedule.id,
+            needs,
+        };
+        let asked = NewApprovalRequest {
+            owner: QuestionOwner::Session(asker.conversation),
+            agent_id: asker.agent_id,
+            offered: subject.offered_scopes(&asker.place),
+            prompt,
             subject,
-            tool_name: Some(call.0),
-            tool_arguments: Some(call.1),
+            tool_name: asker.call.0,
+            tool_arguments: asker.call.1,
             hook_name: None,
             context: None,
             timeout_at: None,
             timeout_policy: Default::default(),
-            place: Some(QuestionPlace { turn_id, ..place }),
-        })
-        .await?;
+            place: Some(asker.place),
+        };
+        let replaced = earlier
+            .iter()
+            .map(|(asked_in, question)| (*asked_in, question.id))
+            .collect();
+        // One answered since it was read is no longer replaced, and what is
+        // left to ask is worked out again.
+        if let Some(question) = state
+            .storage
+            .replace_session_questions(replaced, CHANGED, asked)
+            .await?
+        {
+            for (asked_in, question) in &earlier {
+                super::deadline::announce_closed(state, *asked_in, question).await;
+            }
+            break question;
+        }
+    };
     waiting::put(state, &question).await;
-    Ok(waits)
+    match question.subject {
+        QuestionSubject::ScheduleNeeds { needs, .. } => Ok(Some(needs)),
+        _ => Ok(None),
+    }
+}
+
+/// Close every question left open about schedules that are deleted, since
+/// nothing is left for a yes to allow.
+pub(crate) async fn withdraw_about(state: &AppState, deleted: &[Uuid]) -> Result<(), GatewayError> {
+    if deleted.is_empty() {
+        return Ok(());
+    }
+    for (asked_in, question) in open_about(state, deleted).await? {
+        if state
+            .storage
+            .withdraw_session_question(asked_in, question.id, DELETED)
+            .await?
+        {
+            super::deadline::announce_closed(state, asked_in, &question).await;
+        }
+    }
+    Ok(())
+}
+
+/// Where a schedule's runs will ask, and what they stand towards.
+struct RunsAs {
+    /// With no session where each run opens its own.
+    place: QuestionPlace,
+    access: RunAccess,
+    /// Whether the person has switched questions off there.
+    switched_off: bool,
 }
 
 /// Where the schedule's runs will ask, and what they will stand towards
@@ -101,7 +273,7 @@ async fn runs_as(
     state: &AppState,
     session_id: Uuid,
     schedule: &Schedule,
-) -> Result<(QuestionPlace, RunAccess), GatewayError> {
+) -> Result<RunsAs, GatewayError> {
     let (topic_id, agent_id, continued) = match &schedule.session_policy {
         SessionPolicy::Fresh { topic_id, agent_id } => {
             let topic_id = match topic_id {
@@ -134,9 +306,9 @@ async fn runs_as(
     let behind = crate::work_behind::of_session(state, session_id).await?;
     let preset = crate::permission_preset::for_session_opened_by(state, theirs, &behind).await?;
     let place = QuestionPlace {
-        // A run opens a session of its own; until there is one, the question
-        // is the maker's.
-        session_id: continued.map_or(session_id, |session| session.id),
+        // What was allowed the conversation that makes the schedule was not
+        // allowed a run with a session of its own.
+        session_id: continued.map_or(Uuid::nil(), |session| session.id),
         topic_id: (!topic.is_general).then_some(topic.id),
         schedule_id: Some(schedule.id),
         task_id: None,
@@ -148,17 +320,34 @@ async fn runs_as(
         asks: crate::turn::access::waits_for_a_yes(state, &config),
         ..RunAccess::default()
     };
-    Ok((place, access))
+    Ok(RunsAs {
+        place,
+        access,
+        switched_off: config.dangerously_skip_permissions,
+    })
 }
 
-/// Tell the person, in the conversation of `session_id` that changed them,
-/// that `schedule` has new instructions and keeps what they allowed it.
-/// Nothing is said of a schedule that was allowed nothing.
+/// Tell the person, in the conversation of `session_id` that changed
+/// `schedule` from `before`, that it does something else now and keeps what
+/// they allowed it. Nothing is said of a schedule that was allowed nothing,
+/// or that only lost its script.
 pub(crate) async fn say_kept(
     state: &AppState,
     session_id: Uuid,
+    before: &Schedule,
     schedule: &Schedule,
 ) -> Result<(), GatewayError> {
+    let command = |schedule: &Schedule| {
+        schedule
+            .script
+            .as_ref()
+            .map(|script| script.command.clone())
+    };
+    let script = command(schedule).filter(|script| Some(script) != command(before).as_ref());
+    let has_new_instructions = schedule.message != before.message;
+    if !has_new_instructions && script.is_none() {
+        return Ok(());
+    }
     let allowed = allowed(state, schedule.id).await?;
     if allowed.is_empty() {
         return Ok(());
@@ -173,7 +362,12 @@ pub(crate) async fn say_kept(
         None,
     )
     .await?;
-    let content = wording::schedule_keeps(&schedule.message, &allowed);
+    let content = wording::schedule_keeps(
+        &schedule.message,
+        has_new_instructions,
+        script.as_deref(),
+        &allowed,
+    );
     super::chats::say(state, conversation, &content).await;
     crate::service::append_platform_message(
         state,

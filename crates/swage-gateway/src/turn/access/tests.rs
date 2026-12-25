@@ -136,6 +136,7 @@ async fn turn(
     let build = build_gateway_dispatcher(
         &state,
         GatewayDispatcherRequest {
+            place: None,
             admission: None,
             tool_surface: None,
             browser: None,
@@ -423,6 +424,7 @@ async fn a_folder_the_handing_run_lacked_is_not_open_for_writing() {
         let mut config = sandboxed_turn_config();
         config.permission_preset = PermissionPreset::Unrestricted;
         let access = TurnAccess {
+            place: None,
             state: turn.state.clone(),
             config,
             agent_config: AgentConfig::new("gateway")
@@ -451,6 +453,7 @@ async fn a_yes_given_after_work_was_handed_on_reaches_it() {
     };
     let session_id: Uuid = turn.ctx.session_id().parse().unwrap();
     let access = TurnAccess {
+        place: None,
         state: turn.state.clone(),
         config: sandboxed_turn_config(),
         agent_config: AgentConfig::new("gateway").with_workspace(&turn.own, vec![turn.own.clone()]),

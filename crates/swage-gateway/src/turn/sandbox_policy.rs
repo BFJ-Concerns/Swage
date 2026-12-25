@@ -682,6 +682,7 @@ mod tests {
         .unwrap();
         let mut source = PolicySource {
             access: Arc::new(TurnAccess {
+                place: None,
                 state,
                 config,
                 agent_config: AgentConfig::new("worker").with_tool_root(
@@ -771,6 +772,7 @@ mod tests {
             )
             .unwrap(),
             access: Arc::new(TurnAccess {
+                place: None,
                 state,
                 config,
                 agent_config: AgentConfig::new("gateway")
@@ -844,6 +846,7 @@ mod tests {
             )
             .unwrap(),
             access: Arc::new(TurnAccess {
+                place: None,
                 state,
                 config,
                 agent_config: AgentConfig::new("gateway")
@@ -905,6 +908,7 @@ mod tests {
             )
             .unwrap(),
             access: Arc::new(TurnAccess {
+                place: None,
                 state,
                 config,
                 agent_config: AgentConfig::new("worker")
@@ -957,6 +961,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                place: None,
                 admission: None,
                 tool_surface: None,
                 browser: None,
@@ -1077,6 +1082,7 @@ mod tests {
         let sandbox = TurnSandbox::start(
             PolicySource {
                 access: Arc::new(TurnAccess {
+                    place: None,
                     state: state.clone(),
                     config,
                     agent_config,
@@ -1185,6 +1191,7 @@ mod tests {
             let sandbox = TurnSandbox::start(
                 PolicySource {
                     access: Arc::new(TurnAccess {
+                        place: None,
                         state: state.clone(),
                         config,
                         agent_config,
@@ -1266,6 +1273,7 @@ mod tests {
         let sandbox = TurnSandbox::start(
             PolicySource {
                 access: Arc::new(TurnAccess {
+                    place: None,
                     state: state.clone(),
                     config,
                     agent_config,

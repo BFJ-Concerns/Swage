@@ -871,6 +871,7 @@ impl SessionScope {
             &topic,
             session.id,
             session.active_workspace_attachment_id,
+            &crate::question::SessionAnswers::load(state, session.id).await,
         )
         .await;
         agent_config.tool_output_directory = Some(crate::turn::session_tool_output_directory(
@@ -959,6 +960,7 @@ impl ReplyControlHost {
         let build = crate::turn::build_gateway_dispatcher(
             state,
             crate::turn::GatewayDispatcherRequest {
+                place: None,
                 admission: None,
                 tool_surface: None,
                 browser: Some(Arc::clone(browser)),

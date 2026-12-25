@@ -87,3 +87,248 @@ async fn a_schedule_asks_for_nothing_that_waits_for_no_yes() {
     assert!(made.get("asked_for").is_none(), "{made}");
     assert!(gateway.waiting().await.is_empty());
 }
+
+fn id_of(made: &Value) -> Uuid {
+    serde_json::from_value(made["schedule"]["id"].clone()).unwrap()
+}
+
+/// A schedule that needs more, or says something else, while its question is
+/// open has one question still, which asks for what it needs now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_changed_before_the_answer_is_asked_about_once_as_it_now_is() {
+    let gateway = started().await;
+    let made = made(&gateway, &["administrator"]).await;
+    let change = json!({
+        "action": "update",
+        "schedule_id": id_of(&made),
+        "message": "Back up the letters",
+        "runs_need": ["login:Bank"],
+    });
+    call(&gateway, change).await;
+    let [question] = gateway.waiting().await.try_into().unwrap();
+    for part in ["“Back up the letters”", "administrator rights", "“Bank”"] {
+        assert!(question.prompt.contains(part), "{}", question.prompt);
+    }
+    gateway.say("yes").await;
+    assert_eq!(
+        allowed(&gateway.state, id_of(&made)).await.unwrap().len(),
+        2
+    );
+}
+
+/// New instructions alone are said in the question too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_reworded_before_the_answer_is_asked_about_in_its_new_words() {
+    let gateway = started().await;
+    let made = made(&gateway, &["administrator"]).await;
+    let change = json!({
+        "action": "update",
+        "schedule_id": id_of(&made),
+        "message": "Back up the letters",
+    });
+    call(&gateway, change).await;
+    let [question] = gateway.waiting().await.try_into().unwrap();
+    assert!(
+        question.prompt.contains("“Back up the letters”"),
+        "{}",
+        question.prompt
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_that_is_deleted_leaves_no_question() {
+    let gateway = started().await;
+    let made = made(&gateway, &["administrator"]).await;
+    let delete = json!({"action": "remove", "schedule_id": id_of(&made)});
+    call(&gateway, delete).await;
+    assert!(gateway.waiting().await.is_empty());
+}
+
+/// What the person allowed the conversation that makes a schedule is not
+/// allowed its runs, which have conversations of their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_asks_for_what_only_its_maker_was_allowed() {
+    let gateway = started().await;
+    let subject = QuestionSubject::for_resource(&swage_protocol::client::resource::Resource::here(
+        swage_protocol::client::resource::ResourceItem::Administrator,
+    ));
+    let place = crate::question::question_place(&gateway.state, gateway.session_id)
+        .await
+        .unwrap();
+    let kept = swage_protocol::client::question::RememberedAnswer::given(
+        subject,
+        swage_protocol::client::question::AnswerScope::Session,
+        &place,
+    )
+    .unwrap();
+    gateway
+        .state
+        .storage
+        .remember_answer(kept, None)
+        .await
+        .unwrap();
+    let made = made(&gateway, &["administrator"]).await;
+    assert_eq!(made["asked_for"], json!(["administrator"]));
+}
+
+/// Where the person has switched questions off, for the installation or
+/// where the work is, a schedule asks nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_asks_nothing_where_questions_are_switched_off() {
+    let mut gateway = started().await;
+    let mut started_with = gateway.state.config.clone();
+    started_with.dangerously_skip_permissions = true;
+    gateway.state.config = started_with;
+    let made = made(&gateway, &["administrator"]).await;
+    assert!(made.get("asked_for").is_none(), "{made}");
+    assert!(gateway.waiting().await.is_empty());
+}
+
+/// The question shows the script the yes would let run, and a script changed
+/// later keeps the yes and is shown to the person.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedules_script_is_shown_as_it_is_asked_about_and_as_it_changes() {
+    let gateway = started().await;
+    let params = json!({
+        "action": "create",
+        "message": "Back up the photos",
+        "timing": "every",
+        "every": "every 1 days",
+        "session": "fresh",
+        "agent_id": gateway.agent_id,
+        "runs_need": ["administrator"],
+        "script": "sudo mount /srv/photos",
+        "script_then": "wake_agent",
+    });
+    let made = call(&gateway, params).await;
+    let rewrite =
+        |script: &str| json!({"action": "update", "schedule_id": id_of(&made), "script": script});
+    call(&gateway, rewrite("sudo mount /srv/pictures")).await;
+    let [question] = gateway.waiting().await.try_into().unwrap();
+    assert!(
+        question.prompt.contains("sudo mount /srv/pictures"),
+        "{}",
+        question.prompt
+    );
+    gateway.say("yes").await;
+
+    let changed = call(&gateway, rewrite("sudo umount /srv/pictures")).await;
+    assert_eq!(changed["schedule"]["allowed"].as_array().unwrap().len(), 1);
+    assert!(gateway.waiting().await.is_empty());
+    let told = gateway.told().await;
+    let notice = told.last().unwrap();
+    assert!(notice.contains("has a new script, and keeps"), "{notice}");
+    assert!(notice.contains("sudo umount /srv/pictures"), "{notice}");
+}
+
+/// Its question goes too when a schedule goes with the conversation it ran
+/// in, though another conversation asked it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_deleted_with_its_conversation_leaves_no_question() {
+    use swage_storage::{SessionStore, TopicStore};
+    let gateway = started().await;
+    let general = gateway.storage.general_scope().await.unwrap();
+    let other = gateway
+        .storage
+        .create_session(swage_storage::fixtures::new_session(general.id))
+        .await
+        .unwrap()
+        .id;
+    let params = json!({
+        "action": "create",
+        "message": "Back up the photos",
+        "timing": "every",
+        "every": "every 1 days",
+        "session": "continuation",
+        "continuation_session_id": other,
+        "runs_need": ["administrator"],
+    });
+    call(&gateway, params).await;
+    assert_eq!(gateway.waiting().await.len(), 1);
+    crate::removal::delete_conversation(
+        &gateway.state,
+        other,
+        &crate::config_change::RouteCaller::PERSON,
+    )
+    .await
+    .unwrap();
+    assert!(gateway.waiting().await.is_empty());
+}
+
+/// A helper has no conversation of its own as its work is set up, and has
+/// what was allowed its agent, its task and the schedule it works for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_has_what_was_allowed_its_agent_task_and_schedule() {
+    use swage_protocol::client::question::RememberedAnswer;
+    use swage_storage::{SessionOrigin, SessionStore, TopicStore};
+    let gateway = started().await;
+    let made = made(&gateway, &[]).await;
+    let general = gateway.storage.general_scope().await.unwrap();
+    let run = gateway
+        .storage
+        .create_session(swage_storage::NewSession {
+            origin: SessionOrigin::ScheduleRun {
+                schedule_id: id_of(&made),
+            },
+            ..swage_storage::fixtures::new_session(general.id)
+        })
+        .await
+        .unwrap()
+        .id;
+    let topic = gateway
+        .state
+        .topic_store
+        .get(general.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let place = crate::question::place_without_session(
+        &gateway.state,
+        Some(run),
+        &topic,
+        "researcher",
+        Some("summary".into()),
+    )
+    .await
+    .unwrap();
+    let tool = |name: &str| QuestionSubject::ToolCall {
+        tool: name.into(),
+        action: None,
+    };
+    for (name, remembered_for) in [
+        (
+            "one",
+            RememberedFor::Schedule {
+                schedule_id: id_of(&made),
+            },
+        ),
+        (
+            "two",
+            RememberedFor::Agent {
+                agent_id: "researcher".into(),
+            },
+        ),
+        (
+            "three",
+            RememberedFor::Task {
+                task_id: "summary".into(),
+            },
+        ),
+        ("four", RememberedFor::Session { session_id: run }),
+    ] {
+        let answer = RememberedAnswer {
+            subject: tool(name),
+            remembered_for,
+            leaves_out: Vec::new(),
+        };
+        gateway
+            .state
+            .storage
+            .remember_answer(answer, None)
+            .await
+            .unwrap();
+    }
+    let answers = crate::question::SessionAnswers::load_at(&gateway.state, &place).await;
+    let had = ["one", "two", "three", "four"].map(|name| answers.cover(&tool(name)));
+    assert_eq!(had, [true, true, true, false]);
+}

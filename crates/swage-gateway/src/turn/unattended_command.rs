@@ -4,15 +4,18 @@
 //! Nothing here decides what the command may do. The configuration, the
 //! folder, the sandbox, the hooks and the permissions are resolved where a
 //! turn of the same agent resolves them, and the command goes to the
-//! dispatcher as that agent's own `shell` call. Nobody is there to answer a
-//! question, so a command that would need a person's yes does not run.
+//! dispatcher as that agent's own `shell` call. What the person allowed the
+//! schedule's runs is allowed its script. The command has no conversation to
+//! put a question in and no agent to repeat a call, so one that needs a yes
+//! nobody has given does not run, and says what to ask for.
 
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use swage_core::{PermissionDeniedReason, ToolError};
 use swage_protocol::client::permission::PermissionPreset;
-use swage_protocol::client::question::QuestionKind;
+use swage_protocol::client::question::{QuestionKind, QuestionPlace};
+use swage_protocol::client::resource::Resource;
 use swage_protocol::device::{SerializableToolContext, ToolOutputLocation};
 use swage_tool::call_stop::CallStop;
 
@@ -25,6 +28,7 @@ use super::{
     resolve_swage_root, resolve_turn_admission_config, session_tool_output_directory,
     shutdown_sandbox_guard,
 };
+use crate::question::SessionAnswers;
 use crate::tool_executor::GatewayToolContext;
 use crate::work_behind::Behind;
 
@@ -52,6 +56,8 @@ pub(crate) struct UnattendedCommand<'a> {
     pub(crate) asked_for_by: BuildAuditSubject,
     /// The work it is part of, whose permission presets hold it.
     pub(crate) behind: &'a Behind,
+    /// The schedule whose script it is, for what the person allowed it.
+    pub(crate) schedule_id: Uuid,
     /// What it is, as the audit trail says it.
     pub(crate) called: &'static str,
 }
@@ -76,6 +82,8 @@ struct Resolved {
     folder: Uuid,
     config: swage_config::ResolvedConfig,
     agent_config: AgentConfig,
+    /// Whose answers the command has.
+    place: QuestionPlace,
 }
 
 /// Run `command` at `place` until it ends or `stop` is cancelled. An error
@@ -103,12 +111,11 @@ pub(crate) async fn run_unattended_command(
         folder,
         config,
         mut agent_config,
+        place,
     } = resolve(state, place, &command).await?;
     let session_id = session.as_ref().map(|session| session.id);
-    // An unattended turn lets through the calls its agent would otherwise ask
-    // about. A command does not run on that leave: it is reviewed as an
-    // attended call is, and one that needs a person's yes comes back as the
-    // question instead of running.
+    // Reviewed as a call the person attends is, so that one waiting for a yes
+    // comes back as the question instead of running.
     agent_config.approval_prompts_enabled = true;
 
     // Nothing listens: the command's record is its caller's to keep.
@@ -116,6 +123,7 @@ pub(crate) async fn run_unattended_command(
     let build = build_gateway_dispatcher_for_unattended_execution(
         state,
         GatewayDispatcherRequest {
+            place: Some(&place),
             admission: admission.clone(),
             tool_surface: None,
             browser: None,
@@ -244,6 +252,10 @@ async fn resolve(
             if let Some(own) = session.permission_preset {
                 record_if_held(state, Some(session.id), command, own, &config).await?;
             }
+            let place = QuestionPlace {
+                schedule_id: Some(command.schedule_id),
+                ..crate::question::question_place(state, session.id).await?
+            };
             let (mut agent_config, _) = build_agent_config_for_topic_workspace(
                 state,
                 session.agent_id.clone(),
@@ -252,6 +264,7 @@ async fn resolve(
                 &topic,
                 session.id,
                 session.active_workspace_attachment_id,
+                &SessionAnswers::load_at(state, &place).await,
             )
             .await;
             if let Some(path) = worker_placement_path(session.metadata.as_ref()) {
@@ -269,6 +282,7 @@ async fn resolve(
                 session: Some(session),
                 config,
                 agent_config,
+                place,
             })
         }
         CommandPlace::Topic {
@@ -283,8 +297,14 @@ async fn resolve(
             config.permission_preset =
                 crate::permission_preset::for_session_opened_by(state, own, command.behind).await?;
             record_if_held(state, None, command, own, &config).await?;
+            let place = QuestionPlace {
+                schedule_id: Some(command.schedule_id),
+                ..crate::question::place_without_session(state, None, &topic, &agent_id, None)
+                    .await?
+            };
+            let answers = SessionAnswers::load_at(state, &place).await;
             let (agent_config, _) = build_agent_config_for_topic_workspace(
-                state, agent_id, &config, None, &topic, folder, None,
+                state, agent_id, &config, None, &topic, folder, None, &answers,
             )
             .await;
             Ok(Resolved {
@@ -293,6 +313,7 @@ async fn resolve(
                 folder,
                 config,
                 agent_config,
+                place,
             })
         }
     }
@@ -339,22 +360,27 @@ fn in_placement(agent_config: AgentConfig, path: PathBuf) -> AgentConfig {
     agent_config
 }
 
+/// Why a script did not run that waits for a yes to `act`, which is asked for
+/// by `name`.
+fn needs_a_yes(act: &str, name: &str) -> String {
+    format!(
+        "Its agent has to ask you before it may {act}, and you have not allowed this schedule \
+         that. Ask an agent to say that the schedule's runs need `{name}`, then say yes to the \
+         question Swage puts to you."
+    )
+}
+
 /// Why a command did not run, for the person whose command it was.
 fn refusal_words(error: &ToolError) -> String {
     match error {
         ToolError::ExecutionUncertain { source }
         | ToolError::BeforeExecution { source }
         | ToolError::AfterExecution { source } => refusal_words(source),
-        ToolError::RequiresApproval { .. } => {
-            "Its agent has to ask before it runs a command, and nobody is there to answer when a \
-             schedule runs one."
-                .into()
+        ToolError::RequiresApproval { .. } => needs_a_yes("run a command", "tool:shell"),
+        ToolError::RequiresLocationApproval { request } => {
+            let place = Resource::folder(request.path.clone(), request.access);
+            needs_a_yes(&format!("reach {}", request.path), &place.to_string())
         }
-        ToolError::RequiresLocationApproval { request } => format!(
-            "Its agent has to ask before it reaches {}, and nobody is there to answer when a \
-             schedule runs a command.",
-            request.path
-        ),
         ToolError::PermissionDenied { reason, .. } => match reason {
             PermissionDeniedReason::ReadOnlySession => {
                 "Its agent may only read here, and a command can change things.".into()

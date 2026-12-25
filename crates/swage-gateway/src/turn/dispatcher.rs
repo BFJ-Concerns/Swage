@@ -210,6 +210,9 @@ pub(crate) struct GatewayDispatcherRequest<'a> {
     pub(crate) active_workspace_attachment_id: Option<Uuid>,
     pub(crate) ws_tx: mpsc::UnboundedSender<ServerEvent>,
     pub(crate) session_id: Option<Uuid>,
+    /// Whose answers the work has, where `session_id` does not say
+    /// ([`TurnAccess::place`]).
+    pub(crate) place: Option<&'a swage_protocol::client::question::QuestionPlace>,
     pub(crate) turn_id: Option<Uuid>,
     /// The hook over the model's tool calls the turn's revision attaches at
     /// `tool_call`, resolved by the turn from the revision it took at its
@@ -1644,6 +1647,7 @@ pub(crate) async fn build_gateway_dispatcher(
         active_workspace_attachment_id,
         ws_tx,
         session_id,
+        place,
         turn_id,
         call_hook,
         conversation_position,
@@ -1656,7 +1660,7 @@ pub(crate) async fn build_gateway_dispatcher(
     }
 
     let remembered_answers =
-        crate::question::SessionAnswers::load(state, session_id, topic_id).await;
+        crate::question::SessionAnswers::load_for(state, session_id, place).await;
     let install_config = state.active_config();
 
     let SessionToolSurface {
@@ -1723,6 +1727,7 @@ pub(crate) async fn build_gateway_dispatcher(
     )?;
     // What the turn may use, for everything here that opens something to it.
     let access = Arc::new(TurnAccess {
+        place: place.cloned(),
         state: state.clone(),
         config: config.clone(),
         agent_config: agent_config.clone(),
@@ -2565,6 +2570,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                place: None,
                 admission: None,
                 tool_surface: None,
                 browser: None,
@@ -2696,6 +2702,7 @@ mod tests {
         let build = build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                place: None,
                 admission: None,
                 tool_surface: None,
                 browser: None,
@@ -2783,6 +2790,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                place: None,
                 admission: None,
                 tool_surface: None,
                 browser: None,
@@ -2987,6 +2995,7 @@ mod tests {
             let build = build_gateway_dispatcher(
                 &state,
                 GatewayDispatcherRequest {
+                    place: None,
                     admission: None,
                     tool_surface: None,
                     browser: None,
@@ -3109,6 +3118,7 @@ mod tests {
         .unwrap();
         PolicySource {
             access: Arc::new(TurnAccess {
+                place: None,
                 state: state.clone(),
                 config,
                 agent_config,
@@ -3436,6 +3446,7 @@ mod tests {
         build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                place: None,
                 admission: None,
                 tool_surface: None,
                 browser: None,
@@ -3488,6 +3499,7 @@ mod tests {
         let result = build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                place: None,
                 admission: None,
                 tool_surface: None,
                 browser: None,

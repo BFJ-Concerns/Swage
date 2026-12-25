@@ -891,7 +891,7 @@ impl NestedToolRuntime {
     async fn answered(&self, ctx: &SerializableToolContext, subject: &QuestionSubject) -> bool {
         match (&self.app_state, Uuid::parse_str(ctx.session_id())) {
             (Some(state), Ok(session_id)) => {
-                crate::question::SessionAnswers::load(state, Some(session_id), None)
+                crate::question::SessionAnswers::load(state, session_id)
                     .await
                     .cover(subject)
             }

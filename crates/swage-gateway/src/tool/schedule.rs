@@ -414,7 +414,8 @@ impl Tool for ScheduleTool {
                                     before any gate or model. It runs as a shell command of the \
                                     run's own agent, in that agent's working folder and under its \
                                     permissions, with nobody there to approve anything: whatever \
-                                    that agent would have to ask for fails the run.\n\n\
+                                    that agent would have to ask for, and the person has not \
+                                    allowed this schedule, fails the run.\n\n\
                                     Exit status 0 says the check worked, whether or not it found \
                                     anything, and `script_then` says what follows. Any other \
                                     status, running out of time or being refused fails the run: no \
@@ -834,9 +835,6 @@ async fn asked_about(
     needs: &[Resource],
 ) -> Result<Value, ToolError> {
     let asked = async {
-        if needs.is_empty() {
-            return Ok(Vec::new());
-        }
         let stored = state
             .storage
             .get_schedule(schedule.id)

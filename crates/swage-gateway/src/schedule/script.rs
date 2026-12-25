@@ -323,6 +323,7 @@ async fn run_to_its_end(
                 timeout_secs: script.timeout_secs,
                 asked_for_by: BuildAuditSubject::ScheduleRun(*run_id),
                 behind,
+                schedule_id: schedule.id,
                 called: "scheduled script",
             },
             stop,

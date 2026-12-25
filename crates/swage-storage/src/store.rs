@@ -2081,7 +2081,10 @@ pub trait ScheduleStore: Send + Sync {
 
     async fn get_schedule_run(&self, id: Uuid) -> Result<Option<ScheduleRun>, StorageError>;
 
-    /// The schedule whose run has the session's turn now, where one does.
+    /// The schedule whose run has the turn that is under way in the session.
+    /// None where the turn is somebody else's, such as one begun while a
+    /// run's output is still being sent, or takes the runs of two schedules
+    /// at once: neither may use what the other was allowed.
     async fn schedule_at_work(&self, session_id: Uuid) -> Result<Option<Uuid>, StorageError>;
 
     async fn list_schedule_runs(&self, schedule_id: Uuid)

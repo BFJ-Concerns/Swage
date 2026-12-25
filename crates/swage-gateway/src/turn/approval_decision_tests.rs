@@ -592,7 +592,7 @@ async fn a_location_allowed_for_reading_is_remembered_with_that_access_alone() {
         }
     );
 
-    let answers = crate::question::SessionAnswers::load(&state, Some(session_id), None).await;
+    let answers = crate::question::SessionAnswers::load(&state, session_id).await;
     assert!(answers.cover(&location_question(
         &location.join("notes"),
         LocationAccess::Read

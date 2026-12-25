@@ -820,7 +820,7 @@ impl ReplyAction {
         // authority's to weigh (`dispatch_asking`): an answer for a place
         // covers it here without knowing which protected places it holds.
         let remembered = !matches!(question.subject, QuestionSubject::Location { .. })
-            && crate::question::SessionAnswers::load(state, Some(session_id), self.place.topic_id)
+            && crate::question::SessionAnswers::load(state, session_id)
                 .await
                 .cover(&question.subject);
         if remembered {

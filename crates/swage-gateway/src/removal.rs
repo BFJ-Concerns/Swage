@@ -66,6 +66,7 @@ pub(crate) async fn delete_conversation(
         .await?;
     // A schedule's run working in it ended with it.
     crate::schedule::notify_schedules_changed(state);
+    withdraw_questions_about(state, &schedules_deleted).await;
     stopped_work |= stop_work(state, id).await;
     state.turn_ownership.forget_stopped(id);
     let folders = folders::remove(state, own_folders, &HashSet::from([id]), &attached).await;
@@ -158,6 +159,15 @@ async fn schedules_running_in(
         .collect())
 }
 
+/// Close the questions other conversations still have open about `deleted`.
+/// The deletion is done, so a failure here does not fail it.
+async fn withdraw_questions_about(state: &AppState, deleted: &[DeletedSchedule]) {
+    let ids: Vec<_> = deleted.iter().map(|schedule| schedule.id).collect();
+    if let Err(error) = crate::question::for_schedule::withdraw_about(state, &ids).await {
+        tracing::warn!(%error, "could not close the questions about deleted schedules");
+    }
+}
+
 /// How long a topic's deletion waits for the workflow runs in it to end.
 const RUNS_END_WITHIN: Duration = Duration::from_secs(30);
 
@@ -219,6 +229,7 @@ pub(crate) async fn remove_topic(
         }
         tokio::time::sleep(RUNS_END_POLL).await;
     };
+    withdraw_questions_about(state, &schedules_deleted).await;
     for session_id in &sessions {
         // A page open on a conversation reads it again on this, as it does
         // for one deleted by itself, and finds it gone.

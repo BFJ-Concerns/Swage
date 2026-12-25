@@ -84,6 +84,31 @@ pub(crate) async fn session_question_place(
     })
 }
 
+/// Where work with no session of its own yet asks: what `agent_id` does in
+/// `topic`, under `task_id` where it was given one, handed on by the work in
+/// `parent`. A schedule's work is the schedule's through every hand it
+/// passes.
+pub(crate) async fn place_without_session(
+    state: &AppState,
+    parent: Option<Uuid>,
+    topic: &swage_storage::Topic,
+    agent_id: &str,
+    task_id: Option<String>,
+) -> Result<QuestionPlace, GatewayError> {
+    let schedule_id = match parent {
+        Some(parent) => question_place(state, parent).await?.schedule_id,
+        None => None,
+    };
+    Ok(QuestionPlace {
+        session_id: Uuid::nil(),
+        topic_id: (!topic.is_general).then_some(topic.id),
+        schedule_id,
+        task_id,
+        agent_id: Some(agent_id.to_owned()),
+        turn_id: None,
+    })
+}
+
 /// Whether questions are switched off where `session_id`'s are asked, for the
 /// installation or in the files of its topic or its agent
 /// (`crate::turn::load_session_config_from_root` reads the setting for every
@@ -190,9 +215,7 @@ pub(crate) async fn remembered_location_root(
             return None;
         }
     }
-    let remembered = SessionAnswers::load(state, Some(session_id), None)
-        .await
-        .locations();
+    let remembered = SessionAnswers::load(state, session_id).await.locations();
     let masked_paths: Vec<PathBuf> = within_private.map(Path::to_path_buf).into_iter().collect();
     let authority = swage_tool::filesystem_authority::FilesystemAuthority {
         writable_roots: &[],
@@ -316,37 +339,43 @@ pub(crate) struct SessionAnswers {
 }
 
 impl SessionAnswers {
-    /// Read what has been allowed for `session_id`. Work with no session of
-    /// its own yet, such as a delegated turn, takes what was allowed for
-    /// every session of `topic_id` and for every session everywhere, and
-    /// nothing allowed for one particular session. A store that cannot be
+    /// Read what has been allowed for `session_id`. A store that cannot be
     /// read remembers nothing, so the person is asked again.
+    pub(crate) async fn load(state: &AppState, session_id: Uuid) -> Self {
+        match question_place(state, session_id).await {
+            Ok(place) => Self::load_at(state, &place).await,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "cannot place the session to read its remembered answers");
+                Self::default()
+            }
+        }
+    }
+
+    /// Read what has been allowed for work at `place` or, where the work names
+    /// none, for `session_id`.
+    pub(crate) async fn load_for(
+        state: &AppState,
+        session_id: Option<Uuid>,
+        place: Option<&QuestionPlace>,
+    ) -> Self {
+        match (place, session_id) {
+            (Some(place), _) => Self::load_at(state, place).await,
+            (None, Some(session_id)) => Self::load(state, session_id).await,
+            (None, None) => Self::load_at(state, &QuestionPlace::default()).await,
+        }
+    }
+
+    /// Read what has been allowed for work at `place`, which has the nil
+    /// session id where the work has no session of its own yet
+    /// ([`place_without_session`]) and then takes nothing allowed for one
+    /// particular session.
     ///
     /// An answer that leaves work out is weighed against the session's
     /// lineage, read only where such an answer is among those kept for the
     /// place. Work with no session, and a session whose lineage cannot be
     /// read to its end, take no such answer.
-    pub(crate) async fn load(
-        state: &AppState,
-        session_id: Option<Uuid>,
-        topic_id: Option<Uuid>,
-    ) -> Self {
-        let place = match session_id {
-            Some(session_id) => match question_place(state, session_id).await {
-                Ok(place) => place,
-                Err(error) => {
-                    tracing::warn!(%session_id, %error, "cannot place the session to read its remembered answers");
-                    return Self::default();
-                }
-            },
-            // No session is the nil id, so no answer remembered for one
-            // session applies.
-            None => QuestionPlace {
-                session_id: Uuid::nil(),
-                topic_id,
-                ..Default::default()
-            },
-        };
+    pub(crate) async fn load_at(state: &AppState, place: &QuestionPlace) -> Self {
+        let session_id = Some(place.session_id).filter(|id| !id.is_nil());
         let stored = match state.storage.remembered_answers(place.clone()).await {
             Ok(stored) => stored,
             Err(error) => {
@@ -372,7 +401,7 @@ impl SessionAnswers {
         };
         Self::applying(
             stored,
-            &place,
+            place,
             lineage
                 .as_deref()
                 .map_or(AskingWork::Unread, AskingWork::Lineage),
@@ -647,7 +676,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            SessionAnswers::load(&state, Some(session.id), None)
+            SessionAnswers::load(&state, session.id)
                 .await
                 .cover(&QuestionSubject::ToolCall {
                     tool: "shell".into(),
@@ -784,7 +813,7 @@ mod tests {
         let started_by_stranger = open(started_by(stranger)).await;
 
         let covered = async |session_id| {
-            SessionAnswers::load(&state, session_id, None)
+            SessionAnswers::load_for(&state, session_id, None)
                 .await
                 .cover(&shell)
         };

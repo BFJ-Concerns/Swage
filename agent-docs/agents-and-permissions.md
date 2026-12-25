@@ -1501,9 +1501,12 @@ cover as a whole leaves `require_approval`
 (`SessionAnswers::cover_every_call_of`), and a location allowed for writing
 joins the allowed paths. A tool asked about by action stays in
 `require_approval` whatever is remembered, and each of its calls is weighed
-against the answers where the call is held, once its action is known. A delegated turn, which has no session of its own when it
-is built, reads those given for its topic and for every session, never one
-given for a single session. When its sandbox is built, every remembered
+against the answers where the call is held, once its action is known. Work with
+no session of its own when it is built, a delegated turn's, reads those given
+for its topic, agent, task and schedule and for every session
+(`question::place_without_session`, `SessionAnswers::load_at`), never one given
+for a single session. A schedule's script reads those of its session with the
+schedule's added. When its sandbox is built, every remembered
 location is resolved as the file tools resolve it
 (`grant_remembered_locations`, through
 `swage_tool::filesystem_authority::FilesystemAuthority`): mounted for
@@ -1566,8 +1569,12 @@ seconds is refused and goes to no other question. An answer given after
 work was handed on reaches it: `RunAccess::handed_on_at` is compared with when
 the answer was given.
 
-An agent that changes a schedule's message leaves its answers standing, and
-`for_schedule::say_kept` says so in the conversation and the linked chats.
+A schedule has one open `schedule_needs` question at most. `for_schedule::ask`
+replaces it, in one write, by one with everything still asked for whenever the
+schedule's needs, message or script change, and deleting the schedule withdraws
+it. An agent that changes a schedule's message or script leaves its answers
+standing, and `for_schedule::say_kept` says so in the conversation and the linked
+chats, with the new script.
 
 `keep_change::ask_after_settings` compares the default model and the voice
 settings (`keep_change::ways_in`), with whose choice the model was and the

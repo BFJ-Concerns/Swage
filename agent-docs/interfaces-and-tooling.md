@@ -314,9 +314,10 @@ validated and before the gate. `schedule/script.rs` decides what it came to
 (`ScriptResult`), and `turn/unattended_command.rs` runs it: one `shell` call
 through the dispatcher an unattended execution of the schedule's agent gets,
 so its workspace, permissions, hooks and sandbox are resolved where that
-agent's turns resolve them. The call is reviewed as that turn's calls are:
-where it would need a person's yes, the script does not run and `problem` says
-so. With no workspace, a
+agent's turns resolve them, with the answers remembered for the schedule. The
+call is reviewed as that turn's calls are: where it would need a yes nobody has
+given, the script does not run and `problem` says which name to put in
+`runs_need`. With no workspace, a
 `fresh` schedule's script works in the managed folder named by the schedule's
 id, and the session it opens in the one named by its own.
 

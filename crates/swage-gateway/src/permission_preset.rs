@@ -256,7 +256,7 @@ pub(crate) async fn switch(
 
     if caller.agent().is_none()
         && prior.needs_switch_confirmation(next)
-        && !SessionAnswers::load(state, Some(session_id), None)
+        && !SessionAnswers::load(state, session_id)
             .await
             .cover(&QuestionSubject::Unrestricted)
     {

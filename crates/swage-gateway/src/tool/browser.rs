@@ -146,7 +146,7 @@ async fn reach_site(
     let answered = browser.host_configured(&host)
         || match (gateway.app_state(), session_id) {
             (Some(state), Some(session_id)) => {
-                crate::question::SessionAnswers::load(state, Some(session_id), None)
+                crate::question::SessionAnswers::load(state, session_id)
                     .await
                     .cover(&subject)
             }

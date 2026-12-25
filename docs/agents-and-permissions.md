@@ -718,7 +718,8 @@ that needs one asks its own question, apart from the answer given for the
 `python_execute` call. A turn that skips questions passes this review
 unasked. A [schedule's
 script](interfaces-and-tooling.md#scripts-in-schedules) that would meet a review
-does not run at all. This default is defined in `ToolPermissionConfig::default()`;
+runs only where you have [allowed the schedule](#what-a-schedule-is-allowed)
+its `shell` tool. This default is defined in `ToolPermissionConfig::default()`;
 a `require_approval` list in a global, topic or agent config file replaces it
 rather than adding to it. An agent definition's permission overlay narrows
 grants only; an explicit `require_approval` field is refused before saving.
@@ -1339,8 +1340,9 @@ locations asks about the folder that holds it, so allowing it allows that
 whole folder; a private file the
 folder's answer would not open, such as `~/.netrc`, is asked about by its
 own path. An agent you
-delegate to in a topic uses the answers given for that topic or everywhere,
-and work already handed on has what you allow after it began.
+delegate to uses the answers given for its topic, its agent, its task, the
+schedule it works for or everywhere, and work already handed on has what you
+allow after it began.
 
 Where the call would type a stored secret, the question names the secret and
 the address of the page it would go into. **Waiting on you** in **Activity**
@@ -1365,15 +1367,20 @@ allowed it then.
 ### What a schedule is allowed
 
 An agent that makes a schedule for you says what its runs will need, and Swage
-asks you for what of that waits for your yes, once, as the schedule is made.
-Your yes belongs to the schedule. If its instructions change later it keeps
-what it was allowed, and Swage tells you so, in the conversation and in your
-linked chats. The **Schedules** page shows what each may do. A run that comes
-upon something nobody named asks then, and that answer is the schedule's too.
+asks you for what of that waits for your yes, once, as the schedule is made. The
+question shows the script the runs start with, where there is one. If the
+schedule changes before you answer, the question changes with it, and it goes
+when the schedule is deleted.
+
+Your yes belongs to the schedule. If its instructions or its script change later
+it keeps what it was allowed, and Swage tells you so, in the conversation and in
+your linked chats, with the new script. The **Schedules** page shows what each
+may do. A run that comes upon something nobody named asks then, and that answer
+is the schedule's too.
 
 A [script the schedule runs first](interfaces-and-tooling.md#scripts-in-schedules)
-has none of this. Whatever its agent would have to ask for fails the run, also
-where you have allowed it for the schedule.
+has what the schedule was allowed. It cannot ask for more: one that needs a yes
+you have not given fails its run, which says what to ask an agent for.
 
 ### Changes that go back unless you keep them
 

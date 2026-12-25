@@ -115,6 +115,7 @@ async fn dispatch(fixture: &Fixture, tool: &str) -> (Uuid, Value) {
     let build = crate::turn::build_gateway_dispatcher(
         state,
         crate::turn::GatewayDispatcherRequest {
+            place: None,
             admission: None,
             tool_surface: None,
             browser: None,

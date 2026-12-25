@@ -329,7 +329,7 @@ pub(crate) async fn resolve_authorised_worker_directory(
     // A placement is answered for only through the dispatching session's
     // own answers; one dispatched with no session takes none.
     let remembered_locations = match session_id {
-        Some(session_id) => crate::question::SessionAnswers::load(state, Some(session_id), None)
+        Some(session_id) => crate::question::SessionAnswers::load(state, session_id)
             .await
             .locations(),
         None => Vec::new(),

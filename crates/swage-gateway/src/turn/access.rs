@@ -31,7 +31,9 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 use swage_core::ToolError;
-use swage_protocol::client::question::{AnswerScope, LocationAccess, QuestionSubject};
+use swage_protocol::client::question::{
+    AnswerScope, LocationAccess, QuestionPlace, QuestionSubject,
+};
 use swage_protocol::client::resource::{
     LackedResource, RefusedBecause, Resource, ResourceItem, ResourceRefusal, Standing, WaitsForYes,
 };
@@ -58,6 +60,9 @@ pub(crate) struct TurnAccess {
     pub(super) topic_id: Option<Uuid>,
     pub(super) active_workspace_attachment_id: Option<Uuid>,
     pub(super) session_id: Option<Uuid>,
+    /// Whose answers the work has where its session does not say: a
+    /// helper's, which has none yet, and a schedule's script's.
+    pub(super) place: Option<QuestionPlace>,
     /// What the run that handed this turn its work could use, as it was kept
     /// with the work (`RunAccess::hand_on`).
     pub(super) handed_on: Option<RunAccess>,
@@ -431,9 +436,12 @@ impl TurnAccess {
             }
             place.is_some()
         });
-        let answers =
-            crate::question::SessionAnswers::load(&self.state, self.session_id, self.topic_id)
-                .await;
+        let answers = crate::question::SessionAnswers::load_for(
+            &self.state,
+            self.session_id,
+            self.place.as_ref(),
+        )
+        .await;
         grant_remembered_locations(
             &mut policy,
             &answers,

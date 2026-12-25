@@ -1883,11 +1883,12 @@ read.
 The script runs with `sh` as a command of the schedule's own agent: in the
 same workspace, under the same permissions and in the same sandbox. Where an
 agent made the schedule, its script is held to that agent's permission preset
-as the rest of the run is. Nobody is
-there to answer a question, so an agent that has to ask before it runs a
-command cannot run a script, and the run fails saying so. A schedule that
-starts a new session each time and has no workspace gives its script a
-folder of its own, which it keeps from one run to the next. The agent it
+as the rest of the run is. It has what you have [allowed the
+schedule](agents-and-permissions.md#what-a-schedule-is-allowed), also after you
+change it. Nobody is there to answer a question while it runs, so one that needs
+a yes you have not given fails its run, which says what to ask an agent for. A
+schedule that starts a new session each time and has no workspace gives its
+script a folder of its own, which it keeps from one run to the next. The agent it
 wakes works in another folder, so have the script write out what a file
 holds and not only its name. The time limit is the one the agent's commands
 have unless you set another, up to an hour.

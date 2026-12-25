@@ -3820,10 +3820,9 @@ pub(crate) mod tests {
             for (session_id, session, expected) in
                 [(first, first_name, false), (second, second_name, true)]
             {
-                let answered =
-                    crate::question::SessionAnswers::load(&state, Some(session_id), None)
-                        .await
-                        .cover(&subject);
+                let answered = crate::question::SessionAnswers::load(&state, session_id)
+                    .await
+                    .cover(&subject);
                 let outcome = answered
                     .then_some(())
                     .ok_or_else(|| "site needs an answer".into());

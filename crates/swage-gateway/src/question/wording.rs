@@ -79,11 +79,15 @@ pub(crate) async fn in_words(
     question
 }
 
-/// The question whether every run of the schedule that says `instructions` may
-/// have `needs`.
-pub(crate) fn schedule_needs(instructions: &str, needs: &[Resource]) -> String {
+/// The question whether every run of the schedule that says `instructions`,
+/// and starts with `script`, may have `needs`.
+pub(crate) fn schedule_needs(
+    instructions: &str,
+    script: Option<&str>,
+    needs: &[Resource],
+) -> String {
     let schedule = quoted(instructions);
-    match needs {
+    let mut question = match needs {
         [one] => format!(
             "Let the schedule {schedule} {}, every time it runs?",
             resource_words(one)
@@ -92,17 +96,58 @@ pub(crate) fn schedule_needs(instructions: &str, needs: &[Resource]) -> String {
             "Let the schedule {schedule} do these, every time it runs?\n\n{}",
             each_on_a_line(needs.iter().map(resource_words))
         ),
+    };
+    if let Some(script) = script {
+        question.push_str(&format!(
+            "\n\nEach run starts with this script:\n\n{}",
+            shown_script(script)
+        ));
     }
+    question
 }
 
-/// What the person reads when a schedule's instructions change.
-pub(crate) fn schedule_keeps(instructions: &str, allowed: &[QuestionSubject]) -> String {
+/// How much of a schedule's script a question shows, in characters.
+const SCRIPT_SHOWN: usize = 1_500;
+
+fn shown_script(script: &str) -> String {
+    let script = script.trim();
+    let left_out = script.chars().count().saturating_sub(SCRIPT_SHOWN);
+    if left_out == 0 {
+        return script.to_owned();
+    }
+    let shown: String = script.chars().take(SCRIPT_SHOWN).collect();
     format!(
-        "This schedule has new instructions, and keeps what you allowed it: {}\n\n{}\n\nYou can \
-         take any of these back at any time.",
-        quoted(instructions),
-        each_on_a_line(allowed.iter().map(allowed_words))
+        "{}\n\n(The script goes on for {left_out} more characters. All of it is on the Schedules \
+         page.)",
+        shown.trim_end()
     )
+}
+
+/// What the person reads when a schedule's instructions change, or the script
+/// it starts with, which is then given as `script`.
+pub(crate) fn schedule_keeps(
+    instructions: &str,
+    new_instructions: bool,
+    script: Option<&str>,
+    allowed: &[QuestionSubject],
+) -> String {
+    let schedule = quoted(instructions);
+    let changed = if new_instructions {
+        format!("This schedule has new instructions, and keeps what you allowed it: {schedule}")
+    } else {
+        format!("The schedule {schedule} has a new script, and keeps what you allowed it.")
+    };
+    let mut told = format!(
+        "{changed}\n\n{}\n\nYou can take any of these back at any time.",
+        each_on_a_line(allowed.iter().map(allowed_words))
+    );
+    if let Some(script) = script {
+        told.push_str(&format!(
+            "\n\nEach run now starts with this script:\n\n{}",
+            shown_script(script)
+        ));
+    }
+    told
 }
 
 /// What was changed, as the person is asked to keep it.

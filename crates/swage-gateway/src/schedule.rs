@@ -380,9 +380,12 @@ pub async fn update_schedule(
     schedule_id: Uuid,
     request: wire::UpdateScheduleRequest,
 ) -> Result<wire::Schedule, GatewayError> {
-    update_schedule_change(state, schedule_id, request, "operator_http", None)
+    let schedule = update_schedule_change(state, schedule_id, request, "operator_http", None)
         .await
-        .map_err(GatewayError::from)
+        .map_err(GatewayError::from)?;
+    let changed = get_schedule(state, schedule_id).await?;
+    crate::question::for_schedule::ask_as_it_now_is(state, &changed).await?;
+    Ok(schedule)
 }
 
 pub(crate) fn validate_schedule_agent_update(has_agent_id: bool) -> Result<(), GatewayError> {
@@ -412,8 +415,7 @@ pub(crate) async fn update_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let continued = continued_session(&intended.session_policy);
     let summary = format!("updated schedule '{}'", intended.message);
-    let has_new_instructions = update.message.is_some()
-        && update.message != Some(get_schedule(state, schedule_id).await?.message);
+    let before = get_schedule(state, schedule_id).await?;
     crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
     state.storage.update_schedule(schedule_id, update).await?;
     notify_schedules_changed(state);
@@ -437,11 +439,11 @@ pub(crate) async fn update_schedule_change(
     )
     .await
     .map_err(ScheduleChangeError::Applied)?;
-    if let Some(session_id) = session_id.filter(|_| has_new_instructions) {
+    if let Some(session_id) = session_id {
         let changed = get_schedule(state, schedule_id)
             .await
             .map_err(ScheduleChangeError::Applied)?;
-        crate::question::for_schedule::say_kept(state, session_id, &changed)
+        crate::question::for_schedule::say_kept(state, session_id, &before, &changed)
             .await
             .map_err(ScheduleChangeError::Applied)?;
     }
@@ -819,6 +821,9 @@ pub(crate) async fn delete_schedule_change(
         return Ok(false);
     }
     notify_schedules_changed(state);
+    crate::question::for_schedule::withdraw_about(state, &[schedule_id])
+        .await
+        .map_err(ScheduleChangeError::Applied)?;
     let summary = format!("deleted schedule {schedule_id}");
 
     record_schedule_change(

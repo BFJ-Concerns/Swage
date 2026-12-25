@@ -1878,6 +1878,15 @@ impl DelegationHandler for GatewayDelegationHandler {
         let output_owner = existing_named_child
             .as_ref()
             .map_or_else(Uuid::new_v4, |child| child.session.id);
+        let place = crate::question::place_without_session(
+            &self.state,
+            Some(sender_session_id),
+            &topic,
+            target_agent_id,
+            bounds.task_definition_id.clone(),
+        )
+        .await
+        .map_err(work_unread)?;
         let (mut target_agent_config, mut tool_root) = build_agent_config_for_topic_workspace(
             &self.state,
             target_agent_id.to_string(),
@@ -1886,6 +1895,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             &topic,
             sender_turn_id,
             active_workspace_attachment_id,
+            &crate::question::SessionAnswers::load_at(&self.state, &place).await,
         )
         .await;
         target_agent_config.model_id = Some(selection.model_id.clone());
@@ -2009,6 +2019,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         let target_dispatcher_build = build_gateway_dispatcher_for_unattended_execution(
             &self.state,
             GatewayDispatcherRequest {
+                place: Some(&place),
                 admission: None,
                 tool_surface: None,
                 browser: Some(Arc::new(browser)),

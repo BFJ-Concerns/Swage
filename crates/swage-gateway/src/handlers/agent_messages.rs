@@ -286,6 +286,14 @@ async fn execute_external_delegate_message(
     let active_workspace_attachment_id = sender_session
         .as_ref()
         .and_then(|session| session.active_workspace_attachment_id);
+    let place = crate::question::place_without_session(
+        &state,
+        sender_session.as_ref().map(|session| session.id),
+        &topic,
+        &delegate_msg.recipient_agent_id,
+        bounds.task_definition_id.clone(),
+    )
+    .await?;
     let (mut target_agent_config, tool_root) = crate::turn::build_agent_config_for_topic_workspace(
         &state,
         delegate_msg.recipient_agent_id.clone(),
@@ -294,6 +302,7 @@ async fn execute_external_delegate_message(
         &topic,
         sender_turn_id.unwrap_or_else(Uuid::new_v4),
         active_workspace_attachment_id,
+        &crate::question::SessionAnswers::load_at(&state, &place).await,
     )
     .await;
     let mut session_metadata = serde_json::json!({});
@@ -325,6 +334,7 @@ async fn execute_external_delegate_message(
     let dispatcher_build = crate::turn::build_gateway_dispatcher_for_unattended_execution(
         &state,
         crate::turn::GatewayDispatcherRequest {
+            place: Some(&place),
             admission: None,
             tool_surface: None,
             browser: Some(Arc::new(browser)),
