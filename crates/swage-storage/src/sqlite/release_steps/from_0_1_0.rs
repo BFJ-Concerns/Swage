@@ -52,17 +52,8 @@
 //! is no `completion` event's: a carried turn with such a call gets its
 //! event, naming the provider the call was recorded under. A carried turn
 //! whose program reported no call is not known to have run in one.
-//!
-//! Which Codex thread a conversation was held in was kept in columns of its
-//! own, and the next form keeps it as it keeps every installed program's.
-//! The ids are left, and with them goes nothing a person had. 0.1.0 went on
-//! with a thread only where the definition of every tool was still the one
-//! the thread began with, which an upgrade changes. And the next form goes on
-//! with one only while the Codex process that started it runs, which no
-//! upgrade outlasts. The conversation's next turn on Codex starts a new
-//! thread, handed everything said, as one on 0.1.0 would have.
 
-use super::{ColumnValue, LeftBehind, Step};
+use super::{ColumnValue, Step};
 
 pub(super) const STEP: Step = Step {
     values: &[
@@ -98,16 +89,6 @@ pub(super) const STEP: Step = Step {
                       = plugin_secret_grants.declared_name
                 ORDER BY event.rowid DESC LIMIT 1
             ), 1)",
-        },
-    ],
-    left_behind: &[
-        LeftBehind {
-            what: "threads.codex_thread_id",
-            because: "no upgraded install would have gone on with that thread: the next turn on Codex starts a new one, handed all the messages",
-        },
-        LeftBehind {
-            what: "threads.codex_thread_setup_json",
-            because: "it describes the thread `codex_thread_id` named",
         },
     ],
     afterwards: AFTERWARDS,
@@ -464,22 +445,6 @@ mod tests {
             ]
             .map(|(kind, of)| (kind.to_owned(), of.to_owned()))
         );
-    }
-
-    #[test]
-    fn a_conversation_held_on_codex_is_carried_and_starts_a_new_codex_thread() {
-        let rows = r#"INSERT INTO threads (id, session_id, agent_id, codex_thread_id,
-                                           codex_thread_setup_json, created_at, updated_at)
-                      VALUES ('held', 'session', 'gateway', 'codex-thread', '{"tools":[]}', 'now', 'now');"#;
-        let (_directory, store) = carried("0.1.0", rows);
-        let kept: Vec<(String, Option<String>)> = store
-            .prepare("SELECT id, program_conversation_json FROM threads")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(kept, [("held".to_owned(), None)]);
     }
 
     /// 0.0.8 let no agent store or grant a secret, and took `agent` as a
