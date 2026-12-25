@@ -136,7 +136,8 @@ and contributes no `AGENTS.md`. Revoking trust applies from the next turn: a
 turn already running keeps the folder for its file tools until it ends,
 while its sandboxed commands lose it at once. A read-only attachment still
 blocks writes where it governs the path. A deeper trusted writable attachment can grant writes inside
-its own root. Revocation keeps the access mode and attachment. Detach
+its own root. The nearest attachment decides for a delegated worker's `cwd` too, at every further
+hand-over (`TrustedWorkspacePolicy::nearest_attachment_allows_write`). Revocation keeps the access mode and attachment. Detach
 clears active references to it. Later turns use the remaining default
 attachment if eligible, or session scratch
 if none is eligible. A running turn whose working attachment is revoked or

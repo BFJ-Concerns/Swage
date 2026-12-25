@@ -8713,6 +8713,16 @@
         "additionalProperties": false,
         "description": "Replaces the list of wrappers around the install's provider calls.",
         "properties": {
+          "replaces": {
+            "description": "The saved list this one was made from, as it was read. Given, the\nsave is refused where another list has been saved since.",
+            "items": {
+              "$ref": "#/components/schemas/ProviderWrapperChoice"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "wrappers": {
             "description": "The wrappers in the order a request passes them; its reply passes\nthem in reverse. An empty list places none.",
             "items": {

@@ -1267,7 +1267,7 @@ pub(crate) fn ssh_files_without_keys(home: &Path) -> Vec<PathBuf> {
 
 /// Where the system keeps this user's session sockets, whatever
 /// `XDG_RUNTIME_DIR` the gateway was started with.
-fn session_runtime_directory() -> PathBuf {
+pub(crate) fn session_runtime_directory() -> PathBuf {
     // Safety: geteuid has no preconditions and cannot fail.
     PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }))
 }
@@ -1329,6 +1329,9 @@ pub(super) fn grant_remembered_locations(
     }
 }
 
+/// Hold a placed worker's policy to its own directory. The topic's folders
+/// outside it are none of the worker's; one inside it keeps the access the
+/// person gave it, as it does for the conversation itself.
 pub(crate) fn apply_worker_placement_permission(
     policy: &mut TrustedWorkspacePolicy,
     agent_config: &AgentConfig,
@@ -1341,13 +1344,20 @@ pub(crate) fn apply_worker_placement_permission(
         .and_then(|metadata| metadata.get(WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let place = sandbox_path(&agent_config.working_directory);
+    // Asked again here, as a folder can be made read-only while the worker's
+    // turn runs.
+    let can_write = can_write && policy.nearest_attachment_allows_write(&place) != Some(false);
+    policy.attachments.extend(policy.active_workspace.take());
+    policy
+        .attachments
+        .retain(|attached| attached.path != place && attached.path.starts_with(&place));
     policy.active_workspace = Some(TrustedWorkspacePath {
         path: agent_config.working_directory.clone(),
         is_trusted: true,
         can_read: true,
         can_write,
     });
-    policy.attachments.clear();
 }
 
 /// Start a sandbox under `policy` for a turn whose configuration has the
@@ -1741,17 +1751,22 @@ pub(crate) async fn build_gateway_dispatcher(
     } else {
         None
     };
+    // The process outlives the turn, and its connections do not.
+    let process_egress = egress.clone().map(|setup| swage_sandbox::TurnEgress {
+        setup,
+        ended: turn_sandbox.ended().clone(),
+    });
     let process_placement = Arc::new(match (turn_sandbox.backend(), policy) {
         (SandboxBackend::Bubblewrap, Some(policy)) => {
             crate::plugin::process::ProcessPlacement::sandboxed(
                 policy.reach().clone(),
-                egress.clone(),
+                process_egress,
             )
         }
         (SandboxBackend::Fallback, Some(policy)) => {
             crate::plugin::process::ProcessPlacement::fallback(
                 policy.reach().clone(),
-                egress.clone(),
+                process_egress,
             )
         }
         _ => crate::plugin::process::ProcessPlacement::plain(),
@@ -3234,6 +3249,7 @@ mod tests {
                 &serde_json::json!({ "command": "docker ps" }),
                 &mut result,
                 &sandbox,
+                chrono::Utc::now(),
             )
             .await;
             assert_eq!(

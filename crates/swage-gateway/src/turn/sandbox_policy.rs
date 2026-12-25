@@ -31,10 +31,9 @@
 //! fails: the call is refused, never run under a policy the record no longer
 //! gives.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use crate::tool::workspace::{led_elsewhere, led_elsewhere_under};
 use tokio::sync::{RwLock, RwLockReadGuard, watch};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::dispatcher::{
     PolicyRoots, SandboxBackend, apply_worker_placement_permission,
@@ -293,6 +292,9 @@ struct Live {
     /// The paths the policy rests on, as they led when it was derived
     /// ([`places_told_by`]).
     places: Vec<Place>,
+    /// The sockets of hidden places the sandbox was started with
+    /// ([`swage_sandbox::reopened_sockets`]).
+    shown_sockets: Vec<swage_sandbox::ShownSocket>,
     /// The count of changes this was derived at.
     revision: u64,
     policy: Arc<TurnPolicy>,
@@ -302,13 +304,17 @@ struct Live {
 }
 
 impl Live {
-    /// Whether every path the policy rests on still leads where it did.
-    /// Nothing tells of a folder replaced by a link, and a process started
-    /// under the policy would be given wherever the link leads.
+    /// Whether every path the policy rests on still leads where it did, and
+    /// the listed folders hold the sockets they held. Nothing tells of a
+    /// folder replaced by a link, and a process started under the policy
+    /// would be given wherever the link leads; nor of a service that starts
+    /// to listen, or starts again, in a folder a command sees nothing but
+    /// the sockets of.
     fn is_where_it_was(&self) -> bool {
         self.places
             .iter()
             .all(|place| led_elsewhere(&place.path) == place.led_to)
+            && self.shown_sockets == swage_sandbox::reopened_sockets(self.policy.sandbox())
     }
 }
 
@@ -324,7 +330,10 @@ pub(crate) struct TurnSandbox {
     runs_tools: bool,
     /// None where the sandbox is switched off: the turn has no policy.
     live: Option<RwLock<Live>>,
-    shut_down: AtomicBool,
+    /// Cancelled when the turn's sandbox shuts down, or is dropped where a
+    /// turn ended without that: what outlives the turn hears of its end here.
+    ended: CancellationToken,
+    _ended_on_drop: DropGuard,
 }
 
 impl TurnSandbox {
@@ -345,6 +354,7 @@ impl TurnSandbox {
                 })?;
         }
         let grants = source.state.sandbox_grants.clone();
+        let ended = CancellationToken::new();
         // The session's preset decides with the configuration, for every
         // build a delegated one included: unrestricted runs unsandboxed.
         let requested = super::workspace::session_policy(&source.config, &source.state.config)
@@ -358,7 +368,8 @@ impl TurnSandbox {
                 isolation: ExecutionIsolation::SandboxDisabled,
                 runs_tools: false,
                 live: None,
-                shut_down: AtomicBool::new(false),
+                _ended_on_drop: ended.clone().drop_guard(),
+                ended,
             });
         }
         // Read before the record is, so a change made while this derivation
@@ -366,6 +377,7 @@ impl TurnSandbox {
         let revision = grants.revision();
         let Derived { reach, places } = source.derive().await?;
         let policy = Arc::new(source.policy(reach).await?);
+        let shown_sockets = swage_sandbox::reopened_sockets(policy.sandbox());
         let build = build_turn_sandbox(
             &source.state,
             &source.config,
@@ -382,11 +394,13 @@ impl TurnSandbox {
             runs_tools: build.sandbox.is_some(),
             live: Some(RwLock::new(Live {
                 places,
+                shown_sockets,
                 revision,
                 policy,
                 sandbox: build.sandbox,
             })),
-            shut_down: AtomicBool::new(false),
+            _ended_on_drop: ended.clone().drop_guard(),
+            ended,
         })
     }
 
@@ -400,12 +414,52 @@ impl TurnSandbox {
         self.backend
     }
 
+    /// Cancelled when the turn ends.
+    pub(super) fn ended(&self) -> &CancellationToken {
+        &self.ended
+    }
+
     /// Whether a command is kept from the local sockets the policy does not
     /// name: by the kernel, or by the mounts of a sandbox that has them.
     pub(crate) fn refuses_sockets(&self) -> bool {
         self.live.is_some()
             && (self.backend == SandboxBackend::Bubblewrap
                 || swage_sandbox::KernelRefusals::here().socket_paths)
+    }
+
+    /// The hosts the recording proxy has turned the turn's commands away
+    /// from since `since`, each with what it told the program. Where the
+    /// record cannot be read there is nothing to tell.
+    pub(crate) async fn hosts_refused_since(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<(String, String)> {
+        let (Some(_), Some(turn_id)) = (&self.egress, self.source.turn_id) else {
+            return Vec::new();
+        };
+        let recorded = self
+            .source
+            .state
+            .storage
+            .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                entity_kind: Some("turn".into()),
+                entity_id: Some(turn_id.to_string()),
+                event_kind: Some(crate::egress::CONNECTION_EVENT.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "the turn's refused connections could not be read");
+                Vec::new()
+            });
+        let mut refused: Vec<_> = recorded
+            .iter()
+            .filter(|event| event.created_at >= since)
+            .filter_map(|event| crate::egress::refused_destination(&event.metadata))
+            .collect();
+        refused.sort();
+        refused.dedup();
+        refused
     }
 
     /// Whether the turn's tool calls run in a sandbox process, and so
@@ -451,18 +505,24 @@ impl TurnSandbox {
         current: &mut Live,
         revision: u64,
     ) -> Result<(), swage_core::SandboxError> {
-        if self.shut_down.load(Ordering::SeqCst) {
+        if self.ended.is_cancelled() {
             return Err(swage_core::SandboxError::Unavailable {
                 message: "the turn's sandbox has shut down".into(),
             });
         }
         let Derived { reach, places } = self.source.derive().await?;
-        if same_reach(&reach, current.policy.reach()) {
+        let same_reach = same_reach(&reach, current.policy.reach());
+        let policy = if same_reach {
+            Arc::clone(&current.policy)
+        } else {
+            Arc::new(self.source.policy(reach).await?)
+        };
+        let shown_sockets = swage_sandbox::reopened_sockets(policy.sandbox());
+        if same_reach && shown_sockets == current.shown_sockets {
             current.places = places;
             current.revision = revision;
             return Ok(());
         }
-        let policy = Arc::new(self.source.policy(reach).await?);
         let build = build_turn_sandbox(
             &self.source.state,
             &self.source.config,
@@ -476,6 +536,8 @@ impl TurnSandbox {
                  and a turn keeps the isolation it started at",
                 self.backend, build.backend
             ))
+        } else if same_reach {
+            None
         } else {
             self.record_changed_policy(policy.reach())
                 .await
@@ -497,6 +559,7 @@ impl TurnSandbox {
         }
         let replaced = std::mem::replace(&mut current.sandbox, build.sandbox);
         current.places = places;
+        current.shown_sockets = shown_sockets;
         current.policy = policy;
         current.revision = revision;
         if let Some(replaced) = replaced
@@ -552,7 +615,7 @@ impl Sandbox for TurnSandbox {
         params: serde_json::Value,
         stop: Option<&swage_tool::call_stop::CallStop>,
     ) -> Result<swage_sandbox::ToolCallResult, swage_core::SandboxError> {
-        if self.shut_down.load(Ordering::SeqCst) {
+        if self.ended.is_cancelled() {
             return Err(swage_core::SandboxError::Unavailable {
                 message: "the turn's sandbox has shut down".into(),
             });
@@ -572,7 +635,7 @@ impl Sandbox for TurnSandbox {
     }
 
     async fn shutdown(&self) -> Result<(), swage_core::SandboxError> {
-        self.shut_down.store(true, Ordering::SeqCst);
+        self.ended.cancel();
         let Some(live) = &self.live else {
             return Ok(());
         };

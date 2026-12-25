@@ -1194,7 +1194,7 @@ describe("SettingsPage", () => {
     expect(saved()).toEqual(["sealed · sealed-calls · revision 3", "attested · attested-calls · revision 3"]);
     buttonNamed("Save the list").click();
     await flushUi();
-    expect(settingsApi.saveProviderWrappers).toHaveBeenCalledWith([sealed, newer]);
+    expect(settingsApi.saveProviderWrappers).toHaveBeenCalledWith([sealed, newer], [attested]);
     expect(placement.textContent).toContain("It takes effect when Swage restarts");
 
     // The page waits for the new run, through the requests that fail while
@@ -1216,6 +1216,51 @@ describe("SettingsPage", () => {
     expect(settingsApi.restartGateway).toHaveBeenCalledTimes(1);
     expect(document.querySelector('[aria-label="Around every provider call"] .name')?.textContent).toBe("sealed · sealed-calls · revision 3");
     expect(document.body.textContent).not.toContain("It takes effect when Swage restarts");
+  });
+
+  it("follows a save and a restart made elsewhere, and says when the list it changed has moved on", async () => {
+    const attested = { plugin: "attested-calls", wrapper: "attested", revision: 2 };
+    const sealed = { plugin: "sealed-calls", wrapper: "sealed", revision: 3 };
+    const file = "/home/person/.swage/provider-calls.toml";
+    const read = (saved: typeof attested[], restart_required: boolean) =>
+      vi.mocked(settingsApi.fetchProviderWrappers).mockResolvedValue({ file, saved, restart_required, offered: [attested, sealed] });
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([], { file, wrappers: [] }));
+    read([], false);
+    const revision = writable(0);
+    const revisionValue = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body, props: { tab: "providers", get settingsRevision() { return revisionValue.current; } },
+    });
+    await flushUi();
+    const placement = document.querySelector<HTMLElement>('[aria-label="Around every provider call"]')!;
+    const saved = () => [...placement.querySelectorAll('[aria-label="Saved provider call wrappers"] .name')].map((name) => name.textContent);
+    const choices = placement.querySelector<HTMLSelectElement>('[aria-label="Wrapper to add"]')!;
+    choose(choices, [...choices.options].find((option) => option.textContent?.startsWith("sealed"))!.value);
+    await flushUi();
+    buttonNamed("Add wrapper").click();
+    await flushUi();
+
+    // Another page places a wrapper while this one's change is unsaved.
+    read([attested], true);
+    revision.update((count) => count + 1);
+    await flushUi();
+    expect(placement.textContent).toContain("It takes effect when Swage restarts");
+    expect(saved()).toEqual(["sealed · sealed-calls · revision 3"]);
+    vi.mocked(settingsApi.saveProviderWrappers).mockRejectedValueOnce(new Error("Nothing was saved: the saved list has changed."));
+    buttonNamed("Save the list").click();
+    await flushUi();
+    expect(settingsApi.saveProviderWrappers).toHaveBeenLastCalledWith([sealed], []);
+    expect(placement.textContent).toContain("Nothing was saved: the saved list has changed.");
+    expect(saved()).toEqual(["attested · attested-calls · revision 2"]);
+
+    // And restarts Swage, which this page hears of as it reconnects.
+    read([attested], false);
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([], { file, wrappers: [attested] }));
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue({ ...emptySettings(), revision: { gateway_run: "second-run", number: 0 } });
+    revision.update((count) => count + 1);
+    await flushUi();
+    expect(placement.textContent).not.toContain("No provider call wrappers placed");
+    expect(placement.textContent).not.toContain("It takes effect when Swage restarts");
   });
 
   it("says what stands around provider calls is unknown where the listing fails, and reads it again", async () => {

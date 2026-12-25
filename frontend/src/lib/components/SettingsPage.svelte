@@ -372,6 +372,7 @@
   }
 
   let readSettingsRevision = 0;
+  let readings = $state(0);
   let refreshRetry: ReturnType<typeof window.setTimeout> | undefined;
   let refreshAttempts = $state(0);
   $effect(() => {
@@ -391,6 +392,7 @@
       settings.listed_model_counts = live.listed_model_counts;
       settings.agent_set_addresses = live.agent_set_addresses;
       saved = live;
+      readings += 1;
       const previous = JSON.parse(savedRequest) as SettingsPayload;
       adoptCatalogue(previous, baseline, live);
       previous.providers = providersForSave(live, live);
@@ -655,6 +657,8 @@
         modelEffortChoices={saved?.model_effort_choices ?? {}}
         {providerCredentialRevisions}
         focusProvider={provider}
+        gatewayRun={saved?.revision.gateway_run}
+        {readings}
         {isPersisting}
         bind:error
         bind:baseUrlDrafts

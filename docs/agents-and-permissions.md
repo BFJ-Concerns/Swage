@@ -187,7 +187,7 @@ out](#tools-a-wildcard-leaves-out).
 | `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. Attaching, trusting or relinking a folder, and choosing the starting agent, widen what later sessions can reach, and listing the machine's folders reads outside the session's own, so a session that reviews actions asks you before any of these, even in a sandboxed turn. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
 | `security_settings` | The installation or topic security settings, including the preset for new sessions. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. It reads the permission preset of the session it runs in and cannot change it. The gateway token check is installation-wide. |
-| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway where Settings offers to. In a Workspace session it asks you before it changes which plugins stand around provider calls, since their code runs outside the sandbox. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
+| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway where Settings offers to. In a Workspace session it asks you before it changes which plugins stand around provider calls, since their code runs outside the sandbox. An agent that was handed its work, and one in a turn nobody attends, as on a schedule, make that change without asking. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
 | `channel` | The messaging services an agent can be reached through, the chats already linked, and which link codes are not yet used and where each leads, without the codes themselves. It can issue a link code for Telegram, which sends the linked chat's replies back to that chat and nowhere else. A wildcard grant excludes it, because a code lets a messaging account talk to an agent as you do. |
 | `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service. A wildcard grant excludes it, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
@@ -955,7 +955,12 @@ Under `proxy`, every destination is recorded in the audit trail as an
 host, or `*.suffix` for a host and every name beneath it) is reached; any
 other host is put to the request judge (`[judge] model`), and without its
 yes the connection is refused. With no judge configured, only the listed
-hosts are reachable.
+hosts are reachable. A host you take off the list is like any other from the
+next turn, for a command, a Python run and a plugin's process: the judge, if
+you have one, is asked about it. No connection made before that stays open: a
+command and a Python run end with their turn, and a plugin's process that is
+kept for later calls loses its connections when the turn that called it ends. The browser an
+agent drives goes by its own list of sites and not by this one.
 
 ### What a command cannot do as you
 
@@ -982,9 +987,9 @@ script or plugin process is refused both, whatever `sandbox.network` says:
 Everything outside the sandbox works as before: the `swage` command, the web
 UI, pairing, your own scripts, reverse proxies and tunnels.
 
-Where a command's output shows that it was refused one of these and names the
-socket or the port, its result tells the agent that the sandbox refused it and
-what you could change.
+Where a command's output shows that it was refused one of these, its result
+tells the agent that the sandbox refused it and what you could change. It is
+told of a host the recording proxy turned it away from, too.
 
 To let commands use a service through its local socket, add the socket, or a
 folder of them, to **Local sockets** under **Settings → Security**, for the
@@ -995,6 +1000,12 @@ list is `local_sockets` in that scope's `config.toml`:
 [sandbox]
 local_sockets = ["/run/postgresql", "~/.colima/default/docker.sock"]
 ```
+
+A folder you list gives commands the sockets in it. Where the sandbox hides the
+folder, as it does `~/.gnupg` and Swage's own data folder, a command sees those
+sockets there and none of the other files, and a private folder inside it stays
+closed. A socket made there later, or made again as its service restarts, is
+reached from a turn's next command.
 
 A command has a `/tmp` of its own, so name a socket kept in the machine's
 `/tmp` itself, such as `/tmp/.s.PGSQL.5432`, or a folder beneath it. Naming
