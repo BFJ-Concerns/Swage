@@ -1069,6 +1069,12 @@ impl TurnAccess {
             workspaces,
             held,
             own,
+            answers: answers
+                .subjects()
+                .iter()
+                .filter(|subject| subject.resource().is_none())
+                .cloned()
+                .collect(),
             home: home_folder(),
             // A command that runs outside the sandbox has the machine's.
             network: if confined {

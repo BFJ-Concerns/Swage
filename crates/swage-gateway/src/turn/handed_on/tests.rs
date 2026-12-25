@@ -799,3 +799,40 @@ fn a_command_is_confined_as_the_handing_runs_would_be() {
     let both = Limits::of(strict(Proxy)).within(Limits::of(strict(Open)));
     assert_eq!(both.0.unwrap().network, Proxy);
 }
+
+/// A yes the person gave the conversation about one act of a tool, a skill
+/// or a secret was for its own work. It opens nothing to work handed to it
+/// unless whoever handed it on was given the same.
+#[test]
+fn an_answer_about_one_act_counts_only_where_the_handing_run_had_it() {
+    let act = |action: &str| QuestionSubject::ToolCall {
+        tool: "mail".into(),
+        action: Some(action.into()),
+    };
+    let handed = |access: RunAccess| HandedOn {
+        access,
+        own_preset: PermissionPreset::Workspace,
+    };
+    let strict = handed(RunAccess {
+        answers: vec![act("send")],
+        ..RunAccess::default()
+    });
+    assert!(strict.leaves(&act("send")));
+    assert!(!strict.leaves(&act("delete")));
+    // One that is asked about nothing had it without an answer.
+    let free = handed(RunAccess {
+        preset: PermissionPreset::Unrestricted,
+        ..RunAccess::default()
+    });
+    assert!(free.leaves(&act("delete")));
+
+    let both = |theirs| {
+        let limits = Limits::of(RunAccess {
+            answers: vec![act("send"), act("delete")],
+            ..RunAccess::default()
+        });
+        limits.within(Limits::of(theirs)).0.unwrap().answers
+    };
+    assert_eq!(both(strict.access), vec![act("send")]);
+    assert_eq!(both(free.access), vec![act("send"), act("delete")]);
+}

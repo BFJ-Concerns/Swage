@@ -258,9 +258,11 @@ impl HandedOn {
             QuestionSubject::Unsandboxed => Some(Resource::here(ResourceItem::Unconfined)),
             _ => subject.resource(),
         };
-        // An answer about one act of a tool, a skill or a secret names no
-        // resource. The tool it is for is weighed in its own right.
-        resource.is_none_or(|resource| self.access.standing(&resource) <= Standing::CanTake)
+        match resource {
+            Some(resource) => self.access.standing(&resource) <= Standing::CanTake,
+            // One about one act of a tool, a skill or a secret names none.
+            None => self.access.was_answered(subject),
+        }
     }
 }
 

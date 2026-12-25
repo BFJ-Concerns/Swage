@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::{
     permission::PermissionPreset,
-    question::LocationAccess,
+    question::{LocationAccess, QuestionSubject},
     resource::{RefusedBecause, Resource, ResourceItem, ResourceRefusal, Standing},
     settings::SandboxNetwork,
 };
@@ -74,6 +74,10 @@ pub struct RunAccess {
     /// run is newer than they are.
     #[serde(default)]
     pub own: Vec<Resource>,
+    /// The answers the person gave the run about one act of a tool, a skill or
+    /// a secret, which name no resource.
+    #[serde(default)]
+    pub answers: Vec<QuestionSubject>,
     /// The person's home folder. Being given it for writing is being given
     /// what programs keep there ([`programs_keep`]): the folders the person
     /// keeps their own things in are each asked for by name.
@@ -188,6 +192,12 @@ impl RunAccess {
             }
         }
         open
+    }
+
+    /// Whether the run needs no question for `subject`, an act that names no
+    /// resource: the person answered it for the run, or is asked about nothing.
+    pub fn was_answered(&self, subject: &QuestionSubject) -> bool {
+        !self.asks_a_person() || self.answers.iter().any(|answer| answer.covers(subject))
     }
 
     /// Whether anything the run may use waits for the person's yes.
@@ -380,6 +390,13 @@ impl RunAccess {
         } else {
             self.preset
         };
+        let mut answers = Vec::new();
+        for answer in self.answers.iter().chain(&other.answers) {
+            let both = self.was_answered(answer) && other.was_answered(answer);
+            if both && !answers.contains(answer) {
+                answers.push(answer.clone());
+            }
+        }
         let both = |mine: Vec<Resource>, theirs: &[Resource]| {
             let mut all = mine;
             for resource in theirs {
@@ -397,6 +414,7 @@ impl RunAccess {
             workspaces,
             held,
             own: Vec::new(),
+            answers,
             home: self.home.or_else(|| other.home.clone()),
             network: self.network.narrower(other.network),
             runs_degraded: self.runs_degraded && other.runs_degraded,
