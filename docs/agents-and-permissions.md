@@ -1024,7 +1024,9 @@ UI, pairing, your own scripts, reverse proxies and tunnels.
 
 Where a command's output shows that it was refused one of these, its result
 tells the agent that the sandbox refused it and what you could change. It is
-told of a host the recording proxy turned it away from, too.
+told of a host the recording proxy turned it away from, too, and so is a
+plugin's tool that fails after connecting to one, where the call or its
+failure names the host.
 
 To let commands use a service through its local socket, add the socket, or a
 folder of them, to **Local sockets** under **Settings → Security**, for the
