@@ -669,7 +669,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let (Some(state), Ok(session_id)) = (&self.app_state, ctx.session_id().parse()) else {
             return unavailable;
         };
-        crate::question::waiting::leave(state, session_id, ctx.agent_id(), question)
+        crate::question::waiting::leave(state, session_id, ctx.agent_id(), ctx.turn_id(), question)
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(%session_id, %error, "cannot leave a question with the person");

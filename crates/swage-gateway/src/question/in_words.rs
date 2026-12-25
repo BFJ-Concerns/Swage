@@ -330,12 +330,7 @@ async fn the_agent_has_asked_since(
     let QuestionOwner::Session(session_id) = question.owner else {
         return Ok(false);
     };
-    let thread = crate::thread_selection::resolve_thread_for_session(
-        state.storage.as_ref(),
-        session_id,
-        None,
-    )
-    .await?;
+    let thread = super::waiting::thread_of(state, session_id, question).await?;
     Ok(state
         .storage
         .list_messages_by_thread(thread.id)

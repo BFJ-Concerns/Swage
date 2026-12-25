@@ -40,11 +40,12 @@ pub(crate) async fn allowed(
 
 /// Ask the person, once and for every run of `schedule`, for what of `needs`
 /// waits for their yes, and return what was asked for. `call` is the call of
-/// `agent_id` in `session_id` that named it.
+/// `agent_id` in `session_id` that named it, made in `turn_id`.
 pub(crate) async fn ask(
     state: &AppState,
     session_id: Uuid,
     agent_id: &str,
+    turn_id: Option<Uuid>,
     schedule: &Schedule,
     needs: &[Resource],
     call: (String, Value),
@@ -86,7 +87,7 @@ pub(crate) async fn ask(
             context: None,
             timeout_at: None,
             timeout_policy: Default::default(),
-            place: Some(place),
+            place: Some(QuestionPlace { turn_id, ..place }),
         })
         .await?;
     waiting::put(state, &question).await;
@@ -147,6 +148,7 @@ async fn runs_as(
         schedule_id: Some(schedule.id),
         task_id: None,
         agent_id: Some(agent_id),
+        turn_id: None,
     };
     let access = RunAccess {
         preset,

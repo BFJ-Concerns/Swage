@@ -1509,7 +1509,7 @@ closed `<details>`.
 | An unattended turn needs a yes | `waiting::leave` stores the question owned by the conversation the work belongs to, sends it to every open view and linked chat, and the call returns with status `waiting`. A schedule's second run finds the first question and puts no other |
 | The person sends another message while a turn waits | `waiting::let_go` hands the question to the session and the turn goes on |
 | The gateway stops | `waiting::keep_through_restart` does the same; `unsandboxed` and hook questions expire instead |
-| The answer comes | `waiting::decide` remembers it, or keeps it on the row for `use_answer` to spend once, and queues a platform message that starts the work again |
+| The answer comes | `waiting::decide` remembers it, or keeps it on the row for `use_answer` to spend once, and queues a platform message that starts the work again, in the thread of the turn that asked (`QuestionPlace::turn_id`, `waiting::thread_of`) |
 
 Several questions can be open at once. An answer in words goes to one a turn
 waits on before any the conversation keeps, and to the first asked of either

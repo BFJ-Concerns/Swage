@@ -1506,6 +1506,7 @@ mod tests {
             schedule_id: Some(schedule_id),
             task_id: Some("weekly".into()),
             agent_id: Some("keeper".into()),
+            turn_id: None,
         };
         let scopes = [AnswerScope::Schedule, AnswerScope::Task, AnswerScope::Agent];
         for scope in scopes {

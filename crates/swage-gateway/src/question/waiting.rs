@@ -25,7 +25,7 @@ use swage_protocol::client::question::{
 };
 use swage_storage::model::{SessionQuestionDecision, SessionQuestionResult};
 use swage_storage::{ApprovalRequest, ApprovalState, MessageOrigin, NewApprovalRequest};
-use swage_storage::{SessionOrigin, Storage};
+use swage_storage::{SessionOrigin, Storage, Thread, ThreadState};
 use swage_tool::question::{QuestionError, ToolQuestion};
 use uuid::Uuid;
 
@@ -98,8 +98,35 @@ pub(crate) async fn put(state: &AppState, question: &ApprovalRequest) {
     super::chats::tell(state, question).await;
 }
 
-/// Leave `question`, asked by `agent_id` at work in `session_id`, with the
-/// person, and say how it stands with them.
+/// The thread of `conversation` that the work `question` came from is in: the
+/// main one where the question names no turn of it, or where the thread takes
+/// no further turns.
+///
+/// Work the conversation handed on runs in sessions of its own, so its turns
+/// are followed up to the one that handed it on.
+pub(crate) async fn thread_of(
+    state: &AppState,
+    conversation: Uuid,
+    question: &ApprovalRequest,
+) -> Result<Thread, GatewayError> {
+    let storage = state.storage.as_ref();
+    let threads = storage.list_by_session(conversation).await?;
+    let mut asking = question.place.as_ref().and_then(|place| place.turn_id);
+    while let Some(turn_id) = asking {
+        let Some(turn) = storage.get_turn(turn_id).await? else {
+            break;
+        };
+        match threads.iter().find(|thread| thread.id == turn.thread_id) {
+            Some(thread) if thread.state == ThreadState::Abandoned => break,
+            Some(thread) => return Ok(thread.clone()),
+            None => asking = turn.parent_turn_id,
+        }
+    }
+    crate::thread_selection::resolve_thread_for_session(storage, conversation, None).await
+}
+
+/// Leave `question`, asked by `agent_id` in `turn_id`, at work in
+/// `session_id`, with the person, and say how it stands with them.
 ///
 /// A schedule is asked about once: a run that needs what an earlier one asked
 /// for finds that question still open, or already refused, and puts no other.
@@ -107,11 +134,13 @@ pub(crate) async fn leave(
     state: &AppState,
     session_id: Uuid,
     agent_id: &str,
+    turn_id: Option<Uuid>,
     question: ToolQuestion,
 ) -> Result<QuestionError, GatewayError> {
     let conversation = conversation_of(state, session_id).await?;
     let place = QuestionPlace {
         agent_id: Some(agent_id.to_owned()),
+        turn_id,
         ..question_place(state, session_id).await?
     };
     let call = (question.tool_name, question.arguments);
@@ -365,12 +394,7 @@ async fn take_up_again(
     question: &ApprovalRequest,
     scope: AnswerScope,
 ) -> Result<(), GatewayError> {
-    let thread = crate::thread_selection::resolve_thread_for_session(
-        state.storage.as_ref(),
-        conversation,
-        None,
-    )
-    .await?;
+    let thread = thread_of(state, conversation, question).await?;
     let attendance = match state.storage.get_session(conversation).await? {
         Some(session) if crate::turn::is_person_conversation(&session.origin) => {
             crate::turn_queue::QueueAttendance::Attended
@@ -426,12 +450,7 @@ async fn tell_refused(
     conversation: Uuid,
     question: &ApprovalRequest,
 ) -> Result<(), GatewayError> {
-    let thread = crate::thread_selection::resolve_thread_for_session(
-        state.storage.as_ref(),
-        conversation,
-        None,
-    )
-    .await?;
+    let thread = thread_of(state, conversation, question).await?;
     crate::service::append_platform_message(
         state,
         crate::service::PlatformMessage {

@@ -80,6 +80,7 @@ pub(crate) async fn session_question_place(
         schedule_id,
         task_id: session.dispatch_bounds.task_definition_id.clone(),
         agent_id: Some(session.agent_id.clone()),
+        turn_id: None,
     })
 }
 

@@ -446,12 +446,12 @@ impl Tool for ScheduleTool {
         let session_id = parse_uuid(SCHEDULE_TOOL, "session", ctx.session_id())?;
         match action {
             "create" => {
-                self.create(state, &params, ctx.agent_id(), session_id)
+                self.create(state, &params, ctx.agent_id(), session_id, ctx.turn_id())
                     .await
             }
             "list" => self.list(state).await,
             "update" => {
-                self.update(state, &params, ctx.agent_id(), session_id)
+                self.update(state, &params, ctx.agent_id(), session_id, ctx.turn_id())
                     .await
             }
             "pause" => self.pause(state, &params, session_id).await,
@@ -480,6 +480,7 @@ impl ScheduleTool {
         params: &Value,
         agent_id: &str,
         session_id: Uuid,
+        turn_id: Option<Uuid>,
     ) -> Result<Value, ToolError> {
         let message = required_str(SCHEDULE_TOOL, params, "message")?.to_owned();
         let spec = build_spec(params)?;
@@ -513,7 +514,10 @@ impl ScheduleTool {
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
-        asked_about(state, params, agent_id, session_id, schedule, &needs).await
+        asked_about(
+            state, params, agent_id, session_id, turn_id, schedule, &needs,
+        )
+        .await
     }
 
     async fn list(&self, state: &AppState) -> Result<Value, ToolError> {
@@ -529,6 +533,7 @@ impl ScheduleTool {
         params: &Value,
         agent_id: &str,
         session_id: Uuid,
+        turn_id: Option<Uuid>,
     ) -> Result<Value, ToolError> {
         let schedule_id = parse_uuid(
             SCHEDULE_TOOL,
@@ -570,7 +575,10 @@ impl ScheduleTool {
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
-        asked_about(state, params, agent_id, session_id, schedule, &needs).await
+        asked_about(
+            state, params, agent_id, session_id, turn_id, schedule, &needs,
+        )
+        .await
     }
 
     async fn remove(
@@ -719,6 +727,7 @@ async fn asked_about(
     params: &Value,
     agent_id: &str,
     session_id: Uuid,
+    turn_id: Option<Uuid>,
     schedule: wire::Schedule,
     needs: &[Resource],
 ) -> Result<Value, ToolError> {
@@ -735,6 +744,7 @@ async fn asked_about(
             state,
             session_id,
             agent_id,
+            turn_id,
             &stored,
             needs,
             (SCHEDULE_TOOL.to_owned(), params.clone()),

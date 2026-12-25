@@ -5056,6 +5056,7 @@ impl Agent {
     fn question_place(&self, execution: &TurnExecutionContext) -> QuestionPlace {
         QuestionPlace {
             session_id: execution.session_id,
+            turn_id: Some(execution.turn_id),
             ..self.config.question_place.clone()
         }
     }

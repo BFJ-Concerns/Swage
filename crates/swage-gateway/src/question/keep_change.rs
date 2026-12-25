@@ -18,7 +18,7 @@ use chrono::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use swage_core::GatewayError;
-use swage_protocol::client::question::{QuestionOwner, QuestionSubject};
+use swage_protocol::client::question::{QuestionOwner, QuestionPlace, QuestionSubject};
 use swage_storage::model::{SessionQuestionDecision, SessionQuestionResult};
 use swage_storage::{ApprovalRequest, MessageOrigin, NewApprovalRequest};
 use uuid::Uuid;
@@ -145,7 +145,10 @@ pub(crate) async fn ask(
     let subject = QuestionSubject::KeepChange {
         change: wording::change_words(&changed),
     };
-    let place = question_place(state, conversation).await?;
+    let place = QuestionPlace {
+        turn_id: agent.turn_id,
+        ..question_place(state, conversation).await?
+    };
     let question = state
         .storage
         .create_approval(NewApprovalRequest {
@@ -406,12 +409,7 @@ async fn tell(
     question: &ApprovalRequest,
     content: String,
 ) -> Result<(), GatewayError> {
-    let thread = crate::thread_selection::resolve_thread_for_session(
-        state.storage.as_ref(),
-        session_id,
-        None,
-    )
-    .await?;
+    let thread = waiting::thread_of(state, session_id, question).await?;
     super::chats::say(state, session_id, &content).await;
     crate::service::append_platform_message(
         state,

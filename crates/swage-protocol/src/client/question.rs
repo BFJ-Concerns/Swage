@@ -282,6 +282,9 @@ pub struct QuestionPlace {
     /// The agent that asks.
     #[serde(default)]
     pub agent_id: Option<String>,
+    /// The turn that asks, which says the thread the work goes on in.
+    #[serde(default)]
+    pub turn_id: Option<Uuid>,
 }
 
 impl QuestionPlace {
