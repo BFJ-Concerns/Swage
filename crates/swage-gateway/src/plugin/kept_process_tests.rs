@@ -320,6 +320,7 @@ async fn a_switched_preset_stops_the_conversations_processes() {
 
     crate::permission_preset::switch(
         &on.state,
+        &crate::config_change::RouteCaller::PERSON,
         session,
         SwitchPermissionPresetRequest {
             preset: PermissionPreset::ReadOnly,

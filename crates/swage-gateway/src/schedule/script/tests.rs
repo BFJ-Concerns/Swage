@@ -416,7 +416,6 @@ async fn a_script_keeps_to_the_permissions_of_the_conversation_it_came_from() {
             tool: "schedule",
             session_id: held,
             agent_id: "gateway".into(),
-            policy: None,
             turn_id: None,
         }
         .into()

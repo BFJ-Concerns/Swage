@@ -173,6 +173,7 @@ async fn a_worker_the_person_switched_keeps_their_choice() {
 
     crate::permission_preset::switch(
         &state,
+        &crate::config_change::RouteCaller::PERSON,
         session_id,
         SwitchPermissionPresetRequest {
             preset: PermissionPreset::ReadOnly,

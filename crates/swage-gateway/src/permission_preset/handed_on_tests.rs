@@ -338,6 +338,7 @@ impl Gateway {
     async fn person_switches(&self, session: Uuid, preset: PermissionPreset) {
         let response = switch(
             &self.state,
+            &RouteCaller::PERSON,
             session,
             SwitchPermissionPresetRequest { preset },
         )
@@ -359,7 +360,6 @@ impl Gateway {
                     scope: AnswerScope::Once,
                     reason: None,
                 },
-                &[],
             )
             .await
             .unwrap();
@@ -385,7 +385,6 @@ fn agent_in(session_id: Uuid) -> RouteCaller {
         tool: "conversation_turn",
         session_id,
         agent_id: "gateway".into(),
-        policy: None,
         turn_id: None,
     }
     .into()
