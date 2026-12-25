@@ -4,6 +4,7 @@ use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
 use swage_core::{GatewayError, StorageError};
+use swage_protocol::client::schedule::MAX_SCRIPT_TIMEOUT_SECS;
 use swage_protocol::hosting::{
     RunDetailResponse, RunKind, RunListQuery, RunListResponse, RunRecord, RunStatus, RunSummary,
     ScheduleRunDetail, TurnRunDetail,
@@ -229,7 +230,7 @@ fn summarise_schedule_run(
 ) -> RunRecord {
     RunRecord {
         id: run.id,
-        status: classify_schedule_run_status(run.state, run.created_at, now),
+        status: classify_schedule_run_status(run.state, schedule_run_due_since(run), now),
         title: schedule.message.clone(),
         session_id,
         topic_id,
@@ -267,14 +268,31 @@ fn classify_turn_status(
     }
 }
 
+/// The moment from which an unfinished run is expected to get on. A script
+/// first has the time it may run for, and what follows it starts at its end.
+/// Where a script has no limit of its own its agent's applies, which is not
+/// kept with the run and is never longer than the longest a script can have.
+fn schedule_run_due_since(run: &ScheduleRun) -> DateTime<Utc> {
+    let Some(script) = &run.script else {
+        return run.created_at;
+    };
+    script.ended_at.unwrap_or_else(|| {
+        let limit = script
+            .script
+            .timeout_secs
+            .unwrap_or(MAX_SCRIPT_TIMEOUT_SECS);
+        script.started_at + Duration::seconds(limit as i64)
+    })
+}
+
 fn classify_schedule_run_status(
     state: ScheduleRunState,
-    created_at: DateTime<Utc>,
+    since: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> RunStatus {
     match state {
         ScheduleRunState::Pending | ScheduleRunState::Running => {
-            if now - created_at > STUCK_AFTER {
+            if now - since > STUCK_AFTER {
                 RunStatus::Stuck
             } else {
                 RunStatus::Running
@@ -298,4 +316,62 @@ fn not_found(entity: &str, id: Uuid) -> GatewayError {
         entity: entity.to_string(),
         id: id.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use swage_storage::{
+        ScheduleRunTrigger, ScheduleScript, ScriptFollowUp, ScriptResult, ScriptRun,
+    };
+
+    use super::*;
+
+    /// How a run is classed whose script was given `timeout_secs`, began
+    /// `began` minutes ago and ended `ended` minutes ago.
+    fn status(timeout_secs: Option<u64>, began: i64, ended: Option<i64>) -> RunStatus {
+        let now = Utc::now();
+        let ago = |minutes| now - Duration::minutes(minutes);
+        let run = ScheduleRun {
+            id: Uuid::new_v4(),
+            schedule_id: Uuid::new_v4(),
+            trigger: ScheduleRunTrigger::Tick,
+            state: ScheduleRunState::Pending,
+            skip_reason: None,
+            scheduled_for: None,
+            session_id: None,
+            turn_id: None,
+            gate: None,
+            script: Some(ScriptRun {
+                script: ScheduleScript {
+                    command: "./check.sh".into(),
+                    then: ScriptFollowUp::WakeAgent,
+                    timeout_secs,
+                },
+                started_at: ago(began),
+                ended_at: ended.map(ago),
+                result: ended.map(|_| ScriptResult::WakeAgent),
+                exit_code: None,
+                output: String::new(),
+                errors: String::new(),
+                problem: None,
+            }),
+            output_text: None,
+            error_message: None,
+            created_at: ago(began),
+            started_at: None,
+            completed_at: None,
+        };
+        classify_schedule_run_status(run.state, schedule_run_due_since(&run), now)
+    }
+
+    #[test]
+    fn a_run_is_not_stuck_while_its_script_is_within_its_time() {
+        assert_eq!(status(Some(3600), 59, None), RunStatus::Running);
+        assert_eq!(status(Some(3600), 66, None), RunStatus::Stuck);
+        assert_eq!(status(Some(60), 7, None), RunStatus::Stuck);
+        assert_eq!(status(None, 20, None), RunStatus::Running);
+        // What follows a long script has the time any run has.
+        assert_eq!(status(Some(3600), 50, Some(2)), RunStatus::Running);
+        assert_eq!(status(Some(3600), 50, Some(6)), RunStatus::Stuck);
+    }
 }

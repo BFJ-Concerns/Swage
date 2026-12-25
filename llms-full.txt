@@ -2359,6 +2359,9 @@ A script's two streams come back from `shell` as one text (`split_streams` in
 where it is not nought, says how many lines of ordinary output begin with the
 label that marks the errors.
 
+Run supervision counts an unfinished run as `stuck` from the end of its
+script's time limit while the script runs, and from the script's end after it.
+
 `schedule_runs.script_json` holds a `ScriptRun`, written as the script
 starts and again as it ends; the run stays `pending` in between.
 `recover_incomplete_schedule_runs` marks one the process went down with as
