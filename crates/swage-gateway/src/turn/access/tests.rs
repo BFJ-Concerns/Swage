@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use swage_protocol::client::permission::PermissionPreset;
-use swage_protocol::client::question::{RememberedAnswer, RememberedFor};
+use swage_protocol::client::question::{QuestionPlace, RememberedAnswer, RememberedFor};
 use swage_storage::store::{SessionStore, TopicStore};
 use swage_tool::context::MockToolContext;
 use swage_tool::dispatch::ToolDispatcher;
@@ -21,13 +21,20 @@ use crate::turn::{GatewayDispatcherRequest, SandboxGuard, build_gateway_dispatch
 struct Person {
     answer: fn() -> Result<AnswerScope, QuestionError>,
     asked: Mutex<Vec<String>>,
+    /// Where an answer for longer than once is kept, as the gate keeps it.
+    kept_in: (Arc<dyn swage_storage::store::Storage>, QuestionPlace),
 }
 
 #[async_trait::async_trait]
 impl AskQuestion for Person {
     async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
         self.asked.lock().unwrap().push(question.prompt);
-        (self.answer)()
+        let scope = (self.answer)()?;
+        let (storage, place) = &self.kept_in;
+        if let Some(kept) = RememberedAnswer::given(question.subject, scope, place) {
+            storage.remember_answer(kept, None).await.unwrap();
+        }
+        Ok(scope)
     }
 }
 
@@ -150,6 +157,11 @@ async fn turn(
     base.working_directory = own.clone();
     base.allowed_paths = vec![own.clone()];
     base.turn_id = Some(turn_id);
+    let place = QuestionPlace {
+        session_id: session.id,
+        ..Default::default()
+    };
+    let kept_in = (Arc::clone(&state.storage), place);
     Some(Turn {
         state,
         dispatcher: build.dispatcher,
@@ -159,6 +171,7 @@ async fn turn(
                 Arc::new(Person {
                     answer,
                     asked: Mutex::default(),
+                    kept_in,
                 })
             }),
         },
@@ -326,6 +339,40 @@ async fn a_strict_run_has_a_folder_it_names_only_on_the_persons_yes() {
     );
     assert_eq!(alone.decided().await[0]["decision"], "refused");
     alone.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_an_answer_closes_its_folder_to_the_turn_that_asked() {
+    let kept: fn() -> _ = || Ok(AnswerScope::Session);
+    let Some(turn) = turn(PermissionPreset::Workspace, Some(kept)).await else {
+        return;
+    };
+    let name = turn.notes_name();
+    let needs = Some(std::slice::from_ref(&name));
+    for file in ["a", "b"] {
+        let result = turn.write(file, needs).await.unwrap();
+        assert_eq!(result["success"], true, "{result}");
+    }
+    let person = turn.ctx.person.clone().unwrap();
+    assert_eq!(person.asked.lock().unwrap().len(), 1);
+
+    let storage = &turn.state.storage;
+    let [answer] = storage
+        .every_remembered_answer()
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
+    storage
+        .forget_answer(answer.id, "test", None)
+        .await
+        .unwrap();
+    turn.state.sandbox_grants.changed();
+    let unnamed = turn.write("c", None).await.unwrap();
+    assert_eq!(unnamed["success"], false, "{unnamed}");
+    turn.write("d", needs).await.unwrap();
+    assert_eq!(person.asked.lock().unwrap().len(), 2);
+    turn.end().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -772,6 +772,16 @@ impl ApprovalStore for SqliteStorage {
                 "DELETE FROM remembered_answers WHERE id = ?1",
                 params![id.to_string()],
             )?;
+            if let Some(approval_id) = kept.approval_id {
+                // The yes it was kept from is not left to be used once, as one
+                // given to a question of the conversation's own can be.
+                transaction.execute(
+                    "UPDATE approval_requests SET used_at = ?1
+                     WHERE id = ?2 AND state = 'approved' AND used_at IS NULL
+                       AND owner_session_id IS NOT NULL",
+                    params![Utc::now().to_rfc3339(), approval_id.to_string()],
+                )?;
+            }
             let mut metadata = serde_json::json!({
                 "kind": kept.answer.subject.kind(),
                 "subject": kept.answer.subject,
@@ -1682,6 +1692,53 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forgetting_an_answer_leaves_no_single_use_of_it() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let turn_id = make_turn(&storage).await;
+        let asked = storage
+            .create_approval(tool_request(turn_id))
+            .await
+            .unwrap();
+        let session_id = asked.session_id.unwrap();
+        storage
+            .update_approval_state(asked.id, ApprovalState::Rejected, None)
+            .await
+            .unwrap();
+        let place = QuestionPlace {
+            session_id,
+            ..Default::default()
+        };
+        let remember = RememberedAnswer::given(asked.subject.clone(), AnswerScope::Session, &place)
+            .into_iter()
+            .collect();
+        assert!(
+            storage
+                .allow_after_all(asked.id, session_id, remember)
+                .await
+                .unwrap()
+        );
+        let [kept] = storage
+            .remembered_answers(place)
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        storage
+            .forget_answer(kept.id, "test", None)
+            .await
+            .unwrap()
+            .expect("the answer was there to forget");
+        let call = asked.tool_name.zip(asked.tool_arguments);
+        assert!(
+            storage
+                .use_answer(vec![session_id], asked.subject, call)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 

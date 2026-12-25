@@ -95,7 +95,7 @@ impl TurnAccess {
     /// The folders open to the turn as the record stands now, for the
     /// sandbox policy: those it was given, those it took, and none past the
     /// limits it was handed.
-    pub(super) async fn folders(&self) -> TrustedWorkspacePolicy {
+    pub(crate) async fn folders(&self) -> TrustedWorkspacePolicy {
         let (mut policy, answers) = self.given().await;
         let access = self.account(&policy, &answers);
         // What the turn was given and may not write, it may still read, as
@@ -122,7 +122,7 @@ impl TurnAccess {
     }
 
     /// The folders the turn took or was allowed since it began.
-    pub(crate) fn taken_folders(&self) -> Vec<(PathBuf, LocationAccess)> {
+    fn taken_folders(&self) -> Vec<(PathBuf, LocationAccess)> {
         self.taken()
             .iter()
             .filter_map(|resource| match &resource.item {
@@ -184,12 +184,17 @@ impl TurnAccess {
                 let lacks = vec![lacked(&resource, standing, because)];
                 return Err(refused(call, lacks, &access));
             }
-            // Two calls made at once may each have named it.
-            let mut taken = self.taken();
-            if !taken.contains(&resource) {
-                taken.push(resource);
+            // An answer kept for longer is had by the answer, so that
+            // forgetting it takes the thing away from this turn too.
+            let kept = matches!(decision, Decision::Allowed(scope) if scope != AnswerScope::Once)
+                && self.now().await.standing(&resource) == Standing::Has;
+            if !kept {
+                // Two calls made at once may each have named it.
+                let mut taken = self.taken();
+                if !taken.contains(&resource) {
+                    taken.push(resource);
+                }
             }
-            drop(taken);
             self.state.sandbox_grants.changed();
         }
         Ok(())

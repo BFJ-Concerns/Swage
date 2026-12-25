@@ -1433,7 +1433,7 @@ may be allowed later (`waiting::allowable_after_all`):
 `GET /api/approvals?refused_in={session_id}` lists those of a session and
 `POST /api/approvals/{id}` allows one. Remembered answers of every kind are rows of the
 `remembered_answers` table, written by `question::remember_answer` in the
-gateway and audited as `answer_remembered`; `forget_answer` removes one and
+gateway and audited as `answer_remembered`; `forget_answer` removes one, with any single use left of the yes it came from, and
 audits `answer_forgotten`. `GET /api/remembered-answers` lists every one,
 `GET /api/topics/{id}/remembered-answers` those given for a topic, and
 `DELETE /api/remembered-answers/{id}` forgets one; the Security panel shows

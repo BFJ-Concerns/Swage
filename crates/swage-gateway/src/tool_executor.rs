@@ -762,8 +762,8 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
 
 impl GatewayExecutionStrategy {
     /// The context a call runs with in the gateway, the folders attached to
-    /// its session so far and those the turn has taken among the places it
-    /// may read.
+    /// its session so far and those opened to the turn by a yes or by naming
+    /// them among the places it may read.
     async fn file_access_context(&self, ctx: &dyn ToolContext) -> GatewayToolContext {
         let mut gateway_ctx = self.gateway_context(ctx);
         crate::turn::refresh_attachment_roots(
@@ -772,17 +772,17 @@ impl GatewayExecutionStrategy {
             &mut gateway_ctx.base.allowed_paths,
         )
         .await;
-        // A context's places are open for writing, so a folder taken for
-        // reading alone is not one of them.
-        let taken = self
-            .access
-            .iter()
-            .flat_map(|access| access.taken_folders())
-            .filter(|(_, access)| *access == LocationAccess::Write);
-        gateway_ctx
-            .base
-            .allowed_paths
-            .extend(taken.map(|(path, _)| path));
+        if let Some(access) = &self.access {
+            // A context's places are open for writing, so a folder opened
+            // for reading alone is not one of them.
+            let opened = access.folders().await.remembered_locations;
+            gateway_ctx.base.allowed_paths.extend(
+                opened
+                    .into_iter()
+                    .filter(|(_, access)| *access == LocationAccess::Write)
+                    .map(|(path, _)| path),
+            );
+        }
         gateway_ctx
     }
 
