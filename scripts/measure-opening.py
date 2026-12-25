@@ -51,13 +51,14 @@ def measure(swage, work, settings, skills):
 def rows(report, parts):
     elements = [(element["name"], element["source"], element["token_count"])
                 for element in report["elements"]]
-    tools = sorted(report["tool_definitions"], key=lambda tool: (-tool["token_count"], tool["name"]))
+    tools = sorted(report.get("tool_definitions", []), key=lambda tool: (-tool["token_count"], tool["name"]))
     total = sum(tool["token_count"] for tool in tools)
     yield from elements
     yield "tool definitions", f"{len(tools)} tools", total
     if parts:
         yield from ((f"— {tool['name']}", "tool", tool["token_count"]) for tool in tools)
-    yield "**everything**", "", sum(count for _, _, count in elements) + total
+    # The report's own total is of the elements, framed as one request.
+    yield "**everything**", "", report["total_tokens"] + total
 
 
 def main():

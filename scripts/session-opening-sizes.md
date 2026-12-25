@@ -4,7 +4,7 @@ The size of each part of a new session's first request, in tokens as the gateway
 estimates them. `just measure-opening --parts` takes the figures again; write them
 over these, and `git diff` sets the two beside each other.
 
-Taken on 25 December 2026 at `263350526`, on Linux, from a data root made for the
+Taken on 25 December 2026, on Linux, from a data root made for the
 measurement, with no search service set up:
 
 - **Fresh install**: the shipped settings.
@@ -14,18 +14,21 @@ measurement, with no search service set up:
   and `deny = []` (`--settings`). The wildcard lists no more tools than the shipped
   settings do, because the tools it leaves out are given to an agent only by name.
 
-A provider counts its own way, so what it charges for differs from these.
+A provider counts its own way, so what it charges for differs from these. The
+orientation gives the path of the data root, so its size moves by a few tokens from
+one measurement to the next. The whole is a few tokens under the sum of its parts,
+which each count the start of a request.
 
 | Part | What it holds | Fresh install | Everything on |
 |---|---|---:|---:|
-| orientation | what Swage is, where the session is, the skills it can load | 1,308 | 2,178 |
+| orientation | what Swage is, where the session is, the skills it can load | 1,296 | 2,164 |
 | working_norms | how to work | 202 | 202 |
 | memory | the index of what is remembered, empty here | 450 | 450 |
 | prompts | instructions and guidance files, none here | 0 | 0 |
 | skills | skills in use, none here | 0 | 0 |
 | history | the words "Hello." and the time they were sent | 36 | 36 |
-| tool definitions | 54 tools, each below | 37,494 | 37,494 |
-| **everything** | | 39,490 | 40,360 |
+| tool definitions | 54 tools, each below | 37,514 | 37,514 |
+| **everything** | | 39,489 | 40,357 |
 
 ## The tools
 
@@ -36,7 +39,7 @@ A provider counts its own way, so what it charges for differs from these.
 | `agent_definition` | 2,292 | 2,292 |
 | `conversation` | 1,944 | 1,944 |
 | `schedule` | 1,875 | 1,875 |
-| `plugin_package` | 1,405 | 1,405 |
+| `plugin_package` | 1,425 | 1,425 |
 | `surface` | 1,337 | 1,337 |
 | `session_effort` | 1,163 | 1,163 |
 | `workflow` | 1,025 | 1,025 |
