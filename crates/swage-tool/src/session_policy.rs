@@ -44,7 +44,7 @@ pub enum CallEffect {
 
 /// Whether a call waits for the person's yes whoever attends: one that opens
 /// something to later turns, or that changes what holds an agent.
-pub fn needs_yes(tool: &dyn Tool, args: &Value) -> bool {
+fn needs_yes(tool: &dyn Tool, args: &Value) -> bool {
     tool.effect(args) == CallEffect::Admit || tool.changes_limits(args)
 }
 
@@ -97,12 +97,15 @@ impl SessionPolicy {
     /// which tools can ask. A remembered tool answer covers only its review,
     /// and only where it is an answer to this call's own subject
     /// (`crate::approval_subject`).
+    ///
+    /// Who attends makes no difference: a turn nobody attends leaves the
+    /// question with the person. Otherwise an agent that must ask before a
+    /// tool would have it unasked by making a schedule, or by delegating.
     pub fn check_call(
         &self,
         grants: &PermissionConfig,
         tool: &dyn Tool,
         args: &Value,
-        attendance: TurnAttendance,
         sandboxed: bool,
         answered: impl FnOnce(&QuestionSubject) -> bool,
     ) -> Result<PermissionCheckResult, ToolError> {
@@ -120,9 +123,7 @@ impl SessionPolicy {
                 reason: PermissionDeniedReason::ReadOnlySession,
             });
         }
-        if !(limits || self.reviews_calls())
-            || (attendance == TurnAttendance::Unattended && !needs_yes(tool, args))
-        {
+        if !(limits || self.reviews_calls()) {
             return Ok(Allowed);
         }
         // A call the session meant to sandbox that runs outside the sandbox
@@ -314,14 +315,7 @@ mod tests {
         tool: &Probe,
         sandboxed: bool,
     ) -> Result<PermissionCheckResult, ToolError> {
-        policy.check_call(
-            grants,
-            tool,
-            &Value::Null,
-            TurnAttendance::Attended,
-            sandboxed,
-            |_| false,
-        )
+        policy.check_call(grants, tool, &Value::Null, sandboxed, |_| false)
     }
 
     fn asks(result: Result<PermissionCheckResult, ToolError>) -> bool {
@@ -419,30 +413,6 @@ mod tests {
             PermissionCheckResult::Allowed,
             "a session that skips questions admits without asking"
         );
-        let unattended = |policy: SessionPolicy, tool| {
-            policy
-                .check_call(
-                    &all,
-                    tool,
-                    &Value::Null,
-                    TurnAttendance::Unattended,
-                    true,
-                    |_| false,
-                )
-                .unwrap()
-        };
-        assert!(
-            matches!(
-                unattended(policy(PermissionPreset::Workspace, false), &INSTALL),
-                PermissionCheckResult::RequiresApproval { .. }
-            ),
-            "what waits for a yes waits for it with nobody there"
-        );
-        assert_eq!(
-            unattended(policy(PermissionPreset::Workspace, false), &SHELL),
-            PermissionCheckResult::Allowed,
-            "nothing else is asked about in an unattended turn"
-        );
     }
 
     #[test]
@@ -464,27 +434,12 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_or_a_reviewed_caller_passes_the_review() {
+    fn only_an_answer_passes_the_review() {
         let workspace = policy(PermissionPreset::Workspace, false);
         let gated = grants(&["*"], &[], &["file_write"]);
-        let answered = workspace.check_call(
-            &gated,
-            &WRITE,
-            &Value::Null,
-            TurnAttendance::Attended,
-            true,
-            |_| true,
-        );
+        let answered = workspace.check_call(&gated, &WRITE, &Value::Null, true, |_| true);
         assert_eq!(answered.unwrap(), PermissionCheckResult::Allowed);
-        let unattended = workspace.check_call(
-            &gated,
-            &WRITE,
-            &Value::Null,
-            TurnAttendance::Unattended,
-            true,
-            |_| false,
-        );
-        assert_eq!(unattended.unwrap(), PermissionCheckResult::Allowed);
+        assert!(asks(check(workspace, &gated, &WRITE, true)));
     }
 
     #[test]

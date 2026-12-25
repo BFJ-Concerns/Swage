@@ -547,7 +547,7 @@ mod tests {
                 .expect("unattended run must settle without an answer");
         assert!(result.is_ok(), "{result:?}");
         use swage_storage::store::ApprovalStore;
-        assert!(storage.list_approvals().await.unwrap().is_empty());
+        assert_eq!(storage.list_all_pending().await.unwrap().len(), 1);
         {
             let requests = captured.lock().unwrap();
             let rendered = format!("{:?}", requests[0].messages);

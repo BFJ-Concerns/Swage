@@ -730,9 +730,10 @@ plugin and nested Python dispatchers:
   With the sandbox switched off in configuration (`enabled = false` under
   `[sandbox]`; `sandbox_enabled` in a Security settings request)
   no such question is added: commands run unconfined under the grants'
-  ordinary review (`SessionPolicy::check_call`). Unattended turns are not
-  reviewed but for a call that `needs_yes`, and turns that skip questions not
-  at all.
+  ordinary review (`SessionPolicy::check_call`). Whether anyone attends the
+  turn changes nothing there: an unattended call that is held leaves its
+  question with the person (`waiting::leave`). Turns that skip questions are
+  not reviewed at all.
 - Unrestricted turns the sandbox off for the turn (recorded as
   `SandboxDisabled`) and allows unanswered location reach, writing a
   `reach_allowed_unanswered` audit event for each.
@@ -769,13 +770,11 @@ plugin and nested Python dispatchers:
 - Read-only refuses reach beyond the workspace before the judge runs.
 - A nested Python call meets the gates a model's own call meets
   (`tool/nested_tool_runtime.rs`), independently of the answer to its
-  `python_execute` call: grants and the read-only refusal, then, in an
-  attended workspace turn that does not skip questions, a `tool_call` or
+  `python_execute` call: grants and the read-only refusal, then, in a
+  workspace turn that does not skip questions, a `tool_call` or
   `location` question of its own, raised through the turn's question gate
   (`ToolContext::ask`). A remembered answer covers it as it would a
-  model's call. A `require_approval` review applies only there
-  (`SessionPolicy::check_call` allows the call in unattended turns and when
-  questions are skipped). A location outside the grants
+  model's call. A location outside the grants
   (`SessionPolicy::unanswered`) is refused under read-only, left with the
   person in an unattended workspace turn, and allowed and recorded as
   `reach_allowed_unanswered` under unrestricted or when questions are
@@ -1002,8 +1001,7 @@ preventing a shared bundle label from smuggling a wider definition):
 `require_approval` list and the security record's approval list. It includes
 registered tools whose calls the turn reviews, with their timers, and
 configured entries for unregistered tools whose calls would be reviewed.
-The list is empty when the preset asks nothing, questions are skipped or the
-turn is unattended. A workspace turn whose configured sandbox is not running
+The list is empty when the preset asks nothing or questions are skipped. A workspace turn whose configured sandbox is not running
 lists every acting tool; one whose sandbox is switched off in configuration
 does not.
 

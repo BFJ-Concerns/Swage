@@ -6,7 +6,7 @@ use swage_core::ToolError;
 use swage_protocol::client::permission::PermissionPreset;
 use swage_tool::{
     permission::{PermissionCheckResult, PermissionConfig},
-    session_policy::{CallEffect, SessionPolicy, TurnAttendance},
+    session_policy::{CallEffect, SessionPolicy},
 };
 
 use super::super::tests::{
@@ -468,7 +468,7 @@ async fn an_agent_names_the_folder_itself_and_not_a_link_to_it() {
 /// The person accepts, from an agent, the place a folder's path now leads to
 /// by allowing the call, so the call waits for them with nobody there too.
 #[test]
-fn a_folder_waits_for_the_persons_yes_with_nobody_attending() {
+fn a_folder_waits_for_the_persons_yes() {
     let tool = resource_tool("topic");
     let grants = PermissionConfig {
         allow: vec!["*".into()],
@@ -485,7 +485,6 @@ fn a_folder_waits_for_the_persons_yes_with_nobody_attending() {
             &grants,
             tool.as_ref(),
             &json!({"operation": operation}),
-            TurnAttendance::Unattended,
             true,
             |_| false,
         );

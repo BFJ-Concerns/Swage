@@ -175,10 +175,10 @@ same conversation while the command runs.
 
 A skill name such as `/research` anywhere in the prompt activates that skill,
 as it does in the chat ([Commands and skills](#commands-and-skills)).
-The run is unattended, so tool review passes without asking, as it does for
-any turn nobody attends (see [Agents and
-permissions](agents-and-permissions.md)). Where the turn still raises a
-question for a person, the command prints the question and the address of
+The run is unattended: a call that waits for your yes does not run, and its
+question is left with you in the conversation (see [Agents and
+permissions](agents-and-permissions.md#a-question-that-waits)). Where the turn
+itself stops for a question, the command prints the question and the address of
 the conversation (`<gateway>/conversations/<id>`), and exits non-zero; open
 that address in the web UI to review and answer it. If the provider cuts a reply short, the command
 keeps the partial reply on stdout and reports the incomplete turn on stderr.

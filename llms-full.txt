@@ -731,9 +731,10 @@ plugin and nested Python dispatchers:
   With the sandbox switched off in configuration (`enabled = false` under
   `[sandbox]`; `sandbox_enabled` in a Security settings request)
   no such question is added: commands run unconfined under the grants'
-  ordinary review (`SessionPolicy::check_call`). Unattended turns are not
-  reviewed but for a call that `needs_yes`, and turns that skip questions not
-  at all.
+  ordinary review (`SessionPolicy::check_call`). Whether anyone attends the
+  turn changes nothing there: an unattended call that is held leaves its
+  question with the person (`waiting::leave`). Turns that skip questions are
+  not reviewed at all.
 - Unrestricted turns the sandbox off for the turn (recorded as
   `SandboxDisabled`) and allows unanswered location reach, writing a
   `reach_allowed_unanswered` audit event for each.
@@ -770,13 +771,11 @@ plugin and nested Python dispatchers:
 - Read-only refuses reach beyond the workspace before the judge runs.
 - A nested Python call meets the gates a model's own call meets
   (`tool/nested_tool_runtime.rs`), independently of the answer to its
-  `python_execute` call: grants and the read-only refusal, then, in an
-  attended workspace turn that does not skip questions, a `tool_call` or
+  `python_execute` call: grants and the read-only refusal, then, in a
+  workspace turn that does not skip questions, a `tool_call` or
   `location` question of its own, raised through the turn's question gate
   (`ToolContext::ask`). A remembered answer covers it as it would a
-  model's call. A `require_approval` review applies only there
-  (`SessionPolicy::check_call` allows the call in unattended turns and when
-  questions are skipped). A location outside the grants
+  model's call. A location outside the grants
   (`SessionPolicy::unanswered`) is refused under read-only, left with the
   person in an unattended workspace turn, and allowed and recorded as
   `reach_allowed_unanswered` under unrestricted or when questions are
@@ -1003,8 +1002,7 @@ preventing a shared bundle label from smuggling a wider definition):
 `require_approval` list and the security record's approval list. It includes
 registered tools whose calls the turn reviews, with their timers, and
 configured entries for unregistered tools whose calls would be reviewed.
-The list is empty when the preset asks nothing, questions are skipped or the
-turn is unattended. A workspace turn whose configured sandbox is not running
+The list is empty when the preset asks nothing or questions are skipped. A workspace turn whose configured sandbox is not running
 lists every acting tool; one whose sandbox is switched off in configuration
 does not.
 
@@ -2528,9 +2526,9 @@ validated and before the gate. `schedule/script.rs` decides what it came to
 (`ScriptResult`), and `turn/unattended_command.rs` runs it: one `shell` call
 through the dispatcher an unattended execution of the schedule's agent gets,
 so its workspace, permissions, hooks and sandbox are resolved where that
-agent's turns resolve them. Unlike an unattended turn, which passes tool review
-without asking, the call is reviewed as an attended one: where it would need a
-person's yes, the script does not run and `problem` says so. With no workspace, a
+agent's turns resolve them. The call is reviewed as that turn's calls are:
+where it would need a person's yes, the script does not run and `problem` says
+so. With no workspace, a
 `fresh` schedule's script works in the managed folder named by the schedule's
 id, and the session it opens in the one named by its own.
 
@@ -3419,9 +3417,9 @@ What Codex may do without a request is `Confinement`
   except under `untrusted`, where every command and patch is a request. A
   read-only profile therefore brings every patch to be reviewed as its own
   tool.
-- In an unattended turn commands and changes run in Codex's sandbox on their
-  grants. A request to leave it is declined and its question left with the
-  person, unless the preset is unrestricted, questions are skipped, or the
+- In an unattended turn a request that needs a yes, to leave Codex's sandbox
+  or for a tool on `require_approval`, is declined and its question left with
+  the person, unless the preset is unrestricted, questions are skipped, or the
   session's sandbox is off.
 - Where a paired remote device runs the session's tools there is no reach on
   this machine, and Codex gets none of its own actions.
@@ -5517,8 +5515,7 @@ for approval even in a sandboxed turn. `disable`, `remove` and `revoke_secret`
 are `CallEffect::Act`, reviewed like any other change. The `settings` tool's
 `save_provider_wrappers` is `Admit` too, since a wrapper runs whether or not
 its plugin is enabled. `list` is
-`CallEffect::Observe`. Unattended turns and sessions that skip questions hold
-none of them. `source_path` resolves through `resolve_context_path`, or
+`CallEffect::Observe`. Sessions that skip questions hold none of them. `source_path` resolves through `resolve_context_path`, or
 through the root a remembered read answer opens
 (`question::remembered_location_root`); any other place is refused with
 `InvalidParameters`, naming no more of the filesystem than the request did,

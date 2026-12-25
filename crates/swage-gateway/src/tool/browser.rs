@@ -852,20 +852,13 @@ mod tests {
                         }
                         let permits = |at| {
                             policy
-                                .check_call(
-                                    &grants,
-                                    &tool,
-                                    &args,
-                                    TurnAttendance::Attended,
-                                    explicitly_reviewed,
-                                    |asked| {
-                                        answer.covers(
-                                            asked,
-                                            at,
-                                            swage_protocol::client::question::AskingWork::Unread,
-                                        )
-                                    },
-                                )
+                                .check_call(&grants, &tool, &args, explicitly_reviewed, |asked| {
+                                    answer.covers(
+                                        asked,
+                                        at,
+                                        swage_protocol::client::question::AskingWork::Unread,
+                                    )
+                                })
                                 .unwrap()
                                 == PermissionCheckResult::Allowed
                         };

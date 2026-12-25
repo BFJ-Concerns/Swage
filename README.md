@@ -256,10 +256,10 @@ Each session runs under a permission preset, switched from the conversation:
 **Workspace** (the default) works inside the sandbox and asks before
 reaching beyond the workspace, **Read-only** refuses every change, and
 **Unrestricted** asks nothing and runs without the sandbox. The default
-`require_approval` list is empty. Add tools to that list to review their
-calls in attended turns. Unattended turns pass tool and hook review
-automatically, and requests beyond their location grants go to the request
-judge.
+`require_approval` list is empty. Add tools to that list to be asked before
+each of their calls. Work nobody attends leaves its question with you, but
+for requests beyond its location grants where a request judge is configured,
+which decides those.
 [Agents and permissions](docs/agents-and-permissions.md#permission-presets)
 covers the presets, what the sandbox confines, and how approvals work.
 

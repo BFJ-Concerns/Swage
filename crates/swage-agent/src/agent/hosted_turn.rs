@@ -335,8 +335,11 @@ impl HostedTurn {
             Some(paused) => paused.subject.clone(),
             None => dispatcher.approval_subject(&tool, &arguments),
         };
-        let needs_yes = gate.as_ref().is_some_and(|paused| paused.needs_yes);
-        if progress.approval_scope.passes_pause(&subject, needs_yes) {
+        let passes = match &gate {
+            Some(_) => progress.approval_scope.allows(&subject),
+            None => progress.approval_scope.passes_hook_review(&subject),
+        };
+        if passes {
             return Ok(ActionReview::Allowed("already allowed".into()));
         }
         let ctx = self.tool_context();

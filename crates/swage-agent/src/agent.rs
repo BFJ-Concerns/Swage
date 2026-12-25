@@ -292,7 +292,7 @@ mod approval_tests {
             "a location allowed for reading is asked about again before a write"
         );
         assert!(
-            !scope.passes_review(&shell_question()),
+            !scope.passes_hook_review(&shell_question()),
             "allowing a location says nothing about a tool's call"
         );
     }
@@ -328,20 +328,23 @@ mod approval_tests {
     fn a_turn_starts_with_what_the_person_already_allowed() {
         let scope = TurnApprovalScope::starting_with(vec![shell_question()]);
 
-        assert!(scope.passes_review(&shell_question()));
+        assert!(scope.passes_hook_review(&shell_question()));
         assert!(!scope.allows(&location_question("/srv/data", LocationAccess::Read)));
     }
 
     #[test]
-    fn a_permission_bypass_passes_every_gate_and_an_unattended_turn_only_reviews() {
+    fn a_permission_bypass_passes_every_gate_and_an_unattended_turn_none() {
         let mut bypass = TurnApprovalScope::default();
         bypass.bypass_permissions();
         assert!(bypass.allows(&location_question("/srv/data", LocationAccess::Write)));
-        assert!(bypass.passes_review(&shell_question()));
+        assert!(bypass.passes_hook_review(&shell_question()));
 
         let mut unattended = TurnApprovalScope::default();
         unattended.mark_unattended();
-        assert!(unattended.passes_review(&shell_question()));
+        assert!(
+            !unattended.passes_hook_review(&shell_question()),
+            "what would be asked about is asked about with nobody there too"
+        );
         assert!(
             !unattended.allows(&location_question("/srv/data", LocationAccess::Read)),
             "an unattended turn's reach beyond its grants is never waved through"
@@ -1745,9 +1748,10 @@ mod compaction_caller_tests {
 /// rule (`QuestionSubject::covers`), so allowing one thing never passes a
 /// gate that asks about another.
 ///
-/// An unattended turn is different: its granted calls run unreviewed (C12),
-/// but a request beyond its grants has no person to ask, so it goes to the
-/// judge (crate::judge) and fails closed without a yes.
+/// A turn nobody attends passes no more gates than another. It leaves its
+/// questions with the person and goes on without the answer, and a judge
+/// that is switched on decides its requests beyond the grants alone
+/// (crate::judge).
 #[derive(Debug, Default)]
 pub(crate) struct TurnApprovalScope {
     bypasses_permissions: bool,
@@ -1876,22 +1880,12 @@ impl TurnApprovalScope {
         }
     }
 
-    /// A review gate on a call the session is already granted (an approval
-    /// requirement, a hook's request) is passed without a prompt where the
-    /// call is already allowed, when nobody is attending, or when the
-    /// preset permits observations without questions.
-    fn passes_review(&self, asked: &QuestionSubject) -> bool {
-        self.refuses_reach || self.unattended || self.allows(asked)
-    }
-
-    /// Whether the review a paused call met is passed: one that needs the
-    /// person's yes only where what it asks about is already allowed.
-    fn passes_pause(&self, asked: &QuestionSubject, needs_yes: bool) -> bool {
-        if needs_yes {
-            self.allows(asked)
-        } else {
-            self.passes_review(asked)
-        }
+    /// A hook's request that a call be reviewed is passed without a prompt
+    /// where the call is already allowed, or where the preset permits
+    /// observations without questions. The review the dispatcher itself
+    /// pauses a call for is passed only where the call is allowed.
+    fn passes_hook_review(&self, asked: &QuestionSubject) -> bool {
+        self.refuses_reach || self.allows(asked)
     }
 
     /// A request beyond the session's grants in an unattended turn has no
@@ -4529,7 +4523,6 @@ impl Agent {
                     name: gated_name,
                     arguments: gated_arguments,
                     subject,
-                    needs_yes,
                     timeout_secs,
                     timeout_policy,
                 } = *paused;
@@ -4550,7 +4543,7 @@ impl Agent {
                 };
                 // The question is about the subject the dispatcher gave
                 // the paused call, never one made here from its name.
-                if approval_scope.passes_pause(&subject, needs_yes) {
+                if approval_scope.allows(&subject) {
                     match self
                         .race_tool_dispatch(
                             dispatcher,
@@ -4960,10 +4953,7 @@ impl Agent {
     /// What a turn's gates pass before anything is asked in it. The
     /// session's preset, or permissions skipped at the gateway, may
     /// pre-approve every gate; a read-only session refuses reach instead.
-    /// An unattended caller is narrower: review gates on granted calls
-    /// (tool, hook) pass without a prompt, while a request beyond the grants
-    /// (a location) goes to the judge instead of being waved through — see
-    /// TurnApprovalScope. None changes dispatcher grant decisions.
+    /// None changes dispatcher grant decisions.
     fn starting_approval_scope(&self) -> TurnApprovalScope {
         TurnApprovalScope::for_preset(
             self.config.remembered_answers.clone(),
@@ -6327,6 +6317,10 @@ mod judge_seam_tests {
         let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut scope = TurnApprovalScope::default();
         scope.mark_unattended();
+        scope.remember(QuestionSubject::ToolCall {
+            tool: "outside_read".into(),
+            action: None,
+        });
         let raised = ToolCall {
             call_id: "call-1".into(),
             name: "model_choice".into(),

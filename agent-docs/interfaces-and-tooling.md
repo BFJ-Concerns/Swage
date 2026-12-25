@@ -314,9 +314,9 @@ validated and before the gate. `schedule/script.rs` decides what it came to
 (`ScriptResult`), and `turn/unattended_command.rs` runs it: one `shell` call
 through the dispatcher an unattended execution of the schedule's agent gets,
 so its workspace, permissions, hooks and sandbox are resolved where that
-agent's turns resolve them. Unlike an unattended turn, which passes tool review
-without asking, the call is reviewed as an attended one: where it would need a
-person's yes, the script does not run and `problem` says so. With no workspace, a
+agent's turns resolve them. The call is reviewed as that turn's calls are:
+where it would need a person's yes, the script does not run and `problem` says
+so. With no workspace, a
 `fresh` schedule's script works in the managed folder named by the schedule's
 id, and the session it opens in the one named by its own.
 
@@ -1205,9 +1205,9 @@ What Codex may do without a request is `Confinement`
   except under `untrusted`, where every command and patch is a request. A
   read-only profile therefore brings every patch to be reviewed as its own
   tool.
-- In an unattended turn commands and changes run in Codex's sandbox on their
-  grants. A request to leave it is declined and its question left with the
-  person, unless the preset is unrestricted, questions are skipped, or the
+- In an unattended turn a request that needs a yes, to leave Codex's sandbox
+  or for a tool on `require_approval`, is declined and its question left with
+  the person, unless the preset is unrestricted, questions are skipped, or the
   session's sandbox is off.
 - Where a paired remote device runs the session's tools there is no reach on
   this machine, and Codex gets none of its own actions.
@@ -3303,8 +3303,7 @@ for approval even in a sandboxed turn. `disable`, `remove` and `revoke_secret`
 are `CallEffect::Act`, reviewed like any other change. The `settings` tool's
 `save_provider_wrappers` is `Admit` too, since a wrapper runs whether or not
 its plugin is enabled. `list` is
-`CallEffect::Observe`. Unattended turns and sessions that skip questions hold
-none of them. `source_path` resolves through `resolve_context_path`, or
+`CallEffect::Observe`. Sessions that skip questions hold none of them. `source_path` resolves through `resolve_context_path`, or
 through the root a remembered read answer opens
 (`question::remembered_location_root`); any other place is refused with
 `InvalidParameters`, naming no more of the filesystem than the request did,

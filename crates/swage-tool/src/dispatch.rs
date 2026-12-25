@@ -262,14 +262,11 @@ fn review_call(
     params: &Value,
 ) -> Result<PermissionCheckResult, ToolError> {
     match policy {
-        Some(policy) => policy.session.check_call(
-            permissions,
-            tool,
-            params,
-            policy.attendance,
-            policy.sandboxed,
-            |_| false,
-        ),
+        Some(policy) => {
+            policy
+                .session
+                .check_call(permissions, tool, params, policy.sandboxed, |_| false)
+        }
         None => check_permission(permissions, tool.name()),
     }
 }
@@ -296,10 +293,7 @@ pub fn enforced_approvals(
         }),
         _ => None,
     };
-    let asks = policy.is_none_or(|policy| {
-        policy.session.reviews_calls()
-            && policy.attendance == crate::session_policy::TurnAttendance::Attended
-    });
+    let asks = policy.is_none_or(|policy| policy.session.reviews_calls());
     let mut approvals: Vec<RequireApprovalEntry> = tools
         .iter()
         .filter_map(|tool| {
@@ -786,7 +780,6 @@ impl ToolDispatcher {
                 return Err(ToolError::from(swage_core::PausedCall {
                     name: tool_name.to_owned(),
                     subject,
-                    needs_yes: crate::session_policy::needs_yes(tool.as_ref(), &params),
                     arguments: params,
                     timeout_secs,
                     timeout_policy,
@@ -854,7 +847,6 @@ impl ToolDispatcher {
         arguments: &Value,
         confined: bool,
     ) -> Result<(), ToolError> {
-        use crate::session_policy::{Reach, TurnAttendance};
         if let Some(strategy) = &self.execution_strategy {
             strategy.check_admission(tool_name)?;
         }
@@ -878,39 +870,10 @@ impl ToolDispatcher {
             return Err(ToolError::from(swage_core::PausedCall {
                 name: tool_name.to_owned(),
                 subject,
-                needs_yes: crate::session_policy::needs_yes(tool.as_ref(), arguments),
                 arguments: arguments.clone(),
                 timeout_secs,
                 timeout_policy,
             }));
-        }
-        if let Some(policy) = policy
-            && !confined
-            && policy.session.requests_sandbox()
-            && policy.attendance == TurnAttendance::Unattended
-        {
-            match policy
-                .session
-                .unanswered((), subject, TurnAttendance::Unattended)
-            {
-                Reach::Ask(subject) => {
-                    return Err(ToolError::from(swage_core::PausedCall {
-                        name: tool_name.to_owned(),
-                        subject,
-                        needs_yes: true,
-                        arguments: arguments.clone(),
-                        timeout_secs: None,
-                        timeout_policy: None,
-                    }));
-                }
-                Reach::Refuse(reason) => {
-                    return Err(ToolError::Refused {
-                        name: tool_name.to_owned(),
-                        reason: Some(reason),
-                    });
-                }
-                Reach::Granted(()) | Reach::AllowAndRecord((), _) => {}
-            }
         }
         Ok(())
     }
@@ -1248,7 +1211,7 @@ mod tests {
             (true, Workspace, Attended, false, true, Asks),
             (true, Workspace, Attended, false, false, Asks),
             (true, Workspace, Attended, true, false, Goes),
-            (true, Workspace, Unattended, false, true, Goes),
+            (true, Workspace, Unattended, false, true, Asks),
             (true, Workspace, Unattended, false, false, Asks),
             (true, Workspace, Unattended, true, false, Goes),
             (true, Unrestricted, Unattended, false, false, Goes),

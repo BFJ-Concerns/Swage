@@ -11,7 +11,7 @@ use swage_storage::store::{SessionStore, Storage, TopicStore};
 use swage_tool::{
     context::MockToolContext,
     permission::{PermissionCheckResult, PermissionConfig},
-    session_policy::{CallEffect, SessionPolicy, TurnAttendance},
+    session_policy::{CallEffect, SessionPolicy},
     tool::Tool,
 };
 use tokio::sync::mpsc;
@@ -208,14 +208,7 @@ pub(super) fn asked_about_and_refused_when_read_only(resource: &str, operation: 
             skip_questions: false,
             allow_unanswered_unattended: false,
         }
-        .check_call(
-            &grants,
-            tool.as_ref(),
-            &call,
-            TurnAttendance::Attended,
-            true,
-            |_| false,
-        )
+        .check_call(&grants, tool.as_ref(), &call, true, |_| false)
     };
     let call = json!({"operation": operation});
     assert!(matches!(

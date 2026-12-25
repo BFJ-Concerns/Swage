@@ -39,8 +39,8 @@ use swage_provider::LlmProvider;
 use swage_storage::{
     SqliteStorage,
     store::{
-        ApprovalStore, AuditStore, SessionStore, ThreadStore, ToolCallStore, TopicStore, TurnStore,
-        WorkspaceAttachmentStore,
+        ApprovalStore, AuditStore, ScheduleStore, SessionStore, ThreadStore, ToolCallStore,
+        TopicStore, TurnStore, WorkspaceAttachmentStore,
     },
 };
 
@@ -589,13 +589,13 @@ async fn unattended_rest_turn_runs_an_out_of_grant_location_the_judge_allowed() 
 // Tests — each proves a end-to-end journey through approval routing and storage
 // ---------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
-async fn unattended_rest_turn_executes_approval_gated_tool_without_an_approval_row() {
-    let _guard = SwageHomeGuard::isolate();
-    let provider = MockProvider::new(vec![
+/// One round in which the model writes the report, and one in which it says
+/// so, whatever it was told.
+fn report_rounds() -> Vec<Vec<StreamChunk>> {
+    vec![
         vec![
             StreamChunk::ToolUse {
-                call_id: "rest-write".into(),
+                call_id: "write-report".into(),
                 name: "write_file".into(),
                 arguments: json!({"path": "report.txt", "content": "unattended"}),
             },
@@ -605,61 +605,125 @@ async fn unattended_rest_turn_executes_approval_gated_tool_without_an_approval_r
         ],
         vec![
             StreamChunk::Delta {
-                content: "Unattended tool completed".into(),
+                content: "Done".into(),
             },
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::Stop),
             },
         ],
-    ]);
-    let config = config_with_approval("write_file", 300, "reject");
-    let (_router, address, storage) = start_test_server_with_config(provider, config).await;
-    let (status, conversation) =
-        live_http_json(address, reqwest::Method::POST, "/api/conversations", None).await;
-    assert_eq!(status, StatusCode::CREATED);
+    ]
+}
 
-    let (status, submitted) = live_http_json(
-        address,
-        reqwest::Method::POST,
-        "/api/turns",
-        Some(json!({
-            "conversation_id": conversation["id"],
-            "thread_id": null,
-            "message": "Write the report",
-            "output_schema": null
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let turn_id = submitted["turn_id"].as_str().expect("turn id");
-
-    let completed = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let (_, turn) = live_http_json(
-                address,
-                reqwest::Method::GET,
-                &format!("/api/turns/{turn_id}"),
-                None,
-            )
-            .await;
-            if turn["state"] == "completed" {
-                break turn;
+/// How the calls of the schedule's runs ended, in order, once there are
+/// `count` of them and no run is under way.
+async fn calls_of_runs(
+    storage: &SqliteStorage,
+    schedule_id: uuid::Uuid,
+    count: usize,
+) -> Vec<String> {
+    use swage_storage::ScheduleRunState;
+    let read = async || {
+        let mut ended = Vec::new();
+        for run in storage.list_schedule_runs(schedule_id).await.unwrap() {
+            if matches!(
+                run.state,
+                ScheduleRunState::Pending | ScheduleRunState::Running
+            ) {
+                return Vec::new();
             }
-            assert_ne!(turn["state"], "failed", "turn failed: {turn:?}");
-            tokio::task::yield_now().await;
+            for thread in storage
+                .list_by_session(run.session_id.unwrap())
+                .await
+                .unwrap()
+            {
+                for turn in storage.list_turns_by_thread(thread.id).await.unwrap() {
+                    let calls = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
+                    ended.extend(
+                        calls
+                            .into_iter()
+                            .filter_map(|call| Some((turn.created_at, call.status?))),
+                    );
+                }
+            }
+        }
+        ended.sort();
+        ended
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let ended = read().await;
+            if ended.len() >= count {
+                return ended.into_iter().map(|(_, status)| status).collect();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("unattended REST turn completes");
-    assert_eq!(completed["assistant_response"], "Unattended tool completed");
-    assert!(storage.list_approvals().await.unwrap().is_empty());
-    let calls = storage
-        .list_tool_calls_by_turn(turn_id.parse().expect("turn UUID"))
+    .expect("the runs end")
+}
+
+/// Journey: the person has a tool wait for their yes, and an agent makes
+/// itself a schedule that calls it → the run does not have the tool. Its
+/// question waits with the person, their yes for the schedule takes the work
+/// up again, and the next run asks nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_asks_for_the_tool_its_agent_must_ask_for() {
+    let _guard = SwageHomeGuard::isolate();
+    let provider = MockProvider::new([report_rounds(), report_rounds(), report_rounds()].concat());
+    let config = config_with_approval("write_file", 300, "reject");
+    let (_router, address, storage) = start_test_server_with_config(provider, config).await;
+    let (_, conversation) =
+        live_http_json(address, reqwest::Method::POST, "/api/conversations", None).await;
+    let (status, schedule) = live_http_json(
+        address,
+        reqwest::Method::POST,
+        "/api/schedules",
+        Some(json!({
+            "message": "Write the report",
+            "spec": {"kind": "interval", "every": "every 7 days"},
+            "session": {"policy": "fresh", "agent_id": conversation["agent_id"]},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{schedule}");
+    let id: uuid::Uuid = schedule["id"].as_str().unwrap().parse().unwrap();
+    let run = async || {
+        let uri = format!("/api/schedules/{id}/trigger");
+        let (status, run) = live_http_json(address, reqwest::Method::POST, &uri, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+    };
+
+    run().await;
+    assert_eq!(calls_of_runs(&storage, id, 1).await, ["waiting"]);
+    let [question] = storage
+        .list_all_pending()
         .await
+        .unwrap()
+        .try_into()
         .unwrap();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].call_id, "rest-write");
-    assert_eq!(calls[0].status.as_deref(), Some("success"));
+    assert_eq!(question.place.as_ref().unwrap().schedule_id, Some(id));
+
+    let (status, answered) = live_http_json(
+        address,
+        reqwest::Method::POST,
+        &format!("/api/approvals/{}", question.id),
+        Some(json!({"decision": "approved", "scope": "schedule"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    assert_eq!(
+        calls_of_runs(&storage, id, 2).await,
+        ["waiting", "success"],
+        "the yes takes the work up again"
+    );
+
+    run().await;
+    assert_eq!(
+        calls_of_runs(&storage, id, 3).await,
+        ["waiting", "success", "success"],
+        "the next run has what the schedule was allowed"
+    );
+    assert_eq!(storage.list_approvals().await.unwrap().len(), 1);
 }
 
 /// Journey: Configure approval → trigger tool → approve → tool executes → turn completes.

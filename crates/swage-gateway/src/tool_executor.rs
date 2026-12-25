@@ -827,12 +827,8 @@ impl GatewayExecutionStrategy {
             }
             .before_execution());
         }
-        // A review of this call that somebody was there to answer asked just
-        // this. Where nobody is, a review passes with nobody asked.
-        let answered = review.is_some()
-            && self.call_policy.is_some_and(|policy| {
-                policy.attendance == swage_tool::session_policy::TurnAttendance::Attended
-            });
+        // A review of this call asked just this.
+        let answered = review.is_some();
         if let (Some(secret), Some(access), false) = (&secret, &self.access, answered) {
             let call = crate::turn::NamingCall {
                 tool,

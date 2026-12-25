@@ -709,12 +709,14 @@ so.
 
 A fresh configuration allows all tools (`allow: ["*"]`). It denies none and
 requires approval for none: inside the workspace, the sandbox and the preset
-decide what runs. A `require_approval` list adds a review to a granted tool —
-an attended session pauses each call until you approve or reject it. A Python
+decide what runs. A `require_approval` list adds a review to a granted tool:
+no call of it runs before you have said yes. An attended session pauses there,
+and work nobody attends, such as a schedule's run, [leaves the question with
+you](#a-question-that-waits) and goes on without the call. A Python
 program's own calls through the `swage` module meet the same review: a call
 that needs one asks its own question, apart from the answer given for the
-`python_execute` call. A turn nobody attends, or one that skips questions,
-passes this review unasked. A [schedule's
+`python_execute` call. A turn that skips questions passes this review
+unasked. A [schedule's
 script](interfaces-and-tooling.md#scripts-in-schedules) that would meet a review
 does not run at all. This default is defined in `ToolPermissionConfig::default()`;
 a `require_approval` list in a global, topic or agent config file replaces it
@@ -790,11 +792,11 @@ checks permissions in this order:
 2. **Allow gate.** The tool must appear in `allow`, either by direct name,
    the `"*"` wildcard, or through a named bundle that expands to include it.
    If no match is found, the call is rejected.
-3. **Approval check.** In an attended session, if the tool matches a
-   `require_approval` entry, the call pauses for human approval before
-   proceeding. Unattended turns pass tool and hook review automatically,
-   but not what [waits for your yes](#what-waits-for-your-yes): that
-   question is left with you.
+3. **Approval check.** If the tool matches a `require_approval` entry, or a
+   hook asks for a review, or the call needs something that [waits for your
+   yes](#what-waits-for-your-yes), it does not run before you allow it. An
+   attended session pauses for your answer. Work nobody attends leaves the
+   question with you, and a no holds there as it does anywhere.
    A request beyond the turn's location grants is decided before it runs:
    an attended session asks the person unless a configured judge is
    confident, and an unattended one leaves the question with the person, or
@@ -853,9 +855,9 @@ Dispatch-bound intersection also handles approval requirements:
   set that the worker's policy does not already require approval for. What
   carries is that the tool needs approval: a timeout or timeout policy the
   dispatcher's entry sets stays behind, and the worker's approval defaults
-  apply. No other approval requirement is added. An
-  attended worker pauses for a decision. An unattended worker passes tool
-  review automatically.
+  apply. No other approval requirement is added. A
+  worker nobody attends leaves its question with you, in the conversation
+  that started it.
 
 ### Audit record
 

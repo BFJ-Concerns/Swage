@@ -3114,8 +3114,8 @@ mod tests {
                 Attended,
                 COMMANDS_ASKED_ABOUT,
             ),
-            // Nobody to ask: what would be asked about runs confined.
-            (&["*"], &every, Workspace, Unattended, COMMANDS),
+            // Asked about with nobody there too: the question is left.
+            (&["*"], &every, Workspace, Unattended, COMMANDS_ASKED_ABOUT),
             (&["*"], &every, Unrestricted, Attended, COMMANDS),
             (&["*"], &every, ReadOnly, Attended, PATCHES_AT_MOST),
             (&["*"], &[], ReadOnly, Unattended, PATCHES_AT_MOST),
@@ -3562,7 +3562,7 @@ mod tests {
         let ran = Scripted {
             dispatcher: dispatcher_for(
                 own_action_tools(),
-                asked_about(),
+                permissions(&["*"], &[]),
                 PermissionPreset::Workspace,
                 TurnAttendance::Unattended,
             ),
