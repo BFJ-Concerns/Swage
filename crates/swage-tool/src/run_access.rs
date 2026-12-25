@@ -131,6 +131,35 @@ impl RunAccess {
         }
     }
 
+    /// Whether being given `folder` to write in opens only part of it: the
+    /// home folder, whose other folders are each asked for by name.
+    pub fn opens_only_part_of(&self, folder: &Path) -> bool {
+        self.home.as_deref() == Some(folder)
+            || (self.handed_on.as_ref()).is_some_and(|by| by.opens_only_part_of(folder))
+    }
+
+    /// How the run stands towards `folder` and everything in it. The home
+    /// folder stands as it does where nobody gave it: being given it opens
+    /// part of it.
+    fn standing_throughout(&self, folder: &Resource) -> Standing {
+        match &folder.item {
+            ResourceItem::Folder {
+                path,
+                access: LocationAccess::Write,
+            } if self.opens_only_part_of(Path::new(path)) => self.less(folder).standing(folder),
+            _ => self.standing(folder),
+        }
+    }
+
+    /// This account had nobody given `resource`, by that name.
+    fn less(&self, resource: &Resource) -> Self {
+        let mut account = self.clone();
+        account.held.retain(|held| held != resource);
+        account.own.retain(|own| own != resource);
+        account.handed_on = (self.handed_on.as_ref()).map(|by| Box::new(by.less(resource)));
+        account
+    }
+
     /// Whether `asked` was given to the run or taken by it, rather than had
     /// only because of how freely it runs.
     pub fn was_given(&self, asked: &Resource) -> bool {
@@ -397,19 +426,24 @@ impl RunAccess {
                 let text = workspace.path.to_str();
                 let open =
                     |access| text.is_some_and(|path| allowed(&Resource::folder(path, access)));
-                if workspace.is_trusted
-                    && workspace.can_write
-                    && !open(LocationAccess::Write)
-                    && open(LocationAccess::Read)
-                {
-                    held.extend(text.map(|path| Resource::folder(path, LocationAccess::Read)));
+                // Attached to write in, it opens everything in it.
+                let whole = text.is_some_and(|path| {
+                    let writes = Resource::folder(path, LocationAccess::Write);
+                    available(against.standing_throughout(&writes))
+                });
+                if workspace.is_trusted && workspace.can_write && !whole {
+                    let part = [LocationAccess::Write, LocationAccess::Read]
+                        .into_iter()
+                        .find(|access| open(*access));
+                    held.extend(
+                        part.and_then(|access| text.map(|path| Resource::folder(path, access))),
+                    );
                 }
                 // One attached for reading still rules writing out where it
                 // opens nothing.
                 workspaces.push(WorkspacePathAccess {
                     is_trusted: workspace.is_trusted
-                        && (open(LocationAccess::Write)
-                            || (!workspace.can_write && open(LocationAccess::Read))),
+                        && (whole || (!workspace.can_write && open(LocationAccess::Read))),
                     ..workspace.clone()
                 });
             }
@@ -992,6 +1026,53 @@ mod tests {
             grandchild.standing(&named("folder:/work/reference")),
             CannotHave
         );
+    }
+
+    /// The home folder given to one run opens what programs keep there, and
+    /// attached to another all of it. Work both had a hand in has the smaller
+    /// of the two, whichever comes first and however often it is handed on.
+    #[test]
+    fn a_home_folder_given_and_one_attached_make_the_smaller_of_the_two() {
+        let given = RunAccess {
+            held: all(&["folder:/home/me"]),
+            ..run(PermissionPreset::Workspace)
+        };
+        let works_there = RunAccess {
+            workspaces: vec![attached("/home/me", true)],
+            ..run(PermissionPreset::Workspace)
+        };
+        let doing = |by: &RunAccess, to: &RunAccess| RunAccess {
+            handed_on: Some(Box::new(by.clone())),
+            ..to.clone()
+        };
+        let handed_twice = |by: &RunAccess, to: &RunAccess| {
+            let once = doing(&by.hand_on(), to).hand_on();
+            doing(&once, to).hand_on()
+        };
+        let free = run(PermissionPreset::Unrestricted);
+        for account in [
+            given.hand_on().within(&works_there.hand_on()),
+            works_there.hand_on().within(&given.hand_on()),
+            handed_twice(&given, &works_there),
+            handed_twice(&works_there, &given),
+        ] {
+            for (name, standing) in [
+                ("folder:/home/me", Has),
+                ("folder:/home/me/.config/tool", Has),
+                ("folder.read:/home/me/Documents", Has),
+                ("folder:/home/me/Documents", MustAsk),
+            ] {
+                assert_eq!(
+                    doing(&account, &free).standing(&named(name)),
+                    standing,
+                    "{name}"
+                );
+            }
+        }
+        let both = works_there.hand_on().within(&works_there.hand_on());
+        assert_eq!(both.standing(&named("folder:/home/me/Documents")), Has);
+        let freely = works_there.hand_on().within(&free.hand_on());
+        assert_eq!(freely.standing(&named("folder:/home/me/Documents")), Has);
     }
 
     #[test]
