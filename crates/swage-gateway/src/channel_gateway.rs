@@ -1871,7 +1871,7 @@ mod tests {
         ] {
             record_delivery(
                 &state,
-                session_id,
+                Some(session_id),
                 DeliveryAttribution::default(),
                 target.clone(),
                 format!("{status} payload"),

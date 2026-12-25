@@ -3286,6 +3286,17 @@
             "null"
           ]
         },
+        "last_script_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScriptRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The latest run of this schedule's script: when it ran, whether it\nfailed, and the opening of what it wrote. The run itself keeps the\nwhole."
+        },
         "message": {
           "type": "string"
         },
@@ -3298,6 +3309,16 @@
         },
         "routing": {
           "$ref": "#/$defs/DeliveryRoutingRequest"
+        },
+        "script": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScheduleScript"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "session": {
           "$ref": "#/$defs/SessionPolicy"

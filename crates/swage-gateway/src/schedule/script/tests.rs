@@ -241,7 +241,10 @@ async fn a_script_with_nothing_to_do_wakes_no_agent_and_is_on_the_record() {
     let listed = crate::schedule::get_schedule_wire(&fixture.state, schedule)
         .await
         .unwrap();
-    assert_eq!(listed.last_script_run, Some(script));
+    let last = listed.last_script_run.expect("its latest script");
+    assert_eq!(last.result, script.result);
+    assert_eq!(last.output.trim_end(), script.output.trim_end());
+    assert_eq!(last.ended_at, script.ended_at);
     let events = fixture.storage.list_audit_events().await.unwrap();
     let ended = events
         .iter()
@@ -384,7 +387,7 @@ async fn a_stored_secret_a_script_writes_is_kept_out_of_the_record_and_what_is_s
     fixture
         .storage
         .registered_secret_values()
-        .include("swordfish-4711");
+        .replace(vec!["swordfish-4711".into()]);
     let schedule = fixture
         .schedule(
             "printf 'key swordfish'; echo '-4711'",
