@@ -8,6 +8,11 @@
 //! The conversation's next turn on Codex starts a new thread, handed
 //! everything said, as one on 0.2.0 would have after a restart. The same
 //! holds for a thread carried from an earlier release.
+//!
+//! 0.2.0 shipped the `project-docs` skill switched on. The next form ships
+//! it off, with the other skills that serve people who keep a repository.
+//! An install that has it on keeps it, by a row a person can switch off
+//! again; one where a person has switched it keeps their choice.
 
 use super::{LeftBehind, Step};
 
@@ -22,8 +27,16 @@ pub(super) const STEP: Step = Step {
             because: "it describes the thread `codex_thread_id` named",
         },
     ],
+    afterwards: KEEP_PROJECT_DOCS_ON,
     ..Step::BY_NAME
 };
+
+/// The shipped skill 0.2.0 had on that the next form ships off, kept on.
+const KEEP_PROJECT_DOCS_ON: &str = "
+    INSERT INTO skill_switches (skill_name, switched_on, changed_at)
+    SELECT 'project-docs', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE NOT EXISTS (SELECT 1 FROM skill_switches WHERE skill_name = 'project-docs');
+";
 
 #[cfg(test)]
 mod tests {
@@ -63,5 +76,32 @@ mod tests {
                 .unwrap();
             assert_eq!(kept, [("held".to_owned(), None)], "{version}");
         }
+    }
+
+    /// Whether the carried store has a row for the skill, and what it says.
+    fn project_docs(store: &Connection) -> Option<bool> {
+        store
+            .query_row(
+                "SELECT switched_on FROM skill_switches WHERE skill_name = 'project-docs'",
+                [],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
+    #[test]
+    fn a_carried_install_keeps_project_docs_as_it_had_it() {
+        for version in ["0.0.8", "0.1.0", "0.2.0"] {
+            let (_directory, store) = carried(version, "");
+            assert_eq!(project_docs(&store), Some(true), "{version} had it on");
+        }
+        let switched_off = "INSERT INTO skill_switches (skill_name, switched_on, changed_at)
+             VALUES ('project-docs', 0, 'then');";
+        let (_directory, store) = carried("0.2.0", switched_off);
+        assert_eq!(
+            project_docs(&store),
+            Some(false),
+            "a person's choice stands"
+        );
     }
 }
