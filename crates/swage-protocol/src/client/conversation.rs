@@ -295,6 +295,11 @@ pub struct ConversationDetail {
     /// The thread the conversation started on. `messages` are its messages;
     /// a branch's messages are read from `GET /api/threads/{id}`.
     pub root_thread_id: Uuid,
+    /// The thread with the most recent activity, among the root and the
+    /// branches not abandoned: where a view that was told no thread opens
+    /// the conversation. It is the root where nothing newer was said, made
+    /// or run on a branch.
+    pub most_recent_thread_id: Uuid,
     pub messages: Vec<MessageView>,
     /// Messages accepted while a turn was running, waiting in arrival order
     /// to be the next turn's input. Empty when nothing waits.

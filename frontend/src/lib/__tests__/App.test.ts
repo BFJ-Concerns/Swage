@@ -1024,7 +1024,7 @@ describe("ambient channel control path", () => {
           .toContain("History of conv-1"));
         expect(abandonThread).toHaveBeenCalledWith("branch-1");
         expect(window.location.pathname + window.location.search + window.location.hash)
-          .toBe("/conversations/conv-1");
+          .toBe("/conversations/conv-1?branch=main");
         expect(document.querySelector(".source-target")).toBeNull();
         return;
       }
@@ -1042,7 +1042,7 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(document.getElementById("message-12")?.textContent)
         .toContain("History of conv-1"));
       expect(window.location.pathname + window.location.search + window.location.hash)
-        .toBe("/conversations/conv-1");
+        .toBe("/conversations/conv-1?branch=main");
 
       selectThread("branch-1");
       await vi.waitFor(() => expect(document.getElementById("branch-branch-1-message-12")?.textContent)
@@ -1054,12 +1054,14 @@ describe("ambient channel control path", () => {
 
       const currentSession = document.querySelector<HTMLButtonElement>(`${sessionIndex} button[aria-current="true"]`);
       expect(currentSession).not.toBeNull();
+      // Choosing the session already open names no thread: the branch in
+      // view stays, and the address goes on saying which it is.
       currentSession!.click();
-      await vi.waitFor(() => expect(document.getElementById("message-12")?.textContent)
-        .toContain("History of conv-1"));
-      expect(window.location.search).toBe("");
-      expect(threads.value).toBe("");
-      expect(document.getElementById("branch-branch-1-message-12")).toBeNull();
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(window.location.search).toBe("?branch=branch-1");
+      expect(threads.value).toBe("branch-1");
+      expect(document.getElementById("branch-branch-1-message-12")?.textContent).toContain("Cited statement");
+      expect(document.getElementById("message-12")).toBeNull();
     },
   );
 

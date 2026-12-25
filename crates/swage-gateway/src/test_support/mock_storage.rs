@@ -2831,6 +2831,39 @@ impl ThreadStore for MockStorage {
         Ok(threads)
     }
 
+    async fn latest_activity_by_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<(Uuid, chrono::DateTime<chrono::Utc>)>, StorageError> {
+        let db = self.db.lock().await;
+        let mut threads: Vec<&Thread> = db
+            .threads
+            .values()
+            .filter(|thread| thread.session_id == session_id)
+            .collect();
+        threads.sort_by_key(|thread| thread.created_at);
+        Ok(threads
+            .into_iter()
+            .map(|thread| {
+                let said = db
+                    .messages
+                    .iter()
+                    .filter(|message| message.thread_id == thread.id)
+                    .map(|message| message.created_at);
+                let turned = db
+                    .turns
+                    .values()
+                    .filter(|turn| turn.thread_id == thread.id)
+                    .flat_map(|turn| [Some(turn.created_at), turn.completed_at])
+                    .flatten();
+                let latest = said
+                    .chain(turned)
+                    .fold(thread.created_at, chrono::DateTime::max);
+                (thread.id, latest)
+            })
+            .collect())
+    }
+
     async fn list_threads_by_agent_id(&self, agent_id: &str) -> Result<Vec<Thread>, StorageError> {
         let mut threads: Vec<Thread> = self
             .db

@@ -888,6 +888,11 @@ impl ConversationService {
             effort,
             created_at: session.created_at,
             last_activity: session.updated_at,
+            most_recent_thread_id: crate::thread_selection::most_recent_thread(
+                self.storage.as_ref(),
+                &root_thread,
+            )
+            .await?,
             root_thread_id: root_thread.id,
             messages: message_views,
         })
@@ -2674,5 +2679,144 @@ mod branch_tests {
         assert!(
             matches!(refused, Err(GatewayError::ValidationError(message)) if message.contains("abandoned"))
         );
+    }
+
+    async fn branch_at(service: &ConversationService, session_id: Uuid, message: Uuid) -> Uuid {
+        let root = service.get_conversation(session_id).await.expect("detail");
+        service
+            .create_branch(
+                session_id,
+                CreateConversationBranchRequest {
+                    thread_id: root.root_thread_id,
+                    from_message_id: message,
+                    before: None,
+                },
+            )
+            .await
+            .expect("branch")
+            .child_thread_id
+    }
+
+    async fn most_recent(service: &ConversationService, session_id: Uuid) -> Uuid {
+        service
+            .get_conversation(session_id)
+            .await
+            .expect("detail")
+            .most_recent_thread_id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversation_names_the_thread_something_last_happened_on() {
+        let (service, storage, session_id) = service_with_conversation().await;
+        let root = service
+            .get_conversation(session_id)
+            .await
+            .expect("detail")
+            .root_thread_id;
+        assert_eq!(most_recent(&service, session_id).await, root);
+
+        let first = say(&storage, root, Role::User, "one way", 0).await;
+        say(&storage, root, Role::Assistant, "done that way", 1).await;
+        assert_eq!(most_recent(&service, session_id).await, root);
+
+        // A branch carries copies of older messages, and is the newest
+        // thing in the conversation from the moment it is made.
+        let branch = branch_at(&service, session_id, first).await;
+        assert_eq!(most_recent(&service, session_id).await, branch);
+
+        say(&storage, root, Role::User, "back on the first line", 2).await;
+        assert_eq!(most_recent(&service, session_id).await, root);
+
+        say(&storage, branch, Role::User, "another way", 1).await;
+        assert_eq!(most_recent(&service, session_id).await, branch);
+
+        // The detail's messages stay the root's, whichever thread it names.
+        let detail = service.get_conversation(session_id).await.expect("detail");
+        assert!(
+            detail
+                .messages
+                .iter()
+                .all(|message| message.thread_id == root)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_started_or_ended_on_a_thread_is_activity_there() {
+        use swage_storage::model::NewTurn;
+        use swage_storage::store::TurnStore;
+
+        let (service, storage, session_id) = service_with_conversation().await;
+        let root = service
+            .get_conversation(session_id)
+            .await
+            .expect("detail")
+            .root_thread_id;
+        let first = say(&storage, root, Role::User, "ask", 0).await;
+        let older = branch_at(&service, session_id, first).await;
+        let newer = branch_at(&service, session_id, first).await;
+        assert_eq!(most_recent(&service, session_id).await, newer);
+
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: older,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: Some("ask again".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(most_recent(&service, session_id).await, older);
+
+        say(&storage, newer, Role::User, "meanwhile", 1).await;
+        assert_eq!(most_recent(&service, session_id).await, newer);
+
+        storage
+            .update_turn_state(turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+        assert_eq!(most_recent(&service, session_id).await, older);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_set_aside_is_never_the_thread_a_conversation_opens_on() {
+        let (service, storage, session_id) = service_with_conversation().await;
+        let root = service
+            .get_conversation(session_id)
+            .await
+            .expect("detail")
+            .root_thread_id;
+        let first = say(&storage, root, Role::User, "ask", 0).await;
+        let kept = branch_at(&service, session_id, first).await;
+        let set_aside = branch_at(&service, session_id, first).await;
+        say(&storage, set_aside, Role::User, "a dead end", 1).await;
+        assert_eq!(most_recent(&service, session_id).await, set_aside);
+
+        service.abandon_thread(set_aside).await.expect("abandon");
+        // The newest of what is left, which here is the other branch.
+        assert_eq!(most_recent(&service, session_id).await, kept);
+
+        service.abandon_thread(kept).await.expect("abandon");
+        assert_eq!(most_recent(&service, session_id).await, root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_that_names_no_thread_goes_to_the_root_whatever_is_newest() {
+        let (service, storage, session_id) = service_with_conversation().await;
+        let root = service
+            .get_conversation(session_id)
+            .await
+            .expect("detail")
+            .root_thread_id;
+        let first = say(&storage, root, Role::User, "ask", 0).await;
+        let branch = branch_at(&service, session_id, first).await;
+        say(&storage, branch, Role::User, "tried here", 1).await;
+        assert_eq!(most_recent(&service, session_id).await, branch);
+
+        let target =
+            crate::thread_selection::resolve_thread_for_session(storage.as_ref(), session_id, None)
+                .await
+                .expect("thread");
+        assert_eq!(target.id, root);
     }
 }

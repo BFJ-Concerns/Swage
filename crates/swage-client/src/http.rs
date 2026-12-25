@@ -1489,6 +1489,7 @@ mod tests {
             "created_at": "2025-01-01T00:00:00Z",
             "last_activity": "2025-01-01T01:00:00Z",
             "root_thread_id": root_thread_id,
+            "most_recent_thread_id": root_thread_id,
             "messages": [
                 {
                     "id": Uuid::new_v4(),
