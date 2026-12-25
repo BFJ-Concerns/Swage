@@ -1794,6 +1794,12 @@ wrote, the **Activity** page names the schedule, and a message goes where
 the schedule delivers. While the script goes on failing no further message
 is sent until it has worked again.
 
+A script that holds the value of a [secret stored in
+Swage](#secret-manager-and-backends) is refused when you save it, because
+Swage would blank the value out and leave a script that can only fail. Have
+the script read the value as it runs, for instance from a file its agent can
+read.
+
 The script runs with `sh` as a command of the schedule's own agent: in the
 same workspace, under the same permissions and in the same sandbox. Nobody is
 there to answer a question, so an agent that has to ask before it runs a

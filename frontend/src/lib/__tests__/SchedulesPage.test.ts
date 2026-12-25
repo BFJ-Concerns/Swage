@@ -747,6 +747,24 @@ describe("SchedulesPage", () => {
     });
   });
 
+  it("says why a schedule was not saved and keeps what was written", async () => {
+    vi.mocked(workflowApi.createSchedule).mockRejectedValue(new Error("validation error: The script holds a stored secret."));
+    render();
+    await flushUi();
+
+    buttonContaining("New schedule").click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "Work the inbox.");
+    switchNamed("Run a script first").click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Script"), "login swordfish");
+    buttonContaining("Make the schedule").click();
+    await flushUi();
+
+    expect(document.querySelector("form [role='alert']")?.textContent).toBe("The script holds a stored secret.");
+    expect(fieldLabelled("Script").value).toBe("login swordfish");
+  });
+
   it("changes a schedule's script, and drops the check when the script becomes the whole job", async () => {
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({
       schedules: [{ ...SCHEDULE, script: { command: "./check.sh", then: "wake_agent", timeout_secs: 20 } }],

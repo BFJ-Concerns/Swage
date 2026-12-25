@@ -403,6 +403,60 @@ async fn a_stored_secret_a_script_writes_is_kept_out_of_the_record_and_what_is_s
     assert!(!fixture.sent().await[0].content.contains("swordfish-4711"));
 }
 
+/// A stored secret is masked in what is saved, so a script with one in it
+/// would be kept as another script: it is refused as it is given, and the
+/// script a schedule has stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_that_holds_a_stored_secret_is_refused_as_it_is_saved() {
+    let fixture = fixture(0, |_| {}).await;
+    let secrets = fixture.storage.registered_secret_values();
+    let schedule = fixture
+        .schedule("echo tuna-0815", ScriptFollowUp::DeliverOutput)
+        .await;
+    secrets.replace(vec!["swordfish-4711".into()]);
+
+    let holding = request("login swordfish-4711", ScriptFollowUp::WakeAgent);
+    let script = holding.script.clone().unwrap();
+    let created =
+        crate::schedule::create_schedule(&fixture.state, holding, ScheduleCreator::User).await;
+    let changed = crate::schedule::update_schedule(
+        &fixture.state,
+        schedule,
+        wire::UpdateScheduleRequest {
+            script: Some(wire::ScheduleScriptUpdate::Set(script)),
+            ..Default::default()
+        },
+    )
+    .await;
+    for refused in [created.unwrap_err(), changed.unwrap_err()] {
+        let said = refused.to_string();
+        assert!(said.contains("a secret stored in Swage"), "{said}");
+        assert!(!said.contains("swordfish"), "{said}");
+    }
+    let kept = fixture.storage.list_schedules().await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        kept[0].script.as_ref().unwrap().command,
+        "echo tuna-0815",
+        "the script it had"
+    );
+
+    // One stored after the script was saved is masked in the run's record,
+    // and the run is still known as one of the schedule's present script.
+    secrets.replace(vec!["swordfish-4711".into(), "tuna-0815".into()]);
+    let run = fixture.run(schedule).await;
+    assert_eq!(run.state, ScheduleRunState::Completed, "{run:?}");
+    let record = serde_json::to_string(&run).unwrap();
+    assert!(!record.contains("tuna-0815"), "{record}");
+    let listed = crate::schedule::get_schedule_wire(&fixture.state, schedule)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.last_script_run.unwrap().script,
+        listed.script.unwrap()
+    );
+}
+
 /// What a whole job writes is what people are sent, so a line of it that
 /// begins as the shell labels a command's errors is a line like any other.
 #[tokio::test(flavor = "multi_thread")]

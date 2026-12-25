@@ -82,7 +82,9 @@
   let notice = $state<string | null>(null);
 
   function reasonFrom(err: unknown, fallback: string): string {
-    return err instanceof Error ? err.message : fallback;
+    // The gateway puts the kind of refusal before its reason, which is what
+    // the person needs.
+    return err instanceof Error ? err.message.replace(/^validation error: /, "") : fallback;
   }
 
   let listGeneration = 0;

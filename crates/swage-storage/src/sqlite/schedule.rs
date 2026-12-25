@@ -653,8 +653,10 @@ impl ScheduleStore for SqliteStorage {
     async fn update_schedule_run(
         &self,
         id: Uuid,
-        update: ScheduleRunUpdate,
+        mut update: ScheduleRunUpdate,
     ) -> Result<(), StorageError> {
+        // A secret may have been stored since the schedule was saved.
+        self.mask_script(update.script.as_mut().map(|run| &mut run.script));
         let script_json = json_column(update.script.as_ref())?;
         self.with_conn(move |conn| {
             let now = Utc::now().to_rfc3339();

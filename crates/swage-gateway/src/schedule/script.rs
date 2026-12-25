@@ -94,6 +94,29 @@ pub(super) fn validate_script(script: &ScheduleScript) -> Result<(), GatewayErro
     Ok(())
 }
 
+/// Refuse a script that holds the value of a stored secret. Swage masks such
+/// a value in everything it saves, so the script kept would be another one,
+/// which could only fail.
+pub(super) fn refuse_stored_secret(
+    state: &AppState,
+    script: &ScheduleScript,
+) -> Result<(), GatewayError> {
+    if !state
+        .storage
+        .registered_secret_values()
+        .holds_any(&script.command)
+    {
+        return Ok(());
+    }
+    Err(GatewayError::ValidationError(
+        "The script holds the value of a secret stored in Swage, so it was not saved. Swage \
+         blanks out stored secrets in everything it saves, and without the value the script \
+         could only fail. Take the value out, and have the script read it as it runs, from a \
+         file its agent can read for instance."
+            .into(),
+    ))
+}
+
 /// Run the schedule's script for `run_id`, record it, and say what it came
 /// to. An error here is a record that could not be written: a script that
 /// went wrong is an outcome.

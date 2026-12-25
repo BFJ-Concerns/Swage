@@ -278,6 +278,9 @@ pub(crate) async fn create_schedule_change(
     source: &str,
     session_id: Option<Uuid>,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
+    if let Some(script) = &request.script {
+        script::refuse_stored_secret(state, script)?;
+    }
     let intended = resolve_create_schedule(state, request, creator).await?;
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
@@ -398,6 +401,9 @@ pub(crate) async fn update_schedule_change(
     session_id: Option<Uuid>,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
     validate_schedule_agent_update(request.agent_id.is_some())?;
+    if let Some(wire::ScheduleScriptUpdate::Set(script)) = &request.script {
+        script::refuse_stored_secret(state, script)?;
+    }
     let (intended, update) = resolve_update_schedule(state, schedule_id, request).await?;
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
@@ -2820,11 +2826,12 @@ async fn map_schedule(
 ) -> Result<wire::Schedule, GatewayError> {
     let session = project_session_policy(state, schedule.session_policy).await?;
     let last_script_run = match &schedule.script {
-        Some(_) => state
+        Some(current) => state
             .storage
             .latest_script_run(schedule.id)
             .await?
             .map(|run| ScriptRun {
+                script: as_the_schedule_holds_it(state, run.script, current),
                 output: excerpt(&run.output, SCRIPT_EXCERPT_CHARS),
                 errors: excerpt(&run.errors, SCRIPT_EXCERPT_CHARS),
                 ..run
@@ -2854,6 +2861,22 @@ async fn map_schedule(
         created_at: schedule.created_at,
         updated_at: schedule.updated_at,
     })
+}
+
+/// A run's record masks a secret stored after its script was saved, which the
+/// schedule still holds as written. Where that is all that sets the two
+/// apart, the run ran the schedule's present script and is shown so.
+fn as_the_schedule_holds_it(
+    state: &AppState,
+    ran: ScheduleScript,
+    current: &ScheduleScript,
+) -> ScheduleScript {
+    let mut masked = current.clone();
+    state
+        .storage
+        .registered_secret_values()
+        .mask(&mut masked.command);
+    if masked == ran { current.clone() } else { ran }
 }
 
 /// Project a stored schedule policy into the public topic namespace.

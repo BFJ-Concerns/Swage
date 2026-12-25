@@ -324,6 +324,10 @@ status 0 is `wake_agent`, or `done` for `deliver_output`. Everything else is
 schedule being deleted or its session's permissions narrowing. Both of those
 fail the run.
 
+The value of a stored secret in `command` is refused on create and update
+(`refuse_stored_secret`), since the store would mask it. A run's record masks
+one that was stored after the script was saved.
+
 A script's two streams come back from `shell` as one text (`split_streams` in
 `tool/program_output.rs`). `stdout_lines_starting_stderr` in the result, present only
 where it is not nought, says how many lines of ordinary output begin with the
