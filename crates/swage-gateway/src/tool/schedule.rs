@@ -379,7 +379,9 @@ impl Tool for ScheduleTool {
                     "description": "Optional. Shell text, read by `sh`, that each run starts with, \
                                     before any gate or model. It runs as a shell command of the \
                                     run's own agent, in that agent's working folder and under its \
-                                    permissions, with nobody there to approve anything: whatever \
+                                    permissions. A folder, a website or a local service that the \
+                                    script uses and that agent was not given has to be named in \
+                                    `script_needs`. Nobody is there to approve anything, so whatever \
                                     that agent would have to ask for fails the run.\n\n\
                                     Exit status 0 says the check worked, whether or not it found \
                                     anything, and `script_then` says what follows. Any other \
@@ -427,6 +429,31 @@ impl Tool for ScheduleTool {
                     "description": "How long the script may run, in whole seconds, before it is \
                                     stopped and the run fails. If never set, it is the agent's \
                                     usual limit for a shell command."
+                },
+                "script_needs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "What the script uses that the run's agent was not given, each \
+                                    thing by its name, as in a call's `needs`. The runs are held to \
+                                    your limits as well as that agent's, so name too what that agent \
+                                    has and you were not given.\n\
+                                    - `folder:<path>`: write in a folder and everything inside it. \
+                                    `folder.read:<path>`: only read there. The path is absolute or \
+                                    starts with `~/`, and the folder has to exist before the run.\n\
+                                    - `site:<host>`: a website, by its host name alone.\n\
+                                    - `service:<path>`: a local service, by the path of its socket or \
+                                    of a folder of sockets.\n\
+                                    - `unconfined`: run the script outside Swage's sandbox, where it \
+                                    cannot work inside it.\n\
+                                    The names stay with the schedule, and each run settles them \
+                                    before the script starts, as that agent's own call would. Nobody \
+                                    is there to say yes. So where one waits for the person's yes, as \
+                                    `unconfined` and private folders such as those holding keys \
+                                    usually do, or cannot be had at all, none of the script runs, \
+                                    and the run fails and says which. Name only what the script \
+                                    uses: the folder it is in, and not a wider one.\n\n\
+                                    On update, a list replaces the names the schedule has, an empty \
+                                    list removes them, and leaving this out keeps them."
                 },
                 "remove_script": {
                     "type": "boolean",
