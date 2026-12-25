@@ -1646,6 +1646,84 @@ secret could have been created with. For a secret read from an environment
 variable or a file, give a new `external_reference` or `metadata` instead:
 a `value` is refused.
 
+### Using a website yourself
+
+Some websites want more than a password: a code sent to your phone, or a
+check that you are a person. Sign in to one of those yourself, in the browser
+your agents use, and it stays signed in for them, after the browser and the
+gateway have restarted too. Swage shows you the page, so it does not matter
+that the gateway's machine has no screen or that you are on a phone. There
+are three ways to it:
+
+- An agent asks you to, in the conversation, whatever the session's
+  permissions: one that needs your leave for nothing still cannot sign in for
+  you. **Open the page** on the question takes you to the page as the agent
+  left it, and **Not now** tells the agent that you will not.
+- **Use its browser yourself**, among a session's actions, takes the page its
+  agent has open, whether or not the agent asked.
+- **Settings → Security → Signing in yourself** opens a website with no agent
+  involved.
+
+The page is shown as a picture, which you use with a pointer or by touch, and
+below it as a list of the page's own text, fields and buttons, which work
+from a keyboard, with a screen reader or by voice. To type straight onto the
+picture, click it or press Enter on it; Escape gives the keyboard back. A
+part of the page that belongs to another website, as some "I am not a robot"
+checks do, is in the picture only.
+
+While you have a session's page, its agent can neither see nor use it. When
+you hand it back, the agent carries on from what the page then shows, and
+reads it as it stands, as it reads any page: a name or an email address you
+typed, for instance, where the page shows it. Swage masks what you typed in
+these fields:
+
+- a password field, also after an eye button has made it show the password;
+- a field the website marks as being for a password or a one-time code;
+- a field for digits, or for a single character, that does not say why it
+  wants them.
+
+It is masked in the field. Where the page's own words repeat the whole of it
+just as you typed it, that is masked too, if it is four characters or longer.
+So is what you typed in a part of the page that belongs to another website, or
+in a message the website shows, where the page's words repeat it.
+
+**Finish the step before you hand the page back.** Swage cannot recognise
+every password or code that the page itself goes on showing, and the agent may
+read one: a code you typed in an ordinary field that nothing marks, for
+instance, or a password the page shows in part, spaced out or in capitals.
+Once the website has moved on from the step, there is usually nothing left to
+read.
+
+The agent gets no picture of the page while something masked is on it. After
+you type a password or a code of fewer than four characters, one that goes in
+a box for each character, or one in a page set inside the page, it gets no
+picture for as long as the page stays open in its browser. The same goes for
+anything you type in a part that belongs to another website, or in a message
+the website shows.
+
+Swage does not record or log your typing. The audit trail records that you
+took a page and handed it back, with the website's address and nothing else
+of the page. Once you hand a page back, though, what its agent reads there is
+kept with the session, as with any page it reads: a name or an email address
+still showing is part of that, and what is masked from the agent is masked in
+it too.
+
+Handing a page back also lets that session's agent open the website it is on
+without asking you, whatever the session's permissions, and no other website.
+A website on the gateway's own network is the exception: the agent is refused
+it, handed back or not, unless you have listed it among the browser's allowed
+hosts (`allow_hosts` under `[tools.browser]`).
+
+A page you leave open closes after thirty minutes without your looking at it.
+Its agent is not given it, and is told that the step was not taken. If you
+have set a time limit on questions, it does not run while you have the page
+open.
+
+The browser runs on the gateway's machine, so a passkey kept on your phone or
+computer cannot be used there; choose another way to sign in. Nor can you
+download or upload a file, or use a website that asks for a password in a box
+of the browser's own rather than on a page.
+
 ### Where a tool may use a secret
 
 An agent can have the browser type a stored secret into a page without
@@ -2554,8 +2632,10 @@ runtime is found, the gateway logs why and the tool refuses each call with
 that reason.
 
 **Browser** — `browser_navigate` opens a page, `browser_snapshot` reads the
-current page, and `browser_act` takes a `click`, `type`, `select`, or
-`scroll` action. Each returns a text snapshot of the page's accessibility
+current page, `browser_act` takes a `click`, `type`, `select`, or `scroll`
+action, and `browser_hand_over` asks you to do something on the page
+yourself, such as signing in, and waits until you hand it back (see
+[Using a website yourself](#using-a-website-yourself)). Each returns a text snapshot of the page's accessibility
 tree. A snapshot larger than `max_snapshot_bytes` under `[tools.browser]`
 (40,000 bytes by default) is cut down to fit. Where the page gives an
 accessibility tree, whole sections of the page collapse to one line,

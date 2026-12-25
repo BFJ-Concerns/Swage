@@ -11,7 +11,7 @@ use swage_tool::context::{CallProgress, ToolContext};
 use crate::browser::BrowserActionReceipt;
 use crate::tool_executor::GatewayToolContext;
 
-use super::BrowserArtifact;
+use super::{BrowserArtifact, hand_over_definition};
 
 /// Owns the call's audit write through success, failure or cancellation.
 pub(super) struct BrowserAudit {
@@ -99,6 +99,14 @@ impl BrowserAudit {
         Some(account)
     }
 
+    /// Whether the call reads the page and does nothing to it.
+    fn only_reads(&self) -> bool {
+        matches!(
+            self.tool_name.as_str(),
+            "browser_snapshot" | hand_over_definition::NAME
+        )
+    }
+
     /// The action's verb once done, and as an attempt.
     fn verbs(&self) -> (&'static str, &'static str) {
         match self.action.as_deref() {
@@ -106,7 +114,7 @@ impl BrowserAudit {
             Some("type") => ("typed into", "type into"),
             Some("select") => ("selected in", "select in"),
             Some("scroll") => ("scrolled", "scroll"),
-            _ if self.tool_name == "browser_snapshot" => ("observed", "observe"),
+            _ if self.only_reads() => ("observed", "observe"),
             _ => ("opened", "open"),
         }
     }
@@ -132,7 +140,7 @@ impl BrowserAudit {
                 after.or(requested)
             }
             "browser_navigate" => requested,
-            "browser_snapshot" => after,
+            _ if self.only_reads() => after,
             _ => before,
         };
         let mut summary = match (target, summary_url) {
@@ -165,7 +173,7 @@ impl BrowserAudit {
                 "url_after": after,
                 "title_after": receipt.title_after,
                 "outcome": outcome,
-                "acknowledged": (self.tool_name != "browser_snapshot").then_some(receipt.acknowledged),
+                "acknowledged": (!self.only_reads()).then_some(receipt.acknowledged),
                 "ref": target.map(|target| &target.reference),
                 "target_role": target.map(|target| &target.role),
                 "target_name": target.map(|target| &target.name),
@@ -200,7 +208,7 @@ impl Drop for BrowserAudit {
     }
 }
 
-async fn store_browser_audit(
+pub(crate) async fn store_browser_audit(
     storage: &dyn Storage,
     mut event: NewAuditEvent,
 ) -> Result<(), swage_core::error::StorageError> {

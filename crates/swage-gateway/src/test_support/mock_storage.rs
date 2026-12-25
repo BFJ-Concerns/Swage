@@ -4704,6 +4704,19 @@ impl ApprovalStore for MockStorage {
         }
     }
 
+    async fn set_approval_deadline(
+        &self,
+        id: Uuid,
+        timeout_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<(), StorageError> {
+        if let Some(approval) = self.db.lock().await.approvals.get_mut(&id)
+            && approval.state == ApprovalState::Pending
+        {
+            approval.timeout_at = timeout_at;
+        }
+        Ok(())
+    }
+
     async fn record_turn_questions_stopped(
         &self,
         turn_id: Uuid,
