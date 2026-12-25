@@ -294,7 +294,8 @@ impl TurnAccess {
 
     /// Settle the places a call may work in, which are open for writing, and
     /// give the further ones open to it: what the turn took or was allowed,
-    /// and what the run that handed on its work had. Those from the one at
+    /// what the person allowed before it that is not among them, and what the
+    /// run that handed on its work had. Those from the one at
     /// `known` on were attached to the conversation since the turn began, and
     /// stay where the limits the turn was handed leave them open.
     pub(crate) async fn settle_places(
@@ -302,12 +303,25 @@ impl TurnAccess {
         places: &mut Vec<PathBuf>,
         known: usize,
     ) -> Vec<(PathBuf, LocationAccess)> {
-        let mut further = self.taken_folders();
-        if let Some(held) = self.held().await {
+        let (policy, answers) = self.given().await;
+        let access = self.account(&policy, &answers);
+        let limited = self.handed_on.is_some();
+        if limited {
             let mut at = 0..;
-            places.retain(|path| at.next() < Some(known) || writable(&held, path));
-            further.extend(self.folders_handed_on(&held));
+            places.retain(|path| at.next() < Some(known) || writable(&access, path));
         }
+        let mut further = self.taken_folders();
+        further.extend(
+            policy
+                .remembered_locations
+                .into_iter()
+                .filter(|(path, granted)| {
+                    *granted == LocationAccess::Write
+                        && !places.contains(path)
+                        && (!limited || writable(&access, path))
+                }),
+        );
+        further.extend(self.folders_handed_on(&access));
         further
     }
 

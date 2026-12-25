@@ -1021,7 +1021,9 @@ fn taken_places(ctx: &dyn ToolContext) -> &[(PathBuf, LocationAccess)] {
 
 /// Whether `path` is one of the person's own files, and `root` the home
 /// folder the run was given: that opens what programs keep there
-/// (`run_access::programs_keep`), a file directly in it among them.
+/// (`run_access::programs_keep`), a file directly in it among them. The home
+/// folder is an allowed path, which is open whole, only where the person
+/// attached it.
 fn beyond_programs_files(
     ctx: &dyn ToolContext,
     root: &Path,

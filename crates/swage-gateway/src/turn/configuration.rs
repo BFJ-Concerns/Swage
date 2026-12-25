@@ -469,7 +469,10 @@ pub(super) fn agent_workspace_from_policy(
 /// a location allowed for writing joins them. A location allowed for
 /// reading alone stays outside: a call that reads it is passed at the
 /// turn's own gate, which knows the access asked, and a call that writes to
-/// it raises the question again (`AgentConfig::remembered_answers`).
+/// it raises the question again (`AgentConfig::remembered_answers`). The
+/// home folder stays outside too: an allowed path is open whole, and a yes for
+/// the home opens what programs keep there. Each call has it beside them
+/// (`TurnAccess::settle_places`).
 pub(super) fn append_remembered_write_locations(
     allowed_paths: &mut Vec<PathBuf>,
     answers: &crate::question::SessionAnswers,
@@ -478,8 +481,12 @@ pub(super) fn append_remembered_write_locations(
     if worker_placement_metadata_present(session_metadata) {
         return;
     }
+    let home = super::home_folder();
     for (path, access) in answers.locations() {
-        if access == LocationAccess::Write && !allowed_paths.contains(&path) {
+        if access == LocationAccess::Write
+            && home.as_ref() != Some(&super::dispatcher::sandbox_path(&path))
+            && !allowed_paths.contains(&path)
+        {
             allowed_paths.push(path);
         }
     }

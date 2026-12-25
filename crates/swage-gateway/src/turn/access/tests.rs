@@ -737,6 +737,60 @@ async fn a_service_the_person_allowed_for_the_session_is_open_to_its_later_turns
     turn.end().await;
 }
 
+/// The person's own folders in the home folder are each asked for by name,
+/// however long ago the yes for the home was given. Attaching it is what
+/// opens it whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remembered_yes_for_the_home_folder_opens_what_programs_keep_there() {
+    let mut env = crate::fixtures::ProcessEnvGuard::lock().await;
+    let Some(turn) = turn(PermissionPreset::Workspace, None).await else {
+        return;
+    };
+    env.set_var("HOME", &turn.notes);
+    let home = turn.notes.clone();
+    for folder in ["Documents", ".config"] {
+        std::fs::create_dir(home.join(folder)).unwrap();
+    }
+    let yes = Resource::folder(home.to_str().unwrap(), LocationAccess::Write);
+    let turn = turn.next_remembering(&yes).await;
+    let (letter, settings) = (home.join("Documents/letter"), home.join(".config/settings"));
+
+    let write = |path: &Path| json!({ "path": path, "content": "written" });
+    for kept in [&settings, &home.join(".profile")] {
+        turn.call("file_write", write(kept)).await.unwrap();
+        assert!(kept.exists());
+    }
+    let edit = |path: &Path| json!({ "path": path, "content": "written over" });
+    std::fs::write(&letter, "mine").unwrap();
+    for attempt in [write(&home.join("Documents/new")), edit(&letter)] {
+        let refusal = Turn::refusal(turn.call("file_write", attempt).await.unwrap_err());
+        assert_eq!(
+            refusal["lacks"][0]["name"],
+            format!("folder:{}", home.join("Documents").display())
+        );
+    }
+    let command = json!({ "command": format!("echo over > '{}'", letter.display()) });
+    let result = turn.call("shell", command).await.unwrap();
+    assert_eq!(result["success"], false, "{result}");
+    assert_eq!(std::fs::read_to_string(&letter).unwrap(), "mine");
+
+    let topic = turn.state.topic_store.general_scope().await.unwrap();
+    turn.state
+        .storage
+        .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+            topic_id: topic.id,
+            label: "home".to_owned(),
+            path: home.to_str().unwrap().to_owned(),
+            permissions: vec!["read".to_owned(), "write".to_owned()],
+            is_trusted: true,
+        })
+        .await
+        .unwrap();
+    turn.call("file_write", edit(&letter)).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&letter).unwrap(), "written over");
+    turn.end().await;
+}
+
 /// The sandbox of these tests has no proxy in it, so what the proxy records is
 /// written while the command runs.
 #[tokio::test(flavor = "multi_thread")]
