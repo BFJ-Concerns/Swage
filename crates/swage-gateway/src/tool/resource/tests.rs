@@ -1578,6 +1578,7 @@ async fn a_link_code_an_agent_issues_is_recorded_against_its_session_and_told_on
     // own are listed beside the agent's.
     assert_eq!(codes[0]["integration"], "telegram", "{codes}");
     assert_eq!(codes[0]["expires_at"], issued["expires_at"], "{codes}");
+    assert_eq!(codes[0]["topic_id"], Value::Null, "{codes}");
     assert!(
         !codes
             .to_string()
@@ -1595,6 +1596,40 @@ async fn a_link_code_an_agent_issues_is_recorded_against_its_session_and_told_on
             .contains(issued["link_code"].as_str().unwrap()),
         "the code itself is never in the record"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_reads_where_a_waiting_link_code_leads() {
+    let (state, session_id, _home) = sqlite_state().await;
+    let topic_id = state.topic_store.general_scope().await.unwrap().id;
+    crate::onboarding::create_channel_link_code(
+        &state,
+        serde_json::from_value(json!({
+            "integration": "telegram",
+            "topic_id": topic_id,
+            "agent_id": "gateway",
+            "home_target": {"kind": "webhook", "url": "https://hooks.example/path-token"},
+        }))
+        .unwrap(),
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+    )
+    .await
+    .expect("the person issues a code");
+
+    let codes = resource_tool("channel")
+        .execute(
+            json!({"operation": "list_channel_link_codes"}),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("a reading");
+    assert_eq!(codes[0]["topic_id"], json!(topic_id), "{codes}");
+    assert_eq!(codes[0]["agent_id"], "gateway", "{codes}");
+    assert_eq!(
+        codes[0]["home_target"]["url"], "https://hooks.example",
+        "{codes}"
+    );
+    assert!(!codes.to_string().contains("path-token"), "{codes}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

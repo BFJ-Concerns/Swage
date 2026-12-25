@@ -1301,6 +1301,24 @@ instead. Preserve the encryption key with the database in backups: a different
 key cannot decrypt stored credentials. Never include the key's contents in
 logs or documentation.
 
+### Masking registered values
+
+`SecretManager::known_values` reads every active secret and makes the result
+the set each record writer masks through (`RegisteredSecretValues` in
+`swage-core/src/secret_masking.rs`). The gateway reads it before the start
+records anything. A secret that cannot be read keeps the last value read for
+it and leaves the others alone. `store_value` holds a new value in the set
+from before the store is written. Readings are ordered by when they began,
+so one that a change or a newer reading overtook never drops a stored value.
+A value under four characters (`SHORTEST_MASKED_SECRET`) is not masked,
+because it occurs by chance in ordinary text.
+
+`GET /api/secrets` answers with `problems` beside `secrets`: each active
+secret that is `unreadable` or `too_short_to_hide`, with `secret_id`, `name`
+and a `detail` for the person. Secrets owned by `harness` are left out, since
+an installed program that nobody has signed in to has none to read. Settings
+→ Security shows them (`StoredSecretProblems.svelte`).
+
 ### File backend
 
 The file is re-read on every resolution. When `json_pointer` is absent, the
@@ -1336,7 +1354,7 @@ The request fields (`CreateSecretRequest` in `secret.rs`):
 | `material_kind` | Yes | What the secret is — `"provider_key"` for provider credentials |
 | `owner_kind` | Yes | Who owns it — `"operator"`, `"harness"`, etc. `"agent"` is the gateway's mark on a secret an agent stored, and is refused from anyone else with `validation_error` |
 | `backend_kind` | Yes | `"file"`, `"env"`, or `"managed"` |
-| `scope_kind` | Yes | Scope category — `"provider"`, `"plugin"`, `"site"`, `"global"`, etc. |
+| `scope_kind` | Yes | Scope category — `"provider"`, `"plugin"`, `"site"`, `"global"`, etc. `"provider"` keeps the key from plugins and websites and does not hold it to the provider in `scope_id`: every provider entry that names the reference sends it |
 | `scope_id` | For `site` | Scope within the category. For `site`, the site's address alone (`https://example.org`), stored as its origin; anything else is refused with `validation_error` |
 | `external_reference` | No | File path (for `file`) or env var name (for `env`) |
 | `metadata` | No | Backend-specific; `{"json_pointer": "..."}` for `file` |

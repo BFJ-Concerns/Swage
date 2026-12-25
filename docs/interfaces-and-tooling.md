@@ -1454,6 +1454,16 @@ use a Google or Claude model with an API key, add it to a `google` or
 The secret manager resolves `secret://` references and audits successful
 access. Provider request captures and provider-attempt errors use active
 secret values for redaction; this does not promise general log redaction.
+Each active secret's value is hidden this way from the moment it is stored,
+in what Swage records and in what its pages and API answer. The exception is
+a value shorter than four characters. Such a value turns up by chance all
+through ordinary text, so Swage leaves it as it is.
+
+A secret Swage cannot read does not affect the others. **Settings →
+Security** names each such secret under **Stored secrets that need
+attention**, says why, and takes a new value for one Swage keeps itself. It
+names a secret too short to be hidden there too.
+
 Three backends determine where a secret's value lives:
 
 - **Managed** — encrypted at rest in the gateway's own SQLite store. Used by
@@ -1522,11 +1532,14 @@ the key inline in the JSON body:
 }
 ```
 
-Replace the placeholder with the key. Use the returned `reference` verbatim
-in `api_key_secret_ref`. The create response includes the submitted value
-in `revealed_value`; keep the response out of logs and reports. `owner_kind`
-is a label of your own, except `agent`, which marks a secret an agent
-stored and is refused here.
+Replace the placeholder with the key. Use the returned `reference` verbatim in
+`api_key_secret_ref`. The `provider` scope keeps a key from plugins and
+websites, and Settings offers it for the provider `scope_id` names alone. It
+does not stop another entry in `config.toml` from naming the same reference:
+every provider entry that names a key sends it. The create response includes
+the submitted value in `revealed_value`; keep the response out of logs and
+reports. `owner_kind` is a label of your own, except `agent`, which marks a
+secret an agent stored and is refused here.
 
 `POST /api/secrets/{id}/rotate` replaces the `value`, which must be one the
 secret could have been created with. For a secret read from an environment

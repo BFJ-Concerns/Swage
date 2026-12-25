@@ -522,7 +522,7 @@ describe("App", () => {
     );
     vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({
       secrets: [],
-      managed_backend: { status: "ready", detail: "", key_source: null },
+      problems: [], managed_backend: { status: "ready", detail: "", key_source: null },
     });
     vi.mocked(settingsApi.fetchSettings).mockRejectedValue(
       new Error("settings are not configured in this test"),

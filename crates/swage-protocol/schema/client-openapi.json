@@ -727,15 +727,33 @@
       "ChannelLinkCodeResponse": {
         "description": "A short-lived, single-use channel link code.",
         "properties": {
+          "agent_id": {
+            "description": "The agent the chat will talk to; absent for `gateway`, the default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "expires_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "home_target": {
+            "description": "Where else the chat's replies will be sent; absent for the chat alone."
           },
           "integration": {
             "type": "string"
           },
           "link_code": {
             "type": "string"
+          },
+          "topic_id": {
+            "description": "The topic the chat will be linked to; absent for the general scope.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2102,7 +2120,7 @@
             ]
           },
           "scope_kind": {
-            "description": "What may use the secret: `global` for anything in the installation,\n`plugin` or `provider` for the one `scope_id` names, or `site` for the\none website it may be entered on.",
+            "description": "What the secret is for: `global` for anything in the installation,\n`plugin` for the one plugin `scope_id` names, `site` for the one\nwebsite it may be entered on, or `provider` for a model provider's\nkey, which is given to no plugin or website. `provider` does not hold\nthe key to the provider `scope_id` names: any provider the person's\nconfiguration points at the key sends it.",
             "type": "string"
           },
           "value": {
@@ -3688,7 +3706,7 @@
             ]
           },
           "scope_kind": {
-            "description": "What may use the secret: `global` for anything in the installation,\n`plugin` or `provider` for the one `scope_id` names, or `site` for the\none website it may be entered on.",
+            "description": "What the secret is for: `global` for anything in the installation,\n`plugin` for the one plugin `scope_id` names, `site` for the one\nwebsite it may be entered on, or `provider` for a model provider's\nkey, which is given to no plugin or website. `provider` does not hold\nthe key to the provider `scope_id` names: any provider the person's\nconfiguration points at the key sends it.",
             "type": "string"
           }
         },
@@ -9429,6 +9447,13 @@
           "managed_backend": {
             "$ref": "#/components/schemas/ManagedSecretEncryptionDiagnostics"
           },
+          "problems": {
+            "description": "The active secrets among them that need the person's attention.",
+            "items": {
+              "$ref": "#/components/schemas/SecretProblem"
+            },
+            "type": "array"
+          },
           "secrets": {
             "items": {
               "$ref": "#/components/schemas/SecretResponse"
@@ -9438,9 +9463,50 @@
         },
         "required": [
           "secrets",
+          "problems",
           "managed_backend"
         ],
         "type": "object"
+      },
+      "SecretProblem": {
+        "description": "A stored secret that cannot be used, or that Swage does not hide.",
+        "properties": {
+          "detail": {
+            "description": "What is wrong and what can be done about it, in words for the person.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SecretProblemKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "secret_id",
+          "name",
+          "kind",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "SecretProblemKind": {
+        "oneOf": [
+          {
+            "const": "unreadable",
+            "description": "Its value cannot be read, so what needs it may not work.",
+            "type": "string"
+          },
+          {
+            "const": "too_short_to_hide",
+            "description": "Its value is so short that it is left as it is wherever it appears.",
+            "type": "string"
+          }
+        ]
       },
       "SecretResponse": {
         "properties": {
