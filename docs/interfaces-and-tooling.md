@@ -1777,13 +1777,16 @@ Choose what follows a script that ends without an error:
   where the schedule delivers, with no model called. A script that writes
   nothing sends nothing.
 
-This script wakes the agent only when the inbox folder holds a file:
+This script wakes the agent only when the inbox folder holds a file. Its first
+line ends it with an error where the folder cannot be read, so that a folder
+that has gone is not taken for an empty one:
 
 ```sh
-if [ -z "$(ls inbox)" ]; then
+files=$(ls inbox) || exit 1
+if [ -z "$files" ]; then
   echo '{"wakeAgent": false}'
 else
-  ls -l inbox
+  echo "$files"
 fi
 ```
 
