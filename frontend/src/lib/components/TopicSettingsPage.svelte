@@ -137,11 +137,18 @@
   $effect(() => {
     const selected = topicId;
     if (!selected) return;
-    return watchGatewaySignals(FOLDER_SIGNALS, async () => {
+    let watching = true;
+    const stop = watchGatewaySignals(FOLDER_SIGNALS, async () => {
       // A change made while the first read was on its way may not be in it.
       await firstLoad;
-      await refreshWorkspaces(selected);
+      // The page may have been closed, or turned to another topic, while
+      // that read was awaited: nothing is read for a page that has gone.
+      if (watching) await refreshWorkspaces(selected);
     });
+    return () => {
+      watching = false;
+      stop();
+    };
   });
 
   // Read the topic's folders again without taking the page away. Paths
@@ -201,6 +208,30 @@
   // whether the page mounted on it or the user moved to it.
   $effect(() => {
     if (tab === "surfaces" && !surfacesLoaded) void loadSurfaceSettings();
+  });
+
+  // A default surface added or taken off anywhere else, or a surface saved
+  // to the library or removed from it, reaches the open tab through the
+  // gateway's settings and library signals.
+  const SURFACE_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set(["settings_changed", "library_updated", "lagged"]);
+  $effect(() => {
+    const selected = topicId;
+    if (!selected || tab !== "surfaces" || !surfacesLoaded) return;
+    let watching = true;
+    const stop = watchGatewaySignals(SURFACE_SIGNALS, async () => {
+      try {
+        const [catalogue, defaults] = await Promise.all([listLibrary(), listTopicDefaultSurfaces(selected)]);
+        if (!watching) return;
+        library = catalogue.entries;
+        defaultSurfaces = defaults.entries;
+      } catch {
+        // A failed read leaves the surfaces as they were shown.
+      }
+    });
+    return () => {
+      watching = false;
+      stop();
+    };
   });
 
   async function loadSurfaceSettings(): Promise<void> {

@@ -157,6 +157,11 @@ export interface ConversationStore {
   openBranch?(conversationId: string, branch: ConversationBranch): Promise<void>;
   /** Set the active branch aside and return to the root thread. */
   abandonActiveBranch?(): Promise<void>;
+  /**
+   * Read the active conversation's branches again, for one made or set
+   * aside somewhere else: another tab, or an agent the person allowed.
+   */
+  refreshBranches?(): Promise<void>;
 }
 
 // Sort conversations by last_activity, newest first.
@@ -222,6 +227,10 @@ export function createConversationStore(
   const isSelectingState = fromStore(isSelectingStore);
   const activeThreadIdState = fromStore(activeThreadIdStore);
   const branchesState = fromStore(branchesStore);
+  // Counts each change to the list, so that a read of the branches begun
+  // before one made here is known to be older than it.
+  let branchChanges = 0;
+  branchesStore.subscribe(() => { branchChanges += 1; });
 
   // Read a conversation, recording the effort it holds for every composer
   // that shows it.
@@ -978,6 +987,22 @@ export function createConversationStore(
         ),
       );
       if (get(activeThreadIdStore) === activeThreadId) await showThread(null);
+    },
+
+    async refreshBranches() {
+      const id = get(activeConversationStore)?.id;
+      if (id === undefined) return;
+      const conversation = selectionRequest;
+      for (;;) {
+        const changes = branchChanges;
+        const branches = await api.listBranches(id);
+        if (selectionRequest !== conversation || get(activeConversationStore)?.id !== id) return;
+        // A branch made or set aside here while the list was being read
+        // may not be in it: read once more rather than lose it.
+        if (changes !== branchChanges) continue;
+        branchesStore.set(branches);
+        return;
+      }
     },
   };
 }

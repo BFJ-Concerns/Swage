@@ -143,7 +143,7 @@ test("browse, cancel, attach and relink a topic folder", async ({ page, request 
 
 // What an agent changes, it changes through the routes these requests call,
 // so a change made here reaches the page as an agent's does.
-test("shows a topic, a folder and a conversation's references changed by another client in the pages already open", async ({ page, request }) => {
+test("shows a topic, a folder and a conversation's references and branches changed by another client in the pages already open", async ({ page, request }) => {
   const { rm } = await import("node:fs/promises");
   const { makeScratchDir } = await import("./scratch-root.mjs");
   const folder = await makeScratchDir("open-views-folder-");
@@ -172,6 +172,17 @@ test("shows a topic, a folder and a conversation's references changed by another
       relative_path: "elsewhere/minutes.txt", mime_type: "text/plain", content_text: "Agreed.",
     } })).toBeOK();
     await expect(references.getByText("minutes.txt")).toBeVisible();
+
+    // Another client branches the conversation: its thread switcher appears.
+    const threads = page.getByRole("combobox", { name: "Active thread" });
+    await expect(threads).toHaveCount(0);
+    const conversation = await request.get(`/api/conversations/${sessionId}`);
+    await expect(conversation).toBeOK();
+    const { root_thread_id, messages } = await conversation.json();
+    await expect(await request.post(`/api/conversations/${sessionId}/branches`, {
+      data: { thread_id: root_thread_id, from_message_id: messages[0].id },
+    })).toBeOK();
+    await expect(threads.getByRole("option")).toHaveCount(2);
 
     // Another client makes a topic: the Sessions list's filter offers it.
     const made = await request.post("/api/topics", { data: { name } });

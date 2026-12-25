@@ -280,6 +280,67 @@ async fn the_list_a_composer_reads_names_what_is_attached_now_without_its_text()
     );
 }
 
+/// The open conversation lists its branches, so one an agent makes or
+/// closes there has to reach it through the gateway's session signal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_an_agent_makes_or_closes_is_told_to_the_open_conversation() {
+    let (state, session_id) = super::super::tests::sqlite_state_with_session().await;
+    let tool = resource_tool("conversation");
+    let context = context(&state, session_id);
+    let call = |call: serde_json::Value| {
+        let tool = tool.clone();
+        let context = context.clone();
+        async move { tool.execute(call, &context).await }
+    };
+    let other = super::super::tests::started_conversation(&state, session_id).await;
+    let detail = call(json!({"operation": "get_conversation", "path": {"id": other}}))
+        .await
+        .expect("the conversation");
+    let root: uuid::Uuid = detail["root_thread_id"].as_str().unwrap().parse().unwrap();
+    let said = state
+        .storage
+        .create_message(swage_storage::fixtures::new_message(
+            root,
+            swage_core::Role::User,
+            "Which way?",
+            0,
+        ))
+        .await
+        .expect("a message to branch from");
+    let mut events = state.broadcast.subscribe();
+
+    let branch = call(json!({
+        "operation": "create_conversation_branch",
+        "path": {"id": other},
+        "body": {"thread_id": root, "from_message_id": said.id},
+    }))
+    .await
+    .expect("a branch is made");
+    assert!(
+        told_the_session_changed(&mut events, other),
+        "a view open on the conversation is told of the new branch"
+    );
+
+    call(json!({"operation": "list_conversation_branches", "path": {"id": other}}))
+        .await
+        .expect("the branches");
+    assert!(
+        !told_the_session_changed(&mut events, other),
+        "a reading changes nothing, and tells no view to read again"
+    );
+
+    call(json!({
+        "operation": "abandon_thread",
+        "path": {"id": branch["child_thread_id"]},
+    }))
+    .await
+    .expect("the branch is closed");
+    assert!(
+        told_the_session_changed(&mut events, other),
+        "a view open on the conversation is told the branch is closed"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_the_conversation_is_not_offered_is_refused() {
     let (state, session_id) = make_state_with_session(vec![]).await;

@@ -8,12 +8,17 @@ export interface OpenConversationWatch {
   holdsSocket(): boolean;
   /** Re-read the open conversation from the gateway. */
   refresh(): Promise<void>;
+  /** Re-read the open conversation's branches from the gateway. */
+  refreshBranches(): Promise<void>;
 }
 
 /**
- * Keep an open conversation current when this tab does not hold its socket:
- * the turn's own events go to the tab that does, so a turn that starts, stops
- * or settles reaches this one only as the gateway's session signal.
+ * Keep an open conversation current with what its socket does not carry.
+ * Its branches can be made or set aside from anywhere, so they are read
+ * again on each of the gateway's session signals. Its transcript is read
+ * again only when this tab does not hold its socket: the turn's own events
+ * go to the tab that does, so a turn that starts, stops or settles reaches
+ * this one only as that signal.
  */
 export function watchOpenConversation(
   watch: OpenConversationWatch,
@@ -24,16 +29,19 @@ export function watchOpenConversation(
   let pending = false;
 
   async function refresh(): Promise<void> {
-    if (watch.holdsSocket() || watch.openConversationId() === null) return;
+    if (watch.openConversationId() === null) return;
     pending = true;
     if (refreshing) return;
     refreshing = true;
+    // A failed read leaves the conversation as it was shown.
+    const quietly = (read: Promise<void>) => read.catch(() => undefined);
     try {
       while (pending) {
         pending = false;
-        await watch.refresh().catch(() => {
-          // A failed read leaves the conversation as it was shown.
-        });
+        await Promise.all([
+          watch.holdsSocket() ? undefined : quietly(watch.refresh()),
+          quietly(watch.refreshBranches()),
+        ]);
       }
     } finally {
       refreshing = false;

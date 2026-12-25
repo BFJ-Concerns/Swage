@@ -495,7 +495,8 @@ recorded message has a branch action, a thread switcher shows when branches
 exist, and the composer sends on whichever thread is active. A branch can be
 abandoned — a terminal state that keeps its history and lineage but takes no
 further turns. Both branching and abandoning are recorded in the session's
-audit trail.
+audit trail, and a branch that an agent or another browser makes or abandons
+shows in a conversation already open.
 
 Two actions branch and send in one step, while no reply is streaming:
 

@@ -9,13 +9,24 @@ import * as surfacesApi from "../api/surfaces";
 import type { SecuritySettingsResponse } from "../protocol/SecuritySettingsResponse";
 import type { ServerEvent, Topic } from "../types";
 
+// The gateway's signals, sent to every channel the page has open; undefined
+// while it has none.
+const signalHandlers = new Set<(event: ServerEvent) => void>();
 let onSessionSignal: ((event: ServerEvent) => void) | undefined;
+function listen(): void {
+  onSessionSignal = signalHandlers.size
+    ? (event) => [...signalHandlers].forEach((handler) => handler(event))
+    : undefined;
+}
 vi.mock("../api/work-surface", () => ({
-  openSharedWorkSurfaceChannel: () => ({
-    onSignal(handler: (event: ServerEvent) => void) { onSessionSignal = handler; },
-    onReconnect() {},
-    close() { onSessionSignal = undefined; },
-  }),
+  openSharedWorkSurfaceChannel: () => {
+    const own: ((event: ServerEvent) => void)[] = [];
+    return {
+      onSignal(handler: (event: ServerEvent) => void) { own.push(handler); signalHandlers.add(handler); listen(); },
+      onReconnect() {},
+      close() { own.forEach((handler) => signalHandlers.delete(handler)); listen(); },
+    };
+  },
 }));
 
 vi.mock("../api/topics", () => ({
@@ -213,9 +224,13 @@ describe("TopicSettingsPage", () => {
     expect(row.textContent).toContain("Review the release");
     expect(row.textContent).not.toContain("Last response failed");
 
+    // Away from the sessions tab, a session's signal reads no sessions.
     tab.set("overview");
     await flushUi();
-    expect(onSessionSignal).toBeUndefined();
+    const reads = vi.mocked(topicsApi.listTopicSessions).mock.calls.length;
+    onSessionSignal?.({ type: "session_updated", session_id: "session-1" });
+    await flushUi();
+    expect(topicsApi.listTopicSessions).toHaveBeenCalledTimes(reads);
   });
 
   it("loads workspace attachments when a directly opened topic arrives after mount", async () => {
@@ -669,6 +684,58 @@ describe("TopicSettingsPage", () => {
 
     expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { tags: ["ops", "daily"] });
     expect(document.querySelector('[role="status"]')?.textContent).toBe("Saved.");
+  });
+
+  it("shows a default surface, and a library surface, that anyone else adds while the tab is open", async () => {
+    const entry = (id: string, name: string) => ({
+      id, name, description: `${name} notes`, tags: [], origin_topic_deleted: false, updated_at: "2026-09-15T10:00:00Z",
+    });
+    const [standup, retro] = [entry("entry-1", "Standup"), entry("entry-2", "Retro")];
+    vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [standup] });
+    vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [] });
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "surfaces" } });
+    await flushUi();
+    const defaults = () => document.querySelector('[aria-label="Default surfaces"]')?.textContent ?? "";
+    const library = () => document.querySelector('ul[aria-label="Surface library"]')?.textContent ?? "";
+    expect(defaults()).toContain("New sessions in this topic start with no surfaces.");
+    const tags = document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]')!;
+    tags.value = "half typed";
+    tags.dispatchEvent(new Event("input", { bubbles: true }));
+
+    // An agent makes Standup a default of the topic.
+    vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [standup] });
+    onSessionSignal?.({ type: "settings_changed" });
+    await vi.waitFor(() => expect(defaults()).toContain("Standup"));
+    expect(library()).not.toContain("Standup");
+
+    // And saves another surface to the library.
+    vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [standup, retro] });
+    onSessionSignal?.({ type: "library_updated", entry_id: "entry-2" });
+    await vi.waitFor(() => expect(library()).toContain("Retro"));
+    // What the person was typing stays as typed.
+    expect(tags.value).toBe("half typed");
+
+    // A signal about something else reads nothing.
+    const reads = vi.mocked(surfacesApi.listLibrary).mock.calls.length;
+    onSessionSignal?.({ type: "session_updated", session_id: "session-1" });
+    await flushUi();
+    expect(surfacesApi.listLibrary).toHaveBeenCalledTimes(reads);
+  });
+
+  it("reads no folders for a page closed while its first read was on its way", async () => {
+    let finish!: (value: Awaited<ReturnType<typeof topicsApi.listTopicWorkspaces>>) => void;
+    vi.mocked(topicsApi.listTopicWorkspaces).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
+    await flushUi();
+    // A change is signalled before the first read has answered, and the
+    // page closes while the read it owes waits for that answer.
+    onSessionSignal?.({ type: "settings_changed" });
+    await flushUi();
+    unmount(component);
+    component = undefined;
+    finish([]);
+    await flushUi();
+    expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledOnce();
   });
 
   it("distinguishes same-name defaults and choices by save time and origin", async () => {

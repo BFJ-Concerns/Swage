@@ -399,6 +399,10 @@ from `GET /api/threads/{id}` (`ConversationThreadDetail`).
 
 All four routes are in the client route manifest.
 
+Making or abandoning a branch sends `session_updated` for its conversation,
+and a view open on the conversation reads its branches again on that signal,
+so a branch an agent makes or closes shows without a reload.
+
 To edit or repeat a request, branch with `before: true` at the request's
 message and submit the new text with `POST /api/turns`, `thread_id` set to
 the branch's thread. A person-authored
