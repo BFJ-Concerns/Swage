@@ -13,9 +13,9 @@ pub(super) const DESCRIPTION: &str = "Ask the person to take a step themselves o
      code sent to their phone, or a check that a person is there. `browser_act` takes every \
      other step, typing a registered secret included.\n\n\
      The person is asked in the conversation and shown the page as it stands, so bring the \
-     page to that step first. What they type goes to the website and is masked in what you \
-     read, so use this in place of asking them to send a password or a code in the \
-     conversation. This browser cannot use a passkey kept on their own phone or computer: a \
+     page to that step first. What they type goes to the website, and a password or a code \
+     they type is masked in what you read, so use this in place of asking them to send one in \
+     the conversation. This browser cannot use a passkey kept on their own phone or computer: a \
      website that asks for one has to be signed in to another way, such as with a code. A \
      website they sign in to stays signed in for later sessions.\n\n\
      The result is what `browser_navigate` returns: the snapshot, with new refs that replace \

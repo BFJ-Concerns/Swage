@@ -2708,6 +2708,7 @@ async fn a_person_signs_in_for_an_agent_and_the_site_stays_signed_in() {
     assert!(output.contains("Signed in as Ada"), "{output}");
     // The page repeats the password, as a careless site might.
     assert!(output.contains("Your password is"), "{output}");
+    assert!(output.contains("ada@example.org"), "{output}");
     assert_nothing_typed("the page the agent has back", &handed_back.to_string());
     agent
         .snapshot()
@@ -2902,6 +2903,144 @@ async fn a_question_waits_for_a_person_who_is_part_way_through_what_it_asks() {
         }
         host.shutdown().await;
     }
+}
+
+/// The agent reads the names and addresses a person typed as it reads any
+/// page, in the fields and where the page says them again. A password, a
+/// code, and text typed where no field says what it is for are kept from it,
+/// and so is any picture of the page while a field holds one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_is_kept_from_the_passwords_and_codes_a_person_typed_and_reads_the_rest() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let site = SignInSite::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let mut browser = browser_config_with_screenshots(
+        &binary,
+        temp.path(),
+        "127.0.0.1".into(),
+        BrowserScreenshotPolicy::default(),
+    );
+    browser.allow_hosts.push("localhost".into());
+    let (router, _addr, host) = start_browser_tool_server(
+        temp.path(),
+        ChannelProvider::new("browser-channel-model", vec![]),
+        browser.clone(),
+        Arc::new(SqliteStorage::in_memory().expect("storage")),
+    )
+    .await;
+    let conversation = async || {
+        let (_, body) = http(&router, "POST", "/api/conversations").await;
+        body["id"].as_str().expect("conversation id").to_owned()
+    };
+    // One field, by itself, on a page of its own.
+    let given = async |path: &str, inputs: &dyn Fn(&Value) -> Value| {
+        let session = conversation().await;
+        let agent = BrowserTurn::new(host.clone(), session.clone(), &browser);
+        agent.navigate(&site.url(path)).await.expect("open");
+        let (status, page) = send_json(
+            &router,
+            "/api/browser-pages",
+            json!({"session_id": session}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let page = page["id"].as_str().expect("page id").to_owned();
+        let shown = view_until(&router, &page, |view| {
+            parts(view).any(|part| part["kind"] == "heading")
+        })
+        .await;
+        act(&router, &page, inputs(&shown)).await;
+        let (status, body) = send_json(
+            &router,
+            &format!("/api/browser-pages/{page}/close"),
+            json!({"finished": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let read = agent.snapshot().await.expect("the page is back").output;
+        let picture = agent.screenshot_after_action().await.expect("capture");
+        (agent, read, picture)
+    };
+    let fill = |field: &'static str, text: &'static str| move |view: &Value| json!([{"kind": "fill", "reference": reference(view, "field", field), "text": text}]);
+
+    for (field, text) in [
+        ("Email", "ada@example.org"),
+        ("Name", "Ada Lovelace"),
+        ("About", "Writes notes"),
+        ("Phone", "02079460000"),
+    ] {
+        let (_, read, picture) = given("/fields", &|view| {
+            assert!(part(view, "choice", "Language").is_some(), "{view}");
+            fill(field, text)(view)
+        })
+        .await;
+        assert!(read.contains(&format!("Typed: {text}")), "{field}: {read}");
+        assert!(
+            read.contains(&format!("value=\"{text}\"")),
+            "{field}: {read}"
+        );
+        assert!(picture.is_some(), "{field}: a picture is taken");
+    }
+
+    for (field, text) in [
+        ("Password", "correct-horse"),
+        ("Shown password", "battery-staple"),
+        ("One-time code", "493817"),
+        ("Digits", "602214"),
+    ] {
+        let (agent, read, picture) = given("/fields", &fill(field, text)).await;
+        assert!(read.contains("Typed: "), "{field}: {read}");
+        assert!(!read.contains(text), "{field}: {read}");
+        assert!(picture.is_none(), "{field}: no picture is taken");
+        // The website goes on, and shows none of it.
+        let on = agent.navigate(&site.url("/fields")).await.expect("go on");
+        assert!(on.output.contains("Every kind of field"), "{}", on.output);
+        let picture = agent.screenshot_after_action().await.expect("capture");
+        assert!(picture.is_some(), "{field}: a picture of the next page");
+    }
+
+    // A box for each digit, which the page moves along by itself: none is
+    // long enough to look for, and together they are the code.
+    let (_, read, picture) = given("/fields", &|view| {
+        json!([
+            {"kind": "press", "reference": reference(view, "button", "Go to the boxes")},
+            {"kind": "text", "text": "8675"},
+        ])
+    })
+    .await;
+    assert!(read.contains("Boxes: "), "{read}");
+    for typed in ["8675", "\"8\"", "\"6\"", "\"7\"", "\"5\""] {
+        assert!(!read.contains(typed), "{read}");
+    }
+    assert!(picture.is_none(), "no picture is taken of the boxes");
+
+    // A script turns the password into plain text and back as it is asked to.
+    let (_, read, _) = given("/fields", &|view| {
+        json!([
+            {"kind": "press", "reference": reference(view, "button", "Show it")},
+            {"kind": "fill", "reference": reference(view, "field", "Password"), "text": "open-sesame"},
+        ])
+    })
+    .await;
+    assert!(!read.contains("open-sesame"), "{read}");
+
+    // The frame is another website's, so nothing says what its field is for.
+    // It sends what is typed to the page around it.
+    let (_, read, _) = given("/around-a-frame", &|_| {
+        json!([
+            {"kind": "pointer", "phase": "down", "x": 60.0, "y": 20.0},
+            {"kind": "pointer", "phase": "up", "x": 60.0, "y": 20.0},
+            {"kind": "text", "text": "elsewhere-typed"},
+            {"kind": "key", "key": "Enter"},
+        ])
+    })
+    .await;
+    assert!(read.contains("Framed: "), "{read}");
+    assert!(!read.contains("elsewhere-typed"), "{read}");
+    host.shutdown().await;
 }
 
 /// A page drawn again and again for a phone that looks on lays itself out in
@@ -4874,6 +5013,9 @@ impl SignInSite {
             .route("/code", get(code_page).post(code_step))
             .route("/elsewhere", get(elsewhere_page))
             .route("/window", get(window_page))
+            .route("/fields", get(fields_page))
+            .route("/around-a-frame", get(around_a_frame_page))
+            .route("/framed", get(framed_page))
             .route("/touch", get(touch_page))
             .route("/allow", get(|| async { sent_on(SIGNED_IN, "/allowed") }))
             .route("/allowed", get(allowed_page));
@@ -4924,7 +5066,7 @@ async fn account_page(headers: HeaderMap) -> impl IntoResponse {
     if holds(&headers, SIGNED_IN) {
         Html(format!(
             "<!doctype html><title>Account</title><h1>Signed in as Ada</h1>\
-             <p>Your password is {SITE_PASSWORD}</p>"
+             <p>ada@example.org</p><p>Your password is {SITE_PASSWORD}</p>"
         ))
         .into_response()
     } else {
@@ -5022,6 +5164,67 @@ async fn allowed_page() -> Html<&'static str> {
     )
 }
 
+/// A field of each kind, and what is typed in them said again by the page.
+async fn fields_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Fields</title>
+        <h1>Every kind of field</h1>
+        <p id="typed"></p><p id="boxes"></p>
+        <label>Email <input type="email"></label>
+        <label>Name <input></label>
+        <label>About <textarea></textarea></label>
+        <label>Language <select><option>English</option><option>French</option></select></label>
+        <label>Phone <input type="tel" autocomplete="tel"></label>
+        <label>Password <input id="password" type="password"></label>
+        <button onclick="password.type = 'text'">Show it</button>
+        <label>Shown password <input autocomplete="current-password"></label>
+        <label>One-time code <input autocomplete="one-time-code"></label>
+        <label>Digits <input inputmode="numeric"></label>
+        <button onclick="box[0].focus()">Go to the boxes</button>
+        <div>
+            <input name="box" aria-label="First" maxlength="1"><input name="box" aria-label="Second" maxlength="1">
+            <input name="box" aria-label="Third" maxlength="1"><input name="box" aria-label="Fourth" maxlength="1">
+        </div>
+        <script>
+        const box = document.getElementsByName("box");
+        addEventListener("input", (event) => {
+            const boxes = Array.from(box);
+            const at = boxes.indexOf(event.target);
+            if (at < 0) {
+                typed.textContent = "Typed: " + event.target.value;
+                return;
+            }
+            boxes[at + 1]?.focus();
+            document.getElementById("boxes").textContent = "Boxes: " + boxes.map((one) => one.value).join("");
+        });
+        </script>"#,
+    )
+}
+
+/// Another website's frame, with what is typed in it said again by the page
+/// around it.
+async fn around_a_frame_page(headers: HeaderMap) -> Html<String> {
+    let port = headers["host"]
+        .to_str()
+        .expect("the host this site was asked for by")
+        .rsplit(':')
+        .next()
+        .expect("the site's port");
+    Html(format!(
+        r#"<!doctype html>
+        <title>Around another website</title>
+        <style>iframe {{ position: fixed; left: 0; top: 0; width: 300px; height: 60px; border: 0 }}
+        body {{ margin-top: 80px }}</style>
+        <iframe title="Another website" src="http://localhost:{port}/framed"></iframe>
+        <h1>Around another website</h1>
+        <p id="framed"></p>
+        <script>
+        addEventListener("message", (event) => {{ framed.textContent = "Framed: " + event.data; }});
+        </script>"#
+    ))
+}
+
 /// A button at the edge of whatever room the page has, counting its presses.
 async fn touch_page() -> Html<&'static str> {
     Html(
@@ -5035,6 +5238,17 @@ async fn touch_page() -> Html<&'static str> {
         const say = () => { wide.textContent = innerWidth + " wide"; };
         addEventListener("resize", say);
         say();
+        </script>"#,
+    )
+}
+
+async fn framed_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <style>body { margin: 0 } input { width: 280px; height: 40px }</style>
+        <input aria-label="Framed field">
+        <script>
+        addEventListener("input", (event) => parent.postMessage(event.target.value, "*"));
         </script>"#,
     )
 }

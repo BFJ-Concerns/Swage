@@ -6,7 +6,10 @@
 // number makes the element's reference. An element keeps its number for as
 // long as the document lasts, so a control a client is showing goes on
 // meaning the same one while the page changes around it.
-(context, limit) => {
+//
+// `kindOf` tells a field's kind, and remembers one it has seen hide what is
+// typed in it.
+(context, limit, kindOf) => {
   const LONGEST_TEXT = 2000;
   const MOST_OPTIONS = 400;
 
@@ -110,6 +113,7 @@
 
   const field = (element, value, type, multiline) => {
     const secret = type === "password";
+    kindOf(element);
     add({
       kind: "field",
       reference: referenceTo(element),

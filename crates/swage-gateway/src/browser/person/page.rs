@@ -24,6 +24,7 @@ use chromiumoxide::cdp::browser_protocol::page::{
     NavigateToHistoryEntryParams, ReloadParams,
 };
 use chromiumoxide::cdp::browser_protocol::target::{CloseTargetParams, TargetId};
+use chromiumoxide::cdp::js_protocol::runtime::CallFunctionOnParams;
 use chromiumoxide::error::CdpError;
 use futures::StreamExt;
 use reqwest::Url;
@@ -39,10 +40,13 @@ use uuid::Uuid;
 
 use super::super::render::{RefEntry, ax_value_string};
 use super::super::session_pages::PageUse;
-use super::super::{BrowserProcess, OwnPort, PageSession, SiteGate, destination_of};
+use super::super::{
+    BrowserProcess, OwnPort, PageSession, SiteGate, destination_of, resolve_object,
+};
 use super::PersonPageError;
-use super::reading::{self, Act, Next, Reading};
+use super::reading::{self, Act, FieldKind, Next, Reading};
 use super::typing::{self, Modifiers, Typed, Typing};
+use crate::tool::browser::hand_over_definition;
 
 /// How long a view waits for the page to change before it is answered with
 /// the page as it was.
@@ -92,8 +96,9 @@ impl Size {
 }
 
 /// A page the person is using themselves. No agent's call reaches it until
-/// it is handed back, and nothing they type on it is kept past that but in
-/// memory, to keep it out of what the agent is shown of the page.
+/// it is handed back. Of what they type on it only passwords and codes are
+/// kept past that, in memory, to keep them out of what the agent is shown of
+/// the page.
 pub(crate) struct PersonPage {
     pub(super) id: Uuid,
     pub(super) session_id: Option<Uuid>,
@@ -528,9 +533,8 @@ impl PersonPage {
                 self.use_part(&page, &reference, Act::Press).await?;
             }
             BrowserPageInput::Fill { reference, text } => {
-                self.now().typed.add(&text);
-                self.now().typed.end_run();
                 self.use_part(&page, &reference, Act::Fill(&text)).await?;
+                self.now().typed.end_run();
             }
             BrowserPageInput::Choose {
                 reference,
@@ -644,9 +648,20 @@ impl PersonPage {
     }
 
     async fn type_text(&self, page: &Page, text: &str) {
-        self.now().typed.add(text);
+        let before = self.cursor_field(page).await;
+        self.now().typed.add(text, before);
         self.answer(page, typing::type_on(page, Typing::of(text)))
             .await;
+        // The page may have moved the cursor on part-way.
+        if before == FieldKind::Open && self.cursor_field(page).await == FieldKind::Kept {
+            self.now().typed.add(text, FieldKind::Kept);
+        }
+    }
+
+    async fn cursor_field(&self, page: &Page) -> FieldKind {
+        self.answer(page, reading::cursor_field(page))
+            .await
+            .unwrap_or(FieldKind::Kept)
     }
 
     async fn use_part(
@@ -676,8 +691,7 @@ impl PersonPage {
                 ));
             }
             Next::Type if !text.is_empty() => {
-                self.answer(page, typing::type_on(page, Typing::of(text)))
-                    .await;
+                self.type_text(page, text).await;
                 return Ok(());
             }
             // Nothing replaces what is selected.
@@ -759,7 +773,8 @@ impl PersonPage {
         }
         if let Some(text) = &text {
             let mut now = self.now();
-            now.typed.add(text);
+            // A message does not say what it wants the text for.
+            now.typed.add(text, FieldKind::Kept);
             now.typed.end_run();
         }
         let mut answer = HandleJavaScriptDialogParams::new(accept);
@@ -790,8 +805,8 @@ impl PersonPage {
     }
 
     /// End the person's use of the page. One they finished with goes back to
-    /// the conversation it came from, without what they typed; any other
-    /// closes.
+    /// the conversation it came from, without the passwords and codes they
+    /// typed; any other closes.
     pub(super) async fn close(self: &Arc<Self>, finished: bool, idle: Duration) -> ClosedPage {
         self.closed.cancel();
         let _acting = self.acting.lock().await;
@@ -838,15 +853,15 @@ impl PersonPage {
         }
     }
 
-    /// Make the page the agent's again, keeping from it what the person typed.
-    /// Gives the host of the page it is on.
+    /// Make the page the agent's again, keeping from it the passwords and codes
+    /// the person typed. Gives the host of the page it is on.
     async fn hand_back(
         &self,
         session: &mut PageSession,
         typed: Typed,
     ) -> Result<Option<String>, CdpError> {
         if typed.anything() {
-            mask_filled_fields(session).await?;
+            keep_filled_fields(session).await?;
         }
         self.now().size = AGENTS_SIZE;
         self.lay_out(&session.page).await?;
@@ -868,9 +883,10 @@ impl PersonPage {
     }
 }
 
-/// Keep the agent from what the page's fields hold, which may be too short to
-/// look for in its words: a digit of a code in a box of its own.
-async fn mask_filled_fields(session: &mut PageSession) -> Result<(), CdpError> {
+/// Keep the agent from what the page's fields for passwords and codes hold,
+/// which may be too short to look for in its words: a digit of a code in a box
+/// of its own.
+async fn keep_filled_fields(session: &mut PageSession) -> Result<(), CdpError> {
     session
         .page
         .execute(EnableAccessibilityParams::default())
@@ -888,13 +904,39 @@ async fn mask_filled_fields(session: &mut PageSession) -> Result<(), CdpError> {
             "textbox" | "searchbox" | "spinbutton" | "combobox"
         );
         let filled = ax_value_string(node.value.as_ref()).is_some_and(|value| !value.is_empty());
-        if let Some(backend_node_id) = node.backend_dom_node_id.filter(|_| field && filled) {
-            session
-                .mask_ref_target(&filled_field(backend_node_id))
-                .await;
+        if let Some(field) = node.backend_dom_node_id.filter(|_| field && filled)
+            && kind_of(&session.page, field).await == FieldKind::Kept
+        {
+            session.mask_ref_target(&filled_field(field)).await;
+            session.kept_fields.insert(field);
         }
     }
     Ok(())
+}
+
+async fn kind_of(page: &Page, field: BackendNodeId) -> FieldKind {
+    let asked = async {
+        let object = resolve_object(page, field, hand_over_definition::NAME)
+            .await
+            .map_err(|error| CdpError::msg(error.to_string()))?;
+        let ask = CallFunctionOnParams::builder()
+            .function_declaration(format!(
+                "function () {{ return ({})(this); }}",
+                reading::FIELD_KIND
+            ))
+            .object_id(object)
+            .return_by_value(true)
+            .build()
+            .map_err(CdpError::msg)?;
+        page.execute(ask).await
+    };
+    match asked.await {
+        Ok(answer) => FieldKind::told(answer.result.result.value.as_ref()),
+        Err(error) => {
+            debug!(%error, "a filled field did not tell its kind");
+            FieldKind::Kept
+        }
+    }
 }
 
 fn filled_field(backend_node_id: BackendNodeId) -> RefEntry {

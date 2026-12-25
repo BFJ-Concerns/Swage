@@ -281,7 +281,9 @@ struct SiteGate {
     acting: Option<LoaderId>,
     held: usize,
     released: u64,
-    // Keep values for the page's lifetime, including after rotation.
+    /// What was typed on the page that no agent may see: registered secrets,
+    /// and passwords and codes the person typed. Kept for the page's
+    /// lifetime, including after rotation.
     typed_secrets: Vec<String>,
     /// Woken when a refusal is recorded in `stopped`. A request failed as
     /// aborted keeps the page's document, so a navigation command waiting
@@ -760,6 +762,9 @@ struct PageSession {
     refs: RefTable,
     masked_backend_nodes: HashSet<BackendNodeId>,
     masked_selectors: HashSet<String>,
+    /// Fields that hold a password or a code the person typed. No picture is
+    /// taken of the page while one is on it.
+    kept_fields: HashSet<BackendNodeId>,
     snapshot_seq: u64,
 }
 
@@ -1186,6 +1191,7 @@ impl BrowserTurn {
                 if !same_document {
                     page.masked_backend_nodes.clear();
                     page.masked_selectors.clear();
+                    page.kept_fields.clear();
                 }
                 let (observation, _) = self.observe_locked(page, BrowserActionKind::Read).await
                     .map_err(|error| mask_browser_error(error, &self.page_secrets(page)))?;
@@ -2362,6 +2368,20 @@ fn snapshot_may_hold(
         })
 }
 
+fn snapshot_holds_field(
+    snapshot: &chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotReturns,
+    fields: &HashSet<BackendNodeId>,
+) -> bool {
+    snapshot.documents.iter().any(|document| {
+        document
+            .nodes
+            .backend_node_id
+            .iter()
+            .flatten()
+            .any(|node| fields.contains(node))
+    })
+}
+
 const NO_PAGE: &str = "navigate first with browser_navigate before acting on the page";
 
 /// What the browser enters when typing: text the call gave, or a registered
@@ -2672,6 +2692,7 @@ impl PageSession {
             refs: HashMap::new(),
             masked_backend_nodes: HashSet::new(),
             masked_selectors: HashSet::new(),
+            kept_fields: HashSet::new(),
             snapshot_seq: 0,
         })
     }
@@ -2862,7 +2883,7 @@ impl PageSession {
     /// its readable content is clear.
     async fn may_show_secret(&self, secrets: &[String]) -> bool {
         use chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotParams;
-        if secrets.is_empty() {
+        if secrets.is_empty() && self.kept_fields.is_empty() {
             return false;
         }
         // Chromium requires the style list, and the client leaves an empty
@@ -2876,7 +2897,8 @@ impl PageSession {
                     .unwrap_or_else(|e| e.into_inner())
                     .typed_secrets
                     .is_empty();
-                snapshot_may_hold(&snapshot.result, secrets, typed_secret)
+                snapshot_holds_field(&snapshot.result, &self.kept_fields)
+                    || snapshot_may_hold(&snapshot.result, secrets, typed_secret)
             }
             Err(error) => {
                 debug!(%error, "the page could not be read for secrets");

@@ -1609,13 +1609,25 @@ part of the page that belongs to another website, as some "I am not a robot"
 checks do, is in the picture only.
 
 While you have a session's page, its agent can neither see nor use it. When
-you hand it back, the agent carries on from what the page then shows. What
-you typed goes to the website: it is in no record or log. What you typed of
-four characters or more is masked wherever the page repeats it to the agent,
-and so is every field you left filled in. The audit trail records that you
-took a page and handed it back, with the website's address and nothing else
-of the page. Handing a page back also lets that session's agent read the
-website it is on.
+you hand it back, the agent carries on from what the page then shows, and
+reads it as it reads any page: a name or an email address you typed, for
+instance, where the page shows it. It does not get a password or a code:
+
+- What you typed in a field for a password, or in one the website marks as
+  being for a one-time code, is masked from it.
+- So is what you typed where Swage could not tell what the field was for: a
+  field for digits, or for a single character, that does not say why it wants
+  them; a part of the page that belongs to another website; or a message the
+  website shows.
+
+It is masked in the field, and wherever the page repeats four characters or
+more of it, for as long as the page is open. The agent gets no picture of the
+page while it shows.
+
+Nothing you type goes into a record or a log. The audit trail records that
+you took a page and handed it back, with the website's address and nothing
+else of the page. Handing a page back also lets that session's agent read
+the website it is on.
 
 A page you leave open closes after thirty minutes without your looking at it.
 Its agent is not given it, and is told that the step was not taken. If you

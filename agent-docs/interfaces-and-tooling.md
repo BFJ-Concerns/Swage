@@ -2872,9 +2872,17 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
 - The timer of a `sign_in` question stands still while the person has the
   page (`ToolQuestion::under_way`, `QuestionClock`), and its stored
   `timeout_at` is null meanwhile. It runs on if the browser stops.
-- What was typed is held in memory only, as runs of four characters or more,
-  and joins `SiteGate::typed_secrets` when the page is handed back; fields
-  left filled are masked by element. The debug output of these requests names
+- What the agent is kept from is decided by the field typed in
+  (`person/field_kind.js`), asked before and after the typing. Kept: a
+  password field, one that was one earlier or that hides its text,
+  `autocomplete` of `one-time-code`, `current-password` or `new-password`, a
+  field for digits or one character with no `autocomplete` purpose, a
+  JavaScript prompt, and anywhere a script cannot find the field, as in a
+  frame of another origin. Everything else is read as the page shows it.
+- What is kept is held in memory only, as runs of four characters or more,
+  and joins `SiteGate::typed_secrets` when the page is handed back. Fields of
+  those kinds left filled are masked by element, and no screenshot is taken
+  while one is on the page (`PageSession::kept_fields`). The debug output of these requests names
   their kind alone, and the log filter caps the browser's transport libraries
   at `info`, below the level at which they write messages
   (`startup.rs::build_log_filter`).

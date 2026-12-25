@@ -201,7 +201,7 @@ describe("a page as a picture", () => {
 describe("the ways out", () => {
   it("hands a session's page back to its agent", async () => {
     await open(showing({}));
-    expect(document.body.textContent).toContain("The agent sees nothing of the page until you hand it back.");
+    expect(document.body.textContent).toContain("The agent sees nothing of the page until you hand it back, and never a password or a code you typed.");
     button("Hand it back to the agent").click();
     await vi.waitFor(() => expect(onNavigate).toHaveBeenCalledWith("/conversations/session-1"));
     expect(generated.closeBrowserPage).toHaveBeenCalledWith("page-1", { finished: true });

@@ -17,6 +17,8 @@ use swage_protocol::client::browser_page::BrowserPagePart;
 
 const READ_PARTS: &str = include_str!("read_parts.js");
 const USE_PART: &str = include_str!("use_part.js");
+const CURSOR_FIELD: &str = include_str!("cursor_field.js");
+pub(super) const FIELD_KIND: &str = include_str!("field_kind.js");
 const WORLD: &str = "swage";
 
 /// The most parts of a page one view carries. A page with more is told as
@@ -91,14 +93,59 @@ async fn read_document(
     frame: &FrameId,
     room: usize,
 ) -> Result<DocumentReading, CdpError> {
+    let context = world_in(page, frame).await?;
+    let read = format!("({READ_PARTS})({}, {room}, {FIELD_KIND})", context.inner());
+    let read = run(page, context, read, false).await?;
+    Ok(serde_json::from_value(read)?)
+}
+
+async fn world_in(page: &Page, frame: &FrameId) -> Result<ExecutionContextId, CdpError> {
     let mut world = CreateIsolatedWorldParams::new(frame.clone());
     // Chromium answers with the world it already made under this name, for
     // as long as the document lasts.
     world.world_name = Some(WORLD.to_owned());
-    let context = page.execute(world).await?.result.execution_context_id;
-    let read = format!("({READ_PARTS})({}, {room})", context.inner());
-    let read = run(page, context, read, false).await?;
-    Ok(serde_json::from_value(read)?)
+    Ok(page.execute(world).await?.result.execution_context_id)
+}
+
+/// Whether what is typed in a field is kept from the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FieldKind {
+    /// An ordinary field, which the agent reads as it reads the page.
+    Open,
+    /// One for a password or a code, or whose kind cannot be told.
+    Kept,
+}
+
+impl FieldKind {
+    /// The kind as `field_kind.js` names it.
+    pub(super) fn told(answer: Option<&Value>) -> Self {
+        match answer.and_then(Value::as_str) {
+            Some("open") => Self::Open,
+            _ => Self::Kept,
+        }
+    }
+}
+
+/// The kind of the field that has the page's cursor. The documents a script
+/// cannot enter, such as a frame of another site, do not tell.
+pub(super) async fn cursor_field(page: &Page) -> Result<FieldKind, CdpError> {
+    let tree = page
+        .execute(GetFrameTreeParams::default())
+        .await?
+        .result
+        .frame_tree;
+    for frame in std::iter::once(&tree.frame.id).chain(frames_inside(&tree)) {
+        // A frame can go while the page is being read.
+        let Ok(context) = world_in(page, frame).await else {
+            continue;
+        };
+        let asked = format!("({CURSOR_FIELD})({FIELD_KIND})");
+        let kind = run(page, context, asked, false).await?;
+        if !matches!(kind.as_str(), Some("elsewhere" | "frame")) {
+            return Ok(FieldKind::told(Some(&kind)));
+        }
+    }
+    Ok(FieldKind::Kept)
 }
 
 async fn run(

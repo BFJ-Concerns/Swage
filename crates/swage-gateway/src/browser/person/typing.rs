@@ -7,6 +7,8 @@ use chromiumoxide::error::CdpError;
 use chromiumoxide::keys::{KeyDefinition, get_key_definition};
 use chromiumoxide::{Command, Page};
 
+use super::reading::FieldKind;
+
 /// The keys held down with another, as Chromium's input commands count them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Modifiers(i64);
@@ -125,9 +127,9 @@ fn strokes(
     (down, stroke(DispatchKeyEventType::KeyUp))
 }
 
-/// What the person has typed on a page, each run of it apart: what went into
-/// one field, as far as the keys tell. The page may show any of it again, and
-/// the agent is given none of it.
+/// The passwords and codes the person has typed on a page, each run of them
+/// apart: what went into one field, as far as the keys tell. The page may show
+/// any of it again, and the agent is given none of it.
 #[derive(Default)]
 pub(super) struct Typed {
     run: String,
@@ -140,7 +142,12 @@ pub(super) struct Typed {
 const SHORTEST_KEPT_RUN: usize = 4;
 
 impl Typed {
-    pub(super) fn add(&mut self, text: &str) {
+    /// `text` was typed in a field of `kind`.
+    pub(super) fn add(&mut self, text: &str, kind: FieldKind) {
+        if kind == FieldKind::Open {
+            self.end_run();
+            return;
+        }
         self.anything |= !text.is_empty();
         self.run.push_str(text);
     }
@@ -228,14 +235,14 @@ mod tests {
         let mut typed = Typed::default();
         assert!(!typed.anything());
         for letter in ["h", "u", "n", "t", "r", "r"] {
-            typed.add(letter);
+            typed.add(letter, FieldKind::Kept);
         }
         typed.rub_out();
-        typed.add("e");
+        typed.add("e", FieldKind::Kept);
         typed.end_run();
-        typed.add("42");
+        typed.add("42", FieldKind::Kept);
         typed.end_run();
-        typed.add("123456");
+        typed.add("123456", FieldKind::Kept);
         assert!(typed.anything());
         assert_eq!(typed.into_runs(), ["huntre", "123456"]);
     }
@@ -243,8 +250,20 @@ mod tests {
     #[test]
     fn a_short_run_still_says_that_something_was_typed() {
         let mut typed = Typed::default();
-        typed.add("42");
+        typed.add("42", FieldKind::Kept);
         assert!(typed.anything());
         assert!(typed.into_runs().is_empty());
+    }
+
+    #[test]
+    fn an_ordinary_field_leaves_nothing_behind_and_parts_what_is_kept() {
+        let mut typed = Typed::default();
+        typed.add("ada@example.org", FieldKind::Open);
+        typed.rub_out();
+        assert!(!typed.anything());
+        typed.add("hunter2", FieldKind::Kept);
+        typed.add("Ada", FieldKind::Open);
+        typed.add("493817", FieldKind::Kept);
+        assert_eq!(typed.into_runs(), ["hunter2", "493817"]);
     }
 }

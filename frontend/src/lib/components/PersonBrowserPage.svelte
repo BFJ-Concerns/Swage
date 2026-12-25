@@ -161,7 +161,7 @@
       <h1>{view?.title || "Use a website yourself"}</h1>
       <p class="lead">
         {#if sessionId}
-          What you type here goes to the website. The agent sees nothing of the page until you hand it back.
+          What you type here goes to the website. The agent sees nothing of the page until you hand it back, and never a password or a code you typed.
         {:else}
           What you type here goes to the website, and to no agent. Once you have signed in, the browser stays signed in.
         {/if}
