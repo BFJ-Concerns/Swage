@@ -88,6 +88,7 @@ struct SandboxToolContext {
     stop: CallStop,
     working_directory: PathBuf,
     tool_output_directory: Option<PathBuf>,
+    environment: Vec<(String, String)>,
     // Allowed paths are empty by default; the Landlock layer enforces kernel-
     // level restrictions, so the context doesn't need to duplicate them.
 }
@@ -115,6 +116,10 @@ impl ToolContext for SandboxToolContext {
 
     fn tool_output_directory(&self) -> Option<&Path> {
         self.tool_output_directory.as_deref()
+    }
+
+    fn call_environment(&self) -> &[(String, String)] {
+        &self.environment
     }
 
     fn allowed_paths(&self) -> &[PathBuf] {
@@ -168,6 +173,7 @@ pub(crate) async fn run_loop(
                 request_id,
                 tool_name,
                 parameters,
+                environment,
             } => {
                 match tool_map.get(&tool_name) {
                     Some(tool) => {
@@ -175,6 +181,7 @@ pub(crate) async fn run_loop(
                             stop: CallStop::default(),
                             working_directory: working_directory.clone(),
                             tool_output_directory: tool_output_directory.clone(),
+                            environment: environment.into_iter().collect(),
                         };
                         let start = Instant::now();
                         let outcome = execute_until_cancelled(
@@ -529,6 +536,7 @@ mod tests {
             request_id: "req-hang".into(),
             tool_name: "hang".into(),
             parameters: json!({}),
+            environment: Default::default(),
         })
         .await
         .unwrap();
@@ -624,6 +632,7 @@ mod tests {
             request_id: "req-1".into(),
             tool_name: "echo".into(),
             parameters: json!({"text": "hello sandbox"}),
+            environment: Default::default(),
         })
         .await
         .unwrap();
@@ -662,6 +671,7 @@ mod tests {
             request_id: "req-2".into(),
             tool_name: "nonexistent_tool".into(),
             parameters: json!({}),
+            environment: Default::default(),
         })
         .await
         .unwrap();
@@ -698,6 +708,7 @@ mod tests {
             request_id: "req-3".into(),
             tool_name: "fail".into(),
             parameters: json!({}),
+            environment: Default::default(),
         })
         .await
         .unwrap();
@@ -768,6 +779,7 @@ mod tests {
             request_id: "req-time".into(),
             tool_name: "echo".into(),
             parameters: json!({"x": 1}),
+            environment: Default::default(),
         })
         .await
         .unwrap();
@@ -812,6 +824,7 @@ mod tests {
             request_id: "req-hang".into(),
             tool_name: "hang".into(),
             parameters: json!({}),
+            environment: Default::default(),
         })
         .await
         .unwrap();
@@ -850,6 +863,7 @@ mod tests {
             request_id: "req-next".into(),
             tool_name: "fail".into(),
             parameters: json!({}),
+            environment: Default::default(),
         })
         .await
         .unwrap();

@@ -253,6 +253,7 @@ mod tests {
             request_id: "req-99".into(),
             tool_name: "fs_read".into(),
             parameters: serde_json::json!({"path": "/tmp/test"}),
+            environment: Default::default(),
         };
         sender.send(&msg).await.unwrap();
 
@@ -262,6 +263,7 @@ mod tests {
                 request_id,
                 tool_name,
                 parameters,
+                ..
             } => {
                 assert_eq!(request_id, "req-99");
                 assert_eq!(tool_name, "fs_read");

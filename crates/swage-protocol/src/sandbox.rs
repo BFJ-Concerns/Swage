@@ -1,5 +1,7 @@
 //! Host–child messages and launch policy for the tool sandbox.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,6 +40,10 @@ pub enum IpcMessage {
         request_id: String,
         tool_name: String,
         parameters: Value,
+        /// What the programs this call starts have in their environment
+        /// beside the sandbox's own.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        environment: BTreeMap<String, String>,
     },
 
     /// Agent returns the outcome of a tool invocation.

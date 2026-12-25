@@ -1663,6 +1663,14 @@
     "LoginFetchRequest": {
       "description": "What a program asks of a stored login, by the name the login is listed as,\non the private IPC socket of the run it belongs to.",
       "properties": {
+        "call": {
+          "description": "The call the program belongs to, as that call's environment names it\nwhere the person allowed the call a login once.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "name": {
           "type": "string"
         },

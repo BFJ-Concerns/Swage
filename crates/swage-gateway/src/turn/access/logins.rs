@@ -1,6 +1,7 @@
 //! The logins among what a turn may use, and a program of the turn fetching
 //! one (`crate::login`).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -15,7 +16,9 @@ use swage_tool::run_access::{NEEDS, REFUSED, RunAccess, names_needs};
 use swage_tool::tool::Tool;
 
 use super::{Decision, NamedBy, NamingCall, TurnAccess, lacked};
-use crate::login::{LoginServer, NoLogin, PROGRAM, add_to, name_asked_for, named, resource};
+use crate::login::{
+    CALL_ENV, LoginServer, NoLogin, PROGRAM, add_to, name_asked_for, named, resource,
+};
 use crate::secret::{GLOBAL_SCOPE, SITE_SCOPE, is_login};
 use crate::turn::Uuid;
 
@@ -29,39 +32,43 @@ pub(in crate::turn) struct TurnLogins {
     run: Mutex<Option<RunningIn>>,
     /// The fetches refused since a command's result last said so.
     refused: Mutex<Vec<LackedResource>>,
-    /// What the person allowed once to each call now running.
-    allowed_once: Mutex<Vec<Resource>>,
+    /// What the person allowed once to each call now running, by the id the
+    /// call's programs ask with.
+    allowed_once: Mutex<HashMap<Uuid, Vec<Resource>>>,
 }
 
-/// The logins the person allowed once to one call. A program of the turn can
-/// fetch them until this is dropped.
+/// The logins the person allowed once to one call. A program that has
+/// [`Self::environment`] can fetch them until this is dropped, and none of the
+/// turn's other programs can.
 pub(crate) struct LoginsOfOneCall<'a> {
     access: &'a TurnAccess,
-    logins: Vec<Resource>,
+    /// The id the call's programs ask with, once a login was allowed.
+    call: Option<Uuid>,
 }
 
 impl<'a> LoginsOfOneCall<'a> {
     pub(super) fn none(access: &'a TurnAccess) -> Self {
-        Self {
-            access,
-            logins: Vec::new(),
-        }
+        Self { access, call: None }
     }
 
     pub(super) fn add(&mut self, login: Resource) {
-        lock(&self.access.logins.allowed_once).push(login.clone());
-        self.logins.push(login);
+        let call = *self.call.get_or_insert_with(Uuid::new_v4);
+        lock(&self.access.logins.allowed_once)
+            .entry(call)
+            .or_default()
+            .push(login);
+    }
+
+    /// What the call's programs show that they are its own with.
+    pub(crate) fn environment(&self) -> Option<(String, String)> {
+        self.call.map(|call| (CALL_ENV.into(), call.to_string()))
     }
 }
 
 impl Drop for LoginsOfOneCall<'_> {
     fn drop(&mut self) {
-        let mut allowed = lock(&self.access.logins.allowed_once);
-        for login in &self.logins {
-            // Another call running beside this one may have its own yes.
-            if let Some(at) = allowed.iter().position(|other| other == login) {
-                allowed.swap_remove(at);
-            }
+        if let Some(call) = self.call {
+            lock(&self.access.logins.allowed_once).remove(&call);
         }
     }
 }
@@ -223,9 +230,11 @@ impl TurnAccess {
         };
         let wanted = resource(login);
         let mut access = self.now().await;
-        access
-            .own
-            .extend(lock(&self.logins.allowed_once).iter().cloned());
+        if let Some(call) = asked.call
+            && let Some(allowed) = lock(&self.logins.allowed_once).get(&call)
+        {
+            access.own.extend(allowed.iter().cloned());
+        }
         let standing = access.standing(&wanted);
         match standing {
             Standing::Has => {}

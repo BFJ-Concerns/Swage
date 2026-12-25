@@ -542,11 +542,12 @@ impl Sandbox for TurnSandbox {
         Ok(())
     }
 
-    async fn execute_tool_with_stop(
+    async fn execute_tool_in_call(
         &self,
         tool_name: &str,
         params: serde_json::Value,
         stop: Option<&swage_tool::call_stop::CallStop>,
+        environment: &[(String, String)],
     ) -> Result<swage_sandbox::ToolCallResult, swage_core::SandboxError> {
         if self.ended.is_cancelled() {
             return Err(swage_core::SandboxError::Unavailable {
@@ -563,7 +564,7 @@ impl Sandbox for TurnSandbox {
                 message: "this turn runs no sandbox process".into(),
             })?;
         sandbox
-            .execute_tool_with_stop(tool_name, params, stop)
+            .execute_tool_in_call(tool_name, params, stop, environment)
             .await
     }
 

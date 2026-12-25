@@ -112,6 +112,8 @@ pub struct GatewayToolContext {
     /// What a program this call starts on the host fetches logins with
     /// (`crate::login`).
     program_environment: Vec<(String, String)>,
+    /// What the programs of this call show that they are its own with.
+    call_environment: Vec<(String, String)>,
     /// What the turn may use, where this context was built inside one.
     turn_access: Option<Arc<crate::turn::TurnAccess>>,
     /// The registered secret this call's parameters named by reference, as
@@ -164,6 +166,7 @@ impl GatewayToolContext {
             call_admission: None,
             call_stop: None,
             program_environment: Vec::new(),
+            call_environment: Vec::new(),
             turn_access: None,
             resolved_secret: None,
             on_session_behalf: false,
@@ -374,6 +377,10 @@ impl ToolContext for GatewayToolContext {
     fn program_environment(&self) -> &[(String, String)] {
         &self.program_environment
     }
+
+    fn call_environment(&self) -> &[(String, String)] {
+        &self.call_environment
+    }
 }
 
 /// Routes tool execution through a bubblewrap sandbox.
@@ -404,7 +411,12 @@ impl ToolExecutionStrategy for SandboxedExecutor {
     ) -> Result<Value, ToolError> {
         match self
             .sandbox
-            .execute_tool_with_stop(tool_name, params.clone(), ctx.call_stop())
+            .execute_tool_in_call(
+                tool_name,
+                params.clone(),
+                ctx.call_stop(),
+                ctx.call_environment(),
+            )
             .await
         {
             Ok(result) => match result.error {
@@ -684,7 +696,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let arguments = params.clone();
         let needs = swage_tool::run_access::take_needs(tool, &mut params)
             .map_err(ToolError::before_execution)?;
-        let mut _of_this_call = None;
+        let mut of_this_call = None;
         if let Some(access) = &self.access {
             let call = crate::turn::NamingCall {
                 tool,
@@ -692,7 +704,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 ctx: &self.gateway_context(ctx),
                 here: self.remote_device().is_none(),
             };
-            _of_this_call = Some(access.obtain(&needs, call).await?);
+            of_this_call = Some(access.obtain(&needs, call).await?);
         } else if !needs.is_empty() {
             return Err(ToolError::ExecutionFailed {
                 name: tool_name.to_owned(),
@@ -710,6 +722,12 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         if let Some(access) = runs_programs {
             access.running_in(ctx);
             gateway_ctx.program_environment = access.login_environment();
+            let own = of_this_call
+                .as_ref()
+                .and_then(|logins| logins.environment());
+            if let Some(own) = own {
+                gateway_ctx.call_environment = vec![own];
+            }
         }
         let started = chrono::Utc::now();
         let mut result = self
@@ -1095,11 +1113,12 @@ mod tests {
             Ok(())
         }
 
-        async fn execute_tool_with_stop(
+        async fn execute_tool_in_call(
             &self,
             tool_name: &str,
             params: Value,
             _stop: Option<&swage_tool::call_stop::CallStop>,
+            _environment: &[(String, String)],
         ) -> Result<ToolCallResult, SandboxError> {
             *self.last_call.lock().await = Some((tool_name.to_owned(), params.clone()));
 

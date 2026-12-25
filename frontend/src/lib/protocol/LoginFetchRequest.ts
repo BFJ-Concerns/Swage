@@ -5,4 +5,9 @@ import type { LoginPart } from "./LoginPart";
  * What a program asks of a stored login, by the name the login is listed as,
  * on the private IPC socket of the run it belongs to.
  */
-export type LoginFetchRequest = { name: string, part: LoginPart, };
+export type LoginFetchRequest = { name: string, part: LoginPart,
+/**
+ * The call the program belongs to, as that call's environment names it
+ * where the person allowed the call a login once.
+ */
+call?: string | null, };

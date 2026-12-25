@@ -431,7 +431,8 @@ const ASK_FOR_LOGIN: &str = r#"python3 -c '
 import json, os, socket, sys
 asked = socket.socket(socket.AF_UNIX)
 asked.connect(os.environ["SWAGE_LOGIN_SOCKET"])
-asked.sendall(json.dumps({"name": sys.argv[1], "part": sys.argv[2]}).encode() + b"\n")
+request = {"name": sys.argv[1], "part": sys.argv[2], "call": os.environ.get("SWAGE_LOGIN_CALL")}
+asked.sendall(json.dumps(request).encode() + b"\n")
 answer = json.loads(asked.makefile().readline())
 print(answer.get("given") or answer["refused"])
 sys.exit("given" not in answer)
@@ -670,4 +671,41 @@ async fn a_marked_login_waits_for_a_yes_given_to_the_call_that_runs_the_program(
         json!([{ "name": "login:bank", "standing": "must_ask", "because": "nobody_to_ask" }])
     );
     alone.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_given_to_one_command_is_no_other_programs() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let once: fn() -> _ = || Ok(AnswerScope::Once);
+    let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, Some(once)).await else {
+        return;
+    };
+    turn.store_login("bank", "the-bank-password", None, true)
+        .await;
+    let own = turn.own.display();
+    // A program nobody allowed the login to asks while the command that was
+    // allowed it runs.
+    let other = format!(
+        "cd '{own}'; until [ -e allowed ]; do sleep 0.05; done\n\
+         {ASK_FOR_LOGIN} bank value; touch asked"
+    );
+    let allowed = format!(
+        "cd '{own}'; touch allowed; until [ -e asked ]; do sleep 0.05; done\n\
+         {ASK_FOR_LOGIN} bank value > /dev/null"
+    );
+    let (other, allowed) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(
+            turn.shell(&other, &[]),
+            turn.shell(&allowed, &["login:bank"])
+        )
+    })
+    .await
+    .expect("each command waits for the other alone");
+    let allowed = allowed.unwrap();
+    assert_eq!(allowed["success"], true, "{allowed}");
+    assert_eq!(
+        other.unwrap()[REFUSED]["lacks"],
+        json!([{ "name": "login:bank", "standing": "must_ask" }])
+    );
+    turn.end().await;
 }

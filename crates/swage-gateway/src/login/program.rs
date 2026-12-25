@@ -13,7 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use super::server::{EXCHANGE_TIMEOUT, LONGEST_LINE};
-use super::{PROGRAM, SOCKET_ENV};
+use super::{CALL_ENV, PROGRAM, SOCKET_ENV};
 
 const USAGE: &str = "\
 Usage: swage-login [--username] NAME
@@ -35,7 +35,7 @@ pub fn is_invocation(args: &[OsString]) -> bool {
 /// Run [`PROGRAM`] with `args`, its own name left out, and return its exit
 /// code.
 pub async fn run_program(args: &[OsString]) -> i32 {
-    let request = match read_arguments(args) {
+    let mut request = match read_arguments(args) {
         Ok(Some(request)) => request,
         Ok(None) => {
             println!("{USAGE}");
@@ -52,6 +52,9 @@ pub async fn run_program(args: &[OsString]) -> i32 {
         );
         return 1;
     };
+    request.call = std::env::var(CALL_ENV)
+        .ok()
+        .and_then(|call| call.parse().ok());
     match fetch(Path::new(&socket), &request).await {
         Ok(LoginFetchResponse::Given(value)) => {
             println!("{value}");
@@ -96,7 +99,11 @@ fn read_arguments(args: &[OsString]) -> Result<Option<LoginFetchRequest>, String
     let name = name
         .filter(|name| !name.trim().is_empty())
         .ok_or_else(|| "name the login to print".to_owned())?;
-    Ok(Some(LoginFetchRequest { name, part }))
+    Ok(Some(LoginFetchRequest {
+        name,
+        part,
+        call: None,
+    }))
 }
 
 async fn fetch(socket: &Path, request: &LoginFetchRequest) -> std::io::Result<LoginFetchResponse> {
@@ -143,6 +150,7 @@ mod tests {
             Ok(Some(LoginFetchRequest {
                 name: name.into(),
                 part,
+                call: None,
             }))
         };
         assert_eq!(read(&["mail"]), asked("mail", LoginPart::Value));

@@ -1070,6 +1070,11 @@ pub struct GitCredentialResponse {
 pub struct LoginFetchRequest {
     pub name: String,
     pub part: LoginPart,
+    /// The call the program belongs to, as that call's environment names it
+    /// where the person allowed the call a login once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub call: Option<Uuid>,
 }
 
 /// The part of a login a program asks for.

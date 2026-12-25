@@ -1421,10 +1421,19 @@ struct PolicyEnforcingTestSandbox {
 impl PolicyEnforcingTestSandbox {
     /// Run a command under the policy's own mounts, without the agent
     /// process a turn's real sandbox runs it through.
-    async fn shell(&self, command: &serde_json::Value) -> Result<serde_json::Value, String> {
+    async fn shell(
+        &self,
+        command: &serde_json::Value,
+        environment: &[(String, String)],
+    ) -> Result<serde_json::Value, String> {
         let bwrap = swage_sandbox::find_bwrap().map_err(|error| error.to_string())?;
         let output = swage_sandbox::policy_command(&bwrap, &self.config, &[], &[], None)
             .map_err(|error| error.to_string())?
+            .args(
+                environment
+                    .iter()
+                    .flat_map(|(name, value)| ["--setenv", name, value]),
+            )
             .args(["--", "sh", "-c", command.as_str().unwrap_or_default()])
             .output()
             .await
@@ -1448,11 +1457,12 @@ impl Sandbox for PolicyEnforcingTestSandbox {
         Ok(())
     }
 
-    async fn execute_tool_with_stop(
+    async fn execute_tool_in_call(
         &self,
         tool_name: &str,
         params: serde_json::Value,
         _stop: Option<&swage_tool::call_stop::CallStop>,
+        environment: &[(String, String)],
     ) -> Result<swage_sandbox::ToolCallResult, swage_core::SandboxError> {
         let path = params
             .get("path")
@@ -1475,7 +1485,7 @@ impl Sandbox for PolicyEnforcingTestSandbox {
                         .map_err(|error| error.to_string())
                 }
             }
-            ("shell", None) => self.shell(&params["command"]).await,
+            ("shell", None) => self.shell(&params["command"], environment).await,
             _ => Err(format!("unsupported test sandbox tool {tool_name}")),
         };
         Ok(match result {

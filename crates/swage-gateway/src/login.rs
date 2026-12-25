@@ -44,6 +44,10 @@ pub(crate) const PROGRAM: &str = "swage-login";
 /// The variable naming the socket [`PROGRAM`] asks over.
 pub(crate) const SOCKET_ENV: &str = "SWAGE_LOGIN_SOCKET";
 
+/// The variable naming the call a program belongs to, where the person allowed
+/// that call a login once.
+pub(crate) const CALL_ENV: &str = "SWAGE_LOGIN_CALL";
+
 /// How often logins that have reached their end are removed. One is unusable
 /// from the moment it ends; this is when its value goes.
 const REMOVAL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);

@@ -195,3 +195,37 @@ async fn the_command_says_that_only_a_run_can_fetch_a_login() {
     let said = String::from_utf8(output.stderr).unwrap();
     assert!(said.contains("only a program that an agent runs"), "{said}");
 }
+
+/// A login allowed to one command is asked for as that command's, which is
+/// how the run tells its programs from another command's.
+#[tokio::test]
+async fn the_command_says_which_call_it_belongs_to() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let root = tempfile::tempdir().unwrap();
+    let command = root.path().join("swage-login");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_swage"), &command).unwrap();
+    let socket = root.path().join("run.sock");
+    let run = tokio::net::UnixListener::bind(&socket).unwrap();
+    let call = uuid::Uuid::new_v4().to_string();
+    for call in [Some(call), None] {
+        let mut program = tokio::process::Command::new(&command);
+        program
+            .arg("mail")
+            .env("SWAGE_LOGIN_SOCKET", &socket)
+            .env_remove("SWAGE_LOGIN_CALL")
+            .envs(call.iter().map(|call| ("SWAGE_LOGIN_CALL", call)));
+        let answered = async {
+            let mut stream = BufReader::new(run.accept().await.unwrap().0);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let answer = b"{\"given\":\"a-stored-password\"}\n";
+            stream.get_mut().write_all(answer).await.unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let (output, asked) = tokio::join!(program.output(), answered);
+        assert_eq!(output.unwrap().stdout, b"a-stored-password\n");
+        assert_eq!(asked["name"], "mail");
+        assert_eq!(asked["call"].as_str(), call.as_deref());
+    }
+}
