@@ -23,6 +23,7 @@
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import { watchGatewaySignals } from "../gateway-signal-updates";
   import { messagePreview } from "../message-preview";
+  import { allowedWords } from "../question-words";
   import { originLabel } from "../session-origin-label";
   import { passedOneShot, runUnsettled, UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
   import { conversationPath } from "../router";
@@ -699,6 +700,15 @@
             </div>
           </dl>
 
+          {#if schedule.allowed?.length}
+            <div class="allowed">
+              <p>You have allowed every run of it to:</p>
+              <ul>
+                {#each schedule.allowed as subject, index (index)}<li>{allowedWords(subject)}</li>{/each}
+              </ul>
+            </div>
+          {/if}
+
           {#each schedule.gate_warnings ?? [] as warning (warning.kind)}
             <p class="notice warning" role="note"><span>{warning.message}</span></p>
           {/each}
@@ -778,6 +788,18 @@
 </div>
 
 <style>
+  .allowed {
+    margin-top: var(--space-3);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+  }
+
+  .allowed ul {
+    margin: var(--space-1) 0 0;
+    padding-left: 1.2rem;
+    overflow-wrap: anywhere;
+  }
+
   .schedule-form {
     padding-bottom: var(--space-6);
     border-bottom: var(--border);

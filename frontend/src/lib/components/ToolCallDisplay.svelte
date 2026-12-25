@@ -21,9 +21,11 @@
 <script lang="ts">
   import type { ToolCallView } from "../types";
   import { getContext, onDestroy, untrack } from "svelte";
+  import AllowAfterAll from "./AllowAfterAll.svelte";
   import Icon from "./Icon.svelte";
   import { childLeftIncomplete, displayedTool as toolRunAs, toolCallOutcome } from "../tool-call-outcome";
   import { durationWords } from "../tool-call-summary";
+  import { REFUSED_QUESTIONS_CONTEXT, type RefusedQuestions } from "../refused-questions.svelte";
   import { resultAddress } from "../tool-result-links";
   // Self-import for recursive sub-call rendering.
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
@@ -190,6 +192,13 @@
     const href = resultAddress(toolCall);
     return href && replyHref ? replyHref(href) : href;
   });
+  // A call that did not get what it asked for may have met a question the
+  // person can still allow.
+  const refused = getContext<RefusedQuestions | undefined>(REFUSED_QUESTIONS_CONTEXT);
+  $effect(() => {
+    if (isFailed && !isCutShort) untrack(() => refused?.read());
+  });
+  const refusedQuestion = $derived(isFailed ? refused?.of(toolCall) : undefined);
   const isLongResult = $derived(resultText.length >= 500);
 
   // Initialise expansion based on result length.
@@ -293,6 +302,9 @@
     <p class="outcome" role="status">The delegated agent's answer is incomplete.</p>
   {:else if outcomeText}
     <p class="outcome" role="status">{outcomeText}</p>
+  {/if}
+  {#if refused && isFailed}
+    <AllowAfterAll question={refusedQuestion} onAllowed={() => refused.read()} />
   {/if}
 
   {#if detailOpen}

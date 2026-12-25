@@ -31,7 +31,6 @@
     unrestricted_but_asks: "No limits, but the list asks",
     unrestricted: "Unrestricted",
   };
-  const OFFERED: PermissionPreset[] = ["workspace", "read_only", "unrestricted"];
 
   let preset = $state<PermissionPreset | null>(null);
   let pending = $state<Extract<PermissionPresetResponse, { status: "confirmation_required" }> | null>(null);
@@ -137,9 +136,7 @@
     }}
   >
     {#each Object.keys(LABELS) as PermissionPreset[] as value (value)}
-      {#if OFFERED.includes(value) || value === preset}
-        <option {value}>{LABELS[value]}</option>
-      {/if}
+      <option {value}>{LABELS[value]}</option>
     {/each}
   </select>
 </label>

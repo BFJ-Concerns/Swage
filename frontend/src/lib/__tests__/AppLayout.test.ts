@@ -838,7 +838,7 @@ describe("AppLayout shell navigation", () => {
     });
     flushSync();
 
-    expect(document.querySelector('[role="dialog"][aria-label="Approval required"]')).not.toBeNull();
+    expect(document.querySelector('[role="dialog"][aria-label="Your answer is needed"]')).not.toBeNull();
     expect(document.querySelector('textarea[aria-label="Message"]')).not.toBeNull();
     expect(buttonNamed("Stop")).toBeInstanceOf(HTMLButtonElement);
   });

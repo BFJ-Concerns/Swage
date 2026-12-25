@@ -1929,6 +1929,43 @@ describe("approval card", () => {
     expect(store.pendingApproval).toBeNull();
   });
 
+  const conversationQuestion = (subject: { kind: "tool_call"; tool: string } | { kind: "unrestricted" }):
+    Extract<ServerEvent, { type: "approval_required" }> => ({
+    type: "approval_required", approval_id: "left", session_id: "conv", agent_id: "gateway",
+    subject, offered: ["once"], prompt: "May the agent run this?", timeout_policy: "reject",
+  });
+
+  it("shows a question the conversation keeps, with no turn waiting on it", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(conversationQuestion({ kind: "tool_call", tool: "shell" }), "conv");
+    expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("left");
+    expect(store.streamFor!("conv").turnAwaitingAnswer).toBe(false);
+  });
+
+  it("leaves a switch asked for at the Permissions control to that control", () => {
+    const store = createStreamingStore();
+    store.handleServerEvent(conversationQuestion({ kind: "unrestricted" }), "conv");
+    expect(store.streamFor!("conv").pendingApproval).toBeNull();
+  });
+
+  it("takes back a message that answered the question that waited", () => {
+    const discardOptimisticRequest = vi.fn();
+    const appendOptimisticUserMessage = vi.fn();
+    const store = createStreamingStore({ conversationStore: {
+      get activeConversation() { return { id: "conv", messages: [] }; },
+      appendOptimisticUserMessage, appendAssistantMessage: () => {}, discardOptimisticRequest,
+    } });
+    store.handleServerEvent(conversationQuestion({ kind: "tool_call", tool: "shell" }), "conv");
+    store.startTurn("allow it for this topic");
+    const { client_id } = appendOptimisticUserMessage.mock.calls[0][0];
+    store.handleServerEvent({
+      type: "message_answered", client_id, approval_id: "left", allowed: true, scope: "topic",
+    }, "conv");
+    expect(discardOptimisticRequest).toHaveBeenCalledWith(client_id, "conv");
+    expect(store.streamFor!("conv").pendingApproval).toBeNull();
+    expect(store.streamFor!("conv").isStreaming).toBe(false);
+  });
+
   it("keeps a reply action's question when a cancelled turn's question goes", () => {
     const store = createStreamingStore();
     store.handleServerEvent(actionQuestion("notes", "reply"));

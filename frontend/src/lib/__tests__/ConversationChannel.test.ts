@@ -295,7 +295,7 @@ describe("ConversationChannel thread controls", () => {
     });
     component = mountChannel(conversationStore, streamingStore);
 
-    expect(document.querySelector('[role="dialog"][aria-label="Approval required"]')?.textContent)
+    expect(document.querySelector('[role="dialog"][aria-label="Your answer is needed"]')?.textContent)
       .toContain("Plugin reply-notes asks to run tool: file_write");
     expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull();
   });
@@ -338,7 +338,7 @@ describe("ConversationChannel pending approval", () => {
 
     const conversationId = conversationStore.activeConversation!.id;
     expect(streamingStore.streamFor?.(conversationId)?.isStreaming).toBe(true);
-    expect(document.querySelector('[role="dialog"][aria-label="Approval required"]')?.textContent)
+    expect(document.querySelector('[role="dialog"][aria-label="Your answer is needed"]')?.textContent)
       .toContain("Allow file_write?");
     expect(document.querySelector('[aria-label="Conversation messages"] [aria-live="polite"]')?.textContent)
       .toBe("Waiting for your answer");

@@ -13,7 +13,6 @@
   import { approvePendingAction, fetchOperatorOverview, rejectPendingAction } from "../api/operator";
   import { channelName } from "../channel-names";
   import { messagePreview } from "../message-preview";
-  import { allowLabel } from "../question-words";
   import { conversationPath } from "../router";
   import { momentWords } from "../schedule-words";
   import { relativeTime } from "../utils/relative-time";
@@ -22,6 +21,7 @@
   import type { OperatorOverview } from "../types";
   import ActivityRecord from "./ActivityRecord.svelte";
   import Icon from "./Icon.svelte";
+  import QuestionAnswers from "./QuestionAnswers.svelte";
   import QuestionArguments from "./QuestionArguments.svelte";
   import StatusBadge, { type Register } from "./StatusBadge.svelte";
 
@@ -335,33 +335,25 @@
               {@const sessionId = approvalSessionId(approval)}
               <li class="question">
                 <p class="question-head">
-                  <span class="mono">{approval.tool_name ?? approval.subject.kind}</span>
                   <span class="by">asked by {approval.agent_id}</span>
                   {#if sessionId}<a href={conversationPath(sessionId)} onclick={follow}>Open the session</a>{/if}
                 </p>
                 <p class="question-prompt">{approval.prompt}</p>
-                <QuestionArguments args={approval.tool_arguments} />
-                <div class="actions">
-                  {#each approval.offered as scope, index (scope)}
-                    {@const key = `approve-${approval.id}-${scope}`}
-                    <button
-                      type="button"
-                      class={["btn", "small", index === 0 && "primary"]}
-                      onclick={() => runAction(key, () => approvePendingAction(approval.id, "allowed from the activity page", scope))}
-                      disabled={activeActionKey !== null}
-                    >
-                      {actionBusy(key) ? "Allowing…" : allowLabel(approval.subject, scope)}
-                    </button>
-                  {/each}
-                  <button
-                    type="button"
-                    class="btn small"
-                    onclick={() => runAction(`reject-${approval.id}`, () => rejectPendingAction(approval.id, "denied from the activity page"))}
-                    disabled={activeActionKey !== null}
-                  >
-                    {actionBusy(`reject-${approval.id}`) ? "Denying…" : "Deny"}
-                  </button>
-                </div>
+                {#if approval.tool_arguments != null}
+                  <details class="call">
+                    <summary>The call{approval.tool_name ? `: ${approval.tool_name}` : ""}</summary>
+                    <QuestionArguments args={approval.tool_arguments} />
+                  </details>
+                {/if}
+                <QuestionAnswers
+                  small
+                  subject={approval.subject}
+                  offered={approval.offered}
+                  busy={actionBusy(`approve-${approval.id}`) ? "allow" : actionBusy(`reject-${approval.id}`) ? "deny" : null}
+                  disabled={activeActionKey !== null}
+                  onAllow={(scope) => runAction(`approve-${approval.id}`, () => approvePendingAction(approval.id, "allowed from the activity page", scope))}
+                  onDeny={() => runAction(`reject-${approval.id}`, () => rejectPendingAction(approval.id, "denied from the activity page"))}
+                />
               </li>
             {/each}
           </ul>
@@ -538,12 +530,6 @@
     font-size: var(--font-body-sm);
   }
 
-  .mono {
-    color: var(--ink);
-    font-family: var(--font-mono);
-    font-weight: 500;
-  }
-
   .by {
     color: var(--ink-mute);
   }
@@ -554,11 +540,10 @@
     line-height: 1.5;
   }
 
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-2);
-    padding-top: var(--space-1);
+  .call summary {
+    color: var(--ink-mute);
+    font-size: var(--font-body-sm);
+    cursor: pointer;
   }
 
   .row {

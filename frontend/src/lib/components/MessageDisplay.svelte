@@ -106,6 +106,7 @@
   import Icon from "./Icon.svelte";
   import StreamedPassage from "./StreamedPassage.svelte";
   import { RESULT_HREF_CONTEXT, TOOL_CALL_OPEN_CONTEXT, type ToolCallOpenState } from "./ToolCallDisplay.svelte";
+  import { REFUSED_QUESTIONS_CONTEXT, RefusedQuestions } from "../refused-questions.svelte";
   import { runningTool } from "../tool-call-summary";
   import { displayedTool } from "../tool-call-outcome";
   import ToolPreparation from "./ToolPreparation.svelte";
@@ -179,6 +180,7 @@
     }
   }
   setContext(RESULT_HREF_CONTEXT, replyHref);
+  setContext(REFUSED_QUESTIONS_CONTEXT, new RefusedQuestions(() => conversationInView));
 
   // Each conversation owns its link hook. DOMPurify checks the resulting URI.
   const markdownSanitiser = DOMPurify();

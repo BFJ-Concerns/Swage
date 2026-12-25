@@ -3,7 +3,8 @@
   without asking — each with a way to forget it, after which it is asked
   about again. Shown for the install (every remembered answer) or for one
   topic (answers for the topic and its sessions). A session answer shows
-  its opening message when available and its ID otherwise. An answer an
+  its opening message when available and its ID otherwise, and one kept for
+  a schedule shows what the schedule asks for. An answer an
   agent gave in the person's place says whose work it leaves out: the
   agent's own conversation and the ones it started or came from, which it
   never answers.
@@ -12,6 +13,7 @@
   import { onMount } from "svelte";
   import * as generated from "../../protocol/client";
   import { listTopics } from "../../api/topics";
+  import { listSchedules } from "../../api/operator";
   import { getConversation } from "../../api/conversations";
   import type { RememberedAnswerEntry } from "../../protocol/RememberedAnswerEntry";
   import { allowedWords, rememberedForWords } from "../../question-words";
@@ -21,6 +23,7 @@
   let { topicId = null }: { topicId?: string | null } = $props();
   let answers = $state<RememberedAnswerEntry[] | null>(null);
   let topicNames = $state(new Map<string, string>());
+  let scheduleNames = $state(new Map<string, string>());
   let sessionNames = $state(new Map<string, string>());
   let forgetting = $state<string | null>(null);
   let error = $state<string | null>(null);
@@ -33,6 +36,9 @@
       answers = list.answers;
       if (!topicId && answers.some((answer) => answer.remembered_for.scope === "topic")) {
         topicNames = new Map((await listTopics()).map((topic) => [topic.id, topic.name]));
+      }
+      if (answers.some((answer) => answer.remembered_for.scope === "schedule")) {
+        scheduleNames = new Map((await listSchedules()).schedules.map((schedule) => [schedule.id, messagePreview(schedule.message)]));
       }
       sessionNames = await namesOfSessions(answers);
     } catch (err) {
@@ -84,7 +90,7 @@
       {#each answers as answer (answer.id)}
         {@const reach = topicId && answer.remembered_for.scope === "topic"
           ? "in this topic"
-          : rememberedForWords(answer.remembered_for, (id) => topicNames.get(id), (id) => sessionNames.get(id))}
+          : rememberedForWords(answer.remembered_for, (id) => topicNames.get(id), (id) => sessionNames.get(id), (id) => scheduleNames.get(id))}
         {@const agentsWork = answer.leaves_out?.length ? answer.leaves_out[0] : null}
         {@const leftOut = agentsWork
           ? `, except in the work of the agent that answered: ${sessionNames.has(agentsWork) ? `the session “${sessionNames.get(agentsWork)}”` : `session ${agentsWork}`} and the sessions it started or came from`

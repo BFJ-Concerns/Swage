@@ -21,7 +21,7 @@ export function toolCallOutcome(call: ToolCallView): ToolCallOutcome {
   const execution = call.execution;
   const didNotRun = execution
     ? execution.completion === "not_run"
-    : ["blocked", "expired", "refused", "rejected"].includes(call.status ?? "");
+    : ["blocked", "expired", "refused", "rejected", "waiting"].includes(call.status ?? "");
   const cutShort = call.status === "cancelled" || call.status === "interrupted" || execution?.outcome === "cancelled";
   return { didNotRun, cutShort, problem: problemOf(call, didNotRun) };
 }
@@ -30,6 +30,7 @@ function problemOf(call: ToolCallView, didNotRun: boolean): string | null {
   const execution = call.execution;
   if (call.status === "expired" && didNotRun) return "Approval expired. The call did not run.";
   if (call.status === "rejected" && didNotRun) return "Approval denied. The call did not run.";
+  if (call.status === "waiting" && didNotRun) return "Left with you to answer. The call did not run.";
   if (didNotRun) {
     if (call.status === "interrupted") return "Interrupted before the call ran.";
     if (execution?.outcome === "cancelled") return "Cancelled before the call ran.";

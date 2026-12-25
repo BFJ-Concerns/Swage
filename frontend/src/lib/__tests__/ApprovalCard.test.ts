@@ -40,7 +40,7 @@ describe("approval denial", () => {
     flushSync();
 
     const deny = Array.from(document.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Deny",
+      (button) => button.textContent?.trim() === "Don’t allow",
     );
     expect(deny).toBeDefined();
     deny!.click();
@@ -73,8 +73,10 @@ describe("offered answers", () => {
     Array.from(document.querySelectorAll("button")).map((button) =>
       button.textContent?.trim(),
     );
+  const reaches = () =>
+    Array.from(document.querySelectorAll("option")).map((option) => option.textContent?.trim());
 
-  it("distinguishes allowing a call from trusting the skill version", () => {
+  it("says where a skill it asks about is kept", () => {
     component = mount(ApprovalCard, {
       target: document.body,
       props: { approval: {
@@ -86,8 +88,8 @@ describe("offered answers", () => {
       } },
     });
     flushSync();
-    expect(labels()).toEqual(["Allow once", "Trust demo for this session", "Trust demo everywhere", "Deny"]);
-    expect(document.body.textContent).toContain("/skills/demo · Version 1234567890ab");
+    expect(labels()).toEqual(["Allow", "Don’t allow"]);
+    expect(document.body.textContent).toContain("/skills/demo");
     expect(document.body.textContent).toContain("bundled scripts");
   });
 
@@ -97,15 +99,11 @@ describe("offered answers", () => {
       props: { approval },
     });
     flushSync();
-    expect(labels()).toEqual([
-      "Allow once",
-      "Allow reading here for this session",
-      "Allow reading here everywhere",
-      "Deny",
-    ]);
+    expect(labels()).toEqual(["Allow", "Don’t allow"]);
+    expect(reaches()).toEqual(["just this once", "for this conversation", "for every agent, everywhere"]);
   });
 
-  it("shows the arguments of the call the person is deciding about", () => {
+  it("keeps the call the person is deciding about one step away", () => {
     component = mount(ApprovalCard, {
       target: document.body,
       props: { approval },
@@ -113,28 +111,60 @@ describe("offered answers", () => {
     flushSync();
     const shown = document.querySelector('[aria-label="Call arguments"]');
     expect(shown?.textContent).toContain('"path": "/srv/data/notes.txt"');
+    expect(shown?.closest("details")?.open).toBe(false);
   });
 
-  it("names the tool an answer to a tool's call would allow", () => {
+  it("says whom each yes is for, as many as the question offers", () => {
     component = mount(ApprovalCard, {
       target: document.body,
       props: {
         approval: {
           ...approval,
-          subject: { kind: "tool_call", tool: "shell" },
-          offered: ["once", "session", "topic", "everywhere"],
-          tool_name: "shell",
+          offered: ["schedule", "once", "session", "topic", "task", "agent", "everywhere"],
         },
       },
     });
     flushSync();
-    expect(labels()).toEqual([
-      "Allow once",
-      "Allow shell for this session",
-      "Allow shell in this topic",
-      "Allow shell everywhere",
-      "Deny",
+    expect(reaches()).toEqual([
+      "every time this schedule runs",
+      "just this once",
+      "for this conversation",
+      "for this topic",
+      "for this task, whoever does it",
+      "for this agent, everywhere",
+      "for every agent, everywhere",
     ]);
+  });
+
+  it("offers to keep a change or put it back, and says when it goes back", () => {
+    component = mount(ApprovalCard, {
+      target: document.body,
+      props: {
+        approval: {
+          ...approval,
+          subject: { kind: "keep_change", change: "the model" },
+          offered: ["once"],
+          tool_name: null,
+          tool_arguments: null,
+        },
+      },
+    });
+    flushSync();
+    expect(labels()).toEqual(["Keep it", "Put it back"]);
+    expect(document.body.textContent).toContain("Goes back at");
+  });
+
+  it("lets a refused question be allowed, with no second refusal", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true }));
+    const onAnswered = vi.fn();
+    component = mount(ApprovalCard, {
+      target: document.body,
+      props: { approval, refused: true, onAnswered },
+    });
+    flushSync();
+    expect(labels()).toEqual(["Allow"]);
+    document.querySelector("button")!.click();
+    await vi.waitFor(() => expect(onAnswered).toHaveBeenCalledOnce());
   });
 
   it("shows no answer for one action on a question that offers none", () => {
@@ -150,7 +180,8 @@ describe("offered answers", () => {
       },
     });
     flushSync();
-    expect(labels()).toEqual(["Run without the sandbox for this session", "Deny"]);
+    expect(labels()).toEqual(["Run without the sandbox", "Don’t run"]);
+    expect(document.body.textContent).toContain("for this conversation");
   });
 
   it("sends the scope of the answer the person chose", async () => {
@@ -163,10 +194,11 @@ describe("offered answers", () => {
     });
     flushSync();
 
-    const forTopic = Array.from(document.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Allow reading here in this topic",
-    );
-    forTopic!.click();
+    const reach = document.querySelector("select")!;
+    reach.value = "topic";
+    reach.dispatchEvent(new Event("change", { bubbles: true }));
+    flushSync();
+    document.querySelector("button")!.click();
 
     await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
     const decision = JSON.parse(fetch.mock.calls[0][1].body);
