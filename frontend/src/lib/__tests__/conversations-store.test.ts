@@ -1515,6 +1515,26 @@ describe("threads and branches", () => {
     expect(store.branches).toEqual([]);
   });
 
+  it("keeps what it read of the open conversation's branches when another fails to open meanwhile", async () => {
+    vi.mocked(api.getConversation).mockImplementation(async (id) => makeRootDetail(id));
+    vi.mocked(api.listBranches).mockResolvedValue([]);
+    const store = createConversationStore();
+    await store.selectConversation("conv-1");
+
+    // The branches are being read when the person chooses another
+    // conversation, which cannot be read: the first stays in view.
+    let answer!: (branches: ReturnType<typeof makeBranch>[]) => void;
+    vi.mocked(api.listBranches).mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    const reading = store.refreshBranches!();
+    vi.mocked(api.getConversation).mockRejectedValueOnce(new Error("gateway unavailable"));
+    await expect(store.selectConversation("conv-2")).rejects.toThrow("gateway unavailable");
+    answer([makeBranch("made-elsewhere")]);
+    await reading;
+
+    expect(store.activeConversation?.id).toBe("conv-1");
+    expect(store.branches?.map((branch) => branch.child_thread_id)).toEqual(["made-elsewhere"]);
+  });
+
   it("abandoning with the root thread active does nothing", async () => {
     vi.mocked(api.getConversation).mockResolvedValue(makeRootDetail("conv-1"));
     const store = createConversationStore();

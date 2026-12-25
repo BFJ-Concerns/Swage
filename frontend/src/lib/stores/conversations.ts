@@ -1065,11 +1065,14 @@ export function createConversationStore(
       }
       const id = get(activeConversationStore)?.id;
       if (id === undefined) return;
-      const conversation = selectionRequest;
       for (;;) {
         const changes = branchChanges;
         const branches = await api.listBranches(id);
-        if (selectionRequest !== conversation || get(activeConversationStore)?.id !== id) return;
+        // The list is this conversation's for as long as it is the one
+        // shown. Another being opened meanwhile takes nothing from it: it
+        // may fail to open and leave this one in view, and where it does
+        // open it brings its own list.
+        if (get(activeConversationStore)?.id !== id) return;
         // A branch made or set aside here while the list was being read
         // may not be in it: read once more rather than lose it.
         if (changes !== branchChanges) continue;
