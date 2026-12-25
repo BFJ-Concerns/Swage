@@ -225,6 +225,7 @@ impl Tool for PluginTool {
             conversation_position: self.conversation_position,
             reply_request: None,
         };
+        let started = chrono::Utc::now();
         let outcome = match &self.execution {
             super::Execution::Isolate(runtime) => {
                 runtime
@@ -260,6 +261,31 @@ impl Tool for PluginTool {
                 )
                 .await;
                 Err(failed(call_interruption::terminated(termination)))
+            }
+            // The handler ran and said it failed. Where the turn's proxy
+            // turned it away from a host the call names, the program was
+            // told so in words it rarely passes on ("403 Forbidden"), so
+            // the failure says what a command's result says of the same
+            // refusal (`crate::tool::sandbox_refusal`).
+            Err(PluginError::Script(message)) => {
+                let refused = match ctx.turn_id() {
+                    Some(turn_id) => {
+                        crate::egress::hosts_refused_since(
+                            gateway_ctx.storage().as_ref(),
+                            turn_id,
+                            started,
+                        )
+                        .await
+                    }
+                    None => Vec::new(),
+                };
+                match crate::tool::sandbox_refusal::of_hosts_named(&params, &message, refused) {
+                    Some(refusals) => Err(failed(format!(
+                        "{message}. Swage refused the connection it made: {refusals}"
+                    ))
+                    .after_execution()),
+                    None => Err(failed(message)),
+                }
             }
             Err(error) => Err(failed(error.to_string())),
         }

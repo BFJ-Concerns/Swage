@@ -352,10 +352,18 @@ pub(crate) async fn delete_topic(
     state: &AppState,
     id: Uuid,
     caller: &RouteCaller,
-) -> Result<(), GatewayError> {
+) -> Result<swage_protocol::client::topic::TopicDeletionResponse, GatewayError> {
     let topic = TopicService::for_gateway(state).get_topic(id).await?;
-    crate::removal::remove_topic(state, id, caller).await?;
+    let deletion = crate::removal::remove_topic(state, id, caller).await?;
     announce_topics_changed(state);
+    let stopped = [
+        (deletion.conversations_stopped.len(), "conversation"),
+        (deletion.workflow_runs_stopped.len(), "workflow run"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| format!("{count} {what}{}", if count == 1 { "" } else { "s" }))
+    .collect::<Vec<_>>();
     record_callers_change(
         state,
         caller,
@@ -365,11 +373,25 @@ pub(crate) async fn delete_topic(
             conversation: None,
         },
         "delete_topic",
-        &format!("Deleted topic {}", topic.name),
+        &crate::removal::in_words(
+            &format!(
+                "Deleted topic {} with the {} in it",
+                topic.name,
+                match deletion.conversations_deleted {
+                    1 => "1 conversation".to_owned(),
+                    count => format!("{count} conversations"),
+                }
+            ),
+            (!stopped.is_empty()).then(|| format!("stopped {} at work", stopped.join(" and "))),
+            &deletion.folders_removed,
+            &deletion.folders_kept,
+            &deletion.schedules_deleted,
+        ),
         Some(topic_fields(&topic)),
         None,
     )
-    .await
+    .await?;
+    Ok(deletion)
 }
 
 /// Update the topic's authored fields and attribute the change to its caller.

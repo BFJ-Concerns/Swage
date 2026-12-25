@@ -88,11 +88,7 @@ pub fn loaded_skills(active: &[ActiveSkill], messages: &[ChatMessage]) -> Vec<St
 impl ActiveSkill {
     /// The skill's part of the text ahead of a conversation.
     pub fn opening_part(&self) -> OpeningPart {
-        OpeningPart::new(
-            &self.name,
-            format!("The skill {}", self.name),
-            self.render(),
-        )
+        OpeningPart::new(&self.name, skill_label(&self.name), self.render())
     }
 
     /// What `skill_activate` answers when it loads the skill.
@@ -117,6 +113,11 @@ impl ActiveSkill {
             &self.instructions,
         )
     }
+}
+
+/// What a note to the model calls the skill `name`.
+pub fn skill_label(name: &str) -> String {
+    format!("The skill {name}")
 }
 
 /// What a skill's part begins with.

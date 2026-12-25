@@ -835,9 +835,26 @@ pub async fn list_schedule_runs(
     schedule_id: Uuid,
 ) -> Result<wire::ScheduleRunListResponse, GatewayError> {
     let runs = state.storage.list_schedule_runs(schedule_id).await?;
-    Ok(wire::ScheduleRunListResponse {
-        runs: runs.into_iter().map(map_run).collect(),
-    })
+    // A run outlives the session it worked in, and says so, so that nobody
+    // is sent to open what is not there.
+    let mut still_there = std::collections::HashMap::new();
+    let mut listed = Vec::with_capacity(runs.len());
+    for run in runs {
+        let mut run = map_run(run);
+        if let Some(session_id) = run.session_id {
+            let there = match still_there.get(&session_id) {
+                Some(there) => *there,
+                None => {
+                    let there = state.storage.get_session(session_id).await?.is_some();
+                    still_there.insert(session_id, there);
+                    there
+                }
+            };
+            run.session_deleted = !there;
+        }
+        listed.push(run);
+    }
+    Ok(wire::ScheduleRunListResponse { runs: listed })
 }
 
 /// Fire a schedule immediately, regardless of its next occurrence, and wait
@@ -1609,7 +1626,7 @@ async fn run_body(
     // what it wrote is something for the gate to go by.
     let script_output = match &schedule.script {
         None => None,
-        Some(script) => match script::run_script(state, schedule, script, run.id).await? {
+        Some(script) => match script::run_script(state, schedule, script, run.id, &behind).await? {
             ScriptOutcome::Wake { output } => Some(output),
             ScriptOutcome::NothingToDo => {
                 return Ok(RunOutcome::Skipped {
@@ -1671,7 +1688,8 @@ async fn run_body(
         SessionPolicy::Fresh { topic_id, agent_id } => {
             let service =
                 ConversationService::new(state.storage.clone(), state.topic_store.clone())
-                    .with_config(state.active_config(), state.config_root.clone());
+                    .with_config(state.active_config(), state.config_root.clone())
+                    .held_to(crate::permission_preset::limit_of(state, &behind).await?);
             let conversation = service
                 .create_session_in_topic_for_agent(
                     topic_id.expect("stored fresh policy has a scope id"),
@@ -3028,6 +3046,8 @@ fn map_run(run: ScheduleRun) -> wire::ScheduleRun {
         skip_reason: run.skip_reason,
         scheduled_for: run.scheduled_for,
         session_id: run.session_id,
+        // Whoever lists runs for a reader says so where it is.
+        session_deleted: false,
         turn_id: run.turn_id,
         gate: run.gate,
         script: run.script,

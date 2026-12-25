@@ -31,23 +31,51 @@ pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: 
         }
     };
 
-    text(&mut report.assembly_name);
-    report.loaded_skills.iter_mut().for_each(&text);
-    if mask_elements(&mut report.elements, secrets) {
+    // Every field is named, so that one added later is masked here or said to
+    // hold no text.
+    let AssemblyReport {
+        assembly_name,
+        elements,
+        loaded_skills,
+        provider_attempts,
+        tool_definitions,
+        opening,
+        compaction_applied,
+        warnings,
+        errors,
+        declared_omissions,
+        effective_tool_permissions,
+        tool_scope,
+        turn_graph,
+        provider_visible,
+        total_tokens: _,
+        budget: _,
+        budget_remaining: _,
+        duration: _,
+    } = report;
+    text(assembly_name);
+    loaded_skills.iter_mut().for_each(&text);
+    if mask_elements(elements, secrets) {
         changed.set(true);
     }
-    report.warnings.iter_mut().for_each(&text);
-    for error in &mut report.errors {
+    warnings.iter_mut().for_each(&text);
+    for tool in tool_definitions {
+        text(&mut tool.name);
+    }
+    if let Some(opening) = opening {
+        opening.told.iter_mut().for_each(&text);
+    }
+    for error in errors {
         text(&mut error.assembly_name);
         text(&mut error.error_kind);
         text(&mut error.message);
         text(&mut error.fallback_used);
     }
-    for omission in &mut report.declared_omissions {
+    for omission in declared_omissions {
         text(&mut omission.element);
         text(&mut omission.reason);
     }
-    for record in &mut report.compaction_applied {
+    for record in compaction_applied {
         text(&mut record.element);
         text(&mut record.requested_strategy);
         text(&mut record.actual_strategy);
@@ -65,9 +93,10 @@ pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: 
             text(&mut diagnosis.signal);
             diagnosis.walls.iter_mut().for_each(&text);
             optional(&mut diagnosis.synthesis);
+            optional(&mut diagnosis.notes);
         }
     }
-    if let Some(permissions) = &mut report.effective_tool_permissions {
+    if let Some(permissions) = effective_tool_permissions {
         permissions.sent.iter_mut().flatten().for_each(&text);
         for tool in &mut permissions.without_effect {
             text(&mut tool.name);
@@ -81,14 +110,14 @@ pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: 
             });
         }
     }
-    if let Some(scope) = &mut report.tool_scope {
+    if let Some(scope) = tool_scope {
         let mut path = scope.effective_root.to_string_lossy().into_owned();
         if mask_record_text(&mut path, secrets) {
             scope.effective_root = path.into();
             changed.set(true);
         }
     }
-    if let Some(graph) = &mut report.turn_graph {
+    if let Some(graph) = turn_graph {
         let filler = |filler: &mut StepFiller| {
             if let StepFiller::Plugin { name } | StepFiller::Workflow { name } = filler {
                 text(name);
@@ -117,10 +146,14 @@ pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: 
             .chain(&mut graph.hooks.skipped)
         {
             text(&mut hook.plugin);
+            optional(&mut hook.function);
+            if let Some(source) = &mut hook.placed_by {
+                text(&mut source.plugin);
+            }
         }
         graph.branches.iter_mut().for_each(&text);
     }
-    for attempt in &mut report.provider_attempts {
+    for attempt in provider_attempts {
         text(&mut attempt.id);
         text(&mut attempt.provider);
         optional(&mut attempt.provider_id);
@@ -132,7 +165,7 @@ pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: 
         attempt.request.iter_mut().for_each(&document);
         optional(&mut attempt.error);
     }
-    if let Some(visible) = &mut report.provider_visible {
+    if let Some(visible) = provider_visible {
         for model in &mut visible.runtime_serving_models {
             text(&mut model.model_id);
             text(&mut model.provider);
@@ -146,6 +179,18 @@ pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: 
         }
         if let Some(effort) = &mut visible.effort {
             optional(&mut effort.note);
+            if let Some(parameters) = &mut effort.parameters {
+                for field in [&mut parameters.level, &mut parameters.switch]
+                    .into_iter()
+                    .flatten()
+                {
+                    text(&mut field.key);
+                }
+                optional(&mut parameters.off_level);
+            }
+        }
+        if let Some(answer) = &mut visible.tools_withheld {
+            text(&mut answer.why);
         }
         for request in &mut visible.requests {
             optional(&mut request.attempt_id);
@@ -187,4 +232,87 @@ fn mask_elements(elements: &mut [ElementReport], secrets: &[String]) -> bool {
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A report made before a value was stored as a secret is masked where
+    /// it is read, whichever of its texts holds the value.
+    #[test]
+    fn a_value_stored_since_is_masked_in_every_text_of_a_report() {
+        const VALUE: &str = "tok-5f1e0c9a77";
+        let id = "7a0f1f0e-3a3b-4a0e-9b47-0c5d0d3c1f11";
+        let hook = json!({
+            "point": "turn_start", "plugin": VALUE, "mode": "observe",
+            "function": VALUE, "placed_by": { "plugin": VALUE, "revision": 1 },
+        });
+        let mut report = serde_json::to_value(AssemblyReport::new(VALUE)).unwrap();
+        for (field, value) in [
+            ("loaded_skills", json!([VALUE])),
+            (
+                "tool_definitions",
+                json!([{ "name": VALUE, "token_count": 1 }]),
+            ),
+            (
+                "opening",
+                json!({
+                    "first_sent_by": id, "opened_for": "first",
+                    "told": ["Where you are", format!("The folder /work/{VALUE}")],
+                }),
+            ),
+            ("warnings", json!([VALUE])),
+            (
+                "compaction_applied",
+                json!([{
+                    "element": "history", "requested_strategy": "trim",
+                    "actual_strategy": "trim", "messages_removed": 1,
+                    "tokens_before": 2, "tokens_after": 1, "calls": [],
+                    "diagnosis": {
+                        "signal": VALUE, "walls": [VALUE],
+                        "synthesis": VALUE, "notes": VALUE,
+                    },
+                }]),
+            ),
+            (
+                "turn_graph",
+                json!({
+                    "revision": 1,
+                    "context_program": { "filler": { "kind": "builtin" }, "served": VALUE },
+                    "succession": { "removed": true },
+                    "hooks": { "attached": [hook], "skipped": [hook] },
+                    "branches": [VALUE],
+                }),
+            ),
+            (
+                "provider_visible",
+                json!({
+                    "effort": {
+                        "requested": "medium", "control": { "kind": "omitted" }, "note": VALUE,
+                        "parameters": {
+                            "level": { "key": VALUE, "placement": "body" },
+                            "switch": { "key": VALUE, "placement": "body" },
+                            "off_level": VALUE,
+                        },
+                    },
+                    "tools_withheld": { "answer": false, "source": "model", "why": VALUE },
+                }),
+            ),
+        ] {
+            report[field] = value;
+        }
+        let mut report: AssemblyReport = serde_json::from_value(report).unwrap();
+
+        assert!(mask_context_report_changed(&mut report, &[VALUE.into()]));
+
+        let masked = serde_json::to_string(&report).unwrap();
+        assert!(!masked.contains(VALUE), "{masked}");
+        let told = report.opening.unwrap().told;
+        assert_eq!(
+            told,
+            ["Where you are", "The folder /work/[REDACTED_SECRET]"]
+        );
+    }
 }

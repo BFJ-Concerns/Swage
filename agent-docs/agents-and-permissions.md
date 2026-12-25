@@ -437,6 +437,9 @@ dispatching one as `acted_on_session_id`.
 - `delete_topic` answers 409 to an agent whose own session is in the topic, and
   to anyone where the topic holds orientation cards, citations or curation
   assertions. A refusal stops nothing in the topic.
+- `delete_topic` and `delete_conversation` answer with the body of their
+  route, `TopicDeletionResponse` and `ConversationDeletionResponse`: the work
+  stopped, the folders removed and kept, and the schedules deleted with it.
 
 ### Secrets from an agent
 
@@ -821,6 +824,29 @@ change, and a switch to another preset meanwhile withdraws it. Each switch
 is recorded with entity kind `session_permission_preset`, carrying the
 confirming `approval_id`.
 
+What an agent sets going is held to the preset the agent runs under.
+`work_behind::Behind::held_by` names the sessions whose presets hold a piece
+of work: the one that set it going, and those that held that one's own turn,
+so the limit carries to every depth. `permission_preset::limit_of` reads the
+narrowest of them as they stand now, or as recorded for a session since
+deleted (work 0.1.0 recorded names no holder; its nearest session holds it
+while it exists).
+
+| Work | Preset |
+|---|---|
+| A new delegated child, a conversation an agent opens, a schedule's fresh session | Scope default narrowed to the limit, and stored (`for_session_opened_by`) |
+| A schedule's script | As the session its schedule would open or continue (`turn::run_unattended_command`), and not stored |
+| A continued named child, a message to another conversation, a schedule's continuation, a reply control an agent runs | The session's own narrowed to the limit for that turn or call, and not stored (`held_to`) |
+| A workflow worker | The limit itself, set again at every call |
+
+A helper's session the person has switched keeps their choice against the
+sessions it was started from (`holding`, `work_behind::started_from`), and so
+does what it sets going. Work any other session hands it is still held to
+that session's preset. A turn that runs
+under less than its session's own preset is recorded as
+`permission_preset_held` against the turn, with `session_preset` and
+`preset`; a schedule's script so held is recorded against its `schedule_run`. A turn already running keeps the preset it was admitted under.
+
 ### Skipping questions
 
 `dangerously_skip_permissions = true` is a top-level key of `config.toml`,
@@ -1125,6 +1151,16 @@ under the turn that last called the process. When that turn ends, or another
 calls the process, its connections are cut, and it has no network until it is
 called again (`TurnEgress`, `EgressProxy::serve_under`). A process serves one
 conversation, so no other topic's `egress_hosts` decide its connections.
+A plugin tool call whose program throws is told of a host the proxy refused
+since the call began, where the call's arguments or the failure name that
+host, in the words `sandbox_refused` uses (`plugin/tool.rs`,
+`sandbox_refusal::of_hosts_named`). That failure is one after the call ran.
+A call that names no host it reached is not told, connections being recorded
+for the turn and not for the program that made them.
+
+A file tool refused before it writes, for a folder attached read-only or a
+path outside what the session was given, fails as a call that did not run
+(`ToolError::before_execution`, `tool/workspace.rs`).
 
 `swage_sandbox::confine_process` applies the filter and the ruleset to a
 sandbox child at the top of `main`, before the runtime starts a thread, since
@@ -1798,6 +1834,17 @@ settles it for ordinary and delegated turns alike.
   tags that name it and, where its text does not hold that name, quote how the
   text it replaces begins (`opening::change_note`). The note is recorded in
   `turn_openings.told_text` and replayed with that message.
+  The beginning quoted is the text's first line, and as many more as set it
+  apart from every other text the model has been told.
+- What the person has taken away is not told, since the kept opening would go
+  on sending it. Each `turn_openings` row lists in `lent_json` the trusted
+  folders (by path) and the reference material (by id) the turn's instructions
+  drew on (`turn::opening::lent`), and a turn that no longer has one of them
+  opens afresh. So does one whose opening, notes or new note hold a stored
+  secret's value: `SentOpening::held_a_secret` says so of an opening whose
+  record is masked. Such a turn also clears the thread's kept
+  program conversation, so a program that holds the conversation itself is
+  handed it anew.
 - A withdrawn tool keeps its definition in the request, is told as withdrawn,
   and is refused by the dispatcher as any tool not offered is.
 - A turn opens afresh, for the reason in the report's `opening.opened_for`:
@@ -1807,9 +1854,12 @@ settles it for ordinary and delegated turns alike.
   longer carries a note or a `skill_activate` result the opening rests on, as
   when a token budget cuts the history; `assembly`, the context program leaves
   out other elements than the opening's did, or a program that may leave
-  elements out meets one the opening did not have; `unrecoverable`, the record
-  cannot give back the bytes that were sent, as when a value in it has since
-  been registered as a secret and its part has changed.
+  elements out meets one the opening did not have; `taken_away` and `secret`,
+  as above; `unrecoverable`, the record could not be read back, or not checked
+  for stored secrets.
+- A turn that opens afresh tells of one thing: each skill a `skill_activate`
+  call in the history loaded that the session no longer has. The call's result
+  is still in the conversation, and the note that withdrew the skill is not.
 - An element the program left out of the opening (`SentOpening::left_out`) is
   handed to it as it stands on each turn, and no change to it is told.
 - An element that returns no `opening_text` is built for each turn: memory,
@@ -1817,9 +1867,10 @@ settles it for ordinary and delegated turns alike.
   context program or an authored assembly makes of the elements is its own.
 - `skill_activate` results since the opening's turn replay whole. While the
   instructions are in what the model is sent
-  (`TurnSkillFiles::set_carried`), a further call returns `name`, `directory`
-  and `status`, without `instructions`. That ends for instructions a compacted
-  conversation no longer holds
+  (`TurnSkillFiles::set_carried`), or once a call of the model's own has been
+  answered with them (`ToolExecutionStrategy::model_answered`), a further call
+  returns `name`, `directory` and `status`, without `instructions`. That ends
+  for instructions a compacted conversation no longer holds
   (`ToolExecutionStrategy::conversation_compacted`).
 - The agent's own compaction runs after the opening is settled and leaves it as
   it was sent. Before the first tier, `StandingChanges::restate` takes every note

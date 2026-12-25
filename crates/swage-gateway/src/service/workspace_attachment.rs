@@ -231,6 +231,11 @@ impl WorkspaceAttachmentService {
                     .await
                     .map_err(workspace_change_error)?;
                 grants.changed();
+                crate::plugin::process::limits_changed(
+                    &state,
+                    crate::plugin::process::LimitsChangedFor::Topic(workspace.topic_id),
+                )
+                .await;
                 // A topic's folders are part of what its settings show.
                 super::topic::announce_topics_changed(&state);
                 Ok(workspace)

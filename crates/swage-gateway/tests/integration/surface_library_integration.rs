@@ -738,7 +738,7 @@ async fn deleting_an_origin_topic_preserves_the_library_and_other_topics_default
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(status, StatusCode::OK);
     drop(router);
     drop(storage);
 

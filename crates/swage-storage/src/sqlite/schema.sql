@@ -539,6 +539,10 @@ CREATE TABLE turn_openings (
     changes_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(changes_json)),
     -- The words the changes were told in, sent again with the turn's message.
     told_text    TEXT,
+    -- What the turn's instructions drew on that the person can take away
+    -- again: their folders by path, and their reference material by id. A
+    -- later turn with one of these no longer its own sends none of this again.
+    lent_json    TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(lent_json)),
     CHECK ((opening_json IS NULL) = (opened_for IS NULL))
 );
 

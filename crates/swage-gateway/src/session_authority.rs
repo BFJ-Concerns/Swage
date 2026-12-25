@@ -96,8 +96,10 @@ impl SessionTransition {
     /// Cancel every admitted execution, including those still configuring
     /// themselves, and wait for each to end. New admissions wait at the
     /// gate. A cancelled caller leaves the registrations intact for the next
-    /// transition to drain.
-    pub(crate) async fn stop_and_drain(&mut self) {
+    /// transition to drain. Returns how many were still running and were
+    /// stopped.
+    pub(crate) async fn stop_and_drain(&mut self) -> usize {
+        let mut stopped = 0;
         for work in self
             .running
             .iter()
@@ -105,11 +107,13 @@ impl SessionTransition {
         {
             work.stopped_by_transition.store(true, Ordering::Release);
             work.stop.cancel();
+            stopped += 1;
         }
         for work in self.running.iter() {
             work.ended.cancelled().await;
         }
         self.running.clear();
+        stopped
     }
 }
 

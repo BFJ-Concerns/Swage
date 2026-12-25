@@ -76,8 +76,9 @@ pub struct OpeningAccount {
     pub first_sent_by: Uuid,
     /// Why that turn opened afresh.
     pub opened_for: OpeningReason,
-    /// What had changed since, each by what it is about, that this turn told
-    /// the model after the conversation so far.
+    /// What had changed, each by what it is about, that this turn told the
+    /// model after the conversation so far. A turn that opened afresh tells
+    /// only of a skill loaded in the conversation and since switched off.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub told: Vec<String>,
@@ -100,8 +101,14 @@ pub enum OpeningReason {
     Compaction,
     /// What composes the context leaves out other elements than it did.
     Assembly,
-    /// The opening as it was sent could no longer be read back whole: it
-    /// held a value since registered as a secret, or its record was damaged.
+    /// What was sent before drew on something the person has since taken from
+    /// the agent: a folder, the trust they gave one, or reference material.
+    TakenAway,
+    /// What was sent before, or what this turn would have told, holds a value
+    /// stored as a secret.
+    Secret,
+    /// The opening as it was sent could no longer be read back, or could not
+    /// be checked for stored secrets.
     Unrecoverable,
 }
 

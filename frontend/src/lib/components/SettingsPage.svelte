@@ -674,7 +674,7 @@
     {:else if tab === "tools" && settings}
       <AutomationSettingsPanel bind:settings savedSearch={saved?.tools.search} bind:bundlesDraft {onNavigate} {refusals} />
     {:else if tab === "security"}
-      <SecuritySettingsPanel onSaved={securitySaved} />
+      <SecuritySettingsPanel onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}
       <AgentDefinitionsPanel topicId={scopeTopicId} />
     {:else if tab === "commands"}
