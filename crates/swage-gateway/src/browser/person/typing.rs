@@ -127,13 +127,16 @@ fn strokes(
     (down, stroke(DispatchKeyEventType::KeyUp))
 }
 
-/// The passwords and codes the person has typed on a page, each run of them
-/// apart: what went into one field, as far as the keys tell. The page may show
-/// any of it again, and the agent is given none of it.
+/// The passwords and codes the person has typed on a page: each run of keys
+/// that went into one field, and what such a field held each time they left
+/// off typing in it, which corrections make something else than any run. The
+/// page may show any of it again, and the agent is given none of it.
 #[derive(Default)]
 pub(super) struct Typed {
     run: String,
     runs: Vec<String>,
+    /// Whether the field with the cursor has changed since it was last read.
+    changed: bool,
     anything: bool,
 }
 
@@ -149,17 +152,40 @@ impl Typed {
             return;
         }
         self.anything |= !text.is_empty();
+        self.changed = true;
         self.run.push_str(text);
     }
 
     /// A character was taken back.
     pub(super) fn rub_out(&mut self) {
         self.run.pop();
+        self.changed = true;
+    }
+
+    /// A key that moves about in a field may have changed it too.
+    pub(super) fn may_have_changed(&mut self) {
+        self.changed = true;
+    }
+
+    /// Whether the field with the cursor is to be read, now that the person
+    /// leaves off typing in it.
+    pub(super) fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// A field for a password or a code holds `value`.
+    pub(super) fn held(&mut self, value: &str) {
+        self.anything |= !value.is_empty();
+        self.keep(value);
     }
 
     /// What is typed next goes somewhere else.
     pub(super) fn end_run(&mut self) {
         let run = std::mem::take(&mut self.run);
+        self.keep(&run);
+    }
+
+    fn keep(&mut self, run: &str) {
         let run = run.trim();
         if run.chars().count() >= SHORTEST_KEPT_RUN && !self.runs.iter().any(|kept| kept == run) {
             self.runs.push(run.to_owned());
@@ -245,6 +271,19 @@ mod tests {
         typed.add("123456", FieldKind::Kept);
         assert!(typed.anything());
         assert_eq!(typed.into_runs(), ["huntre", "123456"]);
+    }
+
+    #[test]
+    fn a_password_put_right_part_way_is_kept_as_the_field_holds_it() {
+        let mut typed = Typed::default();
+        typed.add("huntr2", FieldKind::Kept);
+        assert!(typed.take_changed());
+        typed.end_run();
+        assert!(!typed.take_changed(), "nothing was typed since");
+        typed.add("e", FieldKind::Kept);
+        assert!(typed.take_changed());
+        typed.held("hunter2");
+        assert_eq!(typed.into_runs(), ["huntr2", "hunter2"]);
     }
 
     #[test]

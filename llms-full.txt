@@ -5048,8 +5048,10 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   field for digits or one character with no `autocomplete` purpose, a
   JavaScript prompt, and anywhere a script cannot find the field, as in a
   frame of another origin. Everything else is read as the page shows it.
-- What is kept is held in memory only, as runs of four characters or more,
-  and joins `SiteGate::typed_secrets` when the page is handed back. Fields of
+- What is kept is held in memory only, as strings of four characters or more:
+  each run of keys, and what the field held whenever the person left off
+  typing in it (`PersonPage::leave_off_typing`), since a correction makes the
+  value none of the runs. It joins `SiteGate::typed_secrets` when the page is handed back. Fields of
   those kinds left filled are masked by element, and no screenshot is taken
   while one is on the page (`PageSession::kept_fields`).
 - The inputs themselves are neither recorded nor logged: the debug output of

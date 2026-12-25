@@ -3068,6 +3068,43 @@ async fn an_agent_is_kept_from_the_passwords_and_codes_a_person_typed_and_reads_
         assert!(picture.is_some(), "{field}: a picture of the next page");
     }
 
+    // A password put right part-way through is the one the page says again,
+    // though it was never typed from end to end.
+    let back = |times: usize| vec![json!({"kind": "key", "key": "ArrowLeft"}); times];
+    for (typed, from_the_end, put_right, then) in [
+        (
+            "corret-horse",
+            7,
+            json!({"kind": "text", "text": "c"}),
+            None,
+        ),
+        (
+            "correctt-horse",
+            7,
+            json!({"kind": "key", "key": "Backspace"}),
+            None,
+        ),
+        (
+            "corxrect-horse",
+            10,
+            json!({"kind": "key", "key": "Backspace"}),
+            Some(json!({"kind": "key", "key": "Tab"})),
+        ),
+    ] {
+        let (_, read, _) = given("/fields", &|view| {
+            let mut inputs = vec![
+                json!({"kind": "fill", "reference": reference(view, "field", "Shown password"), "text": typed}),
+            ];
+            inputs.extend(back(from_the_end));
+            inputs.push(put_right.clone());
+            inputs.extend(then.clone());
+            Value::Array(inputs)
+        })
+        .await;
+        assert!(read.contains("Typed: "), "{typed}: {read}");
+        assert!(!read.contains("correct-horse"), "{typed}: {read}");
+    }
+
     // A box for each digit, which the page moves along by itself: none is
     // long enough to look for, and together they are the code.
     let (_, read, picture) = given("/fields", &|view| {

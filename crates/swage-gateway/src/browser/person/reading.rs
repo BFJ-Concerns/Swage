@@ -126,9 +126,23 @@ impl FieldKind {
     }
 }
 
-/// The kind of the field that has the page's cursor. The documents a script
-/// cannot enter, such as a frame of another site, do not tell.
-pub(super) async fn cursor_field(page: &Page) -> Result<FieldKind, CdpError> {
+/// The field that has the page's cursor.
+pub(super) struct CursorField {
+    pub(super) kind: FieldKind,
+    /// What it holds, for one that is kept from the agent and tells.
+    pub(super) kept: Option<String>,
+}
+
+impl CursorField {
+    /// One in a document a script cannot enter, such as a frame of another
+    /// site.
+    pub(super) const UNTOLD: Self = Self {
+        kind: FieldKind::Kept,
+        kept: None,
+    };
+}
+
+pub(super) async fn cursor_field(page: &Page) -> Result<CursorField, CdpError> {
     let tree = page
         .execute(GetFrameTreeParams::default())
         .await?
@@ -140,12 +154,15 @@ pub(super) async fn cursor_field(page: &Page) -> Result<FieldKind, CdpError> {
             continue;
         };
         let asked = format!("({CURSOR_FIELD})({FIELD_KIND})");
-        let kind = run(page, context, asked, false).await?;
-        if !matches!(kind.as_str(), Some("elsewhere" | "frame")) {
-            return Ok(FieldKind::told(Some(&kind)));
+        let field = run(page, context, asked, false).await?;
+        if !matches!(field["kind"].as_str(), Some("elsewhere" | "frame")) {
+            return Ok(CursorField {
+                kind: FieldKind::told(field.get("kind")),
+                kept: field["value"].as_str().map(str::to_owned),
+            });
         }
     }
-    Ok(FieldKind::Kept)
+    Ok(CursorField::UNTOLD)
 }
 
 async fn run(

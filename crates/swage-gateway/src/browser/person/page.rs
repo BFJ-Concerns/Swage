@@ -44,7 +44,7 @@ use super::super::{
     BrowserProcess, OwnPort, PageSession, SiteGate, destination_of, resolve_object,
 };
 use super::PersonPageError;
-use super::reading::{self, Act, FieldKind, Next, Reading};
+use super::reading::{self, Act, CursorField, FieldKind, Next, Reading};
 use super::typing::{self, Modifiers, Typed, Typing};
 use crate::tool::browser::hand_over_definition;
 
@@ -507,7 +507,7 @@ impl PersonPage {
                 | BrowserPageInput::Key { .. }
                 | BrowserPageInput::Resize { .. }
         ) {
-            self.now().typed.end_run();
+            self.leave_off_typing(&page).await;
         }
         match input {
             BrowserPageInput::Pointer { phase, x, y } => self.point(&page, phase, x, y).await,
@@ -534,7 +534,7 @@ impl PersonPage {
             }
             BrowserPageInput::Fill { reference, text } => {
                 self.use_part(&page, &reference, Act::Fill(&text)).await?;
-                self.now().typed.end_run();
+                self.leave_off_typing(&page).await;
             }
             BrowserPageInput::Choose {
                 reference,
@@ -635,33 +635,53 @@ impl PersonPage {
         let key = typing::key(name).ok_or_else(|| {
             PersonPageError::Refused("That key can't be sent to the page.".into())
         })?;
-        {
-            let mut now = self.now();
-            if name == "Backspace" && !modifiers.command() {
-                now.typed.rub_out();
-            } else {
-                now.typed.end_run();
-            }
+        let rubs_out = name == "Backspace" && !modifiers.command();
+        if rubs_out {
+            self.now().typed.rub_out();
+        } else {
+            self.leave_off_typing(page).await;
         }
         self.answer(page, typing::press(page, key, modifiers)).await;
+        if name == "Delete" || modifiers.command() {
+            self.now().typed.may_have_changed();
+        }
         Ok(())
     }
 
     async fn type_text(&self, page: &Page, text: &str) {
-        let before = self.cursor_field(page).await;
+        let before = self.cursor_field(page).await.kind;
         self.now().typed.add(text, before);
         self.answer(page, typing::type_on(page, Typing::of(text)))
             .await;
         // The page may have moved the cursor on part-way.
-        if before == FieldKind::Open && self.cursor_field(page).await == FieldKind::Kept {
+        if before == FieldKind::Open && self.cursor_field(page).await.kind == FieldKind::Kept {
             self.now().typed.add(text, FieldKind::Kept);
         }
     }
 
-    async fn cursor_field(&self, page: &Page) -> FieldKind {
+    async fn cursor_field(&self, page: &Page) -> CursorField {
         self.answer(page, reading::cursor_field(page))
             .await
-            .unwrap_or(FieldKind::Kept)
+            .unwrap_or(CursorField::UNTOLD)
+    }
+
+    /// The person is about to do something other than type on. What the keys
+    /// they pressed came to is read from the field while it is still there: a
+    /// password they went back into to put right is none of the runs they
+    /// typed.
+    async fn leave_off_typing(&self, page: &Page) {
+        // A page showing a message tells nothing until that is answered.
+        let read = self.dialog_on(page).is_none() && self.now().typed.take_changed();
+        let held = if read {
+            self.cursor_field(page).await.kept
+        } else {
+            None
+        };
+        let mut now = self.now();
+        now.typed.end_run();
+        if let Some(held) = held {
+            now.typed.held(&held);
+        }
     }
 
     async fn use_part(
@@ -810,12 +830,15 @@ impl PersonPage {
     pub(super) async fn close(self: &Arc<Self>, finished: bool, idle: Duration) -> ClosedPage {
         self.closed.cancel();
         let _acting = self.acting.lock().await;
+        self.answer_dialog(&self.page, false, None).await;
+        if finished && let Ok(page) = self.on_top().await {
+            self.leave_off_typing(&page).await;
+        }
         let popups = {
             let mut now = self.now();
             now.opening = None;
             now.popups.clone()
         };
-        self.answer_dialog(&self.page, false, None).await;
         for popup in popups {
             self.close_target(&popup).await;
         }
