@@ -2371,6 +2371,9 @@ scope. The child also runs under that agent's configuration files, where
 it has any. It runs on the conversation's model unless its agent names one.
 The call or the agent's definition can mark the work light, so that it runs
 on the Light work model chosen in **Settings → Providers**.
+An agent you stop answers the conversation that asked for its work by saying
+that it was stopped. One that a shutdown or a time limit ends is not called
+stopped.
 
 **External** — `url_fetch` and `web_search`. Set `page` to ask the search
 service for a later page. `max_results` limits the number shown from that

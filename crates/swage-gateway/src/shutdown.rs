@@ -431,7 +431,7 @@ async fn resume_delegating_parent(
                 "error": child.failure_message.as_deref().unwrap_or("the delegated turn failed"),
             }),
             TurnState::Cancelled => serde_json::json!({
-                "error": "the delegated turn was cancelled",
+                "error": swage_agent::STOPPED_DELEGATE,
                 "stopped": true,
             }),
             _ => serde_json::json!({
@@ -1489,7 +1489,7 @@ mod tests {
                     assert!(result.payload["error"].is_string());
                 }
                 "stopped" => {
-                    assert_eq!(result.payload["error"], "the delegated turn was cancelled");
+                    assert_eq!(result.payload["error"], swage_agent::STOPPED_DELEGATE);
                     assert_eq!(result.payload["stopped"], true);
                 }
                 "builder" => {

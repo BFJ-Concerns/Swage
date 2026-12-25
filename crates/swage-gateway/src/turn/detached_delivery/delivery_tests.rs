@@ -107,7 +107,9 @@ async fn a_delegation_result_reads_its_fate_before_its_text() {
         rendered.starts_with("Delegated agent worker failed: the tool broke:\npartial"),
         "{rendered}"
     );
-    let stopped = result(serde_json::json!({ "error": "turn cancelled", "stopped": true })).await;
+    let stopped =
+        result(serde_json::json!({ "error": swage_agent::STOPPED_DELEGATE, "stopped": true }))
+            .await;
     let rendered = render_delegation_result(&stopped);
     assert!(
         rendered.starts_with("Delegated agent worker was stopped."),

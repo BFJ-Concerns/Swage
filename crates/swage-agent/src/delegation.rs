@@ -110,6 +110,14 @@ pub fn active_delegations() -> ActiveDelegations {
     ActiveDelegations::new()
 }
 
+/// What the Result of a delegate somebody stopped gives as its error, beside
+/// `"stopped": true`.
+pub const STOPPED_DELEGATE: &str = "the delegated agent was stopped";
+
+/// What it gives for a delegate cancelled by anything else that left no
+/// reason, such as the time limit of the work it was asked for in.
+const UNFINISHED_DELEGATE: &str = "the delegated agent was ended before it finished";
+
 /// Dependencies needed to instantiate and execute target agents for delegation.
 pub struct DelegationExecutor {
     /// Retain the caller's session admission until child execution ends.
@@ -141,6 +149,10 @@ pub struct DelegationExecutor {
     /// their tokens: a child the stop cuts off ends interrupted with this
     /// reason, as its parent does (`AgentBuilder::interruption`).
     pub interruption: Option<Arc<std::sync::OnceLock<String>>>,
+    /// Cancelled where somebody's Stop is what cancels the child, its own or
+    /// one of the work it was asked for in. A shutdown or a time limit
+    /// cancels the child alone.
+    pub stopped: Option<tokio_util::sync::CancellationToken>,
     /// Told that a child's Result is written, before the child's `turn_end`
     /// hooks are: a caller that does not wait for the child tells the parent
     /// here, however long those hooks take.
@@ -656,14 +668,14 @@ impl DelegationExecutor {
                 result
             }
             Err(error) => {
-                // A Stop ends the preparation with whatever error it met on
-                // the way; the turn was stopped and did not fail.
-                let stopped = cancel_token.is_cancelled()
+                // Cancelled, the preparation ends with whatever error it met
+                // on the way; the turn was cut short and did not fail.
+                let cancelled = cancel_token.is_cancelled()
                     && self
                         .interruption
                         .as_ref()
                         .is_none_or(|reason| reason.get().is_none());
-                let ended = if stopped {
+                let ended = if cancelled {
                     self.storage
                         .update_turn_state(turn_id, TurnState::Cancelled)
                         .await
@@ -675,7 +687,7 @@ impl DelegationExecutor {
                         "delegated child failed before it ran ({error}) and turn {turn_id} could not be marked ended ({update_error})"
                     )));
                 }
-                Err(if stopped {
+                Err(if cancelled {
                     AgentError::Cancelled
                 } else {
                     error
@@ -792,12 +804,25 @@ impl DelegationExecutor {
                 {
                     return Err(e);
                 }
-                let mut failure_payload = serde_json::json!({
-                    "error": e.to_string(),
-                });
                 // A Stop is somebody's choice, and is told apart from a
-                // failure wherever the ending is shown.
-                if matches!(e, AgentError::Cancelled) {
+                // failure, and from every other cancellation, wherever the
+                // ending is shown.
+                let stopped = matches!(e, AgentError::Cancelled)
+                    && self
+                        .stopped
+                        .as_ref()
+                        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled);
+                let reason = match &e {
+                    AgentError::Cancelled if stopped => STOPPED_DELEGATE.to_owned(),
+                    AgentError::Cancelled => self
+                        .interruption
+                        .as_ref()
+                        .and_then(|reason| reason.get().cloned())
+                        .unwrap_or_else(|| UNFINISHED_DELEGATE.to_owned()),
+                    error => error.to_string(),
+                };
+                let mut failure_payload = serde_json::json!({ "error": reason });
+                if stopped {
                     failure_payload["stopped"] = true.into();
                 }
                 if let Some(working_directory) = &working_directory {
@@ -811,7 +836,7 @@ impl DelegationExecutor {
 
                 // Also fail the original delegate message.
                 self.router
-                    .fail_message(delegate_msg.id, &e.to_string())
+                    .fail_message(delegate_msg.id, &reason)
                     .await?;
 
                 Ok(result_msg)
@@ -1189,6 +1214,7 @@ mod tests {
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
             interruption: None,
+            stopped: None,
             result_written: None,
         };
         let config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
@@ -1350,6 +1376,7 @@ mod tests {
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
             interruption: None,
+            stopped: None,
             result_written: None,
         };
         let config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
@@ -1443,6 +1470,7 @@ mod tests {
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
             interruption: None,
+            stopped: None,
             result_written: None,
         };
         let result = Box::pin(executor.execute_delegation(
@@ -1578,6 +1606,7 @@ mod tests {
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
             interruption: None,
+            stopped: None,
             result_written: None,
         };
 
@@ -1638,8 +1667,9 @@ mod tests {
             .await
             .expect("task joined")
             .expect("delegation returns a Result message");
-        assert_eq!(outcome.payload["error"], "turn cancelled");
-        assert_eq!(outcome.payload["stopped"], true);
+        // Nobody pressed Stop here, so nothing says that somebody did.
+        assert_eq!(outcome.payload["error"], UNFINISHED_DELEGATE);
+        assert_eq!(outcome.payload.get("stopped"), None);
     }
 
     /// A Stop that lands while the child's context is still being gathered
@@ -1647,7 +1677,7 @@ mod tests {
     /// how the turn ended.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_child_stopped_while_it_is_prepared_was_stopped_and_did_not_fail() {
-        struct StoppedAssembler;
+        struct StoppedAssembler(CancellationToken);
 
         #[async_trait::async_trait]
         impl DelegationContextAssembler for StoppedAssembler {
@@ -1659,6 +1689,7 @@ mod tests {
                 cancel_token: &CancellationToken,
                 _admission: Option<DelegationAdmission>,
             ) -> Result<DelegatedAssembly, DelegatedAssemblyError> {
+                self.0.cancel();
                 cancel_token.cancel();
                 Err(AgentError::InvalidConfig("the work was withdrawn".into()).into())
             }
@@ -1680,6 +1711,7 @@ mod tests {
             })
             .await
             .expect("delegate message");
+        let stopped = CancellationToken::new();
         let executor = DelegationExecutor {
             admission: None,
             execution_isolation: None,
@@ -1692,9 +1724,10 @@ mod tests {
             delegation_handler: None,
             router,
             active_delegations: ActiveDelegations::new(),
-            context_assembler: Arc::new(StoppedAssembler),
+            context_assembler: Arc::new(StoppedAssembler(stopped.clone())),
             snapshot_recorder: None,
             interruption: None,
+            stopped: Some(stopped.clone()),
             result_written: None,
         };
 
