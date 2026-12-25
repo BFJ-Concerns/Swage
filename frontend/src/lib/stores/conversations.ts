@@ -202,6 +202,8 @@ export function createConversationStore(
   refreshConversationRecord(id: string, threadId: string | null, options?: RecordRefresh): Promise<ConversationDetail | undefined>;
   branchIdFor(id: string, threadId: string | null): string | null;
   identifyRoot(id: string, threadId: string): void;
+  /** Resolves once no conversation is being opened: each first read is in view or was given up. */
+  whenOpened(): Promise<void>;
 } {
   const drainedQueueIds = new Map<string, Set<string>>();
 
@@ -343,6 +345,13 @@ export function createConversationStore(
       reportFailure: true,
       refreshQueue: get(incompleteRecords).has(conversationViewKey(active.id, threadId)),
     });
+  }
+
+  async function whenOpened(): Promise<void> {
+    for (let waited: typeof opening = null; opening && opening !== waited;) {
+      waited = opening;
+      await waited.settled;
+    }
   }
 
   function listBranch(branch: ConversationBranch): void {
@@ -1056,13 +1065,12 @@ export function createConversationStore(
       if (get(activeThreadIdStore) === activeThreadId) await showThread(null);
     },
 
+    whenOpened,
+
     async refreshBranches() {
       // A conversation still being opened is waited for: a branch made or
       // set aside while its first read was on its way may not be in it.
-      for (let waited: typeof opening = null; opening && opening !== waited;) {
-        waited = opening;
-        await waited.settled;
-      }
+      if (opening) await whenOpened();
       const id = get(activeConversationStore)?.id;
       if (id === undefined) return;
       for (;;) {
