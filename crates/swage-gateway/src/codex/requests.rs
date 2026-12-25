@@ -282,16 +282,17 @@ fn writes_a_file(change: &Value) -> bool {
 
 /// The changes of the patch `params` asks about, where every path it touches
 /// lies in the workspace and somewhere the session may write as the record
-/// stands now. Codex applies a patch it is given leave for wherever it
-/// reaches, its own sandbox notwithstanding.
+/// stands now, or may once the person has said yes to the change. Codex
+/// applies a patch it is given leave for wherever it reaches, its own sandbox
+/// notwithstanding.
 async fn writable_changes<'a>(
     params: &Value,
     item: Option<&'a Value>,
     roots: &[PathBuf],
     reach: Option<&dyn GrantedReach>,
 ) -> Result<&'a [Value], &'static str> {
-    let reach = reach.ok_or("the session's files are on another machine")?;
-    let reach = reach.reach().await.map_err(|error| {
+    let granted = reach.ok_or("the session's files are on another machine")?;
+    let reach = granted.reach().await.map_err(|error| {
         tracing::warn!(%error, "cannot settle where a Codex patch may write");
         "where the session may write could not be settled"
     })?;
@@ -301,17 +302,19 @@ async fn writable_changes<'a>(
             !changes.is_empty() && changes.iter().all(|change| change["path"].is_string())
         })
         .ok_or("the files the change would touch are not known")?;
-    let touched = changes
+    let touched: Vec<_> = changes
         .iter()
         .flat_map(|change| [change.get("path"), moved_to(change)])
         .chain([params.get("grantRoot").filter(|root| !root.is_null())])
-        .flatten();
+        .flatten()
+        .map(|path| {
+            path.as_str()
+                .and_then(|path| path_within(Path::new(path), roots))
+                .ok_or("the change reaches outside the workspace")
+        })
+        .collect::<Result<_, _>>()?;
     for path in touched {
-        let path = path
-            .as_str()
-            .and_then(|path| path_within(Path::new(path), roots))
-            .ok_or("the change reaches outside the workspace")?;
-        if !may_write(&reach, &path) {
+        if !may_write(&reach, &path) && !granted.a_yes_opens(&path).await {
             return Err("the change reaches a place the session may only read");
         }
     }

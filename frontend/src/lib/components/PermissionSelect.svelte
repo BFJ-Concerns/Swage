@@ -1,24 +1,26 @@
 <!--
   The Permissions menu in a session's header: the ways an agent can run, and
-  beside it what the one in force means. Where Swage cannot hold commands to
-  that way here, the button beside the menu says so without being opened.
+  beside it what the one in force means and whether changes wait for a yes.
+  That they do, or that Swage cannot hold commands to that way here, the
+  button beside the menu says without being opened.
 -->
 <script lang="ts">
   import type { PermissionPreset } from "../protocol/PermissionPreset";
   import { hostSandboxFound } from "../stores/host-sandbox";
-  import { WAYS_OF_RUNNING, limitWarning, offeredWays } from "../ways-of-running";
+  import { OFFERED_WAYS, WAYS_OF_RUNNING, limitWarning, type PermissionChoice } from "../ways-of-running";
+  import AskBeforeChanges from "./AskBeforeChanges.svelte";
   import Icon from "./Icon.svelte";
   import WayMeaning from "./WayMeaning.svelte";
 
   interface Props {
-    /** The way in force; null until it is known. */
-    preset: PermissionPreset | null;
+    /** What is in force; null until it is known. */
+    choice: PermissionChoice | null;
     sandboxEnabled: boolean;
     disabled?: boolean;
-    onChoose: (preset: PermissionPreset) => void;
+    onChoose: (choice: PermissionChoice) => void;
   }
 
-  let { preset, sandboxEnabled, disabled = false, onChoose }: Props = $props();
+  let { choice, sandboxEnabled, disabled = false, onChoose }: Props = $props();
 
   const uid = $props.id();
   let open = $state(false);
@@ -26,6 +28,7 @@
   let opener: HTMLButtonElement | undefined = $state();
   let menu: HTMLSelectElement | undefined = $state();
   let chosenHere = false;
+  const preset = $derived(choice?.preset ?? null);
   const unheld = $derived(preset !== null && limitWarning(preset, sandboxEnabled, $hostSandboxFound) !== null);
 
   $effect(() => {
@@ -68,15 +71,15 @@
       // The menu shows what is in force, which this choice may not yet be.
       control.value = preset ?? "";
       chosenHere = true;
-      onChoose(next);
+      onChoose({ preset: next, ask_before_changes: choice?.ask_before_changes ?? false });
     }}
   >
     {#if preset === null}<option value="">Not known yet</option>{/if}
-    {#each offeredWays(preset) as way (way)}
+    {#each OFFERED_WAYS as way (way)}
       <option value={way}>{WAYS_OF_RUNNING[way].name}</option>
     {/each}
   </select>
-  {#if preset}
+  {#if choice && preset}
     <button
       type="button"
       class="btn small quiet"
@@ -84,14 +87,19 @@
       bind:this={opener}
       aria-expanded={open}
       aria-controls={`${uid}-meaning`}
-      aria-label={unheld ? "Limits not fully in force: what this means" : "What this permission means"}
+      aria-label={unheld ? "Limits not fully in force: what this means" : choice.ask_before_changes ? "Asks before changes: what this means" : "What this permission means"}
       title={unheld ? "Limits not fully in force" : "What this means"}
       onclick={() => (open = !open)}
-    >{#if unheld}<Icon name="alert" /><span class="unheld-words">Not fully in force</span>{:else}<span aria-hidden="true">?</span>{/if}</button>
+    >{#if unheld}<Icon name="alert" /><span class="unheld-words">Not fully in force</span>{:else if choice.ask_before_changes}<span>Asks before changes</span>{:else}<span aria-hidden="true">?</span>{/if}</button>
     <div class="popover float" id={`${uid}-meaning`} hidden={!open} role="region" aria-label={WAYS_OF_RUNNING[preset].name}>
       {#if open}
         <h2>{WAYS_OF_RUNNING[preset].name}</h2>
-        <WayMeaning way={preset} {sandboxEnabled} />
+        <WayMeaning {choice} {sandboxEnabled} />
+        <AskBeforeChanges
+          checked={choice.ask_before_changes}
+          {disabled}
+          onChoose={(ask_before_changes) => onChoose({ preset, ask_before_changes })}
+        />
       {/if}
     </div>
   {/if}

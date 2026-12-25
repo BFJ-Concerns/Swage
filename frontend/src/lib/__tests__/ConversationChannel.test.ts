@@ -25,7 +25,7 @@ type ChannelOptions = Partial<Omit<
 
 vi.mock("../protocol/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("../protocol/client")>(),
-  getPermissionPreset: async () => ({ status: "current", preset: "workspace" }),
+  getPermissionPreset: async () => ({ status: "current", preset: "workspace", ask_before_changes: false }),
   listReplyControls: async () => ({ controls: [] }),
   listRememberedAnswers: vi.fn(async () => ({ answers: [] })),
   hostSandbox: async () => ({ sandbox_enabled: true, allow_degraded_execution: false }),
@@ -595,7 +595,7 @@ describe("ConversationChannel draft permissions", () => {
     component = mountChannel(store, undefined, {
       agentDefinitions: [makeAgentDefinition("assistant", "built_in", {
         is_default: true,
-        session_start: { permission_preset: given, sandbox_enabled: true },
+        session_start: { permission_preset: given, ask_before_changes: false, sandbox_enabled: true },
       })],
       onChooseDraftPermissions,
       ...options,
@@ -614,14 +614,14 @@ describe("ConversationChannel draft permissions", () => {
     mountDraft("takes_what_it_needs");
     expect(menu().value).toBe("takes_what_it_needs");
     unmount(component!);
-    mountDraft("takes_what_it_needs", { draftPermissions: { preset: "workspace", confirmed: false } });
+    mountDraft("takes_what_it_needs", { draftPermissions: { preset: "workspace", ask_before_changes: false, confirmed: false } });
     expect(menu().value).toBe("workspace");
   });
 
   it("hands on a way that needs no confirming at once", async () => {
     const chosen = mountDraft("workspace");
     choose("unrestricted_but_asks");
-    await vi.waitFor(() => expect(chosen).toHaveBeenCalledExactlyOnceWith({ preset: "unrestricted_but_asks", confirmed: false }));
+    await vi.waitFor(() => expect(chosen).toHaveBeenCalledExactlyOnceWith({ preset: "unrestricted_but_asks", ask_before_changes: false, confirmed: false }));
     expect(confirmation()).toBeNull();
   });
 
@@ -641,7 +641,7 @@ describe("ConversationChannel draft permissions", () => {
     choose("unrestricted");
     await vi.waitFor(() => expect(confirmation()).not.toBeNull());
     flushSync(() => buttonWithText("Start with no limits")!.click());
-    expect(chosen).toHaveBeenCalledExactlyOnceWith({ preset: "unrestricted", confirmed: true });
+    expect(chosen).toHaveBeenCalledExactlyOnceWith({ preset: "unrestricted", ask_before_changes: false, confirmed: true });
   });
 
   it("does not confirm no limits again once told never to ask, and leaves the gateway to agree", async () => {
@@ -650,7 +650,7 @@ describe("ConversationChannel draft permissions", () => {
     }] });
     const chosen = mountDraft("workspace");
     choose("unrestricted");
-    await vi.waitFor(() => expect(chosen).toHaveBeenCalledExactlyOnceWith({ preset: "unrestricted", confirmed: false }));
+    await vi.waitFor(() => expect(chosen).toHaveBeenCalledExactlyOnceWith({ preset: "unrestricted", ask_before_changes: false, confirmed: false }));
     expect(confirmation()).toBeNull();
   });
 });

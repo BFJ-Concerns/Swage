@@ -87,6 +87,7 @@ pub fn session(topic_id: Uuid) -> Session {
         active_workspace_attachment_id: None,
         archived_at: None,
         permission_preset: None,
+        ask_before_changes: false,
         created_at: now,
         updated_at: now,
     }

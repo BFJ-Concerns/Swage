@@ -830,6 +830,7 @@ mod tests {
         };
         let policy = SessionPolicy {
             preset: PermissionPreset::Workspace,
+            ask_before_changes: false,
             sandbox_enabled: true,
             skip_questions: false,
             allow_unanswered_unattended: false,
@@ -1025,6 +1026,7 @@ mod tests {
             .with_call_policy(Some(TurnCallPolicy {
                 session: SessionPolicy {
                     preset,
+                    ask_before_changes: false,
                     sandbox_enabled: true,
                     skip_questions: false,
                     allow_unanswered_unattended: false,
@@ -1288,16 +1290,6 @@ mod tests {
             )
             .await;
         assert!(result.is_err() && asked.is_empty(), "unattended refuses");
-
-        let (result, asked) = fixture
-            .decide(
-                "https://news.example/",
-                PermissionPreset::ReadOnly,
-                TurnAttendance::Attended,
-                Ok(AnswerScope::Once),
-            )
-            .await;
-        assert!(result.is_err() && asked.is_empty(), "read-only refuses");
 
         let (result, asked) = fixture
             .decide(

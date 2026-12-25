@@ -11,6 +11,10 @@ export type SessionStart = {
  */
 permission_preset: PermissionPreset,
 /**
+ * Whether what its agent would change then waits for the person's yes.
+ */
+ask_before_changes: boolean,
+/**
  * Whether its commands are to run in the sandbox. A preset holds
  * commands to no limit where they do not.
  */

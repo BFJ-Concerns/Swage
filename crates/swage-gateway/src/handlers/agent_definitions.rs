@@ -235,6 +235,7 @@ fn session_start(
     let config = config.as_ref().ok()?;
     Some(SessionStart {
         permission_preset: config.permission_preset,
+        ask_before_changes: config.ask_before_changes,
         sandbox_enabled: config.sandbox.enabled,
     })
 }

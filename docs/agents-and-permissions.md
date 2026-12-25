@@ -291,8 +291,7 @@ revision before it goes on serving. No revision is edited or removed. See [The t
 
 `plugin_settings` lists, reads and saves the settings sections installed
 plugins declare. For a section that varies by model, it can read or change the
-defaults or one model's override. A read-only session with this grant can list
-and read sections. Saving requires a session that allows changes. See [Reply
+defaults or one model's override. See [Reply
 controls and settings
 sections](interfaces-and-tooling.md#reply-controls-and-settings-sections).
 
@@ -633,9 +632,10 @@ turns.
 
 ### Permission presets
 
-Every session runs in one of four ways, narrowest first. The grants still
-decide which tools a session may call; the way it runs decides what those
-tools may reach and what you are asked about. The name in brackets is the
+Every session runs in one of four ways, narrowest first, and may [ask before
+every change](#asking-before-changes) as well. The grants still decide which
+tools a session may call; the way it runs decides what those tools may reach
+and what you are asked about. The name in brackets is the
 value `permission_preset` takes in a configuration file.
 
 - **Only what you gave it** (`workspace`, the default). A file tool asks
@@ -670,13 +670,6 @@ menu *Not fully in force*. Turning the sandbox off in Security changes only
 the sandbox: commands then run unconfined, and nothing more asks than with
 it on. A turn meant to run sandboxed that runs without it, because the
 sandbox could not start, asks before each call that can change something.
-
-A session may still be **Read-only** (`read_only`) from an earlier choice or
-a configuration file. It refuses every call that would change something —
-file edits, commands, browser actions — and any location outside the
-workspace or new site. Calls that only read, browsing allowed sites included,
-still run. Swage no longer offers it as a choice; a session that has it shows
-it until you choose another.
 
 You choose how agents run in these places:
 
@@ -718,13 +711,48 @@ no scheme, port, path or `*`. A topic's own list stands in place of the
 install's. Swage's own address is refused whatever the list says. No agent
 changes the list.
 
+### Asking before changes
+
+A session that asks before changes puts each call that would change
+something to you first: a file edit, a command, a browser action, a changed
+setting. Calls that only read run as they would without it. You say yes to one
+call at a time, so an answer you gave earlier, or gave for the whole session,
+does not cover the next one, and `dangerously_skip_permissions` does not
+answer in your place. A turn nobody attends, such as a scheduled one, is
+refused the change, and so is refused a location or site it was not already
+allowed.
+
+A command you allow can read the workspace but not write to it: the sandbox
+opens only the session's own working folder and the folders you allow by name
+with that command. A file tool you allow makes its change where it says.
+
+It goes with any of the four ways, and is chosen wherever they are: tick **Ask
+me before it changes anything**, which the button beside the **Permissions**
+menu opens in a conversation, and which stands under *How agents run in new
+sessions* in the security settings of the install or a topic. In a
+configuration file it is a line beside the way:
+
+```toml
+permission_preset = "workspace"
+ask_before_changes = true
+```
+
+A topic that says nothing of its own about how its agents run asks as the
+install does. One that sets a `permission_preset` asks only where it says so
+itself.
+
+Release 0.1.0 had a **Read-only** preset, which refused changes without
+asking. A conversation, topic or install that used it now runs with **Only
+what you gave it**, asking before changes, and `permission_preset = "read_only"` in a configuration file
+is read as those two lines.
+
 ### Skipping questions
 
 Setting `dangerously_skip_permissions = true` in the session or gateway
 startup configuration answers every question — approvals, locations, sites
 and hooks — without asking. The grants still apply: the dispatcher keeps the
-agent's allow list, bundles and explicit denies, and a read-only session
-still refuses changes.
+agent's allow list, bundles and explicit denies. A session that asks before
+changes still asks.
 
 ### Default grants
 
@@ -1233,9 +1261,8 @@ give the two ways out:
   `enabled = false` under `[sandbox]` in the install's `config.toml`. It is
   recorded as a security relaxation, and Settings → Security turns it back on.
 
-Until one is taken, an attended conversation with any limits
-asks before a turn runs without sandbox isolation; an attended
-**Read-only** turn fails as an unattended one does. Allowing the question lets that turn run, and lets the
+Until one is taken, an attended conversation with any limits asks before a
+turn runs without sandbox isolation. Allowing the question lets that turn run, and lets the
 conversation's later attended turns run without the sandbox, without asking
 again, whenever theirs cannot start; a turn whose sandbox does start still
 runs in it. The approval never reaches unattended work. A refusal leaves

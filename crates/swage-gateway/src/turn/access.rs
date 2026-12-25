@@ -183,12 +183,20 @@ impl TurnAccess {
                 access.standing(&Resource::folder(path, LocationAccess::Write)) == Standing::Has
             })
         };
+        policy.changes_wait = access.holds_changes();
         for workspace in policy
             .active_workspace
             .iter_mut()
             .chain(&mut policy.attachments)
         {
-            workspace.can_write &= writable(&workspace.path);
+            if workspace.is_trusted && workspace.can_write && !writable(&workspace.path) {
+                // Attached for reading alone, it would keep the turn from
+                // writing a folder inside it that the turn does have.
+                workspace.is_trusted = false;
+                policy
+                    .remembered_locations
+                    .push((workspace.path.clone(), LocationAccess::Read));
+            }
         }
         for (path, granted) in &mut policy.remembered_locations {
             if !writable(path) {
@@ -362,6 +370,18 @@ impl TurnAccess {
             return Ok(());
         }
         self.obtain(&[resource], call).await
+    }
+
+    /// Record that `call` was refused because what the run changes waits for
+    /// a yes and there is nobody to give one.
+    pub(crate) async fn refuse_a_change(&self, call: NamingCall<'_>) -> Result<(), ToolError> {
+        self.record(
+            &tool_named(call.tool.name()),
+            Standing::MustAsk,
+            &Decision::Refused(Some(RefusedBecause::NobodyToAsk)),
+            &call.recorded(),
+        )
+        .await
     }
 
     /// The tools the turn took since it began.
@@ -680,7 +700,7 @@ impl TurnAccess {
                     resource,
                     standing,
                     decision,
-                    preset: self.config.permission_preset,
+                    permission: self.config.permission_choice(),
                     limits_handed_on: Some(self.handed_on.is_some()),
                 }
                 .into(),
@@ -849,6 +869,7 @@ impl TurnAccess {
         let install_deny = &self.state.active_config().runtime.tools.permissions.deny;
         RunAccess {
             preset: self.config.permission_preset,
+            asks_before_changes: self.config.ask_before_changes,
             refused: deny
                 .iter()
                 .chain(install_deny)

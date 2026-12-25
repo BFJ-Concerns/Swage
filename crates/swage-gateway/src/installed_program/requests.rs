@@ -182,8 +182,8 @@ async fn proposed(
     kind: &ActionKind,
 ) -> Result<ProposedAction, &'static str> {
     // The program works on this machine alone.
-    let granted = granted.ok_or("the session's commands and files are on another machine")?;
-    let granted = granted.reach().await.map_err(|error| {
+    let session = granted.ok_or("the session's commands and files are on another machine")?;
+    let granted = session.reach().await.map_err(|error| {
         tracing::warn!(%error, "cannot settle what a session may reach");
         "what the session may reach could not be settled"
     })?;
@@ -196,13 +196,6 @@ async fn proposed(
             .iter()
             .map(|path| path_within(path, roots).ok_or("it reaches outside the workspace"))
             .collect::<Result<Vec<_>, _>>()
-    };
-    let writable = |paths: &[PathBuf]| {
-        within(paths)?
-            .iter()
-            .all(|path| reach::may_write(&granted, path))
-            .then_some(())
-            .ok_or("it changes a place the session may only read")
     };
     let (tool, arguments, confined, note) = match kind {
         ActionKind::Command { shown, confined } => {
@@ -229,11 +222,11 @@ async fn proposed(
             ("file_read", json!({ "path": paths[0] }), true, None)
         }
         ActionKind::Write { paths, shown } => {
-            writable(paths)?;
+            require_writable(session, &granted, within(paths)?).await?;
             ("file_write", shown.clone(), true, None)
         }
         ActionKind::Edit { paths, shown } => {
-            writable(paths)?;
+            require_writable(session, &granted, within(paths)?).await?;
             ("file_edit", shown.clone(), true, None)
         }
         ActionKind::OwnBusiness | ActionKind::Other => {
@@ -246,6 +239,21 @@ async fn proposed(
         confined,
         note,
     })
+}
+
+/// Refuse a change to any of `paths` that the session may not write, or may
+/// not once the person has said yes to the change.
+async fn require_writable(
+    session: &dyn GrantedReach,
+    granted: &swage_sandbox::SandboxConfig,
+    paths: Vec<PathBuf>,
+) -> Result<(), &'static str> {
+    for path in paths {
+        if !reach::may_write(granted, &path) && !session.a_yes_opens(&path).await {
+            return Err("it changes a place the session may only read");
+        }
+    }
+    Ok(())
 }
 
 /// `path` with its links resolved, where it lies in one of `roots`.

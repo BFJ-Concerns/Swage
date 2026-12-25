@@ -490,13 +490,10 @@ provider_id = "scoped"
         })
         .await
         .expect("workflow");
-    // The person switched the calling conversation to read-only; the
-    // workflow step's workers run under that preset, not their default.
+    // The person switched the calling conversation to ask before changes;
+    // the workflow step's workers do so too, whatever their default.
     storage
-        .set_session_permission_preset(
-            calling_session.id,
-            swage_protocol::client::permission::PermissionPreset::ReadOnly,
-        )
+        .set_session_permission_preset(calling_session.id, crate::test_support::ASKS_BEFORE_CHANGES)
         .await
         .unwrap();
     for key in ["reserve:reserve-wire", "topic-only", "agent-only"] {
@@ -582,8 +579,8 @@ provider_id = "scoped"
         assert_eq!(worker.selected_model_id.as_deref(), Some(key));
         assert_eq!(worker.topic_id, caller.id);
         assert_eq!(
-            worker.permission_preset,
-            Some(swage_protocol::client::permission::PermissionPreset::ReadOnly)
+            worker.permission_choice(),
+            Some(crate::test_support::ASKS_BEFORE_CHANGES)
         );
     }
     let requests = requests.lock().unwrap();
@@ -843,10 +840,7 @@ async fn a_composed_childs_workers_take_the_calling_sessions_preset() {
             .expect("workflow");
     }
     storage
-        .set_session_permission_preset(
-            calling_session.id,
-            swage_protocol::client::permission::PermissionPreset::ReadOnly,
-        )
+        .set_session_permission_preset(calling_session.id, crate::test_support::ASKS_BEFORE_CHANGES)
         .await
         .unwrap();
 
@@ -885,8 +879,8 @@ async fn a_composed_childs_workers_take_the_calling_sessions_preset() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        worker.permission_preset,
-        Some(swage_protocol::client::permission::PermissionPreset::ReadOnly)
+        worker.permission_choice(),
+        Some(crate::test_support::ASKS_BEFORE_CHANGES)
     );
 }
 

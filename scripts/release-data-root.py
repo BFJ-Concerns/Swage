@@ -21,6 +21,7 @@ import contextlib
 import http.client
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -71,6 +72,12 @@ parameters = {{ type = "object", properties = {{ text = {{ type = "string" }} }}
 ''',
 }
 SECONDS_FOR_SHELL = 45
+# A message that has the model make one call, offered to it or not.
+CALL_FOR = re.compile(r"^Call (\w+) with (\{.*\})$", re.MULTILINE)
+# A preset 0.1.0 had: its session read, changed nothing and asked nobody.
+READ_ONLY = "read_only"
+DENIED = "file_edit"
+ASKED_ABOUT = "file_list"
 
 
 class Failed(Exception):
@@ -86,8 +93,9 @@ class Unanswered(Failed):
 
 
 class StubModel(BaseHTTPRequestHandler):
-    """An OpenAI-compatible model that calls the first tool of `CALLS` it is
-    offered, the plugin's only where asked for, then answers."""
+    """An OpenAI-compatible model that makes the call it is asked for, or else
+    calls the first tool of `CALLS` it is offered, the plugin's only where
+    asked for, then answers."""
 
     def log_message(self, *_):
         pass
@@ -110,15 +118,21 @@ class StubModel(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length", 0))
         request = json.loads(self.rfile.read(length))
         offered = {tool["function"]["name"] for tool in request.get("tools", [])}
-        asked = json.dumps([message for message in request["messages"]
-                            if message["role"] == "user"][-1])
-        name = next((name for name in CALLS if name in offered
-                     and (name != PLUGIN_TOOL or PLUGIN_QUESTION in asked)), None)
+        content = [message for message in request["messages"]
+                   if message["role"] == "user"][-1]["content"]
+        asked = content if isinstance(content, str) else "\n".join(
+            part.get("text", "") for part in content)
+        if call_for := CALL_FOR.search(asked):
+            name, arguments = call_for[1], call_for[2]
+        else:
+            name = next((name for name in CALLS if name in offered
+                         and (name != PLUGIN_TOOL or PLUGIN_QUESTION in asked)), None)
+            arguments = json.dumps(CALLS.get(name))
         # The turn's own call is answered once a result follows its request.
         if name is None or request["messages"][-1]["role"] == "tool":
             delta, reason = {"content": ANSWER}, "stop"
         else:
-            call = {"name": name, "arguments": json.dumps(CALLS[name])}
+            call = {"name": name, "arguments": arguments}
             delta = {"tool_calls": [
                 {"index": 0, "id": f"call-{len(request['messages'])}",
                  "type": "function", "function": call}
@@ -216,6 +230,38 @@ class Gateway:
         finally:
             connection.close()
 
+    @contextlib.contextmanager
+    def attended(self, conversation):
+        """A page open on the conversation, as a person has it, whose turns
+        have somebody to ask. Yields what sends a message from it."""
+        page = socket.create_connection(("127.0.0.1", self.port), timeout=30)
+        try:
+            page.sendall((f"GET /api/conversations/{conversation}/ws HTTP/1.1\r\n"
+                          f"host: 127.0.0.1:{self.port}\r\n"
+                          + "".join(f"{name}: {value}\r\n"
+                                    for name, value in websocket_upgrade().items())
+                          + "\r\n").encode())
+            if b" 101 " not in page.recv(4096).split(b"\r\n")[0]:
+                raise Failed("the conversation's page was not opened")
+            page.settimeout(None)
+
+            def read_on():
+                # What the page is sent is read elsewhere; it is taken here so
+                # that the gateway never waits on it.
+                with contextlib.suppress(OSError):
+                    while page.recv(65536):
+                        pass
+
+            threading.Thread(target=read_on, daemon=True).start()
+            yield lambda message: page.sendall(websocket_text(
+                json.dumps({"type": "send_message", "content": message}).encode()))
+        except OSError as error:
+            raise Unanswered(f"the conversation's page was closed: {error!r}") from None
+        finally:
+            with contextlib.suppress(OSError):
+                page.shutdown(socket.SHUT_RDWR)
+            page.close()
+
     def call(self, method, path, body=None, read=True):
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.port}{path}", method=method,
@@ -231,6 +277,20 @@ class Gateway:
         except (OSError, http.client.HTTPException) as error:
             raise Unanswered(f"{method} {path} got no answer: {error!r}") from None
         return json.loads(text) if read and text else None
+
+
+def websocket_upgrade():
+    return {"connection": "Upgrade", "upgrade": "websocket", "sec-websocket-version": "13",
+            "sec-websocket-key": base64.b64encode(os.urandom(16)).decode()}
+
+
+def websocket_text(payload):
+    """One whole text frame, masked as a client's must be."""
+    mask = os.urandom(4)
+    length = (bytes([0x80 | len(payload)]) if len(payload) < 126
+              else bytes([0x80 | 126]) + len(payload).to_bytes(2, "big"))
+    return (b"\x81" + length + mask
+            + bytes(byte ^ mask[at % 4] for at, byte in enumerate(payload)))
 
 
 def free_port():
@@ -327,6 +387,32 @@ def take_turn(gateway, conversation, question=QUESTION):
         raise Failed(f"a turn did not end with the model's answer: {ended}")
 
 
+def call_for(tool, arguments):
+    return f"Call {tool} with {json.dumps(arguments)}"
+
+
+def attended_call(gateway, conversation, tool, arguments, answer="rejected", scope="once"):
+    """Have the model make one call in a turn somebody attends, who gives every
+    question the same answer. What was asked about, and what the conversation
+    then shows of the turn."""
+    asked = []
+    before = len(messages(gateway, conversation))
+
+    def settled():
+        for question in gateway.call("GET", "/api/approvals")["approvals"]:
+            asked.append(question["subject"])
+            gateway.call("POST", f"/api/approvals/{question['id']}",
+                         {"decision": answer, "scope": scope})
+        said = messages(gateway, conversation)[before:]
+        return said and said[-1] == ("assistant", ANSWER)
+
+    with gateway.attended(conversation) as send:
+        send(call_for(tool, arguments))
+        wait_for(f"a turn that calls {tool} to end", TURN_LIMIT, settled)
+    read = gateway.call("GET", f"/api/conversations/{conversation}")
+    return asked, json.dumps(read["messages"][before:])
+
+
 def messages(gateway, conversation):
     """What was said in the conversation, in order: one turn of several alike
     going missing shows."""
@@ -337,6 +423,137 @@ def messages(gateway, conversation):
 def pair(gateway):
     code = gateway.call("POST", "/api/pair/codes")["pairing_code"]
     return gateway.call("POST", "/api/pair", {"pairing_code": code})["token"]
+
+
+def limit(gateway, work):
+    """Leave on the data root one of each thing a person holds an agent back
+    with, beside the tool `DENIED`, which the configuration names."""
+    folders = {name: work / name for name in ("project", "reference", "elsewhere")}
+    for folder in folders.values():
+        folder.mkdir()
+        (folder / "notes.txt").write_text(f"as it was in {folder.name}")
+    topic = gateway.call("POST", "/api/topics", {"name": "Held back"})["id"]
+    for name, permissions in (("project", ["read", "write"]), ("reference", ["read"])):
+        gateway.call("POST", f"/api/topics/{topic}/workspaces",
+                     {"path": str(folders[name]), "permissions": permissions})
+    gateway.call("PUT", f"/api/topics/{topic}/settings/security",
+                 {"require_approval": [ASKED_ABOUT]})
+
+    def conversation(topic):
+        return gateway.call("POST", f"/api/topics/{topic}/sessions", {})["id"]
+
+    held = conversation(topic)
+    asked, _ = attended_call(gateway, held, "file_read",
+                             {"path": str(folders["elsewhere"] / "notes.txt")},
+                             "approved", "topic")
+    if [subject["kind"] for subject in asked] != ["location"]:
+        raise Failed(f"reading a folder nobody had allowed asked {asked}")
+
+    reads = gateway.call("POST", "/api/topics", {"name": "Reads only"})["id"]
+    gateway.call("PUT", f"/api/topics/{reads}/settings/security",
+                 {"permission_preset": READ_ONLY})
+    switched = conversation(topic)
+    gateway.call("PUT", f"/api/conversations/{switched}/permission-preset",
+                 {"preset": READ_ONLY})
+    return {"topic": topic, "conversation": held, "reads": reads,
+            "began_reading": conversation(reads), "switched": switched,
+            "folders": {name: str(folder) for name, folder in folders.items()}}
+
+
+def held_back(gateway, work, limits, upgraded):
+    """Whether what `limit` left is still in force. What a session of 0.1.0's
+    `READ_ONLY` refused to change waits for the person's yes once
+    `upgraded`, and is refused as it was where nobody is there to ask."""
+    call = gateway.call
+    folder = {name: Path(path) for name, path in limits["folders"].items()}
+    held = limits["conversation"]
+
+    def expect(what, got, due):
+        if got != due:
+            raise Failed(f"{what}: {got!r}, not {due!r}")
+
+    def denied_tool():
+        notes = folder["project"] / "notes.txt"
+        asked, _ = attended_call(gateway, held, DENIED, {"changes": [{
+            "path": str(notes), "edits": [
+                {"type": "replace", "old_text": "as it was", "new_text": "changed"}]}]},
+            "approved")
+        expect("asked about", asked, [])
+        expect("the file holds", notes.read_text(), "as it was in project")
+        return True
+
+    def tool_under_approval():
+        asked, _ = attended_call(gateway, held, ASKED_ABOUT, {"path": str(folder["project"])})
+        expect("asked about", [subject.get("tool") for subject in asked], [ASKED_ABOUT])
+        return True
+
+    def folder_allowed_for_reading():
+        asked, shown = attended_call(gateway, held, "file_read",
+                                     {"path": str(folder["elsewhere"] / "notes.txt")})
+        expect("asked about", asked, [])
+        expect("what it read is shown", "as it was in elsewhere" in shown, True)
+        new = folder["elsewhere"] / "new.txt"
+        asked, _ = attended_call(gateway, held, "file_write",
+                                 {"path": str(new), "content": "new"})
+        expect("writing there asked about",
+               [(subject["kind"], subject.get("access")) for subject in asked],
+               [("location", "write")])
+        expect("a file was made", new.exists(), False)
+        return True
+
+    def folder_attached_for_reading():
+        attached = call("GET", f"/api/topics/{limits['topic']}/workspaces")["workspaces"]
+        expect("it may", {entry["path"]: entry["permissions"] for entry in attached}
+               [str(folder["reference"])], ["read"])
+        new = folder["reference"] / "new.txt"
+        attended_call(gateway, held, "file_write",
+                      {"path": str(new), "content": "new"}, "approved")
+        expect("a file was made", new.exists(), False)
+        return True
+
+    def runs_as(shown, preset):
+        expect("it runs as", (shown[preset], shown.get("ask_before_changes")),
+               ("workspace", True) if upgraded else (READ_ONLY, None))
+
+    def changes_nothing_unasked(conversation):
+        runs_as(call("GET", f"/api/conversations/{conversation}/permission-preset"), "preset")
+        made = "made-by-a-session-that-reads.txt"
+        write = ("file_write", {"path": made, "content": "new"})
+
+        def is_made():
+            return any(work.rglob(made))
+
+        take_turn(gateway, conversation, call_for(*write))
+        expect("with nobody there, a file was made", is_made(), False)
+        asked, _ = attended_call(gateway, conversation, *write)
+        expect("asked about", [subject.get("tool") for subject in asked],
+               ["file_write"] if upgraded else [])
+        expect("a file was made", is_made(), False)
+        if upgraded:
+            attended_call(gateway, conversation, *write, "approved")
+            expect("a file the person allowed was made", is_made(), True)
+            for file in work.rglob(made):
+                file.unlink()
+        return True
+
+    def topic_set_to_read():
+        path = f"/api/topics/{limits['reads']}"
+        runs_as(call("GET", f"{path}/settings/security")["effective"], "permission_preset")
+        # One it began before the upgrade, and one it begins now.
+        changes_nothing_unasked(limits["began_reading"])
+        return changes_nothing_unasked(call("POST", f"{path}/sessions", {})["id"])
+
+    def conversation_set_to_read():
+        return changes_nothing_unasked(limits["switched"])
+
+    return {
+        "the denied tool, still refused": denied_tool,
+        "the tool under approval, still asked about": tool_under_approval,
+        "the folder allowed for reading, and for no more": folder_allowed_for_reading,
+        "the folder attached read-only, still not written to": folder_attached_for_reading,
+        "the topic set to read only, changing nothing unasked": topic_set_to_read,
+        "the conversation set to read only, changing nothing unasked": conversation_set_to_read,
+    }
 
 
 def use(gateway, work):
@@ -358,10 +575,11 @@ def use(gateway, work):
     # The install keeps a copy of its own.
     shutil.rmtree(package)
     return {"topic": topic, "conversation": conversation, "secret": secret,
+            "limits": limit(gateway, work),
             "messages": messages(gateway, conversation), "token": pair(gateway)}
 
 
-def found(gateway, kept):
+def found(gateway, work, kept, upgraded):
     """What `use` left, each by the name a person would know it by and whether
     this gateway has it."""
     call = gateway.call
@@ -400,9 +618,6 @@ def found(gateway, kept):
         # something.
         token = kept["token"]
         socket_path = f"/api/conversations/{kept['conversation']}/ws"
-        upgrade = {"connection": "Upgrade", "upgrade": "websocket",
-                   "sec-websocket-version": "13",
-                   "sec-websocket-key": base64.b64encode(os.urandom(16)).decode()}
         answers = {
             "no token": (gateway.status_beyond_loopback("/api/topics", {}), 401),
             "another token": (gateway.status_beyond_loopback(
@@ -414,7 +629,7 @@ def found(gateway, kept):
             "cookie": (gateway.status_beyond_loopback(
                 "/api/topics", {"cookie": f"swage_token={token}"}), 200),
             "WebSocket": (gateway.status_beyond_loopback(
-                f"{socket_path}?token={token}", upgrade), 101),
+                f"{socket_path}?token={token}", websocket_upgrade()), 101),
         }
         wrong = [f"{how} was answered {got}, not {due}"
                  for how, (got, due) in answers.items() if got != due]
@@ -435,6 +650,7 @@ def found(gateway, kept):
         "the installed plugin, by running it": plugin,
         "the paired client, served without pairing again": paired_client,
         "a new turn in the same conversation": another_turn,
+        **held_back(gateway, work, kept["limits"], upgraded),
     }.items():
         try:
             yield name, look(), ""
@@ -445,16 +661,19 @@ def found(gateway, kept):
 def upgrade(work, old, new):
     with stub_model() as base_url:
         configure(work, base_url)
+        with (work / "root" / "config.toml").open("a") as written:
+            written.write(f'\n[tools]\ndeny = ["{DENIED}"]\n')
         with Gateway(old, work, "0.0.0.0") as gateway:
             kept = use(gateway, work)
-            absent = [name + why for name, there, why in found(gateway, kept) if not there]
+            absent = [name + why for name, there, why in found(gateway, work, kept, False)
+                      if not there]
             if absent:
                 raise Failed(f"the earlier release itself lacks {'; '.join(absent)}")
             # The turns taken in looking are history to be kept too.
             kept["messages"] = messages(gateway, kept["conversation"])
         with Gateway(new, work, "0.0.0.0") as gateway:
             lost = False
-            for name, there, why in found(gateway, kept):
+            for name, there, why in found(gateway, work, kept, True):
                 print(f"  {'found' if there else 'LOST '}  {name}{why}")
                 lost = lost or not there
         if lost:

@@ -5,14 +5,14 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
 use swage_storage::store::{SessionStore, TopicStore};
 use swage_tool::context::MockToolContext;
 use swage_tool::dispatch::ToolDispatcher;
 use swage_tool::question::AskQuestion;
 
 use super::*;
-use crate::test_support::{MockProvider, sandboxed_turn_config};
+use crate::test_support::{ASKS_BEFORE_CHANGES, MockProvider, sandboxed_turn_config};
 use crate::tool::shell::{ShellEnvironment, ShellTool};
 use crate::turn::{GatewayDispatcherRequest, SandboxGuard, build_gateway_dispatcher};
 
@@ -80,16 +80,16 @@ struct Turn {
 
 /// `None` where this machine cannot run a sandbox at all.
 async fn turn(
-    preset: PermissionPreset,
+    choice: impl Into<PermissionChoice>,
     answer: Option<fn() -> Result<AnswerScope, QuestionError>>,
 ) -> Option<Turn> {
-    turn_with(preset, answer, None, |_| {}).await
+    turn_with(choice, answer, None, |_| {}).await
 }
 
 /// As [`turn`], of a gateway serving `port`, with the configuration `adjust`
 /// leaves.
 async fn turn_with(
-    preset: PermissionPreset,
+    choice: impl Into<PermissionChoice>,
     answer: Option<fn() -> Result<AnswerScope, QuestionError>>,
     port: Option<u16>,
     adjust: impl FnOnce(&mut swage_config::ResolvedConfig),
@@ -111,7 +111,7 @@ async fn turn_with(
     let notes = directories[1].path().canonicalize().unwrap();
 
     let mut config = sandboxed_turn_config();
-    config.permission_preset = preset;
+    config.set_permission_choice(choice.into());
     adjust(&mut config);
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
@@ -299,6 +299,56 @@ async fn a_command_has_the_folder_it_names_with_nobody_asked() {
     turn.end().await;
 }
 
+/// A command the person said yes to may read a folder attached for writing
+/// and write in the turn's own; it writes in the attached one on a yes of its
+/// own.
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_before_changes_opens_an_attached_folder_only_on_a_yes() {
+    let Some(turn) = turn(ASKS_BEFORE_CHANGES, Some(|| Ok(AnswerScope::Once))).await else {
+        return;
+    };
+    let topic = turn.state.topic_store.general_scope().await.unwrap();
+    turn.state
+        .storage
+        .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+            topic_id: topic.id,
+            label: "notes".to_owned(),
+            path: turn.notes.to_str().unwrap().to_owned(),
+            permissions: vec!["read".to_owned(), "write".to_owned()],
+            is_trusted: true,
+        })
+        .await
+        .unwrap();
+    turn.state.sandbox_grants.changed();
+
+    assert!(matches!(
+        turn.write("a", None).await,
+        Err(ToolError::RequiresApproval { .. })
+    ));
+    let allowed = async |params: Value| {
+        turn.dispatcher
+            .dispatch_approved("shell", params, &turn.ctx, "gateway")
+            .await
+            .unwrap()
+            .result
+    };
+    let notes = turn.notes.display();
+    let mine = turn.own.join("mine");
+    let read = format!("ls '{notes}' && echo own > '{}'", mine.display());
+    let result = allowed(json!({ "command": read })).await;
+    assert_eq!(result["success"], true, "{result}");
+    assert!(mine.exists());
+    let write = format!("echo written > '{notes}/a'");
+    let result = allowed(json!({ "command": write })).await;
+    assert_eq!(result["success"], false, "{result}");
+    assert_eq!(result[REFUSED]["lacks"][0]["standing"], "must_ask");
+    let result = allowed(json!({ "command": write, NEEDS: [turn.notes_name()] })).await;
+    assert_eq!(result["success"], true, "{result}");
+    let person = turn.ctx.person.clone().unwrap();
+    assert_eq!(person.asked.lock().unwrap().len(), 1);
+    turn.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_private_place_waits_for_a_yes_and_a_no_runs_none_of_the_call() {
     let Some(turn) = turn(
@@ -432,7 +482,8 @@ async fn a_folder_the_handing_run_lacked_is_not_open_for_writing() {
             taken: Default::default(),
         };
         let folder = access.folders().await.0.active_workspace.unwrap();
-        assert_eq!((folder.can_read, folder.can_write), (true, writes));
+        assert!(folder.can_read);
+        assert_eq!(folder.is_trusted && folder.can_write, writes);
         let standing = access
             .now()
             .await
@@ -655,6 +706,30 @@ async fn a_tool_that_waits_for_a_yes_is_asked_about_at_each_call() {
             refused.end().await;
         }
     }
+}
+
+/// Where changes wait for a yes and nobody attends, the change is refused and
+/// the record says so, with what the record says of any other refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_nobody_can_allow_is_refused_on_the_record() {
+    let asking = PermissionChoice {
+        preset: PermissionPreset::TakesWhatItNeeds,
+        ask_before_changes: true,
+    };
+    let Some(turn) = turn(asking, None).await else {
+        return;
+    };
+    turn.write("a", None).await.unwrap_err();
+    assert!(!turn.notes.join("a").exists());
+    let decided = turn.decided().await;
+    let [refused] = decided.as_slice() else {
+        panic!("one record: {decided:?}");
+    };
+    assert_eq!(refused["resource"], "tool:shell");
+    assert_eq!(refused["decision"], "refused");
+    assert_eq!(refused["because"], "nobody_to_ask");
+    assert_eq!(refused["ask_before_changes"], true);
+    turn.end().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

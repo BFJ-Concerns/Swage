@@ -782,6 +782,7 @@ pub(super) fn build_sandbox_config_with_placement(
         .host_network(host_network);
     let masked = masked_paths(roots);
     let policy = workspace_policy.into_iter();
+    let changes_wait = workspace_policy.is_some_and(|policy| policy.changes_wait);
     let mut attachments: Vec<_> = policy
         .clone()
         .flat_map(|policy| policy.active_workspace.iter().chain(&policy.attachments))
@@ -828,9 +829,8 @@ pub(super) fn build_sandbox_config_with_placement(
         masked_paths: &masked,
     };
     // Extra mounts for execution do not grant a choice of working directory.
-    let preset = config.permission_preset;
     if workspace_authority
-        .sandbox_access(&working_directory, preset)
+        .sandbox_access(&working_directory)
         .is_none()
     {
         return Err(swage_core::SandboxError::Unavailable {
@@ -842,9 +842,8 @@ pub(super) fn build_sandbox_config_with_placement(
     }
 
     let mut write_roots = writable.clone();
-    if preset.allows_changes()
-        && let LocationDecision::Granted(root) =
-            workspace_authority.resolve(&working_directory, LocationAccess::Write)
+    if let LocationDecision::Granted(root) =
+        workspace_authority.resolve(&working_directory, LocationAccess::Write)
     {
         write_roots.extend(
             std::iter::once(working_directory.as_path())
@@ -870,7 +869,7 @@ pub(super) fn build_sandbox_config_with_placement(
     }
 
     let mut writable_for_discovery: Vec<_> = workspace_authority
-        .sandbox_mounts(preset)
+        .sandbox_mounts()
         .into_iter()
         .filter(|(_, access)| *access == LocationAccess::Write)
         .map(|(path, _)| path.to_path_buf())
@@ -878,8 +877,17 @@ pub(super) fn build_sandbox_config_with_placement(
     writable_for_discovery.extend(write_roots.iter().cloned());
     let caches = shared_caches(roots, &writable_for_discovery, on_path);
     writable_for_discovery.extend(caches.iter().cloned());
-    write_roots.extend(caches);
-    write_roots.extend(temporary_directory(roots, &writable_for_discovery));
+    let shared = caches
+        .into_iter()
+        .chain(temporary_directory(roots, &writable_for_discovery));
+    // These are the person's and not the run's, so they open for reading
+    // alone while a change waits for a yes.
+    let mut answered = remembered.clone();
+    if changes_wait {
+        answered.extend(shared.map(|path| (path, LocationAccess::Read)));
+    } else {
+        write_roots.extend(shared);
+    }
     if let Some(directory) = &agent_config.tool_output_directory {
         let directory = sandbox_path(directory);
         write_roots.push(directory.clone());
@@ -888,16 +896,17 @@ pub(super) fn build_sandbox_config_with_placement(
 
     let authority = FilesystemAuthority {
         writable_roots: &write_roots,
+        remembered: &answered,
         ..workspace_authority
     };
     // The child uses the exact cwd mount to determine whether it can
     // write there. Resolve it again with every write root in view.
-    if authority.sandbox_access(&working_directory, preset) == Some(LocationAccess::Write) {
+    if authority.sandbox_access(&working_directory) == Some(LocationAccess::Write) {
         builder = builder.write_path(&working_directory);
     } else {
         builder = builder.read_only_path(&working_directory);
     }
-    for (path, access) in authority.sandbox_mounts(preset) {
+    for (path, access) in authority.sandbox_mounts() {
         match access {
             // A read answer inside a writable mount keeps the write
             // without opening a separate writable bind of its own.
@@ -913,11 +922,10 @@ pub(super) fn build_sandbox_config_with_placement(
                 if let LocationDecision::Granted(root) =
                     authority.resolve(path, LocationAccess::Read)
                     && (root == path
-                        || (preset.allows_changes()
-                            && matches!(
-                                authority.resolve(root, LocationAccess::Write),
-                                LocationDecision::Granted(_)
-                            ))) =>
+                        || matches!(
+                            authority.resolve(root, LocationAccess::Write),
+                            LocationDecision::Granted(_)
+                        )) =>
             {
                 builder = builder.read_only_path(path);
             }
@@ -952,7 +960,7 @@ pub(super) fn build_sandbox_config_with_placement(
     for socket in &ssh_configuration.agents {
         builder = builder.reachable_socket(socket);
     }
-    for (path, _) in workspace_authority.sandbox_mounts(preset) {
+    for (path, _) in workspace_authority.sandbox_mounts() {
         builder = builder.reachable_socket(path);
     }
     for listed in &config.sandbox.local_sockets {
@@ -973,7 +981,7 @@ pub(super) fn build_sandbox_config_with_placement(
     use swage_config::ProviderCallPlacement;
     let placement = ProviderCallPlacement::path(&roots.data_root);
     let placement_path = held_placement.map_or(placement.as_path(), swage_sandbox::HeldFile::path);
-    if let Some(access) = authority.sandbox_access(placement_path, preset) {
+    if let Some(access) = authority.sandbox_access(placement_path) {
         if access == LocationAccess::Write {
             match held_placement {
                 Some(held) => ProviderCallPlacement::check_held_file(held.path(), held.file()),
@@ -4374,6 +4382,20 @@ mod tests {
             "a read-only attachment within the cache holds there: {:?}",
             sandbox.read_only_paths
         );
+
+        // The cache is the person's, so it closes to writing while a change
+        // waits for their yes, and the turn's own folder does not.
+        policy.changes_wait = true;
+        let sandbox = build_sandbox_config(
+            &agent_config,
+            Some(&policy),
+            &roots,
+            &swage_config::ResolvedConfig::default(),
+        )
+        .unwrap();
+        assert!(sandbox.read_only_paths.contains(&sandbox_path(&cache)));
+        assert!(!sandbox.write_paths.contains(&sandbox_path(&cache)));
+        assert!(sandbox.write_paths.contains(&sandbox_path(&workspace)));
     }
 }
 

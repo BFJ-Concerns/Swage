@@ -1352,7 +1352,8 @@ conversation and the session's tools. The session's permissions cover both:
 - A single file you allowed to be written, rather than its folder, can only be
   read by Codex's commands, or is hidden from them where it lies inside a
   hidden place. Codex asks before it changes one.
-- Under the read-only preset, Codex runs no commands and changes no files.
+- In a session that asks before changes, Codex asks you about each command and
+  each file change. A command you allow may run outside its sandbox.
 - A turn with nobody to ask, such as a scheduled one, runs commands and edits
   inside Codex's sandbox as its grants allow. A request to run a command
   outside that sandbox is declined unless the session's preset is

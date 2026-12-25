@@ -317,6 +317,28 @@ mod approval_tests {
         assert!(unattended.routes_reach_to_judge());
     }
 
+    #[test]
+    fn asking_before_changes_skips_no_question_and_puts_no_judge_in_the_persons_place() {
+        use swage_protocol::client::permission::PermissionPreset;
+
+        let scope = |ask_before_changes, attended| {
+            TurnApprovalScope::for_choice(
+                Vec::new(),
+                swage_protocol::client::permission::PermissionChoice {
+                    preset: PermissionPreset::Workspace,
+                    ask_before_changes,
+                },
+                true,
+                attended,
+            )
+        };
+        assert!(scope(false, true).passes_review(&shell_question()));
+        let attended = scope(true, true);
+        assert!(!attended.passes_review(&shell_question()));
+        assert!(!attended.refuses_reach, "the person is there to ask");
+        assert!(scope(true, false).refuses_reach);
+    }
+
     #[tokio::test]
     async fn settlement_approval_feedback_keeps_post_execution_validation_truthful() {
         use swage_tool::tool::Tool;
@@ -1641,8 +1663,8 @@ mod compaction_caller_tests {
 #[derive(Debug, Default)]
 pub(crate) struct TurnApprovalScope {
     bypasses_permissions: bool,
-    /// A read-only session reaches nothing nobody has answered for, and asks
-    /// nobody.
+    /// Nobody attends, and only the person answers in this session: reach
+    /// nobody has answered for is refused, with no judge in their place.
     refuses_reach: bool,
     unattended: bool,
     allowed: Vec<QuestionSubject>,
@@ -1666,21 +1688,24 @@ impl TurnApprovalScope {
         self.refuses_reach = true;
     }
 
-    /// The scope a turn of a session under `preset` starts with. Skipping
-    /// permissions relaxes asking as unrestricted does, but never opens a
-    /// read-only session.
-    fn for_preset(
+    /// The scope a turn of a session under `choice` starts with. Skipping
+    /// permissions relaxes asking as unrestricted does, but never in a
+    /// session that asks before changes. That the calls it asks about are
+    /// asked about every time is the dispatcher's to say
+    /// (`ToolDispatcher::asks_each_time`).
+    fn for_choice(
         allowed: Vec<QuestionSubject>,
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
         skip_permissions: bool,
         attended: bool,
     ) -> Self {
         use swage_protocol::client::permission::PermissionPreset;
         let mut scope = Self::starting_with(allowed);
-        match preset {
-            PermissionPreset::ReadOnly => scope.refuse_reach(),
+        match choice.preset {
             PermissionPreset::Unrestricted => scope.bypass_permissions(),
-            PermissionPreset::Workspace if skip_permissions => scope.bypass_permissions(),
+            PermissionPreset::Workspace if skip_permissions && !choice.ask_before_changes => {
+                scope.bypass_permissions();
+            }
             // A file tool asks about each place outside the run's own.
             PermissionPreset::Workspace
             | PermissionPreset::TakesWhatItNeeds
@@ -1688,6 +1713,9 @@ impl TurnApprovalScope {
         }
         if !attended && !scope.bypasses_permissions {
             scope.mark_unattended();
+            if choice.ask_before_changes {
+                scope.refuse_reach();
+            }
         }
         scope
     }
@@ -1763,10 +1791,9 @@ impl TurnApprovalScope {
 
     /// A review gate on a call the session is already granted (an approval
     /// requirement, a hook's request) is passed without a prompt where the
-    /// call is already allowed, when nobody is attending, or when the
-    /// preset permits observations without questions.
+    /// call is already allowed, or when nobody is attending.
     fn passes_review(&self, asked: &QuestionSubject) -> bool {
-        self.refuses_reach || self.unattended || self.allows(asked)
+        self.unattended || self.allows(asked)
     }
 
     /// A request beyond the session's grants in an unattended turn has no
@@ -3783,7 +3810,7 @@ impl Agent {
                         _ => Standing::MustAsk,
                     },
                     decision,
-                    preset: self.config.permission_preset,
+                    permission: self.config.permission_choice(),
                     limits_handed_on: None,
                 }
                 .into(),
@@ -3930,7 +3957,7 @@ impl Agent {
 
         if approval_scope.refuses_reach {
             let result: ToolDispatchResult = (
-                crate::judge::read_only_location_feedback(&action.name, &path, access.as_str()),
+                crate::judge::unanswered_location_feedback(&action.name, &path, access.as_str()),
                 true,
                 "refused".to_string(),
             )
@@ -4490,7 +4517,9 @@ impl Agent {
                 };
                 // The question is about the subject the dispatcher gave
                 // the paused call, never one made here from its name.
-                if approval_scope.passes_review(&subject) {
+                if approval_scope.passes_review(&subject)
+                    && !dispatcher.asks_each_time(&subject, &gated_name, &gated_arguments)
+                {
                     match self
                         .race_tool_dispatch(
                             dispatcher,
@@ -4895,15 +4924,15 @@ impl Agent {
 impl Agent {
     /// What a turn's gates pass before anything is asked in it. The
     /// session's preset, or permissions skipped at the gateway, may
-    /// pre-approve every gate; a read-only session refuses reach instead.
+    /// pre-approve every gate.
     /// An unattended caller is narrower: review gates on granted calls
     /// (tool, hook) pass without a prompt, while a request beyond the grants
     /// (a location) goes to the judge instead of being waved through — see
     /// TurnApprovalScope. None changes dispatcher grant decisions.
     fn starting_approval_scope(&self) -> TurnApprovalScope {
-        TurnApprovalScope::for_preset(
+        TurnApprovalScope::for_choice(
             self.config.remembered_answers.clone(),
-            self.config.permission_preset,
+            self.config.permission_choice(),
             self.config.skip_permissions,
             self.config.approval_prompts_enabled,
         )
@@ -5031,7 +5060,14 @@ impl Agent {
             .map(|timer| timer.policy.clone())
             .unwrap_or_default();
 
-        let offered = subject.offered_scopes(&self.question_place(execution));
+        let mut offered = subject.offered_scopes(&self.question_place(execution));
+        // An answer nothing would keep is not offered.
+        if let (Some(dispatcher), Some(name), Some(arguments)) =
+            (&self.tool_dispatcher, &tool_name, &tool_arguments)
+            && dispatcher.asks_each_time(&subject, name, arguments)
+        {
+            offered.retain(swage_protocol::client::question::AnswerScope::is_once);
+        }
 
         // 1. Register the oneshot channel and transition the turn to
         // AwaitingApproval before the question is stored: whoever reads it
@@ -6051,9 +6087,9 @@ mod judge_seam_tests {
 
         // A session that asks nothing reaches both, and records each.
         let (mut agent, execution, storage) = unattended_fixture(None).await;
-        let scope = TurnApprovalScope::for_preset(
+        let scope = TurnApprovalScope::for_choice(
             Vec::new(),
-            swage_protocol::client::permission::PermissionPreset::Unrestricted,
+            swage_protocol::client::permission::PermissionPreset::Unrestricted.into(),
             false,
             false,
         );

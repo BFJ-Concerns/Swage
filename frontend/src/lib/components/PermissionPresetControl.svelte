@@ -11,14 +11,14 @@
   import ApprovalCard from "./ApprovalCard.svelte";
   import { getPermissionPreset, switchPermissionPreset } from "../protocol/client";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
-  import type { PermissionPreset } from "../protocol/PermissionPreset";
+  import type { PermissionChoice } from "../ways-of-running";
   import type { PermissionPresetResponse } from "../protocol/PermissionPresetResponse";
   import PermissionSelect from "./PermissionSelect.svelte";
 
   interface Props {
     sessionId: string;
-    /** The preset the conversation's detail carried, where it did. */
-    initial?: PermissionPreset;
+    /** How the conversation's detail said it runs, where it did. */
+    initial?: PermissionChoice;
     /** Whether the settings the session runs under turn the sandbox on. */
     sandboxEnabled?: boolean;
     /** The gateway's session signal; the shared one unless a test supplies its own. */
@@ -27,16 +27,16 @@
 
   let { sessionId, initial, sandboxEnabled = true, openChannel = openSharedWorkSurfaceChannel }: Props = $props();
 
-  let preset = $state<PermissionPreset | null>(null);
+  let choice = $state<PermissionChoice | null>(null);
   let pending = $state<Extract<PermissionPresetResponse, { status: "confirmation_required" }> | null>(null);
   let error = $state<string | null>(null);
 
   function settle(response: PermissionPresetResponse): void {
     if (response.status === "current") {
-      preset = response.preset;
+      choice = { preset: response.preset, ask_before_changes: response.ask_before_changes };
       pending = null;
     } else if (response.status === "confirmation_required") {
-      preset = response.current_preset;
+      choice = { preset: response.current_preset, ask_before_changes: response.current_ask_before_changes };
       pending = response;
     }
   }
@@ -70,7 +70,7 @@
     const id = sessionId;
     const seed = untrack(() => initial);
     activeSessionId = id;
-    preset = seed ?? null;
+    choice = seed ?? null;
     pending = null;
     error = null;
     switching = false;
@@ -90,14 +90,14 @@
     };
   });
 
-  async function request(next: PermissionPreset): Promise<void> {
+  async function request(next: PermissionChoice): Promise<void> {
     const id = activeSessionId;
     if (id === null) return;
     const version = ++responseVersion;
     switching = true;
     error = null;
     try {
-      const response = await switchPermissionPreset(id, { preset: next });
+      const response = await switchPermissionPreset(id, next);
       if (isCurrent(id, version)) settle(response);
     } catch (err) {
       if (isCurrent(id, version)) {
@@ -117,7 +117,7 @@
 </script>
 
 <PermissionSelect
-  {preset}
+  {choice}
   {sandboxEnabled}
   disabled={pending !== null}
   onChoose={(next) => void request(next)}

@@ -1493,6 +1493,10 @@
           "description": "The agent definition the session runs under.",
           "type": "string"
         },
+        "ask_before_changes": {
+          "description": "Whether what the session's agent would change waits for the person's\nyes.",
+          "type": "boolean"
+        },
         "created_at": {
           "format": "date-time",
           "type": "string"
@@ -1565,6 +1569,7 @@
         "agent_id",
         "agent_display_name",
         "permission_preset",
+        "ask_before_changes",
         "created_at",
         "last_activity",
         "root_thread_id",
@@ -1667,6 +1672,10 @@
           "description": "The agent definition the session runs under.",
           "type": "string"
         },
+        "ask_before_changes": {
+          "description": "Whether what the session's agent would change waits for the person's\nyes.",
+          "type": "boolean"
+        },
         "created_at": {
           "format": "date-time",
           "type": "string"
@@ -1714,6 +1723,7 @@
         "agent_id",
         "agent_display_name",
         "permission_preset",
+        "ask_before_changes",
         "created_at",
         "last_activity"
       ],
@@ -1942,11 +1952,18 @@
     },
     "CreateConversationRequest": {
       "additionalProperties": false,
-      "description": "Request body for the conversation and topic-session creation endpoints.\n\nEvery field is optional and the body itself may be omitted: an absent\n`agent_id` selects the installation's configured default agent, and an absent\n`selected_model_id` leaves the session's model unselected. A named\n`agent_id` must be `\"gateway\"` or an agent definition visible to the\ntarget topic; the gateway rejects anything else with a validation error.\n\nAn absent `permission_preset` starts the session under the one its topic,\nor the install, gives. An agent may name one no freer than its own.",
+      "description": "Request body for the conversation and topic-session creation endpoints.\n\nEvery field is optional and the body itself may be omitted: an absent\n`agent_id` selects the installation's configured default agent, and an absent\n`selected_model_id` leaves the session's model unselected. A named\n`agent_id` must be `\"gateway\"` or an agent definition visible to the\ntarget topic; the gateway rejects anything else with a validation error.\n\nAn absent `permission_preset` starts the session under the one its topic,\nor the install, gives, and so does an absent `ask_before_changes`, save\nthat a preset named without it starts the session with nothing waiting. An\nagent may name nothing freer than its own.",
       "properties": {
         "agent_id": {
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "ask_before_changes": {
+          "description": "Whether what the session's agent would change waits for the person's\nyes, from its first turn.",
+          "type": [
+            "boolean",
             "null"
           ]
         },
@@ -1972,7 +1989,7 @@
           "description": "How freely the session's agent runs, from its first turn."
         },
         "permission_preset_confirmed": {
-          "description": "Whether the person has confirmed a `permission_preset` that a switch\nwould ask them to confirm. Without it the session starts under its\ntopic's or the install's, and the change waits on the question a\nswitch asks.\nNot read from an agent, which can name none that asks.",
+          "description": "Whether the person has confirmed a `permission_preset` that a switch\nwould ask them to confirm. Without it the session starts under its\ntopic's or the install's, and the change waits on the question a\nswitch asks. Not read from an agent, which can name none that asks.",
           "type": "boolean"
         },
         "selected_model_id": {
@@ -3048,6 +3065,10 @@
           "$ref": "#/$defs/AccessGateMode",
           "description": "How a binding beyond loopback gates requests; loopback is never gated."
         },
+        "ask_before_changes": {
+          "description": "Whether what an agent would change in a new session in the scope\nwaits for the person's yes.",
+          "type": "boolean"
+        },
         "browser_hosts": {
           "description": "The sites an agent's browser opens without the person being asked,\neach a host exactly as an address names it, on a private network or\nthis machine included. The gateway's own address is refused whatever\nis listed.",
           "items": {
@@ -3105,6 +3126,7 @@
         "require_approval",
         "access_gate",
         "permission_preset",
+        "ask_before_changes",
         "questions_skipped",
         "local_sockets",
         "egress_hosts",
@@ -5873,11 +5895,6 @@
           "type": "string"
         },
         {
-          "const": "read_only",
-          "description": "Reads, searches and browses; refuses to act, and asks nothing.",
-          "type": "string"
-        },
-        {
           "const": "takes_what_it_needs",
           "description": "What the person gave it, and whatever else it names, with nobody\nasked but for what waits for a yes.",
           "type": "string"
@@ -5900,6 +5917,10 @@
         {
           "description": "The preset the session now runs under.",
           "properties": {
+            "ask_before_changes": {
+              "description": "Whether what the agent would change waits for the person's yes.",
+              "type": "boolean"
+            },
             "preset": {
               "$ref": "#/$defs/PermissionPreset"
             },
@@ -5910,7 +5931,8 @@
           },
           "required": [
             "status",
-            "preset"
+            "preset",
+            "ask_before_changes"
           ],
           "type": "object"
         },
@@ -5920,6 +5942,14 @@
             "approval_id": {
               "format": "uuid",
               "type": "string"
+            },
+            "ask_before_changes": {
+              "description": "What `ask_before_changes` is then.",
+              "type": "boolean"
+            },
+            "current_ask_before_changes": {
+              "description": "Whether what the agent would change waits for a yes meanwhile.",
+              "type": "boolean"
             },
             "current_preset": {
               "$ref": "#/$defs/PermissionPreset",
@@ -5949,7 +5979,9 @@
           "required": [
             "status",
             "current_preset",
+            "current_ask_before_changes",
             "preset",
+            "ask_before_changes",
             "approval_id",
             "subject",
             "offered",
@@ -8646,7 +8678,7 @@
           "type": "object"
         },
         {
-          "description": "A site the browser opens, by its host name in lower case.",
+          "description": "A site, by its host name in lower case. `*.example.org` is that\nsite and every one beneath it.",
           "properties": {
             "host": {
               "type": "string"
@@ -8989,6 +9021,12 @@
             }
           ],
           "description": "Install scope only; a topic's request carrying it is refused."
+        },
+        "ask_before_changes": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "browser_hosts": {
           "description": "The person's alone to change: a request an agent makes with it is\nrefused.",
@@ -9856,6 +9894,13 @@
             }
           ],
           "description": "Install scope only; a topic's request carrying it is refused."
+        },
+        "ask_before_changes": {
+          "description": "Where this is absent and `permission_preset` is not, the scope's\npreset stands alone and nothing waits.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "browser_hosts": {
           "description": "Replaces the list the scope beneath gives.",
@@ -11636,6 +11681,10 @@
     "SessionStart": {
       "description": "What a new session takes from the install's, its topic's and its agent's\nconfiguration that decides how freely its agent runs.",
       "properties": {
+        "ask_before_changes": {
+          "description": "Whether what its agent would change then waits for the person's yes.",
+          "type": "boolean"
+        },
         "permission_preset": {
           "$ref": "#/$defs/PermissionPreset",
           "description": "The preset it starts under where the request names none."
@@ -11647,6 +11696,7 @@
       },
       "required": [
         "permission_preset",
+        "ask_before_changes",
         "sandbox_enabled"
       ],
       "type": "object"
@@ -12902,6 +12952,13 @@
     "SwitchPermissionPresetRequest": {
       "description": "Switch a session's preset. A switch to unrestricted that no remembered\nanswer covers is not made here: the response names the question that\nconfirms it, answered like any other through `/api/approvals`, and the\nswitch is made when the person allows it.",
       "properties": {
+        "ask_before_changes": {
+          "description": "Whether what the agent would change waits for the person's yes after\nthe switch. Absent means it does not.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "preset": {
           "$ref": "#/$defs/PermissionPreset"
         }

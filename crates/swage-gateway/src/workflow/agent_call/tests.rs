@@ -61,6 +61,7 @@ fn schema_exhaustion_marker_is_decoded_only_for_replayed_failures() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_continued_worker_uses_the_dispatching_conversations_current_preset() {
+    use crate::test_support::ASKS_BEFORE_CHANGES;
     use swage_protocol::client::permission::PermissionPreset;
 
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
@@ -77,7 +78,7 @@ async fn a_continued_worker_uses_the_dispatching_conversations_current_preset() 
         .await
         .unwrap();
     storage
-        .set_session_permission_preset(parent.id, PermissionPreset::Unrestricted)
+        .set_session_permission_preset(parent.id, PermissionPreset::Unrestricted.into())
         .await
         .unwrap();
     let run = storage
@@ -100,12 +101,12 @@ async fn a_continued_worker_uses_the_dispatching_conversations_current_preset() 
             .await
             .unwrap()
             .unwrap()
-            .permission_preset,
-        Some(PermissionPreset::Unrestricted),
+            .permission_choice(),
+        Some(PermissionPreset::Unrestricted.into()),
     );
 
     storage
-        .set_session_permission_preset(parent.id, PermissionPreset::ReadOnly)
+        .set_session_permission_preset(parent.id, ASKS_BEFORE_CHANGES)
         .await
         .unwrap();
     let second = send_worker_call(
@@ -128,8 +129,8 @@ async fn a_continued_worker_uses_the_dispatching_conversations_current_preset() 
             .await
             .unwrap()
             .unwrap()
-            .permission_preset,
-        Some(PermissionPreset::ReadOnly),
+            .permission_choice(),
+        Some(ASKS_BEFORE_CHANGES),
     );
     drop(tx);
     task.await.unwrap();

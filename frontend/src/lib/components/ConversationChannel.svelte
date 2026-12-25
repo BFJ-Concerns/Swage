@@ -305,7 +305,14 @@
 
     {#if activeConversation}
       <div class="controls in-session">
-        <PermissionPresetControl sessionId={activeConversation.id} initial={activeConversation.permission_preset} sandboxEnabled={sessionStart?.sandbox_enabled} />
+        <PermissionPresetControl
+          sessionId={activeConversation.id}
+          initial={activeConversation.permission_preset === undefined ? undefined : {
+            preset: activeConversation.permission_preset,
+            ask_before_changes: activeConversation.ask_before_changes ?? false,
+          }}
+          sandboxEnabled={sessionStart?.sandbox_enabled}
+        />
         {#if onSetSurfacesOpen}
           <button
             type="button"
@@ -356,7 +363,7 @@
     {:else if onChooseDraftPermissions}
       <div class="controls">
         <DraftPermissionControl
-          given={sessionStart?.permission_preset ?? null}
+          given={sessionStart && { preset: sessionStart.permission_preset, ask_before_changes: sessionStart.ask_before_changes }}
           sandboxEnabled={sessionStart?.sandbox_enabled ?? true}
           chosen={draftPermissions}
           onChoose={onChooseDraftPermissions}

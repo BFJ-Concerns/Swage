@@ -164,6 +164,13 @@ pub(crate) mod test_support {
         crate::fixtures::ProcessEnvGuard<tokio::sync::MutexGuard<'static, ()>>;
     pub(crate) use waiting::*;
 
+    /// A workspace session that asks the person before it changes anything.
+    pub(crate) const ASKS_BEFORE_CHANGES: swage_protocol::client::permission::PermissionChoice =
+        swage_protocol::client::permission::PermissionChoice {
+            preset: swage_protocol::client::permission::PermissionPreset::Workspace,
+            ask_before_changes: true,
+        };
+
     /// What `message` says, without the time its turn began that a turn's
     /// opening message carries.
     pub(crate) fn said(message: &swage_core::ChatMessage) -> String {

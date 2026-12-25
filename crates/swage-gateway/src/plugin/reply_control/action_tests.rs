@@ -271,7 +271,7 @@ async fn a_browser_site_question_is_owned_and_answered_by_the_reply_action() {
         .storage
         .set_session_permission_preset(
             fixture.session_id,
-            swage_protocol::client::permission::PermissionPreset::Unrestricted,
+            swage_protocol::client::permission::PermissionPreset::Unrestricted.into(),
         )
         .await
         .unwrap();
@@ -945,6 +945,7 @@ const PATHS_SCRIPT: &str = r#"
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reply_location_reach_follows_the_session_preset() {
+    use crate::test_support::ASKS_BEFORE_CHANGES;
     use swage_protocol::client::permission::PermissionPreset;
     use swage_protocol::client::question::{LocationAccess, RememberedAnswer, RememberedFor};
     use swage_storage::SessionStore;
@@ -978,7 +979,7 @@ async fn reply_location_reach_follows_the_session_preset() {
 
     fixture
         .storage
-        .set_session_permission_preset(fixture.session_id, PermissionPreset::ReadOnly)
+        .set_session_permission_preset(fixture.session_id, ASKS_BEFORE_CHANGES)
         .await
         .unwrap();
     let person = RouteCaller::default();
@@ -989,13 +990,19 @@ async fn reply_location_reach_follows_the_session_preset() {
             call_for(&fixture, fixture.reply_id, "read", 1, Some(path)),
         )
     };
-    let denied = tokio::select! {
-        result = read() => result.unwrap_err(),
-        question = super::tests::next_question(&mut listened) => {
-            panic!("read-only reply action asked about an unanswered location: {question:?}")
-        }
+    let refused = async {
+        let (approval_id, _, asked, _) = super::tests::next_question(&mut listened).await;
+        assert_eq!(asked, subject);
+        super::tests::answer_question(
+            &fixture,
+            approval_id,
+            swage_protocol::client::approval::ApprovalDecisionValue::Rejected,
+            swage_protocol::client::question::AnswerScope::Once,
+        )
+        .await;
     };
-    assert!(denied.to_string().contains("read-only session"), "{denied}");
+    let (outcome, ()) = tokio::join!(read(), refused);
+    outcome.expect_err("the person did not allow the location");
 
     let remembered = fixture
         .storage
@@ -1026,7 +1033,7 @@ async fn reply_location_reach_follows_the_session_preset() {
 
     fixture
         .storage
-        .set_session_permission_preset(fixture.session_id, PermissionPreset::Unrestricted)
+        .set_session_permission_preset(fixture.session_id, PermissionPreset::Unrestricted.into())
         .await
         .unwrap();
     let program = format!("print(swage.read_file({path:?}))");
@@ -1085,6 +1092,76 @@ async fn reply_location_reach_follows_the_session_preset() {
             .iter()
             .any(|event| event.metadata["call_id"] == python_call.metadata["call_id"])
     );
+}
+
+/// Where the session asks before changes, a tool the person has allowed for
+/// the conversation is still asked about each time it could change something,
+/// and the question offers a yes for that call alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remembered_tool_is_asked_about_where_the_session_asks_before_changes() {
+    use swage_protocol::client::approval::ApprovalDecisionValue;
+    use swage_protocol::client::question::AnswerScope;
+    use swage_storage::SessionStore;
+
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    let fixture = fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "reply-paths",
+            manifest: PATHS_MANIFEST,
+            script: PATHS_SCRIPT,
+            tools: vec![python_tool()],
+        },
+        |_| async {},
+    )
+    .await;
+    remember_tool(&fixture, "python_execute").await;
+    fixture
+        .storage
+        .set_session_permission_preset(fixture.session_id, crate::test_support::ASKS_BEFORE_CHANGES)
+        .await
+        .unwrap();
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+
+    let state = fixture.state.clone();
+    let call = call_for(
+        &fixture,
+        fixture.reply_id,
+        "run_python",
+        1,
+        Some("print('allowed')"),
+    );
+    let pressed = tokio::spawn(async move { invoke(&state, &RouteCaller::default(), call).await });
+    let (approval_id, offered) = loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), listened.recv())
+            .await
+            .expect("the call is asked about")
+            .expect("listening");
+        if let crate::websocket::ServerEvent::ApprovalRequired {
+            approval_id,
+            offered,
+            ..
+        } = event
+        {
+            break (approval_id, offered);
+        }
+    };
+    assert_eq!(offered, [AnswerScope::Once]);
+    super::tests::answer_question(
+        &fixture,
+        approval_id,
+        ApprovalDecisionValue::Approved,
+        AnswerScope::Once,
+    )
+    .await;
+    let done = pressed.await.unwrap().unwrap();
+    assert!(done.message.contains("allowed"), "{}", done.message);
 }
 
 /// An answer the person remembered for the place holding Swage's own data
@@ -1350,6 +1427,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
                                 tool_arguments: None,
                                 prompt: "Run tool: file_write".into(),
                                 context: Some(json!({ "destination": "notes" })),
+                                each_time: false,
                                 timer: None,
                             },
                         )

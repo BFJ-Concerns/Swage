@@ -6,7 +6,7 @@
 //! run had, took, was refused or waits for is read from one kind of event.
 
 use swage_protocol::client::{
-    permission::PermissionPreset,
+    permission::PermissionChoice,
     question::{AnswerScope, QuestionOwner},
     resource::{RefusedBecause, Resource, Standing},
 };
@@ -46,7 +46,8 @@ pub struct ResourceDecision<'a> {
     pub resource: Option<&'a Resource>,
     pub standing: Standing,
     pub decision: &'a Decision,
-    pub preset: PermissionPreset,
+    /// How the person chose for the run to run.
+    pub permission: PermissionChoice,
     /// Whether the run is held to the limits of the run that handed it its
     /// work, where whoever records the decision knows.
     pub limits_handed_on: Option<bool>,
@@ -88,7 +89,8 @@ impl From<ResourceDecision<'_>> for NewAuditEvent {
                 "because": because,
                 "judged": matches!(record.decision, Decision::Judged { .. }),
                 "owner": record.owner,
-                "preset": record.preset,
+                "preset": record.permission.preset,
+                "ask_before_changes": record.permission.ask_before_changes,
                 "limits_handed_on": record.limits_handed_on,
                 "tool": record.tool,
                 "call_id": record.call_id,

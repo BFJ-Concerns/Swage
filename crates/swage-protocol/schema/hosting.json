@@ -2238,11 +2238,6 @@
           "type": "string"
         },
         {
-          "const": "read_only",
-          "description": "Reads, searches and browses; refuses to act, and asks nothing.",
-          "type": "string"
-        },
-        {
           "const": "takes_what_it_needs",
           "description": "What the person gave it, and whatever else it names, with nobody\nasked but for what waits for a yes.",
           "type": "string"
@@ -2987,7 +2982,7 @@
           "type": "object"
         },
         {
-          "description": "A site the browser opens, by its host name in lower case.",
+          "description": "A site, by its host name in lower case. `*.example.org` is that\nsite and every one beneath it.",
           "properties": {
             "host": {
               "type": "string"
@@ -4023,6 +4018,10 @@
     "SessionStart": {
       "description": "What a new session takes from the install's, its topic's and its agent's\nconfiguration that decides how freely its agent runs.",
       "properties": {
+        "ask_before_changes": {
+          "description": "Whether what its agent would change then waits for the person's yes.",
+          "type": "boolean"
+        },
         "permission_preset": {
           "$ref": "#/$defs/PermissionPreset",
           "description": "The preset it starts under where the request names none."
@@ -4034,6 +4033,7 @@
       },
       "required": [
         "permission_preset",
+        "ask_before_changes",
         "sandbox_enabled"
       ],
       "type": "object"

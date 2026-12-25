@@ -795,7 +795,10 @@ impl NestedToolRuntime {
                         timeout_secs,
                         timeout_policy,
                     } = *call;
-                    if !self.answered(ctx, &subject).await {
+                    let each_time =
+                        self.dispatcher
+                            .asks_each_time(&subject, &gated_name, &gated_arguments);
+                    if each_time || !self.answered(ctx, &subject).await {
                         let prompt = self
                             .dispatcher
                             .approval_prompt(
@@ -945,7 +948,7 @@ impl NestedToolRuntime {
                     swage_protocol::client::question::QuestionOwner::Turn(self.turn_id),
                     (tool_name, Some(&self.parent_call_id)),
                     &subject,
-                    policy.session.preset,
+                    policy.session.permission_choice(),
                 )
                 .await;
                 Ok(recorded.then(|| std::path::PathBuf::from(path)))
@@ -1228,10 +1231,12 @@ mod tests {
     /// and a location the person allowed for reading is reached.
     #[tokio::test(flavor = "multi_thread")]
     async fn nested_reads_follow_private_places_and_remembered_answers() {
+        use swage_protocol::client::permission::PermissionPreset;
         use swage_protocol::client::question::{
             LocationAccess, QuestionSubject, RememberedAnswer, RememberedFor,
         };
         use swage_storage::ApprovalStore;
+        use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
 
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path().canonicalize().unwrap();
@@ -1263,15 +1268,16 @@ mod tests {
         context.session_id = session_id.to_string();
         context.working_directory = workspace.clone();
         context.allowed_paths = vec![workspace.clone()];
-        let runtime = || {
+        let dispatcher = || {
+            crate::tool::ToolDispatcher::allow_all(crate::startup::workspace_tools(
+                &swage_config::ResolvedConfig::default(),
+                crate::tool::shell::ShellEnvironment::Constructed,
+            ))
+        };
+        let runtime_with = |dispatcher| {
             let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
             NestedToolRuntime::new(
-                Arc::new(crate::tool::ToolDispatcher::allow_all(
-                    crate::startup::workspace_tools(
-                        &swage_config::ResolvedConfig::default(),
-                        crate::tool::shell::ShellEnvironment::Constructed,
-                    ),
-                )),
+                Arc::new(dispatcher),
                 ws_tx,
                 Arc::clone(&storage) as Arc<dyn Storage>,
                 turn_id,
@@ -1280,6 +1286,7 @@ mod tests {
             )
             .with_app_state(Some(state.clone()))
         };
+        let runtime = || runtime_with(dispatcher());
         let read = |path: &std::path::Path| json!({"path": path});
 
         for path in [data_root.join("config.toml"), outside.join("notes.txt")] {
@@ -1398,6 +1405,46 @@ mod tests {
                 "edited"
             );
         }
+
+        // Where the session asks before changes, neither the places nor the
+        // tool being remembered answers for a change: it is asked about, and
+        // nobody here can answer.
+        storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: QuestionSubject::ToolCall {
+                        tool: "file_write".into(),
+                        action: None,
+                    },
+                    remembered_for: RememberedFor::Session { session_id },
+                    leaves_out: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let asking = dispatcher().with_call_policy(TurnCallPolicy {
+            session: SessionPolicy {
+                preset: PermissionPreset::Workspace,
+                ask_before_changes: true,
+                sandbox_enabled: false,
+                skip_questions: false,
+                allow_unanswered_unattended: false,
+            },
+            attendance: TurnAttendance::Attended,
+            sandboxed: false,
+        });
+        runtime_with(asking)
+            .dispatch_tool(
+                "file_write",
+                json!({"path": outside.join("notes.txt"), "content": "changed"}),
+            )
+            .await
+            .expect_err("a change waits for its own yes");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("notes.txt")).unwrap(),
+            "edited"
+        );
 
         // Opening a parent on retry still leaves a separately masked
         // descendant to be resolved by its own answer.
@@ -1803,6 +1850,7 @@ mod tests {
         .with_call_policy(TurnCallPolicy {
             session: SessionPolicy {
                 preset: PermissionPreset::Workspace,
+                ask_before_changes: false,
                 sandbox_enabled: false,
                 skip_questions: false,
                 allow_unanswered_unattended: false,
@@ -2408,6 +2456,7 @@ mod tests {
         .with_call_policy(TurnCallPolicy {
             session: SessionPolicy {
                 preset: PermissionPreset::Workspace,
+                ask_before_changes: false,
                 sandbox_enabled: false,
                 skip_questions: false,
                 allow_unanswered_unattended: false,

@@ -1,4 +1,6 @@
-//! The permission preset a session runs under.
+//! The permission preset a session runs under, and whether what its agent
+//! would change waits for the person's yes, which is chosen, stored and
+//! switched with it.
 //!
 //! A session takes its scope's default when its preset is first resolved.
 //! Whoever creates the session may name another for it to start under
@@ -10,14 +12,14 @@
 //! unrestricted waits on a session-owned question unless a remembered
 //! answer covers it, and an agent answering questions in the person's place
 //! may not allow that one ([`refuse_agents_switch`]). Applied switches are
-//! recorded with both preset values.
+//! recorded with what the session ran under before and after.
 
 use swage_config::QuestionTimers;
 use swage_core::GatewayError;
 use swage_protocol::client::approval::ApprovalDecision;
 use swage_protocol::client::conversation::{ConversationResponse, CreateConversationRequest};
 use swage_protocol::client::permission::{
-    PermissionPreset, PermissionPresetResponse, SwitchPermissionPresetRequest,
+    PermissionChoice, PermissionPreset, PermissionPresetResponse, SwitchPermissionPresetRequest,
 };
 use swage_protocol::client::question::{
     AnswerScope, QuestionOwner, QuestionSubject, RememberedAnswer,
@@ -31,30 +33,30 @@ use crate::error::ApiError;
 use crate::question::{SessionAnswers, deadline, question_place};
 use crate::state::AppState;
 
-/// Resolve the session's preset. When the snapshot has no preset, initialise
+/// Resolve what the session runs under. When the snapshot has no preset, initialise
 /// it only if storage still has none and use the value returned by storage.
 pub(crate) async fn settle(
     storage: &dyn Storage,
     session: &Session,
-    default: PermissionPreset,
-) -> Result<PermissionPreset, GatewayError> {
-    if let Some(preset) = session.permission_preset {
-        return Ok(preset);
+    default: PermissionChoice,
+) -> Result<PermissionChoice, GatewayError> {
+    if let Some(choice) = session.permission_choice() {
+        return Ok(choice);
     }
     let stored = storage
         .initialise_session_permission_preset(session.id, default)
         .await?;
-    Ok(stored.permission_preset.unwrap_or(default))
+    Ok(stored.permission_choice().unwrap_or(default))
 }
 
-/// The preset `session` runs under, resolving its scope's default where it
-/// has none yet.
-pub(crate) async fn session_preset(
+/// What `session` runs under, resolving its scope's default where it has
+/// none yet.
+pub(crate) async fn session_choice(
     state: &AppState,
     session: &Session,
-) -> Result<PermissionPreset, GatewayError> {
-    if let Some(preset) = session.permission_preset {
-        return Ok(preset);
+) -> Result<PermissionChoice, GatewayError> {
+    if let Some(choice) = session.permission_choice() {
+        return Ok(choice);
     }
     let topic =
         state
@@ -65,7 +67,7 @@ pub(crate) async fn session_preset(
                 id: session.topic_id,
             })?;
     let config = crate::turn::load_session_config(state, &topic.location(), &session.agent_id)?;
-    settle(state.storage.as_ref(), session, config.permission_preset).await
+    settle(state.storage.as_ref(), session, config.permission_choice()).await
 }
 
 pub(crate) async fn read_session(state: &AppState, session_id: Uuid) -> Result<Session, ApiError> {
@@ -84,11 +86,18 @@ pub(crate) async fn read(
     session_id: Uuid,
 ) -> Result<PermissionPresetResponse, ApiError> {
     let session = read_session(state, session_id).await?;
-    let preset = session_preset(state, &session).await?;
+    let choice = session_choice(state, &session).await?;
     if let Some(question) = pending_confirmation(state, session_id).await? {
-        return Ok(confirmation_required(&question, preset));
+        return Ok(confirmation_required(&question, choice));
     }
-    Ok(PermissionPresetResponse::Current { preset })
+    Ok(current(choice))
+}
+
+fn current(choice: PermissionChoice) -> PermissionPresetResponse {
+    PermissionPresetResponse::Current {
+        preset: choice.preset,
+        ask_before_changes: choice.ask_before_changes,
+    }
 }
 
 /// Switch a session's preset at the person's request. A switch to
@@ -101,21 +110,27 @@ pub(crate) async fn switch(
     session_id: Uuid,
     request: SwitchPermissionPresetRequest,
 ) -> Result<PermissionPresetResponse, ApiError> {
-    let next = request.preset;
+    let next = PermissionChoice {
+        preset: request.preset,
+        ask_before_changes: request.ask_before_changes.unwrap_or(false),
+    };
     let mut transition = state.session_authority.transition(session_id).await;
     let session = read_session(state, session_id).await?;
-    let prior = session_preset(state, &session).await?;
+    let prior = session_choice(state, &session).await?;
     let pending = pending_confirmation(state, session_id).await?;
 
-    if prior.needs_switch_confirmation(next)
+    if prior.preset.needs_switch_confirmation(next.preset)
         && !SessionAnswers::load(state, Some(session_id), None)
             .await
             .cover(&QuestionSubject::Unrestricted)
     {
         if let Some(question) = pending {
-            return Ok(confirmation_required(&question, prior));
+            if confirmed_choice(&question) == next {
+                return Ok(confirmation_required(&question, prior));
+            }
+            withdraw(state, &question).await?;
         }
-        let question = ask_confirmation(state, &session, prior).await?;
+        let question = ask_confirmation(state, &session, prior, next).await?;
         crate::service::announce_session_updated(&state.broadcast, session_id);
         return Ok(confirmation_required(&question, prior));
     }
@@ -125,7 +140,7 @@ pub(crate) async fn switch(
         withdraw(state, &question).await?;
     }
     if prior != next {
-        if next.is_narrower_than(prior) {
+        if next.narrows(prior) {
             transition.stop_and_drain().await;
         }
         state
@@ -136,11 +151,11 @@ pub(crate) async fn switch(
         publish_switch(state, session_id, prior, next, None).await?;
     }
     crate::service::announce_session_updated(&state.broadcast, session_id);
-    Ok(PermissionPresetResponse::Current { preset: next })
+    Ok(current(next))
 }
 
-/// Decide whether `caller` may start a conversation under the preset
-/// `request` names. The person may name any. An agent may name one no freer
+/// Decide whether `caller` may start a conversation under what `request`
+/// names. The person may name anything. An agent may name nothing freer
 /// than the conversation it calls from runs under, so that opening another
 /// gets it nothing a switch would not; there is then nothing for the person
 /// to confirm, and whether they did is not the agent's to say.
@@ -149,45 +164,65 @@ pub(crate) async fn admit_start(
     caller: &RouteCaller,
     request: &mut CreateConversationRequest,
 ) -> Result<(), ApiError> {
-    let (Some(agent), Some(named)) = (caller.agent(), request.permission_preset) else {
+    let Some(agent) = caller.agent() else {
         return Ok(());
     };
+    let named = (request.permission_preset, request.ask_before_changes);
+    if named == (None, None) {
+        return Ok(());
+    }
     let session = read_session(state, agent.session_id).await?;
-    let own = session_preset(state, &session).await?;
-    if own.is_narrower_than(named) {
+    let own = session_choice(state, &session).await?;
+    if named.0.is_some_and(|preset| own.preset.is_narrower_than(preset))
+        || (own.ask_before_changes && named.1 == Some(false))
+    {
         return Err(ApiError::conflict(format!(
-            "This conversation runs with “{}”, and an agent can start another only with that or \
-             less. Leave `permission_preset` out, or name one no freer than this conversation's. \
-             The person can choose a freer one in the new conversation.",
+            "This conversation runs with {}, and an agent can start another only with that or \
+             less. Leave `permission_preset` and `ask_before_changes` out, or name what is no \
+             freer than this conversation. The person can choose a freer way in the new \
+             conversation.",
             own.describe()
         )));
+    }
+    if own.ask_before_changes {
+        request.ask_before_changes = Some(true);
     }
     request.permission_preset_confirmed = true;
     Ok(())
 }
 
-/// Finish starting a conversation whose request named `chosen`: record the
-/// choice it started under, or, where the service left it under its scope's
-/// preset because nobody had confirmed `chosen`, ask for the switch as any
-/// other is asked for.
+/// Finish starting a conversation whose request named `chosen`, a preset and
+/// whether changes wait: record the choice it started under, or, where the
+/// service left it under its scope's preset because nobody had confirmed the
+/// one named, ask for the switch as any other is asked for.
 pub(crate) async fn finish_start(
     state: &AppState,
     caller: &RouteCaller,
-    chosen: Option<PermissionPreset>,
+    chosen: (Option<PermissionPreset>, Option<bool>),
     started: &mut ConversationResponse,
 ) -> Result<(), ApiError> {
-    let Some(chosen) = chosen else {
+    if chosen == (None, None) {
         return Ok(());
-    };
-    if started.permission_preset != chosen {
-        let request = SwitchPermissionPresetRequest { preset: chosen };
-        if let PermissionPresetResponse::Current { preset } =
-            switch(state, started.id, request).await?
+    }
+    if let Some(preset) = chosen.0.filter(|preset| *preset != started.permission_preset) {
+        let request = SwitchPermissionPresetRequest {
+            preset,
+            ask_before_changes: chosen.1,
+        };
+        if let PermissionPresetResponse::Current {
+            preset,
+            ask_before_changes,
+        } = switch(state, started.id, request).await?
         {
             started.permission_preset = preset;
+            started.ask_before_changes = ask_before_changes;
         }
         return Ok(());
     }
+    let under = PermissionChoice {
+        preset: started.permission_preset,
+        ask_before_changes: started.ask_before_changes,
+    };
     let (source, _) = caller.config_change().audit_fields();
     record_config_change(
         state,
@@ -198,11 +233,14 @@ pub(crate) async fn finish_start(
             source,
             session_id: Some(started.id),
             summary: &format!(
-                "session started with “{}”, as chosen for it",
-                chosen.describe()
+                "session started with {}, as chosen for it",
+                under.describe()
             ),
             prior_state: None,
-            new_state: Some(serde_json::json!({ "preset": chosen })),
+            new_state: Some(serde_json::json!({
+                "preset": under.preset,
+                "ask_before_changes": under.ask_before_changes,
+            })),
         },
     )
     .await?;
@@ -251,7 +289,7 @@ pub(crate) async fn decide(
             question.id
         )));
     }
-    let _transition = state.session_authority.transition(session_id).await;
+    let mut transition = state.session_authority.transition(session_id).await;
     if deadline::pending_questions(state, vec![question.clone()])
         .await?
         .is_empty()
@@ -264,9 +302,10 @@ pub(crate) async fn decide(
             "this question does not offer an answer with that scope".to_string(),
         ));
     }
-    let (prior, stored_decision) = if approved {
+    let (switched, stored_decision) = if approved {
         let session = read_session(state, session_id).await?;
-        let prior = session_preset(state, &session).await?;
+        let prior = session_choice(state, &session).await?;
+        let next = confirmed_choice(question);
         let remember = if decision.scope.is_once() {
             None
         } else {
@@ -281,10 +320,13 @@ pub(crate) async fn decide(
                     .leaving_out(leaves_out.to_vec()),
             )
         };
+        if next.narrows(prior) {
+            transition.stop_and_drain().await;
+        }
         (
-            Some(prior),
+            Some((prior, next)),
             SessionQuestionDecision::AllowPreset {
-                preset: PermissionPreset::Unrestricted,
+                choice: next,
                 remember,
                 reason: decision.reason,
             },
@@ -310,12 +352,12 @@ pub(crate) async fn decide(
         SessionQuestionResult::Closed => return Err(closed_confirmation()),
         SessionQuestionResult::InTime(()) => {}
     }
-    if let Some(prior) = prior.filter(|prior| *prior != PermissionPreset::Unrestricted) {
+    if let Some((prior, next)) = switched.filter(|(prior, next)| prior != next) {
         publish_switch(
             state,
             session_id,
             prior,
-            PermissionPreset::Unrestricted,
+            next,
             Some((question.id, decision.scope)),
         )
         .await?;
@@ -331,6 +373,24 @@ fn closed_confirmation() -> ApiError {
 const CONFIRMATION_PROMPT: &str = "Switch this session to no limits? \
 Nothing asks you from then on, and its commands run as you, outside the sandbox. \
 It still has only the tools it was given.";
+
+/// The same, where what the session would change goes on waiting for a yes.
+const CONFIRMATION_PROMPT_ASKING_BEFORE_CHANGES: &str = "Switch this session to the \
+unrestricted preset? It then runs its commands without the sandbox, and still asks before it \
+changes anything. Its grants still decide which tools it may call.";
+
+/// What a session is switched to when the person allows `question`, its
+/// confirmation of a switch to unrestricted.
+fn confirmed_choice(question: &ApprovalRequest) -> PermissionChoice {
+    PermissionChoice {
+        preset: PermissionPreset::Unrestricted,
+        ask_before_changes: question
+            .context
+            .as_ref()
+            .and_then(|context| context["ask_before_changes"].as_bool())
+            .unwrap_or(false),
+    }
+}
 
 /// The session's open confirmation of a switch to unrestricted, if any.
 async fn pending_confirmation(
@@ -354,7 +414,8 @@ async fn pending_confirmation(
 async fn ask_confirmation(
     state: &AppState,
     session: &Session,
-    prior: PermissionPreset,
+    prior: PermissionChoice,
+    next: PermissionChoice,
 ) -> Result<ApprovalRequest, ApiError> {
     let subject = QuestionSubject::Unrestricted;
     let place = question_place(state, session.id).await?;
@@ -388,10 +449,16 @@ async fn ask_confirmation(
             tool_name: None,
             tool_arguments: None,
             hook_name: None,
-            prompt: CONFIRMATION_PROMPT.to_string(),
+            prompt: if next.ask_before_changes {
+                CONFIRMATION_PROMPT_ASKING_BEFORE_CHANGES
+            } else {
+                CONFIRMATION_PROMPT
+            }
+            .to_string(),
             context: Some(serde_json::json!({
-                "preset": PermissionPreset::Unrestricted,
-                "from": prior,
+                "preset": next.preset,
+                "ask_before_changes": next.ask_before_changes,
+                "from": prior.preset,
             })),
             timeout_at,
             timeout_policy,
@@ -418,11 +485,14 @@ async fn withdraw(state: &AppState, question: &ApprovalRequest) -> Result<(), Ap
 
 fn confirmation_required(
     question: &ApprovalRequest,
-    current_preset: PermissionPreset,
+    current: PermissionChoice,
 ) -> PermissionPresetResponse {
+    let next = confirmed_choice(question);
     PermissionPresetResponse::ConfirmationRequired {
-        current_preset,
-        preset: PermissionPreset::Unrestricted,
+        current_preset: current.preset,
+        current_ask_before_changes: current.ask_before_changes,
+        preset: next.preset,
+        ask_before_changes: next.ask_before_changes,
         approval_id: question.id,
         subject: question.subject.clone(),
         offered: question.offered.clone(),
@@ -437,8 +507,8 @@ const ENTITY_KIND: &str = "session_permission_preset";
 async fn publish_switch(
     state: &AppState,
     session_id: Uuid,
-    prior: PermissionPreset,
-    next: PermissionPreset,
+    prior: PermissionChoice,
+    next: PermissionChoice,
     confirmation: Option<(Uuid, AnswerScope)>,
 ) -> Result<(), ApiError> {
     // A page the session left open must not keep sites the old preset
@@ -456,13 +526,17 @@ async fn publish_switch(
             source,
             session_id: Some(session_id),
             summary: &format!(
-                "session switched from “{}” to “{}”",
+                "session switched from {} to {}",
                 prior.describe(),
                 next.describe()
             ),
-            prior_state: Some(serde_json::json!({ "preset": prior })),
+            prior_state: Some(serde_json::json!({
+                "preset": prior.preset,
+                "ask_before_changes": prior.ask_before_changes,
+            })),
             new_state: Some(serde_json::json!({
-                "preset": next,
+                "preset": next.preset,
+                "ask_before_changes": next.ask_before_changes,
                 "confirmation": confirmation.map(|(_, scope)| scope),
                 "approval_id": confirmation.map(|(id, _)| id),
             })),
@@ -480,9 +554,10 @@ mod tests {
     use swage_storage::{ApprovalStore, AuditStore, SessionStore, SqliteStorage, TopicStore};
 
     use super::*;
+    use crate::test_support::ASKS_BEFORE_CHANGES;
 
     async fn fixture(
-        default: PermissionPreset,
+        default: impl Into<PermissionChoice>,
     ) -> (AppState, Arc<SqliteStorage>, Uuid, tempfile::TempDir) {
         let root = tempfile::tempdir().unwrap();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
@@ -491,10 +566,8 @@ mod tests {
             .create_session(swage_storage::fixtures::new_session(general.id))
             .await
             .unwrap();
-        let config = swage_config::ResolvedConfig {
-            permission_preset: default,
-            ..Default::default()
-        };
+        let mut config = swage_config::ResolvedConfig::default();
+        config.set_permission_choice(default.into());
         let state = AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
@@ -508,18 +581,25 @@ mod tests {
         (state, storage, session.id, root)
     }
 
-    fn current(preset: PermissionPreset) -> PermissionPresetResponse {
-        PermissionPresetResponse::Current { preset }
+    fn current(choice: impl Into<PermissionChoice>) -> PermissionPresetResponse {
+        super::current(choice.into())
     }
 
     async fn ask(
         state: &AppState,
         session_id: Uuid,
-        preset: PermissionPreset,
+        choice: impl Into<PermissionChoice>,
     ) -> PermissionPresetResponse {
-        switch(state, session_id, SwitchPermissionPresetRequest { preset })
-            .await
-            .unwrap()
+        let PermissionChoice {
+            preset,
+            ask_before_changes,
+        } = choice.into();
+        // Off is what a request that does not say means.
+        let request = SwitchPermissionPresetRequest {
+            preset,
+            ask_before_changes: ask_before_changes.then_some(true),
+        };
+        switch(state, session_id, request).await.unwrap()
     }
 
     /// Answer a question the way any client does, through the approvals
@@ -602,8 +682,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn read_only_dispatch_allows_only_observational_operations_on_mixed_tools() {
-        use swage_core::{PermissionDeniedReason, ToolError};
+    async fn asking_before_changes_lets_only_observational_operations_of_mixed_tools_by() {
+        use swage_core::ToolError;
         use swage_tool::context::MockToolContext;
         use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
 
@@ -612,7 +692,7 @@ mod tests {
             surface::SurfaceLibraryTool, task_definition::TaskDefinitionTool,
         };
 
-        let (state, storage, session_id, _root) = fixture(PermissionPreset::ReadOnly).await;
+        let (state, storage, session_id, _root) = fixture(ASKS_BEFORE_CHANGES).await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let base = MockToolContext::new("gateway", session_id.to_string());
         let ctx = crate::tool_executor::GatewayToolContext::new(&base, tx, storage)
@@ -625,7 +705,8 @@ mod tests {
         ];
         let dispatcher = ToolDispatcher::allow_all(tools).with_call_policy(TurnCallPolicy {
             session: SessionPolicy {
-                preset: PermissionPreset::ReadOnly,
+                preset: PermissionPreset::Workspace,
+                ask_before_changes: true,
                 sandbox_enabled: true,
                 skip_questions: false,
                 allow_unanswered_unattended: false,
@@ -689,20 +770,14 @@ mod tests {
         ] {
             let result = dispatcher.dispatch(tool, arguments, &ctx, "gateway").await;
             assert!(
-                matches!(
-                    result,
-                    Err(ToolError::PermissionDenied {
-                        reason: PermissionDeniedReason::ReadOnlySession,
-                        ..
-                    })
-                ),
+                matches!(result, Err(ToolError::RequiresApproval { .. })),
                 "{tool}: {result:?}"
             );
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_read_only_switch_drains_a_turn_waiting_to_write() {
+    async fn a_switch_to_asking_drains_a_turn_waiting_to_write() {
         use futures::StreamExt;
         use swage_core::{
             CompletionRequest, CompletionResponse, ProviderError, StreamChunk,
@@ -802,11 +877,11 @@ mod tests {
         assert_eq!(
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),
-                ask(&state, session_id, PermissionPreset::ReadOnly)
+                ask(&state, session_id, ASKS_BEFORE_CHANGES)
             )
             .await
             .unwrap(),
-            current(PermissionPreset::ReadOnly)
+            current(ASKS_BEFORE_CHANGES)
         );
         release.notify_one();
         tokio::time::timeout(std::time::Duration::from_secs(10), turn)
@@ -816,7 +891,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             read(&state, session_id).await.unwrap(),
-            current(PermissionPreset::ReadOnly)
+            current(ASKS_BEFORE_CHANGES)
         );
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert!(
@@ -942,15 +1017,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_session_keeps_the_default_it_started_with() {
-        let (state, _storage, session_id, _root) = fixture(PermissionPreset::ReadOnly).await;
+        let (state, _storage, session_id, _root) = fixture(ASKS_BEFORE_CHANGES).await;
         assert_eq!(
             read(&state, session_id).await.unwrap(),
-            current(PermissionPreset::ReadOnly)
+            current(ASKS_BEFORE_CHANGES)
         );
         state.runtime_config.write().unwrap().permission_preset = PermissionPreset::Unrestricted;
         assert_eq!(
             read(&state, session_id).await.unwrap(),
-            current(PermissionPreset::ReadOnly),
+            current(ASKS_BEFORE_CHANGES),
             "a changed default does not reach a session that already has a preset"
         );
     }
@@ -962,16 +1037,16 @@ mod tests {
         assert_eq!(snapshot.permission_preset, None);
 
         assert_eq!(
-            ask(&state, session_id, PermissionPreset::ReadOnly).await,
-            current(PermissionPreset::ReadOnly)
+            ask(&state, session_id, ASKS_BEFORE_CHANGES).await,
+            current(ASKS_BEFORE_CHANGES)
         );
         assert_eq!(
-            session_preset(&state, &snapshot).await.unwrap(),
-            PermissionPreset::ReadOnly
+            session_choice(&state, &snapshot).await.unwrap(),
+            ASKS_BEFORE_CHANGES
         );
         assert_eq!(
             read(&state, session_id).await.unwrap(),
-            current(PermissionPreset::ReadOnly)
+            current(ASKS_BEFORE_CHANGES)
         );
     }
 
@@ -1030,8 +1105,8 @@ mod tests {
             "a question is answered once"
         );
         assert_eq!(
-            ask(&state, session_id, PermissionPreset::ReadOnly).await,
-            current(PermissionPreset::ReadOnly),
+            ask(&state, session_id, ASKS_BEFORE_CHANGES).await,
+            current(ASKS_BEFORE_CHANGES),
             "a switch away from unrestricted asks nothing"
         );
         assert_eq!(
@@ -1045,6 +1120,56 @@ mod tests {
         assert!(switches.iter().any(|metadata| {
             metadata["new_state"]["confirmation"] == "everywhere"
                 && metadata["new_state"]["approval_id"] == question.to_string()
+        }));
+    }
+
+    /// What the session does about changes goes with every switch: it is held
+    /// by the question that confirms one, a switch asking otherwise asks
+    /// again, and a switch that does not mention it turns it off.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_switch_carries_whether_the_session_asks_before_changes() {
+        let (state, storage, session_id, _root) = fixture(PermissionPreset::Workspace).await;
+        let asking = PermissionChoice {
+            preset: PermissionPreset::Unrestricted,
+            ask_before_changes: true,
+        };
+
+        let first = approval_id(&ask(&state, session_id, PermissionPreset::Unrestricted).await);
+        let asked = ask(&state, session_id, asking).await;
+        let second = approval_id(&asked);
+        assert_ne!(first, second, "the first question was about another switch");
+        assert_eq!(
+            storage.get_approval(first).await.unwrap().unwrap().state,
+            ApprovalState::Expired
+        );
+        assert!(matches!(
+            asked,
+            PermissionPresetResponse::ConfirmationRequired {
+                current_ask_before_changes: false,
+                ask_before_changes: true,
+                ..
+            }
+        ));
+        answer(
+            &state,
+            second,
+            ApprovalDecisionValue::Approved,
+            AnswerScope::Once,
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(&state, session_id).await.unwrap(), current(asking));
+
+        // The preset is confirmed already, so only what is asked changes.
+        assert_eq!(
+            ask(&state, session_id, PermissionPreset::Unrestricted).await,
+            current(PermissionPreset::Unrestricted)
+        );
+        let recorded = switches(&storage, session_id).await;
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded.iter().any(|metadata| {
+            metadata["prior_state"]["ask_before_changes"] == true
+                && metadata["new_state"]["ask_before_changes"] == false
         }));
     }
 
@@ -1087,8 +1212,8 @@ mod tests {
 
         let question = approval_id(&ask(&state, session_id, PermissionPreset::Unrestricted).await);
         assert_eq!(
-            ask(&state, session_id, PermissionPreset::ReadOnly).await,
-            current(PermissionPreset::ReadOnly)
+            ask(&state, session_id, ASKS_BEFORE_CHANGES).await,
+            current(ASKS_BEFORE_CHANGES)
         );
         assert_eq!(
             storage.get_approval(question).await.unwrap().unwrap().state,
@@ -1106,7 +1231,7 @@ mod tests {
         );
         assert_eq!(
             read(&state, session_id).await.unwrap(),
-            current(PermissionPreset::ReadOnly)
+            current(ASKS_BEFORE_CHANGES)
         );
     }
 
@@ -1177,8 +1302,8 @@ mod tests {
             assert_eq!(
                 switches_of(&storage, started.id).await,
                 [format!(
-                    "session started with “{}”, as chosen for it",
-                    preset.describe()
+                    "session started with {}, as chosen for it",
+                    PermissionChoice::from(preset).describe()
                 )]
             );
         }

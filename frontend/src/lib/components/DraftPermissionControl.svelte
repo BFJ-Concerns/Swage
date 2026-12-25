@@ -8,14 +8,13 @@
 -->
 <script lang="ts">
   import { listRememberedAnswers } from "../protocol/client";
-  import type { PermissionPreset } from "../protocol/PermissionPreset";
   import type { ChosenPermissions } from "../types";
-  import { WAYS_OF_RUNNING, needsConfirming } from "../ways-of-running";
+  import { meaningOf, needsConfirming, type PermissionChoice } from "../ways-of-running";
   import PermissionSelect from "./PermissionSelect.svelte";
 
   interface Props {
     /** What the topic or the install starts a session with; null until known. */
-    given: PermissionPreset | null;
+    given: PermissionChoice | null;
     sandboxEnabled: boolean;
     chosen: ChosenPermissions | null;
     onChoose: (chosen: ChosenPermissions) => void;
@@ -23,14 +22,18 @@
 
   let { given, sandboxEnabled, chosen, onChoose }: Props = $props();
 
-  let confirming = $state(false);
+  const current = $derived<PermissionChoice | null>(chosen ?? given);
+  // What waits to be confirmed, or null.
+  let confirming = $state<PermissionChoice | null>(null);
   let confirmButton: HTMLButtonElement | undefined = $state();
 
   $effect(() => { if (confirming) confirmButton?.focus(); });
 
-  async function choose(preset: PermissionPreset): Promise<void> {
-    confirming = needsConfirming(given, preset) && !(await neverAsks());
-    if (!confirming) onChoose({ preset, confirmed: false });
+  async function choose(next: PermissionChoice): Promise<void> {
+    // Only another way is confirmed: one already confirmed stays so.
+    if (chosen && next.preset === chosen.preset) return onChoose({ ...next, confirmed: chosen.confirmed });
+    if (needsConfirming(given?.preset ?? null, next.preset) && !(await neverAsks())) confirming = next;
+    else onChoose({ ...next, confirmed: false });
   }
 
   /** Whether the person has said a switch to no limits is not to be
@@ -48,25 +51,29 @@
 </script>
 
 <PermissionSelect
-  preset={chosen?.preset ?? given}
+  choice={current}
   {sandboxEnabled}
-  disabled={confirming}
-  onChoose={(preset) => void choose(preset)}
+  disabled={confirming !== null}
+  onChoose={(next) => void choose(next)}
 />
 {#if confirming}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="confirm" onkeydown={(event) => { if (event.key === "Escape") confirming = false; }}>
+  <div class="confirm" onkeydown={(event) => { if (event.key === "Escape") confirming = null; }}>
     <div class="card float" role="alertdialog" aria-labelledby="draft-no-limits" aria-describedby="draft-no-limits-meaning" tabindex="-1">
       <h2 id="draft-no-limits">Start this session with no limits?</h2>
-      <p id="draft-no-limits-meaning">{WAYS_OF_RUNNING.unrestricted.meaning}</p>
+      <p id="draft-no-limits-meaning">{meaningOf(confirming)}</p>
       <div class="actions">
         <button
           type="button"
           class="btn primary"
           bind:this={confirmButton}
-          onclick={() => { confirming = false; onChoose({ preset: "unrestricted", confirmed: true }); }}
+          onclick={() => {
+            const next = confirming;
+            confirming = null;
+            if (next) onChoose({ ...next, confirmed: true });
+          }}
         >Start with no limits</button>
-        <button type="button" class="btn quiet" onclick={() => (confirming = false)}>Cancel</button>
+        <button type="button" class="btn quiet" onclick={() => (confirming = null)}>Cancel</button>
       </div>
     </div>
   </div>

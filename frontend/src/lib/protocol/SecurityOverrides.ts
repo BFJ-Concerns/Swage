@@ -15,6 +15,11 @@ export type SecurityOverrides = { sandbox_enabled?: boolean | null, sandbox_netw
  */
 access_gate?: AccessGateMode | null, permission_preset?: PermissionPreset | null,
 /**
+ * Where this is absent and `permission_preset` is not, the scope's
+ * preset stands alone and nothing waits.
+ */
+ask_before_changes?: boolean | null,
+/**
  * Replaces the list the scope beneath gives.
  */
 local_sockets?: Array<string> | null,

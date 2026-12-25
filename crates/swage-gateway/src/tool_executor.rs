@@ -663,6 +663,14 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             // The turn has a tool, on whichever machine a call of it runs.
             here: true,
         };
+        if let ToolError::PermissionDenied {
+            reason: swage_core::PermissionDeniedReason::NobodyToAllowChange,
+            ..
+        } = &refusal
+        {
+            access.refuse_a_change(call).await?;
+            return Err(refusal);
+        }
         access.have_tool(reviewed, call).await
     }
 

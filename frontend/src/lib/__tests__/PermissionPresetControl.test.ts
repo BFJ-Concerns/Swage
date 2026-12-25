@@ -31,26 +31,28 @@ function fakeChannel() {
   return { channel, signal: (event: ServerEvent) => handlers.forEach((handler) => handler(event)) };
 }
 
-const shown = () => (document.querySelector("select") as HTMLSelectElement).value;
+/** The way shown, and "+ask" where the page says that changes wait. */
+const shown = () => (document.querySelector("select") as HTMLSelectElement).value
+  + (document.querySelector("button[aria-expanded]")?.textContent?.includes("Asks before changes") ? "+ask" : "");
 
 it("shows a switch made from another client when the session signal arrives", async () => {
   const fake = fakeChannel();
-  vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset: "workspace" });
+  vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset: "workspace", ask_before_changes: false });
   component = mount(PermissionPresetControl, {
     target: document.body,
-    props: { sessionId: "s1", initial: "workspace", openChannel: () => fake.channel },
+    props: { sessionId: "s1", initial: { preset: "workspace", ask_before_changes: false }, openChannel: () => fake.channel },
   });
   await settle();
   expect(shown()).toBe("workspace");
 
-  vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset: "read_only" });
+  vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset: "workspace", ask_before_changes: true });
   fake.signal({ type: "session_updated", session_id: "other" });
   await settle();
   expect(shown()).toBe("workspace");
 
   fake.signal({ type: "session_updated", session_id: "s1" });
   await settle();
-  expect(shown()).toBe("read_only");
+  expect(shown()).toBe("workspace+ask");
   expect(generated.getPermissionPreset).toHaveBeenLastCalledWith("s1");
 });
 
@@ -58,8 +60,10 @@ it("answers a switch to no limits through the session's own question", async () 
   const fake = fakeChannel();
   const waiting: PermissionPresetResponse = {
     status: "confirmation_required",
-    current_preset: "read_only",
+    current_preset: "workspace",
+    current_ask_before_changes: true,
     preset: "unrestricted",
+    ask_before_changes: false,
     prompt: "Confirm this permission switch.",
     approval_id: "q1",
     subject: { kind: "unrestricted" },
@@ -68,12 +72,12 @@ it("answers a switch to no limits through the session's own question", async () 
   vi.mocked(generated.getPermissionPreset).mockResolvedValue(waiting);
   component = mount(PermissionPresetControl, {
     target: document.body,
-    props: { sessionId: "s1", initial: "workspace", openChannel: () => fake.channel },
+    props: { sessionId: "s1", initial: { preset: "workspace", ask_before_changes: false }, openChannel: () => fake.channel },
   });
   await settle();
   expect(document.querySelector("[aria-label='Approval required']")).not.toBeNull();
   expect((document.querySelector("select") as HTMLSelectElement).disabled).toBe(true);
-  expect(shown()).toBe("read_only");
+  expect(shown()).toBe("workspace+ask");
   expect(document.body.textContent).toContain(waiting.prompt);
 
   const allow = [...document.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Switch");
@@ -81,7 +85,7 @@ it("answers a switch to no limits through the session's own question", async () 
   await settle();
   expect(operator.approvePendingAction).toHaveBeenCalledWith("q1", "approval card", "once");
 
-  vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset: "unrestricted" });
+  vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset: "unrestricted", ask_before_changes: false });
   fake.signal({ type: "session_updated", session_id: "s1" });
   await settle();
   expect(document.querySelector("[aria-label='Approval required']")).toBeNull();
@@ -97,13 +101,13 @@ function selectPreset(preset: string): void {
 it.each(["response", "error"] as const)("ignores an older selection's %s", async (ending) => {
   const fake = fakeChannel();
   const older = Promise.withResolvers<PermissionPresetResponse>();
-  vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset: "workspace" });
+  vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset: "workspace", ask_before_changes: false });
   vi.mocked(generated.switchPermissionPreset)
     .mockReturnValueOnce(older.promise)
-    .mockResolvedValueOnce({ status: "current", preset: "workspace" });
+    .mockResolvedValueOnce({ status: "current", preset: "workspace", ask_before_changes: false });
   component = mount(PermissionPresetControl, {
     target: document.body,
-    props: { sessionId: "s1", initial: "workspace", openChannel: () => fake.channel },
+    props: { sessionId: "s1", initial: { preset: "workspace", ask_before_changes: false }, openChannel: () => fake.channel },
   });
   await settle();
 
@@ -111,10 +115,10 @@ it.each(["response", "error"] as const)("ignores an older selection's %s", async
   expect(shown()).toBe("workspace");
   selectPreset("workspace");
   await settle();
-  expect(generated.switchPermissionPreset).toHaveBeenNthCalledWith(1, "s1", { preset: "takes_what_it_needs" });
-  expect(generated.switchPermissionPreset).toHaveBeenNthCalledWith(2, "s1", { preset: "workspace" });
+  expect(generated.switchPermissionPreset).toHaveBeenNthCalledWith(1, "s1", { preset: "takes_what_it_needs", ask_before_changes: false });
+  expect(generated.switchPermissionPreset).toHaveBeenNthCalledWith(2, "s1", { preset: "workspace", ask_before_changes: false });
 
-  if (ending === "response") older.resolve({ status: "current", preset: "takes_what_it_needs" });
+  if (ending === "response") older.resolve({ status: "current", preset: "takes_what_it_needs", ask_before_changes: false });
   else older.reject(new Error("The older switch failed"));
   await settle();
   expect(shown()).toBe("workspace");
@@ -126,13 +130,13 @@ it("refreshes after a switch without surfacing an older read or its question", a
   const older = Promise.withResolvers<PermissionPresetResponse>();
   const switching = Promise.withResolvers<PermissionPresetResponse>();
   vi.mocked(generated.getPermissionPreset)
-    .mockResolvedValueOnce({ status: "current", preset: "workspace" })
+    .mockResolvedValueOnce({ status: "current", preset: "workspace", ask_before_changes: false })
     .mockReturnValueOnce(older.promise)
-    .mockResolvedValue({ status: "current", preset: "takes_what_it_needs" });
+    .mockResolvedValue({ status: "current", preset: "takes_what_it_needs", ask_before_changes: false });
   vi.mocked(generated.switchPermissionPreset).mockReturnValueOnce(switching.promise);
   component = mount(PermissionPresetControl, {
     target: document.body,
-    props: { sessionId: "s1", initial: "workspace", openChannel: () => fake.channel },
+    props: { sessionId: "s1", initial: { preset: "workspace", ask_before_changes: false }, openChannel: () => fake.channel },
   });
   await settle();
 
@@ -141,14 +145,16 @@ it("refreshes after a switch without surfacing an older read or its question", a
   selectPreset("takes_what_it_needs");
   fake.signal({ type: "session_updated", session_id: "s1" });
   expect(generated.getPermissionPreset).toHaveBeenCalledTimes(2);
-  switching.resolve({ status: "current", preset: "takes_what_it_needs" });
+  switching.resolve({ status: "current", preset: "takes_what_it_needs", ask_before_changes: false });
   await settle();
   expect(generated.getPermissionPreset).toHaveBeenCalledTimes(3);
 
   older.resolve({
     status: "confirmation_required",
     current_preset: "takes_what_it_needs",
+    current_ask_before_changes: false,
     preset: "unrestricted",
+    ask_before_changes: false,
     prompt: "Confirm this permission switch.",
     approval_id: "superseded",
     subject: { kind: "unrestricted" },
@@ -159,34 +165,43 @@ it("refreshes after a switch without surfacing an older read or its question", a
   expect(document.querySelector("[aria-label='Approval required']")).toBeNull();
 });
 
-it("offers the ways an agent can run, and read-only only while the session has it", async () => {
+it("offers the ways an agent can run, and beside them that changes wait for a yes", async () => {
   const fake = fakeChannel();
-  const offered = () => [...document.querySelectorAll("option")].map((option) => option.value);
-  vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset: "read_only" });
+  vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset: "workspace", ask_before_changes: true });
   component = mount(PermissionPresetControl, {
     target: document.body,
-    props: { sessionId: "s1", initial: "read_only", openChannel: () => fake.channel },
+    props: { sessionId: "s1", openChannel: () => fake.channel },
   });
   await settle();
-  const ways = ["workspace", "takes_what_it_needs", "unrestricted_but_asks", "unrestricted"];
-  expect(offered()).toEqual(["read_only", ...ways]);
+  expect([...document.querySelectorAll("option")].map((option) => option.value))
+    .toEqual(["workspace", "takes_what_it_needs", "unrestricted_but_asks", "unrestricted"]);
 
-  vi.mocked(generated.switchPermissionPreset).mockResolvedValue({ status: "current", preset: "takes_what_it_needs" });
-  const select = document.querySelector("select")!;
-  select.value = "takes_what_it_needs";
-  select.dispatchEvent(new Event("change", { bubbles: true }));
+  // Another way keeps what is asked, and the box changes that alone.
+  vi.mocked(generated.switchPermissionPreset)
+    .mockResolvedValueOnce({ status: "current", preset: "takes_what_it_needs", ask_before_changes: true })
+    .mockResolvedValueOnce({ status: "current", preset: "takes_what_it_needs", ask_before_changes: false });
+  selectPreset("takes_what_it_needs");
   await settle();
-  expect(generated.switchPermissionPreset).toHaveBeenCalledWith("s1", { preset: "takes_what_it_needs" });
+  expect(generated.switchPermissionPreset).toHaveBeenLastCalledWith("s1", { preset: "takes_what_it_needs", ask_before_changes: true });
+  expect(shown()).toBe("takes_what_it_needs+ask");
+
+  document.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click();
+  await settle();
+  const box = document.querySelector<HTMLInputElement>("input[type='checkbox']")!;
+  expect(box.checked).toBe(true);
+  box.click();
+  await settle();
+  expect(generated.switchPermissionPreset).toHaveBeenLastCalledWith("s1", { preset: "takes_what_it_needs", ask_before_changes: false });
+  expect(box.checked).toBe(false);
   expect(shown()).toBe("takes_what_it_needs");
-  expect(offered()).toEqual(ways);
 });
 
 it("says beside the menu, before it is opened, that a limit is not in force", async () => {
   const fake = fakeChannel();
-  vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset: "workspace" });
+  vi.mocked(generated.getPermissionPreset).mockResolvedValue({ status: "current", preset: "workspace", ask_before_changes: false });
   component = mount(PermissionPresetControl, {
     target: document.body,
-    props: { sessionId: "s1", initial: "workspace", sandboxEnabled: false, openChannel: () => fake.channel },
+    props: { sessionId: "s1", initial: { preset: "workspace", ask_before_changes: false }, sandboxEnabled: false, openChannel: () => fake.channel },
   });
   await settle();
   const button = document.querySelector<HTMLButtonElement>("button[aria-expanded]")!;

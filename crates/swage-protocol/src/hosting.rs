@@ -973,6 +973,8 @@ pub struct EffectiveAgentDefinitionResponse {
 pub struct SessionStart {
     /// The preset it starts under where the request names none.
     pub permission_preset: crate::client::permission::PermissionPreset,
+    /// Whether what its agent would change then waits for the person's yes.
+    pub ask_before_changes: bool,
     /// Whether its commands are to run in the sandbox. A preset holds
     /// commands to no limit where they do not.
     pub sandbox_enabled: bool,

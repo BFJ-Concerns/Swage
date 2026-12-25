@@ -564,6 +564,9 @@ pub(crate) struct ActionQuestion<'a> {
     pub tool_arguments: Option<Value>,
     pub prompt: String,
     pub context: Option<Value>,
+    /// Whether it is answered for this once, whatever was answered before
+    /// (`ToolDispatcher::asks_each_time`).
+    pub each_time: bool,
     /// How long the question waits, and what its running out means; `None`
     /// where it waits until answered.
     pub timer: Option<swage_core::QuestionTimer>,
@@ -706,7 +709,7 @@ impl ReplyAction {
                                 QuestionOwner::ReplyAction(self.reference),
                                 (&name, parent_call_id),
                                 &subject,
-                                policy.session.preset,
+                                policy.session.permission_choice(),
                             )
                             .await;
                             if !recorded {
@@ -735,6 +738,7 @@ impl ReplyAction {
                 _ => None,
             };
             let agent_id = context.agent_id().to_owned();
+            let each_time = dispatcher.asks_each_time(&subject, &name, &arguments);
             let answer = self
                 .ask(
                     state,
@@ -745,6 +749,7 @@ impl ReplyAction {
                         tool_arguments: Some(arguments.clone()),
                         prompt,
                         context: None,
+                        each_time,
                         timer,
                     },
                 )
@@ -804,7 +809,7 @@ impl ReplyAction {
     /// never the answer. An answer the person has already remembered for
     /// this conversation, its topic or everywhere is taken without asking,
     /// save for a location, whose remembered answers the caller has
-    /// already weighed.
+    /// already weighed, and for a question answered each time.
     pub(crate) async fn ask(
         &self,
         state: &crate::state::AppState,
@@ -814,14 +819,18 @@ impl ReplyAction {
         // A location's remembered answers are the shared filesystem
         // authority's to weigh (`dispatch_asking`): an answer for a place
         // covers it here without knowing which protected places it holds.
-        let remembered = !matches!(question.subject, QuestionSubject::Location { .. })
+        let remembered = !question.each_time
+            && !matches!(question.subject, QuestionSubject::Location { .. })
             && crate::question::SessionAnswers::load(state, Some(session_id), self.place.topic_id)
                 .await
                 .cover(&question.subject);
         if remembered {
             return Ok(ActionAnswer::Allowed(AnswerScope::Once));
         }
-        let offered = question.subject.offered_scopes(&self.place);
+        let mut offered = question.subject.offered_scopes(&self.place);
+        if question.each_time {
+            offered.retain(AnswerScope::is_once);
+        }
         let timeout_policy = question
             .timer
             .as_ref()
@@ -909,6 +918,7 @@ impl AskQuestion for ReplyActionQuestions {
                     tool_arguments: Some(question.arguments),
                     prompt: question.prompt,
                     context: question.context,
+                    each_time: false,
                     timer,
                 },
             )

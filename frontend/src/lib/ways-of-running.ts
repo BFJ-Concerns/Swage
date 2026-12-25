@@ -5,6 +5,18 @@
 import type { HostSandboxResponse } from "./protocol/HostSandboxResponse";
 import type { PermissionPreset } from "./protocol/PermissionPreset";
 
+/** How an agent runs, as the person chose it: one of the ways, and whether
+ *  what it would change waits for their yes first. */
+export interface PermissionChoice {
+  preset: PermissionPreset;
+  ask_before_changes: boolean;
+}
+
+/** The checkbox that stands beside the ways, and what it does. */
+export const ASK_BEFORE_CHANGES = "Ask me before it changes anything";
+export const ASK_BEFORE_CHANGES_MEANING =
+  "Each command, file change or other act waits for your yes to that one. With nobody there to say it, it is refused.";
+
 export interface WayOfRunning {
   name: string;
   /** What an agent running this way can do, in a sentence. */
@@ -36,25 +48,19 @@ export const WAYS_OF_RUNNING: Record<PermissionPreset, WayOfRunning> = {
     meaning: "It never asks. It runs as you and can change anything you can, Swage's own files included.",
     asksAboutTheShortList: false,
   },
-  read_only: {
-    name: "Read-only",
-    meaning: "It reads, searches and browses, and refuses anything that would change something, commands included.",
-    asksAboutTheShortList: false,
-  },
 };
 
 export const THE_SHORT_LIST =
   "The short list is administrator rights, running anything outside Swage's limits, private keys and Swage's own data, and the tools you marked to ask first.";
 
-const OFFERED: PermissionPreset[] = ["workspace", "takes_what_it_needs", "unrestricted_but_asks", "unrestricted"];
+/** The ways a control offers, narrowest first. */
+export const OFFERED_WAYS: PermissionPreset[] = ["workspace", "takes_what_it_needs", "unrestricted_but_asks", "unrestricted"];
 
-/**
- * The ways a control offers, narrowest first. `current` is what is in force
- * where the control stands: one that is no longer offered is still listed
- * there, so the control says what is true until something else is chosen.
- */
-export function offeredWays(current: PermissionPreset | null = null): PermissionPreset[] {
-  return current === null || OFFERED.includes(current) ? OFFERED : [current, ...OFFERED];
+/** What an agent running as chosen can do, in a sentence. */
+export function meaningOf({ preset, ask_before_changes }: PermissionChoice): string {
+  return preset === "unrestricted" && ask_before_changes
+    ? "It runs as you and can change anything you can, Swage's own files included, once you say yes to that change."
+    : WAYS_OF_RUNNING[preset].meaning;
 }
 
 /** Whether moving from `current` to `next` is confirmed by the person first. */
@@ -72,9 +78,8 @@ export function limitWarning(
   sandboxEnabled: boolean,
   host: HostSandboxResponse | null,
 ): string | null {
-  // Neither says a command is held to anything: one has no limits, and the
-  // other runs no command.
-  if (way === "unrestricted" || way === "read_only") return null;
+  // It says a command is held to nothing.
+  if (way === "unrestricted") return null;
   if (!sandboxEnabled) {
     return "The sandbox is off here, so Swage does not hold commands to this: they run as you. Turn it on in Settings, under Security.";
   }

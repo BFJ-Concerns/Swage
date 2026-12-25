@@ -45,12 +45,17 @@ Settings → Security (`security_settings.rs`, `GET`/`PUT
 and writes `sandbox_enabled`, `sandbox_network`, `local_sockets`,
 `egress_hosts`, `browser_hosts` (`tools.browser.allow_hosts`, refused from an
 agent), `require_approval`,
-`permission_preset` (the preset new sessions in the scope start under) and,
+`permission_preset` (the preset new sessions in the scope start under),
+`ask_before_changes` (whether they also ask before each change) and,
 for the install only, `access_gate` (a topic request carrying it is
 refused). In `SaveSecuritySettingsRequest` an absent field keeps the stored
 override, `null` clears it so the scope beneath decides, and a supplied
-list replaces the stored one. A `local_sockets`, `egress_hosts` or `browser_hosts`
-entry that could never name a socket or a host is refused. A response
+list replaces the stored one. A topic whose file sets `permission_preset`
+takes `ask_before_changes` from that file alone
+(`swage_config::merge::ask_before_changes`), so a topic save that newly sets a
+preset, or sends `ask_before_changes: null` beside one, writes
+`ask_before_changes = true` where the install asks. A `local_sockets`,
+`egress_hosts` or `browser_hosts` entry that could never name a socket or a host is refused. A response
 (`SecuritySettingsResponse`) carries `available_tools` (the registered and
 serving plugin tool names the approval picker offers; a save checks only
 that no entry is blank, and an entry may also name a bundle, which applies

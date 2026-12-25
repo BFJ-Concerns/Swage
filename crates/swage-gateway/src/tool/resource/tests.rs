@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use swage_core::{PermissionDeniedReason, ToolError};
+use swage_core::ToolError;
 use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::turn_graph::{StepFiller, TurnGraph};
 use swage_storage::store::{SessionStore, Storage, TopicStore};
@@ -146,21 +146,22 @@ fn an_operation_acts_or_observes_by_its_declared_effect_and_not_its_method() {
 }
 
 #[test]
-fn placing_wrappers_is_asked_about_and_refused_in_a_read_only_session() {
-    asked_about_and_refused_when_read_only("settings", "save_provider_wrappers");
+fn placing_wrappers_is_asked_about_and_explained_unasked() {
+    asked_about_and_explained_unasked("settings", "save_provider_wrappers");
 }
 
-/// A sandboxed session that asks holds the operation for the person, and a
-/// read-only one refuses it and still explains it.
-pub(super) fn asked_about_and_refused_when_read_only(resource: &str, operation: &str) {
+/// A sandboxed session that asks holds the operation for the person, and one
+/// that asks before every change still explains it unasked.
+pub(super) fn asked_about_and_explained_unasked(resource: &str, operation: &str) {
     let tool = resource_tool(resource);
     let grants = PermissionConfig {
         allow: vec![resource.into()],
         ..PermissionConfig::default()
     };
-    let check = |preset, call: Value| {
+    let check = |ask_before_changes, call: Value| {
         SessionPolicy {
-            preset,
+            preset: PermissionPreset::Workspace,
+            ask_before_changes,
             sandbox_enabled: true,
             skip_questions: false,
             allow_unanswered_unattended: false,
@@ -176,21 +177,11 @@ pub(super) fn asked_about_and_refused_when_read_only(resource: &str, operation: 
     };
     let call = json!({"operation": operation});
     assert!(matches!(
-        check(PermissionPreset::Workspace, call.clone()),
+        check(false, call),
         Ok(PermissionCheckResult::RequiresApproval { .. })
     ));
     assert!(matches!(
-        check(PermissionPreset::ReadOnly, call),
-        Err(ToolError::PermissionDenied {
-            reason: PermissionDeniedReason::ReadOnlySession,
-            ..
-        })
-    ));
-    assert!(matches!(
-        check(
-            PermissionPreset::ReadOnly,
-            json!({"operation": operation, "explain": true}),
-        ),
+        check(true, json!({"operation": operation, "explain": true})),
         Ok(PermissionCheckResult::Allowed)
     ));
 }

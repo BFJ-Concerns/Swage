@@ -1,7 +1,7 @@
 //! A turn's sandbox policy, kept current with the record between tool calls.
 //!
 //! What a turn's commands may reach is derived in one place,
-//! [`PolicySource::reach`], from what the record holds when it is called. A
+//! [`PolicySource::derive`], from what the record holds when it is called. A
 //! turn derives it when its dispatcher is built and again at the first tool
 //! call after [`SandboxGrants::changed`] — never during a call — so at every
 //! call the turn's sandbox is the one a turn starting at that moment would be
@@ -15,7 +15,7 @@
 //!
 //! Two rules make a change reach the turns that are running:
 //!
-//! - **Whatever a policy depends on is read inside [`PolicySource::reach`]**,
+//! - **Whatever a policy depends on is read inside [`PolicySource::derive`]**,
 //!   from the record or from what the turn itself has taken
 //!   ([`TurnAccess`]), never handed to a running sandbox by the code that
 //!   changed it. A grant a later derivation would not find is not a grant.
@@ -240,6 +240,13 @@ impl TurnPolicy {
 #[async_trait::async_trait]
 pub(crate) trait GrantedReach: Send + Sync {
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError>;
+
+    /// Whether `path`, which that reach may hold read-only, is the person's
+    /// to open to a change they are asked about: the session asks before
+    /// every change, and nothing rules this place out.
+    async fn a_yes_opens(&self, _path: &std::path::Path) -> bool {
+        false
+    }
 }
 
 #[async_trait::async_trait]
@@ -249,6 +256,16 @@ impl GrantedReach for TurnSandbox {
     /// without waiting for a call that is running in it.
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
         Ok(self.source.derive().await?.reach)
+    }
+
+    async fn a_yes_opens(&self, path: &std::path::Path) -> bool {
+        use swage_protocol::client::question::LocationAccess;
+        use swage_protocol::client::resource::{Resource, Standing};
+        let access = self.source.access.now().await;
+        access.asks_before_changes
+            && path.to_str().is_some_and(|path| {
+                access.standing(&Resource::folder(path, LocationAccess::Write)) == Standing::MustAsk
+            })
     }
 }
 
@@ -677,7 +694,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_dispatcher_mounts_the_placement_read_from_the_held_root() {
-        use swage_protocol::client::permission::PermissionPreset;
+        use swage_protocol::client::question::LocationAccess;
+        use swage_protocol::client::resource::Resource;
 
         let scratch = tempfile::tempdir().unwrap();
         let root =
@@ -731,24 +749,21 @@ mod tests {
         std::fs::write(&path, replacement).unwrap();
         let alias = root.path().join("alias.toml");
         std::fs::hard_link(&previous, &alias).unwrap();
-        Arc::get_mut(&mut source.access)
-            .unwrap()
-            .config
-            .permission_preset = PermissionPreset::Workspace;
         let error = source.derive().await.err().expect("a second name");
         assert!(error.to_string().contains("has another name"), "{error}");
         std::fs::remove_file(alias).unwrap();
 
-        for preset in [PermissionPreset::ReadOnly, PermissionPreset::Workspace] {
-            Arc::get_mut(&mut source.access)
-                .unwrap()
-                .config
-                .permission_preset = preset;
+        for access in [LocationAccess::Write, LocationAccess::Read] {
+            let turn = Arc::get_mut(&mut source.access).unwrap();
+            if access == LocationAccess::Read {
+                turn.agent_config.working_directory_source = None;
+                turn.keep(Resource::folder(root.path().to_str().unwrap(), access));
+            }
             let policy = source.derive().await.unwrap().reach;
-            assert!(policy.read_only_paths.contains(&path), "{preset:?}");
+            assert!(policy.read_only_paths.contains(&path), "{access}");
             assert_eq!(
                 policy.working_directory_is_writable(),
-                preset.allows_changes()
+                access == LocationAccess::Write
             );
             if swage_sandbox::probe_host().is_err() {
                 continue;
@@ -909,15 +924,19 @@ mod tests {
                 Some(state.config_root.clone()),
             )
             .unwrap(),
-            state,
-            config,
-            agent_config: AgentConfig::new("gateway")
-                .with_workspace(&project, vec![project.clone()]),
+            access: Arc::new(TurnAccess {
+                state,
+                config,
+                agent_config: AgentConfig::new("gateway")
+                    .with_workspace(&project, vec![project.clone()]),
+                session_metadata: None,
+                topic_id: Some(topic_id),
+                active_workspace_attachment_id: None,
+                session_id: None,
+                handed_on: None,
+                taken: Default::default(),
+            }),
             skill_files: Default::default(),
-            session_metadata: None,
-            topic_id: Some(topic_id),
-            active_workspace_attachment_id: None,
-            session_id: None,
             turn_id: None,
         };
         let sandbox = TurnSandbox::start(source, None).await.unwrap();

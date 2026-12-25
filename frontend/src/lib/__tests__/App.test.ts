@@ -123,7 +123,7 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../protocol/client")>()),
   hostSandbox: vi.fn(async () => ({ sandbox_enabled: true })),
   getSetup: vi.fn(async () => ({ waiting: false, offered_first: "workspace" })),
-  getPermissionPreset: vi.fn(async () => ({ status: "current", preset: "workspace" })),
+  getPermissionPreset: vi.fn(async () => ({ status: "current", preset: "workspace", ask_before_changes: false })),
   listReplyControls: vi.fn(async () => ({ controls: [] })),
 }));
 // Most journeys drive the page through the stand-in above. One about the
@@ -1262,7 +1262,7 @@ describe("ambient channel control path", () => {
       expect(button("Surfaces", sessionRegion)?.getAttribute("aria-pressed")).toBe("true");
     });
 
-    vi.mocked(createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
+    vi.mocked(createConversation).mockResolvedValueOnce({ permission_preset: "workspace", ask_before_changes: false,
       id: "conv-new",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1343,7 +1343,7 @@ describe("ambient channel control path", () => {
     vi.mocked(createConversation).mockResolvedValueOnce({
       ...detail("conv-research"),
       topic_id: research.id,
-      permission_preset: "workspace",
+      permission_preset: "workspace", ask_before_changes: false,
     });
     await sendDraft();
 
@@ -1363,6 +1363,7 @@ describe("ambient channel control path", () => {
         is_default: true,
         session_start: {
           permission_preset: topicId === research.id ? "takes_what_it_needs" : "workspace",
+          ask_before_changes: false,
           sandbox_enabled: true,
         },
       }),
@@ -1386,6 +1387,7 @@ describe("ambient channel control path", () => {
       ...detail("conv-picked"),
       topic_id: topic.id,
       permission_preset: "unrestricted_but_asks",
+      ask_before_changes: false,
     });
     await sendDraft();
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-picked"));
@@ -1414,7 +1416,7 @@ describe("ambient channel control path", () => {
     vi.mocked(getConversation).mockResolvedValueOnce({ ...detail("conv-2"), agent_id: "gateway", agent_display_name: "Swage default", topic_id: other.id });
     selectSession("Ledger migration");
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
-    release({ permission_preset: "workspace",  id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, created_at: "", last_activity: "" });
+    release({ permission_preset: "workspace", ask_before_changes: false,  id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, created_at: "", last_activity: "" });
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(window.location.pathname).toBe("/conversations/conv-2");
     expect(document.body.textContent).toContain("History of conv-2");
@@ -1432,7 +1434,7 @@ describe("ambient channel control path", () => {
     await vi.waitFor(() => expect(createConversation).toHaveBeenCalled());
     selectSession("Ledger migration");
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
-    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", created_at: "", last_activity: "" });
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", ask_before_changes: false, created_at: "", last_activity: "" });
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(window.location.pathname).toBe("/conversations/conv-2");
     expect(document.body.textContent).toContain("History of conv-2");
@@ -1452,7 +1454,7 @@ describe("ambient channel control path", () => {
     await vi.waitFor(() => expect(createConversation).toHaveBeenCalled());
     selectSession("Ledger migration");
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
-    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", created_at: "", last_activity: "" });
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", ask_before_changes: false, created_at: "", last_activity: "" });
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(window.location.pathname).toBe("/conversations/conv-2");
     expect(document.body.textContent).toContain("History of conv-2");

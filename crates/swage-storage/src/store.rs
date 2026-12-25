@@ -292,19 +292,21 @@ pub trait SessionStore: Send + Sync {
         id: Uuid,
         workspace_id: Option<Uuid>,
     ) -> Result<Session, StorageError>;
-    /// Keep the preset the session runs under: the default it started with,
-    /// or the one the person switched it to.
+    /// Keep the preset the session runs under, and whether it asks before
+    /// changes: the default it started with, or what the person switched it
+    /// to.
     async fn set_session_permission_preset(
         &self,
         id: Uuid,
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
     ) -> Result<Session, StorageError>;
-    /// Give the session `preset` only where it has none yet, in one write,
-    /// and return the session as stored: a preset set meanwhile stands.
+    /// Give the session `choice` only where it has no preset yet, in one
+    /// write, and return the session as stored: a preset set meanwhile
+    /// stands.
     async fn initialise_session_permission_preset(
         &self,
         id: Uuid,
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
     ) -> Result<Session, StorageError>;
     async fn set_session_selected_model(
         &self,
@@ -2813,14 +2815,14 @@ mod tests {
         async fn set_session_permission_preset(
             &self,
             _: Uuid,
-            _: swage_protocol::client::permission::PermissionPreset,
+            _: swage_protocol::client::permission::PermissionChoice,
         ) -> Result<Session, StorageError> {
             unimplemented!()
         }
         async fn initialise_session_permission_preset(
             &self,
             _: Uuid,
-            _: swage_protocol::client::permission::PermissionPreset,
+            _: swage_protocol::client::permission::PermissionChoice,
         ) -> Result<Session, StorageError> {
             unimplemented!()
         }

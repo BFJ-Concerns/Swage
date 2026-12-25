@@ -53,6 +53,7 @@ export async function createConversation(
     ...(agentId ? { agent_id: agentId } : {}),
     ...(effort ? { effort } : {}),
     ...(permissions ? { permission_preset: permissions.preset } : {}),
+    ...(permissions?.ask_before_changes ? { ask_before_changes: true } : {}),
     ...(permissions?.confirmed ? { permission_preset_confirmed: true } : {}),
   };
   const payload = Object.keys(body).length > 0 ? body : undefined;

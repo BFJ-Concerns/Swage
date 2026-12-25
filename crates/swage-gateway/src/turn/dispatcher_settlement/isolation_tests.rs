@@ -6,9 +6,8 @@ use super::*;
 
 use crate::subscription::SubscriptionState;
 use crate::test_support::{
-    CapturingMultiRoundProvider, SwageHomeGuard, codex_turn_config,
-    make_state_with_approval_gated_echo, make_state_with_config, make_state_with_session,
-    sandboxed_turn_config,
+    SwageHomeGuard, codex_turn_config, make_state_with_approval_gated_echo, make_state_with_config,
+    make_state_with_session, sandboxed_turn_config,
 };
 use crate::turn::{TurnInput, process_person_turn, process_turn, process_turn_with_composition};
 
@@ -21,9 +20,10 @@ async fn fresh_codex_turn_completes_without_degraded_execution_opt_in_or_audit()
     let _guard = SwageHomeGuard::isolate();
     let mut config = codex_turn_config();
     config.sandbox.enabled = true;
-    // A read-only session gives Codex no commands and keeps its sandbox
-    // read-only, the folder attached for writing included.
-    config.permission_preset = swage_protocol::client::permission::PermissionPreset::ReadOnly;
+    // Asking before changes, a session keeps Codex's sandbox read-only, the
+    // folder attached for writing included. This one has no command tool, so
+    // Codex is given none.
+    config.ask_before_changes = true;
     assert!(!config.sandbox.allow_degraded_execution);
     let (mut state, session_id) = make_state_with_config(Vec::new(), config).await;
     let folder = tempfile::tempdir().unwrap();
@@ -122,93 +122,6 @@ async fn fresh_codex_turn_completes_without_degraded_execution_opt_in_or_audit()
             .expect_err("fake App Server should be stopped after the turn")
             .is_cancelled()
     );
-}
-
-#[tokio::test]
-async fn read_only_sandbox_setup_failure_ends_the_turn_without_asking() {
-    use swage_protocol::client::permission::PermissionPreset;
-
-    let (state, session_id) = make_state_with_config(vec![], sandboxed_turn_config()).await;
-    state
-        .storage
-        .set_session_permission_preset(session_id, PermissionPreset::ReadOnly)
-        .await
-        .unwrap();
-    let (provider, captured) = CapturingMultiRoundProvider::new(vec![]);
-    state.replace_provider(Arc::new(provider));
-    state.fail_next_dispatcher_builds(1);
-
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let first = async {
-        let event = rx
-            .recv()
-            .await
-            .expect("the sandbox's failure is emitted live");
-        let thread = state
-            .storage
-            .list_by_session(session_id)
-            .await
-            .unwrap()
-            .remove(0);
-        let turn = state
-            .storage
-            .list_turns_by_thread(thread.id)
-            .await
-            .unwrap()
-            .remove(0);
-        assert_eq!(turn.state, TurnState::Failed);
-        assert!(matches!(event, ServerEvent::Error { code, message }
-            if code == "sandbox_unavailable" && turn.failure_message.as_deref() == Some(message.as_str())));
-    };
-    let error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let (result, ()) = tokio::join!(
-            process_turn(
-                &state,
-                session_id,
-                None,
-                "Read the workspace".to_owned(),
-                tx,
-                Arc::new(Mutex::new(SubscriptionState::new(true))),
-                None,
-            ),
-            first
-        );
-        result
-    })
-    .await
-    .expect("the read-only turn must settle without waiting for an answer")
-    .expect_err("the failed sandbox must block execution");
-    assert!(
-        error
-            .to_string()
-            .contains("injected dispatcher build failure")
-    );
-
-    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, ServerEvent::ApprovalRequired { .. }))
-    );
-    assert!(state.storage.list_all_pending().await.unwrap().is_empty());
-    assert!(captured.lock().unwrap().is_empty());
-    assert!(
-        state
-            .turn_ownership
-            .session(session_id)
-            .claim()
-            .await
-            .is_some()
-    );
-
-    let thread = state
-        .storage
-        .list_by_session(session_id)
-        .await
-        .unwrap()
-        .remove(0);
-    let turns = state.storage.list_turns_by_thread(thread.id).await.unwrap();
-    assert_eq!(turns[0].state, TurnState::Failed);
 }
 
 #[tokio::test]

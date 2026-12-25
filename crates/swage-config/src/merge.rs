@@ -144,6 +144,9 @@ pub struct PartialConfig {
     /// Mirrors `ResolvedConfig::permission_preset`.
     #[serde(default)]
     pub permission_preset: Option<swage_protocol::client::permission::PermissionPreset>,
+    /// Mirrors `ResolvedConfig::ask_before_changes`.
+    #[serde(default)]
+    pub ask_before_changes: Option<bool>,
     /// What each provider's listing offers. Never read from or written to a
     /// configuration file: the global load takes it from the saved listings
     /// ([`crate::model_listing`]), and a resolved configuration carries it
@@ -192,6 +195,7 @@ impl From<ResolvedConfig> for PartialConfig {
             dangerously_skip_permissions,
             default_agent,
             permission_preset,
+            ask_before_changes,
             agent_set_endpoints,
             revision: _,
         } = r;
@@ -287,6 +291,7 @@ impl From<ResolvedConfig> for PartialConfig {
             dangerously_skip_permissions: Some(dangerously_skip_permissions),
             default_agent,
             permission_preset: Some(permission_preset),
+            ask_before_changes: Some(ask_before_changes),
             model_listings: Some(models.listings),
             agent_set_endpoints: Some(agent_set_endpoints),
         }
@@ -467,10 +472,31 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
             .dangerously_skip_permissions
             .or(base.dangerously_skip_permissions),
         default_agent: overlay.default_agent.or(base.default_agent),
+        ask_before_changes: ask_before_changes(
+            base.ask_before_changes,
+            overlay.permission_preset,
+            overlay.ask_before_changes,
+        ),
         permission_preset: overlay.permission_preset.or(base.permission_preset),
         model_listings: overlay.model_listings.or(base.model_listings),
         agent_set_endpoints: overlay.agent_set_endpoints.or(base.agent_set_endpoints),
     }
+}
+
+/// Whether changes are asked about in a scope whose own file sets `preset`
+/// and `ask`, over what the scope around it says. A file that sets a preset
+/// and says nothing of asking has chosen a way of running that does not ask:
+/// that is what every release before the setting meant by it, where the
+/// install around the topic was `read_only`.
+pub fn ask_before_changes(
+    around: Option<bool>,
+    preset: Option<swage_protocol::client::permission::PermissionPreset>,
+    ask: Option<bool>,
+) -> Option<bool> {
+    ask.or(match preset {
+        Some(_) => Some(false),
+        None => around,
+    })
 }
 
 /// Fold a chain of `PartialConfig` values left-to-right, with each later
@@ -640,6 +666,7 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
         dangerously_skip_permissions: partial.dangerously_skip_permissions.unwrap_or(false),
         default_agent: partial.default_agent,
         permission_preset: partial.permission_preset.unwrap_or_default(),
+        ask_before_changes: partial.ask_before_changes.unwrap_or_default(),
         agent_set_endpoints: partial.agent_set_endpoints.unwrap_or_default(),
         revision: 0,
     }
@@ -656,7 +683,29 @@ mod tests {
     use crate::model::ModelCapabilitiesConfig;
     use swage_core::ApprovalTimeoutPolicy;
     use swage_core::QuestionTimer;
+    use swage_protocol::client::permission::PermissionPreset;
     use swage_protocol::client::question::QuestionKind;
+
+    #[test]
+    fn a_topic_asks_before_changes_as_the_install_does_until_it_says_how_it_runs() {
+        let file = |permission_preset, ask_before_changes| PartialConfig {
+            permission_preset,
+            ask_before_changes,
+            ..Default::default()
+        };
+        let install = file(Some(PermissionPreset::Workspace), Some(true));
+        for (topic, asks) in [
+            (file(None, None), true),
+            (file(None, Some(false)), false),
+            (file(Some(PermissionPreset::Workspace), None), false),
+            (file(Some(PermissionPreset::Unrestricted), Some(true)), true),
+        ] {
+            let preset = topic.permission_preset.unwrap_or_default();
+            let resolved = resolve(merge_chain(vec![install.clone(), topic]));
+            assert_eq!(resolved.permission_preset, preset);
+            assert_eq!(resolved.ask_before_changes, asks, "{preset:?}");
+        }
+    }
 
     fn partial_with_server_host(host: &str) -> PartialConfig {
         PartialConfig {

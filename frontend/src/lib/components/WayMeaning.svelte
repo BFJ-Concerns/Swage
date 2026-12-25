@@ -4,17 +4,16 @@
   hold an agent to it here, that it cannot.
 -->
 <script lang="ts">
-  import type { PermissionPreset } from "../protocol/PermissionPreset";
   import { hostSandboxFound } from "../stores/host-sandbox";
-  import { THE_SHORT_LIST, WAYS_OF_RUNNING, limitWarning } from "../ways-of-running";
+  import { THE_SHORT_LIST, WAYS_OF_RUNNING, limitWarning, meaningOf, type PermissionChoice } from "../ways-of-running";
 
-  let { way, sandboxEnabled, id }: { way: PermissionPreset; sandboxEnabled: boolean; id?: string } = $props();
-  const warning = $derived(limitWarning(way, sandboxEnabled, $hostSandboxFound));
+  let { choice, sandboxEnabled, id }: { choice: PermissionChoice; sandboxEnabled: boolean; id?: string } = $props();
+  const warning = $derived(limitWarning(choice.preset, sandboxEnabled, $hostSandboxFound));
 </script>
 
 <div {id} class="meaning">
-  <p>{WAYS_OF_RUNNING[way].meaning}</p>
-  {#if WAYS_OF_RUNNING[way].asksAboutTheShortList}<p>{THE_SHORT_LIST}</p>{/if}
+  <p>{meaningOf(choice)}</p>
+  {#if WAYS_OF_RUNNING[choice.preset].asksAboutTheShortList}<p>{THE_SHORT_LIST}</p>{/if}
   {#if warning}<p class="notice warning"><span>{warning}</span></p>{/if}
 </div>
 

@@ -379,7 +379,7 @@ pub(crate) async fn record_unanswered_reach(
     owner: QuestionOwner,
     (tool, call_id): (&str, Option<&str>),
     subject: &QuestionSubject,
-    preset: swage_protocol::client::permission::PermissionPreset,
+    permission: swage_protocol::client::permission::PermissionChoice,
 ) -> bool {
     let recorded = storage
         .create_audit_event(
@@ -391,7 +391,7 @@ pub(crate) async fn record_unanswered_reach(
                 resource: subject.resource().as_ref(),
                 standing: Standing::Has,
                 decision: &swage_storage::Decision::Had,
-                preset,
+                permission,
                 limits_handed_on: None,
             }
             .into(),

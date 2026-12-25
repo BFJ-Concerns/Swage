@@ -12,7 +12,9 @@ import type { PermissionPreset } from "./PermissionPreset";
  * target topic; the gateway rejects anything else with a validation error.
  *
  * An absent `permission_preset` starts the session under the one its topic,
- * or the install, gives. An agent may name one no freer than its own.
+ * or the install, gives, and so does an absent `ask_before_changes`, save
+ * that a preset named without it starts the session with nothing waiting. An
+ * agent may name nothing freer than its own.
  */
 export type CreateConversationRequest = { selected_model_id?: string | null, agent_id?: string | null, effort?: Effort | null,
 /**
@@ -20,10 +22,14 @@ export type CreateConversationRequest = { selected_model_id?: string | null, age
  */
 permission_preset?: PermissionPreset | null,
 /**
+ * Whether what the session's agent would change waits for the person's
+ * yes, from its first turn.
+ */
+ask_before_changes?: boolean | null,
+/**
  * Whether the person has confirmed a `permission_preset` that a switch
  * would ask them to confirm. Without it the session starts under its
  * topic's or the install's, and the change waits on the question a
- * switch asks.
- * Not read from an agent, which can name none that asks.
+ * switch asks. Not read from an agent, which can name none that asks.
  */
 permission_preset_confirmed?: boolean, };

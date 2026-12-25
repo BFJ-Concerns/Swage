@@ -26,7 +26,7 @@ pub use swage_protocol::client::conversation::{
     CreateConversationBranchRequest, CreateConversationRequest, MessagePart, MessageView,
     ToolCallView,
 };
-use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
 
 /// How much of the branch-point message a branch listing shows.
 const BRANCH_PREVIEW_CHARS: usize = 80;
@@ -619,14 +619,13 @@ impl ConversationService {
         Ok(Some(config))
     }
 
-    /// The preset `session` runs under, keeping its scope's default where it
-    /// has none yet.
-    async fn session_permission_preset(
+    /// How `session` runs, keeping its scope's default where it has none yet.
+    async fn session_permission_choice(
         &self,
         session: &swage_storage::model::Session,
-    ) -> Result<PermissionPreset, GatewayError> {
-        if let Some(preset) = session.permission_preset {
-            return Ok(preset);
+    ) -> Result<PermissionChoice, GatewayError> {
+        if let Some(choice) = session.permission_choice() {
+            return Ok(choice);
         }
         let topic =
             self.topic_store
@@ -638,7 +637,7 @@ impl ConversationService {
         let default = self
             .resolved_config(session.topic_id, &topic.location(), &session.agent_id)
             .await?
-            .map(|config| config.permission_preset)
+            .map(|config| config.permission_choice())
             .unwrap_or_default();
         crate::permission_preset::settle(self.storage.as_ref(), session, default).await
     }
@@ -697,17 +696,25 @@ impl ConversationService {
         .await
     }
 
-    /// The preset a new conversation starts under: the one chosen for it
-    /// over its scope's `default`. One a switch would ask the person to
-    /// confirm, and that they have not, leaves it under the default.
-    fn starting_preset(
-        default: PermissionPreset,
-        chosen: Option<PermissionPreset>,
+    /// What a new conversation starts under: what was `chosen` for it, a
+    /// preset and whether changes wait, over its scope's `default`. A preset
+    /// a switch would ask the person to confirm, and that they have not,
+    /// leaves it under the default.
+    fn starts_under(
+        default: PermissionChoice,
+        chosen: (Option<PermissionPreset>, Option<bool>),
         confirmed: bool,
-    ) -> PermissionPreset {
-        chosen
-            .filter(|chosen| confirmed || !default.needs_switch_confirmation(*chosen))
-            .unwrap_or(default)
+    ) -> PermissionChoice {
+        let mut starts = match chosen.0 {
+            Some(preset) if confirmed || !default.preset.needs_switch_confirmation(preset) => {
+                preset.into()
+            }
+            _ => default,
+        };
+        if let Some(ask_before_changes) = chosen.1 {
+            starts.ask_before_changes = ask_before_changes;
+        }
+        starts
     }
 
     pub async fn create_conversation_from_request(
@@ -740,14 +747,14 @@ impl ConversationService {
             )
             .await?;
         let default = config
-            .map(|config| config.permission_preset)
+            .map(|config| config.permission_choice())
             .unwrap_or_default();
-        let starts_under = Self::starting_preset(
+        let starts_under = Self::starts_under(
             default,
-            request.permission_preset,
+            (request.permission_preset, request.ask_before_changes),
             request.permission_preset_confirmed,
         );
-        let permission_preset = self
+        let permission = self
             .finish_created_conversation(&session, starts_under, true)
             .await?;
         super::announce_session_updated(&self.broadcast, session.id);
@@ -764,7 +771,8 @@ impl ConversationService {
             .await?,
             effort: crate::conversation_effort::chosen_effort(&session),
             selected_model_id: session.selected_model_id,
-            permission_preset,
+            permission_preset: permission.preset,
+            ask_before_changes: permission.ask_before_changes,
             created_at: session.created_at,
             last_activity: session.updated_at,
         })
@@ -872,7 +880,7 @@ impl ConversationService {
             .iter()
             .map(crate::turn_queue::queued_message_view)
             .collect::<Result<Vec<_>, _>>()?;
-        let permission_preset = self.session_permission_preset(&session).await?;
+        let permission = self.session_permission_choice(&session).await?;
         let effort = crate::conversation_effort::chosen_effort(&session);
         Ok(ConversationDetail {
             queued,
@@ -887,7 +895,8 @@ impl ConversationService {
             .await?,
             selected_model_id: session.selected_model_id,
             unmatched_model_choice: session.unmatched_model_choice,
-            permission_preset,
+            permission_preset: permission.preset,
+            ask_before_changes: permission.ask_before_changes,
             effort,
             created_at: session.created_at,
             last_activity: session.updated_at,
@@ -1025,14 +1034,14 @@ impl ConversationService {
             )
             .await?;
         let default = config
-            .map(|config| config.permission_preset)
+            .map(|config| config.permission_choice())
             .unwrap_or_default();
-        let starts_under = Self::starting_preset(
+        let starts_under = Self::starts_under(
             default,
-            request.permission_preset,
+            (request.permission_preset, request.ask_before_changes),
             request.permission_preset_confirmed,
         );
-        let permission_preset = self
+        let permission = self
             .finish_created_conversation(&session, starts_under, person_opened)
             .await?;
         super::announce_session_updated(&self.broadcast, session.id);
@@ -1049,7 +1058,8 @@ impl ConversationService {
             .await?,
             effort: crate::conversation_effort::chosen_effort(&session),
             selected_model_id: session.selected_model_id,
-            permission_preset,
+            permission_preset: permission.preset,
+            ask_before_changes: permission.ask_before_changes,
             created_at: session.created_at,
             last_activity: session.updated_at,
         })
@@ -1289,16 +1299,17 @@ impl ConversationService {
     async fn finish_created_conversation(
         &self,
         session: &swage_storage::model::Session,
-        preset: PermissionPreset,
+        starts_under: PermissionChoice,
         open_surfaces: bool,
-    ) -> Result<PermissionPreset, GatewayError> {
+    ) -> Result<PermissionChoice, GatewayError> {
         let finished = async {
-            let preset =
-                crate::permission_preset::settle(self.storage.as_ref(), session, preset).await?;
+            let permission =
+                crate::permission_preset::settle(self.storage.as_ref(), session, starts_under)
+                    .await?;
             if open_surfaces {
                 self.open_default_surfaces(session.id).await?;
             }
-            Ok(preset)
+            Ok(permission)
         }
         .await;
         if let Err(error) = &finished
@@ -1808,14 +1819,16 @@ mod branch_tests {
             .await
             .unwrap();
         assert_eq!(general.permission_preset, PermissionPreset::Workspace);
-        assert_eq!(scoped.permission_preset, PermissionPreset::ReadOnly);
-        assert_eq!(
+        assert!(!general.ask_before_changes);
+        // What 0.1.0 wrote for a session that reads without acting.
+        assert_eq!(scoped.permission_preset, PermissionPreset::Workspace);
+        assert!(scoped.ask_before_changes);
+        assert!(
             service
                 .get_conversation(scoped.id)
                 .await
                 .unwrap()
-                .permission_preset,
-            PermissionPreset::ReadOnly
+                .ask_before_changes
         );
     }
 

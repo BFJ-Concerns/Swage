@@ -10,7 +10,7 @@
   import type { PermissionPreset } from "../protocol/PermissionPreset";
   import type { SetupResponse } from "../protocol/SetupResponse";
   import { hostSandboxFound } from "../stores/host-sandbox";
-  import { THE_SHORT_LIST, WAYS_OF_RUNNING, limitWarning, offeredWays } from "../ways-of-running";
+  import { OFFERED_WAYS, THE_SHORT_LIST, WAYS_OF_RUNNING, limitWarning } from "../ways-of-running";
 
   /** Called once the choice is saved. */
   let { onAnswered }: { onAnswered?: () => void } = $props();
@@ -23,7 +23,7 @@
 
   const waiting = $derived(setup?.waiting ?? false);
   const first = $derived(setup?.offered_first ?? "workspace");
-  const ways = $derived([first, ...offeredWays().filter((way) => way !== first)]);
+  const ways = $derived([first, ...OFFERED_WAYS.filter((way) => way !== first)]);
   const warning = $derived(limitWarning(chosen, $hostSandboxFound?.sandbox_enabled ?? true, $hostSandboxFound));
 
   onMount(async () => {

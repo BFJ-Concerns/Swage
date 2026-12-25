@@ -1047,7 +1047,7 @@ async fn a_waiting_request_runs_on_its_admitted_key_or_not_at_all() {
     assert!(captured_request.lock().expect("capture lock").is_none());
 }
 
-/// A turn that a switch to Read-only stops while its admission waits ends
+/// A turn that a narrowing switch stops while its admission waits ends
 /// stopped, not failed on the model refusal admission meets afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_stopped_by_an_authority_change_during_admission_ends_stopped() {

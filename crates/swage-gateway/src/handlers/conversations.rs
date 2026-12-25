@@ -50,7 +50,7 @@ pub async fn create_conversation(
         .opened_in(crate::work_behind::of_caller(&state, &caller).await?);
     let mut request = payload.map(|Json(request)| request).unwrap_or_default();
     crate::permission_preset::admit_start(&state, &caller, &mut request).await?;
-    let chosen = request.permission_preset;
+    let chosen = (request.permission_preset, request.ask_before_changes);
     let mut resp: ConversationResponse = svc.create_conversation_from_request(request).await?;
     crate::permission_preset::finish_start(&state, &caller, chosen, &mut resp).await?;
     Ok((
@@ -210,7 +210,7 @@ pub async fn create_topic_session(
         .opened_in(crate::work_behind::of_caller(&state, &caller).await?);
     let mut request = payload.map(|Json(request)| request).unwrap_or_default();
     crate::permission_preset::admit_start(&state, &caller, &mut request).await?;
-    let chosen = request.permission_preset;
+    let chosen = (request.permission_preset, request.ask_before_changes);
     let mut resp = svc
         .create_session_in_topic_from_request(topic_id, request)
         .await?;
