@@ -265,20 +265,25 @@ impl SecretManager {
         secret_response(record, shown)
     }
 
-    /// Make `change`, which gives the store `value`, with the value masked
+    /// Make `change`, which gives the secret `id` the value `value`, masked
     /// from before it is written. The reading that follows a change can fail,
     /// or never run if the request ends first, and the value stays masked
     /// then. One the store refused stops being masked.
     async fn store_value<T>(
         &self,
+        id: Uuid,
         value: Option<String>,
         change: impl Future<Output = Result<T, StorageError>>,
     ) -> Result<T, GatewayError> {
         let held = value.map(|value| self.storage.registered_secret_values().hold(&value));
         let stored = change.await;
-        drop(held);
-        if stored.is_err() {
-            self.refresh_registered_values().await;
+        match (&stored, held) {
+            (Ok(_), Some(held)) => held.stored_as(id),
+            (Ok(_), None) => {}
+            (Err(_), held) => {
+                drop(held);
+                self.refresh_registered_values().await;
+            }
         }
         stored.map_err(GatewayError::Storage)
     }
@@ -289,8 +294,12 @@ impl SecretManager {
         &self,
         secret: NewSecretRecord,
     ) -> Result<SecretRecord, GatewayError> {
-        self.store_value(secret.value.clone(), self.storage.create_secret(secret))
-            .await
+        self.store_value(
+            secret.id,
+            secret.value.clone(),
+            self.storage.create_secret(secret),
+        )
+        .await
     }
 
     pub async fn create_secret(
@@ -420,6 +429,7 @@ impl SecretManager {
         validate_rotation(&existing, &rotation)?;
         let rotated = self
             .store_value(
+                id,
                 request.value.clone(),
                 self.storage.rotate_secret(
                     id,

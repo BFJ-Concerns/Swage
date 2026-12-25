@@ -58,6 +58,9 @@ struct HeldValue {
     value: String,
     /// When its change settled; `None` while the change is under way.
     settled_at: Option<u64>,
+    /// The secret that was given the value; `None` until it is stored, and
+    /// for one the store refused.
+    secret: Option<Uuid>,
 }
 
 /// One reading of every registered value, from [`RegisteredSecretValues::begin_read`].
@@ -79,14 +82,23 @@ impl SecretValuesRead {
             values.extend(read.into_iter().filter_map(|(_, value)| value));
             values
         } else {
+            // A value stored since the last one read for its secret stays
+            // held while that secret cannot be read.
+            let unread: HashSet<Uuid> = read
+                .iter()
+                .filter(|(_, value)| value.is_none())
+                .map(|(id, _)| *id)
+                .collect();
+            set.held.retain(|held| {
+                held.settled_at.is_none_or(|at| at > self.began)
+                    || held.secret.is_some_and(|id| unread.contains(&id))
+            });
             let mut earlier = std::mem::take(&mut set.last_read);
             set.last_read = read
                 .into_iter()
                 .filter_map(|(id, value)| Some((id, value.or_else(|| earlier.remove(&id))?)))
                 .collect();
             set.newest_read = self.began;
-            set.held
-                .retain(|held| held.settled_at.is_none_or(|at| at > self.began));
             set.last_read
                 .values()
                 .chain(set.held.iter().map(|held| &held.value))
@@ -98,13 +110,22 @@ impl SecretValuesRead {
     }
 }
 
-/// A value announced by [`RegisteredSecretValues::hold`]. Dropped once its
-/// change has been stored or refused, it leaves what becomes of the value to
-/// the next reading begun.
+/// A value announced by [`RegisteredSecretValues::hold`]. Once stored, it is
+/// given its secret with [`Self::stored_as`] and stays masked until a reading
+/// begun later reads that secret or no longer finds it. Dropped without, as
+/// when the store refused it, it leaves the set at the next reading begun.
 #[must_use = "the change is taken as settled when this is dropped"]
 pub struct HeldSecretValue {
     values: RegisteredSecretValues,
     value: String,
+    secret: Option<Uuid>,
+}
+
+impl HeldSecretValue {
+    /// The value is stored as the one `secret` has now.
+    pub fn stored_as(mut self, secret: Uuid) {
+        self.secret = Some(secret);
+    }
 }
 
 impl Drop for HeldSecretValue {
@@ -118,6 +139,7 @@ impl Drop for HeldSecretValue {
             .find(|held| held.settled_at.is_none() && held.value == self.value)
         {
             held.settled_at = Some(now);
+            held.secret = self.secret;
         }
     }
 }
@@ -156,14 +178,14 @@ impl RegisteredSecretValues {
         }
     }
 
-    /// Mask `value` from now, ahead of the change that stores it. Drop what
-    /// this returns once the change is stored or refused: the value stays
-    /// masked until a reading begun after that has said which it was.
+    /// Mask `value` from now, ahead of the change that stores it. What this
+    /// returns is told how the change ended ([`HeldSecretValue`]).
     pub fn hold(&self, value: &str) -> HeldSecretValue {
         let mut set = self.write();
         set.held.push(HeldValue {
             value: value.to_owned(),
             settled_at: None,
+            secret: None,
         });
         let mut values = set.current.as_ref().clone();
         values.push(value.to_owned());
@@ -171,6 +193,7 @@ impl RegisteredSecretValues {
         HeldSecretValue {
             values: self.clone(),
             value: value.to_owned(),
+            secret: None,
         }
     }
 
@@ -1208,6 +1231,31 @@ mod tests {
         // The next reading says what was stored: here the change was refused.
         let _ = set.begin_read().finish(stale());
         assert_eq!(*set.current(), ["kept-value", "old-value"]);
+    }
+
+    #[test]
+    fn a_stored_value_stays_masked_while_its_secret_cannot_be_read_back() {
+        let set = RegisteredSecretValues::default();
+        let (rotated, created) = (Uuid::new_v4(), Uuid::new_v4());
+        let _ = set
+            .begin_read()
+            .finish(vec![(rotated, Some("old-value".into()))]);
+        set.hold("rotated-value").stored_as(rotated);
+        set.hold("created-value").stored_as(created);
+        for _ in 0..2 {
+            let _ = set
+                .begin_read()
+                .finish(vec![(rotated, None), (created, None)]);
+            for value in ["rotated-value", "created-value"] {
+                assert!(set.current().contains(&value.to_string()), "{value}");
+            }
+        }
+
+        // One read back, the other revoked.
+        let _ = set
+            .begin_read()
+            .finish(vec![(rotated, Some("rotated-value".into()))]);
+        assert_eq!(*set.current(), ["rotated-value"]);
     }
 
     #[test]
