@@ -3022,6 +3022,27 @@
           "$ref": "#/$defs/AccessGateMode",
           "description": "How a binding beyond loopback gates requests; loopback is never gated."
         },
+        "egress_hosts": {
+          "description": "The hosts a sandboxed command reaches without the request judge being\nasked, each an exact host or `*.suffix`. Read only while\n`sandbox_network` is `proxy`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "environment_passthrough": {
+          "description": "The gateway's environment variables, by name, that every command\nstarted for an agent is also given. The install's alone, set in its\nconfiguration file and read when the gateway starts.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "local_sockets": {
+          "description": "The local sockets a sandboxed command may connect to beyond its own,\neach a socket or a folder of them, by absolute path or from `~/`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "permission_preset": {
           "$ref": "#/$defs/PermissionPreset",
           "description": "The preset a new session in the scope starts under."
@@ -3051,7 +3072,10 @@
         "require_approval",
         "access_gate",
         "permission_preset",
-        "questions_skipped"
+        "questions_skipped",
+        "local_sockets",
+        "egress_hosts",
+        "environment_passthrough"
       ],
       "type": "object"
     },
@@ -5310,6 +5334,48 @@
       "additionalProperties": false,
       "description": "What one model's tokens cost.",
       "properties": {
+        "cache_read_price_per_mtok": {
+          "default": null,
+          "description": "Price of a million input tokens the provider read from its prompt cache, in microcents. Left out, input the cache served is priced as any other input.",
+          "format": "int64",
+          "minimum": 0,
+          "title": "Cached input price per million tokens",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "x-settings-levels": [
+            "Global"
+          ]
+        },
+        "cache_write_long_price_per_mtok": {
+          "default": null,
+          "description": "Price of a million input tokens the provider wrote to its prompt cache for the longer of the two lifetimes it sells, in microcents. Left out, such a write is priced as any other write to the cache.",
+          "format": "int64",
+          "minimum": 0,
+          "title": "Longer cache write price per million tokens",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "x-settings-levels": [
+            "Global"
+          ]
+        },
+        "cache_write_price_per_mtok": {
+          "default": null,
+          "description": "Price of a million input tokens the provider wrote to its prompt cache, in microcents. Left out, input written to the cache is priced as any other input.",
+          "format": "int64",
+          "minimum": 0,
+          "title": "Cache write price per million tokens",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "x-settings-levels": [
+            "Global"
+          ]
+        },
         "input_price_per_mtok": {
           "default": 0,
           "description": "Price of a million input tokens, in microcents.",
@@ -6913,7 +6979,7 @@
       "type": "object"
     },
     "ProviderCallPlacement": {
-      "description": "The wrappers placed around every call the install makes to a provider,\nas the gateway read them when it started. Nothing the gateway serves\nchanges them: the person at the machine edits `file` and restarts.",
+      "description": "The wrappers placed around every call the install makes to a provider,\nas the gateway read them when it started. A change saved since is among\nthem after the next start.",
       "properties": {
         "file": {
           "description": "Where the placement is set: the file's path on the gateway's host.",
@@ -7393,6 +7459,71 @@
           "description": "Where the turn's model takes no tools: that answer, where it comes\nfrom and why. The turn was offered no tools."
         }
       },
+      "type": "object"
+    },
+    "ProviderWrapperChoice": {
+      "additionalProperties": false,
+      "description": "A provider wrapper named as a placement names it.",
+      "properties": {
+        "plugin": {
+          "type": "string"
+        },
+        "revision": {
+          "description": "The plugin revision placed; no other revision stands in for it.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wrapper": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin",
+        "wrapper",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "ProviderWrapperSettings": {
+      "description": "The saved list of wrappers around the install's provider calls, which\nthe gateway takes up when it starts, and what can be added to it.",
+      "properties": {
+        "file": {
+          "description": "The file the list is kept in, on the gateway's host.",
+          "type": "string"
+        },
+        "offered": {
+          "description": "Every wrapper an installed plugin is serving now, at the revision it\nserves.",
+          "items": {
+            "$ref": "#/$defs/ProviderWrapperChoice"
+          },
+          "type": "array"
+        },
+        "problem": {
+          "description": "Why the file cannot be read as a list, so `saved` is empty and the\ngateway would not start; absent where it can.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "restart_required": {
+          "description": "Whether the saved list differs from the one in force, which a\nrestart settles.",
+          "type": "boolean"
+        },
+        "saved": {
+          "description": "The saved wrappers, in the order a request passes them, each with\nwhether it could be met now.",
+          "items": {
+            "$ref": "#/$defs/PlacedProviderWrapper"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "file",
+        "saved",
+        "restart_required",
+        "offered"
+      ],
       "type": "object"
     },
     "PythonExecuteToolConfig": {
@@ -8578,9 +8709,26 @@
       ],
       "type": "object"
     },
+    "SaveProviderWrappersRequest": {
+      "additionalProperties": false,
+      "description": "Replaces the list of wrappers around the install's provider calls.",
+      "properties": {
+        "wrappers": {
+          "description": "The wrappers in the order a request passes them; its reply passes\nthem in reverse. An empty list places none.",
+          "items": {
+            "$ref": "#/$defs/ProviderWrapperChoice"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "wrappers"
+      ],
+      "type": "object"
+    },
     "SaveSecuritySettingsRequest": {
       "additionalProperties": false,
-      "description": "Changes to a scope's security overrides. Absent fields leave stored\noverrides unchanged; explicit null clears an override so the scope\nbeneath decides again. A supplied approval list replaces that list.",
+      "description": "Changes to a scope's security overrides. Absent fields leave stored\noverrides unchanged; explicit null clears an override so the scope\nbeneath decides again. A supplied list replaces the scope's stored one.",
       "properties": {
         "access_gate": {
           "anyOf": [
@@ -8592,6 +8740,24 @@
             }
           ],
           "description": "Install scope only; a topic's request carrying it is refused."
+        },
+        "egress_hosts": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "local_sockets": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "permission_preset": {
           "anyOf": [
@@ -9431,6 +9597,26 @@
             }
           ],
           "description": "Install scope only; a topic's request carrying it is refused."
+        },
+        "egress_hosts": {
+          "description": "Replaces the list the scope beneath gives.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "local_sockets": {
+          "description": "Replaces the list the scope beneath gives.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "permission_preset": {
           "anyOf": [
@@ -12629,7 +12815,7 @@
     },
     "ToolConfig": {
       "additionalProperties": false,
-      "description": "How tools run and which of them an agent may call. The permission\nrules (`allow`, `deny`, `bundles`, `require_approval`) sit at the top\nof this table and form `permissions` in Rust; `require_approval` is\nsaved through the Security settings. The tables `python_execute`,\n`search` and `browser` overlay field by field. Settings edits\n`search`, `allow`, `deny` and `bundles` with editors of their own, as\ntables and rule lists the shared renderer has no control for; the\nother fields have no Settings control, and a general save carries them\nunchanged.",
+      "description": "How tools run and which of them an agent may call. The permission\nrules (`allow`, `deny`, `bundles`, `require_approval`) sit at the top\nof this table and form `permissions` in Rust; `require_approval` is\nsaved through the Security settings. The tables `python_execute`,\n`search` and `browser` overlay field by field. Settings edits\n`search`, `allow`, `deny` and `bundles` with editors of their own, as\ntables and rule lists the shared renderer has no control for; the\nfields without a label have no Settings control, and a general save\ncarries them unchanged.",
       "properties": {
         "allow": {
           "description": "Tool names, bundle names, or `*` for every tool.",
@@ -12705,10 +12891,18 @@
           "description": "The web search backend. Unset, web search is off."
         },
         "shell_timeout_secs": {
-          "description": "Default time limit in seconds for shell commands. A call can override it with timeout_secs.",
+          "default": 300,
+          "description": "Seconds a shell command may run before it is stopped, unless the agent's call asks for a limit of its own.",
           "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+          "minimum": 1,
+          "title": "Shell command time limit",
+          "type": "integer",
+          "x-input-label": "Shell command time limit in seconds",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ]
         }
       },
       "required": [
@@ -12794,10 +12988,18 @@
           "description": "The web search backend. Unset, web search is off."
         },
         "shell_timeout_secs": {
-          "description": "Default time limit in seconds for shell commands. A call can override it with timeout_secs.",
+          "default": 300,
+          "description": "Seconds a shell command may run before it is stopped, unless the agent's call asks for a limit of its own.",
           "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+          "minimum": 1,
+          "title": "Shell command time limit",
+          "type": "integer",
+          "x-input-label": "Shell command time limit in seconds",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ]
         }
       },
       "required": [
@@ -17842,6 +18044,9 @@
     "provider_sign_in_state": {
       "$ref": "#/$defs/ProviderSignInState"
     },
+    "provider_wrapper_settings": {
+      "$ref": "#/$defs/ProviderWrapperSettings"
+    },
     "queued_attachment": {
       "$ref": "#/$defs/QueuedAttachmentResponse"
     },
@@ -17880,6 +18085,9 @@
     },
     "save_provider_settings": {
       "$ref": "#/$defs/SaveProviderSettings"
+    },
+    "save_provider_wrappers": {
+      "$ref": "#/$defs/SaveProviderWrappersRequest"
     },
     "save_security_settings": {
       "$ref": "#/$defs/SaveSecuritySettingsRequest"
@@ -18184,6 +18392,8 @@
     "skill_switch_request",
     "skill_switch",
     "plugin_list",
+    "provider_wrapper_settings",
+    "save_provider_wrappers",
     "install_plugin_request",
     "plugin_enablement_request",
     "set_plugin_secret_binding",

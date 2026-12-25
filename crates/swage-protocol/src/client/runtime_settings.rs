@@ -313,6 +313,27 @@ crate::settings_section! {
             levels: [Global],
             at_least: 0,
         },
+        /// Price of a million input tokens the provider read from its prompt cache, in microcents. Left out, input the cache served is priced as any other input.
+        #[ts(as = "Option<i32>")]
+        cache_read_price_per_mtok: Option<i64> = None => {
+            label: "Cached input price per million tokens",
+            levels: [Global],
+            at_least: 0,
+        },
+        /// Price of a million input tokens the provider wrote to its prompt cache, in microcents. Left out, input written to the cache is priced as any other input.
+        #[ts(as = "Option<i32>")]
+        cache_write_price_per_mtok: Option<i64> = None => {
+            label: "Cache write price per million tokens",
+            levels: [Global],
+            at_least: 0,
+        },
+        /// Price of a million input tokens the provider wrote to its prompt cache for the longer of the two lifetimes it sells, in microcents. Left out, such a write is priced as any other write to the cache.
+        #[ts(as = "Option<i32>")]
+        cache_write_long_price_per_mtok: Option<i64> = None => {
+            label: "Longer cache write price per million tokens",
+            levels: [Global],
+            at_least: 0,
+        },
     }
 }
 
@@ -433,13 +454,79 @@ impl ContextTransferConfig {
     }
 }
 
+/// How much of a call's input its provider's prompt cache served and wrote,
+/// as the provider reported it: counts within the call's input tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CachedInput {
+    /// Input tokens read from the cache.
+    pub read: u32,
+    /// Input tokens written to the cache.
+    pub written: u32,
+    /// Of `written`, those kept for the longer of the provider's two
+    /// lifetimes.
+    pub written_for_longer: u32,
+}
+
+impl CachedInput {
+    /// The cache counts of `usage`, a count the provider did not report
+    /// taken as none.
+    #[must_use]
+    pub fn of(usage: &crate::provider::TokenUsage) -> Self {
+        Self {
+            read: usage.cache_read_input_tokens.unwrap_or(0),
+            written: usage.cache_write_input_tokens.unwrap_or(0),
+            written_for_longer: usage.cache_write_long_input_tokens.unwrap_or(0),
+        }
+    }
+
+    /// `other` added to these counts.
+    pub fn add(&mut self, other: Self) {
+        self.read = self.read.saturating_add(other.read);
+        self.written = self.written.saturating_add(other.written);
+        self.written_for_longer = self
+            .written_for_longer
+            .saturating_add(other.written_for_longer);
+    }
+}
+
 impl PricingConfig {
-    /// The cost of a call in microcents, or `None` for a model with no price.
+    /// The cost of a call in microcents, none of its input cached, or
+    /// `None` for a model with no price.
     pub fn compute_cost(&self, model: &str, input_tokens: u32, output_tokens: u32) -> Option<i64> {
+        self.compute_cost_with_cache(model, input_tokens, output_tokens, CachedInput::default())
+    }
+
+    /// The cost of a call in microcents, or `None` for a model with no
+    /// price. `input_tokens` is everything the model read. Of it, what the
+    /// provider's prompt cache served and what was written to the cache
+    /// are priced at the model's cache prices where it has them, and as
+    /// any other input where it has not. Cache counts beyond the input
+    /// they are part of are counted no further than it.
+    pub fn compute_cost_with_cache(
+        &self,
+        model: &str,
+        input_tokens: u32,
+        output_tokens: u32,
+        cached: CachedInput,
+    ) -> Option<i64> {
         let pricing = self.models.get(model)?;
+        let input_price = pricing.input_price_per_mtok;
+        let read_price = pricing.cache_read_price_per_mtok.unwrap_or(input_price);
+        let write_price = pricing.cache_write_price_per_mtok.unwrap_or(input_price);
+        let longer_write_price = pricing
+            .cache_write_long_price_per_mtok
+            .unwrap_or(write_price);
+        let read = cached.read.min(input_tokens);
+        let written = cached.written.min(input_tokens - read);
+        let written_for_longer = cached.written_for_longer.min(written);
+        let uncached = input_tokens - read - written;
+        let input_cost = i64::from(uncached) * input_price
+            + i64::from(read) * read_price
+            + i64::from(written - written_for_longer) * write_price
+            + i64::from(written_for_longer) * longer_write_price;
         Some(
-            (input_tokens as i64) * pricing.input_price_per_mtok / 1_000_000
-                + (output_tokens as i64) * pricing.output_price_per_mtok / 1_000_000,
+            input_cost / 1_000_000
+                + i64::from(output_tokens) * pricing.output_price_per_mtok / 1_000_000,
         )
     }
 }
@@ -704,14 +791,19 @@ runtime_settings! {
     /// `search` and `browser` overlay field by field. Settings edits
     /// `search`, `allow`, `deny` and `bundles` with editors of their own, as
     /// tables and rule lists the shared renderer has no control for; the
-    /// other fields have no Settings control, and a general save carries them
-    /// unchanged.
+    /// fields without a label have no Settings control, and a general save
+    /// carries them unchanged.
     section tools in "automation" as ToolConfig / PartialToolConfig {
         /// Times one call, with the same arguments, may fail before its turn ends: a call refused without running counts in every turn, and one that ran and failed only in an unattended turn.
         max_identical_failures: u32 = 3,
-        /// Default time limit in seconds for shell commands. A call can override it with timeout_secs.
+        /// Seconds a shell command may run before it is stopped, unless the agent's call asks for a limit of its own.
         #[ts(type = "number")]
-        shell_timeout_secs: u64 = 300,
+        shell_timeout_secs: u64 = 300 => {
+            label: "Shell command time limit",
+            levels: [Global, Topic, Agent],
+            at_least: 1,
+            input_label: "Shell command time limit in seconds",
+        },
         /// Python execution, shared by python-backed features.
         python_execute: PythonExecuteToolConfig = PythonExecuteToolConfig::default(),
         /// Bytes of a tool's result kept before the rest is cut.
@@ -738,16 +830,11 @@ runtime_settings! {
                 ),
             });
         }
-        for (field, value) in [
-            ("shell_timeout_secs", section.shell_timeout_secs),
-            ("max_output_bytes", section.max_output_bytes as u64),
-        ] {
-            if value == 0 {
-                problems.push(SettingsProblem {
-                    field: field.into(),
-                    message: format!("{field} must be at least 1, got 0"),
-                });
-            }
+        if section.max_output_bytes == 0 {
+            problems.push(SettingsProblem {
+                field: "max_output_bytes".into(),
+                message: "max_output_bytes must be at least 1, got 0".into(),
+            });
         }
         problems
     }

@@ -338,8 +338,44 @@ filters for session, entity and event kind. Recorded tool calls
 (`completion`) show the model, stop reason, token usage and returned content,
 including responses that hit the output limit. Both name the session they
 ran in. An entry with returned content shows it under **What it returned**.
-**Setting changes**, **Variants chosen** and **Turn context** are the
-record's other views.
+**Model calls**, **Setting changes**, **Variants chosen** and **Turn
+context** are the record's other views.
+
+**Model calls** lists every call to a model that a session caused: its own
+and those of the agents it delegated to, the workflow runs it started and
+the memory passes that read it. **Model calls** in a session's actions menu
+opens the list for that session. Each call shows whose work it was, what it
+was for (an agent's turn, a summary of earlier conversation, the judge
+answering for a request, a schedule's or a workflow run's check, and so on),
+its model, its tokens, what the provider's prompt cache served and wrote,
+its cost and how it ended; **Everything sent** opens the call's whole
+record. With the session field left empty the list is of the calls that
+belong to no session. A call recorded before purposes were says **Not
+recorded**.
+
+A turn that runs in a program installed on Swage's computer (Codex,
+Antigravity, or Claude Code on a Claude subscription) is the one kind whose
+model calls the list cannot hold: the program sends its own requests to its
+model, and Swage never sees them. Where such a turn is among what a list
+covers, the page says so above the calls: how many turns ran in which
+program, and what the program reported of the calls it made in them (how
+many, the tokens they read, and what its prompt cache served and wrote). The
+tokens the model wrote are counted by the turn, and are given for the turns
+that hold a count of them for every call. Those figures are the program's
+own account and are not in the list's totals. Each such turn is also in the
+record under **Events**, as the event `installed_program_turn`.
+
+A call's cost is the provider's own figure where it gave one,
+and otherwise its tokens at the prices set for its model under
+`[pricing.models.<model id>]` in `config.toml`: `input_price_per_mtok` and
+`output_price_per_mtok`, and for input the cache served or stored,
+`cache_read_price_per_mtok`, `cache_write_price_per_mtok` and
+`cache_write_long_price_per_mtok`, each in microcents for a million tokens.
+A cache price left out prices that input as any other. A turn that ran in
+an installed program is costed the same way, from the tokens and cache use
+the program reported for each call it made in the turn. Codex and
+Antigravity do not say how long a write to the cache is kept, so the price
+for the longer lifetime applies to none of theirs.
 
 Each entry under **Setting changes** names the settings that changed, in the
 words Settings uses for them, with their prior and new values. A setting of
@@ -1287,7 +1323,11 @@ conversation and the session's tools. The session's permissions cover both:
 - Codex works inside its own sandbox, which reaches what the session's own
   commands may reach: it writes in the workspace, but not in a folder you
   attached for reading only, and does not see the private files Swage hides
-  from commands. Its commands have no network and are not given Swage's own
+  from commands. It sees less than they do in one way: a file or folder they
+  may only read inside a hidden place, such as `~/.ssh/config` or the files of
+  the skills Swage ships, is hidden from Codex's own commands. It can read one
+  with the session's `shell` tool, which it is offered beside its own. Its
+  commands have no network and are not given Swage's own
   environment variables. When it asks to run a command outside that sandbox,
   an approval card is raised and the turn goes on by your answer, unless the
   session asks nothing: its preset is unrestricted or its questions are
@@ -1316,6 +1356,9 @@ conversation and the session's tools. The session's permissions cover both:
 - A file change that reaches outside the workspace, or into a folder attached
   for reading only, is declined without asking, and so is a request for
   network access or a wider sandbox.
+- A single file you allowed to be written, rather than its folder, can only be
+  read by Codex's commands, or is hidden from them where it lies inside a
+  hidden place. Codex asks before it changes one.
 - Under the read-only preset, Codex runs no commands and changes no files.
 - A turn with nobody to ask, such as a scheduled one, runs commands and edits
   inside Codex's sandbox as its grants allow. A request to run a command
@@ -2344,8 +2387,10 @@ documentation (see [Hosted documentation](#hosted-documentation)).
 ### Shell commands
 
 The agent can run a non-interactive command in a fresh `sh` shell in the
-session’s working directory. Commands have five minutes by default. Set
-`shell_timeout_secs` under `[tools]` to change the default. An agent can
+session’s working directory. Commands have five minutes by default. Change
+**Shell command time limit** under **Settings → Tools** to change the default,
+or set `shell_timeout_secs` under `[tools]` in a topic's or an agent's
+`config.toml` to change it there. An agent can
 shorten or extend one command by passing `timeout_secs` in whole seconds
 from 1 to 3,600.
 
@@ -3105,8 +3150,9 @@ sections hold for every call: a section that varies by model is refused
 at install, since a wrapper is not told which model a call is for.
 
 Declaring a wrapper places it nowhere: the **Plugins** panel lists the
-wrappers a plugin declares, and the install places them in
-`provider-calls.toml` in the data root:
+wrappers a plugin declares, and **Settings → Providers** places them, under
+*Around every provider call*. The list is kept in `provider-calls.toml` in
+the data root:
 
 ```toml
 [[wrappers]]
@@ -3133,8 +3179,8 @@ duplicate entry stops startup. The gateway creates an empty placement
 when the file is absent. A change from the last recorded placement leaves
 a `configuration_change` event with the previous and current entries.
 
-Nothing the gateway serves makes, replaces or writes the file: no settings
-route, no control in Settings, and no file tool, by the file's own name or
+Only a save in Settings, or by an agent granted `settings`, writes the list
+through the gateway. No file tool writes the file, by its own name or
 another, even with the data root itself granted. A sandboxed command that
 is granted the data root sees the file read-only, mounted from the file
 the gateway opened and checked as it started, whatever the path has since
@@ -3142,9 +3188,15 @@ come to name; the entry is not checked again at each launch. An edit made
 to that same file in place shows to the next command, while the gateway
 acts on the placement it read until it restarts. A restart checks the
 entry again, and writes a missing one. Changing which file the path names takes effect at
-the next start. To place or remove a wrapper, edit the file at the machine
-and restart Swage. **Settings → Providers** shows where the file is and
-what it places, in order, or that it places nothing. For a wrapper that
+the next start. To add, move or remove a wrapper, change the saved list
+under **Settings → Providers** and save it, or edit the file at the machine.
+A save replaces the whole file, comments included, is recorded in the audit
+trail, and refuses to add a wrapper that would stop every call. The page then
+says that the saved list waits for a restart and offers **Restart Swage**,
+which ends every running turn and works however Swage was started. Where
+Swage could not start again, it says why and goes on running.
+The page also shows where the file is and
+what is in force, in order, or that nothing is placed. For a wrapper that
 reads what a provider publishes, it lists each path read and how long the
 answer is kept.
 

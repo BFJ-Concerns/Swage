@@ -348,7 +348,7 @@ describe("TopicSettingsPage", () => {
     vi.mocked(settingsApi.fetchTopicSecuritySettings).mockResolvedValue({
       available_tools: ["shell", "file_write"],
       scope: { kind: "topic", topic_id: "topic-1" },
-      effective: { permission_preset: "workspace", questions_skipped: false,  sandbox_enabled: false, sandbox_network: "open" as const, access_gate: "token", require_approval: ["shell", "file_write"] },
+      effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false,  sandbox_enabled: false, sandbox_network: "open" as const, access_gate: "token", require_approval: ["shell", "file_write"] },
       overrides: {},
       relaxed: [
         { check: "sandbox", relaxed_by: { kind: "install" }, detail: "The per-turn sandbox is off." },
@@ -357,7 +357,7 @@ describe("TopicSettingsPage", () => {
     vi.mocked(settingsApi.saveTopicSecuritySettings).mockResolvedValue({
       available_tools: ["shell", "file_write"],
       scope: { kind: "topic", topic_id: "topic-1" },
-      effective: { permission_preset: "workspace", questions_skipped: false,  sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token", require_approval: ["shell", "file_write"] },
+      effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false,  sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token", require_approval: ["shell", "file_write"] },
       overrides: { sandbox_enabled: true },
       relaxed: [],
     });
@@ -384,7 +384,7 @@ describe("TopicSettingsPage", () => {
   it("edits a topic approval timeout while preserving policy, and removes a tool", async () => {
     const reading: SecuritySettingsResponse = {
       available_tools: ["shell", "file_write"], scope: { kind: "topic" as const, topic_id: topic.id },
-      effective: { permission_preset: "workspace", questions_skipped: false,  sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const,
+      effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false,  sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const,
         require_approval: [{ tool: "shell", timeout: 12, timeout_policy: "interrupt" as const }] },
       overrides: { require_approval: [{ tool: "shell", timeout: 12, timeout_policy: "interrupt" }] }, relaxed: [],
     };
@@ -587,6 +587,43 @@ describe("TopicSettingsPage", () => {
     buttonNamed("Use this path", listItemNamed("Source")).click();
     await flushUi();
     expect(topicsApi.relinkTopicWorkspace).toHaveBeenCalledWith("topic-1", "workspace-1", "/srv/elsewhere");
+  });
+
+  it("offers the place a folder's notice names now, and leaves a typed one as it is", async () => {
+    const leadingTo = (leads_to: string) => ["Source", "Notes"].map((label, index) => ({
+      id: `workspace-${index}`, topic_id: "topic-1", label, path: `/work/${label}`,
+      canonical_path: `/work/${label}`, is_missing: true, leads_to,
+      permissions: index === 0 ? ["read"] : ["read", "write"],
+      is_trusted: true, is_default: false, created_at: "2026-05-26T10:00:00Z",
+    }));
+    vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValueOnce(leadingTo("/srv/first"))
+      .mockResolvedValue(leadingTo("/srv/second"));
+    vi.mocked(topicsApi.updateTopicWorkspaceTrust).mockResolvedValue(leadingTo("/srv/second")[0]);
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
+    await flushUi();
+    const place = (label: string) => document.querySelector<HTMLInputElement>(
+      `input[aria-label="Replacement path for ${label}, last at /work/${label}"]`)!;
+    expect(place("Source").value).toBe("/srv/first");
+    place("Notes").value = "/work/typed";
+    place("Notes").dispatchEvent(new Event("input", { bubbles: true }));
+
+    // Any change made on the page reads the folders again.
+    buttonNamed("Stop trusting", listItemNamed("Source")).click();
+    await flushUi();
+    expect(listItemNamed("Source").textContent).toContain("now leads to /srv/second");
+    expect(place("Source").value).toBe("/srv/second");
+    expect(place("Notes").value).toBe("/work/typed");
+    expect(listItemNamed("Source").textContent).toContain("Files there stay read-only.");
+    expect(listItemNamed("Notes").textContent).not.toContain("Files there stay read-only.");
+
+    buttonNamed("Use this path", listItemNamed("Source")).click();
+    await flushUi();
+    expect(topicsApi.relinkTopicWorkspace).toHaveBeenCalledWith("topic-1", "workspace-0", "/srv/second");
+    // Cleared to type another, it stays clear.
+    place("Source").value = "";
+    place("Source").dispatchEvent(new Event("input", { bubbles: true }));
+    await flushUi();
+    expect(place("Source").value).toBe("");
   });
 
   it("retries only a failed surface-library load from the shared alert", async () => {

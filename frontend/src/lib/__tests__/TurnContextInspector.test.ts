@@ -403,6 +403,22 @@ it("names the serving model of a turn that recorded neither its model nor its ef
   expect(document.querySelector('[aria-label="Effective request"]')!.textContent).toContain("Served by: openai · serving-model · route direct");
 });
 
+it("shows how much of an attempt's input the provider's prompt cache served and wrote", async () => {
+  const report = recordedRequest();
+  const usage = { input_tokens: 2000, output_tokens: 40, cache_read_input_tokens: 1800, cache_write_input_tokens: 150 };
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...report, provider_attempts: [
+    { ...report.provider_attempts[0], id: "cached", outcome: "succeeded" as const, error: null, usage },
+    { ...report.provider_attempts[0], id: "uncached", attempt: 2 },
+  ] }, running: false, isolation: null });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "cached", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelectorAll('[aria-label="Provider attempts"] li')).toHaveLength(2));
+  const [cached, uncached] = Array.from(document.querySelectorAll('[aria-label="Provider attempts"] li'));
+  expect(cached.textContent).toContain("Usage: 2000 in, 40 out");
+  expect(cached.textContent).toContain("Prompt cache: 1,800 read from cache, 150 written to cache");
+  expect(uncached.textContent).toContain("Usage: 21 in, 0 out");
+  expect(uncached.textContent).not.toContain("Prompt cache");
+});
+
 it("labels a request whose attempt sent nothing as not sent", async () => {
   const report = recordedRequest();
   vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...report,

@@ -212,6 +212,7 @@ async fn process_turn_logs_token_usage_at_completion() {
                 swage_config::model::ModelPricing {
                     input_price_per_mtok: 2_000_000,
                     output_price_per_mtok: 4_000_000,
+                    ..Default::default()
                 },
             );
             let config = with_mock_provider_entries(config);
@@ -251,6 +252,71 @@ async fn process_turn_logs_token_usage_at_completion() {
             "{field}"
         );
     }
+}
+
+/// A completed turn's cost prices the input its provider's cache served
+/// at the model's cache price. A turn of any kind reaches its cost here,
+/// with the cache counts its completion carries.
+#[tokio::test]
+async fn a_turns_cost_prices_what_the_cache_served_at_the_models_cache_price() {
+    use swage_core::TokenUsage;
+
+    let chunks = vec![
+        StreamChunk::Delta {
+            content: "ok".to_string(),
+        },
+        StreamChunk::Usage(TokenUsage::new(1000, 50).with_cache(Some(800), None, None)),
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "fixture".into();
+    config.models.entries.insert(
+        "fixture".into(),
+        swage_config::ModelEndpointConfig {
+            model_id: "mock-model".into(),
+            provider_id: "fixture-provider".into(),
+            ..Default::default()
+        },
+    );
+    config.runtime.pricing.models.insert(
+        "mock-model".into(),
+        swage_config::model::ModelPricing {
+            input_price_per_mtok: 2_000_000,
+            output_price_per_mtok: 4_000_000,
+            cache_read_price_per_mtok: Some(200_000),
+            ..Default::default()
+        },
+    );
+    let config = with_mock_provider_entries(config);
+    let (state, session_id) = make_state_with_config(chunks, config).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "test".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("turn should complete");
+
+    let mut cost = None;
+    while let Ok(event) = rx.try_recv() {
+        if let ServerEvent::TurnComplete {
+            cost_microcents, ..
+        } = event
+        {
+            cost = cost_microcents;
+        }
+    }
+    // 200 tokens at the input price, 800 at the cache's, and 50 written:
+    // 400 + 160 + 200. With none of it cached the turn would cost 2,200.
+    assert_eq!(cost, Some(760));
 }
 
 #[tokio::test]

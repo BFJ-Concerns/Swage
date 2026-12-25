@@ -661,10 +661,14 @@ async fn provider_summary(
     provider: &dyn LlmProvider,
     request: CompletionRequest,
 ) -> Result<String, String> {
-    let response = provider
-        .complete(request)
-        .await
-        .map_err(|error| format!("the summary could not be written: {error}"))?;
+    let response = swage_provider::attribution::made_for(
+        swage_provider::attribution::MadeFor::purpose(
+            swage_provider::attribution::ModelCallPurpose::ConversationSummary,
+        ),
+        provider.complete(request),
+    )
+    .await
+    .map_err(|error| format!("the summary could not be written: {error}"))?;
     if let Some(unusable) = UnusableSummary::of(&response.finish_reason, &response.content) {
         return Err(unusable.to_string());
     }

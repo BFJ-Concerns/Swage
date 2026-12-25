@@ -4,13 +4,14 @@ import { flushSync, mount, unmount } from "svelte";
 
 vi.mock("../api/operator", () => ({
   fetchAuditEvents: vi.fn(async () => ({ events: [], next_cursor: null })),
+  fetchModelCalls: vi.fn(),
   fetchOperatorHistory: vi.fn(),
 }));
 vi.mock("../api/turns", () => ({
   fetchTurnContext: vi.fn(),
 }));
 
-import { fetchAuditEvents, fetchOperatorHistory } from "../api/operator";
+import { fetchAuditEvents, fetchModelCalls, fetchOperatorHistory } from "../api/operator";
 import { fetchTurnContext } from "../api/turns";
 import ActivityRecord from "../components/ActivityRecord.svelte";
 
@@ -31,7 +32,7 @@ function buttonNamed(name: string): HTMLButtonElement | undefined {
 
 function showView(name: string): void {
   const button = document.querySelector<HTMLButtonElement>(`[role="group"][aria-label="Which record"] button:nth-child(${
-    ["Events", "Setting changes", "Variants chosen", "Turn context"].indexOf(name) + 1
+    ["Events", "Model calls", "Setting changes", "Variants chosen", "Turn context"].indexOf(name) + 1
   })`);
   expect(button?.textContent?.trim()).toBe(name);
   button!.click();
@@ -46,6 +47,21 @@ function inputLabelled(form: HTMLFormElement, label: string): HTMLInputElement {
 }
 
 describe("ActivityRecord", () => {
+  it("opens the model calls of the session its address asks for", async () => {
+    vi.mocked(fetchOperatorHistory).mockResolvedValue(emptyHistory());
+    vi.mocked(fetchModelCalls).mockResolvedValue({
+      calls: [], sessions: [{ id: "session-1", agent_id: "assistant", origin: { kind: "direct" } }],
+      totals: { calls: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+      program_turns: [],
+      next_cursor: null,
+    });
+    component = mount(ActivityRecord, { target: document.body, props: { modelCalls: { sessionId: "session-1" } } });
+    await vi.waitFor(() => expect(document.querySelector('section[aria-label="Model calls"]')).not.toBeNull());
+    expect(buttonNamed("Model calls")?.getAttribute("aria-pressed")).toBe("true");
+    await vi.waitFor(() => expect(fetchModelCalls).toHaveBeenCalledExactlyOnceWith({ sessionId: "session-1", limit: 100 }));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("This session has caused no model call."));
+  });
+
   it("names the whole record and renders configuration, tool, surface and knowledge events", async () => {
     vi.mocked(fetchOperatorHistory).mockResolvedValue(emptyHistory());
     const kinds = ["configuration_change", "tool_call", "surface_module_written", "knowledge_recorded"];

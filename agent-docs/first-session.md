@@ -96,7 +96,10 @@ A path access was granted at is recorded with every link resolved, so one that
 resolves to anything else has had a link put into it since, and grants nothing
 (`led_elsewhere` in `tool/workspace.rs`). An attachment so found counts as
 missing, with the place in `leads_to` (`workspace_place`), until it is relinked
-to it. The same is asked of a location the person allowed
+to it. An attachment without write access still limits writes at that place:
+for the file tools in `require_attachment_write_access`, and for commands
+through `TrustedWorkspacePolicy::read_only_limits`, which a running turn's
+sandbox watches for a path that comes to lead elsewhere. The same is asked of a location the person allowed
 (`SessionAnswers::locations`), of a placed worker's directory each time the
 worker runs or hands work on (`reauthorise_recorded_placement`), and at each call
 of a running turn, of the file tools' roots and of what its sandbox opens

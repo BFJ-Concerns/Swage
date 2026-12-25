@@ -261,9 +261,13 @@ pub async fn complete_summary(
     let model = request.model.clone();
     let capture = SummaryCapture::default();
     let started = std::time::Instant::now();
-    let response = provider
-        .complete_reporting(request, &|observation| capture.observe(observation))
-        .await;
+    let response = swage_provider::attribution::made_for(
+        swage_provider::attribution::MadeFor::purpose(
+            swage_provider::attribution::ModelCallPurpose::ConversationSummary,
+        ),
+        provider.complete_reporting(request, &|observation| capture.observe(observation)),
+    )
+    .await;
     let mut call = recorded_call(
         provider,
         SuccessionStage::Summary,

@@ -22,9 +22,10 @@ pub(crate) struct TrustedWorkspacePolicy {
     /// path now leads somewhere else among them. They grant nothing while
     /// they are missing.
     pub(crate) missing: Vec<MissingWorkspace>,
-    /// Every attachment declared read-only, trusted or not. A sandbox mount
-    /// that writes over one holds it read-only, as the file tools refuse a
-    /// write there; a read answer holds nothing read-only.
+    /// The path of every attachment declared read-only, trusted or not, and
+    /// wherever it leads now. A sandbox mount that writes over the place it
+    /// leads to holds that read-only, as the file tools refuse a write there;
+    /// a read answer holds nothing read-only.
     pub(crate) read_only_limits: Vec<PathBuf>,
     pub(crate) remembered_locations: Vec<(PathBuf, LocationAccess)>,
 }
@@ -204,6 +205,11 @@ impl TrustedWorkspacePolicy {
                 place,
             } = access;
             let is_working_folder = Some(attachment.id) == default_workspace_attachment_id;
+            // A limit takes nothing the person gave, so it goes where the
+            // folder's path leads, where a grant stays behind.
+            if !grant.can_write {
+                policy.read_only_limits.push(grant.path.clone());
+            }
             if !is_present {
                 if grant.is_trusted && (grant.can_read || grant.can_write) {
                     policy.missing.push(MissingWorkspace {
@@ -220,9 +226,6 @@ impl TrustedWorkspacePolicy {
             }
             policy.permissions.has_read |= grant.is_trusted && grant.can_read;
             policy.permissions.has_write |= grant.is_trusted && grant.can_write;
-            if !grant.can_write {
-                policy.read_only_limits.push(grant.path.clone());
-            }
             // Selecting a working folder does not grant access to an untrusted
             // attachment. Every execution root follows the same trust gate.
             if !grant.is_trusted || !(grant.can_read || grant.can_write) {

@@ -25,6 +25,7 @@
   import Icon from "./Icon.svelte";
   import ToolsWithoutEffect from "./ToolsWithoutEffect.svelte";
   import { formatElapsed } from "../run-times";
+  import { cachedInputWords } from "../model-call-words";
 
   interface Props {
     turnId: string;
@@ -395,7 +396,11 @@
               <div>{attempt.provider} · {attempt.model_id} · route {attempt.route_id}</div>
               <div>Started: {new Date(attempt.started_at_ms).toISOString()}</div>
               <div>Ended: {attempt.ended_at_ms == null ? "Outstanding" : new Date(attempt.ended_at_ms).toISOString()}</div>
-              {#if attempt.usage}<div>Usage: {attempt.usage.input_tokens} in, {attempt.usage.output_tokens} out</div>{/if}
+              {#if attempt.usage}
+                {@const cached = cachedInputWords(attempt.usage.cache_read_input_tokens, attempt.usage.cache_write_input_tokens)}
+                <div>Usage: {attempt.usage.input_tokens} in, {attempt.usage.output_tokens} out</div>
+                {#if cached}<div>Prompt cache: {cached}</div>{/if}
+              {/if}
               {#if attempt.error}<pre>{attempt.error}</pre>{/if}
               {#if attempt.destination?.url}<div>Endpoint: {attempt.destination.url}</div>{/if}
               {#if attempt.request}

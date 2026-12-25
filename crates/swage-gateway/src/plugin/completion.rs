@@ -262,15 +262,21 @@ async fn request_completion(
         metadata: None,
         tool_definitions: Vec::new(),
     };
-    let future = super::provider::completion_for_plugin(&call.plugin, async {
-        if let Some(capture) = summary_capture {
-            provider
-                .complete_reporting(completion, &|observation| capture.observe(observation))
-                .await
-        } else {
-            provider.complete(completion).await
-        }
-    });
+    // The plugin's own call, whatever the turn it is made in is doing.
+    let future = swage_provider::attribution::made_for(
+        swage_provider::attribution::MadeFor::purpose(
+            swage_provider::attribution::ModelCallPurpose::Plugin,
+        ),
+        super::provider::completion_for_plugin(&call.plugin, async {
+            if let Some(capture) = summary_capture {
+                provider
+                    .complete_reporting(completion, &|observation| capture.observe(observation))
+                    .await
+            } else {
+                provider.complete(completion).await
+            }
+        }),
+    );
     let response = match call.session_id {
         Some(session_id) => {
             COMPLETION_ATTRIBUTION

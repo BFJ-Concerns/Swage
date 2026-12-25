@@ -210,7 +210,8 @@ pub(crate) const PLACEMENT_ENTITY: &str = "provider_call_placement";
 /// Record the placement a start read where it is not the one the record
 /// last holds: one `configuration_change` with the prior placement and the
 /// new, so a change made by editing the file between two starts is in the
-/// record as any change of configuration is. A record that holds no
+/// record as any change of configuration is; one saved in Settings was
+/// recorded by that save ([`super::provider_wrapper_settings`]). A record that holds no
 /// placement stands for one that places nothing, so a root that has never
 /// placed a wrapper records nothing.
 ///
@@ -328,6 +329,29 @@ impl PluginService {
     /// Whether `placed` can be met now, and why not where it cannot.
     pub(crate) fn placement_problem(&self, placed: &PlacedWrapper) -> Option<String> {
         Self::placed_wrapper(&self.read(), placed).err()
+    }
+
+    /// Every wrapper an installed plugin is serving now, named as a
+    /// placement names it.
+    pub(crate) fn offered_wrappers(&self) -> Vec<PlacedWrapper> {
+        let installed = self.read();
+        installed
+            .iter()
+            .filter_map(|(plugin, held)| Some((plugin, held.active.as_ref()?)))
+            .flat_map(|(plugin, active)| {
+                active
+                    .manifest
+                    .provides
+                    .provider_wrappers
+                    .iter()
+                    .map(|declared| PlacedWrapper {
+                        plugin: plugin.clone(),
+                        wrapper: declared.name.clone(),
+                        revision: active.record.revision,
+                    })
+            })
+            .filter(|offered| Self::placed_wrapper(&installed, offered).is_ok())
+            .collect()
     }
 
     /// What `placed` declares it is to be handed of each provider's
