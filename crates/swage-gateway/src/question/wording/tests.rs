@@ -89,7 +89,7 @@ async fn a_question_names_what_it_is_about_as_the_person_knows_it() {
         )
         .await
         .unwrap();
-    let there = folder.path().to_str().unwrap();
+    let there = &home_as_tilde(&attached.path);
     let path = json!({"topic_id": topic.id, "workspace_id": attached.id});
     for (operation, body, new) in [
         (
