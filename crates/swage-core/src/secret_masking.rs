@@ -43,14 +43,23 @@ pub struct RegisteredSecretValues {
 struct RegisteredSet {
     /// What is masked, longest first.
     current: Arc<Vec<String>>,
-    /// The last value read for each secret the newest reading named.
-    last_read: HashMap<Uuid, String>,
+    /// The last value read for each secret, by the newest reading to have
+    /// read one, among the secrets the newest finished reading named and those
+    /// a reading it overtook has read since.
+    last_read: HashMap<Uuid, ReadValue>,
     /// Values announced by a change that no reading has yet caught up with.
     held: Vec<HeldValue>,
     /// Counts the readings begun and the changes settled, to order them.
     clock: u64,
     /// When the newest finished reading began.
     newest_read: u64,
+}
+
+#[derive(Debug)]
+struct ReadValue {
+    value: String,
+    /// When the reading that read it began.
+    began: u64,
 }
 
 #[derive(Debug)]
@@ -79,7 +88,20 @@ impl SecretValuesRead {
         let mut set = self.values.write();
         let values = if self.began < set.newest_read {
             let mut values = set.current.as_ref().clone();
-            values.extend(read.into_iter().filter_map(|(_, value)| value));
+            for (id, value) in read {
+                let Some(value) = value else { continue };
+                values.push(value.clone());
+                // The newer reading may have failed to read this secret, and
+                // a later one may again.
+                if set
+                    .last_read
+                    .get(&id)
+                    .is_none_or(|last| last.began < self.began)
+                {
+                    let began = self.began;
+                    set.last_read.insert(id, ReadValue { value, began });
+                }
+            }
             values
         } else {
             // A value stored since the last one read for its secret stays
@@ -96,11 +118,18 @@ impl SecretValuesRead {
             let mut earlier = std::mem::take(&mut set.last_read);
             set.last_read = read
                 .into_iter()
-                .filter_map(|(id, value)| Some((id, value.or_else(|| earlier.remove(&id))?)))
+                .filter_map(|(id, value)| {
+                    let began = self.began;
+                    let last = value
+                        .map(|value| ReadValue { value, began })
+                        .or_else(|| earlier.remove(&id))?;
+                    Some((id, last))
+                })
                 .collect();
             set.newest_read = self.began;
             set.last_read
                 .values()
+                .map(|last| &last.value)
                 .chain(set.held.iter().map(|held| &held.value))
                 .cloned()
                 .collect()
@@ -1256,6 +1285,35 @@ mod tests {
             .begin_read()
             .finish(vec![(rotated, Some("rotated-value".into()))]);
         assert_eq!(*set.current(), ["rotated-value"]);
+    }
+
+    #[test]
+    fn a_value_only_an_overtaken_reading_read_stays_masked_until_its_secret_is_read() {
+        let set = RegisteredSecretValues::default();
+        let (unread, changed) = (Uuid::new_v4(), Uuid::new_v4());
+        let _ = set
+            .begin_read()
+            .finish(vec![(changed, Some("first-value".into()))]);
+        let (oldest, older) = (set.begin_read(), set.begin_read());
+        let neither = || vec![(unread, None), (changed, None)];
+        let _ = set.begin_read().finish(neither());
+        let _ = older.finish(vec![
+            (unread, Some("only-value".into())),
+            (changed, Some("later-value".into())),
+        ]);
+        let _ = oldest.finish(vec![(changed, Some("first-value".into()))]);
+
+        // Of two values read for one secret, the newer reading's is kept.
+        for _ in 0..2 {
+            let _ = set.begin_read().finish(neither());
+            assert_eq!(*set.current(), ["later-value", "only-value"]);
+        }
+
+        // One read again, the other revoked.
+        let _ = set
+            .begin_read()
+            .finish(vec![(unread, Some("next-value".into()))]);
+        assert_eq!(*set.current(), ["next-value"]);
     }
 
     #[test]
