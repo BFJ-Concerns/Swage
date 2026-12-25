@@ -78,6 +78,10 @@ test("signs in to a website from the keyboard alone, and finds it still signed i
 
   await listed(page).getByLabel("Password").focus();
   await page.keyboard.type(PASSWORD);
+  // What is typed goes to the website on leaving the field, and Enter still
+  // sends the form on coming back to it.
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
   await page.keyboard.press("Enter");
   await listed(page).getByLabel("Code").focus();
   await page.keyboard.type(CODE);

@@ -86,6 +86,11 @@ export class InputQueue {
     return this.#sending;
   }
 
+  /** Resolves once everything added has been carried out, or could not be. */
+  settled(): Promise<void> {
+    return this.#sending ?? Promise.resolve();
+  }
+
   async #drain(): Promise<void> {
     // What is done at once goes in one request.
     await null;

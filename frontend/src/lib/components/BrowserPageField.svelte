@@ -47,7 +47,9 @@
   function keyDown(event: KeyboardEvent): void {
     if (event.key !== "Enter" || event.isComposing || field.multiline) return;
     event.preventDefault();
-    void send({ kind: "key", key: "Enter", shift: false, control: false, alt: false, meta: false });
+    // With nothing left to send, the page's own field takes the key.
+    if (draft === null) void onInput({ kind: "press", reference: field.reference });
+    else void send({ kind: "key", key: "Enter", shift: false, control: false, alt: false, meta: false });
   }
 
   function typed(event: Event & { currentTarget: HTMLInputElement | HTMLTextAreaElement }): void {

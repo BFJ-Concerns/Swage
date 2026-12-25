@@ -49,6 +49,8 @@
   ));
 
   function act(...inputs: BrowserPageInput[]): Promise<void> {
+    // The page is on its way out of the person's hands.
+    if (closing) return Promise.resolve();
     // The page's size is told as it is measured, which answers nothing the
     // person did.
     if (inputs.some((input) => input.kind !== "resize" && !(input.kind === "pointer" && input.phase === "move"))) {
@@ -136,6 +138,10 @@
     closing = true;
     refused = null;
     try {
+      // The last thing done may still be on its way, and closing cuts it
+      // short. Where it did not reach the page, the step is not finished.
+      if (finished) await queue.settled();
+      if (refused) return;
       await generated.closeBrowserPage(pageId, { finished });
       onNavigate?.(sessionId ? conversationPath(sessionId) : newBrowserPagePath());
     } catch (error) {

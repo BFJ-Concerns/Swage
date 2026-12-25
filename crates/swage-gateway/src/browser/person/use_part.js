@@ -44,6 +44,7 @@
   if (hasCursor()) {
     if (element.tagName === "BUTTON" || element.tagName === "SUMMARY") return "Enter";
     if (element.tagName === "A" && element.hasAttribute("href")) return "Enter";
+    if (element.isContentEditable) return "Enter";
     if (element.tagName === "INPUT") {
       return element.type === "checkbox" || element.type === "radio" ? " " : "Enter";
     }

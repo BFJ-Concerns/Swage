@@ -119,6 +119,13 @@ describe("a page as controls", () => {
     ]));
   });
 
+  it("presses Enter in a field that has nothing left to send", async () => {
+    await open(showing({ parts: [field({ filled: true })] }));
+    const input = document.getElementById(labelled("Password").getAttribute("for")!) as HTMLInputElement;
+    press(input, "Enter");
+    await vi.waitFor(() => expect(sent()).toEqual([{ kind: "press", reference: "f1" }]));
+  });
+
   it("keeps the focus and what is being typed while the page changes round it", async () => {
     const code = field({ reference: "f2", label: "Code", secret: false, value: "", input_type: "text", autocomplete: "one-time-code", input_mode: "numeric" });
     await open(showing({ parts: [code] }));
@@ -205,6 +212,31 @@ describe("the ways out", () => {
     button("Hand it back to the agent").click();
     await vi.waitFor(() => expect(onNavigate).toHaveBeenCalledWith("/conversations/session-1"));
     expect(generated.closeBrowserPage).toHaveBeenCalledWith("page-1", { finished: true });
+  });
+
+  it("hands the page back once the last thing done has reached it", async () => {
+    await open(showing({ parts: [{ kind: "button", reference: "b", text: "Sign in", disabled: false }] }));
+    let reached = () => {};
+    vi.mocked(generated.useBrowserPage).mockReturnValueOnce(new Promise<void>((resolve) => { reached = resolve; }) as never);
+    button("Sign in").click();
+    button("Hand it back to the agent").click();
+    await vi.waitFor(() => expect(sent()).toHaveLength(1));
+    // Nothing more goes to a page that is being handed back.
+    button("Sign in").click();
+    expect(generated.closeBrowserPage).not.toHaveBeenCalled();
+    reached();
+    await vi.waitFor(() => expect(generated.closeBrowserPage).toHaveBeenCalledWith("page-1", { finished: true }));
+    expect(sent()).toHaveLength(1);
+  });
+
+  it("keeps the page where the last thing done did not reach it", async () => {
+    await open(showing({ parts: [{ kind: "button", reference: "b", text: "Sign in", disabled: false }] }));
+    vi.mocked(generated.useBrowserPage).mockRejectedValueOnce(new ApiError(422, "validation_error", "Try again."));
+    button("Sign in").click();
+    button("Hand it back to the agent").click();
+    await vi.waitFor(() => expect(document.querySelector("[role=alert]")?.textContent).toContain("Try again."));
+    expect(generated.closeBrowserPage).not.toHaveBeenCalled();
+    expect(button("Hand it back to the agent").disabled).toBe(false);
   });
 
   it("closes a session's page as not done", async () => {
