@@ -409,6 +409,9 @@ pub struct PluginService {
     install_lock: Arc<tokio::sync::Mutex<()>>,
     function_selection: tokio::sync::Mutex<()>,
     retiring_processes: tokio_util::task::TaskTracker,
+    /// The sessions whose limits changed while a turn ran, and whose
+    /// processes are stopped once it has ended ([`process::limits_changed`]).
+    outdated_after_turn: std::sync::Mutex<HashSet<Uuid>>,
     reply_binding_key: [u8; 32],
     /// Records every process start, stop and exit; flushed at shutdown.
     observer: Arc<process::AuditingObserver>,
@@ -429,6 +432,7 @@ impl PluginService {
             install_lock: Arc::new(tokio::sync::Mutex::new(())),
             function_selection: tokio::sync::Mutex::new(()),
             retiring_processes: tokio_util::task::TaskTracker::new(),
+            outdated_after_turn: std::sync::Mutex::new(HashSet::new()),
             reply_binding_key: rand::random(),
             observer,
             generation: std::sync::atomic::AtomicU64::new(0),
@@ -468,7 +472,73 @@ impl PluginService {
     /// The session has closed: stop every process plugin's process for it.
     pub async fn stop_session(&self, session_id: Uuid) {
         for plugin in self.process_plugins() {
-            plugin.stop_session(&session_id.to_string()).await;
+            plugin
+                .stop_session(
+                    &session_id.to_string(),
+                    PluginProcessStopReason::SessionClosed,
+                )
+                .await;
+        }
+    }
+
+    /// A turn of `session_id` places processes where `placement` says: stop
+    /// each process kept for the session under another boundary, whether or
+    /// not the turn comes to call it.
+    pub(crate) async fn hold_to(
+        &self,
+        session_id: Uuid,
+        placement: &Arc<process::ProcessPlacement>,
+    ) {
+        let launcher = process::GatewayProcessLauncher::new(Arc::clone(placement));
+        let session = session_id.to_string();
+        let plugins = self.process_plugins();
+        futures::future::join_all(
+            plugins
+                .iter()
+                .map(|plugin| plugin.hold_to(&session, &launcher)),
+        )
+        .await;
+    }
+
+    /// The sessions some plugin keeps a process for.
+    fn sessions_with_processes(&self) -> HashSet<Uuid> {
+        self.process_plugins()
+            .iter()
+            .flat_map(|plugin| plugin.serving_sessions())
+            .filter_map(|session| session.parse().ok())
+            .collect()
+    }
+
+    /// Mark the processes kept for `sessions` now as under limits that no
+    /// longer hold. A turn that starts later and finds one fit unmarks it.
+    fn mark_outdated<'a>(&self, sessions: impl IntoIterator<Item = &'a Uuid>) {
+        let plugins = self.process_plugins();
+        for session in sessions {
+            for plugin in &plugins {
+                plugin.mark_outdated(&session.to_string());
+            }
+        }
+    }
+
+    /// Stop the processes `session_id` keeps from before a turn that may not
+    /// run, without waiting for them to go.
+    pub(crate) fn stop_kept(&self, session_id: Uuid) {
+        self.mark_outdated([&session_id]);
+        self.stop_outdated([session_id]);
+    }
+
+    /// Stop the processes of `sessions` still marked outdated, without
+    /// waiting for them to go. The next call of each starts one under the
+    /// limits there are then.
+    fn stop_outdated(&self, sessions: impl IntoIterator<Item = Uuid>) {
+        let plugins = self.process_plugins();
+        for session in sessions {
+            for plugin in &plugins {
+                let plugin = Arc::clone(plugin);
+                self.retiring_processes.spawn(async move {
+                    plugin.stop_outdated(&session.to_string()).await;
+                });
+            }
         }
     }
 
@@ -2145,6 +2215,9 @@ mod tests {
 }
 
 #[cfg(test)]
+mod kept_process_tests;
+
+#[cfg(test)]
 mod process_tests {
     //! A process plugin end to end through the gateway: installed, started
     //! on a session's first call where the turn places it, stopped with
@@ -2194,7 +2267,7 @@ for line in stream:
         sys.exit(0)
 "#;
 
-    fn write_package(root: &Path) {
+    pub(super) fn write_package(root: &Path) {
         std::fs::create_dir_all(root).unwrap();
         std::fs::write(root.join("plugin.toml"), MANIFEST).unwrap();
         let script = root.join("counter.py");

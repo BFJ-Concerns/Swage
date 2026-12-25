@@ -1804,6 +1804,9 @@ later. **When** takes one of three timings:
 
 Each run starts a new session, or continues one you choose, which lets every run
 see the ones before it. You cannot change that choice once the schedule is made.
+A schedule an agent made runs under that agent's
+[permission preset](agents-and-permissions.md#permission-presets) where it
+allows less than the session's own.
 With **Check first**, a model you name decides before each run whether there is
 anything to do.
 
@@ -1865,7 +1868,9 @@ the script read the value as it runs, for instance from a file its agent can
 read.
 
 The script runs with `sh` as a command of the schedule's own agent: in the
-same workspace, under the same permissions and in the same sandbox. Nobody is
+same workspace, under the same permissions and in the same sandbox. Where an
+agent made the schedule, its script is held to that agent's permission preset
+as the rest of the run is. Nobody is
 there to answer a question, so an agent that has to ask before it runs a
 command cannot run a script, and the run fails saying so. A schedule that
 starts a new session each time and has no workspace gives its script a
@@ -2880,9 +2885,15 @@ driver — declares a `[process]` instead of a script: a command in the
 package the gateway starts for a session on its first call to one of the
 plugin's tools, keeps for that session, and stops when the session closes,
 after `idle_secs` without a call (300 by default), when a newer revision of
-the plugin is installed, when the plugin is removed, at the plugin's next
-tool call after the session's turns move to another sandbox boundary (the
-process then starts again under the new one), or when the gateway stops.
+the plugin is installed, when the plugin is removed, when what it may reach
+changes, or when the gateway stops. What it may reach changes when you save
+the sandbox's settings, switch the session's permissions, change a topic's
+folders, or forget a folder or running without the sandbox that you had
+allowed. The process then stops at once or, if
+the session is in a turn, within a minute of that turn ending. It starts under
+the new limits when the plugin is next called. A process whose limits no longer
+match the session's also stops as the session's next turn starts, or when that
+turn cannot run because the sandbox did not start.
 Each stop is announced to the process with its reason (`session_closed`,
 `idle`, `superseded`, `removed`, `boundary_changed` or
 `gateway_stopping`). The audit trail records a start as

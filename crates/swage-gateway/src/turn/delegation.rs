@@ -333,6 +333,18 @@ impl GatewayDelegatedContextAssembler {
                 "the delegated turn was not run: whose work it is could not be recorded ({error})"
             ))
         })?;
+        if let Some(own) = session.permission_preset
+            && own != self.config.permission_preset
+        {
+            crate::permission_preset::record_held(
+                &self.state,
+                BuildAuditOwner::turn(Some(session.id), turn_id),
+                own,
+                self.config.permission_preset,
+            )
+            .await
+            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        }
         let active_graph = self.state.turn_graph.served(Some(session.topic_id)).await;
         let turn = self.state.storage.get_turn(turn_id).await?.ok_or_else(|| {
             AgentError::InvalidConfig(format!("delegated turn {turn_id} is missing"))
@@ -1416,9 +1428,15 @@ pub(crate) fn default_delegated_effort(
     ))
 }
 
-pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::AdmitDelegation {
+/// Admit a child's turn that is to run under the preset its executor names,
+/// which the child's session and `work`, that of its sender, must still give.
+pub(crate) fn admit_delegation(
+    state: AppState,
+    work: crate::work_behind::Behind,
+) -> swage_agent::delegation::AdmitDelegation {
     Arc::new(move |session_id, preset, stop| {
         let state = state.clone();
+        let work = work.clone();
         Box::pin(async move {
             let admission = state.session_authority.admit(session_id, stop).await;
             let session = state
@@ -1426,7 +1444,15 @@ pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::Admi
                 .get_session(session_id)
                 .await?
                 .ok_or(AgentError::SessionNotFound(session_id))?;
-            if session.permission_preset != Some(preset) {
+            let given = match session.permission_preset {
+                Some(own) => Some(
+                    crate::permission_preset::held_to(&state, &session, own, &work)
+                        .await
+                        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
+                ),
+                None => None,
+            };
+            if given != Some(preset) {
                 return Err(AgentError::InvalidConfig(
                     "the delegated session's permission preset changed while starting its turn"
                         .into(),
@@ -1656,18 +1682,35 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
             None => target_resolved,
         };
-        // A continued child runs under its own session's preset, as every
-        // session does: the one it started with, or the one it was switched
-        // to since. Its configuration and its dispatcher both follow.
-        if let Some(existing) = existing_named_child.as_ref() {
-            target_resolved.permission_preset = crate::permission_preset::settle(
-                self.state.storage.as_ref(),
-                &existing.session,
-                target_resolved.permission_preset,
-            )
+        let work = crate::work_behind::of_session(&self.state, sender_session_id)
             .await
-            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+            .map_err(work_unread)?;
+        // A child is held to the preset its sender runs under. A continued
+        // one keeps its own session's within that, or whatever that says
+        // where the person has switched it since. Its configuration and its
+        // dispatcher both follow.
+        target_resolved.permission_preset = match existing_named_child.as_ref() {
+            Some(existing) => {
+                let session = &existing.session;
+                let own = crate::permission_preset::settle(
+                    self.state.storage.as_ref(),
+                    session,
+                    target_resolved.permission_preset,
+                )
+                .await
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+                crate::permission_preset::held_to(&self.state, session, own, &work).await
+            }
+            None => {
+                crate::permission_preset::for_session_opened_by(
+                    &self.state,
+                    target_resolved.permission_preset,
+                    &work,
+                )
+                .await
+            }
         }
+        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
         let retain_effort = fixed_selection.is_some();
         let mut conversation_effort = None;
         let mut selection = match fixed_selection {
@@ -1826,9 +1869,6 @@ impl DelegationHandler for GatewayDelegationHandler {
             &self.state.tool_names(),
         );
 
-        let work = crate::work_behind::of_session(&self.state, sender_session_id)
-            .await
-            .map_err(work_unread)?;
         match existing_named_child.as_ref() {
             Some(existing) => session_metadata = existing.metadata.clone(),
             None => crate::session_lineage::keep_what_opens(
@@ -1995,6 +2035,10 @@ impl DelegationHandler for GatewayDelegationHandler {
         )
         .await
         .map_err(|error| {
+            // As for a turn of its own that may not run (`coordinate_turn`).
+            if let Some(existing) = existing_named_child.as_ref() {
+                self.state.plugins.stop_kept(existing.session.id);
+            }
             AgentError::InvalidConfig(format!("failed to build delegated sandbox: {error}"))
         })?;
         let target_sandbox_guard = target_dispatcher_build.sandbox_guard;
@@ -2051,7 +2095,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             .stopped_with(sender_turn_id)
             .await;
         let executor = DelegationExecutor {
-            admission: Some(admit_delegation(self.state.clone())),
+            admission: Some(admit_delegation(self.state.clone(), work.clone())),
             execution_isolation: Some(super::turn_isolation(&target_dispatcher_build.isolation)),
             storage: self.state.storage.clone(),
             provider: child_provider,

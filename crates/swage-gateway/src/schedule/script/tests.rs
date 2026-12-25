@@ -5,7 +5,7 @@ use swage_core::{CompletionRequest, FinishReason, StreamChunk};
 use swage_protocol::client::schedule as wire;
 use swage_storage::{
     AuditStore, DeliveryStore, GateConfig, ScheduleCreator, ScheduleRunState, ScheduleStore,
-    SecretStore, SkipReason, SqliteStorage, Storage, TopicStore,
+    SecretStore, SessionStore, SkipReason, SqliteStorage, Storage, TopicStore,
 };
 
 use super::*;
@@ -378,6 +378,129 @@ async fn a_script_runs_only_where_its_agent_may_run_a_command() {
         assert_eq!(script.exit_code, None);
         let problem = script.problem.expect("why it did not run");
         assert!(problem.contains("Its agent"), "{problem}");
+    }
+}
+
+/// A script an agent has a schedule run may do no more than the agent may in
+/// the conversation it did that from, whether the schedule opens a
+/// conversation each time or continues one that may do more. An agent that
+/// runs somebody else's schedule holds that run in the same way, and the
+/// person's own runs are held by nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_keeps_to_the_permissions_of_the_conversation_it_came_from() {
+    use swage_protocol::client::permission::PermissionPreset::{ReadOnly, Unrestricted};
+
+    let fixture = fixture(0, |config| config.permission_preset = Unrestricted).await;
+    let topic = fixture.storage.general_scope().await.unwrap().id;
+    let conversation = async |preset| {
+        let id = fixture
+            .storage
+            .create_session(swage_storage::NewSession {
+                agent_id: "gateway".into(),
+                ..swage_storage::fixtures::new_session(topic)
+            })
+            .await
+            .unwrap()
+            .id;
+        fixture
+            .storage
+            .set_session_permission_preset(id, preset)
+            .await
+            .unwrap();
+        id
+    };
+    let held = conversation(ReadOnly).await;
+    let freer = conversation(Unrestricted).await;
+    let agent = || -> RouteCaller {
+        crate::config_change::AgentCaller {
+            tool: "schedule",
+            session_id: held,
+            agent_id: "gateway".into(),
+            policy: None,
+            turn_id: None,
+        }
+        .into()
+    };
+    let marks = tempfile::tempdir().unwrap();
+    let fresh = SessionPolicy::Fresh {
+        topic_id: None,
+        agent_id: "gateway".into(),
+    };
+    let continuing = SessionPolicy::Continuation { session_id: freer };
+
+    for (case, session, made_in, fired_by, runs) in [
+        ("fresh", fresh.clone(), Some(held), None, false),
+        ("continuing", continuing.clone(), Some(held), None, false),
+        ("fired", fresh.clone(), None, Some(agent()), false),
+        (
+            "fired-continuing",
+            continuing.clone(),
+            None,
+            Some(agent()),
+            false,
+        ),
+        ("freer", fresh.clone(), Some(freer), None, true),
+        ("persons", fresh, None, None, true),
+        ("persons-continuing", continuing, None, None, true),
+    ] {
+        let ran = marks.path().join(case);
+        let creator = match made_in {
+            Some(_) => ScheduleCreator::Agent {
+                agent_id: "gateway".into(),
+            },
+            None => ScheduleCreator::User,
+        };
+        let schedule = crate::schedule::create_schedule_change(
+            &fixture.state,
+            wire::CreateScheduleRequest {
+                session,
+                ..request(
+                    &format!("touch '{}'", ran.display()),
+                    ScriptFollowUp::DeliverOutput,
+                )
+            },
+            creator,
+            "schedule",
+            made_in,
+        )
+        .await
+        .map_err(GatewayError::from)
+        .unwrap()
+        .id;
+
+        let run = crate::schedule::fire_now(&fixture.state, schedule, fired_by.unwrap_or_default())
+            .await
+            .unwrap()
+            .begun()
+            .await
+            .unwrap();
+
+        assert_eq!(ran.exists(), runs, "{case}: {run:?}");
+        let recorded = fixture
+            .storage
+            .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                entity_kind: Some("schedule_run".into()),
+                event_kind: Some("permission_preset_held".into()),
+                limit: 100,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.entity_id == run.id.to_string())
+            .map(|event| event.metadata)
+            .collect::<Vec<_>>();
+        if runs {
+            assert_eq!(run.state, ScheduleRunState::CompletedEmpty, "{case}");
+            assert!(recorded.is_empty(), "{case}: {recorded:?}");
+        } else {
+            assert_eq!(run.state, ScheduleRunState::Failed, "{case}");
+            assert_eq!(
+                recorded,
+                [json!({ "session_preset": Unrestricted, "preset": ReadOnly })],
+                "{case}"
+            );
+        }
     }
 }
 

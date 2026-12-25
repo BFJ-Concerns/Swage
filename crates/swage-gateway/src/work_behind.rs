@@ -16,15 +16,17 @@
 //!   One that must outlive every session is filed under none, since
 //!   deleting a session deletes the events filed under it.
 //!
-//! What reads it is the rule that an agent never acts for the person in its
-//! own work ([`crate::stand_in`]). Work whose beginnings could not be read
+//! Two rules read it: that an agent never acts for the person in its own
+//! work ([`crate::stand_in`]), and that nothing an agent sets going runs
+//! under a freer permission preset than the agent does
+//! ([`crate::permission_preset::held_to`]). For the first, work whose beginnings could not be read
 //! when it was recorded is marked so ([`Behind::whole`]), and counts as
 //! anyone's own: nothing shows it is a stranger's.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use swage_core::GatewayError;
-use swage_protocol::client::schedule::ScheduleCreator;
+use swage_protocol::client::{permission::PermissionPreset, schedule::ScheduleCreator};
 use swage_storage::{
     AuditEventFilter, NewAuditEvent, Schedule, Session, SessionOrigin, WorkflowRunRecord,
 };
@@ -49,6 +51,15 @@ pub(crate) const REPLY_CONTROL: &str = "reply_control";
 /// walk short.
 const MAX_SESSIONS: usize = 64;
 
+/// A session whose permission preset holds what its work sets going.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HeldBy {
+    pub session: Uuid,
+    /// The preset it had as the work was recorded, which counts once the
+    /// session is deleted. `None` where 0.1.0 recorded the work.
+    pub preset: Option<PermissionPreset>,
+}
+
 /// The work behind something.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Behind {
@@ -59,6 +70,10 @@ pub(crate) struct Behind {
     pub runs: Vec<Uuid>,
     /// Whether everything that led to it could be read.
     pub whole: bool,
+    /// The sessions whose presets hold it: the one that set it going, and
+    /// those that held that one's own turn. Read through [`Self::held_by`].
+    #[serde(default)]
+    held_by: Vec<HeldBy>,
 }
 
 impl Behind {
@@ -67,10 +82,40 @@ impl Behind {
         sessions: Vec::new(),
         runs: Vec::new(),
         whole: true,
+        held_by: Vec::new(),
     };
+
+    /// The work of `session_id` alone, held by that session's preset.
+    pub(crate) fn of_one(session_id: Uuid) -> Self {
+        Self {
+            sessions: vec![session_id],
+            ..Self::NOTHING
+        }
+    }
+
+    /// The sessions whose presets hold this work. 0.1.0 recorded none, and
+    /// what it recorded is held by the session nearest to it.
+    pub(crate) fn held_by(&self) -> Vec<HeldBy> {
+        match self.sessions.first() {
+            Some(session) if self.held_by.is_empty() => vec![HeldBy {
+                session: *session,
+                preset: None,
+            }],
+            _ => self.held_by.clone(),
+        }
+    }
 
     /// Take in what else was behind the same thing.
     pub(crate) fn add(&mut self, other: Self) {
+        // Read before the sessions are joined, while each side's nearest
+        // session is its own.
+        let mut held_by = self.held_by();
+        for holder in other.held_by() {
+            if !held_by.contains(&holder) {
+                held_by.push(holder);
+            }
+        }
+        self.held_by = held_by;
         for session in other.sessions {
             if !self.sessions.contains(&session) {
                 self.sessions.push(session);
@@ -118,7 +163,73 @@ pub(crate) async fn of_caller(
 /// The work `session_id` is doing now: the session, what started it, and
 /// what started the turn and the reply controls it is running.
 pub(crate) async fn of_session(state: &AppState, session_id: Uuid) -> Result<Behind, GatewayError> {
-    Box::pin(follow(state, session_id)).await
+    Box::pin(async {
+        let mut behind = follow(state, session_id).await?;
+        behind.held_by = holders(state, session_id).await?;
+        Ok(behind)
+    })
+    .await
+}
+
+/// The sessions whose presets hold what `session_id` sets going now: itself,
+/// and those that hold the work it is doing.
+async fn holders(state: &AppState, session_id: Uuid) -> Result<Vec<HeldBy>, GatewayError> {
+    let Some(session) = state.storage.get_session(session_id).await? else {
+        return Ok(Vec::new());
+    };
+    let mut holders = vec![HeldBy {
+        session: session_id,
+        preset: Some(crate::permission_preset::session_preset(state, &session).await?),
+    }];
+    let held_turn = state.turn_ownership.session(session_id).holder().await;
+    let mut running = of_running(state, session_id, &[Utc::now()], held_turn).await?;
+    // A worker's calls keep no work of their own: the run's is theirs. A
+    // turn another agent's message started there is held by both.
+    if let SessionOrigin::WorkflowWorker { run_id } = session.origin {
+        running.add(of_workers_run(state, run_id).await?);
+    }
+    holders.extend(crate::permission_preset::holding(state, &session, &running).await?);
+    Ok(holders)
+}
+
+/// The sessions whose work `session` was started in, at every depth.
+pub(crate) async fn started_from(
+    state: &AppState,
+    session: &Session,
+) -> Result<Vec<Uuid>, GatewayError> {
+    let mut sessions = opened_in(session).map_or_else(Vec::new, |work| work.sessions);
+    match session.origin {
+        SessionOrigin::Delegation { parent_session_id } => sessions.push(parent_session_id),
+        SessionOrigin::WorkflowWorker { run_id } => {
+            sessions.extend(of_workers_run(state, run_id).await?.sessions);
+        }
+        SessionOrigin::ScheduleRun { .. } => {
+            if let Some(work) = of_scheduled_session(state, session.id).await? {
+                sessions.extend(work.sessions);
+            }
+        }
+        SessionOrigin::Direct | SessionOrigin::MemoryCuration { .. } => {}
+    }
+    Ok(sessions)
+}
+
+/// The work behind a workflow worker's calls: that of the session that
+/// dispatched the run its chain began with.
+pub(crate) async fn of_workers_run(state: &AppState, run_id: Uuid) -> Result<Behind, GatewayError> {
+    let Some(run) = state.storage.get_workflow_run(run_id).await? else {
+        return Ok(Behind::NOTHING);
+    };
+    let Some(run) = crate::workflow::originating_run(state, &run).await? else {
+        return Ok(Behind::NOTHING);
+    };
+    let mut behind = of_run(state, &run).await?;
+    // A run whose record could not be kept still names who dispatched it.
+    if behind.sessions.is_empty()
+        && let Some(dispatching) = run.dispatching_session_id
+    {
+        behind.add(Behind::of_one(dispatching));
+    }
+    Ok(behind)
 }
 
 async fn follow(state: &AppState, session_id: Uuid) -> Result<Behind, GatewayError> {

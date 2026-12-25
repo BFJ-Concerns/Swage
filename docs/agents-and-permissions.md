@@ -667,7 +667,27 @@ you answer it; "don't ask again" is remembered like any other answer. Each
 switch, and each refusal, is recorded in the audit trail. After a switch, a
 browser page the session left open is held to the new preset: a site it
 opened under the old one is decided again, unless the browser's allowed
-sites or a remembered answer cover it.
+sites or a remembered answer cover it. A process a plugin kept for the
+session stops, and starts under the new preset when it is next needed.
+
+What an agent starts is held to the preset of the session the agent is
+working in, as that preset stands when the work starts:
+
+- **A helper, or a conversation an agent opens,** starts under its scope's
+  default or the agent's preset, whichever allows less. So does any helper
+  that one starts in turn.
+- **A workflow's workers** run under the preset of the session that started
+  the workflow, read again for each piece of work.
+- **A message an agent sends to another conversation, or a helper it
+  continues,** is worked on under that conversation's preset or the agent's,
+  whichever allows less. The conversation keeps its own preset for what you
+  send it.
+- **A schedule an agent made or changed** follows the session it did that in
+  each time it runs, and so does the script it runs first.
+
+Switch a helper's own session yourself and your choice stands for that
+helper. Work already under way when you switch the session that started it
+finishes under the preset it began with. To end it sooner, stop it.
 
 ### Skipping questions
 
@@ -801,6 +821,8 @@ When an agent delegates work to a child — through a workflow dispatch or any
 other delegation path — the child's effective permissions are confined to
 what every agent in the dispatch chain was itself permitted. Permissions can
 only narrow as the chain grows; a child never gains access its parent lacked.
+Its [permission preset](#permission-presets) is held to its parent's in the
+same way.
 
 ### How the lineage builds
 
