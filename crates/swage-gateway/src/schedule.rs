@@ -244,7 +244,7 @@ impl From<ScheduleChangeError> for GatewayError {
     }
 }
 
-fn notify_schedules_changed(state: &AppState) {
+pub(crate) fn notify_schedules_changed(state: &AppState) {
     let _ = state
         .broadcast
         .send(swage_protocol::client::websocket::ServerEvent::SchedulesChanged);
