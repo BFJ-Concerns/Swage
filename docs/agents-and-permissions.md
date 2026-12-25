@@ -291,8 +291,7 @@ revision before it goes on serving. No revision is edited or removed. See [The t
 
 `plugin_settings` lists, reads and saves the settings sections installed
 plugins declare. For a section that varies by model, it can read or change the
-defaults or one model's override. A read-only session with this grant can list
-and read sections. Saving requires a session that allows changes. See [Reply
+defaults or one model's override. See [Reply
 controls and settings
 sections](interfaces-and-tooling.md#reply-controls-and-settings-sections).
 
@@ -633,7 +632,8 @@ turns.
 
 ### Permission presets
 
-Every session runs under one of three presets. The grants still decide which
+Every session runs under a preset, and may [ask before every
+change](#asking-before-changes) as well. The grants still decide which
 tools a session may call; a preset decides how those granted calls are
 reviewed and confined.
 
@@ -649,9 +649,6 @@ reviewed and confined.
   then run unconfined, and nothing more asks than with it on. A turn meant
   to run sandboxed that runs without it — the sandbox could not start —
   asks before each call that can change something.
-- **Read-only** refuses every call that would change something — file edits,
-  commands, browser actions — and any location outside the workspace or new
-  site. Calls that only read, browsing allowed sites included, still run.
 - **Unrestricted** asks nothing and runs commands without the sandbox. A
   location or site it reaches without asking is still recorded in the audit
   trail.
@@ -668,13 +665,47 @@ browser page the session left open is held to the new preset: a site it
 opened under the old one is decided again, unless the browser's allowed
 sites or a remembered answer cover it.
 
+### Asking before changes
+
+A session that asks before changes puts each call that would change
+something to you first: a file edit, a command, a browser action, a changed
+setting. Calls that only read run as the preset has them. You say yes to one
+call at a time, so an answer you gave earlier, or gave for the whole session,
+does not cover the next one, and `dangerously_skip_permissions` does not
+answer in your place. A turn nobody attends, such as a scheduled one, is
+refused the change, and so is refused a location or site it was not already
+allowed.
+
+A command you allow can read the workspace but not write to it: the sandbox
+opens only the session's own working folder and the folders you allow by name
+with that command. A file tool you allow makes its change where it says.
+
+The setting goes with any preset. Choose **Workspace, asks before changes**
+from the **Permissions** menu for one conversation, or the matching entry in
+**Settings → Security** for new sessions in a topic or the install. In a
+configuration file it is a line beside the preset:
+
+```toml
+permission_preset = "workspace"
+ask_before_changes = true
+```
+
+A topic that sets no preset of its own asks as the install does. One that
+sets a preset asks only where it says so itself; Settings writes that for you
+when a topic of an install that asks is given a preset.
+
+Release 0.1.0 had a **Read-only** preset, which refused changes without
+asking. A conversation, topic or install that used it is now Workspace, asking
+before changes, and `permission_preset = "read_only"` in a configuration file
+is read as those two lines.
+
 ### Skipping questions
 
 Setting `dangerously_skip_permissions = true` in the session or gateway
 startup configuration answers every question — approvals, locations, sites
 and hooks — without asking. The grants still apply: the dispatcher keeps the
-agent's allow list, bundles and explicit denies, and a read-only session
-still refuses changes.
+agent's allow list, bundles and explicit denies. A session that asks before
+changes still asks.
 
 ### Default grants
 
@@ -1137,8 +1168,7 @@ give the two ways out:
   recorded as a security relaxation, and Settings → Security turns it back on.
 
 Until one is taken, an attended conversation under the **Workspace** preset
-asks before a turn runs without sandbox isolation; an attended
-**Read-only** turn fails as an unattended one does. Allowing the question lets that turn run, and lets the
+asks before a turn runs without sandbox isolation. Allowing the question lets that turn run, and lets the
 conversation's later attended turns run without the sandbox, without asking
 again, whenever theirs cannot start; a turn whose sandbox does start still
 runs in it. The approval never reaches unattended work. A refusal leaves

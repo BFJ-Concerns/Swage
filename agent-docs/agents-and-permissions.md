@@ -182,14 +182,14 @@ parameters and body schema and runs nothing.
 | `workflow` (not in the bundle) | Route-made (`tool/resource/workflow.rs`): `list_workflow_scripts`, `get_workflow_script`, `list_workflow_runs`, `get_workflow_run`, `cancel_workflow_run`, `resume_workflow_run` | A topic's saved workflows, read only: `GET /api/workflow-scripts/{id}` returns `WorkflowScriptDetail`, the script with its `source`, so a change through `workflow_save` can start from what is saved. Runs as Activity shows them; a Stop through the tool records `WorkflowRunCancellation` with `source` `agent request`, the calling agent's id as `actor` and the calling session. Answering a run is `workflow_hold`'s and `run_event_post`'s in the agent's own topic, and `workflow_question`'s in any. |
 | `workflow_question` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/workflow_question.rs`): `answer_workflow_run_hold`, `post_workflow_run_event` | `POST /api/workflow-runs/{id}/holds` with `{hold_id, verdict}` and `POST /api/workflow-runs/{id}/events` with `{kind, payload}`, on a run in any topic. `stand_in::refuse_own_run` compares the work the caller acts in with the work behind the run (`work_behind.rs`), and answers 409 where they meet: a run dispatched in the caller's lineage, one dispatched elsewhere by a reply control the caller ran or in a turn that the caller's message, reply control or schedule (made, changed, resumed or fired by it) started, one the caller works in, and one whose chain is no longer stored. A run whose dispatching session is deleted is compared by the work kept with it. The hold or event names the agent as its source (`surface` `agent`), and `agent_stood_in` is recorded with `workflow_run` and the run's id, filed under no session because the run outlasts the one that dispatched it, which the event names as `acted_on_session_id`, so the session filter finds it from there. It has no readings: the agent reads the run with `workflow`'s `get_workflow_run`. The work behind a run is an audit event (`work_behind`, filed under no session) written as the run starts, and every session behind it is named there, so deleting a conversation or schedule on the way changes nothing. Schedules, their firings, sessions a schedule opens, and the turns and reply controls an agent starts keep the same event, a turn's and a control's written before it begins. `work_behind::of_session` counts the turn and every reply control running in a session at that moment; a control beside the person's turn counts as behind what either does. A turn that a restart continues takes the record of the one it continues (`of_continued_turn`). |
 | `turn_graph` | Route-made (`tool/resource/turn_graph.rs`): `get_turn_graph`, `get_turn_graph_revision`, `diff_turn_graph`, `propose_turn_graph`, `activate_turn_graph_revision` | The install's turn graph as **Settings → Turn graph** changes it. A proposal carries the whole graph. It is recorded as the next revision whether or not it validates; a valid one serves at once, an invalid one leaves the earlier revision serving. `admits` is empty, so neither change is asked about for widening reach. A change is recorded as `turn_graph_revision_activated` or `turn_graph_revision_failed` against the calling session. See [Turn graph](interfaces-and-tooling.md#turn-graph) |
-| `security_settings` | `read` with `scope` (`install`, `topic` or `session`), `save` with `scope` (`install` or `topic`); `topic_id` for topic scope only | Session scope reads the running session's `permission_preset`; a `save` there is refused, the preset being the person's to switch. Installation and topic scope support `sandbox_enabled`, `sandbox_network`, `local_sockets`, `egress_hosts`, `require_approval`, `access_gate` (install only), and `permission_preset`; `null` clears a scope's setting. `read` returns `effective`, `overrides`, `relaxed` and `available_tools` for the scope. `effective` is the scope's cascade result and no one session's state: its `permission_preset` is the preset a new session starts under, and a session whose preset was switched follows its own. A topic's reading is asked for here, one scope at a time |
+| `security_settings` | `read` with `scope` (`install`, `topic` or `session`), `save` with `scope` (`install` or `topic`); `topic_id` for topic scope only | Session scope reads the running session's `permission_preset` and `ask_before_changes`; a `save` there is refused, both being the person's to switch. Installation and topic scope support `sandbox_enabled`, `sandbox_network`, `local_sockets`, `egress_hosts`, `require_approval`, `access_gate` (install only), `permission_preset` and `ask_before_changes`; `null` clears a scope's setting. `read` returns `effective`, `overrides`, `relaxed` and `available_tools` for the scope. `effective` is the scope's cascade result and no one session's state: its `permission_preset` and `ask_before_changes` are how a new session starts, and a session whose preset was switched follows its own. A topic's reading is asked for here, one scope at a time |
 | `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section` and optional `key`; `save` additionally takes `revision` and `values` | A plugin section's defaults or one catalogue key's values. Save all fields or pass null to clear an override. See [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
 | `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable`, `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`, `revoke_secret` without `secret_id`; enablement changes with `scope` (`topic`, `install`, `none` for install only) and `topic_id` (`topic_id` alone means `scope` `topic`), defaulting with neither to the session's topic or, in the general scope, the install | Installed plugins, their enablement and secret grants, through `plugin::installation` and `PluginService::{remove, set_secret_binding}`; recorded as `plugin_installed`, `plugin_enabled`, `plugin_disabled`, `plugin_removed`, `secret_granted` and `secret_revoked` audit events against the session, not as `configuration_change`. `list` gives each plugin's declared `secrets` with `granted_secret_id`. An agent's grant is refused unless the secret is managed and owned by `agent`, checked in the transaction that writes it (`PluginStore::set_plugin_secret_grant`): a plugin's isolate reads what it is granted, and the agent may have installed it. `remove` and `revoke_secret` are `Act`; `install`, `enable` and `grant_secret` are `Admit`. See [Plugin packages](interfaces-and-tooling.md#plugin-packages) |
 
 `list` and `read`, and a route-made tool's `explain` and the operations that
 only read, are observations (`Tool::effect` returns `Observe`): with the tool
-granted they run in a `read_only` session, where every other action is
-refused. An operation only reads where its route is a `GET`, but for `topic`'s
+granted they run unasked in a session that asks before changes, where every
+other action waits for a yes. An operation only reads where its route is a `GET`, but for `topic`'s
 `list_directories`; `settings`' `describe_provider_capabilities`, a `POST`,
 only reads too. `settings`' `discover_provider_models` is a `POST`, since it
 saves the listing it reads.
@@ -628,13 +628,22 @@ changes apply to new turns.
 
 ### Permission presets
 
-`PermissionPreset` (`swage-protocol/src/client/permission.rs`) is one of
-`workspace` (default), `read_only` or `unrestricted`. The scope default is
-`permission_preset` at the top level of the configuration, a topic's over
-the install's. A session stores its own in `sessions.permission_preset`,
-settled from the scope default the first time the session is resolved
-(`swage-gateway/src/permission_preset.rs`) and kept thereafter; the turn's
-resolved config carries the session's preset.
+`PermissionPreset` (`swage-protocol/src/client/permission.rs`) is
+`workspace` (default), `takes_what_it_needs`, `unrestricted_but_asks` or
+`unrestricted`. Beside it stands `ask_before_changes`, false by default; the
+two together are a `PermissionChoice`. The scope default is
+`permission_preset` and `ask_before_changes` at the top level of the
+configuration, a topic's over the install's; a scope that writes a preset and
+no `ask_before_changes` has it off (`swage_config::merge::ask_before_changes`).
+A session stores its own in `sessions.permission_preset` and
+`sessions.ask_before_changes`, settled from the scope default the first time
+the session is resolved (`swage-gateway/src/permission_preset.rs`) and kept
+thereafter; the turn's resolved config carries the session's choice.
+
+`read_only`, a preset of 0.1.0, is `workspace` with `ask_before_changes`: a
+configuration file that names it loads so
+(`swage_config::validation::RETIRED_READ_ONLY_PRESET`), and the release step
+from 0.1.0 converts the sessions that ran under it.
 
 `SessionPolicy` (`swage-tool/src/session_policy.rs`) applies it to every
 call after the grants, through the `TurnCallPolicy` attached to the main,
@@ -643,7 +652,11 @@ plugin and nested Python dispatchers:
 - A tool's `CallEffect` is `Observe`, `Act`, `Run` (shell,
   `python_execute`) or `Admit` (admitting code that runs outside the
   turn's sandbox in later turns, such as installing or enabling a
-  plugin). Read-only refuses anything but `Observe`. An attended `Admit`
+  plugin). With `ask_before_changes`, anything but `Observe` asks when
+  attended and is refused when not, whatever `skip_questions` says
+  (`SessionPolicy::asks_each_time`). The yes is to that call: a remembered
+  answer does not cover it and the question offers `once` alone
+  (`ToolDispatcher::asks_each_time`). An attended `Admit`
   call in a session that reviews calls is always treated as unconfined
   and asks, whatever the sandbox, unless a remembered answer covers it.
 - Workspace asks per call for every `Act` and `Run` tool — anything that
@@ -660,7 +673,7 @@ plugin and nested Python dispatchers:
 - A browser call decides a new site through `SessionPolicy::site`
   (`tool/browser.rs`): a host in the browser's `allow_hosts`, or one a
   remembered answer covers, opens; otherwise an attended workspace turn asks
-  a `site` question, read-only and unattended turns refuse, and unrestricted
+  a `site` question, an unattended one refuses, and unrestricted
   opens it and records `reach_allowed_unanswered`. The browser host holds
   every top-level document request a page makes — the address, a redirect,
   a form submission, a navigation on load (`browser/mod.rs`, Fetch
@@ -716,26 +729,29 @@ plugin and nested Python dispatchers:
   decides each site again; configured hosts and remembered answers still
   open without asking. Each hop also meets the address checks. A remote device that runs the browser
   itself is not consulted.
-- Read-only refuses reach beyond the workspace before the judge runs.
+- An unattended turn that asks before changes refuses reach beyond the
+  workspace before the judge runs: the judge does not stand in for the
+  person's yes.
 - A nested Python call meets the gates a model's own call meets
   (`tool/nested_tool_runtime.rs`), independently of the answer to its
-  `python_execute` call: grants and the read-only refusal, then, in an
+  `python_execute` call: grants, then, in an
   attended workspace turn that does not skip questions, a `tool_call` or
   `location` question of its own, raised through the turn's question gate
   (`ToolContext::ask`). A remembered answer covers it as it would a
   model's call. A `require_approval` review applies only there
   (`SessionPolicy::check_call` allows the call in unattended turns and when
   questions are skipped). A location outside the grants
-  (`SessionPolicy::unanswered`) is refused under read-only and in an
-  unattended workspace turn, and allowed and recorded as
+  (`SessionPolicy::unanswered`) is refused in an unattended workspace turn, and allowed and recorded as
   `reach_allowed_unanswered` under unrestricted or when questions are
   skipped.
 - The Codex harness (`codex/`) follows the preset within the grants. What
   Codex does by itself is confined to the reach of the session's own commands
   and to the actions whose tools (`shell`, `file_edit`, `file_write`) are
   granted, each for itself (`codex/confinement.rs`; the table is under the
-  Codex provider in `interfaces-and-tooling.md`). Read-only gives it no
-  commands and declines every file change. No preset starts it without its
+  Codex provider in `interfaces-and-tooling.md`). With `ask_before_changes`
+  its sandbox writes nowhere in the workspace and it asks about every command
+  and patch, which the person may allow (`GrantedReach::a_yes_opens`); with
+  nobody to ask it has no commands and every patch is declined. No preset starts it without its
   sandbox, but a command it was given leave to run may run outside it. The
   commands and file changes it asks to make are judged as calls of those tools
   (`ToolDispatcher::review_action`), and raise the same questions.
@@ -760,14 +776,17 @@ question: an allowing answer makes the switch (`permission_preset::decide`),
 a refusal changes nothing and is recorded by the question's own state
 change, and a switch to another preset meanwhile withdraws it. Each switch
 is recorded with entity kind `session_permission_preset`, carrying the
-confirming `approval_id`.
+confirming `approval_id`. `ask_before_changes` is optional on the `PUT`,
+and absent means off after the switch; both responses carry it, and turning it
+on stops the session's running work as a narrower preset does.
 
 ### Skipping questions
 
 Setting `dangerously_skip_permissions = true` in the session or gateway
 startup configuration answers every question — approvals, locations, sites
-and hooks — without asking. Grants, bundles, explicit denies and the
-read-only refusal still apply.
+and hooks — without asking. Grants, bundles and explicit denies still apply,
+and so does `ask_before_changes`, under which `turn/workspace.rs`
+(`session_policy`) skips nothing.
 
 ### Resolution order
 
@@ -980,8 +999,11 @@ Everything an agent could use is a `Resource`
 such as `folder:/srv/notes`. How a run stands towards one (`Standing`: has
 it, can take it, must ask, cannot have it) is worked out in
 `RunAccess::standing` (`swage-tool/src/run_access.rs`) from the run's preset,
-what the person refused, what waits for a yes, what the run was given and what
-the run that handed it its work could use. Code that opens something to a run
+whether it asks before changes, what the person refused, what waits for a yes, what the run was given and what
+the run that handed it its work could use. With `asks_before_changes`, writing
+any folder but the run's own must be asked for, on either side of a handover,
+and reading is unchanged; the sandbox policy then mounts the workspace, the
+shared caches and the temporary directory for reading alone. Code that opens something to a run
 asks that rule and compares no preset or list of its own.
 
 `TurnAccess` (`swage-gateway/src/turn/access.rs`) is the live account of one
@@ -1185,8 +1207,7 @@ fails to start, the recovery path depends on the turn's attendance:
 - **Attended turns under the `Workspace` preset** (interactive client
   connected; `dispatcher_settlement.rs` asks only where
   `config.sandbox.enabled`, `TurnAttendance::Attended` and
-  `PermissionPreset::Workspace` all hold, so an attended `ReadOnly` turn
-  takes the failure path) — the turn pauses with
+  `PermissionPreset::Workspace` all hold) — the turn pauses with
   the `unsandboxed` question, naming what stops the sandbox and the ways out
   (make bubblewrap work and restart, or turn the sandbox off for the
   install). An approval is offered for the session and remembered there as

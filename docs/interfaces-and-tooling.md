@@ -1309,7 +1309,8 @@ conversation and the session's tools. The session's permissions cover both:
 - A file change that reaches outside the workspace, or into a folder attached
   for reading only, is declined without asking, and so is a request for
   network access or a wider sandbox.
-- Under the read-only preset, Codex runs no commands and changes no files.
+- In a session that asks before changes, Codex asks you about each command and
+  each file change. A command you allow may run outside its sandbox.
 - A turn with nobody to ask, such as a scheduled one, runs commands and edits
   inside Codex's sandbox as its grants allow. A request to run a command
   outside that sandbox is declined unless the session's preset is
