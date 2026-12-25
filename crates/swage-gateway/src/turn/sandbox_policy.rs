@@ -293,6 +293,9 @@ struct Live {
     /// The paths the policy rests on, as they led when it was derived
     /// ([`places_told_by`]).
     places: Vec<Place>,
+    /// The sockets of hidden places the sandbox was started with
+    /// ([`swage_sandbox::reopened_sockets`]).
+    shown_sockets: Vec<swage_sandbox::ShownSocket>,
     /// The count of changes this was derived at.
     revision: u64,
     policy: Arc<TurnPolicy>,
@@ -302,13 +305,17 @@ struct Live {
 }
 
 impl Live {
-    /// Whether every path the policy rests on still leads where it did.
-    /// Nothing tells of a folder replaced by a link, and a process started
-    /// under the policy would be given wherever the link leads.
+    /// Whether every path the policy rests on still leads where it did, and
+    /// the listed folders hold the sockets they held. Nothing tells of a
+    /// folder replaced by a link, and a process started under the policy
+    /// would be given wherever the link leads; nor of a service that starts
+    /// to listen, or starts again, in a folder a command sees nothing but
+    /// the sockets of.
     fn is_where_it_was(&self) -> bool {
         self.places
             .iter()
             .all(|place| led_elsewhere(&place.path) == place.led_to)
+            && self.shown_sockets == swage_sandbox::reopened_sockets(self.policy.sandbox())
     }
 }
 
@@ -366,6 +373,7 @@ impl TurnSandbox {
         let revision = grants.revision();
         let Derived { reach, places } = source.derive().await?;
         let policy = Arc::new(source.policy(reach).await?);
+        let shown_sockets = swage_sandbox::reopened_sockets(policy.sandbox());
         let build = build_turn_sandbox(
             &source.state,
             &source.config,
@@ -382,6 +390,7 @@ impl TurnSandbox {
             runs_tools: build.sandbox.is_some(),
             live: Some(RwLock::new(Live {
                 places,
+                shown_sockets,
                 revision,
                 policy,
                 sandbox: build.sandbox,
@@ -457,12 +466,18 @@ impl TurnSandbox {
             });
         }
         let Derived { reach, places } = self.source.derive().await?;
-        if same_reach(&reach, current.policy.reach()) {
+        let same_reach = same_reach(&reach, current.policy.reach());
+        let policy = if same_reach {
+            Arc::clone(&current.policy)
+        } else {
+            Arc::new(self.source.policy(reach).await?)
+        };
+        let shown_sockets = swage_sandbox::reopened_sockets(policy.sandbox());
+        if same_reach && shown_sockets == current.shown_sockets {
             current.places = places;
             current.revision = revision;
             return Ok(());
         }
-        let policy = Arc::new(self.source.policy(reach).await?);
         let build = build_turn_sandbox(
             &self.source.state,
             &self.source.config,
@@ -476,6 +491,8 @@ impl TurnSandbox {
                  and a turn keeps the isolation it started at",
                 self.backend, build.backend
             ))
+        } else if same_reach {
+            None
         } else {
             self.record_changed_policy(policy.reach())
                 .await
@@ -497,6 +514,7 @@ impl TurnSandbox {
         }
         let replaced = std::mem::replace(&mut current.sandbox, build.sandbox);
         current.places = places;
+        current.shown_sockets = shown_sockets;
         current.policy = policy;
         current.revision = revision;
         if let Some(replaced) = replaced

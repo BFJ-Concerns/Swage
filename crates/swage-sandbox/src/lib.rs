@@ -79,7 +79,9 @@ pub fn governed_command(
     Ok(command)
 }
 pub use bubblewrap::BubblewrapSandbox;
-pub use bubblewrap::{build_bwrap_command_for, find_bwrap, policy_command, probe_host};
+pub use bubblewrap::{
+    ShownSocket, build_bwrap_command_for, find_bwrap, policy_command, probe_host, reopened_sockets,
+};
 pub use config::{
     DISCOVERY_TIMEOUT, MAX_SHELL_TIMEOUT_SECS, MAX_TOOL_TIMEOUT_SECS, SandboxConfig,
     SandboxConfigError, SubstitutedFile, shell_timeout, tool_timeout,
