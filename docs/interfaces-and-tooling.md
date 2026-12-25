@@ -1280,7 +1280,11 @@ conversation and the session's tools. The session's permissions cover both:
 - Codex works inside its own sandbox, which reaches what the session's own
   commands may reach: it writes in the workspace, but not in a folder you
   attached for reading only, and does not see the private files Swage hides
-  from commands. Its commands have no network and are not given Swage's own
+  from commands. It sees less than they do in one way: a file or folder they
+  may only read inside a hidden place, such as `~/.ssh/config` or the files of
+  the skills Swage ships, is hidden from Codex's own commands. It can read one
+  with the session's `shell` tool, which it is offered beside its own. Its
+  commands have no network and are not given Swage's own
   environment variables. When it asks to run a command outside that sandbox,
   an approval card is raised and the turn goes on by your answer, unless the
   session asks nothing: its preset is unrestricted or its questions are
@@ -1309,6 +1313,9 @@ conversation and the session's tools. The session's permissions cover both:
 - A file change that reaches outside the workspace, or into a folder attached
   for reading only, is declined without asking, and so is a request for
   network access or a wider sandbox.
+- A single file you allowed to be written, rather than its folder, can only be
+  read by Codex's commands, or is hidden from them where it lies inside a
+  hidden place. Codex asks before it changes one.
 - Under the read-only preset, Codex runs no commands and changes no files.
 - A turn with nobody to ask, such as a scheduled one, runs commands and edits
   inside Codex's sandbox as its grants allow. A request to run a command

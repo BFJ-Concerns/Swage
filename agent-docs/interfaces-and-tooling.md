@@ -1120,6 +1120,14 @@ What Codex may do without a request is `Confinement`
   what its commands may reach (`GrantedReach`, `turn/sandbox_policy.rs`):
   write, read-only and masked paths, the deepest deciding, with a read-only
   grant over a write grant over a mask at one path. Network is off.
+- Three things are told to Codex otherwise than the reach has them
+  (`places_told`), because its sandbox (read at 0.177.1) does not start where
+  a denied place is named inside another or a single file is named writable,
+  and opens nothing inside a denied place but a writable folder. A hidden
+  place inside a hidden one is left out, a writable file is named `read`, and
+  a read-only place inside a hidden one is left out and so stays hidden from
+  Codex's own commands. The session's `shell`, which Codex is offered as a
+  dynamic tool, runs in Swage's sandbox and reads it.
 - Each of `shell`, `file_edit` and `file_write` is judged alone, as a confined
   call of that tool (`ToolDispatcher::review_action`) that the session offers:
 
@@ -1145,8 +1153,11 @@ What Codex may do without a request is `Confinement`
   question. Its commands get the variable names `constructed_environment`
   gives a sandboxed command.
 - Codex ignores `config` on a thread it has loaded, so a thread is resumed only
-  while `threads.codex_thread_setup_json` (tools and settings) is unchanged;
-  otherwise a new one is started. A response that does not name the `session`
+  while `threads.codex_thread_setup_json` (tools and settings) is unchanged
+  and the app server that started it still runs
+  (`AppServerClient::has_started`); otherwise a new one is started, and is
+  handed the conversation. A resumed thread cannot be asked for the raw events
+  the record needs (below). A response that does not name the `session`
   profile as active fails the turn before anything is sent to the model.
 - The profile is fixed for the turn, since Codex takes no narrower one while a
   turn runs. When `SandboxGrants` changes, the reach is derived again
@@ -1159,6 +1170,15 @@ leave the sandbox asks.
 
 Codex's own commands and file changes, and those of the agents it starts,
 are recorded as `codex_item` audit events and do not appear as tool calls in the conversation.
+Codex announces no item for a command its sandbox stopped as it started, so
+threads are started with `experimentalRawEvents`, and a call its model made
+that was answered with no item announced is recorded from those
+(`codex/work.rs`): the event's summary is the tool's name, such as
+`exec_command`, and its `item` is the call with its answer under `output`.
+What has started and not finished when the turn ends, however it ends, is
+recorded then as it was last announced: a command left running or cut off by
+Stop has `status` `inProgress`, and under `output` what Codex's model had been
+told of it.
 
 GPT/Codex-family models are also reachable by API key: `openai-responses`
 where they are served over Responses, `openai` only for an endpoint serving
