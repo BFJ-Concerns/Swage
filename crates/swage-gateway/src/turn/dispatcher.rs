@@ -1329,6 +1329,9 @@ pub(super) fn grant_remembered_locations(
     }
 }
 
+/// Hold a placed worker's policy to its own directory. The topic's folders
+/// outside it are none of the worker's; one inside it keeps the access the
+/// person gave it, as it does for the conversation itself.
 pub(crate) fn apply_worker_placement_permission(
     policy: &mut TrustedWorkspacePolicy,
     agent_config: &AgentConfig,
@@ -1341,13 +1344,20 @@ pub(crate) fn apply_worker_placement_permission(
         .and_then(|metadata| metadata.get(WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let place = sandbox_path(&agent_config.working_directory);
+    // Asked again here, as a folder can be made read-only while the worker's
+    // turn runs.
+    let can_write = can_write && policy.nearest_attachment_allows_write(&place) != Some(false);
+    policy.attachments.extend(policy.active_workspace.take());
+    policy
+        .attachments
+        .retain(|attached| attached.path != place && attached.path.starts_with(&place));
     policy.active_workspace = Some(TrustedWorkspacePath {
         path: agent_config.working_directory.clone(),
         is_trusted: true,
         can_read: true,
         can_write,
     });
-    policy.attachments.clear();
 }
 
 /// Start a sandbox under `policy` for a turn whose configuration has the
