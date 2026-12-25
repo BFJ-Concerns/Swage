@@ -43,7 +43,6 @@ use std::sync::Mutex;
 
 use serde_json::{Value, json};
 use swage_core::ToolError;
-use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::question::{
     AnswerScope, LocationAccess, QuestionOwner, QuestionSubject,
 };
@@ -217,11 +216,7 @@ impl TurnAccess {
     pub(crate) async fn hand_on(&self) -> Limits {
         let mut account = self.now().await;
         if self.skips_questions() {
-            // Whatever waits for a yes here is had by naming it.
-            account.asks.clear();
-            if account.preset == PermissionPreset::Workspace {
-                account.preset = PermissionPreset::TakesWhatItNeeds;
-            }
+            account = account.asking_nothing();
         }
         Limits::of(account.hand_on())
     }
@@ -568,16 +563,12 @@ impl TurnAccess {
             return false;
         };
         let tool = tool_named(name);
-        // A tool made for this turn alone was nobody's to hand on. One the
-        // person asked to be asked about has the review of the call itself,
-        // which these limits put it to.
+        // A tool made for this turn alone was nobody's to hand on. One that
+        // run was given and the person reviews has the review of the call
+        // itself, which these limits put it to.
         self.state.tool_names().contains(name)
             && handed_on.access.standing(&tool) > Standing::CanTake
-            && !handed_on
-                .access
-                .asks
-                .iter()
-                .any(|listed| listed.covers(&tool))
+            && !handed_on.access.reviews(&tool)
             && !self.taken().contains(&tool)
     }
 
@@ -975,7 +966,8 @@ impl TurnAccess {
             .collect();
         let asks = self.waits_for_a_yes();
         let permissions = &self.config.runtime.tools.permissions;
-        let granted_tools = self
+        // One the person asked to be asked about waits, granted or not.
+        let (reviewed, granted_tools): (Vec<_>, Vec<_>) = self
             .state
             .tool_names()
             .into_iter()
@@ -988,8 +980,7 @@ impl TurnAccess {
                 })
             })
             .map(|name| tool_named(&name))
-            // One the person asked to be asked about waits, granted or not.
-            .filter(|tool| !asks.contains(tool));
+            .partition(|tool| asks.contains(tool));
         let listed_sites = self
             .config
             .runtime
@@ -1068,6 +1059,7 @@ impl TurnAccess {
             asks,
             workspaces,
             held,
+            reviewed,
             own,
             answers: answers
                 .subjects()

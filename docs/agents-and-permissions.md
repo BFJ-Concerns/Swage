@@ -770,8 +770,12 @@ Where it was given a tool, a folder or a website that the agent handing it
 work was not, it has that thing as the other agent would have had to: with
 nobody asked, by asking you, or not at all where nobody attends. You are asked
 once for a piece of work, and can let your yes stand for the topic or
-everywhere. Its commands are held to whichever of the two has less: the
-sandbox, the network and the local services they may use.
+everywhere. A tool on the other agent's `require_approval` list is reviewed at
+each call instead. Where nobody attends, it is used without a review if the
+other agent was given it, as in any [turn nobody attends](#default-grants), and
+not at all if it was not. The commands of the one that does the work are held
+to whichever of the two has less: the sandbox, the network and the local
+services they may use.
 
 - **Helpers.** A helper, or a conversation an agent opens, starts as its topic
   says or as the agent runs, whichever allows less. A helper the agent

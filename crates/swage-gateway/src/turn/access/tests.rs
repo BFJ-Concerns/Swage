@@ -151,6 +151,8 @@ async fn turn_under(
                 max_output_bytes: 10_000,
             }),
             Arc::new(crate::tool::url_fetch::UrlFetchTool::default()),
+            Arc::new(handed_on::Named("mail")),
+            Arc::new(handed_on::Named("settings")),
         ]),
         None,
         data_root,

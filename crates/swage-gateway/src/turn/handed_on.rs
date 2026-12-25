@@ -143,9 +143,11 @@ impl Limits {
                 permissions.deny.push(name.clone());
             }
         }
+        // Each call of a tool the person listed for that run is reviewed here
+        // too, whether or not that run was given it.
         for name in tool_names(&access.asks) {
             let waits = access.standing(&Resource::here(ResourceItem::Tool { name: name.clone() }))
-                == Standing::MustAsk;
+                > Standing::CanTake;
             let listed = permissions
                 .require_approval
                 .iter()

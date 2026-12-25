@@ -138,3 +138,109 @@ async fn a_page_left_open_keeps_no_site_for_work_handed_on() {
         turn.end().await;
     }
 }
+
+/// A tool that does nothing but have a name. One named as a tool that takes a
+/// deliberate grant takes one.
+pub(super) struct Named(pub(super) &'static str);
+
+#[async_trait::async_trait]
+impl Tool for Named {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn description(&self) -> &str {
+        "Does nothing."
+    }
+    fn parameters(&self) -> Value {
+        json!({ "type": "object" })
+    }
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+    async fn execute(&self, _params: Value, _ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+        Ok(Value::Null)
+    }
+}
+
+/// The review of a call stands in for asking about its tool only where the
+/// agent that handed on the work was given the tool. One it lacked waits for
+/// the person or is refused, whoever listed it to be asked about, a tool that
+/// takes a deliberate grant among them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listed_tool_the_sender_lacked_is_never_had_with_nobody_asked() {
+    #[derive(Debug, PartialEq)]
+    enum Came {
+        Ran,
+        RanOnceAsked,
+        ToItsReview,
+        ToNothing,
+        RefusedOutright,
+    }
+    use Came::{Ran, RanOnceAsked, RefusedOutright, ToItsReview, ToNothing};
+
+    let strict = PermissionPreset::Workspace;
+    let set = |tool: &'static str, given: bool, listed: bool| {
+        move |config: &mut swage_config::ResolvedConfig| {
+            let permissions = &mut config.runtime.tools.permissions;
+            permissions.allow = given.then(|| tool.to_owned()).into_iter().collect();
+            permissions.require_approval = listed
+                .then(|| serde_json::from_value(json!(tool)).unwrap())
+                .into_iter()
+                .collect();
+        }
+    };
+    let mut wrong = Vec::new();
+    for tool in ["mail", "settings"] {
+        for (given, sender_lists, receiver_lists, alone, attended) in [
+            (false, false, false, ToNothing, RanOnceAsked),
+            (false, true, false, ToNothing, ToItsReview),
+            (false, false, true, ToNothing, ToItsReview),
+            (false, true, true, ToNothing, ToItsReview),
+            (true, false, false, Ran, Ran),
+            (true, true, false, Ran, ToItsReview),
+            (true, false, true, Ran, ToItsReview),
+        ] {
+            let sender = turn_with(strict, None, None, set(tool, given, sender_lists)).await;
+            let Some(sender) = sender else {
+                return;
+            };
+            let limits = sender.reach.as_ref().unwrap().access().hand_on().await;
+            sender.end().await;
+            for (person, expected) in [(None, alone), (Some(ONCE), attended)] {
+                let receiver = set(tool, true, receiver_lists);
+                let turn = turn_under(limits.clone(), strict, person, None, receiver)
+                    .await
+                    .unwrap();
+                let answer = turn.call(tool, json!({})).await;
+                let asked = (turn.ctx.person.as_ref())
+                    .is_some_and(|person| !person.asked.lock().unwrap().is_empty());
+                let came = match answer {
+                    Ok(_) if asked => RanOnceAsked,
+                    Ok(_) => Ran,
+                    Err(ToolError::RequiresApproval { .. }) => ToItsReview,
+                    refused => match lacks(refused)[0]["because"].as_str() {
+                        Some("nobody_to_ask") => ToNothing,
+                        None => RefusedOutright,
+                        because => panic!("refused for {because:?}"),
+                    },
+                };
+                if came != expected {
+                    let person = if person.is_some() {
+                        "attended"
+                    } else {
+                        "alone"
+                    };
+                    wrong.push(format!(
+                        "{tool}, given {given}, listed by the sender {sender_lists} and the \
+                         receiver {receiver_lists}, {person}: {came:?}, not {expected:?}"
+                    ));
+                }
+                turn.end().await;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

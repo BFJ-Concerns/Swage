@@ -68,6 +68,12 @@ pub struct RunAccess {
     /// What an answer the person gave earlier allows.
     #[serde(default)]
     pub held: Vec<Resource>,
+    /// The tools the run was given that the person reviews each call of,
+    /// which are in `asks` too. Where nobody attends, there is no review and
+    /// the run calls them all the same. A tool that is in `asks` and not here
+    /// was never given.
+    #[serde(default)]
+    pub reviewed: Vec<Resource>,
     /// What belongs to this run alone: the folders made for it, and what it
     /// took or was allowed since it began. The limits it was handed do not
     /// reach these, since what it took passed them and a yes given to this
@@ -109,18 +115,16 @@ impl RunAccess {
         let Some(other) = &self.handed_on else {
             return given;
         };
+        let given_here = self.opened_by(&self.held, &self.workspaces, asked) || self.reviews(asked);
         // The other run's limits only ever narrow. What it had only to name
         // it was not kept from: this run names it too, unless it was given it
         // outright.
         match other.standing(asked) {
-            Standing::CanTake if self.opened_by(&self.held, &self.workspaces, asked) => given,
+            Standing::CanTake if given_here => given,
             // It was out of the other run's reach only because nobody had
             // given it, and somebody gave it to this one: the person is asked
             // whether that covers this work.
-            Standing::CannotHave
-                if !other.rules_out(asked)
-                    && self.opened_by(&self.held, &self.workspaces, asked) =>
-            {
+            Standing::CannotHave if !other.rules_out(asked) && given_here => {
                 given.max(Standing::MustAsk)
             }
             theirs => given.max(theirs),
@@ -131,6 +135,23 @@ impl RunAccess {
     /// only because of how freely it runs.
     pub fn was_given(&self, asked: &Resource) -> bool {
         self.opened_by(&self.own, &[], asked) || self.opened_by(&self.held, &self.workspaces, asked)
+    }
+
+    /// Whether `tool` is one the run was given that the person reviews each
+    /// call of.
+    pub fn reviews(&self, tool: &Resource) -> bool {
+        self.reviewed.contains(tool)
+    }
+
+    /// The account of a run that is asked about nothing: whatever waits for a
+    /// yes in this one is had by naming it, and what it was given it has.
+    pub fn asking_nothing(mut self) -> Self {
+        self.asks.clear();
+        self.held.append(&mut self.reviewed);
+        if self.preset == PermissionPreset::Workspace {
+            self.preset = PermissionPreset::TakesWhatItNeeds;
+        }
+        self
     }
 
     /// What to keep with work this run hands on, as one account however many
@@ -251,8 +272,9 @@ impl RunAccess {
             .iter()
             .any(|listed| listed.covers(asked) || service_among(listed, asked).is_some());
         // Only a deliberate grant reaches these, however the run runs.
-        if matches!(&asked.item, ResourceItem::Tool { name }
-            if crate::permission::EXPLICIT_GRANT_TOOLS.contains(&name.as_str()))
+        if !self.reviews(asked)
+            && matches!(&asked.item, ResourceItem::Tool { name }
+                if crate::permission::EXPLICIT_GRANT_TOOLS.contains(&name.as_str()))
         {
             return Standing::CannotHave;
         }
@@ -350,8 +372,15 @@ impl RunAccess {
     /// more. Each is an account as [`Self::hand_on`] makes it.
     pub fn within(self, other: &Self) -> Self {
         let mut held = Vec::new();
+        let mut reviewed = Vec::new();
         let mut workspaces = Vec::new();
         for (from, against) in [(&self, other), (other, &self)] {
+            for tool in &from.reviewed {
+                let both = against.reviews(tool) || available(against.standing(tool));
+                if both && !reviewed.contains(tool) {
+                    reviewed.push(tool.clone());
+                }
+            }
             let allowed = |resource: &Resource| available(against.standing(resource));
             held.extend(from.held.iter().filter_map(|held| {
                 // One the other may not write, it may still read.
@@ -413,6 +442,7 @@ impl RunAccess {
             asks: both(self.asks, &other.asks),
             workspaces,
             held,
+            reviewed,
             own: Vec::new(),
             answers,
             home: self.home.or_else(|| other.home.clone()),
@@ -803,6 +833,45 @@ mod tests {
             assert_eq!(run.standing(&named("tool:settings")), CannotHave);
             run.held.extend(all(&["tool:settings"]));
             assert_eq!(run.standing(&named("tool:settings")), Has);
+        }
+    }
+
+    /// A tool that waits for a yes was given or it was not, and work handed on
+    /// keeps which.
+    #[test]
+    fn a_tool_whose_calls_are_reviewed_is_given_all_the_same() {
+        for name in ["tool:mail", "tool:settings"] {
+            let tool = named(name);
+            let mut given = run(PermissionPreset::Workspace);
+            given.asks.push(tool.clone());
+            let lacking = given.clone();
+            given.reviewed.push(tool.clone());
+            assert_eq!(given.standing(&tool), MustAsk, "{name}");
+            assert!(lacking.standing(&tool) >= MustAsk, "{name}");
+
+            let doing = |by: &RunAccess, held: bool| {
+                let mut own = given.clone();
+                if held {
+                    own.asks.retain(|asked| *asked != tool);
+                    own.reviewed.clear();
+                    own.held.push(tool.clone());
+                }
+                RunAccess {
+                    handed_on: Some(Box::new(by.hand_on())),
+                    ..own
+                }
+            };
+            for held in [true, false] {
+                // Asked for, and never refused outright.
+                assert_eq!(doing(&lacking, held).standing(&tool), MustAsk, "{name}");
+                assert!(!doing(&lacking, held).hand_on().reviews(&tool), "{name}");
+                assert_eq!(doing(&given, held).standing(&tool), MustAsk, "{name}");
+                assert!(doing(&given, held).hand_on().reviews(&tool), "{name}");
+            }
+
+            // A run that is asked about nothing has what it was given.
+            assert_eq!(given.asking_nothing().standing(&tool), Has, "{name}");
+            assert_ne!(lacking.asking_nothing().standing(&tool), Has, "{name}");
         }
     }
 
