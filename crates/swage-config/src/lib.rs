@@ -31,17 +31,17 @@ pub const RESERVED_WORKFLOW_AGENT_ID: &str = "__workflow_ephemeral__";
 pub use masked_string::MaskedString;
 pub use model::{
     AccessGateMode, AttachmentsConfig, BrowserScreenshotPolicy, BrowserToolConfig,
-    CapabilitySource, ChannelsConfig, CommunicationConfig, ContextConfig, ContextTransferConfig,
-    ContextTransferField, ContextTransferMode, ContextTransferTargetConfig, EffortParameters,
-    GenerationConfig, GenerationPresetConfig, HierarchyLevel, HitlConfig, JudgeConfig,
-    ListedCapabilities, LogLevel, LoggingConfig, MemoryConfig, ModelCapabilitiesConfig,
-    ModelCatalogConfig, ModelEndpointConfig, ModelPricing, ObservabilityConfig, OutputConfig,
-    PlaintextCredentialPolicy, PricingConfig, Protocol, ProviderCatalogConfig,
-    ProviderEndpointConfig, ProviderRoute, PythonExecuteToolConfig, PythonRuntimePolicy,
-    QuestionTimers, ReasoningReplay, RequireApprovalEntry, ResolvedConfig, SandboxConfig,
-    SandboxNetwork, ScopedToolLists, SearchProviderConfig, ServerConfig, SessionsConfig,
-    SettledAnswer, Sourced, TelegramChannelConfig, ToolConfig, ToolPermissionConfig, VoiceConfig,
-    resolve_provider_route,
+    CapabilitySource, ChannelsConfig, Checked, CheckedCapabilities, CommunicationConfig,
+    ContextConfig, ContextTransferConfig, ContextTransferField, ContextTransferMode,
+    ContextTransferTargetConfig, EffortParameters, GenerationConfig, GenerationPresetConfig,
+    HierarchyLevel, HitlConfig, JudgeConfig, ListedCapabilities, LogLevel, LoggingConfig,
+    MemoryConfig, ModelAnswers, ModelCapabilitiesConfig, ModelCatalogConfig, ModelEndpointConfig,
+    ModelPricing, ObservabilityConfig, OutputConfig, PlaintextCredentialPolicy, PricingConfig,
+    Protocol, ProviderCatalogConfig, ProviderEndpointConfig, ProviderRoute,
+    PythonExecuteToolConfig, PythonRuntimePolicy, QuestionTimers, ReasoningReplay,
+    RequireApprovalEntry, ResolvedConfig, SandboxConfig, SandboxNetwork, ScopedToolLists, SearchProviderConfig,
+    ServerConfig, SessionsConfig, SettledAnswer, Sourced, TelegramChannelConfig, ToolConfig,
+    ToolPermissionConfig, VoiceConfig, resolve_provider_route,
 };
 
 pub use agent_set_endpoints::{

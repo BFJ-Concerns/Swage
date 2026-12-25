@@ -22,4 +22,4 @@ runtime_serving_models?: Array<TurnServingModel>, effort?: ResolvedEffort | null
  * Where the turn's model takes no tools: that answer, where it comes
  * from and why. The turn was offered no tools.
  */
-tools_withheld?: ModelAnswer | null, requests?: Array<ProviderRequestCapture>, responses?: Array<ProviderResponseCapture>, reasoning?: Array<ProviderReasoningCapture>, capture_errors?: Array<ProviderCaptureError>, };
+tools_withheld?: ModelAnswer<boolean> | null, requests?: Array<ProviderRequestCapture>, responses?: Array<ProviderResponseCapture>, reasoning?: Array<ProviderReasoningCapture>, capture_errors?: Array<ProviderCaptureError>, };

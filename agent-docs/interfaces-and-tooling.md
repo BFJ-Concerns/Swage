@@ -644,7 +644,7 @@ protocol is the ceiling: over a protocol that cannot carry images
   Settings model row shows a **Reads images** choice only where the
   protocol carries images.
 - `model_provider` — `list`/`update` report `reads_images` and
-  `reads_images_source` (`model`, `listing`, `protocol_default`); `update` sets or clears it (action
+  `reads_images_source` (a `CapabilitySource`); `update` sets or clears it (action
   `set_model_reads_images`) and refuses `true` for a provider that cannot
   carry images.
 - `ProviderConfig::reads_images` (`with_images_read`, set from
@@ -1050,8 +1050,8 @@ Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
 (`swage-protocol/src/client/settings.rs`), resolved by
 `ModelEndpointConfig::accepts_supplied_reasoning` and
 `::drops_earlier_reasoning` (`swage-config/src/model.rs`) to a
-`SettledAnswer { answer, source }` (`source`: `Model`, `Listing` or
-`ProtocolDefault`; `why()` words it, and it converts to the
+`SettledAnswer { answer, source }` (`source`: a `CapabilitySource`;
+`why()` words it, and it converts to the
 `ModelAnswer { answer, source, why }` that `swage.model()` gives): the
 model's own value, else, for `accepts_supplied_reasoning` alone, `false`
 from the `Listing` where the listing says the model does not reason

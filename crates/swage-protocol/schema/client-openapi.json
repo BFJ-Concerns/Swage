@@ -1509,11 +1509,11 @@
         "type": "object"
       },
       "CapabilitySource": {
-        "description": "Where the value a model is served with comes from.",
+        "description": "Where the value a model is served with comes from. The first of these\nto give a value decides it: a person's own answer wins over anything\nSwage found, a listing's statement over a check, and a check over what\nis known of the protocol.",
         "oneOf": [
           {
             "const": "model",
-            "description": "The model's own settings.",
+            "description": "The model's own settings: what a person, or an agent they allow,\nset for it.",
             "type": "string"
           },
           {
@@ -1522,8 +1522,18 @@
             "type": "string"
           },
           {
+            "const": "check",
+            "description": "What a check of the model on its provider found\n([`CheckedCapabilities`]).",
+            "type": "string"
+          },
+          {
             "const": "protocol_default",
-            "description": "The default for the provider's protocol, where neither says.",
+            "description": "What Swage knows of the provider's protocol, where none of the\nothers says.",
+            "type": "string"
+          },
+          {
+            "const": "not_known",
+            "description": "Not known: a check of the model ran and could not tell, and nothing\nabove it says. The value beside this source is the one Swage acts\non meanwhile, which is the protocol's; it is not a finding, and is\nshown as not known.",
             "type": "string"
           }
         ]
@@ -1681,6 +1691,43 @@
           "status",
           "route_count",
           "delivery_count"
+        ],
+        "type": "object"
+      },
+      "CheckedCapabilities": {
+        "description": "What checks of one model on its provider found: requests Swage sent the\nmodel to see what it does, where neither a person nor the provider's\nlisting says. Each answer is unset until a check has asked for it, and\nkeeps what the last check to ask found.",
+        "properties": {
+          "drops_earlier_reasoning": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Checked_boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the provider drops reasoning from replies before the latest\nuser message ([`ModelCapabilitiesConfig::drops_earlier_reasoning`])."
+          }
+        },
+        "type": "object"
+      },
+      "Checked_boolean": {
+        "description": "What a check of a model on its provider found for one answer, and when.\n\nThe schema names each kind of answer's own type (`Checked_boolean`), so\nthat a second kind of answer takes a name of its own beside it.",
+        "properties": {
+          "answer": {
+            "description": "What the check found. Unset where the check ran and could not tell:\nthe answer is then held as not known, and no guess is kept in its\nplace.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "checked_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "checked_at"
         ],
         "type": "object"
       },
@@ -6031,18 +6078,18 @@
         ],
         "type": "object"
       },
-      "ModelAnswer": {
-        "description": "One answer about a model, with where it comes from and why it is so.",
+      "ModelAnswer_boolean": {
+        "description": "One answer about a model as things stand, with where it comes from and\nwhy it is so. Most answers are yes or no; one that is not, such as\nwhich levels of effort a model takes, carries its own type the same\nway, so every answer is read with its source in one shape.\n\nThe schema names each kind of answer's own type (`ModelAnswer_boolean`).",
         "properties": {
           "answer": {
+            "description": "The answer Swage acts on. Where `source` is `not_known` it is what\nSwage does until a check can tell, and not something it found.",
             "type": "boolean"
           },
           "source": {
-            "$ref": "#/components/schemas/CapabilitySource",
-            "description": "The model's own settings, its provider's model listing, or the\ndefault for its provider's protocol."
+            "$ref": "#/components/schemas/CapabilitySource"
           },
           "why": {
-            "description": "Why, in a sentence a plugin may show a person: the model's own\nsetting, the provider's listing, or what the default for its\nprovider's protocol rests on.",
+            "description": "Why, in a sentence that may be shown to a person: which source\ndecided, and for the protocol's answer what that rests on.",
             "type": "string"
           }
         },
@@ -6050,6 +6097,19 @@
           "answer",
           "source",
           "why"
+        ],
+        "type": "object"
+      },
+      "ModelAnswers": {
+        "description": "What a model on its provider does, each answer as every reader of it\ntakes it: a turn, the provider's adapter, a plugin and the Settings\npage read these and never weigh the sources for themselves.",
+        "properties": {
+          "drops_earlier_reasoning": {
+            "$ref": "#/components/schemas/ModelAnswer_boolean",
+            "description": "Whether the provider drops reasoning from replies before the latest\nuser message, so that the model no longer sees it."
+          }
+        },
+        "required": [
+          "drops_earlier_reasoning"
         ],
         "type": "object"
       },
@@ -6377,10 +6437,25 @@
             },
             "type": "array"
           },
+          "answers": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelAnswers"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the model does as things stand, each answer with its source.\nUnset where the model's provider is not configured, so that there\nis no protocol to answer by. The gateway reports it; a save ignores\nit."
+          },
           "capabilities": {
             "$ref": "#/components/schemas/ModelCapabilitiesConfig",
             "default": {},
             "description": "The model's own settings, each of which overrides what its\nprovider's model listing declares."
+          },
+          "checked": {
+            "$ref": "#/components/schemas/CheckedCapabilities",
+            "description": "What checks of the model on its provider found, with when each\nanswer was checked. The gateway reads it from its saved findings; a\nsave ignores it."
           },
           "context_window": {
             "format": "uint32",
@@ -6399,6 +6474,17 @@
                 "type": "null"
               }
             ]
+          },
+          "found": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelAnswers"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What stands for each answer with nothing of a person's own set on\nthe model: what Swage found, and what clearing a person's answer\nreturns the model to. It differs from `answers` only where\n`capabilities` sets the answer. Unset where `answers` is. The\ngateway reports it; a save ignores it."
           },
           "from_listing": {
             "description": "Whether the provider's listing alone offers the model, with nothing\nset on it of its own. Saved unchanged, such a model is not written\nto the configuration, and it leaves the catalogue when the listing\ndrops it unless it is the owner's default. The gateway reports it; a save ignores it.",
@@ -8449,7 +8535,7 @@
           "tools_withheld": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/ModelAnswer"
+                "$ref": "#/components/schemas/ModelAnswer_boolean"
               },
               {
                 "type": "null"

@@ -176,11 +176,11 @@
       "type": "object"
     },
     "CapabilitySource": {
-      "description": "Where the value a model is served with comes from.",
+      "description": "Where the value a model is served with comes from. The first of these\nto give a value decides it: a person's own answer wins over anything\nSwage found, a listing's statement over a check, and a check over what\nis known of the protocol.",
       "oneOf": [
         {
           "const": "model",
-          "description": "The model's own settings.",
+          "description": "The model's own settings: what a person, or an agent they allow,\nset for it.",
           "type": "string"
         },
         {
@@ -189,8 +189,18 @@
           "type": "string"
         },
         {
+          "const": "check",
+          "description": "What a check of the model on its provider found\n([`CheckedCapabilities`]).",
+          "type": "string"
+        },
+        {
           "const": "protocol_default",
-          "description": "The default for the provider's protocol, where neither says.",
+          "description": "What Swage knows of the provider's protocol, where none of the\nothers says.",
+          "type": "string"
+        },
+        {
+          "const": "not_known",
+          "description": "Not known: a check of the model ran and could not tell, and nothing\nabove it says. The value beside this source is the one Swage acts\non meanwhile, which is the protocol's; it is not a finding, and is\nshown as not known.",
           "type": "string"
         }
       ]
@@ -985,18 +995,18 @@
         }
       ]
     },
-    "ModelAnswer": {
-      "description": "One answer about a model, with where it comes from and why it is so.",
+    "ModelAnswer_boolean": {
+      "description": "One answer about a model as things stand, with where it comes from and\nwhy it is so. Most answers are yes or no; one that is not, such as\nwhich levels of effort a model takes, carries its own type the same\nway, so every answer is read with its source in one shape.\n\nThe schema names each kind of answer's own type (`ModelAnswer_boolean`).",
       "properties": {
         "answer": {
+          "description": "The answer Swage acts on. Where `source` is `not_known` it is what\nSwage does until a check can tell, and not something it found.",
           "type": "boolean"
         },
         "source": {
-          "$ref": "#/$defs/CapabilitySource",
-          "description": "The model's own settings, its provider's model listing, or the\ndefault for its provider's protocol."
+          "$ref": "#/$defs/CapabilitySource"
         },
         "why": {
-          "description": "Why, in a sentence a plugin may show a person: the model's own\nsetting, the provider's listing, or what the default for its\nprovider's protocol rests on.",
+          "description": "Why, in a sentence that may be shown to a person: which source\ndecided, and for the protocol's answer what that rests on.",
           "type": "string"
         }
       },
@@ -1926,7 +1936,7 @@
         "tools_withheld": {
           "anyOf": [
             {
-              "$ref": "#/$defs/ModelAnswer"
+              "$ref": "#/$defs/ModelAnswer_boolean"
             },
             {
               "type": "null"
