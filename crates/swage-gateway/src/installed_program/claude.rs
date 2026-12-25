@@ -4,9 +4,10 @@
 //! own tools stand down, since each has a counterpart among them that
 //! already answers to the session's grants, sandbox and record. The
 //! program's settings files are left out for the same reason, and because
-//! the session gives its instructions itself, unless the person says it is to
-//! work on what they set it up with, which the files can hold. The program
-//! signs in, calls Anthropic and runs its agent as it always does.
+//! the session gives its instructions itself. Where the person says it is to
+//! work on what they set it up with, which their own file can hold, the
+//! program is given that much of the file ([`OwnSetup`]). The program signs
+//! in, calls its model and runs its agent as it always does.
 
 use std::ffi::OsString;
 
@@ -40,17 +41,166 @@ fn environment() -> Vec<(&'static str, OsString)> {
     .into()
 }
 
-/// Which of the program's settings files it reads: none, since they can also
-/// choose what it signs in with, or the person's own where they said it may
-/// work on what it is set up with. A project's are never read: whoever wrote
-/// the project is not the person.
-pub(super) fn settings_read(on_own_setup: bool) -> [&'static str; 2] {
-    ["--setting-sources", if on_own_setup { "user" } else { "" }]
+/// What the person set the program up to work on: the part of their own
+/// settings file that says where its model is, what signs it in there and
+/// what its models are called, in a file of its own for one run.
+///
+/// The program is not left to read the person's file itself, which can also
+/// give it an output style, a language, an agent to be, plugins with tools
+/// and instructions, and commands to run beside its work, and no switch
+/// turns all of those off and leaves it the session's tools. Since what is
+/// handed on is named here, a setting a later version brings stays out.
+///
+/// A project's settings are never read: whoever wrote the project is not the
+/// person.
+pub(super) struct OwnSetup {
+    file: OsString,
+    _folder: tempfile::TempDir,
 }
 
-/// Keeps out of a turn what the person's settings would have the program run
-/// beside it.
-const NO_HOOKS: &[&str] = &["--settings", r#"{"disableAllHooks":true}"#];
+/// The settings handed on, beside `env`.
+const SETUP_SETTINGS: &[&str] = &[
+    "apiKeyHelper",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "gcpAuthRefresh",
+    "availableModels",
+    "modelOverrides",
+    "modelPicker",
+];
+
+/// The switches of the program's own that are part of how it reaches its
+/// model and what that model takes, by how their names begin after
+/// `CLAUDE_CODE_`. Any other could bring a plugin into the turn or put its
+/// own choice before the session's.
+const SETUP_SWITCHES: &[&str] = &[
+    "ALWAYS_ENABLE_EFFORT",
+    "API_KEY_HELPER_",
+    "ATTRIBUTION_HEADER",
+    "AWS_",
+    "CERT_STORE",
+    "CLIENT_",
+    "DISABLE_",
+    "ENABLE_GATEWAY_",
+    "EXTRA_BODY",
+    "GATEWAY_",
+    "GOOGLE_",
+    "GZIP_",
+    "MAX_",
+    "OAUTH_",
+    "PROMPT_CACHE_",
+    "PROXY_",
+    "SKIP_ANTHROPIC_",
+    "SKIP_BEDROCK_",
+    "SKIP_FOUNDRY_",
+    "SKIP_MANTLE_",
+    "SKIP_VERTEX_",
+    "USE_",
+];
+
+/// Whether a variable the person's settings give the program is handed on.
+/// One that is no switch of the program's may be what a command that signs
+/// it in reads.
+fn of_the_setup(variable: &str) -> bool {
+    match variable.strip_prefix("CLAUDE_CODE_") {
+        Some(switch) => SETUP_SWITCHES.iter().any(|name| switch.starts_with(name)),
+        None => !variable.starts_with("CLAUDE_"),
+    }
+}
+
+/// The part of the person's `settings` the program works on. The program
+/// lets what a settings file gives a variable stand before what it was
+/// started with, so what a turn is always told is said here too.
+fn setup_in(settings: &Value) -> Value {
+    let given = settings["env"].as_object().into_iter().flatten();
+    let mut variables: Map<_, _> = given
+        .filter(|(name, _)| of_the_setup(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    variables.extend(
+        environment()
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_string_lossy().into())),
+    );
+    let mut setup = json!({ "env": variables });
+    for name in SETUP_SETTINGS {
+        if let Some(value) = settings.get(*name) {
+            setup[*name] = value.clone();
+        }
+    }
+    setup
+}
+
+impl OwnSetup {
+    /// What the program that `launcher` starts is set up to work on. The
+    /// file may hold a key, so nobody else on the machine may read it.
+    pub(super) async fn of(launcher: &dyn Launcher) -> Result<Self, Failure> {
+        let settings = match launcher.home() {
+            Some(home) => {
+                let path = home.join(".claude").join("settings.json");
+                let unreadable = |error: &dyn std::fmt::Display| {
+                    Failure::Failed(format!(
+                        "its settings file {} could not be read: {error}",
+                        path.display()
+                    ))
+                };
+                match tokio::fs::read(&path).await {
+                    Ok(settings) => {
+                        serde_json::from_slice(&settings).map_err(|error| unreadable(&error))?
+                    }
+                    // Signed in some other way, such as with a key it asked
+                    // for and kept itself.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
+                    Err(error) => return Err(unreadable(&error)),
+                }
+            }
+            None => Value::Null,
+        };
+        let folder = own_folder().map_err(|error| unwritten(&error))?;
+        let file = private_file(
+            folder.path(),
+            "setup.json",
+            &setup_in(&settings).to_string(),
+        )
+        .await
+        .map_err(|error| unwritten(&error))?;
+        Ok(Self {
+            file,
+            _folder: folder,
+        })
+    }
+
+    /// What the program is set up to work on, where it may work on that.
+    pub(super) async fn if_allowed(
+        launcher: &dyn Launcher,
+        on_own_setup: bool,
+    ) -> Result<Option<Self>, Failure> {
+        match on_own_setup {
+            true => Self::of(launcher).await.map(Some),
+            false => Ok(None),
+        }
+    }
+}
+
+/// Has the program read none of its settings files, and work on `setup`
+/// where it is given one. Asked what it works on, it answers for the same.
+pub(super) fn settings_read(setup: Option<&OwnSetup>) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["--setting-sources".into(), "".into()];
+    if let Some(setup) = setup {
+        args.extend(["--settings".into(), setup.file.clone()]);
+    }
+    args
+}
+
+fn own_folder() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new().prefix("swage-turn-").tempdir()
+}
+
+fn unwritten(error: &std::io::Error) -> Failure {
+    Failure::NotStarted(format!(
+        "what it needs to start could not be written: {error}"
+    ))
+}
 
 /// The arguments every run in lines of JSON shares, beside
 /// [`settings_read`].
@@ -62,13 +212,10 @@ const SPEAKS_JSON: &[&str] = &[
     "--strict-mcp-config",
 ];
 
-fn speaks_json(on_own_setup: bool) -> Vec<OsString> {
-    SPEAKS_JSON
-        .iter()
-        .chain(&settings_read(on_own_setup))
-        .chain(NO_HOOKS.iter().filter(|_| on_own_setup))
-        .map(Into::into)
-        .collect()
+fn speaks_json(setup: Option<&OwnSetup>) -> Vec<OsString> {
+    let mut args: Vec<OsString> = SPEAKS_JSON.iter().map(Into::into).collect();
+    args.extend(settings_read(setup));
+    args
 }
 
 fn mcp_config(link: &ToolLink) -> Value {
@@ -115,15 +262,9 @@ impl Worker for ClaudeCode {
 }
 
 async fn run(task: &Task<'_>, link: &ToolLink, on_own_setup: bool) -> Result<(), Failure> {
-    let unwritten = |error: std::io::Error| {
-        Failure::NotStarted(format!(
-            "what it needs to start could not be written: {error}"
-        ))
-    };
-    let files = tempfile::Builder::new()
-        .prefix("swage-turn-")
-        .tempdir()
-        .map_err(unwritten)?;
+    let unwritten = |error: std::io::Error| unwritten(&error);
+    let setup = OwnSetup::if_allowed(task.launcher, on_own_setup).await?;
+    let files = own_folder().map_err(unwritten)?;
     let config = mcp_config(link).to_string();
     let config = private_file(files.path(), "tools.json", &config)
         .await
@@ -132,7 +273,7 @@ async fn run(task: &Task<'_>, link: &ToolLink, on_own_setup: bool) -> Result<(),
         .await
         .map_err(unwritten)?;
 
-    let mut args = speaks_json(on_own_setup);
+    let mut args = speaks_json(setup.as_ref());
     let mut arg = |name: &str, value: OsString| args.extend([name.into(), value]);
     arg("--model", task.model.into());
     if let Some(effort) = task.effort {
@@ -321,7 +462,8 @@ pub(super) async fn models(
     command: &str,
     on_own_setup: bool,
 ) -> Result<Vec<DiscoveredModel>, Failure> {
-    let mut args = speaks_json(on_own_setup);
+    let setup = OwnSetup::if_allowed(launcher, on_own_setup).await?;
+    let mut args = speaks_json(setup.as_ref());
     args.extend(["--input-format", "stream-json", "--no-session-persistence"].map(Into::into));
     let mut running = start(
         launcher,

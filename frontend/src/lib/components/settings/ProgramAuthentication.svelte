@@ -52,7 +52,7 @@
   <div class="setting">
     <div class="setting-text">
       <label for={`provider-${providerId}-own-setup`}>{ownSetupLabel}</label>
-      <small id={`provider-${providerId}-own-setup-help`}>Turn this on if your {program.name} goes through a gateway or uses an API key. Turns then run on whatever it is set up with and are billed there. While it is off, turns run on your subscription or not at all.</small>
+      <small id={`provider-${providerId}-own-setup-help`}>Turn this on if your {program.name} goes through a gateway or uses an API key. Turns then run on whatever it is set up with and are billed there. Swage gives it the address, key and model names in your {program.name} settings, and nothing else they hold. While it is off, turns run on your subscription or not at all.</small>
     </div>
     <div class="setting-control">
       <input id={`provider-${providerId}-own-setup`} type="checkbox" aria-describedby={`provider-${providerId}-own-setup-help`} bind:checked={ownSetup} />

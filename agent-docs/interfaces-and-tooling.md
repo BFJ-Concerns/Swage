@@ -1314,9 +1314,13 @@ Antigravity and Claude Code are started once for each prompt:
   program. The server is named `session`. Calls run one at a time, and one
   still open when the program fails is stopped with the turn.
 - `claude.rs` runs `claude -p` with `stream-json` output, `--tools ""`,
-  `--strict-mcp-config` and `--setting-sources ""`, or `user` with hooks
-  disabled where the provider's `program_setup` is on. The instructions and the
-  MCP configuration are passed in files of mode 0600, removed after the run.
+  `--strict-mcp-config` and `--setting-sources ""`. With `program_setup` on,
+  the part of the person's `~/.claude/settings.json` that connects the program
+  to its model goes in by `--settings` (`OwnSetup`, which names the settings
+  and variables handed on; anything else in the file stays out of the turn),
+  for the turn, `auth status` and the list of models alike. That part, the
+  instructions and the MCP configuration are passed in files of mode 0600,
+  removed after the run.
 - `antigravity.rs` speaks the Agent Client Protocol to `agy acp --sandbox`
   under `--cli_dir_name swage`, whose settings
   (`~/.gemini/antigravity-cli/swage/settings.json`) have it ask leave for every
@@ -1324,7 +1328,8 @@ Antigravity and Claude Code are started once for each prompt:
   leave, so a session tool is run while leave is pending and its result handed
   over when the call comes (`ToolLink::run_ahead`).
 - Sign-in: `GET` of the provider's sign-in state runs `agy login --status` or
-  `claude auth status`, with the `--setting-sources` of a turn. Starting a sign-in or signing out through Swage is refused.
+  `claude auth status`, with the settings of a turn. Starting a sign-in or
+  signing out through Swage is refused.
 - Billing: every run asks the same first (`account::ensure_allowed`) and stops
   with `Failure::NotOnPlan` unless the answer is `authMethod: "claude.ai"` with
   `apiProvider: "firstParty"`, or `Signed in as … (Google OAuth)`. The

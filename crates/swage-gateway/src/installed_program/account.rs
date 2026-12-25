@@ -159,15 +159,19 @@ async fn sign_in(
     directory: Option<&Path>,
     on_own_setup: bool,
 ) -> Result<SignIn, Failure> {
+    let setup = match program {
+        Program::ClaudeCode => claude::OwnSetup::if_allowed(launcher, on_own_setup).await?,
+        Program::Antigravity | Program::Codex => None,
+    };
     let args: Vec<OsString> = match program {
         // Codex answers over the connection its turns run on.
         Program::Codex => return Err(unclear()),
         Program::Antigravity => ["login", "--status"].map(Into::into).into(),
-        Program::ClaudeCode => claude::settings_read(on_own_setup)
-            .iter()
-            .chain(&["auth", "status"])
-            .map(Into::into)
-            .collect(),
+        Program::ClaudeCode => {
+            let mut args = claude::settings_read(setup.as_ref());
+            args.extend(["auth", "status"].map(Into::into));
+            args
+        }
     };
     let running = start(
         launcher,
@@ -407,18 +411,18 @@ mod tests {
     async fn a_program_set_up_another_way_is_signed_in_once_the_person_says_it_may_be_used() {
         let folder = tempfile::tempdir().unwrap();
         let program = folder.path().join("claude");
-        // Answers as a gateway's token does, and says which settings it was
-        // told to read.
+        // Answers as a gateway's token does, and says whether it was given
+        // settings.
         std::fs::write(
             &program,
-            r#"[ "$1 $2" = "--setting-sources user" ] && source=user_settings || source=a_launcher
+            r#"[ "$3" = "--settings" ] && [ -s "$4" ] && source=settings || source=a_launcher
 echo "{\"loggedIn\":true,\"authMethod\":\"$source\",\"apiProvider\":\"firstParty\"}"
 "#,
         )
         .unwrap();
         for (on_own_setup, status, named) in [
             (false, ProviderSignInStatus::NotOnPlan, "a_launcher"),
-            (true, ProviderSignInStatus::SignedIn, "user_settings"),
+            (true, ProviderSignInStatus::SignedIn, "settings"),
         ] {
             let state = state_from(
                 &ThroughAShell,

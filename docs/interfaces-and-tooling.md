@@ -1425,7 +1425,7 @@ terminal on that computer, as the user Swage runs as, then add the provider in
 Settings → Providers. Its row says whether the program is signed in, and
 **Check now** asks again; once it is, the program's own list of models appears
 beside the row. Swage asks the program where the sign-in stands and which
-models it offers, and never reads, keeps or passes on the sign-in itself. To
+models it offers, and never reads, keeps or passes on the sign-in it keeps. To
 sign out, use the program. A program that is not on Swage's path can be named
 by its full path in the provider's command.
 
@@ -1450,9 +1450,10 @@ while the turn runs.
   are the session's own tool calls, with the same permissions, approval cards
   and sandbox as on any other model. Swage gives it the session's
   instructions, and it reads none of your own Claude Code settings, memory or
-  `CLAUDE.md` files. It reads your settings, though runs none of their hooks,
-  where you have turned on **Use what the program is set up with**, since they
-  can hold the address and the key.
+  `CLAUDE.md` files.
+  Where you turned on **Use what the program is set up with**, it is also
+  given [the part of your settings that connects
+  it](#claude-code-on-a-gateway-or-a-key).
 - Antigravity keeps tools of its own for commands and files beside the
   session's, and asks before using one. A command is checked as `shell`, a
   read as `file_read`, a new or rewritten file as `file_write` and a change to
@@ -1503,6 +1504,22 @@ exec claude "$@"
 
 The `"$@"` passes on what Swage asks of Claude Code, so the script does not
 work without it.
+
+Of your `~/.claude/settings.json` a turn is given only what connects Claude
+Code to its model. Swage reads that each time it starts Claude Code, hands it
+over in a file only you can read, and deletes the file when Claude Code ends:
+
+- `env`, without the variables of Claude Code's own that do anything other
+  than connect it or say what its model takes;
+- `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport` and
+  `gcpAuthRefresh`;
+- `availableModels`, `modelOverrides` and `modelPicker`.
+
+Your output style, language, plugins, agents, hooks, status line and
+everything else in the file stay out of Swage's turns, which have the
+session's instructions and tools and no others. Claude Code takes
+`customHeadersHelper` from your own file and from nowhere else, so a gateway
+that needs it cannot be used in Swage.
 
 ### Turns in an installed program
 

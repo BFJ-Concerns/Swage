@@ -1014,7 +1014,7 @@ async fn a_program_that_would_bill_another_way_is_not_given_the_turn() {
 }
 
 /// A program whose person lets it work on a gateway or a key it is set up with
-/// does so, reading the settings they keep that in and none of their hooks,
+/// does so, given what their settings say of that and nothing else they hold,
 /// and the turn's record says what it worked on.
 #[tokio::test]
 async fn a_program_let_work_on_its_own_setup_runs_the_turn_and_the_record_names_it() {
@@ -1027,16 +1027,62 @@ async fn a_program_let_work_on_its_own_setup_runs_the_turn_and_the_record_names_
     assert_eq!(refused.attempt().outcome, ProviderAttemptOutcome::NotSent);
 
     session.on_own_setup = true;
+    let settings = session.folder.path().join("home/.claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let held = json!({
+        "env": {
+            "ANTHROPIC_BASE_URL": "https://gateway.example",
+            "ANTHROPIC_AUTH_TOKEN": "a-token",
+            "CLAUDE_CODE_USE_BEDROCK": "1",
+            "KEY_VAULT": "https://vault.example",
+            // Each would put something of the person's own terminal before
+            // what the session says.
+            "CLAUDE_CODE_PLUGIN_DIRS": "/home/me/plugin",
+            "CLAUDE_CODE_EFFORT_LEVEL": "low",
+            "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "0",
+            "ENABLE_TOOL_SEARCH": "true",
+        },
+        "apiKeyHelper": "print-a-key",
+        "modelOverrides": { "opus": "the-gateway-s-opus" },
+        "outputStyle": "Pirate",
+        "language": "French",
+        "agent": "a-persona",
+        "enabledPlugins": { "a@market": true },
+        "statusLine": { "type": "command", "command": "status" },
+        "hooks": { "SessionStart": [] },
+        "permissions": { "defaultMode": "acceptEdits" },
+    });
+    std::fs::write(&settings, held.to_string()).unwrap();
     let ran = session
         .run(
             vec![user("Hello?")],
             "Hello?",
             [claude_replies("kept", "Hello.", |stage, _| {
-                assert_eq!(stage.argument("--setting-sources").unwrap(), "user");
+                assert_eq!(stage.argument("--setting-sources").unwrap(), "");
+                let mut given: Value =
+                    serde_json::from_str(&stage.argument_file("--settings")).unwrap();
+                let variables = given["env"].take();
                 assert_eq!(
-                    stage.argument("--settings").unwrap(),
-                    r#"{"disableAllHooks":true}"#
+                    given,
+                    json!({
+                        "env": null,
+                        "apiKeyHelper": "print-a-key",
+                        "modelOverrides": { "opus": "the-gateway-s-opus" },
+                    })
                 );
+                for (name, value) in [
+                    ("ANTHROPIC_BASE_URL", "https://gateway.example"),
+                    ("ANTHROPIC_AUTH_TOKEN", "a-token"),
+                    ("CLAUDE_CODE_USE_BEDROCK", "1"),
+                    ("KEY_VAULT", "https://vault.example"),
+                    ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
+                    ("ENABLE_TOOL_SEARCH", "false"),
+                ] {
+                    assert_eq!(variables[name], value, "{name}");
+                }
+                for name in ["CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_EFFORT_LEVEL"] {
+                    assert!(variables.get(name).is_none(), "{name}");
+                }
             })],
         )
         .await;
@@ -1047,6 +1093,11 @@ async fn a_program_let_work_on_its_own_setup_runs_the_turn_and_the_record_names_
         attempt.request.as_ref().unwrap()["works_on"],
         "a token it was given (oauth_token)"
     );
+
+    std::fs::write(&settings, "{").unwrap();
+    let unread = session.run(vec![user("Hello?")], "Hello?", []).await;
+    let error = unread.result.as_ref().unwrap_err().to_string();
+    assert!(error.contains("settings.json could not be read"), "{error}");
 }
 
 /// The program's own conversation holds what was said as it was said, so
