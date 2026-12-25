@@ -96,7 +96,36 @@
   // what was saved while the field shows an edit that has not been.
   const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || bundlesDraft !== null || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0);
 
+  // A number field gives its figure when the person leaves it or presses
+  // Enter. Until then the figure typed is an edit the page has not been
+  // given: it counts as unsaved, and is taken when the page or this
+  // browser tab is left with the field still in focus, since closing,
+  // reloading and Back leave no field.
+  let untakenNumber = $state<HTMLInputElement | null>(null);
+  function noteNumberTyped(event: Event): void {
+    const field = event.target;
+    if (field instanceof HTMLInputElement && field.type === "number") untakenNumber = field;
+  }
+  function noteNumberTaken(event: Event): void {
+    if (event.target === untakenNumber) untakenNumber = null;
+  }
+  function takeTypedNumber(): void {
+    const field = untakenNumber;
+    if (!field) return;
+    untakenNumber = null;
+    // What leaving the field would have raised.
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  // Another Settings page, or another place, takes the field off the
+  // screen: its figure is taken first, while the field is still there.
+  $effect.pre(() => {
+    void tab;
+    void active;
+    untrack(takeTypedNumber);
+  });
+
   function warnBeforeUnload(event: BeforeUnloadEvent): void {
+    takeTypedNumber();
     if (!editsPending && !isPersisting && !refusedEditsShown) return;
     event.preventDefault();
     event.returnValue = "";
@@ -518,7 +547,7 @@
 <svelte:window onbeforeunload={warnBeforeUnload} />
 
 {#snippet saveStatus()}
-  {@const unsaved = editsPending || refusedEditsShown}
+  {@const unsaved = editsPending || refusedEditsShown || untakenNumber !== null}
   <span class="save-state" class:saving={isPersisting} class:failed={saveFailed} class:unsaved={!isPersisting && !saveFailed && unsaved} role="status">
     {isPersisting ? "Saving…" : saveFailed ? "Not saved" : unsaved ? "Changes not saved yet" : "All changes saved"}
   </span>
@@ -548,7 +577,7 @@
         {#if failedSave}{@render errorNotice()}{/if}
       </div>
     {/if}
-    <div class="settings-scroll">
+    <div class="settings-scroll" oninput={noteNumberTyped} onchange={noteNumberTaken} onfocusout={noteNumberTaken}>
       {@render settingsForm()}
     </div>
   </div>
