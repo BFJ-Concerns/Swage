@@ -549,6 +549,28 @@ describe("ActivityPage", () => {
     expect(document.querySelector('a[href="/settings/devices"]:not(.notice a)')?.textContent).toContain("0 connected · 1 away");
   });
 
+  it("names a schedule whose script is failing, with the way to it", async () => {
+    const script = { command: "./check.sh", then: "wake_agent" } as const;
+    const failing = makeSchedule({
+      message: "Watch the inbox.",
+      script,
+      last_script_run: {
+        script, started_at: "2026-01-01T00:00:00Z", ended_at: "2026-01-01T00:00:01Z",
+        result: "failed", exit_code: 2, output: "", errors: "", problem: "It ended with exit status 2.",
+      },
+    });
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValueOnce(
+      makeOverview({ schedules: { schedules: [failing] } }),
+    );
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+
+    const notice = [...document.querySelectorAll(".notice.warning")].find((entry) =>
+      entry.textContent?.includes("The script for the schedule “Watch the inbox.” is failing."),
+    );
+    expect(notice?.querySelector("a")?.getAttribute("href")).toBe("/schedules");
+  });
+
   it("says why the activity could not be read and reads it again on request", async () => {
     vi.mocked(operatorApi.fetchOperatorOverview)
       .mockRejectedValueOnce(new Error("gateway unreachable"))

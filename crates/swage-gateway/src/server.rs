@@ -685,6 +685,10 @@ fn api_routes() -> Router<AppState> {
             post(handlers::schedules::trigger_schedule),
         )
         .route(
+            "/api/schedules/{id}/script/stop",
+            post(handlers::schedules::stop_schedule_script),
+        )
+        .route(
             "/api/schedules/{id}/runs",
             get(handlers::schedules::list_schedule_runs),
         )

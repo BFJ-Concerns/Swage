@@ -125,6 +125,11 @@ export async function triggerSchedule(
   return response.json() as Promise<TriggerScheduleResponse>;
 }
 
+/** Stop the script a schedule is running; the schedule stays as it is. */
+export async function stopScheduleScript(scheduleId: string): Promise<void> {
+  await request(`/api/schedules/${scheduleId}/script/stop`, "POST");
+}
+
 export async function pauseSchedule(scheduleId: string): Promise<void> {
   await request(`/api/schedules/${scheduleId}/pause`, "POST");
 }

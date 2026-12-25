@@ -3,8 +3,10 @@ import type { DeliveryRoutingRequest } from "./DeliveryRoutingRequest";
 import type { GateConfig } from "./GateConfig";
 import type { GateWarning } from "./GateWarning";
 import type { ScheduleCreator } from "./ScheduleCreator";
+import type { ScheduleScript } from "./ScheduleScript";
 import type { ScheduleSpec } from "./ScheduleSpec";
 import type { ScheduleStatus } from "./ScheduleStatus";
+import type { ScriptRun } from "./ScriptRun";
 import type { SessionPolicy } from "./SessionPolicy";
 
 /**
@@ -19,4 +21,10 @@ creator: ScheduleCreator, routing: DeliveryRoutingRequest, gate?: GateConfig | n
  * Declaration-time flags on the gate, derived from it as stored; empty
  * when there is no gate or nothing to flag.
  */
-gate_warnings?: Array<GateWarning>, next_run_at?: string | null, last_run_at?: string | null, created_at: string, updated_at: string, };
+gate_warnings?: Array<GateWarning>, script?: ScheduleScript | null,
+/**
+ * The latest run of this schedule's script: when it ran, whether it
+ * failed, and the opening of what it wrote. The run itself keeps the
+ * whole.
+ */
+last_script_run?: ScriptRun | null, next_run_at?: string | null, last_run_at?: string | null, created_at: string, updated_at: string, };
