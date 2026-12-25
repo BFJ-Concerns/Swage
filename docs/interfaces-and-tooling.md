@@ -1,5 +1,5 @@
 ---
-description: Provider setup and credentials, protocol selection, network access, Settings, turn inspection, conversations, surfaces, devices, gateway lifecycle, API reference, voice and tools
+description: Provider setup and credentials, protocol selection, network access, Settings, turn inspection, conversations, surfaces, devices, schedules, Telegram, gateway lifecycle, recovery exports, API reference, voice, tools and plugins
 ---
 
 # Interfaces and tooling
@@ -8,18 +8,22 @@ Use this reference to configure gateway access and providers, operate
 sessions, workspaces and devices, or look up the API and plugin interfaces.
 
 - **Setting up:** [network binding and pairing](#network-binding),
-  [providers and models](#provider-setup), [keys and other
+  [providers and models](#provider-setup), [Codex, Antigravity and Claude
+  subscription](#providers-that-run-an-installed-program), [keys and other
   credentials](#provider-credentials), [voice](#voice-capabilities).
 - **Working in the web UI:** [sessions](#recent-sessions),
   [branches](#conversation-branching), [commands and
   skills](#commands-and-skills), [images](#image-attachments), [reference
-  material](#reference-material), [surfaces](#surfaces), [the memory
+  material](#reference-material), [surfaces](#surfaces), [a workspace whose
+  folder has moved](#workspace-relinking), [the memory
   tab](#settings-memory-view).
+- **Working while you are away:** [schedules](#schedules),
+  [Telegram](#telegram), [delivery targets](#delivery-targets).
 - **Seeing what happened:** [the record](#the-record), [a turn's
   context](#turn-context-inspector), [how turns
   end](#turn-completion-states).
 - **Running a gateway:** [lifecycle](#gateway-lifecycle),
-  [devices](#devices), [delivery targets](#delivery-targets), [outbound
+  [devices](#devices), [recovery exports](#recovery-exports), [outbound
   connections](#outbound-connections).
 - **Building on Swage:** [running a prompt from the command
   line](#run-a-prompt-from-the-command-line), [the
@@ -229,21 +233,7 @@ Two kinds of connection keep their own TLS and are not covered:
   browser tools drive, and any other command an agent runs or plugin
   process Swage starts. Each uses the TLS it was built with.
 
-To see which key exchange and certificate the gateway's HTTPS connections
-use against servers of each kind, `just secured-connection-peers` starts
-four local servers with OpenSSL — one offering only post-quantum
-cryptography, one offering post-quantum and classical together, one
-offering classical with P-384, one classical with neither P-384 nor
-P-521 — and has a gateway on a fresh data root read a model listing from
-each, printing what each server recorded of the handshake. It runs the
-`swage` binary already built, so run `just build-dev` first. It drives model
-listings only, not a secure WebSocket link. It fails unless every server
-the machine's OpenSSL can provide served its whole listing and, for the
-first three, recorded one handshake with the exchange and certificate that
-server is there to show; a server the OpenSSL cannot provide is named and
-skipped.
-
-`just data-root-algorithms <data root>` names the algorithm of each hash
+From a source checkout, `just data-root-algorithms <data root>` names the algorithm of each hash
 and key Swage keeps in a data root that protects something, and fails on
 one other than SHA-384 or SHA-512 for a hash. A key or certificate of your
 own under the data root's `secrets` directory keeps the algorithm you chose:
@@ -474,7 +464,7 @@ Around them, these sections appear when there is something to show:
   and how it differed from what was asked.
 - **Provider attempts** — each attempt, with its error, endpoint and request.
 - **Turn graph** — the revision, the context programme and succession
-  fillers and fallbacks, and hooks that were available or skipped at setup.
+  implementations and fallbacks, and hooks that were available or skipped at setup.
 - **Compaction** — each compacted element, the strategy used, the token
   count before and after, how long the pass took where it was recorded, and
   each model call compaction made: its stage, model, token usage, how long
@@ -718,8 +708,9 @@ append; do not copy an OpenAI `/v1` suffix into those routes.
 
 Codex, Antigravity and Claude subscription run each turn in the installed
 program and take no address and no key. You sign in to Codex on its row in
-Settings → Providers, and to the other two in a terminal. [Provider
-credentials](#provider-credentials) says how, and what each program may do.
+Settings → Providers, and to the other two in a terminal. [Providers that run an
+installed program](#providers-that-run-an-installed-program) says how, and what
+each program may do.
 
 For any other kind, give the provider its key. Then choose a model.
 
@@ -1269,60 +1260,15 @@ control the record gives (a switched-off model with a switch field is sent
 only the switch, for instance), and a level the model names no field for
 goes in `reasoning_effort`.
 
-## Provider credentials
+## Providers that run an installed program
 
-A provider entry has two credential fields, checked in order:
+[Codex](#codex), and [Antigravity and Claude
+subscription](#antigravity-and-claude-subscription), take no address and no key.
+Each turn runs in a program installed on Swage's computer, on the account signed
+in to that program. This section says how to sign in, what each program may do
+and what it cannot serve.
 
-1. **`api_key_secret_ref`** — a `secret://` reference resolved through the
-   gateway's secret manager. Successful access is audited; active secret
-   values redact captured provider requests and provider-attempt errors.
-   This is the governed path.
-2. **`api_key_env`** — a direct environment-variable read (`std::env::var`)
-   when the provider runtime is built. This is the legacy path; the gateway
-   logs a warning when it is used. It bypasses secret-access auditing and
-   redaction based on active secret values. Pattern-based safety filtering
-   of tool results still applies.
-
-When both are set, `api_key_secret_ref` wins. A provider whose key cannot
-be read — a secret revoked or missing, a file or variable absent — refuses
-every request with that reason and sends nothing.
-
-A running provider holds the key it was built with. Rotating, revoking or
-restoring a secret through Swage builds the providers that send it again
-before the change is confirmed, and a turn already under way uses the new
-key from its next model call; a call already sent finishes with the key it
-was sent with. A change Swage does not see, such as a secret's file edited
-in place, reaches the running providers at the hourly listing read (see
-[When the listing is read again](#when-the-listing-is-read-again)), the
-next settings save, or a restart, whichever comes first.
-
-A credential travels in plaintext when the provider's `base_url` is
-`http://` and names an address other than this machine's loopback: anyone
-on the path can read it. A local model server on `localhost` or `127.0.0.1`
-is never plaintext in this sense, and needs no setting. For a remote
-`http://` endpoint, **Plaintext credentials** in the provider's form under
-**Settings → Providers** sets `plaintext_credentials`. The policy applies
-when the provider is built and when model discovery sends a credential.
-
-- `warn` (the default) — requests are sent, after one warning for the
-  provider in the audit record (event kind `provider_credential_exposure`).
-  A rebuild of the same provider finds the warning and adds none. If the
-  audit record cannot be written, the gateway logs the warning and still
-  sends the request.
-- `refuse` — nothing is sent: every request fails with the reason, and the
-  refusal is recorded once.
-- `allow` — requests are sent and nothing is recorded.
-
-A provider with no credential is never judged. A credential is a key the
-provider is configured with, or one its `base_url` carries: a user name or
-password, a query value of eight bytes or more, or a path segment holding a
-run of twenty or more letters and digits, at least one of each, with no
-separator, as a generated key is written. (Which parts of an address are
-masked where it is recorded or shown to a wrapper is a separate, broader
-rule.) A
-route named for a deployment or a model, such as `deployments/gpt-4o-mini`,
-carries none. The voice provider follows
-the setting of the provider that serves voice.
+### Codex
 
 A Codex provider (`protocol = "codex"`) runs the Codex program installed on
 the computer Swage runs on, on a ChatGPT sign-in, so it takes no address and
@@ -1408,8 +1354,10 @@ use `openai-responses` for a GPT/Codex-family model served over Responses, or
 upstream model ID to that provider and choose **Make default** on its row. A
 Codex sign-in supplies no credential for these routes.
 
-Two more kinds of provider run each turn in a program installed on the
-computer Swage runs on, on the subscription of whoever is signed in to it:
+### Antigravity and Claude subscription
+
+These two run each turn in a program installed on the computer Swage runs on,
+on the subscription of whoever is signed in to it:
 
 | Kind | Protocol | Program | Sign in with |
 |---|---|---|---|
@@ -1473,6 +1421,61 @@ attached to a message is refused.
 Like a Codex model, a model on either provider serves conversations only. To
 use a Google or Claude model with an API key, add it to a `google` or
 `anthropic` provider, where Swage runs the turn itself.
+
+## Provider credentials
+
+A provider entry has two credential fields, checked in order:
+
+1. **`api_key_secret_ref`** — a `secret://` reference resolved through the
+   gateway's secret manager. Successful access is audited; active secret
+   values redact captured provider requests and provider-attempt errors.
+   This is the governed path.
+2. **`api_key_env`** — a direct environment-variable read (`std::env::var`)
+   when the provider runtime is built. This is the legacy path; the gateway
+   logs a warning when it is used. It bypasses secret-access auditing and
+   redaction based on active secret values. Pattern-based safety filtering
+   of tool results still applies.
+
+When both are set, `api_key_secret_ref` wins. A provider whose key cannot
+be read — a secret revoked or missing, a file or variable absent — refuses
+every request with that reason and sends nothing.
+
+A running provider holds the key it was built with. Rotating, revoking or
+restoring a secret through Swage builds the providers that send it again
+before the change is confirmed, and a turn already under way uses the new
+key from its next model call; a call already sent finishes with the key it
+was sent with. A change Swage does not see, such as a secret's file edited
+in place, reaches the running providers at the hourly listing read (see
+[When the listing is read again](#when-the-listing-is-read-again)), the
+next settings save, or a restart, whichever comes first.
+
+A credential travels in plaintext when the provider's `base_url` is
+`http://` and names an address other than this machine's loopback: anyone
+on the path can read it. A local model server on `localhost` or `127.0.0.1`
+is never plaintext in this sense, and needs no setting. For a remote
+`http://` endpoint, **Plaintext credentials** in the provider's form under
+**Settings → Providers** sets `plaintext_credentials`. The policy applies
+when the provider is built and when model discovery sends a credential.
+
+- `warn` (the default) — requests are sent, after one warning for the
+  provider in the audit record (event kind `provider_credential_exposure`).
+  A rebuild of the same provider finds the warning and adds none. If the
+  audit record cannot be written, the gateway logs the warning and still
+  sends the request.
+- `refuse` — nothing is sent: every request fails with the reason, and the
+  refusal is recorded once.
+- `allow` — requests are sent and nothing is recorded.
+
+A provider with no credential is never judged. A credential is a key the
+provider is configured with, or one its `base_url` carries: a user name or
+password, a query value of eight bytes or more, or a path segment holding a
+run of twenty or more letters and digits, at least one of each, with no
+separator, as a generated key is written. (Which parts of an address are
+masked where it is recorded or shown to a wrapper is a separate, broader
+rule.) A
+route named for a deployment or a model, such as `deployments/gpt-4o-mini`,
+carries none. The voice provider follows
+the setting of the provider that serves voice.
 
 ### Secret manager and backends
 
@@ -2101,9 +2104,10 @@ started, and ends every running turn.
 Before it stops anything, Swage checks that it could start again: its program,
 the store, the saved address and port, the configuration and the saved list.
 Where one of them would stop it, the page says why and Swage goes on running.
-Swage starts with the options and environment it had before, at the same address
-and port unless you have saved others for it since. It runs the program now at
-its path, so one you have replaced since takes over.
+Swage starts with the options and environment it had before. An address or port
+given with `--host` or `--port` when it was started stays the same. One that was
+not given is taken from the saved setting, so a value saved since applies. It
+runs the program now at its path, so one you have replaced since takes over.
 
 A script can ask for the same restart with `POST /api/settings/restart`.
 
@@ -2647,10 +2651,38 @@ the image bytes themselves are not text and are not scanned.
 ### Plugins
 
 A plugin is a package directory with a `plugin.toml` manifest and either a
-script or a process command. Install it by its path on the gateway host
-under **Settings → Plugins**, through `POST /api/plugins`, or by asking an
-agent in a conversation to install it (see
-[Installing from a conversation](#installing-from-a-conversation)). The manifest declares the
+script or a process command. This whole package gives agents one tool, which
+returns the text it is handed. Its `plugin.toml`:
+
+```toml
+name = "echo"
+version = "1.0.0"
+description = "Echoes its input."
+script = "plugin.js"
+
+[[provides.tools]]
+name = "echo"
+description = "Echo the text back."
+parameters = { type = "object", properties = { text = { type = "string" } }, required = ["text"] }
+```
+
+Its `plugin.js` registers the handler:
+
+```js
+swage.provide.tool("echo", async (params, context) => {
+  swage.log(`echoing for session ${context.sessionId}`);
+  return { echoed: params.text };
+});
+```
+
+A handler's return value is the tool's result. To hand the model an image,
+return it under `images`, as a file the call saved or as base64 `data` with
+its `media_type` (see [Images in tool results](#images-in-tool-results)).
+
+Install a package by its path on the gateway host under **Settings →
+Plugins**, through `POST /api/plugins`, or by asking an agent in a conversation
+to install it (see [Installing from a
+conversation](#installing-from-a-conversation)). The manifest declares the
 tools the plugin provides, the host grants it needs (`tools`, to call the
 session's tools; `model`, to ask for a model completion with
 `swage.complete`; `context`, to compose a turn's context; `run_turn`, for the
@@ -2896,52 +2928,32 @@ name = "context_program"
 name = "succession"
 ```
 
-At each step where the plugin is enabled, the gateway draws between the
-revision's named filler and the candidates through the experimentation
-seam at location `slot.<slot>`, so a topic's `config.toml` can pin an
-installed variant over the shipped part —
+At each step where the plugin is enabled, the gateway draws between the plugin
+the turn graph names for the slot and the candidates. The [experimentation
+settings](agents-and-permissions.md#experimentation-controls) for the location
+`slot.<slot>` govern the draw, so a topic's `config.toml` can pin an installed
+variant over the shipped part:
 
 ```toml
 [experimentation.locations."slot.succession"]
 forced_variant = "my-summariser"
 ```
 
-Experimentation off keeps the named filler. It also serves if the
-selection record cannot be read or written. A session's recorded choice
-serves while it is still the named filler or a candidate for the scope; a choice that is
-neither — the variant disabled since, the revision's filler changed — gives
-way to the named filler, and the turn's record says why.
-
-```toml
-name = "echo"
-version = "1.0.0"
-description = "Echoes its input."
-script = "plugin.js"
-grants = ["tools"]
-
-[[provides.tools]]
-name = "echo"
-description = "Echo the text back."
-parameters = { type = "object", properties = { text = { type = "string" } }, required = ["text"] }
-```
-
-```js
-swage.provide.tool("echo", async (params, context) => {
-  swage.log(`echoing for session ${context.sessionId}`);
-  return { echoed: params.text };
-});
-```
-
-A handler's return value is the tool's result. To hand the model an image,
-return it under `images`, as a file the call saved or as base64 `data` with
-its `media_type` (see [Images in tool results](#images-in-tool-results)).
+With experimentation off, the named plugin serves. It also serves if the
+selection record cannot be read or written. A session's recorded choice serves
+while it is still the named plugin or a candidate for the scope. Where it is
+neither, because the variant was disabled or the graph names another plugin, the
+named plugin serves and the turn's record says why.
 
 #### Process messages
 
 A plugin's process connects to the Unix socket named in `SWAGE_PLUGIN_SOCKET`.
 Both sides then send one JSON object to a line, of at most 16 MiB, and each
 object's `kind` says what it is. The process has 30 seconds from its start to
-connect and send `ready`.
+connect, then another 30 seconds to send `ready`. It must keep reading: where a
+line cannot be handed to it within 10 seconds, an `invoke` fails its call and
+the next call starts a new process, and a `reply` fails only the invocation that
+asked.
 
 | From the process | Fields | Meaning |
 |---|---|---|
@@ -3106,9 +3118,10 @@ model listing read for Settings, and speech and transcription. A retried
 request is handed to it again for each attempt.
 
 The manifest declares the wrapper by name, and the script supplies its
-handlers with `swage.provide.providerWrapper(name, { request, reply })`;
-A request-only wrapper receives no reply or terminal notice. Its request
-handler should keep call-specific state inside the invocation.
+handlers with `swage.provide.providerWrapper(name, { request, reply })`.
+`reply` is optional. A wrapper without it receives no reply and is not told how
+the call ended, so its `request` handler should keep nothing about a call once
+it has answered.
 
 ```toml
 name = "sealed-calls"
@@ -3536,45 +3549,50 @@ settings arrive in its context, as for every handler.
 |---|---|---|
 | `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` if the handler failed, was interrupted, or finished and the fresh reply it requested was refused |
 
-A `swage.callTool` from the handler runs on the reply's session with the
-session's registry, grants, deny list, sandbox and file-location checks,
-the same gates a turn's calls meet, the session agent's stored
-definition included. No turn runs for the action, and the action owns
-what it does: a `tool_result_read` reads a stored result only of the
-reply's own thread, and a `python_execute` program's calls run as calls of
-the action under the program's call. Pressing the control answers no
-question. A call that needs the person's approval, such as `file_write`
-where `require_approval` lists it, or that reaches a location outside what the
-session may reach, is asked in the reply's conversation as the action's
-own question — the tool first, then the location, as for a turn's call.
-A Python program's call is asked about the same way, on its own: the
-answer to its `python_execute` call does not cover it. An
-`approval_required` event names the action
-(`reply_action`, with its `invocation_id` and `message_id`) where a turn's
-names `turn_id`, and the person answers it through the same decision
-routes, with the same remembered scopes. The call runs once allowed; a
-decline fails it, and so does a timer that runs out under the `reject`
-policy. Under the `interrupt` policy a timer that runs out ends the whole
-action: the handler is stopped where it is, even one that caught the
-failed call, a Python program it is running is ended with it, nothing
-more reaches the model, and the action is recorded `interrupted`. Stopping
-the gateway ends a running action the same way, a question it is waiting
-on included, and the gateway exits once its account is written. The
-action runs to its end even if the request that started it goes, such as
-the page being reloaded while its question waits, and its outcome is
-still recorded. A question the action asks waits beside any turn of the
-conversation: it does not hold the turn, and the questions still waiting
-are offered again whenever the conversation reconnects. An answer already remembered for
-the conversation, its topic or everywhere is taken without asking; a
-remembered location is weighed as for a turn, so an answer for a
-directory never opens a protected place inside it, such as Swage's own
-data directory, which is asked about itself. A Python program's time
-limit counts the program's own running, not a call it waits on, so a
-question from the program waits under its own timer. Should whatever
-runs a call end before it does, the call is recorded as an error and a
-question it was waiting on expires. The
-handler's returned
-`message` is shown beside the reply; a failure is shown there instead.
+A handler's `swage.callTool` runs as a call of the reply's session. It meets the
+session's registry, grants, deny list, sandbox and file-location checks, the
+session agent's stored definition included, as a turn's call does. No turn runs
+for the action, and pressing the control answers no question. A
+`tool_result_read` reads a stored result only of the reply's own thread.
+
+**When a call needs your answer.** A call that needs approval, such as
+`file_write` where `require_approval` lists it, or that reaches a location outside
+what the session may reach, is asked about in the reply's conversation as the
+action's own question: the tool first, then the location. You answer it as you
+answer a turn's question, with the same remembered scopes. It waits beside any
+turn of the conversation without holding it, and is offered again whenever the
+conversation reconnects. An `approval_required` event names the action
+(`reply_action`, with its `invocation_id` and `message_id`) where a turn's names
+`turn_id`.
+
+**Remembered answers.** An answer already remembered for the conversation, its
+topic or everywhere is taken without asking. As in a turn, an answer for a
+directory never opens a protected place inside it, such as Swage's own data
+directory, which is asked about itself.
+
+**When the answer is no, or never comes.** The call runs once allowed. A decline
+fails it, and so does a timer that runs out under the `reject` policy. Under the
+`interrupt` policy a timer that runs out ends the whole action: the handler is
+stopped where it is, even one that caught the failed call, any Python program it
+is running ends with it, nothing more reaches the model, and the action is
+recorded `interrupted`.
+
+**Python programs.** The calls a `python_execute` program makes are calls of the
+action, under the program's own call. Each is asked about on its own: the answer
+to the `python_execute` call does not cover it. The program's time limit counts
+its own running, not a call it waits on, so its question waits under its own
+timer.
+
+**If you leave, or the gateway stops.** The action runs to its end and its
+outcome is recorded even if the request that started it goes, such as when the
+page is reloaded while its question waits. Stopping the gateway ends a running
+action as the `interrupt` policy does, a question it waits on included, and the
+gateway exits once the action's account is written. Should whatever runs a call
+end before the call does, the call is recorded as an error and its question
+expires.
+
+The handler's returned `message` is shown beside the reply. A failure is shown
+there instead.
 
 A handler can also ask for a fresh reply, so a plugin can offer its own way
 of redoing a reply. Return `fresh_reply` beside the message, with any JSON
@@ -3638,8 +3656,9 @@ slot in the turn pipeline. The gateway looks up `context_program`,
 points in the pipeline, in that order. A graph must declare its steps in
 the same order, each slot's before steps, then its body, then its after
 steps; one declared out of order is refused ("live steps must follow the
-kernel's order"). A slot's filler is `builtin` (the kernel's own implementation), `plugin` (an installed plugin
-that provides the slot with `swage.provide.slot(name, handler)`), or
+kernel's order"). A slot is filled by `builtin` (the gateway's own
+implementation), `plugin` (an installed plugin that provides the slot with
+`swage.provide.slot(name, handler)`), or
 `workflow` (a saved workflow in the general scope, run with the step's
 input as its arguments and its return value as the step's output). It also
 names the hooks attached — a plugin's `swage.provide.hook(point, handler)`
@@ -3654,7 +3673,7 @@ Revision 0 uses the shipped `context-program`, `succession-summariser`
 and `memory-curator` plugins. The other slots use the gateway's built-in implementations.
 The live path must use unique step IDs and include each required slot once.
 
-| Slot | Required | Permitted fillers |
+| Slot | Required | May be filled by |
 |---|---|---|
 | `context_program` | Yes | Built-in or plugin |
 | `succession` | No | Built-in, plugin or saved workflow |
@@ -3713,6 +3732,8 @@ stop its `turn_end` hooks. The hooks at `turn_end` are not told in three cases:
 - A delegated child whose history could not be written before its context
   was assembled is recorded failed and tells no hook.
 
+The hooks and branches in a revision follow these rules:
+
 - Hooks must use an installed, serving plugin that provides the hook at
   that point. Attach each plugin at most once per point and use its
   declared mode or a narrower one (`observe`, then `rewrite`, then `veto`).
@@ -3724,14 +3745,15 @@ stop its `turn_end` hooks. The hooks at `turn_end` are not told in three cases:
   serving in the topic whose `variant_of` lists `hooks.<point>.<function>`
   and whose declared mode the attachment's mode accepts; a package disabled
   in the topic, or one declaring a narrower mode than the attachment's, is
-  not drawn. Each session chooses one candidate through the experimentation
-  seam at that location. The attachment's `plugin` serves when
+  not drawn. Each session chooses one candidate under the [experimentation
+  settings](agents-and-permissions.md#experimentation-controls) for that
+  location. The attachment's `plugin` serves when
   experimentation is off, and its mode caps whichever package serves. A position whose
   session choice is no longer eligible in the topic is skipped, and the
   other hooks still run.
 - Branches must have unique IDs. Each branch points to the live succession
-  step and contains exactly one succession step that follows the same
-  filler rules. Its step ID must be unique across the graph. A succession
+  step and contains exactly one succession step, filled under the same
+  rules. Its step ID must be unique across the graph. A succession
   body with before or after steps cannot have a shadow.
 
 **Settings → Turn graph** shows the active revision and revision history,
@@ -3833,10 +3855,10 @@ workflow:
   the calls that run, each under the session's grants and approvals as if
   the model had raised it. A step may drop, rewrite or add a call. Every
   call needs a tool name and an ID unique in the reply, and
-  `finish_reason` may not change. While steps are served, a round's text is
-  held back until they return. A step that fails, or returns a reply
-  that breaks these rules, leaves the reply as it received it. A round's
-  text is held back only when a step is served after the model call.
+  `finish_reason` may not change. While a step is served after the model
+  call, a round's text is held back until the step returns. A step that
+  fails, or returns a reply that breaks these rules, leaves the reply as it
+  received it.
 - **Before and after `curator`.** A before step receives a pass's brief
   as `CuratorInput` (`{ brief }`) and returns the brief the curator reads.
   If it fails, the pass fails and the conversation stays unread for the
@@ -3849,7 +3871,7 @@ workflow:
 The curator slot's body receives the pass's brief as `CuratorInput`
 (`{ brief }`) and returns the pass as `CuratorOutput` (`{
 curator_session_id, turn_id, reply, entries_written }`). A plugin filling
-it, drawn through `slot.curator` like any slot's filler, runs the pass with
+it, drawn through `slot.curator` as for any slot, runs the pass with
 `swage.runTurn({ message, instructions? })` under the `run_turn` grant: the
 host runs the pass's one turn in the curator session, as the curator
 definition, with `message` as what the curator is sent. The definition fixes
@@ -3875,8 +3897,8 @@ but not serving, or that ends without running the turn, gives way to the
 built-in curator, which runs the turn over the brief itself; once the turn has
 started, a plugin that then fails fails the pass, and nothing runs the
 turn again. Each `memory_curated` audit event records under `curator`
-the revision's filler, what served (`builtin` or `plugin <name>`), and why
-the filler did not serve as chosen, when it did not. Where the graph has a
+what the revision names, what served (`builtin` or `plugin <name>`), and why
+the named one did not serve, when it did not. Where the graph has a
 `curator` step, the body's visit is also recorded as a `turn_graph_step`
 audit event, as every step's is, whether the pass finished or failed: what served it, the brief it was handed, and
 the pass it made or why it failed, a plugin that threw or answered with a
@@ -3962,11 +3984,11 @@ fields, with the catalogue key in `model`. Its completions become the
 compaction record's summary calls, each with its request and reply. A
 completion that is cut, refused or filtered fails the pass with the
 reason and the provider's words. The turn falls back as it does when the
-kernel's summary is cut. The context-program
+gateway's own summary is cut. The context-program
 slot receives the turn's elements with their messages in the
 conversation's own shape and answers with messages handed back as given
 or composed afresh as `{ role, content }` text; a message in neither
-shape fails the slot and the kernel's assembly serves. Under the `context`
+shape fails the slot and the gateway's own assembly serves. Under the `context`
 grant, `swage.context({ operation })` counts messages (`count_messages`),
 compacts history to a budget (`compact_history`) or runs the configured
 named assembly (`named_assembly`); the operations take messages in the
@@ -4061,9 +4083,10 @@ name. Its `position` is `before` or `after`. A hook needs a
 `[[provides.hooks]]` entry at its point whose declared mode allows the mode
 asked for. A manifest that breaks either rule is refused at install. A
 manifest cannot choose a slot's body. The active revision names each
-body's filler. To let a plugin serve a body in some scopes only, have it
-declare `variant_of = ["slot.<slot>"]` and pin it through the
-experimentation seam (see [Plugins](#plugins)).
+body's implementation. To let a plugin serve a body in some scopes only, have
+it declare `variant_of = ["slot.<slot>"]` and pin it in the
+[experimentation settings](agents-and-permissions.md#experimentation-controls)
+(see [Plugins](#plugins)).
 
 The active revision stays as you wrote it. Each turn serves that revision
 with the placements of every plugin enabled in the turn's topic composed
@@ -4081,7 +4104,7 @@ other:
   steps on the same side of its slot, and after any steps placed before it.
   A placed hook runs after the hooks already attached at its point.
 - **The revision decides.** A revision that places a step with the
-  declared ID and that plugin as filler takes the step over: the
+  declared ID and that plugin filling it takes the step over: the
   revision's position and order serve, and the declaration adds nothing.
   The same holds for a revision that attaches the plugin at the declared
   point. This is also how you change the order of placed steps. A step ID

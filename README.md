@@ -178,9 +178,10 @@ and workspaces; neither is required for a first conversation.
   published port, pairing and the sandbox.
 - [Workflow engine](docs/workflow-engine.md) — how scripts run, replay after a
   restart, spend their budgets, park, and account for how they ended.
-- [Interfaces and tooling](docs/interfaces-and-tooling.md) — the turn
-  inspector, branching, surfaces, devices, credentials, the API error
-  contract, and the published API reference.
+- [Interfaces and tooling](docs/interfaces-and-tooling.md) — provider setup and
+  credentials, the turn inspector, branching, surfaces, devices, schedules,
+  Telegram, recovery exports, writing plugins, and the API reference with its
+  errors.
 
 ## Running a gateway
 
@@ -223,9 +224,11 @@ completion script.
 Use **Settings → Providers** to store a governed credential, or configure
 `api_key_secret_ref` with an existing secret reference. See
 [Provider credentials](docs/interfaces-and-tooling.md#provider-credentials)
-for secret backends, the labelled legacy `api_key_env` route and the providers
-that take no key: Codex, Antigravity and Claude Code run on the sign-in of the
-program installed on Swage's computer. [Codex auth
+for secret backends and the labelled legacy `api_key_env` route. Codex,
+Antigravity and Claude subscription take no key: they run on the sign-in of a
+[program installed on Swage's
+computer](docs/interfaces-and-tooling.md#providers-that-run-an-installed-program).
+[Codex auth
 store](docs/interfaces-and-tooling.md#codex-auth-store) says where Codex's
 sign-in is kept.
 

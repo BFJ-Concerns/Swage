@@ -1,5 +1,5 @@
 ---
-description: How Swage defines agents (including conversational authoring and the API), reads operator guidance from AGENTS.md, resolves tool permissions, enforces approval, isolates tool execution, handles delegated grant inheritance, resolves effort per model, configures context assembly and compaction, controls experimentation and variant selection, handles wall-triggered succession, and configures voice transcription and synthesis
+description: How Swage defines agents (including conversational authoring and the API), reads operator guidance from AGENTS.md, resolves tool permissions, enforces approval, isolates tool execution, handles delegated grant inheritance, resolves effort per model, configures context assembly and compaction, controls experimentation and variant selection, carries on a session whose calls keep failing, and configures voice transcription and synthesis
 ---
 
 # Agents and permissions
@@ -242,9 +242,10 @@ wildcard never grants them: see [Tools a wildcard leaves
 out](#tools-a-wildcard-leaves-out). In a session that reviews actions, each
 change is asked about first, even in a sandboxed turn.
 
-- `conversation_turn` sends a message to another conversation, and with
-  `conversation`'s branching does what Edit and resend, Ask again and
-  Retry do there. It also runs a control a plugin offers on a reply.
+- `conversation_turn` sends a message to another conversation. With
+  `conversation`'s branching it does there what **Edit message**, **Ask
+  again** and **Try again** do in the web UI. It also runs a control a plugin
+  offers on a reply.
 - `pending_question` lists the questions conversations are waiting on you
   to answer, as Activity shows them, and answers one, with any scope the
   question offers. An answer it remembers never applies to the agent's own
@@ -455,8 +456,6 @@ listing** with the listed level where the listing declares one, **No
 effort** otherwise. A level the model is no longer served stays shown as
 unavailable while it is set. The same setting can be written in
 `config.toml`:
-
-A model entry with a default effort looks like this:
 
 ```toml
 [models.entries.sonnet]
@@ -669,11 +668,22 @@ sites or a remembered answer cover it.
 
 ### Skipping questions
 
-Setting `dangerously_skip_permissions = true` in the session or gateway
-startup configuration answers every question — approvals, locations, sites
-and hooks — without asking. The grants still apply: the dispatcher keeps the
-agent's allow list, bundles and explicit denies, and a read-only session
-still refuses changes.
+One line in a `config.toml` has Swage allow everything it would otherwise ask
+you about: approvals, locations, sites and hooks. Write it at the top of the
+file, above the first `[table]`:
+
+```toml
+dangerously_skip_permissions = true
+```
+
+In the install's `config.toml` it covers every session, once the gateway has
+restarted. In a topic's or an agent's `config.toml` it covers the sessions
+there, from their next turn. A topic cannot turn it off while the install has
+it on. Settings has no control for it, but **Settings → Security** says
+**Questions: skipped** where it is on.
+
+The grants still apply: the agent's allow list, bundles and explicit denies
+hold, and a read-only session still refuses changes.
 
 ### Default grants
 
@@ -971,10 +981,12 @@ confines it, for the install or a topic, in `config.toml` or under
 
 Under `proxy`, every destination is recorded in the audit trail as an
 `egress_connection` event. A host matching `sandbox.egress_hosts` (an exact
-host, or `*.suffix` for a host and every name beneath it) is reached; any
-other host is put to the request judge (`[judge] model`), and without its
-yes the connection is refused. With no judge configured, only the listed
-hosts are reachable.
+host, or `*.suffix` for a host and every name beneath it) is reached. Any
+other host is put to the request judge, a model you name to decide such
+requests, and without its yes the connection is refused. The judge is off
+until you name one (see [Requests beyond the
+grants](#requests-beyond-the-grants)), and with none only the listed hosts
+are reachable.
 
 ### What a command cannot do as you
 
@@ -1632,25 +1644,26 @@ its own way, and each says below what it does where it cannot:
 
 ### Wall-triggered succession
 
-A session that keeps hitting walls continues on a successor built from a
-blind diagnosis, regardless of how large the context is. Swage checks two
-triggers across the six most recent completed, incomplete, failed or
-interrupted turns.
+When a session's calls or turns keep failing, Swage has models work out what
+went wrong and carries the session on from their account in place of the older
+messages, however small the context still is. Such a repeated failure is
+called a wall. Swage finds one in the six most recent completed, incomplete,
+failed or interrupted turns when there are:
 
-- Three failures of the identical tool call (same tool, same arguments)
+- three failures of the identical tool call (same tool, same arguments)
   anywhere in that window, or
 - at least five failed tool calls and failed turns combined.
 
-The first trigger takes precedence when both are present.
+Where both hold, the repeated call is the one reported.
 
-When walls trigger succession, the older history is read once. Separate
+The older history is then read once. Separate
 readers each report on part of it: what that part established and where the
 work went wrong. The readers share the history by size, so a few large tool
 results do not leave one reader with nearly all of it. Two writers then work
 from the readers' reports, side by side and without the messages: one writes
 the notes on what the conversation established, under the session's summary
-instructions, and the other a synthesis of what went wrong. The successor
-carries the notes, so work unrelated to the walls is kept, followed by the
+instructions, and the other a synthesis of what went wrong. The session goes
+on with the notes, so work unrelated to the walls is kept, followed by the
 synthesis.
 
 - A turn whose walls match the set the previous diagnosis answered carries
