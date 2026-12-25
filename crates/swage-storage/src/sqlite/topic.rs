@@ -826,6 +826,7 @@ mod tests {
                 creator: crate::ScheduleCreator::User,
                 delivery_routing: serde_json::json!({}),
                 gate: None,
+                script: None,
                 next_run_at: None,
                 last_run_at: None,
             })

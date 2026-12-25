@@ -698,7 +698,9 @@ an attended session pauses each call until you approve or reject it. A Python
 program's own calls through the `swage` module meet the same review: a call
 that needs one asks its own question, apart from the answer given for the
 `python_execute` call. A turn nobody attends, or one that skips questions,
-reviews neither. This default is defined in `ToolPermissionConfig::default()`;
+reviews neither. A [schedule's
+script](interfaces-and-tooling.md#scripts-in-schedules) that would meet a review
+does not run at all. This default is defined in `ToolPermissionConfig::default()`;
 a `require_approval` list in a global, topic or agent config file replaces it
 rather than adding to it. An agent definition's permission overlay narrows
 grants only; an explicit `require_approval` field is refused before saving.

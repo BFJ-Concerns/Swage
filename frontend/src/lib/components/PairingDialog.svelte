@@ -5,6 +5,7 @@
   gateway reads from then on, and the page reloads into a paired session.
 -->
 <script lang="ts">
+  import { forgetWhatIsKept } from "../kept-in-browser";
   import { pairClient } from "../protocol/client";
   import { markPaired, pairingRequired } from "../stores/access";
 
@@ -20,6 +21,8 @@
     error = null;
     try {
       await pairClient({ pairing_code: trimmed });
+      // Whoever pairs a browser begins with nothing an earlier person wrote in it.
+      await forgetWhatIsKept();
       markPaired();
       window.location.reload();
     } catch (err) {

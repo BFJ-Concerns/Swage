@@ -2105,6 +2105,7 @@ impl ScheduleStore for MockStorage {
             creator: schedule.creator,
             delivery_routing: schedule.delivery_routing,
             gate: schedule.gate,
+            script: schedule.script,
             next_run_at: schedule.next_run_at,
             last_run_at: schedule.last_run_at,
             created_at: now,
@@ -2180,6 +2181,9 @@ impl ScheduleStore for MockStorage {
         if let Some(gate) = update.gate {
             schedule.gate = gate;
         }
+        if let Some(script) = update.script {
+            schedule.script = script;
+        }
         if let Some(next_run_at) = update.next_run_at {
             schedule.next_run_at = next_run_at;
         }
@@ -2212,6 +2216,7 @@ impl ScheduleStore for MockStorage {
             session_id: None,
             turn_id: None,
             gate: None,
+            script: None,
             output_text: None,
             error_message: run.error_message,
             created_at: chrono::Utc::now(),
@@ -2286,6 +2291,9 @@ impl ScheduleStore for MockStorage {
         }
         if let Some(gate) = update.gate {
             run.gate = Some(gate);
+        }
+        if let Some(script) = update.script {
+            run.script = Some(script);
         }
         if let Some(output_text) = update.output_text {
             run.output_text = Some(output_text);

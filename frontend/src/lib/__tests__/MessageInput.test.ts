@@ -93,6 +93,7 @@ describe("MessageInput", () => {
       sessionEffort?: Effort | null;
       followDefault?: boolean;
       openChannel?: () => WorkSurfaceChannel;
+      closed?: string | null;
     } = {},
   ): StreamingStore {
     const resolvedStore = store ?? makeStreamingStore();
@@ -120,6 +121,47 @@ describe("MessageInput", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
   }
+
+  it("has what was written in a conversation when the composer comes back to it", () => {
+    mountComponent(undefined, { sessionId: "first" });
+    setTextareaValue("not sent yet");
+
+    // The composer goes whenever the person looks at another page.
+    unmount(component!);
+    mountComponent(undefined, { sessionId: "second" });
+    expect(textarea().value).toBe("");
+    setTextareaValue("for the second conversation");
+
+    unmount(component!);
+    mountComponent(undefined, { sessionId: "first" });
+    expect(textarea().value).toBe("not sent yet");
+  });
+
+  it("keeps what is written for a session that has not started apart from a conversation's", () => {
+    mountComponent(undefined, { sessionId: null, modelOptions: ["model-a"], modelCatalogueReady: true });
+    setTextareaValue("for a new session");
+
+    unmount(component!);
+    mountComponent(undefined, { sessionId: "first" });
+    expect(textarea().value).toBe("");
+
+    unmount(component!);
+    mountComponent(undefined, { sessionId: null, modelOptions: ["model-a"], modelCatalogueReady: true });
+    expect(textarea().value).toBe("for a new session");
+  });
+
+  it("holds what is written and sends nothing where the composer is closed", () => {
+    const store = mountComponent(undefined, { sessionId: "first", closed: "This branch is abandoned and takes no more messages." });
+    setTextareaValue("written before the branch was set aside");
+
+    flushSync(() => {
+      textarea().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+
+    expect(button("Send")?.disabled).toBe(true);
+    expect(store.startTurn).not.toHaveBeenCalled();
+    expect(textarea().value).toBe("written before the branch was set aside");
+  });
 
   it("offers the scope’s commands and completes a choice without sending", async () => {
     // A switched-off skill has no command, so "assembly" is never offered.

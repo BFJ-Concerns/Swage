@@ -78,6 +78,19 @@ pub async fn trigger_schedule(
     ))
 }
 
+/// `POST /api/schedules/:id/script/stop` — stop the script the schedule is
+/// running and leave the schedule as it is.
+pub async fn stop_schedule_script(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path(id): Path<Uuid>,
+) -> Result<(StatusCode, Json<schedule_wire::ScheduleRun>), ApiError> {
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(crate::schedule::stop_script(&state, id, caller).await?),
+    ))
+}
+
 /// `GET /api/schedules/:id/runs` — list recorded runs for a schedule.
 pub async fn list_schedule_runs(
     State(state): State<AppState>,

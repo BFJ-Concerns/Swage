@@ -9,6 +9,7 @@ export default defineConfig({
   plugins: [svelte()],
   test: {
     include: ["src/**/*.test.ts"],
+    setupFiles: ["src/test-setup.ts"],
     // Node 26 ships an experimental `localStorage` global that is inert
     // unless `--localstorage-file` is given; jsdom fills only absent globals,
     // so the inert one would shadow the window's working store. Start the
