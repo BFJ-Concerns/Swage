@@ -1795,6 +1795,17 @@ settles it for ordinary and delegated turns alike.
   tags that name it and, where its text does not hold that name, quote how the
   text it replaces begins (`opening::change_note`). The note is recorded in
   `turn_openings.told_text` and replayed with that message.
+  The beginning quoted is the text's first line, and as many more as set it
+  apart from every other text the model has been told.
+- What the person has taken away is not told, since the kept opening would go
+  on sending it. Each `turn_openings` row lists in `lent_json` the trusted
+  folders (by path) and the reference material (by id) the turn's instructions
+  drew on (`turn::opening::lent`), and a turn that no longer has one of them
+  opens afresh. So does one whose opening, notes or new note hold a stored
+  secret's value: `SentOpening::held_a_secret` says so of an opening whose
+  record is masked. Such a turn also clears the thread's Codex setup and kept
+  program conversation, so a program that holds the conversation itself is
+  handed it anew.
 - A withdrawn tool keeps its definition in the request, is told as withdrawn,
   and is refused by the dispatcher as any tool not offered is.
 - A turn opens afresh, for the reason in the report's `opening.opened_for`:
@@ -1804,9 +1815,12 @@ settles it for ordinary and delegated turns alike.
   longer carries a note or a `skill_activate` result the opening rests on, as
   when a token budget cuts the history; `assembly`, the context program leaves
   out other elements than the opening's did, or a program that may leave
-  elements out meets one the opening did not have; `unrecoverable`, the record
-  cannot give back the bytes that were sent, as when a value in it has since
-  been registered as a secret and its part has changed.
+  elements out meets one the opening did not have; `taken_away` and `secret`,
+  as above; `unrecoverable`, the record could not be read back, or not checked
+  for stored secrets.
+- A turn that opens afresh tells of one thing: each skill a `skill_activate`
+  call in the history loaded that the session no longer has. The call's result
+  is still in the conversation, and the note that withdrew the skill is not.
 - An element the program left out of the opening (`SentOpening::left_out`) is
   handed to it as it stands on each turn, and no change to it is told.
 - An element that returns no `opening_text` is built for each turn: memory,
@@ -1814,9 +1828,10 @@ settles it for ordinary and delegated turns alike.
   context program or an authored assembly makes of the elements is its own.
 - `skill_activate` results since the opening's turn replay whole. While the
   instructions are in what the model is sent
-  (`TurnSkillFiles::set_carried`), a further call returns `name`, `directory`
-  and `status`, without `instructions`. That ends for instructions a compacted
-  conversation no longer holds
+  (`TurnSkillFiles::set_carried`), or once a call of the model's own has been
+  answered with them (`ToolExecutionStrategy::model_answered`), a further call
+  returns `name`, `directory` and `status`, without `instructions`. That ends
+  for instructions a compacted conversation no longer holds
   (`ToolExecutionStrategy::conversation_compacted`).
 - The agent's own compaction runs after the opening is settled and leaves it as
   it was sent. Before the first tier, `StandingChanges::restate` takes every note

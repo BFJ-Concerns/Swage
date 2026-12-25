@@ -109,6 +109,11 @@ impl MaterialsElement {
         Self { materials, reach }
     }
 
+    /// The id of each material listed.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.materials.iter().map(|material| material.id.as_str())
+    }
+
     /// What reference material is, then an entry for each. An entry carries
     /// the space that sets it apart from the next, which differs with
     /// whether it is quoted.

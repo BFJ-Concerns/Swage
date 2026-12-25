@@ -56,6 +56,8 @@ pub(super) struct RebuiltHistory {
     /// them whole, since neither is in that opening. `None` where there is
     /// nothing of the kind.
     pub under_opening: Option<Vec<ChatMessage>>,
+    /// Where in `under_opening` each of the standing opening's notes stands.
+    pub told_at: Vec<usize>,
     /// The message a change this turn tells goes on, by its place in either.
     pub tell_on: Option<usize>,
 }
@@ -73,6 +75,7 @@ impl RebuiltHistory {
             under_opening: self
                 .under_opening
                 .map(|messages| keep_reasoning_sent_back(messages, config, reach)),
+            told_at: self.told_at,
             tell_on: self.tell_on,
         }
     }
@@ -478,6 +481,7 @@ async fn rebuild_thread_history(
             .or_else(|| before(rebuilt.len()))
     };
     let mut under_opening = None;
+    let mut told_at = Vec::new();
     if let Some((_, Some(standing))) = for_turn {
         let opened_at = turn_position.get(&standing.opened_by).copied();
         let mut messages = rebuilt.clone();
@@ -493,11 +497,14 @@ async fn rebuild_thread_history(
             secret_values,
         )
         .await?;
-        for (turn_id, note) in &standing.notes {
-            if let Some(index) = tell_on(*turn_id) {
-                messages[index] = swage_context::opening::noted(messages[index].clone(), note);
+        for note in &standing.notes {
+            let index = tell_on(note.turn_id);
+            if let Some(index) = index {
+                messages[index] =
+                    swage_context::opening::noted(messages[index].clone(), &note.text);
                 differs = true;
             }
+            told_at.push(index.unwrap_or_default());
         }
         under_opening = differs.then_some(messages);
     }
@@ -505,6 +512,7 @@ async fn rebuild_thread_history(
     Ok(RebuiltHistory {
         messages: rebuilt,
         under_opening,
+        told_at,
         tell_on,
     })
 }
