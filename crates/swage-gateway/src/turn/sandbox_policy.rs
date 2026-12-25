@@ -165,7 +165,8 @@ impl PolicySource {
 /// Shut in `policy` what it opens only because it is inside something the
 /// run was given, and waits for a yes of its own: the folders the person
 /// keeps their own things in, where the run was given what programs keep in
-/// the home folder, and a service that acts as root.
+/// the home folder, and a service that acts as root. A folder hidden from
+/// commands stays hidden: shutting it for writing would show it for reading.
 fn shut_what_waits(
     policy: &mut swage_sandbox::SandboxConfig,
     access: &swage_tool::run_access::RunAccess,
@@ -186,7 +187,7 @@ fn shut_what_waits(
                 .flatten()
                 .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
                 .map(|entry| entry.path())
-                .filter(|path| !writes(path)),
+                .filter(|path| !writes(path) && !policy.masked_paths.contains(path)),
         );
     }
     for listed in &access.asks {
@@ -832,7 +833,8 @@ mod tests {
 
     /// Being given the home folder is being given what programs keep there:
     /// the person's own folders in it stay shut until each is named, and so
-    /// does a service on the person's list, unless the run was given it.
+    /// does a service on the person's list, unless the run was given it. A
+    /// private place in it stays hidden, and is not shown for reading.
     #[test]
     fn what_waits_for_a_yes_stays_shut_inside_what_is_open() {
         use swage_protocol::client::permission::PermissionPreset;
@@ -840,12 +842,13 @@ mod tests {
 
         let fixture = tempfile::tempdir().unwrap();
         let home = fixture.path().canonicalize().unwrap();
-        for folder in [".cache", "Documents", "Pictures"] {
+        for folder in [".cache", ".ssh", "Documents", "Pictures"] {
             std::fs::create_dir(home.join(folder)).unwrap();
         }
         let folder = |path: &std::path::Path| {
             Resource::folder(path.to_str().unwrap(), LocationAccess::Write)
         };
+        let private = home.join(".ssh");
         let engine = home.join("engine.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&engine).unwrap();
         let service = Resource::here(ResourceItem::LocalService {
@@ -853,7 +856,7 @@ mod tests {
         });
         let mut access = RunAccess {
             preset: PermissionPreset::TakesWhatItNeeds,
-            asks: vec![service.clone()],
+            asks: vec![service.clone(), folder(&private)],
             own: vec![folder(&home), folder(&home.join("Pictures"))],
             home: Some(home.clone()),
             ..RunAccess::default()
@@ -862,6 +865,7 @@ mod tests {
             let mut policy = swage_sandbox::SandboxConfig::builder()
                 .working_directory(&home)
                 .write_path(&home)
+                .masked_path(&private)
                 .reachable_socket(&engine)
                 .build()
                 .unwrap();
@@ -869,9 +873,12 @@ mod tests {
             (policy.read_only_paths, policy.masked_paths)
         };
         let documents = vec![home.join("Documents")];
-        assert_eq!(shut(&access), (documents.clone(), vec![engine.clone()]));
+        assert_eq!(
+            shut(&access),
+            (documents.clone(), vec![private.clone(), engine.clone()])
+        );
         access.own.push(service);
-        assert_eq!(shut(&access), (documents, vec![]));
+        assert_eq!(shut(&access), (documents, vec![private.clone()]));
     }
 
     /// Nothing tells of a folder replaced by a link while a turn runs, so the

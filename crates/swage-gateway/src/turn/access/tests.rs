@@ -825,7 +825,7 @@ async fn a_yes_remembered_during_a_turn_is_the_turns_until_it_is_forgotten() {
 
 /// The person's own folders in the home folder are each asked for by name,
 /// however long ago the yes for the home was given. Attaching it is what
-/// opens it whole.
+/// opens it whole. A private place in it stays hidden from commands either way.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_remembered_yes_for_the_home_folder_opens_what_programs_keep_there() {
     let mut env = crate::fixtures::ProcessEnvGuard::lock().await;
@@ -834,9 +834,10 @@ async fn a_remembered_yes_for_the_home_folder_opens_what_programs_keep_there() {
     };
     env.set_var("HOME", &turn.notes);
     let home = turn.notes.clone();
-    for folder in ["Documents", ".config"] {
+    for folder in ["Documents", ".config", ".ssh"] {
         std::fs::create_dir(home.join(folder)).unwrap();
     }
+    std::fs::write(home.join(".ssh/id_work"), "a private key").unwrap();
     let yes = Resource::folder(home.to_str().unwrap(), LocationAccess::Write);
     let turn = turn.next_remembering(&yes).await;
     let (letter, settings) = (home.join("Documents/letter"), home.join(".config/settings"));
@@ -859,6 +860,10 @@ async fn a_remembered_yes_for_the_home_folder_opens_what_programs_keep_there() {
     let result = turn.call("shell", command).await.unwrap();
     assert_eq!(result["success"], false, "{result}");
     assert_eq!(std::fs::read_to_string(&letter).unwrap(), "mine");
+    let read_the_key = json!({ "command": format!("cat '{}'/.ssh/*", home.display()) });
+    let result = turn.call("shell", read_the_key.clone()).await.unwrap();
+    assert_eq!(result["success"], false, "{result}");
+    assert!(!result.to_string().contains("a private key"), "{result}");
 
     let topic = turn.state.topic_store.general_scope().await.unwrap();
     turn.state
@@ -874,6 +879,8 @@ async fn a_remembered_yes_for_the_home_folder_opens_what_programs_keep_there() {
         .unwrap();
     turn.call("file_write", edit(&letter)).await.unwrap();
     assert_eq!(std::fs::read_to_string(&letter).unwrap(), "written over");
+    let result = turn.call("shell", read_the_key).await.unwrap();
+    assert!(!result.to_string().contains("a private key"), "{result}");
     turn.end().await;
 }
 
