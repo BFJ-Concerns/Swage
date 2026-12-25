@@ -1842,6 +1842,14 @@ impl TurnApprovalScope {
         self.refuses_reach || self.unattended || self.allows(asked)
     }
 
+    /// Whether a tool's question about `asked` is put to the person of an
+    /// `attended` turn. A session that bypasses permissions is asked for none,
+    /// but a step only the person can take is no permission: they are asked
+    /// to take it whatever the session may do by itself.
+    pub(crate) fn asks_for_a_tool(&self, asked: &QuestionSubject, attended: bool) -> bool {
+        !self.bypasses_permissions || attended && matches!(asked, QuestionSubject::SignIn { .. })
+    }
+
     /// A request beyond the session's grants in an unattended turn has no
     /// person to ask: the judge decides it.
     fn routes_reach_to_judge(&self) -> bool {
@@ -3668,8 +3676,7 @@ impl Agent {
     ) -> Result<Result<ToolOutput, swage_core::ToolError>, AgentError> {
         let (questions, mut requests) = crate::tool_questions::channel();
         let mut ctx = ctx.clone();
-        ctx.questions = (!approval_scope.unattended && !approval_scope.bypasses_permissions)
-            .then_some(questions);
+        ctx.questions = (!approval_scope.unattended).then_some(questions);
         let stopped = {
             let dispatch = async {
                 if reviewed {
@@ -6070,6 +6077,116 @@ mod judge_seam_tests {
             .await
             .expect("audit read");
         assert_eq!(reached.len(), 2, "{reached:?}");
+    }
+
+    /// Asks the person about the subject its call names.
+    struct AsksThePerson;
+
+    #[async_trait]
+    impl Tool for AsksThePerson {
+        fn name(&self) -> &str {
+            "asks_the_person"
+        }
+        fn description(&self) -> &str {
+            "asks the person (test double)"
+        }
+        fn parameters(&self) -> Value {
+            json!({ "type": "object", "properties": {} })
+        }
+        async fn execute(&self, asked: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+            ctx.ask(swage_tool::question::ToolQuestion {
+                subject: serde_json::from_value(asked.clone()).expect("a question's subject"),
+                tool_name: self.name().into(),
+                arguments: asked,
+                prompt: "Will you?".into(),
+                context: None,
+                timeout_secs: None,
+                timeout_policy: None,
+                under_way: None,
+            })
+            .await?;
+            Ok(json!({ "answered": true }))
+        }
+    }
+
+    /// A step only the person can take is asked of them in every session
+    /// they attend. One that asks for no permission still asks for none, and
+    /// where nobody attends nobody is asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_only_the_person_can_take_is_asked_of_them_whatever_the_session_may_do() {
+        use swage_protocol::client::permission::PermissionPreset;
+        for (preset, skip_permissions, asks_permission) in [
+            (PermissionPreset::ReadOnly, false, true),
+            (PermissionPreset::Workspace, false, true),
+            (PermissionPreset::Workspace, true, false),
+            (PermissionPreset::Unrestricted, false, false),
+        ] {
+            for attended in [true, false] {
+                let (mut agent, execution, _storage) = unattended_fixture(None).await;
+                Arc::make_mut(&mut agent.config).approval_prompts_enabled = attended;
+                agent.tool_dispatcher = Some(ToolDispatcher::allow_all(vec![
+                    Arc::new(AsksThePerson) as Arc<dyn Tool>,
+                ]));
+                agent.approval_registrar = Some(Arc::new(|_, sender| {
+                    sender
+                        .send(crate::approval::ApprovalDecision {
+                            decision: crate::approval::ApprovalDecisionValue::Approved,
+                            scope: crate::approval::AnswerScope::Once,
+                            reason: None,
+                        })
+                        .unwrap();
+                    crate::approval::ApprovalChannelRegistration::default()
+                }));
+                for (subject, expected) in [
+                    (
+                        QuestionSubject::SignIn {
+                            site: "example.org".into(),
+                            session_id: execution.session_id,
+                        },
+                        attended,
+                    ),
+                    (
+                        QuestionSubject::Site {
+                            host: "example.org".into(),
+                        },
+                        attended && asks_permission,
+                    ),
+                ] {
+                    let case =
+                        format!("{preset:?}, skipping {skip_permissions}, {attended}: {subject:?}");
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    let mut scope = TurnApprovalScope::for_preset(
+                        Vec::new(),
+                        preset,
+                        skip_permissions,
+                        attended,
+                    );
+                    let result = agent
+                        .dispatch_tool_call(
+                            &ToolCall {
+                                call_id: "ask".into(),
+                                name: "asks_the_person".into(),
+                                arguments: serde_json::to_value(&subject).expect("subject"),
+                            },
+                            &execution,
+                            &[],
+                            &tx,
+                            &tokio_util::sync::CancellationToken::new(),
+                            &mut scope,
+                            None,
+                            &swage_tool::admission::Admission::default(),
+                        )
+                        .await
+                        .expect("dispatch settles");
+                    let mut asked = false;
+                    while let Ok(event) = rx.try_recv() {
+                        asked |= matches!(event, AgentEvent::ApprovalRequired { .. });
+                    }
+                    assert_eq!(asked, expected, "{case}: {}", result.content);
+                    assert_eq!(!result.is_error, expected, "{case}: {}", result.content);
+                }
+            }
+        }
     }
 
     /// A call a hook rewrote into a gated tool, which once approved asks

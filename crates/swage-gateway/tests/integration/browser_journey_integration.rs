@@ -2905,6 +2905,72 @@ async fn a_question_waits_for_a_person_who_is_part_way_through_what_it_asks() {
     }
 }
 
+/// An agent that needs nobody's leave still cannot sign in for the person, so
+/// it asks them to, and carries on from the page they hand back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_that_needs_no_leave_still_asks_the_person_to_sign_in() {
+    use swage_protocol::client::permission::PermissionPreset;
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let site = SignInSite::spawn().await;
+    for (preset, skips_permissions) in [
+        (PermissionPreset::Unrestricted, false),
+        (PermissionPreset::Workspace, true),
+    ] {
+        let temp = TempDir::new().expect("tempdir");
+        let mut config = swage_config::ResolvedConfig::default();
+        config.runtime.tools.browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+        config.permission_preset = preset;
+        config.dangerously_skip_permissions = skips_permissions;
+        let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
+        let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
+        let (_finish, finish_round) = tokio::sync::mpsc::channel(4);
+        let state = browser_tool_state(
+            temp.path(),
+            ChannelProvider::new(
+                "browser-channel-model",
+                vec![navigate_round, hand_over_round, finish_round],
+            ),
+            config,
+            Arc::new(SqliteStorage::in_memory().expect("storage")),
+        );
+        let (router, addr, host) = serve_browser_tools(state).await;
+        let (conversation, _kept_up, mut ws_read) =
+            agent_asks_for_a_sign_in(&router, addr, &site, navigate, hand_over).await;
+        let asked = ws_recv_until(&mut ws_read, |event| {
+            event["type"] == "approval_required"
+                || (event["type"] == "tool_end" && event["call_id"] == "ask-person")
+        })
+        .await;
+        assert_eq!(asked["type"], "approval_required", "{preset:?}: {asked}");
+        let (status, page) = send_json(
+            &router,
+            "/api/browser-pages",
+            json!({"session_id": conversation}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let (status, body) = send_json(
+            &router,
+            &format!(
+                "/api/browser-pages/{}/close",
+                page["id"].as_str().expect("page id")
+            ),
+            json!({"finished": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let answered = ws_recv_until(&mut ws_read, |event| {
+            event["type"] == "tool_end" && event["call_id"] == "ask-person"
+        })
+        .await;
+        assert_eq!(answered["status"], "success", "{preset:?}: {answered}");
+        host.shutdown().await;
+    }
+}
+
 /// The agent reads the names and addresses a person typed as it reads any
 /// page, in the fields and where the page says them again. A password, a
 /// code, and text typed where no field says what it is for are kept from it,

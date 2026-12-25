@@ -67,6 +67,10 @@ impl Agent {
             let _ = answer.send(Err(QuestionError::UnsupportedSubject));
             return Ok(());
         }
+        if !scope.asks_for_a_tool(&question.subject, self.config.approval_prompts_enabled) {
+            let _ = answer.send(Err(QuestionError::Unavailable));
+            return Ok(());
+        }
         let timer = self.question_timer(
             question.subject.kind(),
             question.timeout_secs.map(std::time::Duration::from_secs),
