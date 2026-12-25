@@ -125,8 +125,8 @@ they run, so a web page or a repository an agent reads could steer them.
 Neither of these takes the place of the denial:
 
 - **A read-only default preset** (`permission_preset = "read_only"`). The
-  person in the conversation can switch it to **Workspace** without a
-  question, and a topic's own `permission_preset` replaces it.
+  person in the conversation can switch it to **Only what you gave it** without
+  a question, and a topic's own `permission_preset` replaces it.
 - **A review** (`require_approval = ["shell", "python_execute"]`). It pauses a
   call only in a session someone attends. A schedule's or a channel's turn, or
   one that skips questions, runs the call without asking.
