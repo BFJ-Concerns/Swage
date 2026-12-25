@@ -1845,7 +1845,10 @@ A path access was granted at is recorded with every link resolved, so one that
 resolves to anything else has had a link put into it since, and grants nothing
 (`led_elsewhere` in `tool/workspace.rs`). An attachment so found counts as
 missing, with the place in `leads_to` (`workspace_place`), until it is relinked
-to it. The same is asked of a location the person allowed
+to it. An attachment without write access still limits writes at that place:
+for the file tools in `require_attachment_write_access`, and for commands
+through `TrustedWorkspacePolicy::read_only_limits`, which a running turn's
+sandbox watches for a path that comes to lead elsewhere. The same is asked of a location the person allowed
 (`SessionAnswers::locations`), of a placed worker's directory each time the
 worker runs or hands work on (`reauthorise_recorded_placement`), and at each call
 of a running turn, of the file tools' roots and of what its sandbox opens
@@ -1926,10 +1929,11 @@ link `/api/devices/connect` (authenticated by the device's shared token in
 its hello frame) are ungated; assets outside `/api/` are never gated.
 `AccessGate::is_own_machine` takes a loopback peer as the machine's own, and,
 where the gateway is bound to one specific address, a peer at any address one
-of the machine's interfaces holds (`swage_provider::own_addresses`; none where
-they cannot be read): source rewriting such as Docker's masquerade rule makes a
-connection to a bridge's own address arrive from another of them. Under a
-wildcard binding only loopback counts.
+of the machine's interfaces holds (`swage_provider::own_addresses`, which reads
+them with or without a netlink socket; none where they cannot be read): source
+rewriting such as Docker's masquerade rule makes a connection to a bridge's own
+address arrive from another of them. Under a wildcard binding only loopback
+counts.
 
 - The token is `gateway-token` in the data root, created `0600` at startup
   when absent.

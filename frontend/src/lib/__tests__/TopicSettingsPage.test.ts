@@ -589,6 +589,43 @@ describe("TopicSettingsPage", () => {
     expect(topicsApi.relinkTopicWorkspace).toHaveBeenCalledWith("topic-1", "workspace-1", "/srv/elsewhere");
   });
 
+  it("offers the place a folder's notice names now, and leaves a typed one as it is", async () => {
+    const leadingTo = (leads_to: string) => ["Source", "Notes"].map((label, index) => ({
+      id: `workspace-${index}`, topic_id: "topic-1", label, path: `/work/${label}`,
+      canonical_path: `/work/${label}`, is_missing: true, leads_to,
+      permissions: index === 0 ? ["read"] : ["read", "write"],
+      is_trusted: true, is_default: false, created_at: "2026-05-26T10:00:00Z",
+    }));
+    vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValueOnce(leadingTo("/srv/first"))
+      .mockResolvedValue(leadingTo("/srv/second"));
+    vi.mocked(topicsApi.updateTopicWorkspaceTrust).mockResolvedValue(leadingTo("/srv/second")[0]);
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
+    await flushUi();
+    const place = (label: string) => document.querySelector<HTMLInputElement>(
+      `input[aria-label="Replacement path for ${label}, last at /work/${label}"]`)!;
+    expect(place("Source").value).toBe("/srv/first");
+    place("Notes").value = "/work/typed";
+    place("Notes").dispatchEvent(new Event("input", { bubbles: true }));
+
+    // Any change made on the page reads the folders again.
+    buttonNamed("Stop trusting", listItemNamed("Source")).click();
+    await flushUi();
+    expect(listItemNamed("Source").textContent).toContain("now leads to /srv/second");
+    expect(place("Source").value).toBe("/srv/second");
+    expect(place("Notes").value).toBe("/work/typed");
+    expect(listItemNamed("Source").textContent).toContain("Files there stay read-only.");
+    expect(listItemNamed("Notes").textContent).not.toContain("Files there stay read-only.");
+
+    buttonNamed("Use this path", listItemNamed("Source")).click();
+    await flushUi();
+    expect(topicsApi.relinkTopicWorkspace).toHaveBeenCalledWith("topic-1", "workspace-0", "/srv/second");
+    // Cleared to type another, it stays clear.
+    place("Source").value = "";
+    place("Source").dispatchEvent(new Event("input", { bubbles: true }));
+    await flushUi();
+    expect(place("Source").value).toBe("");
+  });
+
   it("retries only a failed surface-library load from the shared alert", async () => {
     const entry = {
       id: "entry-retry", name: "Recovered plan", description: "Planning notes",

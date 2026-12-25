@@ -19,10 +19,11 @@ link `/api/devices/connect` (authenticated by the device's shared token in
 its hello frame) are ungated; assets outside `/api/` are never gated.
 `AccessGate::is_own_machine` takes a loopback peer as the machine's own, and,
 where the gateway is bound to one specific address, a peer at any address one
-of the machine's interfaces holds (`swage_provider::own_addresses`; none where
-they cannot be read): source rewriting such as Docker's masquerade rule makes a
-connection to a bridge's own address arrive from another of them. Under a
-wildcard binding only loopback counts.
+of the machine's interfaces holds (`swage_provider::own_addresses`, which reads
+them with or without a netlink socket; none where they cannot be read): source
+rewriting such as Docker's masquerade rule makes a connection to a bridge's own
+address arrive from another of them. Under a wildcard binding only loopback
+counts.
 
 - The token is `gateway-token` in the data root, created `0600` at startup
   when absent.
