@@ -186,6 +186,74 @@ async fn a_folder_given_mid_turn_and_closed_again_stops_codex() {
     }
 }
 
+/// A command may name the session's own folder where the session asks before
+/// changes: the person's yes to the command opens it to that command.
+#[tokio::test]
+async fn a_command_names_the_session_s_own_folder_and_the_person_is_asked_about_it_once() {
+    let (_folder, own) = notes();
+    let ran = Scripted {
+        dispatcher: dispatcher_for(
+            own_action_tools(),
+            permissions(&["*"], &[]),
+            ASKS_BEFORE_CHANGES,
+            TurnAttendance::Attended,
+        ),
+        config: AgentConfig {
+            ask_before_changes: true,
+            ..AgentConfig::new("gateway").with_workspace(&own, vec![own.clone().into()])
+        },
+        reach: swage_sandbox::SandboxConfig::builder()
+            .working_directory(&own)
+            .read_only_path(&own)
+            .build()
+            .unwrap(),
+        grants_change_at_a_question: true,
+        answers: vec![(Approved, Once), (Approved, Once)],
+        ..Scripted::new(json!({"steps": [
+            opening(),
+            turn_sending(command_naming("first", to_write(&own))),
+            answered("first", "accept", command_naming("second", to_write(&own))),
+            answered("second", "accept", successful_turn_notifications()),
+        ]}))
+    }
+    .run()
+    .await;
+    ran.done();
+    assert_eq!(ran.questions().len(), 2, "one for each command");
+}
+
+/// A folder closed while the person considers the command that names it is
+/// not given to the command.
+#[tokio::test]
+async fn a_command_allowed_after_a_folder_it_names_was_closed_is_declined() {
+    let (_folder, notes) = notes();
+    let ran = Scripted {
+        dispatcher: dispatcher_for(
+            own_action_tools(),
+            asked_about(),
+            PermissionPreset::TakesWhatItNeeds,
+            TurnAttendance::Attended,
+        ),
+        answers: vec![(Approved, Once)],
+        reach_once_asked: Some(swage_sandbox::SandboxConfig {
+            read_only_paths: vec![notes.clone().into()],
+            ..workspace_reach()
+        }),
+        ..turn(
+            PermissionPreset::TakesWhatItNeeds,
+            vec![
+                opening(),
+                turn_sending(command_naming("first", to_write(&notes))),
+                answered("first", "decline", successful_turn_notifications()),
+            ],
+        )
+    }
+    .run()
+    .await;
+    ran.done();
+    assert_eq!(ran.questions().len(), 1);
+}
+
 /// Where the agent has only what it was given, the person is asked for the
 /// folder, and a no leaves it shut and is told to the model.
 #[tokio::test]

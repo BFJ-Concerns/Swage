@@ -170,18 +170,15 @@ impl Confinement {
                 || self.gave_more_than(&now.session))
     }
 
-    /// Note that Codex is given `folders` to write in, under `reach`. False
-    /// where `reach` does not open them all, and Codex is to have none.
-    pub(super) fn give<'f>(
-        &self,
-        folders: impl Iterator<Item = &'f Path>,
-        reach: &SandboxConfig,
-    ) -> bool {
+    /// Note that Codex is given `folders` to write in, of which the session
+    /// may write by `reach` in some. The others are open to one action alone,
+    /// on the person's yes to it, and are not Codex's to keep.
+    pub(super) fn give(&self, folders: &[PathBuf], reach: &SandboxConfig) {
         let session = places_of(reach);
         let mut more = BTreeMap::new();
         for folder in folders {
             if access(&session, folder) != Access::Write {
-                return false;
+                continue;
             }
             more.insert(folder.to_owned(), Access::Write);
             more.extend(
@@ -192,7 +189,6 @@ impl Confinement {
             );
         }
         self.given().extend(more);
-        true
     }
 
     /// Whether `reach` closes any place that Codex was given since it started.
@@ -392,9 +388,10 @@ mod tests {
             given: Mutex::default(),
         };
         let started = under(&reach(&["/work"], &[]));
-        let notes = || [Path::new("/notes")].into_iter();
-        assert!(!started.give(notes(), &reach(&["/work"], &[])));
-        assert!(started.give(notes(), &reach(&["/work", "/notes"], &["/notes/kept"])));
+        let notes = [PathBuf::from("/notes")];
+        started.give(&notes, &reach(&["/work"], &["/notes"]));
+        assert!(!started.gave_more_than_opens(&reach(&["/work"], &["/notes"])));
+        started.give(&notes, &reach(&["/work", "/notes"], &["/notes/kept"]));
         for (writes, reads, closes) in [
             (&["/work", "/notes"][..], &["/notes/kept"][..], false),
             (

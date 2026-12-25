@@ -287,6 +287,9 @@ impl<'a> Judging<'a> {
         {
             return refuse(error.into());
         }
+        if let Err(refused) = self.give(&action, &named).await? {
+            return refuse(refused);
+        }
         Ok(Judged::new(Some(reviewed), Ok(reason)))
     }
 
@@ -310,7 +313,10 @@ impl<'a> Judging<'a> {
             }
             withheld = Some(network);
         }
-        let outcome = self.have(&action, &named, Reviewed::No).await?;
+        let outcome = match self.have(&action, &named, Reviewed::No).await? {
+            Ok(()) => self.give(&action, &named).await?,
+            refused => refused,
+        };
         Ok(Judged {
             given,
             withheld,
@@ -353,26 +359,49 @@ impl<'a> Judging<'a> {
                 wanted.push((resolved, resource));
             }
         }
-        if let Err(error) = action.have(&wanted, reviewed, may_write).await? {
-            return Ok(Err(error.into()));
-        }
-        if wanted.is_empty() {
+        Ok(action
+            .have(&wanted, reviewed, may_write)
+            .await?
+            .map_err(Refused::from))
+    }
+
+    /// Give Codex the folders it named, once nothing more is asked about
+    /// them. It keeps what it is given, so the turn ends should one that the
+    /// session has be closed again (`Confinement::opens_more_than`).
+    async fn give(
+        self,
+        action: &ProgramAction<'_>,
+        named: &Named,
+    ) -> Result<Result<(), Refused>, AgentError> {
+        let confinement = self.limits.confinement;
+        let folders: Vec<PathBuf> = named
+            .folders
+            .iter()
+            .filter(|(_, access)| *access == LocationAccess::Write)
+            .filter_map(|(path, _)| resolved(path, &self.turn.config().working_directory))
+            .filter(|folder| !confinement.may_write(folder))
+            .collect();
+        if folders.is_empty() {
             return Ok(Ok(()));
         }
-        // Codex keeps what it is given, so the turn ends should one of these
-        // be closed again (`Confinement::opens_more_than`). They are noted
-        // and then looked at once more: a change before the note is found
-        // here, and one after it by whoever watches for changes.
-        let now = match action.reach_now().await {
-            Ok(now) => now,
-            Err(error) => return Ok(Err(error.into())),
-        };
-        let folders = wanted.iter().map(|(folder, _)| folder.as_path());
-        if !confinement.give(folders, &now) {
+        // The person may have taken their time over a question.
+        if !action
+            .still_open(&folders, LocationAccess::Write, may_write)
+            .await
+        {
             return Ok(Err("a folder it names was closed again".into()));
         }
+        // They are noted and then looked at once more: a change before the
+        // note is found here, and one after it by whoever watches for changes.
         match action.reach_now().await {
-            Ok(now) if !confinement.gave_more_than_opens(&now) => Ok(Ok(())),
+            Ok(now) => confinement.give(&folders, &now),
+            Err(error) => return Ok(Err(error.into())),
+        }
+        let open = action
+            .still_open(&folders, LocationAccess::Write, may_write)
+            .await;
+        match action.reach_now().await {
+            Ok(now) if open && !confinement.gave_more_than_opens(&now) => Ok(Ok(())),
             Ok(_) => Err(AgentError::AccessWithdrawn),
             Err(error) => Ok(Err(error.into())),
         }
