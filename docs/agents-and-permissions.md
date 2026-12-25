@@ -1155,6 +1155,11 @@ variables it passes them, the approval list and the access gate — once, as a
 `configuration_change` event holding the settings before and after and
 saying which way each check moved (relaxed, restored, and so on). A change
 saved under **Settings → Security** is recorded when it is saved.
+That page lists each check that stands below what Swage ships with, and says
+that every shipped check is in force only where none does. A local socket
+allowed to sandboxed commands counts as one, and so does a variable of the
+gateway's environment passed to every command. The installation's page also
+names each topic that has relaxed a check of its own.
 The gateway records an edit to the install's `config.toml` when it
 restarts with the changed settings. An edit to a topic's or agent's file
 is recorded on the first tool build that uses it. The turns store their

@@ -9717,6 +9717,16 @@
             "const": "session_preset",
             "description": "The preset a new session starts under: workspace asks at the\nboundary and runs sandboxed.",
             "type": "string"
+          },
+          {
+            "const": "local_sockets",
+            "description": "The local sockets a sandboxed command is kept from: all but its own\nand the few every command needs.",
+            "type": "string"
+          },
+          {
+            "const": "command_environment",
+            "description": "The gateway's environment, of which a command started for an agent\nis given only what it needs to run.",
+            "type": "string"
           }
         ]
       },

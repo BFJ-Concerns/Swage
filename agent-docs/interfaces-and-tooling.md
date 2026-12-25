@@ -58,7 +58,10 @@ the settings in force plus two read-only ones: `questions_skipped`, true when
 `dangerously_skip_permissions` is set for the scope or the gateway, and
 `environment_passthrough`), the
 scope's own `overrides`, and `relaxed`: each check below the shipped default
-with the scope that relaxed it. A save that changes the scope's overrides writes one
+with the scope that relaxed it. An allowed local socket is one
+(`local_sockets`, where the sandbox is on), and so is a variable of the
+gateway's environment passed to commands (`command_environment`); a save's
+summary tells a change to either by what joined and left the list. A save that changes the scope's overrides writes one
 `configuration_change` audit event (`entity_kind` `security_settings`,
 `action` `save_security_settings`) whose `prior_state` and `new_state` are
 the readings before and after, and whose summary names how each check

@@ -12,10 +12,16 @@
   import RememberedAnswers from "./RememberedAnswers.svelte";
   import StoredSecretProblems from "./StoredSecretProblems.svelte";
   import WebsitePasswords from "./WebsitePasswords.svelte";
-  import { CHECK_LABELS, relaxedBy } from "../../security-settings";
+  import { CHECK_LABELS, relaxedBy, topicsWithOwnChecks, type TopicOwnChecks } from "../../security-settings";
+  import { listTopics } from "../../api/topics";
+  import { listed } from "../../utils/listed";
   import { latestSecurityRequest, savedInstallSecurity, securityRequestOrder } from "../../stores/install-security";
 
-  let { topicId = null, onSaved }: { topicId?: string | null; onSaved?: () => void | Promise<void> } = $props();
+  let { topicId = null, onSaved, onNavigate }: {
+    topicId?: string | null;
+    onSaved?: () => void | Promise<void>;
+    onNavigate?: (path: string) => void;
+  } = $props();
   let security = $state<SecuritySettingsResponse | null>(null);
   let sandbox = $state("inherit");
   let network = $state("inherit");
@@ -82,6 +88,37 @@
     if (!edited.has("access_gate")) access = own.access_gate ?? "inherit";
     if (!edited.has("permission_preset")) presetDefault = own.permission_preset ?? "inherit";
   }
+  // On the install's page, the topics that relax a check of their own: the
+  // install's checks can all be in force while a topic's are not, and the
+  // page that says the first must say the second beside it.
+  let topicsOwnChecks = $state<TopicOwnChecks[]>([]);
+  let topicsUnread = $state<string | null>(null);
+  let topicsAsked = 0;
+  async function readTopicsOwnChecks(): Promise<void> {
+    if (topicId) return;
+    const asked = ++topicsAsked;
+    try {
+      const own = topicsWithOwnChecks(await listTopics());
+      if (asked !== topicsAsked) return;
+      topicsOwnChecks = own;
+      topicsUnread = null;
+    } catch (err) {
+      if (asked !== topicsAsked) return;
+      topicsOwnChecks = [];
+      topicsUnread = err instanceof Error ? err.message : "The topics could not be listed.";
+    }
+  }
+  function topicSecurityPath(topic: TopicOwnChecks): string {
+    return `/settings/topic/${encodeURIComponent(topic.slug)}/security`;
+  }
+  function follow(event: MouseEvent): void {
+    if (!onNavigate || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    const path = (event.currentTarget as HTMLAnchorElement).getAttribute("href");
+    if (path) {
+      event.preventDefault();
+      onNavigate(path);
+    }
+  }
   async function reload(): Promise<void> {
     const asked = securityRequestOrder();
     try {
@@ -110,6 +147,7 @@
     });
     subscribed = true;
     void reload();
+    void readTopicsOwnChecks();
     return unsubscribe;
   });
   async function save(): Promise<void> {
@@ -185,6 +223,21 @@
       {#each security.relaxed as entry (entry.check)}
         <p class="notice warning"><span><strong>{CHECK_LABELS[entry.check]} — {relaxedBy(entry)}</strong><br />{entry.detail}</span></p>
       {:else}<p class="notice success"><span>Every shipped check is in force for {scopeLabel}.</span></p>{/each}
+      {#each topicsOwnChecks as topic (topic.id)}
+        <p class="notice warning">
+          <span>
+            {#if topic.unread}
+              Whether the topic <strong>{topic.name}</strong> relaxes a check of its own could not be read: {topic.unread}
+            {:else}
+              The topic <strong>{topic.name}</strong> relaxes {topic.relaxed.length === 1 ? "a check" : "checks"} of its own: {listed(topic.relaxed.map((check) => CHECK_LABELS[check]))}.
+            {/if}
+            <a href={topicSecurityPath(topic)} onclick={follow}>Open {topic.name}’s Security settings</a>
+          </span>
+        </p>
+      {/each}
+      {#if topicsUnread}
+        <p class="notice warning"><span>Whether a topic relaxes a check of its own could not be read: {topicsUnread}</span></p>
+      {/if}
     </div>
     <form onsubmit={(event) => { event.preventDefault(); void save(); }}>
       <fieldset disabled={busy}>
