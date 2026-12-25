@@ -2,7 +2,9 @@ import type {
   CreateMaterialRequest,
   MaterialRecord,
 } from "../types";
+import * as generated from "../protocol/client";
 import { gatewayRequestInit } from "../protocol/client";
+import type { MaterialTitle } from "../protocol/MaterialTitle";
 import { ApiError } from "./error";
 
 let baseUrl = "";
@@ -29,10 +31,9 @@ export async function listTopicMaterials(topicId: string): Promise<MaterialRecor
   return body.materials;
 }
 
-export async function listSessionMaterials(sessionId: string): Promise<MaterialRecord[]> {
-  const response = await request(`/api/sessions/${sessionId}/materials`, "GET");
-  const body = (await response.json()) as { materials: MaterialRecord[] };
-  return body.materials;
+/** What is attached to the session now, by title and without its text. */
+export async function listAttachedMaterials(sessionId: string): Promise<MaterialTitle[]> {
+  return (await generated.listAttachedMaterials(sessionId)).materials;
 }
 
 export async function createMaterial(

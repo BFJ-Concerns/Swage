@@ -256,6 +256,7 @@ pub async fn create_conversation_branch(
     Json(req): Json<CreateConversationBranchRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
+        .with_broadcast(state.broadcast.clone())
         .with_turn_ownership(state.turn_ownership.clone())
         .made_by(caller.acting());
     let resp = svc.create_branch(session_id, req).await?;
@@ -287,6 +288,7 @@ pub async fn abandon_thread(
     Path(thread_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
+        .with_broadcast(state.broadcast.clone())
         .made_by(caller.acting());
     let resp = svc.abandon_thread(thread_id).await?;
     Ok(typed_response(

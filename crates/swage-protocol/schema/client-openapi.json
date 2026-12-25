@@ -451,6 +451,21 @@
         ],
         "type": "object"
       },
+      "AttachedMaterialsResponse": {
+        "description": "The reference material attached to a conversation now, oldest first.\nMaterial that was removed, or moved to a topic or another conversation,\nis not in it.",
+        "properties": {
+          "materials": {
+            "items": {
+              "$ref": "#/components/schemas/MaterialTitle"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "materials"
+        ],
+        "type": "object"
+      },
       "AttachmentListResponse": {
         "properties": {
           "attachments": {
@@ -727,15 +742,33 @@
       "ChannelLinkCodeResponse": {
         "description": "A short-lived, single-use channel link code.",
         "properties": {
+          "agent_id": {
+            "description": "The agent the chat will talk to; absent for `gateway`, the default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "expires_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "home_target": {
+            "description": "Where else the chat's replies will be sent; absent for the chat alone."
           },
           "integration": {
             "type": "string"
           },
           "link_code": {
             "type": "string"
+          },
+          "topic_id": {
+            "description": "The topic the chat will be linked to; absent for the general scope.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2102,7 +2135,7 @@
             ]
           },
           "scope_kind": {
-            "description": "What may use the secret: `global` for anything in the installation,\n`plugin` or `provider` for the one `scope_id` names, or `site` for the\none website it may be entered on.",
+            "description": "What the secret is for: `global` for anything in the installation,\n`plugin` for the one plugin `scope_id` names, `site` for the one\nwebsite it may be entered on, or `provider` for a model provider's\nkey, which is given to no plugin or website. `provider` does not hold\nthe key to the provider `scope_id` names: any provider the person's\nconfiguration points at the key sends it.",
             "type": "string"
           },
           "value": {
@@ -3275,6 +3308,17 @@
             ],
             "description": "The default effort the model's listing gives, where a turn on the\nmodel takes it when nothing else names one. Unset where the listing\ngives none, or gives a reasoning switch's on or off that the control\nserving the model does not take; a reader of the listing's own value\nwould otherwise show a level the listing never named."
           },
+          "served_default": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Effort"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The effort a turn on the model is served where neither its caller\nnor its session names one: the model's own default, else its\nlisting's, as the model takes it. A level the model lacks is given\nas the level it is clamped to, and a reasoning switch's as the level\nasked, which reads as on unless it is `off`. Unset where no source\ngives a default or no request carries one, and the model then\nreasons as its provider has it reason."
+          },
           "switch_on": {
             "anyOf": [
               {
@@ -3685,7 +3729,7 @@
             ]
           },
           "scope_kind": {
-            "description": "What may use the secret: `global` for anything in the installation,\n`plugin` or `provider` for the one `scope_id` names, or `site` for the\none website it may be entered on.",
+            "description": "What the secret is for: `global` for anything in the installation,\n`plugin` for the one plugin `scope_id` names, `site` for the one\nwebsite it may be entered on, or `provider` for a model provider's\nkey, which is given to no plugin or website. `provider` does not hold\nthe key to the provider `scope_id` names: any provider the person's\nconfiguration points at the key sends it.",
             "type": "string"
           }
         },
@@ -4618,6 +4662,23 @@
           "content_text",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "MaterialTitle": {
+        "description": "A material as a list of what is attached names it, without its text.",
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title"
         ],
         "type": "object"
       },
@@ -9043,6 +9104,16 @@
         "additionalProperties": false,
         "description": "Replaces the list of wrappers around the install's provider calls.",
         "properties": {
+          "replaces": {
+            "description": "The saved list this one was made from, as it was read. Given, the\nsave is refused where another list has been saved since.",
+            "items": {
+              "$ref": "#/components/schemas/ProviderWrapperChoice"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "wrappers": {
             "description": "The wrappers in the order a request passes them; its reply passes\nthem in reverse. An empty list places none.",
             "items": {
@@ -9794,6 +9865,13 @@
           "managed_backend": {
             "$ref": "#/components/schemas/ManagedSecretEncryptionDiagnostics"
           },
+          "problems": {
+            "description": "The active secrets among them that need the person's attention.",
+            "items": {
+              "$ref": "#/components/schemas/SecretProblem"
+            },
+            "type": "array"
+          },
           "secrets": {
             "items": {
               "$ref": "#/components/schemas/SecretResponse"
@@ -9803,9 +9881,50 @@
         },
         "required": [
           "secrets",
+          "problems",
           "managed_backend"
         ],
         "type": "object"
+      },
+      "SecretProblem": {
+        "description": "A stored secret that cannot be used, or that Swage does not hide.",
+        "properties": {
+          "detail": {
+            "description": "What is wrong and what can be done about it, in words for the person.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SecretProblemKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "secret_id",
+          "name",
+          "kind",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "SecretProblemKind": {
+        "oneOf": [
+          {
+            "const": "unreadable",
+            "description": "Its value cannot be read, so what needs it may not work.",
+            "type": "string"
+          },
+          {
+            "const": "too_short_to_hide",
+            "description": "Its value is so short that it is left as it is wherever it appears.",
+            "type": "string"
+          }
+        ]
       },
       "SecretResponse": {
         "properties": {
@@ -10554,7 +10673,7 @@
             "type": "object"
           },
           {
-            "description": "A session row may have changed or entered or left a list. Refetch\nsession lists to read the current rows from the gateway.",
+            "description": "A session row may have changed or entered or left a list, or what\nthe session holds beside its messages changed: its model, its\neffort, its branches. Refetch session lists to read the current rows\nfrom the gateway, and in a view of the session, what it shows of\nthose.",
             "properties": {
               "session_id": {
                 "format": "uuid",
@@ -10562,6 +10681,24 @@
               },
               "type": {
                 "const": "session_updated",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The reference material attached to a session changed: some was\nattached, removed, restored or moved. A view that lists the session's\nmaterial refetches the list. No session list changes with it, and a\nturn's start and end are not told this way, so the list is read only\nwhen it may have changed.",
+            "properties": {
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "session_materials_changed",
                 "type": "string"
               }
             },
@@ -10585,7 +10722,7 @@
             "type": "object"
           },
           {
-            "description": "Topics or install settings changed. Refetch their current readings.",
+            "description": "The topics there are, what a topic is set up with (its folders and\nits default surfaces among it), or install settings changed. Refetch\ntheir current readings.",
             "properties": {
               "type": {
                 "const": "settings_changed",
@@ -20111,6 +20248,38 @@
           }
         },
         "summary": "List the reference material attached to a conversation, each with its status."
+      }
+    },
+    "/api/sessions/{id}/materials/attached": {
+      "get": {
+        "operationId": "list_attached_materials",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachedMaterialsResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the reference material attached to a conversation now, by title and without its text."
       }
     },
     "/api/sessions/{session_id}/surfaces": {

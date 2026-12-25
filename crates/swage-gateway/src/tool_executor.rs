@@ -708,6 +708,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         }
         // What the call was given is among the places its context reaches.
         let mut gateway_ctx = self.file_access_context(ctx).await;
+        let started = chrono::Utc::now();
         let mut result = self
             .run_call(tool, tool_name, &params, ctx, &mut gateway_ctx)
             .await?;
@@ -720,7 +721,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 access.explain(tool, &mut result).await;
             }
             if let Some(sandbox) = &self.turn_sandbox {
-                crate::tool::sandbox_refusal::explain(&params, &mut result, sandbox).await;
+                crate::tool::sandbox_refusal::explain(&params, &mut result, sandbox, started).await;
             }
         }
         crate::tool::result_images::save_result_images(

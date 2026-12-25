@@ -307,7 +307,17 @@ pub(crate) async fn list_topics(
     })
 }
 
-/// Create a topic, recorded as `caller`'s.
+/// Tell every open view that the topics there are, or what one of them is
+/// set up with, changed. A view that shows topics reads them again on this
+/// signal, so a change reaches it whichever client or agent made it.
+pub(crate) fn announce_topics_changed(state: &AppState) {
+    let _ = state
+        .broadcast
+        .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+}
+
+/// Create a topic, recorded as `caller`'s, and tell every open view of the
+/// topics.
 pub(crate) async fn create_topic(
     state: &AppState,
     request: CreateTopicRequest,
@@ -317,6 +327,7 @@ pub(crate) async fn create_topic(
     let topic = TopicService::for_gateway(state)
         .create_topic(request)
         .await?;
+    announce_topics_changed(state);
     record_callers_change(
         state,
         caller,
@@ -334,8 +345,9 @@ pub(crate) async fn create_topic(
     Ok(topic)
 }
 
-/// Delete a topic and every conversation in it, recorded as `caller`'s.
-/// What is running in it is stopped first ([`crate::removal`]).
+/// Delete a topic and every conversation in it, recorded as `caller`'s, and
+/// tell every open view of the topics. What is running in it is stopped
+/// first ([`crate::removal`]).
 pub(crate) async fn delete_topic(
     state: &AppState,
     id: Uuid,
@@ -343,6 +355,7 @@ pub(crate) async fn delete_topic(
 ) -> Result<(), GatewayError> {
     let topic = TopicService::for_gateway(state).get_topic(id).await?;
     crate::removal::remove_topic(state, id, caller).await?;
+    announce_topics_changed(state);
     record_callers_change(
         state,
         caller,
@@ -372,9 +385,7 @@ pub(crate) async fn update_topic(
     let topic = service.update_topic(id, request).await?;
     let current = topic_fields(&topic);
     if prior != current {
-        let _ = state
-            .broadcast
-            .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+        announce_topics_changed(state);
         let (source, session_id) = caller.audit_fields();
         record_config_change(
             state,

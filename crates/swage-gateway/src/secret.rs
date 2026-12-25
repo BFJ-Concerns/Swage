@@ -23,6 +23,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use swage_core::secret_masking::{SHORTEST_MASKED_SECRET, is_long_enough_to_mask};
 use swage_core::{GatewayError, StorageError};
 use swage_storage::{
     NewAuditEvent, NewSecretRecord, SecretRecord, managed_secret_encryption_diagnostics,
@@ -64,9 +65,12 @@ const KINDS_SWAGE_PRESENTS: &[(&str, &str)] = &[
     ("oauth_refresh_token", "a sign-in's token"),
 ];
 
+/// The owner of a secret an installed program keeps for itself.
+const HARNESS_OWNER: &str = "harness";
+
 pub use swage_protocol::hosting::{
     CreateSecretRequest, GenerateSecretRequest, RotateSecretRequest, SecretListResponse,
-    SecretResponse, SecretValidationResponse,
+    SecretProblem, SecretProblemKind, SecretResponse, SecretValidationResponse,
 };
 
 #[derive(Clone)]
@@ -261,14 +265,41 @@ impl SecretManager {
         secret_response(record, shown)
     }
 
-    /// Have the store mask a value it is about to be given. The read of
-    /// every value that follows the change
-    /// ([`Self::refresh_registered_values`]) can fail and leave the set as
-    /// it was, or never run if the request ends first.
-    fn mask_from_now(&self, value: Option<&str>) {
-        if let Some(value) = value {
-            self.storage.registered_secret_values().include(value);
+    /// Make `change`, which gives the secret `id` the value `value`, masked
+    /// from before it is written. The reading that follows a change can fail,
+    /// or never run if the request ends first, and the value stays masked
+    /// then. One the store refused stops being masked.
+    async fn store_value<T>(
+        &self,
+        id: Uuid,
+        value: Option<String>,
+        change: impl Future<Output = Result<T, StorageError>>,
+    ) -> Result<T, GatewayError> {
+        let held = value.map(|value| self.storage.registered_secret_values().hold(&value));
+        let stored = change.await;
+        match (&stored, held) {
+            (Ok(_), Some(held)) => held.stored_as(id),
+            (Ok(_), None) => {}
+            (Err(_), held) => {
+                drop(held);
+                self.refresh_registered_values().await;
+            }
         }
+        stored.map_err(GatewayError::Storage)
+    }
+
+    /// Write one secret's record and value to the store. The caller records
+    /// the change and refreshes what is masked.
+    pub(crate) async fn store_secret(
+        &self,
+        secret: NewSecretRecord,
+    ) -> Result<SecretRecord, GatewayError> {
+        self.store_value(
+            secret.id,
+            secret.value.clone(),
+            self.storage.create_secret(secret),
+        )
+        .await
     }
 
     pub async fn create_secret(
@@ -290,12 +321,7 @@ impl SecretManager {
         prepared: NewSecretRecord,
     ) -> Result<SecretResponse, GatewayError> {
         let value = prepared.value.clone();
-        self.mask_from_now(value.as_deref());
-        let record = self
-            .storage
-            .create_secret(prepared)
-            .await
-            .map_err(GatewayError::Storage)?;
+        let record = self.store_secret(prepared).await?;
         self.storage
             .create_audit_event(self.management_event(
                 SecretAuditSubject::from(&record),
@@ -344,16 +370,18 @@ impl SecretManager {
     }
 
     pub async fn list_secrets(&self) -> Result<SecretListResponse, GatewayError> {
-        let secrets = self
+        let records = self
             .storage
             .list_secrets()
             .await
-            .map_err(GatewayError::Storage)?
-            .into_iter()
-            .map(|record| secret_response(record, None))
-            .collect();
+            .map_err(GatewayError::Storage)?;
+        let problems = self.problems(&records).await;
         Ok(SecretListResponse {
-            secrets,
+            secrets: records
+                .into_iter()
+                .map(|record| secret_response(record, None))
+                .collect(),
+            problems,
             managed_backend: managed_secret_encryption_diagnostics(),
         })
     }
@@ -399,12 +427,17 @@ impl SecretManager {
             metadata,
         };
         validate_rotation(&existing, &rotation)?;
-        self.mask_from_now(request.value.as_deref());
         let rotated = self
-            .storage
-            .rotate_secret(id, rotation, self.caller.caller().secret_change_maker())
-            .await
-            .map_err(GatewayError::Storage)?;
+            .store_value(
+                id,
+                request.value.clone(),
+                self.storage.rotate_secret(
+                    id,
+                    rotation,
+                    self.caller.caller().secret_change_maker(),
+                ),
+            )
+            .await?;
         self.storage
             .create_audit_event(self.management_event(
                 SecretAuditSubject::from(&rotated),
@@ -581,11 +614,50 @@ impl SecretManager {
         })
     }
 
+    /// The active secrets among `records` that Swage cannot read, or whose
+    /// value is too short to be masked. The two tokens Codex keeps are left
+    /// out: there are none to read until somebody signs in to it.
+    async fn problems(&self, records: &[SecretRecord]) -> Vec<SecretProblem> {
+        let mut problems = Vec::new();
+        for record in records
+            .iter()
+            .filter(|record| record.status == "active" && record.owner_kind != HARNESS_OWNER)
+        {
+            let (kind, detail) = match self.read_backend_value(record).await {
+                Ok(BackendValue { value, .. }) if is_long_enough_to_mask(&value) => continue,
+                Ok(BackendValue { value, .. }) if !value.is_empty() => (
+                    SecretProblemKind::TooShortToHide,
+                    format!(
+                        "Its value has fewer than {SHORTEST_MASKED_SECRET} characters, so Swage \
+                         does not hide it in what it records and shows."
+                    ),
+                ),
+                _ => (SecretProblemKind::Unreadable, unreadable_detail(record)),
+            };
+            problems.push(SecretProblem {
+                secret_id: record.id,
+                name: record.name.clone(),
+                kind,
+                detail,
+            });
+        }
+        problems
+    }
+
+    /// Read what is masked as the gateway starts, before it records
+    /// anything, and log each secret that will not be masked.
+    pub(crate) async fn read_registered_values_at_start(&self) -> Result<(), GatewayError> {
+        self.known_values().await?;
+        for problem in self.list_secrets().await?.problems {
+            tracing::warn!(secret = %problem.name, "a stored secret needs attention: {}", problem.detail);
+        }
+        Ok(())
+    }
+
     /// Read every active secret's current value from its backend and make
     /// it the set the store masks out of what it records. Called whenever
-    /// the set may have changed, and at startup; a failed read leaves the
-    /// set as it was and is logged, since the change it follows has already
-    /// been made.
+    /// the set may have changed; a failed read leaves the set as it was and
+    /// is logged, since the change it follows has already been made.
     pub async fn refresh_registered_values(&self) {
         if let Err(error) = self.known_values().await {
             tracing::warn!(%error, "registered secret values could not be read; record masking keeps the previous set");
@@ -595,11 +667,13 @@ impl SecretManager {
     /// Every active secret's current value, for redacting captured provider
     /// traffic. Read from the backends at call time — the same reads
     /// `resolve` makes — so a value that changed since the last turn is
-    /// redacted under its new form. A backend that cannot currently be read
-    /// (an env variable unset, a file not yet written) contributes nothing
-    /// rather than failing the capture. The values read become the set the
-    /// store masks out of every record it writes.
+    /// redacted under its new form. A secret that cannot be read now (its
+    /// encryption key changed, an env variable unset, a file not yet written)
+    /// says nothing about the others: it keeps the last value read for it, or
+    /// contributes nothing. The values read become the set the store masks
+    /// out of every record it writes.
     pub async fn known_values(&self) -> Result<Vec<String>, GatewayError> {
+        let reading = self.storage.registered_secret_values().begin_read();
         let records = self
             .storage
             .list_secrets()
@@ -610,18 +684,17 @@ impl SecretManager {
             .into_iter()
             .filter(|record| record.status == "active")
         {
-            match self.read_backend_value(&record).await {
-                Ok(BackendValue { value, .. }) if !value.is_empty() => values.push(value),
-                Ok(_) => {}
-                // A managed value that cannot be read is corruption; an
-                // external backend that is merely absent is not.
-                Err(error) if record.backend_kind == MANAGED_BACKEND => return Err(error),
-                Err(_) => {}
-            }
+            // A file read as it is being rewritten can be empty, which is no
+            // more a value than a file that is not there.
+            let value = self
+                .read_backend_value(&record)
+                .await
+                .ok()
+                .map(|read| read.value)
+                .filter(|value| !value.is_empty());
+            values.push((record.id, value));
         }
-        let registered = self.storage.registered_secret_values();
-        registered.replace(values);
-        Ok(registered.current().as_ref().clone())
+        Ok(reading.finish(values).as_ref().clone())
     }
 
     /// Bring a harness-owned credential store under governance: the Codex
@@ -643,7 +716,7 @@ impl SecretManager {
                 self.ensure_file_secret(FileSecretSpec {
                     name,
                     material_kind,
-                    owner_kind: "harness",
+                    owner_kind: HARNESS_OWNER,
                     scope_kind: "provider",
                     scope_id: Some("codex"),
                     path: &auth_store,
@@ -851,6 +924,25 @@ struct FileSecretSpec<'a> {
     scope_id: Option<&'a str>,
     path: &'a Path,
     json_pointer: Option<&'a str>,
+}
+
+/// Why the value of `record` could not be read and what to do, for a person.
+fn unreadable_detail(record: &SecretRecord) -> String {
+    let from = record.external_reference.as_deref().unwrap_or_default();
+    match record.backend_kind.as_str() {
+        ENV_BACKEND => format!(
+            "Swage cannot read it, so what uses it may not work: the environment variable \
+             {from} is not set where Swage runs. Set it and restart Swage."
+        ),
+        FILE_BACKEND => format!(
+            "Swage cannot read it, so what uses it may not work: the file {from} is missing, \
+             cannot be opened, or does not hold the value where this secret looks for it."
+        ),
+        _ => "Swage cannot read it, so what uses it may not work: it was stored under another \
+              encryption key, or what was stored is damaged. Give it its value again, or put the \
+              earlier key back and restart Swage."
+            .into(),
+    }
 }
 
 /// Read a `file` secret: the file at `external_reference`, re-read on every
@@ -1473,6 +1565,100 @@ pub(crate) mod tests {
 
         manager.revoke_secret(secret.id).await.unwrap();
         assert_eq!(masked(&storage), "key registered-now-value");
+    }
+
+    /// A value the store refuses does not stay masked, and the secrets that
+    /// are stored do.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_value_is_not_left_masked() {
+        let mut guard = with_secret_env().await;
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage.clone());
+        let creation = |name: &str, value: &str| CreateSecretRequest {
+            name: name.into(),
+            material_kind: "token".into(),
+            owner_kind: PERSON_OWNER.into(),
+            backend_kind: MANAGED_BACKEND.into(),
+            scope_kind: GLOBAL_SCOPE.into(),
+            scope_id: None,
+            metadata: None,
+            value: Some(value.into()),
+            external_reference: None,
+        };
+        let stored = manager
+            .create_secret(creation("stored", "stored-value"))
+            .await
+            .unwrap();
+        guard.remove_managed_secret_key();
+        manager
+            .create_secret(creation("refused", "refused-value"))
+            .await
+            .expect_err("nothing can be encrypted without the key");
+        let request = RotateSecretRequest {
+            value: Some("refused-rotation".into()),
+            external_reference: None,
+            metadata: None,
+        };
+        manager
+            .rotate_secret(stored.id, request)
+            .await
+            .expect_err("nothing can be encrypted without the key");
+        assert_eq!(
+            *storage.registered_secret_values().current(),
+            ["stored-value"],
+            "a secret that has stopped being readable keeps its last value"
+        );
+    }
+
+    /// The listing names what the person should look at: a secret that cannot
+    /// be read, by what it is read from, and one too short to be masked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_listing_names_each_secret_that_is_unreadable_or_too_short() {
+        let _guard = with_secret_env().await;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage);
+        let absent = dir.path().join("absent");
+        manager
+            .create_secret(file_secret("codex's own", &absent, None))
+            .await
+            .unwrap();
+        manager
+            .create_secret(CreateSecretRequest {
+                owner_kind: PERSON_OWNER.into(),
+                ..file_secret("missing file", &absent, None)
+            })
+            .await
+            .unwrap();
+        for (name, value) in [("short", "ab1"), ("sound", "1234")] {
+            manager
+                .create_secret(CreateSecretRequest {
+                    name: name.into(),
+                    material_kind: "password".into(),
+                    owner_kind: PERSON_OWNER.into(),
+                    backend_kind: MANAGED_BACKEND.into(),
+                    scope_kind: GLOBAL_SCOPE.into(),
+                    scope_id: None,
+                    metadata: None,
+                    value: Some(value.into()),
+                    external_reference: None,
+                })
+                .await
+                .unwrap();
+        }
+        let mut problems = manager.list_secrets().await.unwrap().problems;
+        problems.sort_by(|a, b| a.name.cmp(&b.name));
+        let named: Vec<_> = problems.iter().map(|p| (p.name.as_str(), p.kind)).collect();
+        assert_eq!(
+            named,
+            [
+                ("missing file", SecretProblemKind::Unreadable),
+                ("short", SecretProblemKind::TooShortToHide),
+            ]
+        );
+        assert!(problems[0].detail.contains(&*absent.to_string_lossy()));
+        assert!(!problems[1].detail.contains("ab1"));
+        assert_eq!(manager.known_values().await.unwrap(), ["1234"]);
     }
 
     /// Redaction reads every backend the same way resolution does, and an

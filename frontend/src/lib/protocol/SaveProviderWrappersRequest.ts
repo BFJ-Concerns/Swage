@@ -9,4 +9,9 @@ export type SaveProviderWrappersRequest = {
  * The wrappers in the order a request passes them; its reply passes
  * them in reverse. An empty list places none.
  */
-wrappers: Array<ProviderWrapperChoice>, };
+wrappers: Array<ProviderWrapperChoice>,
+/**
+ * The saved list this one was made from, as it was read. Given, the
+ * save is refused where another list has been saved since.
+ */
+replaces?: Array<ProviderWrapperChoice> | null, };

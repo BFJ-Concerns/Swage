@@ -235,6 +235,26 @@ describe("createTopic", () => {
     expect(store.currentTopic?.id).toBe("proj-new");
   });
 
+  it("lists a new topic once where its announcement was answered before its creation was", async () => {
+    const store = createTopicStore();
+    vi.mocked(api.listTopics).mockResolvedValueOnce([topicA]);
+    await store.loadTopics();
+
+    // The gateway tells every open view of the topic before it answers the
+    // one that made it, and the list read on that signal can finish first.
+    const newTopic = makeTopic("proj-b", "Topic B");
+    let answer!: (topic: typeof topicA) => void;
+    vi.mocked(api.createTopic).mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    const creating = store.createTopic("Topic B");
+    vi.mocked(api.listTopics).mockResolvedValueOnce([topicA, newTopic]);
+    await store.loadTopics();
+    answer(newTopic);
+    await creating;
+
+    expect(store.topics.map((topic) => topic.id)).toEqual(["proj-a", "proj-b"]);
+    expect(store.currentTopic?.id).toBe("proj-b");
+  });
+
   it("adds the new topic to an existing list", async () => {
     const store = createTopicStore();
     vi.mocked(api.listTopics).mockResolvedValueOnce([topicA]);

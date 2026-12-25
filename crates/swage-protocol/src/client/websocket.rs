@@ -432,12 +432,23 @@ pub enum ServerEvent {
     WorkflowRunUpdated { run_id: Uuid },
     /// A schedule or its run history changed. Refetch the schedules on display.
     SchedulesChanged,
-    /// A session row may have changed or entered or left a list. Refetch
-    /// session lists to read the current rows from the gateway.
+    /// A session row may have changed or entered or left a list, or what
+    /// the session holds beside its messages changed: its model, its
+    /// effort, its branches. Refetch session lists to read the current rows
+    /// from the gateway, and in a view of the session, what it shows of
+    /// those.
     SessionUpdated { session_id: Uuid },
+    /// The reference material attached to a session changed: some was
+    /// attached, removed, restored or moved. A view that lists the session's
+    /// material refetches the list. No session list changes with it, and a
+    /// turn's start and end are not told this way, so the list is read only
+    /// when it may have changed.
+    SessionMaterialsChanged { session_id: Uuid },
     /// Agent pickers refetch their effective definitions after a mutation.
     AgentDefinitionsChanged,
-    /// Topics or install settings changed. Refetch their current readings.
+    /// The topics there are, what a topic is set up with (its folders and
+    /// its default surfaces among it), or install settings changed. Refetch
+    /// their current readings.
     SettingsChanged,
     /// A message was recorded on a conversation by something other than the
     /// person at this client — a schedule's brief, a delegation's completion

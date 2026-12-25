@@ -51,7 +51,7 @@ pub use delivered_material::{
     DeliveredMaterialFrame,
 };
 pub use dispatch::{DispatchContextComposition, validate_context_assembly_name};
-pub use effort::{EffortControl, ResolvedEffort, resolve_effort};
+pub use effort::{EffortControl, ResolvedEffort, resolve_effort, served_effort_level};
 pub use error::{
     ApprovalTimeoutPolicy, DelegateCompletionMode, DelegationRequest, GatewayError, HookError,
     LocationRequest, PausedCall, PermissionDeniedReason, ProviderError, QuestionTimer,

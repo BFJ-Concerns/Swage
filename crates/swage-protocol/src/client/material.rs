@@ -105,3 +105,16 @@ pub struct MaterialResponse {
 pub struct MaterialListResponse {
     pub materials: Vec<MaterialResponse>,
 }
+/// A material as a list of what is attached names it, without its text.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+pub struct MaterialTitle {
+    pub id: Uuid,
+    pub title: String,
+}
+/// The reference material attached to a conversation now, oldest first.
+/// Material that was removed, or moved to a topic or another conversation,
+/// is not in it.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+pub struct AttachedMaterialsResponse {
+    pub materials: Vec<MaterialTitle>,
+}

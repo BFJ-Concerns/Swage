@@ -6,6 +6,7 @@ use crate::service::WorkspacePlace;
 use crate::turn::managed_scratch_workspace;
 use swage_protocol::client::question::LocationAccess;
 pub(crate) use swage_tool::filesystem_authority::WorkspacePathAccess as TrustedWorkspacePath;
+use swage_tool::filesystem_authority::{FilesystemAuthority, LocationDecision};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WorkspacePermissionSummary {
@@ -239,6 +240,40 @@ impl TrustedWorkspacePolicy {
         }
         policy
     }
+
+    /// Whether the attached folder nearest to `path`, a path with every link
+    /// resolved, lets agents write there, or `None` where no attached folder
+    /// holds it. A folder attached inside another answers for what is in it,
+    /// as it does for a command and a file tool of the conversation itself.
+    pub(super) fn nearest_attachment_allows_write(&self, path: &Path) -> Option<bool> {
+        let attachments: Vec<_> = self
+            .active_workspace
+            .iter()
+            .chain(&self.attachments)
+            .cloned()
+            .chain(
+                self.read_only_limits
+                    .iter()
+                    .map(|limit| TrustedWorkspacePath {
+                        path: limit.canonicalize().unwrap_or_else(|_| limit.clone()),
+                        is_trusted: false,
+                        can_read: false,
+                        can_write: false,
+                    }),
+            )
+            .collect();
+        let authority = FilesystemAuthority {
+            writable_roots: &[],
+            attachments: &attachments,
+            remembered: &[],
+            masked_paths: &[],
+        };
+        match authority.resolve(path, LocationAccess::Write) {
+            LocationDecision::Granted(_) => Some(true),
+            LocationDecision::ReadOnlyWorkspace(_) => Some(false),
+            LocationDecision::Unanswered => None,
+        }
+    }
 }
 
 /// Resolve a worker placement without widening the dispatching context's
@@ -306,13 +341,17 @@ pub(crate) async fn resolve_authorised_worker_directory(
             .is_some_and(|place| candidate.starts_with(place))
     };
 
+    // Which grant covers the place says that the worker may work there; the
+    // attached folder nearest to it says whether it may write.
+    let attached_write = policy.nearest_attachment_allows_write(&candidate);
+
     // A placed worker's exact directory is its complete filesystem authority.
     // Do not let a nested dispatch fall back to the wider topic policy.
     if let Some(placement) = inherited_placement {
         if within(&placement.path) {
             return Ok(ResolvedWorkerDirectory {
                 path: candidate,
-                can_write: placement.can_write,
+                can_write: attached_write.unwrap_or(placement.can_write),
                 authority_path: placement.authority_path.clone(),
                 authority_context_id: placement.authority_context_id,
             });
@@ -323,16 +362,16 @@ pub(crate) async fn resolve_authorised_worker_directory(
         ));
     }
 
-    if let Some(grant) = policy
+    if policy
         .active_workspace
         .iter()
         .chain(policy.attachments.iter())
-        .find(|grant| within(&grant.path))
+        .any(|grant| within(&grant.path))
     {
         return Ok(ResolvedWorkerDirectory {
             authority_path: candidate.clone(),
             path: candidate,
-            can_write: grant.can_write,
+            can_write: attached_write.unwrap_or(false),
             authority_context_id: context_id,
         });
     }
@@ -340,7 +379,7 @@ pub(crate) async fn resolve_authorised_worker_directory(
         return Ok(ResolvedWorkerDirectory {
             authority_path: candidate.clone(),
             path: candidate,
-            can_write: true,
+            can_write: attached_write.unwrap_or(true),
             authority_context_id: context_id,
         });
     }
@@ -353,9 +392,11 @@ pub(crate) async fn resolve_authorised_worker_directory(
         return Ok(ResolvedWorkerDirectory {
             authority_path: candidate.clone(),
             path: candidate,
-            can_write: covering_locations
-                .iter()
-                .any(|(_, access)| *access == LocationAccess::Write),
+            // An answer never opens a folder kept read-only to a write.
+            can_write: attached_write != Some(false)
+                && covering_locations
+                    .iter()
+                    .any(|(_, access)| *access == LocationAccess::Write),
             authority_context_id: context_id,
         });
     }
@@ -428,8 +469,16 @@ pub(crate) async fn reauthorise_recorded_placement(
     )
     .await
     .map_err(|error| format!("worker placement is no longer authorised: {error}"))?;
+    // The directory may lie deeper than what it was authorised by, with an
+    // attached folder of its own nearer to it.
+    let place = crate::tool::workspace::place_still_named(&state.config_root, &recorded.path)
+        .unwrap_or_else(|| recorded.path.clone());
+    let attached_write =
+        load_trusted_workspace_policy(&state.storage, topic_id, active_workspace_attachment_id)
+            .await
+            .nearest_attachment_allows_write(&place);
     Ok(ResolvedWorkerDirectory {
-        can_write: authority.can_write,
+        can_write: attached_write.unwrap_or(authority.can_write),
         authority_path: authority.path,
         ..recorded
     })

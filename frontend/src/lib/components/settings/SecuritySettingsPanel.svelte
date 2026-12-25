@@ -10,6 +10,7 @@
   import type { PermissionPreset } from "../../protocol/PermissionPreset";
   import ApprovalToolPicker from "./ApprovalToolPicker.svelte";
   import RememberedAnswers from "./RememberedAnswers.svelte";
+  import StoredSecretProblems from "./StoredSecretProblems.svelte";
   import WaitsForYesList from "./WaitsForYesList.svelte";
   import WebsitePasswords from "./WebsitePasswords.svelte";
   import { CHECK_LABELS, relaxedBy } from "../../security-settings";
@@ -277,7 +278,7 @@
 </section>
 
 <RememberedAnswers {topicId} />
-{#if !topicId}<WebsitePasswords />{/if}
+{#if !topicId}<StoredSecretProblems /><WebsitePasswords />{/if}
 
 <style>
   .in-force {

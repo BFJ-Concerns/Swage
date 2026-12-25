@@ -26,6 +26,7 @@ use swage_core::SandboxError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::socket::SocketManager;
 
@@ -102,6 +103,40 @@ pub struct EgressSetup {
     pub gateway_port: Option<u16>,
 }
 
+/// What decides and records a kept process's connections: the setup of the
+/// turn that last called it, for as long as that turn runs.
+#[derive(Clone)]
+pub struct TurnEgress {
+    pub setup: EgressSetup,
+    /// Cancelled when the turn ends, however it ends.
+    pub ended: CancellationToken,
+}
+
+impl TurnEgress {
+    /// For a proxy that is dropped with what it serves.
+    fn until_dropped(setup: EgressSetup) -> Self {
+        Self {
+            setup,
+            ended: CancellationToken::new(),
+        }
+    }
+}
+
+/// Refuses whatever a kept process asks for once its turn has ended: no turn
+/// is there for the connection to be decided for.
+struct TurnEnded;
+
+#[async_trait]
+impl EgressPolicy for TurnEnded {
+    async fn decide(&self, _: &EgressRequest) -> EgressVerdict {
+        EgressVerdict::Refused {
+            reason: "the turn that called this process has ended, and it has the network only \
+                     while a turn that called it runs"
+                .into(),
+        }
+    }
+}
+
 /// The address a connection to this machine's own `gateway_port` would go
 /// to, where `addresses` hold one.
 fn gateway_address(addresses: &[SocketAddr], gateway_port: Option<u16>) -> Option<SocketAddr> {
@@ -144,36 +179,64 @@ fn is_this_machine(address: IpAddr) -> bool {
 pub struct EgressProxy {
     socket: SocketManager,
     /// What the next accepted connection is decided and recorded under.
-    setup: Arc<std::sync::RwLock<EgressSetup>>,
+    serving: Arc<std::sync::RwLock<Serving>>,
     accept_task: JoinHandle<()>,
     /// Flipped when the proxy is dropped; every connection task watches it
     /// and stops, so no accepted connection outlives the sandbox.
     closing: tokio::sync::watch::Sender<bool>,
 }
 
+/// The turn a proxy serves, and what ends the connections made in it: the
+/// turn's end, or another turn's call.
+struct Serving {
+    turn: TurnEgress,
+    cut: CancellationToken,
+}
+
+impl Serving {
+    fn new(turn: TurnEgress) -> Self {
+        let cut = turn.ended.child_token();
+        Self { turn, cut }
+    }
+}
+
 impl EgressProxy {
-    /// Bind the proxy's socket and start serving it.
+    /// Bind the proxy's socket and start serving it, for a command that ends
+    /// with its turn.
     pub fn start(setup: EgressSetup) -> Result<Self, SandboxError> {
+        Self::start_for_turn(TurnEgress::until_dropped(setup))
+    }
+
+    /// Bind the proxy's socket and start serving it, for a process that
+    /// outlives the turn it is started in: `turn` decides its connections
+    /// until it ends or [`Self::serve_under`] names another.
+    pub fn start_for_turn(turn: TurnEgress) -> Result<Self, SandboxError> {
         let (socket, listener) = SocketManager::create("swage-egress")?;
         let (closing, closed) = tokio::sync::watch::channel(false);
-        let setup = Arc::new(std::sync::RwLock::new(setup));
-        let accept_task = tokio::spawn(accept_loop(listener, Arc::clone(&setup), closed));
+        let serving = Arc::new(std::sync::RwLock::new(Serving::new(turn)));
+        let accept_task = tokio::spawn(accept_loop(listener, Arc::clone(&serving), closed));
         Ok(Self {
             socket,
-            setup,
+            serving,
             accept_task,
             closing,
         })
     }
 
-    /// Decide and record every connection from now on under `setup`: for a
-    /// process that outlives the turn it was started in, whose connections
-    /// belong to the turn that last called it.
-    pub fn serve_under(&self, setup: EgressSetup) {
-        *self
-            .setup
+    /// Decide and record every connection from now on under `turn`, the one
+    /// that last called the process. What an earlier turn allowed says
+    /// nothing of this one, whose hosts may be others, so a connection made
+    /// in an earlier turn ends here and is asked for again.
+    pub fn serve_under(&self, turn: TurnEgress) {
+        let mut serving = self
+            .serving
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = setup;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Each call of one turn brings that turn's own policy.
+        if !Arc::ptr_eq(&serving.turn.setup.policy, &turn.setup.policy) {
+            serving.cut.cancel();
+            *serving = Serving::new(turn);
+        }
     }
 
     /// The socket path to bind into the sandbox and name in its environment.
@@ -191,16 +254,23 @@ impl Drop for EgressProxy {
 
 async fn accept_loop(
     listener: UnixListener,
-    setup: Arc<std::sync::RwLock<EgressSetup>>,
+    serving: Arc<std::sync::RwLock<Serving>>,
     closed: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                let setup = setup
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone();
+                let (mut setup, mut cut) = {
+                    let serving = serving
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    (serving.turn.setup.clone(), serving.cut.clone())
+                };
+                if cut.is_cancelled() {
+                    setup.policy = Arc::new(TurnEnded);
+                    // The refusal is still answered and recorded.
+                    cut = CancellationToken::new();
+                }
                 let mut closed = closed.clone();
                 tokio::spawn(async move {
                     tokio::select! {
@@ -209,6 +279,7 @@ async fn accept_loop(
                                 tracing::debug!(%error, "egress connection ended with an error");
                             }
                         }
+                        () = cut.cancelled() => {}
                         _ = closed.changed() => {}
                     }
                 });
@@ -383,6 +454,11 @@ fn find_head_end(buffer: &[u8]) -> Option<usize> {
         .map(|index| index + 4)
 }
 
+/// What a program is told of a destination the policy refused it.
+pub fn refused_destination(host: &str, port: u16, reason: &str) -> String {
+    format!("swage: {host}:{port} is not a destination this session may reach: {reason}")
+}
+
 async fn respond(stream: &mut UnixStream, status: &str, body: &str) -> std::io::Result<()> {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -463,10 +539,7 @@ async fn serve(mut stream: UnixStream, setup: EgressSetup) -> std::io::Result<()
         return respond(
             &mut stream,
             "403 Forbidden",
-            &format!(
-                "swage: {}:{} is not a destination this session may reach: {reason}",
-                request.host, request.port
-            ),
+            &refused_destination(&request.host, request.port, &reason),
         )
         .await;
     }
@@ -712,6 +785,88 @@ mod tests {
         assert!(ask(&setup, "127.0.0.1", "GET").await.contains("200"));
     }
 
+    /// What a turn allowed lasts as long as the turn: a connection a kept
+    /// process holds ends with it or at another turn's call, stays through
+    /// more calls of the same turn, and is asked for again after.
+    #[tokio::test]
+    async fn a_kept_process_has_its_connections_only_while_the_turn_that_called_it_runs() {
+        // A destination that says back what it is sent, for as long as it is.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut read, mut write) = stream.split();
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                });
+            }
+        });
+        let turn = |hosts| {
+            let (setup, recorded) = setup(hosts);
+            let ended = CancellationToken::new();
+            (TurnEgress { setup, ended }, recorded)
+        };
+        let open = async |proxy: &EgressProxy| {
+            let mut stream =
+                BufReader::new(UnixStream::connect(proxy.socket_path()).await.unwrap());
+            stream
+                .write_all(format!("CONNECT {address} HTTP/1.1\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut answer = String::new();
+            stream.read_line(&mut answer).await.unwrap();
+            if answer.contains(" 200 ") {
+                stream.read_line(&mut String::new()).await.unwrap();
+            }
+            (stream, answer)
+        };
+        let goes_on = async |stream: &mut BufReader<UnixStream>| {
+            let mut said = String::new();
+            stream.write_all(b"still here\n").await.is_ok()
+                && stream.read_line(&mut said).await.is_ok()
+                && said == "still here\n"
+        };
+
+        let (first, first_record) = turn(vec!["127.0.0.1"]);
+        let proxy = EgressProxy::start_for_turn(first.clone()).unwrap();
+        let (mut held, answer) = open(&proxy).await;
+        assert!(answer.contains(" 200 "), "{answer}");
+        proxy.serve_under(first.clone());
+        assert!(goes_on(&mut held).await, "the same turn calls again");
+
+        // The host is off the list by the next turn, though the last one is
+        // still winding up.
+        let (second, second_record) = turn(vec![]);
+        proxy.serve_under(second);
+        assert!(!goes_on(&mut held).await, "another turn calls");
+        assert!(open(&proxy).await.1.contains(" 403 "));
+        assert_eq!(second_record.0.lock().unwrap().len(), 1);
+
+        let (third, third_record) = turn(vec!["127.0.0.1"]);
+        proxy.serve_under(third.clone());
+        first.ended.cancel();
+        let (mut held, answer) = open(&proxy).await;
+        assert!(answer.contains(" 200 "), "{answer}");
+        assert!(
+            goes_on(&mut held).await,
+            "an earlier turn's end is nothing to it"
+        );
+        third.ended.cancel();
+        assert!(!goes_on(&mut held).await, "the turn has ended");
+        assert!(open(&proxy).await.1.contains(" 403 "));
+        proxy.serve_under(third);
+        assert!(open(&proxy).await.1.contains(" 403 "), "a late call of it");
+        assert_eq!(first_record.0.lock().unwrap().len(), 1);
+        let recorded: Vec<_> = third_record
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|connection| connection.verdict.is_allowed())
+            .collect();
+        assert_eq!(recorded, [true, false, false]);
+    }
+
     #[tokio::test]
     async fn a_connection_is_decided_and_recorded_under_the_setup_in_place_when_it_is_made() {
         let (address, _server) = echo_server().await;
@@ -729,7 +884,7 @@ mod tests {
             answer
         };
         assert!(ask().await.contains("403"));
-        proxy.serve_under(allowing);
+        proxy.serve_under(TurnEgress::until_dropped(allowing));
         assert!(ask().await.contains("200"));
         assert_eq!(first_record.0.lock().unwrap().len(), 1);
         assert_eq!(second_record.0.lock().unwrap().len(), 1);

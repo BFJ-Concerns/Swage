@@ -192,6 +192,7 @@ impl WorkspaceAttachmentService {
         let (source, session_id) = self.caller.config_change().audit_fields();
         let storage = Arc::clone(&self.storage);
         let grants = self.state.sandbox_grants.clone();
+        let state = self.state.clone();
         self.state
             .workspace_changes
             .spawn(async move {
@@ -223,6 +224,8 @@ impl WorkspaceAttachmentService {
                     .await
                     .map_err(workspace_change_error)?;
                 grants.changed();
+                // A topic's folders are part of what its settings show.
+                super::topic::announce_topics_changed(&state);
                 Ok(workspace)
             })
             .await

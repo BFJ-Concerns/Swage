@@ -19,7 +19,7 @@ import { MockWebSocket, installMockWebSocket } from "./fixtures/websocket";
 vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
 vi.mock("../api/materials", async (importOriginal) => ({
   ...await importOriginal<typeof import("../api/materials")>(),
-  listSessionMaterials: vi.fn(async () => []),
+  listAttachedMaterials: vi.fn(async () => []),
 }));
 
 const GIVEN_BACK = "Your message was not sent, because you pressed Stop.";

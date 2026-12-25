@@ -8,6 +8,7 @@ import type { AnswerWorkflowRunHoldResponse } from "./AnswerWorkflowRunHoldRespo
 import type { ApprovalDecisionRequest } from "./ApprovalDecisionRequest";
 import type { ApprovalDecisionResponse } from "./ApprovalDecisionResponse";
 import type { ApprovalListResponse } from "./ApprovalListResponse";
+import type { AttachedMaterialsResponse } from "./AttachedMaterialsResponse";
 import type { ChannelLinkCodeListResponse } from "./ChannelLinkCodeListResponse";
 import type { ChannelLinkCodeResponse } from "./ChannelLinkCodeResponse";
 import type { ChannelLinkListResponse } from "./ChannelLinkListResponse";
@@ -413,6 +414,11 @@ export async function resumeWorkflowRun(id: string): Promise<WorkflowRun> {
 /** List the reference material attached to a conversation, each with its status. */
 export async function listSessionMaterials(id: string): Promise<MaterialListResponse> {
   return request<MaterialListResponse>("GET", `/api/sessions/${encodeURIComponent(id)}/materials`);
+}
+
+/** List the reference material attached to a conversation now, by title and without its text. */
+export async function listAttachedMaterials(id: string): Promise<AttachedMaterialsResponse> {
+  return request<AttachedMaterialsResponse>("GET", `/api/sessions/${encodeURIComponent(id)}/materials/attached`);
 }
 
 /** Attach text as reference material to a conversation or a topic, under a title and a relative path. */
