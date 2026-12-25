@@ -262,6 +262,7 @@ fn create_request(
         session,
         routing: None,
         gate: None,
+        script: None,
     }
 }
 
@@ -1204,6 +1205,7 @@ async fn memory_curation_is_unavailable_to_new_and_stored_schedules() {
             creator: ScheduleCreator::User,
             delivery_routing: serde_json::to_value(DeliveryRoutingRequest::local_only()).unwrap(),
             gate: None,
+            script: None,
             next_run_at: None,
             last_run_at: None,
         })
@@ -1311,6 +1313,7 @@ async fn gate_skip_verdict_records_the_run_without_waking_the_main_model() {
                 criteria: Some("Run only when there are unreviewed alerts.".into()),
                 observations: Vec::new(),
             }),
+            script: None,
         },
         ScheduleCreator::User,
     )
@@ -1409,6 +1412,7 @@ async fn gate_run_verdict_proceeds_to_execution() {
                 criteria: None,
                 observations: Vec::new(),
             }),
+            script: None,
         },
         ScheduleCreator::User,
     )
@@ -1457,6 +1461,7 @@ async fn gate_failure_fails_the_run_instead_of_waking_the_main_model() {
                 criteria: None,
                 observations: Vec::new(),
             }),
+            script: None,
         },
         ScheduleCreator::User,
     )
@@ -1510,6 +1515,7 @@ async fn gate_model_must_exist_in_the_catalogue() {
                 criteria: None,
                 observations: Vec::new(),
             }),
+            script: None,
         },
         ScheduleCreator::User,
     )
@@ -1967,6 +1973,7 @@ async fn completed_runs_deliver_to_local_and_channel_targets() {
                 store_local_output: true,
             }),
             gate: None,
+            script: None,
         },
         ScheduleCreator::User,
     )
@@ -2115,6 +2122,7 @@ async fn surface_delivery_rejects_a_surface_of_another_session_and_any_fresh_pol
         session,
         routing: routing(),
         gate: None,
+        script: None,
     };
 
     let error = schedule::create_schedule(
@@ -2298,7 +2306,9 @@ async fn assert_shutdown_accounts_for_in_flight_schedule(
     assert_eq!(run.output_text.as_deref(), partial_output);
     assert_eq!(
         run.error_message.as_deref(),
-        Some("gateway stopped while schedule run was running"),
+        Some(
+            "Swage stopped while this run was going, so it did not finish. It is not run again by itself."
+        ),
         "a shutdown-cancelled schedule must name the interruption"
     );
     let deliveries = state.storage.list_delivery_records().await.unwrap();
@@ -2377,7 +2387,7 @@ async fn provider_failure_without_reply_keeps_its_existing_error() {
         assert!(turn.assistant_response.is_none());
         assert_eq!(
             run.error_message.as_deref(),
-            Some("runtime error: automated turn completed without assistant response")
+            Some("automated turn completed without assistant response")
         );
         let records = state.storage.list_delivery_records().await.unwrap();
         assert_eq!(records.len(), 1);
@@ -2476,7 +2486,7 @@ async fn restart_recovery_fails_runs_orphaned_by_a_previous_process() {
             run.error_message
                 .as_deref()
                 .unwrap()
-                .contains("gateway stopped")
+                .contains("Swage stopped")
         );
         assert!(run.completed_at.is_some());
         let records: Vec<_> = deliveries
@@ -2495,7 +2505,9 @@ async fn restart_recovery_fails_runs_orphaned_by_a_previous_process() {
         assert_eq!(record.error, run.error_message);
         assert_eq!(
             record.error.as_deref(),
-            Some("gateway stopped while schedule run was running")
+            Some(
+                "Swage stopped while this run was going, so it did not finish. It is not run again by itself."
+            )
         );
     }
     let existing: Vec<_> = deliveries
@@ -2944,6 +2956,30 @@ async fn a_run_that_fails_before_its_turn_starts_ends_that_turn() {
             .is_some_and(|reason| reason.contains("schedule was deleted")),
         "{:?}",
         opened[0].failure_message
+    );
+    let (status, conversation) = request_json(
+        &router,
+        "GET",
+        &format!("/api/conversations/{session_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conversation}");
+    let messages = conversation["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1, "{conversation}");
+    assert_eq!(messages[0]["origin"], "schedule");
+    assert_eq!(messages[0]["turn_state"], "failed");
+    assert!(
+        messages[0]["content"]
+            .as_str()
+            .is_some_and(|brief| brief.contains("water the beds")),
+        "{conversation}"
+    );
+    assert!(
+        messages[0]["failure_message"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("schedule was deleted")),
+        "{conversation}"
     );
 
     let next = schedule::create_schedule(
@@ -3496,6 +3532,76 @@ async fn gate_update_tristate_round_trips_over_the_wire() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(set["gate"]["model"], GATE_MODEL);
     assert_eq!(set["gate"]["criteria"], "revised");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedules_script_is_set_kept_and_cleared_over_the_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(
+        &dir.path().join("schedule-script.db"),
+        MockProvider::new(vec![]),
+    );
+    let router = build_router(state.clone());
+    let session_id = create_conversation(&router).await;
+
+    let (status, created) = request_json(
+        &router,
+        "POST",
+        "/api/schedules",
+        Some(json!({
+            "message": "watch the inbox",
+            "spec": {"kind": "interval", "every": "every 5 minutes"},
+            "session": {"policy": "continuation", "session_id": session_id},
+            "script": {"command": "./check.sh", "then": "wake_agent"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["script"]["command"], "./check.sh");
+    assert!(created["last_script_run"].is_null());
+    let path = format!("/api/schedules/{}", created["id"].as_str().unwrap());
+
+    let (status, renamed) =
+        request_json(&router, "PUT", &path, Some(json!({"message": "renamed"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(renamed["script"], created["script"]);
+
+    let (status, set) = request_json(
+        &router,
+        "PUT",
+        &path,
+        Some(json!({"script": {
+            "action": "set",
+            "command": "df -h /",
+            "then": "deliver_output",
+            "timeout_secs": 20,
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    assert_eq!(
+        set["script"],
+        json!({"command": "df -h /", "then": "deliver_output", "timeout_secs": 20})
+    );
+
+    let (status, _) = request_json(
+        &router,
+        "PUT",
+        &path,
+        Some(json!({"script": {"action": "set", "command": " ", "then": "wake_agent"}})),
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}");
+
+    let (status, cleared) = request_json(
+        &router,
+        "PUT",
+        &path,
+        Some(json!({"script": {"action": "clear"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cleared["script"].is_null());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -2,6 +2,7 @@
 //! them and forgets one.
 
 use swage_tool::configuration;
+use swage_tool::tool::AboutOtherTools;
 
 use super::ResourceRoutes;
 
@@ -29,6 +30,12 @@ pub(super) const REMEMBERED_ANSWER: ResourceRoutes = ResourceRoutes {
         for something to be asked about again. A question that is waiting now is answered \
         with `pending_question`, and which things are asked about at all is \
         `security_settings`'s to change.",
+    about_other_tools: &[AboutOtherTools {
+        tools: &["pending_question", "security_settings"],
+        text: " A question that is waiting now is answered \
+        with `pending_question`, and which things are asked about at all is \
+        `security_settings`'s to change.",
+    }],
     operations: &[
         "list_remembered_answers",
         "list_topic_remembered_answers",

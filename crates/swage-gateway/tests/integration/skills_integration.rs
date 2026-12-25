@@ -99,7 +99,7 @@ async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
             .iter()
             .all(|skill| skill["shipped"] == true)
     );
-    // A fresh install leaves the skills for building Swage itself off.
+    // A fresh install leaves the skills for keeping a code repository off.
     let switched_off = catalogue["skills"]
         .as_array()
         .unwrap()
@@ -109,7 +109,13 @@ async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
         .collect::<Vec<_>>();
     assert_eq!(
         switched_off,
-        ["assembly", "commission", "maestro", "shakedown"]
+        [
+            "assembly",
+            "commission",
+            "maestro",
+            "project-docs",
+            "shakedown"
+        ]
     );
 
     let (status, switched) = http_with_body(
@@ -851,17 +857,9 @@ async fn a_queued_message_activates_its_skill_in_its_own_turn() {
     let carries_skill = |events: &[Value]| {
         events.iter().any(|event| {
             event["type"] == "context_assembled"
-                && event["report"]["elements"]
+                && event["report"]["loaded_skills"]
                     .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|element| {
-                        element["name"] == "skills"
-                            && element["source"]
-                                .as_str()
-                                .unwrap_or("")
-                                .contains("debug-helper")
-                    })
+                    .is_some_and(|names| names.contains(&json!("debug-helper")))
         })
     };
     assert!(

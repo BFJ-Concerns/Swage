@@ -158,6 +158,11 @@ impl ContextElement for SuccessionElement {
             self.summarised, self.retained
         )
     }
+
+    /// Written afresh by each pass, over whatever history the pass read.
+    fn opening_text(&self) -> Option<crate::opening::OpeningText> {
+        None
+    }
 }
 
 /// How many of `history_len` messages the summary replaces: the older half,

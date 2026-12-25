@@ -302,6 +302,54 @@ completion can carry a session ID with no turn ID. **What it returned**
 shows tool results and completion content or tool calls, when present.
 A completion error appears in a separate **Error** paragraph.
 
+### Schedule scripts
+
+A schedule's `script` (`ScheduleScript`: `command`, `then` one of
+`wake_agent` and `deliver_output`, `timeout_secs`) runs in `run_body`
+(`crates/swage-gateway/src/schedule.rs`) after the session policy is
+validated and before the gate. `schedule/script.rs` decides what it came to
+(`ScriptResult`), and `turn/unattended_command.rs` runs it: one `shell` call
+through the dispatcher an unattended execution of the schedule's agent gets,
+so its workspace, permissions, hooks and sandbox are resolved where that
+agent's turns resolve them. Unlike an unattended turn, which passes tool review
+without asking, the call is reviewed as an attended one: where it would need a
+person's yes, the script does not run and `problem` says so. With no workspace, a
+`fresh` schedule's script works in the managed folder named by the schedule's
+id, and the session it opens in the one named by its own.
+
+Exit status 0 with a last output line of `{"wakeAgent": false}` is
+`nothing_to_do` (run `skipped`, `skip_reason` `script`). Any other exit
+status 0 is `wake_agent`, or `done` for `deliver_output`. Everything else is
+`failed`, except `stopped`, for a script ended by hand, by the gateway
+stopping, by its schedule being deleted or by its session's permissions
+narrowing. Both of those fail the run.
+
+`POST /api/schedules/{id}/script/stop` ends the script the schedule is running
+through `AppState.running_scripts`, answers `202` with the run, and refuses
+with `validation_error` where none is running. The `script_ended` event's
+`stopped_by` names who asked: `user` or an agent's id.
+
+The value of a stored secret in `command` is refused on create and update
+(`refuse_stored_secret`), since the store would mask it. A run's record masks
+one that was stored after the script was saved.
+
+A script's two streams come back from `shell` as one text (`split_streams` in
+`tool/program_output.rs`). `stdout_lines_starting_stderr` in the result, present only
+where it is not nought, says how many lines of ordinary output begin with the
+label that marks the errors.
+
+Run supervision counts an unfinished run as `stuck` from the end of its
+script's time limit while the script runs, and from the script's end after it.
+
+`schedule_runs.script_json` holds a `ScriptRun`, written as the script
+starts and again as it ends; the run stays `pending` in between.
+`recover_incomplete_schedule_runs` marks one the process went down with as
+`stopped`. An ending also writes a `script_ended` audit event on the
+`schedule_run`. `Schedule.last_script_run` is the newest of them, its output
+cut to an opening. A failure notice goes to the schedule's delivery targets
+for the first `failed` result after one that was not, `stopped` left out of
+the count.
+
 ### Prompt cache
 
 What each request asks of the provider's prompt cache, by protocol:
@@ -378,7 +426,8 @@ The inspector panel displays:
 | Provider requests | Full requests are recorded | Each round's request, destination and divergences |
 | Provider attempts | `provider_attempts` is non-empty | Each attempt's error, endpoint and request |
 | Tool settings | Always | Sandbox status (`TurnIsolationView`, or not yet recorded); where recorded, the tools the model was sent (`sent`), the tools the agent's definition names that the turn did not give it (`without_effect`, see [Tools a definition names without effect](agents-and-permissions.md#tools-a-definition-names-without-effect)), permissions and workspace root |
-| Elements | Always | Table: element name, source (with optional preview and `full_text`), token count |
+| Elements | Always | Table: element name, source (with optional preview and `full_text`), token count; then the tools' definitions, with each tool's count from `tool_definitions` |
+| Opening | `opening` is recorded | Whether an earlier turn first sent the opening (`first_sent_by`), or why this turn sent it afresh (`opened_for`), and the parts it told the model had changed (`told`): see [What a conversation opens with](agents-and-permissions.md#what-a-conversation-opens-with) |
 | Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, hooks available or skipped at setup, and branches |
 | Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, how long the pass took, each call's stage, model, usage, duration, stop or failure reason, request and reply |
 | Declared omissions | `declared_omissions` is non-empty | Element and reason |
@@ -471,6 +520,40 @@ a branch is taken from (`from_message_id` in the branch request).
 ### Audit
 
 Both branching and abandoning land in the session's audit trail.
+
+## A message until it is sent
+
+The web client keeps what a person has written and not sent, and what they
+have sent that the gateway has not answered for, in the browser's IndexedDB
+(database `swage-kept`, `frontend/src/lib/kept-in-browser.ts`). The gateway
+stores none of it.
+
+`GET /api/access` (`AccessStatusResponse`) carries `kept_for` on an
+admitted request: a name for the install and its token together, derived
+one way from the token (SHA-384, `AccessGate::kept_for`). The page opens
+its store under that name and clears a store kept under another before
+reading it, so a browser shows what it kept only to the install and pairing
+it was written under. Redeeming a pairing code in the page deletes the
+store. Absent `kept_for`, or where the browser refuses storage, the page
+keeps the same things in memory until it is closed.
+
+- **Drafts** (`frontend/src/lib/stores/drafts.ts`): one for each
+  conversation, shared by its threads, and one for the session not yet
+  started, as `draft-text:<conversation>` and `draft-pictures:<conversation>`.
+  A component that takes a secret does not use this store.
+- **Sent messages** (`KeptSend`, `sent:<client_id>`): each `send_message`
+  from the send until a frame naming its `client_id` accounts for it. Its
+  `state` is `waiting` before it is written to a socket, `written` after,
+  and `returned` once it is given back with a reason. On load, `waiting`
+  becomes a returned message and is not sent; `written` is looked for by
+  `client_id` in its thread's record, and shown as not sent where an idle
+  record lacks it.
+
+The conversation socket client reports on admission which waiting
+`send_message` frames it wrote. A reconnect reads the record for every
+message sent before that connection and not among them, and the page keeps
+a conversation's socket open after the person leaves it while a message
+written there has no answer.
 
 ## Image attachments
 
@@ -1638,7 +1721,7 @@ the field is omitted.
 
 When a schedule run produces no output delivery, the channel gateway
 records a no-delivery entry (`channel_gateway::record_no_delivery`) with target `{"kind": "no_delivery"}`, status
-`"not_delivered"`, and the reason as the error field. Three outcomes
+`"not_delivered"`, and the reason as the error field. Four outcomes
 produce this record:
 
 | Outcome | Run state | Reason recorded |
@@ -1646,6 +1729,7 @@ produce this record:
 | Gate skip | `skipped` (`skip_reason: gate`) | The gate model's message, or "schedule gate decided no work was needed" |
 | Overlap skip | `skipped` (`skip_reason: overlap`) | "a previous run of this schedule was still in flight" |
 | Failure before delivery | `failed` (`error_message` set) | The failure message from the run body |
+| Conversation or topic deleted under the run | `failed` (`error_message` set) | "The conversation this run was working in was deleted." (`swage-storage::sqlite::schedule::end_open_runs`, in the deletion's own transaction) |
 
 `SkipReason` (`swage-protocol::client::schedule`) is the enum behind the
 first two. A run that fails after delivery has already been attempted does
@@ -2350,7 +2434,9 @@ turn offers `tool_result_read`, the replay note gives the retrieval call.
 Pass the exact `full_result_ref` as its `reference` argument. Otherwise the
 note says the preview is the extent available in the turn. The replay note
 depends on the reading turn's tool set and is generated when history is
-assembled.
+assembled. The result of a `skill_activate` call replays whole for as long as
+the conversation keeps the [opening](agents-and-permissions.md#what-a-conversation-opens-with)
+it had when the call was made.
 
 When a tool-call result cannot be recorded (the settlement write fails),
 the gateway reports the record loss and attempts to mark the turn
@@ -2925,7 +3011,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 |---|---|
 | `session_values` | Set or remove a named session value. |
 | `session_effort` | `tool/session_effort/` — `read`, or `set` with `effort` (a level or `null`), for the calling session only; see [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation). In the `session-authoring` bundle with `session_values` |
-| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the same directory and SHA-384 digest of the whole bundle. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)) only in a sandboxed turn (`GatewayExecutionStrategy::review_subject`); in an unsandboxed turn the same call is asked about as an ordinary `tool_call`, and a remembered skill answer does not cover it. The gateway checks the version again and runs a read-only copy. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
+| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. While the instructions are already in what the model is sent, it returns `name`, `directory` and `status` without them. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the same directory and SHA-384 digest of the whole bundle. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)) only in a sandboxed turn (`GatewayExecutionStrategy::review_subject`); in an unsandboxed turn the same call is asked about as an ordinary `tool_call`, and a remembered skill answer does not cover it. The gateway checks the version again and runs a read-only copy. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
 | `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
 | `memory_write` | `memory.rs` — replaces an entry whole; held by the platform's memory curator alone, withheld from every other agent; takes the `revision` its body was built from, as `memory_read` or its own last write returned it, and is refused with nothing changed unless the entry still stands at that revision, or, given none, unless no entry stands (`memory/revision.rs`) |
 | `memory_save` | `memory.rs` — adds to an entry or opens one, citing the operator message the turn answers; `Tool::person_conversation_only` |

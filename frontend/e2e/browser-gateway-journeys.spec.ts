@@ -1513,8 +1513,8 @@ test("orders queued messages and recovers unconfirmed sends on another thread", 
   await threads.selectOption(branch);
   const retryRow = waiting.filter({ hasText: resend });
   const clearRow = waiting.filter({ hasText: clear });
-  await expect(retryRow).toContainText("not confirmed");
-  await expect(clearRow).toContainText("not confirmed");
+  await expect(retryRow).toContainText("not sent");
+  await expect(clearRow).toContainText("not sent");
   await composer.fill("Keep my draft");
   await clearRow.getByRole("button", { name: "Clear", exact: true }).click();
   await expect(clearRow).toHaveCount(0);
@@ -1611,17 +1611,23 @@ test("restores an unrecorded message and lets the person retry after reconnect",
 
   await send(page, prompt);
   await reconnect();
-  await expect(page.getByRole("alert")).toContainText("The gateway has no record of this message after reconnecting.");
-  await expect(page.getByLabel("Your message")).toContainText(prompt);
+  // It is the person's message to send again, and no failed request: the
+  // page speaks of the message, and offers nothing about a provider.
+  const unsent = page.getByLabel("Waiting message");
+  await expect(unsent).toContainText(prompt);
+  await expect(unsent).toContainText("not sent");
+  await expect(unsent).toContainText("This message did not arrive: Swage has no record of it.");
+  await expect(page.getByText("The request failed")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Provider settings" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
   expect((await providerRequests()).filter((request) => request.prompt === prompt)).toHaveLength(0);
 
-  await page.getByRole("button", { name: "Try again", exact: true }).click();
+  await unsent.getByRole("button", { name: "Send again", exact: true }).click();
   await expect(page.getByLabel("Assistant message")).toContainText("Streamed response reached the browser.");
   await expect.poll(async () => (await providerRequests()).filter((request) => request.prompt === prompt)).toHaveLength(1);
 });
 
-test("keeps a follow-up the gateway never received in view as not confirmed", async ({ page }) => {
+test("keeps a follow-up the gateway never received in view as not sent", async ({ page }) => {
   const followUp = `a follow-up that never arrives ${randomUUID()}`;
   let firstSocket: WebSocketRoute | undefined;
   const reconnect = await holdReconnect(page, (socket, gateway) => {
@@ -1646,11 +1652,251 @@ test("keeps a follow-up the gateway never received in view as not confirmed", as
 
   await firstSocket!.close({ code: 4000 });
   await reconnect();
-  await expect(waiting).toContainText("not confirmed");
+  await expect(waiting).toContainText("not sent");
   await expect(waiting).toContainText(followUp);
-  await expect(waiting).toContainText("The gateway has no record of this message after reconnecting.");
+  await expect(waiting).toContainText("This message did not arrive: Swage has no record of it.");
   const detail = await (await page.request.get(`/api${new URL(page.url()).pathname}`)).json();
   expect(detail.messages.map((message: { content: string }) => message.content)).not.toContain(followUp);
+});
+
+// ---- What a person has written, until it is sent ----
+
+const PICTURE = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+async function attachPicture(page: Page): Promise<void> {
+  await page.getByLabel("Attach images or files").setInputFiles({ name: "picture.png", mimeType: "image/png", buffer: PICTURE });
+  await expect(page.getByRole("list", { name: "Attachments" }).getByText("picture.png")).toBeVisible();
+}
+
+/** The session this journey opened: another journey may have opened one with the same words. */
+function latestSession(page: Page, opening: string): Locator {
+  return sessionRow(page, opening).first();
+}
+
+/** An idle conversation, reloaded onto a connection that `route` decides. */
+async function reopenOn(page: Page, route: (socket: WebSocketRoute) => void | Promise<void>): Promise<void> {
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  await page.routeWebSocket(isConversationSocket, route);
+  await page.reload();
+  await expect(page.getByRole("textbox", { name: "Message", exact: true })).toBeEnabled();
+}
+
+test("keeps what is being written for its session, pictures included, across other pages and a reload", async ({ page }) => {
+  await send(page, "a session with a draft");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  const pictures = page.getByRole("list", { name: "Attachments" }).getByRole("listitem");
+  await composer.fill("half a thought");
+  await attachPicture(page);
+
+  await place(page, "Settings").click();
+  await place(page, "Sessions").click();
+  await expect(composer).toHaveValue("half a thought");
+  await expect(pictures).toHaveCount(1);
+
+  // The session not yet started has a draft of its own.
+  await page.getByRole("button", { name: "New session", exact: true }).click();
+  await expect(composer).toHaveValue("");
+  await expect(pictures).toHaveCount(0);
+  await composer.fill("for a new session");
+  await latestSession(page, "a session with a draft").click();
+  await expect(composer).toHaveValue("half a thought");
+  await expect(pictures).toHaveCount(1);
+
+  await page.reload();
+  await expect(composer).toHaveValue("half a thought");
+  await expect(pictures).toHaveCount(1);
+  await page.getByRole("button", { name: "New session", exact: true }).click();
+  await expect(composer).toHaveValue("for a new session");
+
+  // What the person clears stays cleared.
+  await latestSession(page, "a session with a draft").click();
+  await expect(composer).toHaveValue("half a thought");
+  await composer.fill("");
+  await place(page, "Settings").click();
+  await place(page, "Sessions").click();
+  await expect(composer).toHaveValue("");
+  await page.reload();
+  await expect(page.getByLabel("Your message").getByText("a session with a draft", { exact: true })).toBeVisible();
+  await expect(composer).toHaveValue("");
+  await expect(pictures).toHaveCount(1);
+});
+
+test("keeps what was being written on a branch that is abandoned from elsewhere", async ({ page }) => {
+  await send(page, "a conversation to branch");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  const conversation = `/api${new URL(page.url()).pathname}`;
+  const detail = await (await page.request.get(conversation)).json();
+  const branch = await (await page.request.post(`${conversation}/branches`, {
+    data: { thread_id: detail.root_thread_id, from_message_id: detail.messages[0].id },
+  })).json();
+  await page.reload();
+  const threads = page.getByLabel("Active thread");
+  await threads.selectOption(branch.child_thread_id);
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  const pictures = page.getByRole("list", { name: "Attachments" }).getByRole("listitem");
+  await composer.fill("written on the branch");
+  await attachPicture(page);
+
+  // An agent, or the person in another tab, sets the branch aside.
+  expect((await page.request.post(`/api/threads/${branch.child_thread_id}/abandon`)).ok()).toBe(true);
+  await expect(page.getByText("This branch is abandoned and takes no more messages.")).toBeVisible();
+  await expect(page.getByText("What you wrote here is kept, and goes with you.")).toBeVisible();
+  await expect(composer).toHaveValue("written on the branch");
+  await expect(pictures).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeDisabled();
+
+  await threads.selectOption({ label: "Main thread" });
+  await expect(composer).toHaveValue("written on the branch");
+  await expect(pictures).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+});
+
+test("says a message has not gone while it waits for its connection, and Stop takes it back", async ({ page }) => {
+  const prompt = `sent before the connection ${randomUUID()}`;
+  await send(page, "an idle conversation");
+  await reopenOn(page, () => { /* the gateway never admits it */ });
+  // No connection was made, so none dropped.
+  await expect(page.getByText("Connecting to the gateway…")).toBeVisible();
+  await expect(page.getByText("The connection to the gateway dropped.")).toHaveCount(0);
+
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  await composer.fill(prompt);
+  await composer.press("Enter");
+  const request = page.getByLabel("Your message").filter({ hasText: prompt });
+  await expect(request).toContainText("not sent yet");
+  await expect(request).toContainText("This message has not been sent yet.");
+  await expect(page.getByText("Preparing reply")).toHaveCount(0);
+  // Only the reply to the session's first message: none is being drawn for this one.
+  await expect(page.getByLabel("Assistant message")).toHaveCount(1);
+
+  await page.getByRole("button", { name: "Stop", exact: true }).click();
+  await expect(composer).toHaveValue(prompt);
+  await expect(page.getByRole("alert").filter({ hasText: "Your message was not sent, because you pressed Stop." })).toBeVisible();
+  await expect(request).toHaveCount(0);
+});
+
+test("gives back after a reload a message that had not gone, and sends nothing for it", async ({ page }) => {
+  const prompt = `waiting at the reload ${randomUUID()}`;
+  await send(page, "an idle conversation");
+  await reopenOn(page, () => { /* the gateway never admits it */ });
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  await composer.fill(prompt);
+  await composer.press("Enter");
+  await expect(page.getByLabel("Your message").filter({ hasText: prompt })).toContainText("not sent yet");
+
+  await page.reload();
+  await expect(composer).toHaveValue(prompt);
+  await expect(page.getByRole("alert").filter({
+    hasText: "Your message was not sent, because the page was closed or reloaded before it could be. Send it again.",
+  })).toBeVisible();
+  const detail = await (await page.request.get(`/api${new URL(page.url()).pathname}`)).json();
+  expect(detail.messages.map((message: { content: string }) => message.content)).not.toContain(prompt);
+  expect((await providerRequests()).filter((request) => request.prompt === prompt)).toHaveLength(0);
+});
+
+test("keeps a message sent while connecting in view when the person looks at another session and comes back", async ({ page }) => {
+  const prompt = `sent while connecting ${randomUUID()}`;
+  await send(page, "the other conversation");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  await send(page, "the conversation that waits");
+  const { promise: admitted, resolve: admit } = Promise.withResolvers<void>();
+  page.once("close", () => admit());
+  await reopenOn(page, async (socket) => {
+    await admitted;
+    if (!page.isClosed()) socket.connectToServer();
+  });
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  await composer.fill(prompt);
+  await composer.press("Enter");
+  const request = page.getByLabel("Your message").filter({ hasText: prompt });
+  await expect(request).toContainText("not sent yet");
+
+  await latestSession(page, "the other conversation").click();
+  await expect(page.getByLabel("Your message").getByText("the other conversation", { exact: true })).toBeVisible();
+  await latestSession(page, "the conversation that waits").click();
+  await expect(request).toContainText("not sent yet");
+
+  admit();
+  await expect(page.getByLabel("Assistant message").last()).toContainText("Streamed response reached the browser.");
+  await expect(request).toHaveCount(1);
+  await expect(request).not.toContainText("not sent yet");
+  await expect.poll(async () => (await providerRequests()).filter((sent) => sent.prompt === prompt)).toHaveLength(1);
+});
+
+test("tells the person in another session of a message refused where they sent it", async ({ page }) => {
+  const followUp = `a follow-up that is refused ${randomUUID()}`;
+  const reason = "The chosen model is switched off in Settings.";
+  await send(page, "the other conversation");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  await send(page, "hold for the batch");
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+  const { promise: left, resolve: leave } = Promise.withResolvers<void>();
+  page.once("close", () => leave());
+  // The gateway refuses the follow-up once the person has gone elsewhere.
+  await page.routeWebSocket(isConversationSocket, (socket) => {
+    const gateway = socket.connectToServer();
+    socket.onMessage(async (message) => {
+      const frame = JSON.parse(String(message));
+      if (frame.type !== "send_message" || frame.content !== followUp) return gateway.send(message);
+      await left;
+      if (!page.isClosed()) {
+        socket.send(JSON.stringify({ type: "message_refused", client_id: frame.client_id, code: "request_failed", message: reason }));
+      }
+    });
+  });
+  await page.reload();
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+  await composer.fill(followUp);
+  await composer.press("Enter");
+  await expect(page.getByLabel("Waiting message")).toContainText(followUp);
+
+  await latestSession(page, "the other conversation").click();
+  await expect(page.getByLabel("Your message").getByText("the other conversation", { exact: true })).toBeVisible();
+  leave();
+  const notice = page.getByRole("alert").filter({ hasText: "A message you sent in another session did not go." });
+  await expect(notice).toBeVisible();
+  await notice.getByRole("button", { name: "Open the session", exact: true }).click();
+  await expect(composer).toHaveValue(followUp);
+  await expect(page.getByRole("alert").filter({ hasText: reason })).toBeVisible();
+  await expect(notice).toHaveCount(0);
+});
+
+test("still looks for a message lost with its connection when another is sent as the page reconnects", async ({ page }) => {
+  const lost = `lost with the connection ${randomUUID()}`;
+  const second = `written as the page comes back ${randomUUID()}`;
+  const reconnect = await holdReconnect(page, (socket, gateway) => {
+    socket.onMessage((message) => {
+      const frame = JSON.parse(String(message));
+      if (frame.type === "send_message" && frame.content === lost) void socket.close({ code: 4000 });
+      else gateway.send(message);
+    });
+  });
+  await send(page, "hold for the batch");
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  await composer.fill(lost);
+  await composer.press("Enter");
+  await expect(page.getByText("Reconnecting")).toBeVisible();
+  await composer.fill(second);
+  await composer.press("Enter");
+  const waiting = page.getByLabel("Waiting message");
+  await expect(waiting.filter({ hasText: second })).toContainText("not sent yet");
+  await reconnect();
+
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible({ timeout: 20_000 });
+  const unsent = waiting.filter({ hasText: lost });
+  await expect(unsent).toContainText("not sent");
+  await expect(unsent).toContainText("This message did not arrive: Swage has no record of it.");
+  await expect(unsent.getByRole("button", { name: "Send again", exact: true })).toBeVisible();
+  await expect(waiting.filter({ hasText: second })).toHaveCount(0);
+  await expect.poll(async () => (await providerRequests()).some((request) =>
+    JSON.stringify(request.prompt).includes(second))).toBe(true);
+  expect((await providerRequests()).some((request) => JSON.stringify(request.prompt).includes(lost))).toBe(false);
 });
 
 test("stops generating when reconnect recovers an output-limited reply", async ({ page }) => {

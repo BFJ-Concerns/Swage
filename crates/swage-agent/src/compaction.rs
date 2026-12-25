@@ -110,6 +110,66 @@ impl std::fmt::Debug for dyn CompactionSummariser {
     }
 }
 
+/// What a conversation was told in passing that must still hold once it is
+/// cut: an embedder that tells the model of changes to its instructions on
+/// the messages of the conversation restates them here, since a summary or a
+/// cut takes those messages away and leaves the instructions they changed.
+pub trait StandingChanges: Send + Sync {
+    /// Restate them on `messages[on]`, the one message every tier keeps, in
+    /// place of wherever `messages` tells them now.
+    fn restate(&self, messages: &mut [ChatMessage], on: usize);
+}
+
+impl std::fmt::Debug for dyn StandingChanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StandingChanges")
+    }
+}
+
+/// [`compact_with_model`] over `messages` with `changes` restated, where they
+/// exceed the threshold as they are. Restating them first has every tier
+/// measure what it keeps with them in it.
+#[allow(clippy::too_many_arguments)]
+pub async fn compact_restating(
+    mut messages: Vec<ChatMessage>,
+    changes: Option<&dyn StandingChanges>,
+    threshold: &CompactionThreshold,
+    provider: &dyn LlmProvider,
+    storage: &dyn Storage,
+    thread_id: Uuid,
+    focus: Option<&str>,
+    model: Option<&str>,
+    supplied: SuppliedReasoning,
+    summariser: Option<&dyn CompactionSummariser>,
+) -> Result<(Vec<ChatMessage>, Option<CompactionRecord>), AgentError> {
+    let mut known_exceeded = false;
+    if let Some(changes) = changes {
+        let evaluation =
+            exceeds_threshold_with_model(&messages, threshold, provider, model, supplied, false)
+                .await;
+        if !evaluation.exceeds {
+            return Ok((messages, None));
+        }
+        known_exceeded = evaluation.native_breach;
+        if let Some(on) = messages.iter().rposition(opens_conversation(&messages)) {
+            changes.restate(&mut messages, on);
+        }
+    }
+    compact_with_model(
+        messages,
+        threshold,
+        provider,
+        storage,
+        thread_id,
+        focus,
+        model,
+        supplied,
+        known_exceeded,
+        summariser,
+    )
+    .await
+}
+
 /// A summariser's answer: the summary, or why none could stand in for the
 /// messages, and the model calls made either way.
 pub struct SummaryAnswer {

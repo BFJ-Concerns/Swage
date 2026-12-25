@@ -2255,6 +2255,22 @@ pub struct ThreadBranch {
     pub created_at: DateTime<Utc>,
 }
 
+/// What a turn's requests opened with, where the turn opened afresh, and what
+/// it told the model had changed since.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnOpeningRecord {
+    pub turn_id: Uuid,
+    /// The text ahead of the conversation and the tools sent with it, in the
+    /// gateway's own form. `None` where the turn kept an earlier one.
+    pub opening: Option<serde_json::Value>,
+    /// Why the turn opened afresh; present with `opening`.
+    pub opened_for: Option<String>,
+    /// The changes the turn told, in the gateway's own form.
+    pub changes: serde_json::Value,
+    /// The words they were told in.
+    pub told_text: Option<String>,
+}
+
 /// A skill that is currently active for a session.
 ///
 /// Skills are activated by name and persist until explicitly deactivated or
@@ -2426,7 +2442,8 @@ pub fn plugin_settings_audit_state(
 // definition, stored as TEXT columns via their string forms.
 pub use swage_protocol::client::schedule::{
     GateConfig, GateDecision, GateObservation, GateVerdict, ScheduleCreator, ScheduleRunState,
-    ScheduleRunTrigger, ScheduleStatus, SessionPolicy, SkipReason,
+    ScheduleRunTrigger, ScheduleScript, ScheduleStatus, ScriptFollowUp, ScriptResult, ScriptRun,
+    SessionPolicy, SkipReason,
 };
 
 /// Canonical schedule kinds supported by the scheduler.
@@ -2484,6 +2501,8 @@ pub struct Schedule {
     /// Delivery routing configuration serialised as JSON.
     pub delivery_routing: serde_json::Value,
     pub gate: Option<GateConfig>,
+    /// What each run starts with, before the gate or the agent.
+    pub script: Option<ScheduleScript>,
     pub next_run_at: Option<DateTime<Utc>>,
     pub last_run_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -2492,9 +2511,9 @@ pub struct Schedule {
 
 /// A recorded execution of a schedule.
 ///
-/// Every due occurrence produces one of these — executed, gated out, or
-/// skipped for overlap — so the run history is the complete account of
-/// what the scheduler did and why.
+/// Every due occurrence produces one of these — executed, gated out,
+/// settled by its script, or skipped for overlap — so the run history is
+/// the complete account of what the scheduler did and why.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleRun {
     pub id: Uuid,
@@ -2510,6 +2529,8 @@ pub struct ScheduleRun {
     pub turn_id: Option<Uuid>,
     /// The gate's verdict and reasoning, when the schedule declares a gate.
     pub gate: Option<GateDecision>,
+    /// The schedule's script as this run ran it, when it has one.
+    pub script: Option<ScriptRun>,
     pub output_text: Option<String>,
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -2895,6 +2916,8 @@ pub struct NewSchedule {
     pub creator: ScheduleCreator,
     pub delivery_routing: serde_json::Value,
     pub gate: Option<GateConfig>,
+    /// What each run starts with, before the gate or the agent.
+    pub script: Option<ScheduleScript>,
     pub next_run_at: Option<DateTime<Utc>>,
     pub last_run_at: Option<DateTime<Utc>>,
 }
@@ -2912,6 +2935,8 @@ pub struct UpdateSchedule {
     pub delivery_routing: Option<serde_json::Value>,
     /// `Some(None)` removes the gate; `Some(Some(_))` replaces it.
     pub gate: Option<Option<GateConfig>>,
+    /// `Some(None)` removes the script; `Some(Some(_))` replaces it.
+    pub script: Option<Option<ScheduleScript>>,
     pub next_run_at: Option<Option<DateTime<Utc>>>,
     pub last_run_at: Option<Option<DateTime<Utc>>>,
 }
@@ -2983,6 +3008,9 @@ pub struct ScheduleRunUpdate {
     pub session_id: Option<Uuid>,
     pub turn_id: Option<Uuid>,
     pub gate: Option<GateDecision>,
+    /// Replaces what the run holds of its script: a script is recorded as
+    /// it starts and again as it ends.
+    pub script: Option<ScriptRun>,
     pub output_text: Option<String>,
     pub error_message: Option<String>,
 }

@@ -1,0 +1,339 @@
+//! One shell command run as an agent would run it, with no turn and no model
+//! behind it: what a schedule's script is.
+//!
+//! Nothing here decides what the command may do. The configuration, the
+//! folder, the sandbox, the hooks and the permissions are resolved where a
+//! turn of the same agent resolves them, and the command goes to the
+//! dispatcher as that agent's own `shell` call. Nobody is there to answer a
+//! question, so a command that would need a person's yes does not run.
+
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+use swage_core::{PermissionDeniedReason, ToolError};
+use swage_protocol::client::question::QuestionKind;
+use swage_protocol::device::{SerializableToolContext, ToolOutputLocation};
+use swage_tool::call_stop::CallStop;
+
+use super::configuration::worker_placement_path;
+use super::{
+    AgentConfig, AppState, Arc, BuildAuditOwner, BuildAuditSubject, CancellationToken,
+    GatewayDispatcherRequest, GatewayError, ResolvedToolRoot, Uuid,
+    build_agent_config_for_topic_workspace, build_gateway_dispatcher_for_unattended_execution,
+    load_active_skills_for_agent, load_agent_config, mpsc, reauthorise_worker_placement_for_turn,
+    resolve_swage_root, resolve_turn_admission_config, session_tool_output_directory,
+    shutdown_sandbox_guard,
+};
+use crate::tool_executor::GatewayToolContext;
+
+/// Where a command runs, and whose it is.
+pub(crate) enum CommandPlace {
+    /// In a conversation, as its agent and under its own permissions.
+    Session(Uuid),
+    /// In a topic with no conversation, as one of its agents. `folder` names
+    /// the managed folder that stands in for a conversation's own: the
+    /// command's working folder where the topic has no workspace, and the
+    /// same one each time for the same id.
+    Topic {
+        topic_id: Uuid,
+        agent_id: String,
+        folder: Uuid,
+    },
+}
+
+pub(crate) struct UnattendedCommand<'a> {
+    /// The command, as `sh` reads it.
+    pub(crate) command: &'a str,
+    /// How long it may run; the agent's own shell limit where absent.
+    pub(crate) timeout_secs: Option<u64>,
+    /// What the audit trail names as having asked for it.
+    pub(crate) asked_for_by: BuildAuditSubject,
+    /// What it is, as the audit trail says it.
+    pub(crate) called: &'static str,
+}
+
+/// How a command came to its end.
+#[derive(Debug)]
+pub(crate) enum CommandEnding {
+    /// It ran: the result the `shell` tool gave.
+    Ran(Value),
+    /// None of it ran, or nothing is known of how it ended, and why.
+    NotRun(String),
+    /// It was stopped and left no result.
+    Stopped,
+}
+
+/// Everything resolved for a place before its command is built.
+struct Resolved {
+    topic: swage_storage::model::Topic,
+    session: Option<swage_storage::Session>,
+    /// What the call carries as its session's id: the conversation's own, or
+    /// the id its managed folder is named by.
+    folder: Uuid,
+    config: swage_config::ResolvedConfig,
+    agent_config: AgentConfig,
+}
+
+/// Run `command` at `place` until it ends or `stop` is cancelled. An error
+/// is one met before the command could be handed over.
+pub(crate) async fn run_unattended_command(
+    state: &AppState,
+    place: CommandPlace,
+    command: UnattendedCommand<'_>,
+    stop: &CancellationToken,
+) -> Result<CommandEnding, GatewayError> {
+    // Admitted before the session is read, so a change to what the session
+    // may do either is read here or stops the command.
+    let admission = match &place {
+        CommandPlace::Session(session_id) => Some(
+            state
+                .session_authority
+                .admit(*session_id, stop.clone())
+                .await,
+        ),
+        CommandPlace::Topic { .. } => None,
+    };
+    let Resolved {
+        topic,
+        session,
+        folder,
+        config,
+        mut agent_config,
+    } = resolve(state, place).await?;
+    let session_id = session.as_ref().map(|session| session.id);
+    // An unattended turn lets through the calls its agent would otherwise ask
+    // about. A command does not run on that leave: it is reviewed as an
+    // attended call is, and one that needs a person's yes comes back as the
+    // question instead of running.
+    agent_config.approval_prompts_enabled = true;
+
+    // Nothing listens: the command's record is its caller's to keep.
+    let (ws_tx, _) = mpsc::unbounded_channel();
+    let build = build_gateway_dispatcher_for_unattended_execution(
+        state,
+        GatewayDispatcherRequest {
+            admission: admission.clone(),
+            tool_surface: None,
+            browser: None,
+            config: &config,
+            agent_config: &agent_config,
+            session_metadata: session
+                .as_ref()
+                .and_then(|session| session.metadata.as_ref()),
+            topic_id: Some(topic.id),
+            active_workspace_attachment_id: session
+                .as_ref()
+                .and_then(|session| session.active_workspace_attachment_id),
+            ws_tx: ws_tx.clone(),
+            session_id,
+            turn_id: None,
+            call_hook: None,
+            conversation_position: None,
+        },
+        command.called,
+        BuildAuditOwner {
+            session_id,
+            subject: command.asked_for_by,
+        },
+    )
+    .await?;
+
+    let ending: Result<CommandEnding, GatewayError> = async {
+        if let Some(session_id) = session_id {
+            let skills = load_active_skills_for_agent(
+                state,
+                session_id,
+                &topic.location(),
+                &agent_config.agent_id,
+                Some(resolve_swage_root(state)),
+                &config.declared_skills,
+                &[],
+            )
+            .await
+            .map_err(GatewayError::ConfigError)?;
+            build.set_active_skills(state, &skills);
+        }
+        if stop.is_cancelled() {
+            return Ok(CommandEnding::Stopped);
+        }
+        let mut arguments = json!({ "command": command.command });
+        if let Some(seconds) = command.timeout_secs {
+            arguments["timeout_secs"] = json!(seconds);
+        }
+        let call_stop = CallStop::default();
+        let context = GatewayToolContext::new(
+            &SerializableToolContext {
+                agent_id: agent_config.agent_id.clone(),
+                session_id: folder.to_string(),
+                working_directory: agent_config.working_directory.clone(),
+                allowed_paths: agent_config.allowed_paths.clone(),
+                tool_output_directory: agent_config
+                    .tool_output_directory
+                    .clone()
+                    .map(|directory| ToolOutputLocation { directory }),
+                user_info: None,
+                call_id: None,
+                tool_call_record_id: None,
+                turn_id: None,
+            },
+            ws_tx,
+            Arc::clone(&state.storage),
+        )
+        .with_app_state(Some(state.clone()))
+        .with_call_id(Uuid::new_v4().to_string())
+        .with_call_stop(call_stop.clone());
+
+        let dispatch = crate::tool::nested_tool_runtime::dispatch_on_behalf(
+            &build.dispatcher,
+            "shell",
+            arguments,
+            &context,
+        );
+        tokio::pin!(dispatch);
+        let answer = tokio::select! {
+            biased;
+            answer = &mut dispatch => Some(answer),
+            () = stop.cancelled() => match call_stop.raise() {
+                Some(due) => tokio::time::timeout_at(due, &mut dispatch).await.ok(),
+                None => None,
+            },
+        };
+        Ok(match answer {
+            Some(Ok(output)) => CommandEnding::Ran(output.result),
+            Some(Err(_)) | None if stop.is_cancelled() => CommandEnding::Stopped,
+            Some(Err(error)) => CommandEnding::NotRun(refusal_words(&error)),
+            None => CommandEnding::Stopped,
+        })
+    }
+    .await;
+    shutdown_sandbox_guard(
+        &build.sandbox_guard,
+        "failed to shut down an unattended command's sandbox",
+    )
+    .await;
+    ending
+}
+
+async fn resolve(state: &AppState, place: CommandPlace) -> Result<Resolved, GatewayError> {
+    match place {
+        CommandPlace::Session(session_id) => {
+            let mut session = state
+                .storage
+                .get_session(session_id)
+                .await?
+                .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+            reauthorise_worker_placement_for_turn(state, &mut session).await?;
+            let topic = topic(state, session.topic_id).await?;
+            let (config, _) = resolve_turn_admission_config(
+                state,
+                &topic.location(),
+                &session,
+                None,
+                &crate::work_behind::Behind::NOTHING,
+            )
+            .await?;
+            let (mut agent_config, _) = build_agent_config_for_topic_workspace(
+                state,
+                session.agent_id.clone(),
+                &config,
+                None,
+                &topic,
+                session.id,
+                session.active_workspace_attachment_id,
+            )
+            .await;
+            if let Some(path) = worker_placement_path(session.metadata.as_ref()) {
+                agent_config = in_placement(agent_config, path);
+            }
+            agent_config.tool_output_directory = Some(session_tool_output_directory(
+                &state.config_root,
+                &topic.location(),
+                session.id,
+                session.metadata.as_ref(),
+            ));
+            Ok(Resolved {
+                topic,
+                folder: session.id,
+                session: Some(session),
+                config,
+                agent_config,
+            })
+        }
+        CommandPlace::Topic {
+            topic_id,
+            agent_id,
+            folder,
+        } => {
+            let topic = topic(state, topic_id).await?;
+            let config =
+                load_agent_config(state, &topic.location(), &agent_id, topic_id, None).await?;
+            let (agent_config, _) = build_agent_config_for_topic_workspace(
+                state, agent_id, &config, None, &topic, folder, None,
+            )
+            .await;
+            Ok(Resolved {
+                topic,
+                session: None,
+                folder,
+                config,
+                agent_config,
+            })
+        }
+    }
+}
+
+async fn topic(
+    state: &AppState,
+    topic_id: Uuid,
+) -> Result<swage_storage::model::Topic, GatewayError> {
+    state
+        .topic_store
+        .get(topic_id)
+        .await?
+        .ok_or(GatewayError::TopicNotFound { id: topic_id })
+}
+
+/// A placed worker's directory is its whole filesystem authority, as it is
+/// for the worker's turns.
+fn in_placement(agent_config: AgentConfig, path: PathBuf) -> AgentConfig {
+    let root = ResolvedToolRoot::worker_placement(path);
+    let mut agent_config =
+        agent_config.with_tool_root(&root.path, vec![root.path.clone()], root.source);
+    agent_config
+        .remembered_answers
+        .retain(|subject| subject.kind() != QuestionKind::Location);
+    agent_config
+}
+
+/// Why a command did not run, for the person whose command it was.
+fn refusal_words(error: &ToolError) -> String {
+    match error {
+        ToolError::ExecutionUncertain { source }
+        | ToolError::BeforeExecution { source }
+        | ToolError::AfterExecution { source } => refusal_words(source),
+        ToolError::RequiresApproval { .. } => {
+            "Its agent has to ask before it runs a command, and nobody is there to answer when a \
+             schedule runs one."
+                .into()
+        }
+        ToolError::RequiresLocationApproval { request } => format!(
+            "Its agent has to ask before it reaches {}, and nobody is there to answer when a \
+             schedule runs a command.",
+            request.path
+        ),
+        ToolError::PermissionDenied { reason, .. } => match reason {
+            PermissionDeniedReason::ReadOnlySession => {
+                "Its agent may only read here, and a command can change things.".into()
+            }
+            PermissionDeniedReason::NotAllowed | PermissionDeniedReason::ExplicitlyDenied => {
+                "Its agent is not allowed to run commands.".into()
+            }
+        },
+        ToolError::NotFound { .. } => "Its agent has no shell to run it in.".into(),
+        ToolError::Refused { reason, .. } => match reason {
+            Some(reason) => format!("It was refused before it ran: {reason}"),
+            None => "It was refused before it ran.".into(),
+        },
+        other => format!("It could not be run: {other}"),
+    }
+}

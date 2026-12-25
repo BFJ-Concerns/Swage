@@ -733,13 +733,17 @@ pub(crate) fn push_unique_target(targets: &mut Vec<DeliveryTarget>, target: Deli
     }
 }
 
+/// Send `content` to each target and record each attempt. `session_id` is
+/// the conversation the output came from: none where a schedule's script
+/// wrote it and the schedule continues no conversation.
 pub async fn deliver_to_targets(
     state: &AppState,
-    session_id: Uuid,
+    session_id: impl Into<Option<Uuid>>,
     attribution: DeliveryAttribution,
     targets: &[DeliveryTarget],
     content: &str,
 ) -> Result<(), GatewayError> {
+    let session_id = session_id.into();
     let mut delivery_failure: Option<GatewayError> = None;
     let mut recording_failure: Option<GatewayError> = None;
     for target in targets {
@@ -771,7 +775,7 @@ pub async fn deliver_to_targets(
         .await
         {
             tracing::warn!(
-                %session_id,
+                ?session_id,
                 run_id = ?attribution.run_id(),
                 turn_id = ?attribution.turn_id,
                 ?target,
@@ -845,7 +849,7 @@ enum DeliveryOutcome {
 
 async fn deliver_to_target(
     state: &AppState,
-    session_id: Uuid,
+    session_id: Option<Uuid>,
     attribution: &DeliveryAttribution,
     target: &DeliveryTarget,
     content: &str,
@@ -857,6 +861,11 @@ async fn deliver_to_target(
         } => Ok(DeliveryOutcome::NotSent),
         DeliveryTarget::LocalStorage => Ok(DeliveryOutcome::Sent),
         DeliveryTarget::Surface { surface_id } => {
+            let session_id = session_id.ok_or_else(|| {
+                GatewayError::ValidationError(format!(
+                    "surface delivery target {surface_id} needs a session, and this output came from none"
+                ))
+            })?;
             let session = state
                 .storage
                 .get_session(session_id)
@@ -933,7 +942,7 @@ async fn deliver_to_target(
 
 async fn record_delivery(
     state: &AppState,
-    session_id: Uuid,
+    session_id: Option<Uuid>,
     attribution: DeliveryAttribution,
     target: DeliveryTarget,
     content: String,
@@ -946,7 +955,7 @@ async fn record_delivery(
     state
         .storage
         .create_delivery_record(NewDeliveryRecord {
-            session_id: Some(session_id),
+            session_id,
             run_id: attribution.run_id(),
             turn_id: attribution.turn_id,
             target: target_json,
@@ -1862,7 +1871,7 @@ mod tests {
         ] {
             record_delivery(
                 &state,
-                session_id,
+                Some(session_id),
                 DeliveryAttribution::default(),
                 target.clone(),
                 format!("{status} payload"),
@@ -1976,6 +1985,7 @@ mod tests {
                 creator: swage_storage::model::ScheduleCreator::User,
                 delivery_routing: serde_json::json!({}),
                 gate: None,
+                script: None,
                 next_run_at: None,
                 last_run_at: None,
             })

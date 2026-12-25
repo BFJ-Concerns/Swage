@@ -294,6 +294,11 @@ impl ContextElement for MemoryIndexElement {
         )
     }
 
+    /// Memory is read afresh for each turn.
+    fn opening_text(&self) -> Option<crate::opening::OpeningText> {
+        None
+    }
+
     fn report_preview(&self) -> Option<String> {
         Some(built_in_first_sentence_preview(STANDING_OPENING))
     }

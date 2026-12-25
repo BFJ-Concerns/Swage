@@ -43,16 +43,17 @@ pub use model::{
     PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord, PluginSettingsRecord,
     ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission,
     QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleCreator, ScheduleKind,
-    ScheduleRun, ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleStatus,
-    SecretRecord, Session, SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin,
-    SessionPolicy, SessionRuntime, SessionTurnActivity, SessionVariable, SkipReason, SourceCapture,
+    ScheduleRun, ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleScript,
+    ScheduleStatus, ScriptFollowUp, ScriptResult, ScriptRun, SecretRecord, Session,
+    SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin, SessionPolicy,
+    SessionRuntime, SessionTurnActivity, SessionVariable, SkipReason, SourceCapture,
     SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
     TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,
-    TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowCatalogueScope,
-    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowModelIdentity, WorkflowRunEventRecord,
-    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
-    WorkflowRunModels, WorkflowRunRecord, WorkflowRunWorkerPlacement, WorkflowScriptRecord,
-    WorkflowScriptVersion, WorkspaceAttachment,
+    TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule,
+    WorkflowCatalogueScope, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowModelIdentity,
+    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    WorkflowRunHoldRejectionRecord, WorkflowRunModels, WorkflowRunRecord,
+    WorkflowRunWorkerPlacement, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };
 pub use sqlite::{CommittedStore, PreparedStore, SqliteStorage};
 pub use store::{
@@ -62,7 +63,7 @@ pub use store::{
     OrientationCardStore, PluginStore, ProviderRoundStore, ScheduleStore, SecretStore,
     SessionStore, SessionVariableStore, SkillActivationStore, Storage, SurfaceAnnotationStore,
     SurfaceStore, TaskDefinitionStore, ThreadStore, ToolCallStore, TopicDeletion, TopicStore,
-    TurnGraphStore, TurnStore, WorkflowStore, WorkspaceAttachmentStore,
+    TurnGraphStore, TurnOpeningStore, TurnStore, WorkflowStore, WorkspaceAttachmentStore,
 };
 
 // The turn queue: messages held behind a running turn.

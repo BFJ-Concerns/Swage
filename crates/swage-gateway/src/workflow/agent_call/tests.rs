@@ -879,6 +879,9 @@ async fn workflow_journal_preserves_and_recomposes_call_scoped_context() {
                 .to_owned(),
         );
         report.as_object_mut().unwrap().remove("tool_scope");
+        // Names the call's own turn, which first sent it.
+        assert_eq!(report["opening"]["opened_for"], "first");
+        report.as_object_mut().unwrap().remove("opening");
         let session = storage
             .get_session(result.session_id.expect("session id"))
             .await
@@ -1256,12 +1259,19 @@ async fn a_continued_call_lands_on_the_same_worker_session_with_history() {
             .any(|definition| definition["name"] == "shell"),
         "shell is available while the lead still grants it"
     );
+    assert_eq!(
+        requests[2].tool_definitions, requests[0].tool_definitions,
+        "the continued turn opens as the worker's first did"
+    );
+    let told = requests[2]
+        .messages
+        .iter()
+        .rfind(|message| message.is_from_person())
+        .expect("the continued turn's brief")
+        .text_content();
     assert!(
-        requests[2]
-            .tool_definitions
-            .iter()
-            .all(|definition| definition["name"] != "shell"),
-        "the continued turn must observe the lead's revoked shell grant"
+        told.contains("not yours to call: shell"),
+        "the continued turn must observe the lead's revoked shell grant: {told}"
     );
     let second_request = &requests[2];
     let anthropic = swage_provider::anthropic::AnthropicProvider::new("test-key", "claude-test");

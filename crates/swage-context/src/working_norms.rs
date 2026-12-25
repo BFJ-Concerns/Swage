@@ -15,6 +15,7 @@
 use swage_core::{ChatMessage, Role};
 
 use crate::element::{ContextElement, built_in_first_sentence_preview};
+use crate::opening::{OpeningPart, OpeningText};
 use crate::tokeniser::Tokeniser;
 
 /// The vendor family a configured model belongs to, read from its id. Claude
@@ -440,6 +441,18 @@ impl ContextElement for WorkingNormsElement {
 
     fn content(&self) -> Vec<ChatMessage> {
         vec![ChatMessage::new(Role::System, self.render())]
+    }
+
+    /// One part, under a label the model can place it by.
+    fn opening_text(&self) -> Option<OpeningText> {
+        Some(OpeningText {
+            parts: vec![OpeningPart::new(
+                self.name(),
+                "Working norms",
+                self.render(),
+            )],
+            separator: "",
+        })
     }
 
     fn token_count(&self, tokeniser: &dyn Tokeniser) -> usize {

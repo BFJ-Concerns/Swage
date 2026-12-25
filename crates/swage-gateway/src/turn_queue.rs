@@ -741,6 +741,7 @@ mod tests {
                     session: SessionPolicy::Continuation { session_id },
                     routing: None,
                     gate: None,
+                    script: None,
                 },
                 ScheduleCreator::User,
             )

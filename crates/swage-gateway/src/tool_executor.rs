@@ -555,6 +555,10 @@ impl GatewayExecutionStrategy {
 
 #[async_trait]
 impl ToolExecutionStrategy for GatewayExecutionStrategy {
+    fn conversation_compacted(&self, messages: &[swage_core::ChatMessage]) {
+        self.skill_files.conversation_compacted(messages);
+    }
+
     /// A call that would hand a secret to a site is asked about as that,
     /// and one the secret's scope does not cover is refused with nobody
     /// asked. So is one that would attach a folder by a path leading to

@@ -1085,6 +1085,25 @@ describe("turns that ended without a reply, as loaded", () => {
     expect(request.textContent).toContain("Stopped before a reply.");
   });
 
+  it.each([
+    ["delegation", "cancelled", "Stopped before a reply."],
+    ["schedule", "cancelled", "Stopped before a reply."],
+    ["schedule", "failed", "The turn failed before a reply."],
+  ] as const)("says on a %s's brief that its %s turn had no reply", (origin, turnState, words) => {
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: {
+        store: makeConversationStore([makeRequest({ origin, turn_state: turnState })]),
+        streamingStore: makeStreamingStore(),
+      },
+    });
+
+    const note = [...document.querySelectorAll("article.message .turn-note")].find((line) => line.textContent?.includes(words));
+    expect(note).toBeDefined();
+    // A Stop is somebody's choice, so it is not drawn as an error.
+    expect(note?.classList.contains("stopped")).toBe(turnState === "cancelled");
+  });
+
   it("leaves a request whose turn replied without a failure account", () => {
     const store = makeConversationStore([
       makeRequest({ content: "Hi", turn_state: "failed" }),
@@ -1943,6 +1962,47 @@ describe("branching from a message", () => {
     ).toBeNull();
   });
 
+  const heldInput = (id: string, content: string) => ({
+    id, content, origin: "user" as const, thread_id: "root-1", queued_at: "2026-03-20T11:05:00Z",
+  });
+
+  it.each([
+    [["and one more thing"], "This message has not been sent. Your next message sends it too."],
+    [["one", "two"], "These 2 messages have not been sent. Your next message sends them too."],
+  ])("says what sends the messages %j that a Stop left held", (contents, words) => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    const store = makeConversationStore([makeAssistantMessage("so far")]);
+    store.activeConversation!.queued = contents.map((content, index) => heldInput(`q-${index}`, content));
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore() },
+    });
+    flushSync();
+    // A turn that hands on to its queue leaves the same picture for a moment.
+    expect(document.body.textContent).not.toContain("not been sent");
+
+    vi.advanceTimersByTime(1000);
+    flushSync();
+    expect(document.querySelector(".waiting-note")?.textContent?.trim()).toBe(words);
+  });
+
+  it("leaves the held messages without that note while a turn runs ahead of them", () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    const store = makeConversationStore([makeAssistantMessage("so far")]);
+    store.activeConversation!.queued = [heldInput("q-1", "and one more thing")];
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore([], true) },
+    });
+    flushSync();
+    vi.advanceTimersByTime(5000);
+    flushSync();
+    expect(document.body.textContent).toContain("and one more thing");
+    expect(document.body.textContent).not.toContain("not been sent");
+  });
+
   it("offers no branch action when the store cannot branch", () => {
     const recorded = { ...makeAssistantMessage("recorded"), id: "msg-9" };
     component = mount(MessageDisplay, {
@@ -2093,6 +2153,7 @@ describe("message link navigation", () => {
         store: { ...store, activeThreadId: "alternative" },
         streamingStore: live ? { ...streamingStore, streamFor: () => ({
           ...streamingStore, threadId: "alternative", stopRequested: false, waitingSends: [], refusedSends: [],
+          awaitingConnection: new Set<string>(), unansweredRequest: null,
         }) } : undefined,
         onNavigate,
       },

@@ -17,13 +17,14 @@ use swage_storage::model::{
     NewToolCall, NewTopic, NewTurn, NewWorkspaceAttachment, PluginEnablementRecord,
     PluginRevisionRecord, PluginSettingsRecord, Schedule, ScheduleRun, ScheduleRunState,
     ScheduleRunUpdate, ScheduleStatus, Session, SurfaceAnnotation, Thread, ThreadState,
-    ToolCallRecord, Topic, TopicSlug, Turn, TurnState, UpdateSchedule, WorkspaceAttachment,
+    ToolCallRecord, Topic, TopicSlug, Turn, TurnOpeningRecord, TurnState, UpdateSchedule,
+    WorkspaceAttachment,
 };
 use swage_storage::store::{
     ApprovalStore, AttachmentStore, BackgroundJobStore, ChannelLinkStore, ContextSnapshotStore,
     DeviceStore, MaterialStore, MessageStore, PluginStore, ScheduleStore, SessionStore,
-    SkillActivationStore, ThreadStore, ToolCallStore, TopicStore, TurnGraphStore, TurnStore,
-    WorkspaceAttachmentStore, started_call_settled_record, started_call_settlement,
+    SkillActivationStore, ThreadStore, ToolCallStore, TopicStore, TurnGraphStore, TurnOpeningStore,
+    TurnStore, WorkspaceAttachmentStore, started_call_settled_record, started_call_settlement,
 };
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
@@ -625,6 +626,9 @@ pub(crate) struct InMemoryDb {
     pub(crate) turns: HashMap<Uuid, Turn>,
     /// Each turn's id in the order it was written.
     pub(crate) turns_written: Vec<Uuid>,
+    pub(crate) active_skills: Vec<ActiveSkillRecord>,
+    pub(crate) turn_openings: HashMap<Uuid, TurnOpeningRecord>,
+    pub(crate) sent_tool_definitions: HashMap<String, serde_json::Value>,
     pub(crate) messages: Vec<Message>,
     pub(crate) tool_calls: Vec<ToolCallRecord>,
     /// When each tool call was settled, which the SQLite store keeps in a
@@ -821,6 +825,15 @@ impl InMemoryDb {
         };
         self.turns.insert(child_turn_id, child);
         self.turns_written.push(child_turn_id);
+        if let Some(opening) = self.turn_openings.get(&turn_id).cloned() {
+            self.turn_openings.insert(
+                child_turn_id,
+                TurnOpeningRecord {
+                    turn_id: child_turn_id,
+                    ..opening
+                },
+            );
+        }
         if self.history_compacted.contains(&turn_id) {
             self.history_compacted.insert(child_turn_id);
         }
@@ -2092,6 +2105,7 @@ impl ScheduleStore for MockStorage {
             creator: schedule.creator,
             delivery_routing: schedule.delivery_routing,
             gate: schedule.gate,
+            script: schedule.script,
             next_run_at: schedule.next_run_at,
             last_run_at: schedule.last_run_at,
             created_at: now,
@@ -2167,6 +2181,9 @@ impl ScheduleStore for MockStorage {
         if let Some(gate) = update.gate {
             schedule.gate = gate;
         }
+        if let Some(script) = update.script {
+            schedule.script = script;
+        }
         if let Some(next_run_at) = update.next_run_at {
             schedule.next_run_at = next_run_at;
         }
@@ -2199,6 +2216,7 @@ impl ScheduleStore for MockStorage {
             session_id: None,
             turn_id: None,
             gate: None,
+            script: None,
             output_text: None,
             error_message: run.error_message,
             created_at: chrono::Utc::now(),
@@ -2273,6 +2291,9 @@ impl ScheduleStore for MockStorage {
         }
         if let Some(gate) = update.gate {
             run.gate = Some(gate);
+        }
+        if let Some(script) = update.script {
+            run.script = Some(script);
         }
         if let Some(output_text) = update.output_text {
             run.output_text = Some(output_text);
@@ -4411,30 +4432,97 @@ impl swage_storage::store::SkillSwitchStore for MockStorage {
     }
 }
 
-// Stub: skill activation is not exercised in gateway turn tests.
+#[async_trait]
+impl TurnOpeningStore for MockStorage {
+    async fn record_turn_opening(
+        &self,
+        record: TurnOpeningRecord,
+        definitions: Vec<(String, serde_json::Value)>,
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        db.sent_tool_definitions.extend(definitions);
+        db.turn_openings.insert(record.turn_id, record);
+        Ok(())
+    }
+
+    async fn standing_turn_openings(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<Vec<TurnOpeningRecord>, StorageError> {
+        let db = self.db.lock().await;
+        let records: Vec<_> = db
+            .turns_written
+            .iter()
+            .filter(|id| {
+                db.turns
+                    .get(id)
+                    .is_some_and(|turn| turn.thread_id == thread_id)
+            })
+            .filter_map(|id| db.turn_openings.get(id).cloned())
+            .collect();
+        let standing = records.iter().rposition(|record| record.opening.is_some());
+        Ok(standing.map_or_else(Vec::new, |from| records[from..].to_vec()))
+    }
+
+    async fn sent_tool_definitions(
+        &self,
+        digests: &[String],
+    ) -> Result<HashMap<String, serde_json::Value>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(digests
+            .iter()
+            .filter_map(|digest| {
+                db.sent_tool_definitions
+                    .get(digest)
+                    .map(|definition| (digest.clone(), definition.clone()))
+            })
+            .collect())
+    }
+}
+
 #[async_trait]
 impl SkillActivationStore for MockStorage {
-    async fn activate_skill(
-        &self,
-        _session_id: Uuid,
-        _skill_name: &str,
-    ) -> Result<(), StorageError> {
+    async fn activate_skill(&self, session_id: Uuid, skill_name: &str) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        let known = |active: &ActiveSkillRecord| {
+            active.session_id == session_id && active.skill_name == skill_name
+        };
+        if !db.active_skills.iter().any(known) {
+            db.active_skills.push(ActiveSkillRecord {
+                session_id,
+                skill_name: skill_name.to_owned(),
+                activated_at: chrono::Utc::now(),
+            });
+        }
         Ok(())
     }
     async fn deactivate_skill(
         &self,
-        _session_id: Uuid,
-        _skill_name: &str,
+        session_id: Uuid,
+        skill_name: &str,
     ) -> Result<bool, StorageError> {
-        Ok(false)
+        let mut db = self.db.lock().await;
+        let before = db.active_skills.len();
+        db.active_skills
+            .retain(|active| active.session_id != session_id || active.skill_name != skill_name);
+        Ok(db.active_skills.len() < before)
     }
     async fn list_active_skills(
         &self,
-        _session_id: Uuid,
+        session_id: Uuid,
     ) -> Result<Vec<ActiveSkillRecord>, StorageError> {
-        Ok(vec![])
+        let db = self.db.lock().await;
+        Ok(db
+            .active_skills
+            .iter()
+            .filter(|active| active.session_id == session_id)
+            .cloned()
+            .collect())
     }
-    async fn clear_active_skills(&self, _session_id: Uuid) -> Result<(), StorageError> {
+    async fn clear_active_skills(&self, session_id: Uuid) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        db.active_skills
+            .retain(|active| active.session_id != session_id);
         Ok(())
     }
 }

@@ -14,11 +14,22 @@ import type { WebSocketClient } from "../api/websocket";
 export interface ConnectionStore {
   readonly status: ConnectionStatus;
   readonly errorMessage: string | null;
+  /**
+   * Whether the conversation in view has had a connection since it came
+   * into view: one that is being made for the first time has not dropped.
+   */
+  readonly hasConnected?: boolean;
   connectTo(conversationId: string): void;
   /** Whether this tab is following a live turn through this conversation's client. */
   hasLocalStream(conversationId: string): boolean;
   /** Mark whether a conversation needs its client retained off-screen. */
   setStreamActive?(conversationId: string, active: boolean): void;
+  /**
+   * Mark whether a message sent to a conversation still waits for the
+   * gateway's word on it. Its client is kept until that word has come,
+   * wherever the person has gone since.
+   */
+  setAwaitingAnswer?(conversationId: string, awaiting: boolean): void;
   /** Follow incomplete arguments only while the reader has the preview open. */
   watchToolArguments?(conversationId: string, active: boolean): void;
   /** Release the selected client if it is not retained by an active stream. */
@@ -26,7 +37,9 @@ export interface ConnectionStore {
   disconnect(): void;
   /**
    * Send a message on the conversation's socket. `threadId` names the thread
-   * the turn runs on; absent, the gateway runs it on the root thread.
+   * the turn runs on; absent, the gateway runs it on the root thread. False
+   * where the message was not written now: it waits for its connection, or
+   * has been given back.
    */
   sendMessage(
     conversationId: string,
@@ -35,7 +48,7 @@ export interface ConnectionStore {
     attachments?: MessageAttachment[],
     threadId?: string | null,
     clientId?: string,
-  ): void;
+  ): boolean | void;
   /** Give back, with `reason`, each message still waiting for its connection. */
   takeBackMessages?(conversationId: string, reason: string): void;
   onServerEvent(handler: (event: ServerEvent, conversationId: string) => void): void;
@@ -47,7 +60,12 @@ export interface ConnectionStoreOptions {
   // Called when a dropped or refused connection successfully reconnects. The owner is
   // carried through so an off-screen conversation is reconciled rather than
   // whichever conversation happens to be selected at that moment.
-  onReconnect?: (conversationId: string, sentPendingMessages: boolean) => void;
+  // `writtenMessages` names the messages that waited for the connection
+  // and were written to it, by the client id each was sent with.
+  onReconnect?: (conversationId: string, writtenMessages: string[]) => void;
+  // Called when messages that waited for a conversation's connection have
+  // been written to it, before `onReconnect` where both apply.
+  onMessagesWritten?: (conversationId: string, clientIds: string[]) => void;
   // Called whenever a connection to a conversation opens, first or again,
   // before any event of that connection is relayed.
   onConnected?: (conversationId: string) => void;
@@ -65,8 +83,11 @@ export function createConnectionStore(
   const statusStore = writable<ConnectionStatus>("disconnected");
   const errorMessageStore = writable<string | null>(null);
 
+  const hasConnectedStore = writable(false);
+
   const statusState = fromStore(statusStore);
   const errorMessageState = fromStore(errorMessageStore);
+  const hasConnectedState = fromStore(hasConnectedStore);
 
   const serverEventHandlers: ((event: ServerEvent, conversationId: string) => void)[] = [];
   const clients = new Map<string, WebSocketClient>();
@@ -74,17 +95,20 @@ export function createConnectionStore(
   const needsRecovery = new Set<string>();
   const argumentWatchers = new Set<string>();
   const streamingConversations = new Set<string>();
+  const awaitingAnswer = new Set<string>();
+  // The conversations whose client has been admitted since it was made.
+  const connected = new Set<string>();
   let selectedConversationId: string | null = null;
 
   // A conversation keeps its client while it is the one in view, while a
   // turn sent from here runs in it, and while a message sent to it still
-  // waits for its connection: that message goes, or comes back, wherever
-  // the person has gone since.
+  // waits, for its connection or for the gateway's word on it: that message
+  // goes, or comes back, wherever the person has gone since.
   function releaseInactiveClients(): void {
     for (const [conversationId, client] of clients) {
       if (
         conversationId === selectedConversationId || streamingConversations.has(conversationId) ||
-        client.hasWaitingFrames()
+        awaitingAnswer.has(conversationId) || client.hasWaitingFrames()
       ) {
         continue;
       }
@@ -92,6 +116,7 @@ export function createConnectionStore(
       clients.delete(conversationId);
       statuses.delete(conversationId);
       argumentWatchers.delete(conversationId);
+      connected.delete(conversationId);
     }
   }
 
@@ -104,21 +129,24 @@ export function createConnectionStore(
       for (const handler of serverEventHandlers) handler(event, conversationId);
     });
     client.onWaitingOver(releaseInactiveClients);
-    client.onStatusChange((newStatus, message, sentPendingMessages) => {
+    client.onStatusChange((newStatus, message, writtenMessages = []) => {
       if (clients.get(conversationId) !== client) return;
       if (newStatus === "reconnecting" || newStatus === "error") needsRecovery.add(conversationId);
       statuses.set(conversationId, newStatus);
       if (newStatus === "connected") {
+        connected.add(conversationId);
         if (argumentWatchers.has(conversationId)) {
           client.send({ type: "subscribe", channels: ["tool_arguments"] });
         }
         options?.onConnected?.(conversationId);
+        if (writtenMessages.length > 0) options?.onMessagesWritten?.(conversationId, writtenMessages);
       }
       if (newStatus === "connected" && needsRecovery.delete(conversationId)) {
-        options?.onReconnect?.(conversationId, sentPendingMessages ?? false);
+        options?.onReconnect?.(conversationId, writtenMessages);
       }
       if (newStatus === "error") options?.onUnavailable?.(conversationId);
       if (conversationId !== selectedConversationId) return;
+      hasConnectedStore.set(connected.has(conversationId));
       errorMessageStore.set(
         newStatus === "error"
           ? message ?? "Could not open the conversation connection."
@@ -140,10 +168,15 @@ export function createConnectionStore(
       return errorMessageState.current;
     },
 
+    get hasConnected(): boolean {
+      return hasConnectedState.current;
+    },
+
     connectTo(conversationId: string): void {
       // Clear any stale error from a previous attempt before connecting.
       errorMessageStore.set(null);
       selectedConversationId = conversationId;
+      hasConnectedStore.set(connected.has(conversationId));
       const status = statuses.get(conversationId);
       const existing = clients.get(conversationId);
       if (existing && (status === "connected" || status === "reconnecting")) {
@@ -173,6 +206,15 @@ export function createConnectionStore(
       releaseInactiveClients();
     },
 
+    setAwaitingAnswer(conversationId: string, awaiting: boolean): void {
+      if (awaiting) {
+        awaitingAnswer.add(conversationId);
+      } else {
+        awaitingAnswer.delete(conversationId);
+      }
+      releaseInactiveClients();
+    },
+
     watchToolArguments(conversationId: string, active: boolean): void {
       if (argumentWatchers.has(conversationId) === active) return;
       if (active) argumentWatchers.add(conversationId);
@@ -186,6 +228,7 @@ export function createConnectionStore(
 
     deselect(): void {
       selectedConversationId = null;
+      hasConnectedStore.set(false);
       errorMessageStore.set(null);
       statusStore.set("disconnected");
       releaseInactiveClients();
@@ -197,8 +240,11 @@ export function createConnectionStore(
       statuses.clear();
       needsRecovery.clear();
       streamingConversations.clear();
+      awaitingAnswer.clear();
+      connected.clear();
       argumentWatchers.clear();
       selectedConversationId = null;
+      hasConnectedStore.set(false);
       errorMessageStore.set(null);
       statusStore.set("disconnected");
     },
@@ -210,8 +256,8 @@ export function createConnectionStore(
       attachments?: MessageAttachment[],
       threadId?: string | null,
       clientId?: string,
-    ): void {
-      clientFor(conversationId).send({
+    ): boolean {
+      return clientFor(conversationId).send({
         type: "send_message",
         content: typeof prompt === "string" ? prompt : prompt.content,
         ...(typeof prompt !== "string" ? { retry_of: prompt.retry_of } : {}),

@@ -718,7 +718,9 @@ an attended session pauses each call until you approve or reject it. A Python
 program's own calls through the `swage` module meet the same review: a call
 that needs one asks its own question, apart from the answer given for the
 `python_execute` call. A turn nobody attends, or one that skips questions,
-reviews neither. This default is defined in `ToolPermissionConfig::default()`;
+reviews neither. A [schedule's
+script](interfaces-and-tooling.md#scripts-in-schedules) that would meet a review
+does not run at all. This default is defined in `ToolPermissionConfig::default()`;
 a `require_approval` list in a global, topic or agent config file replaces it
 rather than adding to it. An agent definition's permission overlay narrows
 grants only; an explicit `require_approval` field is refused before saving.
@@ -1310,7 +1312,9 @@ The question shows the arguments of the call you are deciding about. Where the
 call would type a stored secret, it also names the secret and the address of
 the page it would go into. **Waiting on you** in **Activity** offers the same
 answers as the conversation. While a question waits you can still send
-messages, which queue for the next turn, and **Stop** the turn.
+messages, which queue for the next turn, and **Stop** the turn. Messages
+still queued when you press **Stop** stay held, and your next message sends
+them with it.
 
 A denial is never remembered. Every question, from the moment it is asked,
 every answer, and every remembered answer is in the audit trail.
@@ -1527,6 +1531,7 @@ The shipped locations:
 |---|---|---|
 | `context.assembly` | How a turn's context is put together | The assembly `[context] assembly` names, then those in `[context] alternatives`: see [Alternatives](#alternatives) |
 | `context.working_norms` | The working-norms text a model is given | `authored-v1`, `family-fallback` |
+| `context.opening` | Whether a conversation goes on [opening as it was first sent](#what-a-conversation-opens-with) | `kept-as-first-sent`, and `built-each-turn` once the location has an entry of its own |
 | `context.material_quoting` | How much reference material a turn quotes whole | `short-whole-v1` |
 | `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
 | `prompts.memory_curator` | The memory curator's instructions | `default` |
@@ -1627,6 +1632,11 @@ headings or navigation without any are cut like prose. A session's choice is
 made the first time one of its snapshots from a page with an accessibility tree
 is too large for its limit; a page read as a flat list draws none.
 
+`context.opening` works the same way: without an entry of its own, every
+session keeps what it was first sent. `built-each-turn` sends each turn the
+instructions and tools as they now stand, in place of the ones sent before,
+so a provider reads the whole conversation again whenever one of them changes.
+
 ### Where selections are shown
 
 **Activity → Record → Variants chosen** lists recorded selections with the location, variant,
@@ -1641,13 +1651,54 @@ Experimentation settings cascade through the file hierarchy (Global → Topic
 → Agent). Per-location entries merge by location id across layers, so a topic
 file can force a variant the global file leaves to random selection.
 
+## What a conversation opens with
+
+Every request sends the tools' definitions and the instructions ahead of the
+conversation: the session's place and skills, the working norms, your
+prompts and guidance. A provider that keeps a prompt cache charges less, and
+answers sooner, for as much of a request as repeats the one before. So a
+conversation goes on opening with exactly what its first turn sent.
+
+When something it was sent has changed by a later turn, such as a guidance
+file, the session's folder or the list of skills, the model is told what the
+changed part says now, once, after the message that turn was sent. Later
+requests repeat that note where it stands. A tool the session may no longer
+use stays in the list, the model is told it is not to be called, and a call
+to it is refused.
+
+A conversation opens afresh, with everything as it now stands, when:
+
+- another model, or another provider, answers it;
+- a tool is added, or its definition changes;
+- a [summary](#succession-compaction) takes the place of its earlier messages,
+  or a token budget cuts a message that told of a change;
+- an assembly or a plugin leaves out other parts of the context than it did;
+- a part of what was first sent held a stored secret, and that part has since
+  changed.
+
+A part an assembly leaves out is never sent, and neither is news of a change
+to it.
+
+Memory is the exception. It is read again for every turn, as is any part of
+the context a plugin or an assembly builds for the turn.
+
+A skill an agent loads during a conversation stays where it was loaded, whole,
+until a summary takes that part's place. Loading it again while its
+instructions are still there answers only that it is active and where they
+are.
+
+The [turn context inspector](interfaces-and-tooling.md#turn-context-inspector)
+says which turn's opening a turn kept and what it told the model had changed.
+
 ## Succession compaction
 
 When the turn's assembled message list exceeds the compaction threshold
 (default: 100 messages), the turn runs on a **successor** — a fresh context where the
 older part of the conversation history is replaced by a summary, the newer
 part is kept verbatim, and every other context element (orientation, norms,
-prompts, briefings, skills) is rendered afresh from its sources. The summary
+prompts, briefings, skills) is rendered afresh from its sources. The
+conversation goes on [opening](#what-a-conversation-opens-with) with those
+from then on. The summary
 is written against the carried elements, so it records what the conversation
 established rather than restating what the context already says.
 

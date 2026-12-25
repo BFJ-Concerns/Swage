@@ -447,7 +447,9 @@ running.
 
 The panel opens with a summary line — the assembly's name, the request's
 total tokens and how long assembly took — and a table of elements, each with
-its source, an estimated token count and, where recorded, its full text.
+its source, an estimated token count and, where recorded, its full text. The
+last row is what the tools' definitions add to each request; open it for each
+tool's own size.
 **Tool settings** is always shown: whether the turn's commands ran
 sandboxed, off by configuration or without the sandbox and why, and, where
 recorded, the tools the model was sent, the turn's tool permissions and its
@@ -456,6 +458,10 @@ it are listed there too, each with why (see [Tools a definition names but does
 not get](agents-and-permissions.md#tools-a-definition-names-but-does-not-get)).
 Around them, these sections appear when there is something to show:
 
+- **Opening** — whether the turn sent what an earlier turn did ahead of the
+  conversation, or why it was sent afresh, and what the turn told the model
+  had changed: see [What a conversation opens
+  with](agents-and-permissions.md#what-a-conversation-opens-with).
 - **Effective request** — the selected model and provider, the attempt that
   served the turn and its endpoint, the effort requested and the level and
   control sent (with any note on a clamp), and the configured and remaining
@@ -498,7 +504,8 @@ stays beside the open session. Narrow it to one topic with the **All
 topics** filter, or choose **Show archived** to find sessions hidden after
 inactivity. Select an entry to reopen it with its surfaces. Automated
 sessions are folded under their source until you open the group, or while
-one of them is running or waiting on you.
+one of them is running or waiting on you. A session whose latest turn ended
+early says so: **Stopped**, **Interrupted** or **Last response failed**.
 
 Sessions nobody has spoken in for seven days leave the recent list. The
 delay is set under **Settings → Tools → Session archiving**. A session with
@@ -553,6 +560,47 @@ from no longer exists, or has no text, the entry shows the branch's number
 and creation time alone. Hover over the switcher to read the
 active thread's whole label where it is cut short.
 
+## A message until it is sent
+
+What you type in the message box is yours until you send it or clear it.
+Each session keeps its own draft, the text and any pictures attached to it,
+and so does the new session that has not started. The draft is still there
+when you look at another session or at Settings and come back, when the
+page is reloaded, and when the browser or the gateway is restarted. It is
+kept in the browser you typed it in and nowhere else: another browser or
+device does not show it, and neither does the gateway's record.
+
+Where a branch is abandoned while you are writing on it, by an agent or
+from another tab, the message box stays with what you wrote in it. Sending
+is off there, since the branch takes no more messages, and the draft goes
+with you to the main thread or another branch of the same session.
+
+A browser keeps drafts for one install and one pairing. Pairing a browser
+again, or opening another install at the same address, removes what it
+kept before showing anything. A private window keeps a draft for as long
+as it stays open. The boxes that take a secret, such as a provider's API
+key, are never kept.
+
+A message you have sent is kept the same way until Swage has answered for
+it:
+
+- **not sent yet** beside a message means it is waiting for the page's
+  connection to the gateway. It goes as soon as it can. **Stop** takes a
+  first message back, and a message that cannot go within twenty seconds
+  comes back by itself.
+- A message that comes back returns to the message box with the reason
+  beneath it. Where you have typed something else since, it is shown by
+  the box with **Add to draft**.
+- **not sent** beside a message means it was written to a connection that
+  was lost, and Swage has no record of it. **Send again** sends it, and
+  **Clear** removes it.
+- Where this happens in a session you have since left, a notice says that
+  a message there did not go, and **Open the session** takes you to it.
+
+After a reload, a message that had not gone is back in the message box
+with the reason, and is not sent for you. One that may have gone is looked
+for in the session's record, which says whether it arrived.
+
 ## Commands and skills
 
 Type `/` at the start of a word anywhere in a message to see the skills
@@ -596,11 +644,12 @@ Open the call to read the instructions it returned.
 
 **Settings → Skills** lists every skill with what it is for, those only one
 agent has included, and switches each one on or off for every topic. A skill
-switched off is offered to no agent, has no slash command, and its workflows do not start. Swage ships
-`assembly`, `commission`, `maestro` and `shakedown`, which run the phases of
-one way of commissioning and building software, switched off; switch one on
-there, or ask an agent granted `skill` to. An install that had them before
-keeps them on.
+switched off is offered to no agent, has no slash command, and its workflows
+do not start. Swage ships five switched off: `assembly`, `commission`,
+`maestro` and `shakedown`, which run the phases of one way of commissioning
+and building software, and `project-docs`, which writes and checks a
+repository's documentation. Switch one on there, or ask an agent granted
+`skill` to. An install that had them before keeps them on.
 
 ## Image attachments
 
@@ -1762,6 +1811,72 @@ begun, and the run goes on if you close the page. A run asked for while the one
 before is still going is recorded as skipped. **Show its runs** gives each run's
 outcome, with a link to its session.
 
+### Scripts in schedules
+
+A schedule can start each run with a shell script, before any model is
+called. A schedule that looks for something every few minutes then costs
+nothing while there is nothing to find. Set one under **Run a script
+first** when you make or change a schedule on the **Schedules** page, or ask
+an agent for the schedule and have it write the script.
+
+Choose what follows a script that ends without an error:
+
+- **Wake the agent** gives the agent the schedule's instruction and what the
+  script wrote. When the last line the script writes is
+  `{"wakeAgent": false}`, the agent is not woken and the run is recorded as
+  skipped. Any other ending wakes it, one that wrote nothing included.
+- **Send what it wrote** makes the script the whole job. Its output goes
+  where the schedule delivers, with no model called. A script that writes
+  nothing sends nothing.
+
+This script wakes the agent only when the inbox folder holds a file. Its first
+line ends it with an error where the folder cannot be read, so that a folder
+that has gone is not taken for an empty one:
+
+```sh
+files=$(ls inbox) || exit 1
+if [ -z "$files" ]; then
+  echo '{"wakeAgent": false}'
+else
+  echo "$files"
+fi
+```
+
+A script that ends with an exit status other than 0, runs out of time or
+cannot be run fails its run, and no agent is woken. It is never taken for
+nothing to do. The schedule's card shows the failure and what the script
+wrote, the **Activity** page names the schedule, and a message goes where
+the schedule delivers. While the script goes on failing no further message
+is sent until it has worked again.
+
+**Stop the script** ends a script that is running. It stands beside the
+script on the schedule's card and beside the run in **Show its runs**. The run
+is recorded as stopped, no agent is woken, nothing is sent, and the schedule
+keeps its timing. A script that was running when Swage stopped or lost power is
+ended too. When Swage starts again its run is recorded as stopped and is not
+repeated: the script next runs at the schedule's next time, or when you choose
+**Run now** or **Run again**. Whatever it had already changed stays changed.
+
+A script that holds the value of a [secret stored in
+Swage](#secret-manager-and-backends) is refused when you save it, because
+Swage would blank the value out and leave a script that can only fail. Have
+the script read the value as it runs, for instance from a file its agent can
+read.
+
+The script runs with `sh` as a command of the schedule's own agent: in the
+same workspace, under the same permissions and in the same sandbox. Nobody is
+there to answer a question, so an agent that has to ask before it runs a
+command cannot run a script, and the run fails saying so. A schedule that
+starts a new session each time and has no workspace gives its script a
+folder of its own, which it keeps from one run to the next. The agent it
+wakes works in another folder, so have the script write out what a file
+holds and not only its name. The time limit is the one the agent's commands
+have unless you set another, up to an hour.
+
+A small model can still check before each run, with or without a script. It
+runs after the script and is shown the opening of what the script wrote. A
+script that is the whole job has no agent to wake, so it takes no check.
+
 ## Telegram
 
 Set up the bot's token first (see [Optional
@@ -1793,16 +1908,23 @@ defaults it to `true`, and a schedule has no originating channel. The
 ### No-delivery records
 
 When a schedule run produces no output delivery, the gateway records a
-no-delivery entry so the run history accounts for every tick. Three
+no-delivery entry so the run history accounts for every tick. These
 outcomes produce this record:
 
 - **Gate skip** — the gate model decided no work was needed. The run is
   marked `skipped` with skip reason `gate`.
+- **Script skip** — the schedule's script said there was nothing to do. The
+  run is marked `skipped` with skip reason `script`.
+- **Nothing written** — a script that is the whole job wrote nothing. The
+  run is marked `completed_empty`.
 - **Overlap skip** — a previous run was still executing when this run came
   due. The run is marked `skipped` with skip reason `overlap`.
 - **Failure before delivery** — the run failed before delivery was
   attempted. The run is marked `failed` with an error message describing
   the failure.
+- **Conversation deleted** — the conversation the run was working in, or its
+  topic, was deleted while the schedule stayed. The run is marked `failed`,
+  and its error message says so.
 
 A run that fails after delivery has already been attempted does not
 receive a no-delivery record — the delivery records themselves account
@@ -2004,7 +2126,9 @@ and a reference to the stored result. A note explains that the earlier turn
 received the whole result. When `tool_result_read` is offered, the note tells
 the model to pass the exact `full_result_ref` as `reference` to read it again;
 otherwise it explains that the current record omits the remaining content.
-Short results need no note. These notes describe the reading turn's available
+Short results need no note, and the instructions a skill was loaded with are
+sent whole: see [What a conversation opens
+with](agents-and-permissions.md#what-a-conversation-opens-with). These notes describe the reading turn's available
 tools and are never stored with the result.
 
 Stopping a turn ends a shell command running inside the sandbox — in both
@@ -2499,6 +2623,9 @@ scope. The child also runs under that agent's configuration files, where
 it has any. It runs on the conversation's model unless its agent names one.
 The call or the agent's definition can mark the work light, so that it runs
 on the Light work model chosen in **Settings → Providers**.
+An agent you stop answers the conversation that asked for its work by saying
+that it was stopped. One that a shutdown or a time limit ends is not called
+stopped.
 
 **External** — `url_fetch` and `web_search`. Set `page` to ask the search
 service for a later page. `max_results` limits the number shown from that

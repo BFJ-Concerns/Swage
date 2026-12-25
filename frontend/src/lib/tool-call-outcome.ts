@@ -28,6 +28,8 @@ export function toolCallOutcome(call: ToolCallView): ToolCallOutcome {
 
 function problemOf(call: ToolCallView, didNotRun: boolean): string | null {
   const execution = call.execution;
+  // A Stop is somebody's choice, and is said beside the call instead.
+  if (childWasStopped(call)) return null;
   if (call.status === "expired" && didNotRun) return "Approval expired. The call did not run.";
   if (call.status === "rejected" && didNotRun) return "Approval denied. The call did not run.";
   if (didNotRun) {
@@ -47,6 +49,12 @@ function problemOf(call: ToolCallView, didNotRun: boolean): string | null {
   }
   if (execution?.completion === "unknown") return "Call completion unconfirmed.";
   return call.status === "error" ? "Call failed." : null;
+}
+
+/** A delegated child somebody stopped before it answered. */
+export function childWasStopped(call: ToolCallView): boolean {
+  return displayedTool(call) === "delegate" && call.result !== null && typeof call.result === "object" &&
+    "stopped" in call.result && call.result.stopped === true;
 }
 
 /** A delegated child that answered, but not in full. */

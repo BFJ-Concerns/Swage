@@ -291,6 +291,7 @@ impl Gateway {
                 session,
                 routing: None,
                 gate: None,
+                script: None,
             },
             ScheduleCreator::Agent {
                 agent_id: "gateway".into(),

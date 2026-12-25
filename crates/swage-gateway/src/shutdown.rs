@@ -29,7 +29,7 @@ pub(crate) const TURN_SHUTDOWN_REASON: &str = "The gateway shut down while the t
 pub(crate) const TURN_RECOVERY_REASON: &str = "The gateway stopped while the turn was running, and the turn was interrupted when it started again.";
 
 pub(crate) const SCHEDULE_INTERRUPTION_REASON: &str =
-    "gateway stopped while schedule run was running";
+    "Swage stopped while this run was going, so it did not finish. It is not run again by itself.";
 
 /// Install the process signal handlers before reading the store.
 pub(crate) fn watch_startup_signals(
@@ -430,9 +430,10 @@ async fn resume_delegating_parent(
             TurnState::Failed => serde_json::json!({
                 "error": child.failure_message.as_deref().unwrap_or("the delegated turn failed"),
             }),
-            TurnState::Cancelled => {
-                serde_json::json!({ "error": "the delegated turn was cancelled" })
-            }
+            TurnState::Cancelled => serde_json::json!({
+                "error": swage_agent::STOPPED_DELEGATE,
+                "stopped": true,
+            }),
             _ => serde_json::json!({
                 "error": "cut off by a gateway restart before completing; its work so far is on its thread",
             }),
@@ -1488,7 +1489,8 @@ mod tests {
                     assert!(result.payload["error"].is_string());
                 }
                 "stopped" => {
-                    assert_eq!(result.payload["error"], "the delegated turn was cancelled");
+                    assert_eq!(result.payload["error"], swage_agent::STOPPED_DELEGATE);
+                    assert_eq!(result.payload["stopped"], true);
                 }
                 "builder" => {
                     assert_eq!(result.payload["error"], "the build tool crashed");
