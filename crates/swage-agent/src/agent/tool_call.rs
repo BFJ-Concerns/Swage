@@ -385,6 +385,9 @@ impl Agent {
             return Err(error);
         }
 
+        if !is_error && let Some(dispatcher) = &self.tool_dispatcher {
+            dispatcher.model_answered(&safe_result);
+        }
         Ok(SettledCall {
             content: safe_result,
             is_error,

@@ -3,4 +3,4 @@
 /**
  * Why a turn sent a new opening and not the one its conversation had.
  */
-export type OpeningReason = "first" | "model" | "tools" | "compaction" | "assembly" | "unrecoverable";
+export type OpeningReason = "first" | "model" | "tools" | "compaction" | "assembly" | "taken_away" | "secret" | "unrecoverable";

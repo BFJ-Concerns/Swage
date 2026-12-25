@@ -171,6 +171,13 @@ pub trait ToolExecutionStrategy: Send + Sync {
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError>;
 
+    /// Take note that the turn's model has been answered with `content`, the
+    /// result of a call it made itself. A call another call makes is answered
+    /// to that one, and what of it reaches the model is not known.
+    fn model_answered(&self, content: &str) {
+        let _ = content;
+    }
+
     /// Take note that the conversation the turn's model reads, results of
     /// earlier calls included, has been cut or summarised to `messages`.
     fn conversation_compacted(&self, messages: &[swage_core::ChatMessage]) {
@@ -640,6 +647,14 @@ impl ToolDispatcher {
     pub fn with_call_hook(mut self, hook: Arc<dyn ToolCallHook>) -> Self {
         self.call_hook = Some(hook);
         self
+    }
+
+    /// Tell the tools that a call of the turn's model has been answered with
+    /// `content`.
+    pub fn model_answered(&self, content: &str) {
+        if let Some(strategy) = &self.execution_strategy {
+            strategy.model_answered(content);
+        }
     }
 
     /// Tell the tools that the conversation the turn's model reads has been
