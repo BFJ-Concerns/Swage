@@ -13,7 +13,8 @@
 //! goes on is in the next one. It holds four things about the run and one
 //! about where it came from:
 //!
-//! - `preset`, how freely it runs, as the person chose;
+//! - `preset`, how freely it runs, and `asks_before_changes`, whether what
+//!   it would change waits for a yes, as the person chose;
 //! - `refused`, what the person ruled out, which nothing opens, whatever the
 //!   preset;
 //! - `asks`, what waits for the person's yes;
@@ -46,6 +47,10 @@ use crate::tool::Tool;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunAccess {
     pub preset: PermissionPreset,
+    /// Whether writing outside the run's own folders waits for the person's
+    /// yes to this run, whatever it was given before.
+    #[serde(default)]
+    pub asks_before_changes: bool,
     /// What the person ruled out. A tool is named here as in the deny list,
     /// by its name or by a pattern of names. A folder here is ruled out for
     /// reading and writing alike, whichever its name says.
@@ -109,6 +114,12 @@ impl RunAccess {
         account
     }
 
+    /// Whether what the run would change waits for a yes, by its own person's
+    /// choice or by that of the run that handed it its work.
+    pub fn holds_changes(&self) -> bool {
+        self.asks_before_changes || self.handed_on.as_ref().is_some_and(|by| by.holds_changes())
+    }
+
     /// The folders open to the run with the access given, in the order they
     /// were given.
     pub fn open_folders(&self, access: LocationAccess) -> Vec<Resource> {
@@ -134,9 +145,19 @@ impl RunAccess {
         open
     }
 
-    /// The standing the preset and the run's own grants give, before what it
-    /// was handed is looked at.
+    /// The standing the person's choice and the run's own grants give, before
+    /// what it was handed is looked at.
     fn standing_as_given(&self, asked: &Resource) -> Standing {
+        let writes = matches!(
+            asked.item,
+            ResourceItem::Folder {
+                access: LocationAccess::Write,
+                ..
+            }
+        );
+        if self.asks_before_changes && writes {
+            return Standing::MustAsk;
+        }
         if self.opened_by(&self.held, &self.workspaces, asked) {
             return Standing::Has;
         }
@@ -147,17 +168,15 @@ impl RunAccess {
             (PermissionPreset::TakesWhatItNeeds, false) => Standing::CanTake,
             (PermissionPreset::TakesWhatItNeeds | PermissionPreset::UnrestrictedButAsks, true)
             | (PermissionPreset::Workspace, _) => Standing::MustAsk,
-            (PermissionPreset::ReadOnly, _) => Standing::CannotHave,
         }
     }
 
     fn rules_out(&self, asked: &Resource) -> bool {
         match &asked.item {
             ResourceItem::Folder { path, access } if asked.machine.is_none() => {
-                (*access == LocationAccess::Write && !self.preset.allows_changes())
-                    || folders(&self.refused)
-                        .iter()
-                        .any(|(refused, _)| Path::new(path).starts_with(refused))
+                folders(&self.refused)
+                    .iter()
+                    .any(|(refused, _)| Path::new(path).starts_with(refused))
                     || matches!(
                         self.folder_authority(&[], &self.workspaces, &[])
                             .resolve(Path::new(path), *access),
@@ -214,7 +233,17 @@ impl RunAccess {
         let mut workspaces = Vec::new();
         for (from, against) in [(&self, other), (other, &self)] {
             let allowed = |resource: &Resource| available(against.standing(resource));
-            held.extend(from.held.iter().filter(|held| allowed(held)).cloned());
+            held.extend(from.held.iter().filter_map(|held| {
+                // One the other may not write, it may still read.
+                let read = match &held.item {
+                    ResourceItem::Folder { path, .. } => Resource {
+                        machine: held.machine.clone(),
+                        ..Resource::folder(path, LocationAccess::Read)
+                    },
+                    _ => held.clone(),
+                };
+                [held.clone(), read].into_iter().find(|open| allowed(open))
+            }));
             for workspace in &from.workspaces {
                 let text = workspace.path.to_str();
                 let open =
@@ -252,6 +281,7 @@ impl RunAccess {
         };
         Self {
             preset,
+            asks_before_changes: self.asks_before_changes || other.asks_before_changes,
             refused: both(self.refused, &other.refused),
             asks: both(self.asks, &other.asks),
             workspaces,
@@ -382,6 +412,7 @@ mod tests {
     fn run(preset: PermissionPreset) -> RunAccess {
         RunAccess {
             preset,
+            asks_before_changes: false,
             refused: all(&["tool:page_*", "login:Bank", "folder:/srv/diary"]),
             asks: all(&["administrator", "folder:/home/me/.ssh"]),
             workspaces: vec![attached("/work", true), attached("/work/reference", false)],
@@ -441,6 +472,77 @@ mod tests {
         assert_eq!(run.standing(&named("folder:/home/me/.ssh")), MustAsk);
         run.own.extend(all(&["folder:/home/me/.ssh"]));
         assert_eq!(run.standing(&named("folder:/home/me/.ssh")), Has);
+    }
+
+    #[test]
+    fn asking_before_changes_leaves_reading_alone_and_opens_writing_only_to_a_yes() {
+        for preset in [
+            PermissionPreset::Workspace,
+            PermissionPreset::TakesWhatItNeeds,
+            PermissionPreset::Unrestricted,
+        ] {
+            let mut run = RunAccess {
+                asks_before_changes: true,
+                held: all(&["folder:/srv/data"]),
+                ..run(preset)
+            };
+            let freely = RunAccess {
+                asks_before_changes: false,
+                ..run.clone()
+            };
+            for name in [
+                "folder.read:/work",
+                "folder.read:/srv/data",
+                "folder.read:/srv/notes",
+                "folder.read:/srv/diary",
+                "login:Mail",
+            ] {
+                let named = named(name);
+                assert_eq!(
+                    run.standing(&named),
+                    freely.standing(&named),
+                    "{preset:?}: {name}"
+                );
+            }
+            for name in ["folder:/work", "folder:/srv/data", "folder:/srv/notes"] {
+                assert_eq!(run.standing(&named(name)), MustAsk, "{preset:?}: {name}");
+            }
+            assert_eq!(
+                run.standing(&named("folder:/work/reference")),
+                CannotHave,
+                "what was given for reading alone is still ruled out"
+            );
+            assert_eq!(
+                run.open_folders(LocationAccess::Write),
+                all(&["folder:/scratch"])
+            );
+            run.own.extend(all(&["folder:/work/src"]));
+            assert_eq!(run.standing(&named("folder:/work/src/lib")), Has);
+            assert_eq!(run.standing(&named("folder:/work/docs")), MustAsk);
+        }
+    }
+
+    #[test]
+    fn asking_before_changes_goes_with_work_handed_on_from_either_side() {
+        let free = run(PermissionPreset::Unrestricted);
+        let asking = RunAccess {
+            asks_before_changes: true,
+            held: all(&["folder:/srv/data"]),
+            ..free.clone()
+        };
+        let given = |by: &RunAccess, to: &RunAccess| RunAccess {
+            handed_on: Some(Box::new(by.hand_on())),
+            ..to.clone()
+        };
+        for child in [given(&asking, &free), given(&free, &asking)] {
+            assert!(child.holds_changes());
+            assert_eq!(child.standing(&named("folder:/work")), MustAsk);
+            let handed = child.hand_on();
+            assert!(handed.asks_before_changes);
+            let grandchild = given(&handed, &free);
+            assert_eq!(grandchild.standing(&named("folder:/work")), MustAsk);
+            assert_eq!(grandchild.standing(&named("folder.read:/srv/data")), Has);
+        }
     }
 
     #[test]

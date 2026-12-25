@@ -5,8 +5,8 @@
 //! the coordinator: the turn runs at a known isolation or not at all. The
 //! dispatcher is built sandboxed when the configuration asks for it; when
 //! the sandbox cannot be built, an attended Workspace turn can ask the
-//! person (turn/sandbox_approval.rs) about running unsandboxed. A Read-only
-//! or unattended turn fails without asking. Every degradation is audited
+//! person (turn/sandbox_approval.rs) about running unsandboxed. An
+//! unattended turn fails without asking. Every degradation is audited
 //! before the dispatcher is handed back, and a failed audit fails the turn.
 //! The coordinator decides how a turn with a settled dispatcher proceeds.
 

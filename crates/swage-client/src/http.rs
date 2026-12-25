@@ -1416,6 +1416,7 @@ mod tests {
             "agent_id": "gateway",
             "agent_display_name": "Swage default",
             "permission_preset": "workspace",
+            "ask_before_changes": false,
             "created_at": "2025-01-01T00:00:00Z",
             "last_activity": "2025-01-01T01:00:00Z",
         });
@@ -1486,6 +1487,7 @@ mod tests {
             "agent_id": "gateway",
             "agent_display_name": "Swage default",
             "permission_preset": "workspace",
+            "ask_before_changes": false,
             "created_at": "2025-01-01T00:00:00Z",
             "last_activity": "2025-01-01T01:00:00Z",
             "root_thread_id": root_thread_id,

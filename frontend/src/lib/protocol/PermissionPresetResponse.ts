@@ -6,12 +6,24 @@ import type { QuestionSubject } from "./QuestionSubject";
 /**
  * A session's preset, or the confirmation a switch is waiting on.
  */
-export type PermissionPresetResponse = { "status": "current", preset: PermissionPreset, } | { "status": "confirmation_required",
+export type PermissionPresetResponse = { "status": "current", preset: PermissionPreset,
+/**
+ * Whether what the agent would change waits for the person's yes.
+ */
+ask_before_changes: boolean, } | { "status": "confirmation_required",
 /**
  * The preset the session runs under while it waits.
  */
 current_preset: PermissionPreset,
 /**
+ * Whether what the agent would change waits for a yes meanwhile.
+ */
+current_ask_before_changes: boolean,
+/**
  * The preset taking effect if the person confirms the switch.
  */
-preset: PermissionPreset, approval_id: string, subject: QuestionSubject, offered: Array<AnswerScope>, prompt: string, };
+preset: PermissionPreset,
+/**
+ * What `ask_before_changes` is then.
+ */
+ask_before_changes: boolean, approval_id: string, subject: QuestionSubject, offered: Array<AnswerScope>, prompt: string, };

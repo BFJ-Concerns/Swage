@@ -27,6 +27,11 @@ unmatched_model_choice?: string | null,
  */
 permission_preset: PermissionPreset,
 /**
+ * Whether what the session's agent would change waits for the person's
+ * yes.
+ */
+ask_before_changes: boolean,
+/**
  * The effort chosen for the conversation, which its next turn asks
  * for; absent, each turn takes its model's default effort.
  */

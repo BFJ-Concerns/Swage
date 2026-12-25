@@ -3611,6 +3611,7 @@ pub(crate) mod tests {
             TurnCallPolicy {
                 session: SessionPolicy {
                     preset,
+                    ask_before_changes: false,
                     sandbox_enabled: true,
                     skip_questions: false,
                     allow_unanswered_unattended: false,

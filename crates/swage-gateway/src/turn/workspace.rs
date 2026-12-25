@@ -27,6 +27,10 @@ pub(crate) struct TrustedWorkspacePolicy {
     /// write there; a read answer holds nothing read-only.
     pub(crate) read_only_limits: Vec<PathBuf>,
     pub(crate) remembered_locations: Vec<(PathBuf, LocationAccess)>,
+    /// Whether what the turn would change waits for the person's yes, so
+    /// that nothing opens for writing but its own folders and those a yes
+    /// opened.
+    pub(crate) changes_wait: bool,
 }
 
 /// A trusted attachment whose folder is not at its path.
@@ -492,15 +496,18 @@ pub(crate) async fn reauthorise_worker_placement_for_turn(
 /// The session's preset and the settings that relax its questions, as a
 /// turn under `config` applies them. Skipping permissions, in the turn's
 /// configuration or the gateway's, skips questions and nothing else: the
-/// grants still decide every call.
+/// grants still decide every call. A session that asks before changes was
+/// chosen to ask, so nothing is skipped in it.
 pub(crate) fn session_policy(
     config: &swage_config::ResolvedConfig,
     startup_config: &swage_config::ResolvedConfig,
 ) -> swage_tool::session_policy::SessionPolicy {
-    let skip_questions =
-        config.dangerously_skip_permissions || startup_config.dangerously_skip_permissions;
+    let skip_questions = (config.dangerously_skip_permissions
+        || startup_config.dangerously_skip_permissions)
+        && !config.ask_before_changes;
     swage_tool::session_policy::SessionPolicy {
         preset: config.permission_preset,
+        ask_before_changes: config.ask_before_changes,
         sandbox_enabled: config.sandbox.enabled,
         skip_questions,
         allow_unanswered_unattended: skip_questions,

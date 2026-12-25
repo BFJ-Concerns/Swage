@@ -1090,11 +1090,12 @@ async fn record_cache_use(
 mod tests {
     use super::requests::path_within;
     use super::*;
+    use crate::test_support::ASKS_BEFORE_CHANGES;
     use std::path::Path;
     use swage_agent::AgentConfig;
     use swage_agent::approval::{AnswerScope, ApprovalDecisionValue};
     use swage_core::Effort;
-    use swage_protocol::client::permission::PermissionPreset;
+    use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
     use swage_storage::store::{AuditStore, ToolCallStore};
     use swage_storage::{NewTurn, SessionStore, ThreadStore, TurnStore};
     use swage_tool::permission::{PermissionConfig, RequireApprovalEntry};
@@ -1126,14 +1127,15 @@ mod tests {
             .map(|name| Arc::new(NamedTool::new(name)) as Arc<dyn Tool>)
     }
 
-    /// A dispatcher over `tools` with the grants given, for a session under
-    /// `preset` that asks for the sandbox and has it.
+    /// A dispatcher over `tools` with the grants given, for a session that
+    /// runs as `choice` says, asks for the sandbox and has it.
     fn dispatcher_for(
         tools: impl IntoIterator<Item = Arc<dyn Tool>>,
         permissions: PermissionConfig,
-        preset: PermissionPreset,
+        choice: impl Into<PermissionChoice>,
         attendance: TurnAttendance,
     ) -> ToolDispatcher {
+        let choice = choice.into();
         ToolDispatcher::new(
             Arc::clone(ToolDispatcher::allow_all(tools).registry()),
             permissions,
@@ -1144,7 +1146,8 @@ mod tests {
         )
         .with_call_policy(TurnCallPolicy {
             session: SessionPolicy {
-                preset,
+                preset: choice.preset,
+                ask_before_changes: choice.ask_before_changes,
                 sandbox_enabled: true,
                 skip_questions: false,
                 allow_unanswered_unattended: false,
@@ -1172,6 +1175,7 @@ mod tests {
     struct Granted {
         reach: swage_sandbox::SandboxConfig,
         once_asked: Option<swage_sandbox::SandboxConfig>,
+        a_yes_opens: Option<std::path::PathBuf>,
         asked: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -1182,6 +1186,12 @@ mod tests {
             let once_asked = self.once_asked.as_ref().filter(|_| asked);
             Ok(once_asked.unwrap_or(&self.reach).clone())
         }
+
+        async fn a_yes_opens(&self, path: &std::path::Path) -> bool {
+            self.a_yes_opens
+                .as_deref()
+                .is_some_and(|open| path.starts_with(open))
+        }
     }
 
     /// A turn run against a scripted App Server.
@@ -1191,6 +1201,7 @@ mod tests {
         config: AgentConfig,
         reach: swage_sandbox::SandboxConfig,
         reach_once_asked: Option<swage_sandbox::SandboxConfig>,
+        a_yes_opens: Option<std::path::PathBuf>,
         effort: Option<ResolvedEffort>,
         fail_audit_writes: bool,
         cancellation: CancellationToken,
@@ -1258,6 +1269,7 @@ mod tests {
                 config: workspace_config(),
                 reach: workspace_reach(),
                 reach_once_asked: None,
+                a_yes_opens: None,
                 effort: None,
                 fail_audit_writes: false,
                 cancellation: CancellationToken::new(),
@@ -1359,6 +1371,7 @@ mod tests {
                 reach: Some(Arc::new(Granted {
                     reach: self.reach,
                     once_asked: self.reach_once_asked,
+                    a_yes_opens: self.a_yes_opens,
                     asked: Arc::clone(&asked),
                 })),
                 model: "fake-codex".to_string(),
@@ -2804,10 +2817,11 @@ mod tests {
         assert_eq!(result.expect("approval scenario succeeds").response, "done");
     }
 
-    /// A read-only session declines every command and file change Codex
-    /// asks to make, inside the grants or not.
+    /// With nobody attending, a session that asks before changes declines
+    /// every command and file change Codex asks to make, inside the grants
+    /// or not.
     #[tokio::test]
-    async fn a_read_only_session_declines_codex_mutation_approvals() {
+    async fn nobody_to_ask_before_changes_declines_codex_mutation_approvals() {
         let final_notifications = successful_turn_notifications();
         let scenario = json!({"keepOpen":true,"steps":[
             {
@@ -2839,11 +2853,12 @@ mod tests {
             dispatcher: dispatcher_for(
                 own_action_tools(),
                 permissions(&["*"], &[]),
-                PermissionPreset::ReadOnly,
-                TurnAttendance::Attended,
+                ASKS_BEFORE_CHANGES,
+                TurnAttendance::Unattended,
             ),
             config: AgentConfig {
-                permission_preset: PermissionPreset::ReadOnly,
+                ask_before_changes: true,
+                approval_prompts_enabled: false,
                 ..workspace_config()
             },
             ..Scripted::new(scenario)
@@ -2851,10 +2866,7 @@ mod tests {
         .run()
         .await;
         assert!(ran.questions().is_empty(), "nobody is asked");
-        assert_eq!(
-            ran.result.expect("read-only scenario succeeds").response,
-            "done"
-        );
+        assert_eq!(ran.result.expect("the turn succeeds").response, "done");
     }
 
     #[tokio::test]
@@ -2898,19 +2910,21 @@ mod tests {
     async fn hosted_turn(
         tools: impl IntoIterator<Item = Arc<dyn Tool>>,
         permissions: PermissionConfig,
-        preset: PermissionPreset,
+        choice: impl Into<PermissionChoice>,
         attendance: TurnAttendance,
     ) -> HostedTurn {
+        let choice = choice.into();
         let agent = swage_agent::AgentBuilder::new()
             .config(AgentConfig {
-                permission_preset: preset,
+                permission_preset: choice.preset,
+                ask_before_changes: choice.ask_before_changes,
                 ..workspace_config()
             })
             .provider(Arc::new(swage_provider::UnsupportedLlmProvider::new(
                 "Codex runs the model",
             )))
             .storage(Arc::new(crate::test_support::MockStorage::new()) as Arc<dyn Storage>)
-            .tool_dispatcher(dispatcher_for(tools, permissions, preset, attendance))
+            .tool_dispatcher(dispatcher_for(tools, permissions, choice, attendance))
             .build()
             .expect("the turn's agent");
         HostedTurn::new(
@@ -2932,14 +2946,14 @@ mod tests {
     /// A grant for one of the actions is a grant for that one alone.
     #[tokio::test]
     async fn codex_is_confined_and_asks_as_the_session_does() {
-        use PermissionPreset::{ReadOnly, Unrestricted, Workspace};
+        use PermissionPreset::{Unrestricted, Workspace};
         use TurnAttendance::{Attended, Unattended};
         const COMMANDS: (bool, &str, &str) = (true, "write", "on-request");
         const COMMANDS_THAT_ONLY_READ: (bool, &str, &str) = (true, "read", "on-request");
         const COMMANDS_ASKED_ABOUT: (bool, &str, &str) = (true, "write", "untrusted");
         const PATCHES_AT_MOST: (bool, &str, &str) = (false, "read", "on-request");
         let every = ["shell", "file_edit", "file_write"];
-        for (granted, asked, preset, attendance, expected) in [
+        for (granted, asked, choice, attendance, expected) in [
             (&["*"][..], &[][..], Workspace, Attended, COMMANDS),
             (&["*"], &[], Workspace, Unattended, COMMANDS),
             (&["*"], &every, Workspace, Attended, COMMANDS_ASKED_ABOUT),
@@ -2960,8 +2974,6 @@ mod tests {
             // Nobody to ask: what would be asked about runs confined.
             (&["*"], &every, Workspace, Unattended, COMMANDS),
             (&["*"], &every, Unrestricted, Attended, COMMANDS),
-            (&["*"], &every, ReadOnly, Attended, PATCHES_AT_MOST),
-            (&["*"], &[], ReadOnly, Unattended, PATCHES_AT_MOST),
             // One action granted, the others not.
             (&["file_write"], &[], Workspace, Attended, PATCHES_AT_MOST),
             (&["file_write"], &[], Workspace, Unattended, PATCHES_AT_MOST),
@@ -3011,12 +3023,34 @@ mod tests {
                 Attended,
                 PATCHES_AT_MOST,
             ),
-        ] {
-            let case = format!("{granted:?} asking {asked:?} under {preset:?}, {attendance:?}");
+        ]
+        .map(|(granted, asked, preset, attendance, expected)| {
+            (granted, asked, preset.into(), attendance, expected)
+        })
+        .into_iter()
+        .chain([
+            // Every change waits for a yes: each command is asked about, and
+            // refused where nobody attends.
+            (
+                &["*"][..],
+                &[][..],
+                ASKS_BEFORE_CHANGES,
+                Attended,
+                COMMANDS_ASKED_ABOUT,
+            ),
+            (
+                &["*"],
+                &[],
+                ASKS_BEFORE_CHANGES,
+                Unattended,
+                PATCHES_AT_MOST,
+            ),
+        ]) {
+            let case = format!("{granted:?} asking {asked:?} under {choice:?}, {attendance:?}");
             let turn = hosted_turn(
                 own_action_tools(),
                 permissions(granted, asked),
-                preset,
+                choice,
                 attendance,
             )
             .await;
@@ -3443,6 +3477,45 @@ mod tests {
             ]),
             answered("change", decision, successful_turn_notifications()),
         ]})
+    }
+
+    /// Where the session asks before changes Codex's sandbox may write
+    /// nothing in the workspace, and its patch there is the person's to allow.
+    #[tokio::test]
+    async fn a_patch_waits_for_a_yes_where_the_session_asks_before_changes() {
+        let edit = json!([{"path":"/work/a","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]);
+        for (answer, decision) in [
+            (ApprovalDecisionValue::Approved, "accept"),
+            (ApprovalDecisionValue::Rejected, "decline"),
+        ] {
+            let ran = Scripted {
+                dispatcher: dispatcher_for(
+                    own_action_tools(),
+                    permissions(&["*"], &[]),
+                    ASKS_BEFORE_CHANGES,
+                    TurnAttendance::Attended,
+                ),
+                config: AgentConfig {
+                    ask_before_changes: true,
+                    ..workspace_config()
+                },
+                reach: swage_sandbox::SandboxConfig::builder()
+                    .working_directory("/work")
+                    .read_only_path("/work")
+                    .build()
+                    .unwrap(),
+                a_yes_opens: Some("/work".into()),
+                answers: vec![(answer, AnswerScope::Once)],
+                ..Scripted::new(patch_answered(&edit, decision))
+            }
+            .run()
+            .await;
+            assert_eq!(ran.result.as_ref().expect(decision).response, "done");
+            assert_eq!(
+                ran.questions(),
+                [("file_edit".to_owned(), json!({"changes": edit}))]
+            );
+        }
     }
 
     /// Codex applies a patch whole, so one that edits a file and also

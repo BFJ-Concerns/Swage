@@ -13,4 +13,4 @@ export type SaveSecuritySettingsRequest = { sandbox_enabled?: boolean | null | n
 /**
  * Install scope only; a topic's request carrying it is refused.
  */
-access_gate?: AccessGateMode | null | null, permission_preset?: PermissionPreset | null | null, local_sockets?: Array<string> | null | null, egress_hosts?: Array<string> | null | null, };
+access_gate?: AccessGateMode | null | null, permission_preset?: PermissionPreset | null | null, ask_before_changes?: boolean | null | null, local_sockets?: Array<string> | null | null, egress_hosts?: Array<string> | null | null, };

@@ -1476,6 +1476,10 @@ pub struct ResolvedConfig {
     /// configuration carries its session's preset here.
     #[serde(default)]
     pub permission_preset: swage_protocol::client::permission::PermissionPreset,
+    /// Whether what an agent would change waits for the person's yes,
+    /// chosen, kept and carried with `permission_preset`.
+    #[serde(default)]
+    pub ask_before_changes: bool,
     /// The service addresses an agent set. Never read from or written to a
     /// configuration file: the global load takes it from the record kept
     /// beside `config.toml` ([`crate::agent_set_endpoints`]), and a scope's
@@ -1492,6 +1496,23 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
+    /// How a new session in this scope runs, or the session whose turn this
+    /// configuration is for.
+    pub fn permission_choice(&self) -> swage_protocol::client::permission::PermissionChoice {
+        swage_protocol::client::permission::PermissionChoice {
+            preset: self.permission_preset,
+            ask_before_changes: self.ask_before_changes,
+        }
+    }
+
+    pub fn set_permission_choice(
+        &mut self,
+        choice: swage_protocol::client::permission::PermissionChoice,
+    ) {
+        self.permission_preset = choice.preset;
+        self.ask_before_changes = choice.ask_before_changes;
+    }
+
     /// The catalogue model a session under this configuration is served by,
     /// as `swage.model()` answers it; `None` where it names no configured
     /// model and provider.

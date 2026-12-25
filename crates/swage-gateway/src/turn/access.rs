@@ -105,12 +105,20 @@ impl TurnAccess {
                 access.standing(&Resource::folder(path, LocationAccess::Write)) == Standing::Has
             })
         };
+        policy.changes_wait = access.holds_changes();
         for workspace in policy
             .active_workspace
             .iter_mut()
             .chain(&mut policy.attachments)
         {
-            workspace.can_write &= writable(&workspace.path);
+            if workspace.is_trusted && workspace.can_write && !writable(&workspace.path) {
+                // Attached for reading alone, it would keep the turn from
+                // writing a folder inside it that the turn does have.
+                workspace.is_trusted = false;
+                policy
+                    .remembered_locations
+                    .push((workspace.path.clone(), LocationAccess::Read));
+            }
         }
         for (path, granted) in &mut policy.remembered_locations {
             if !writable(path) {
@@ -317,6 +325,7 @@ impl TurnAccess {
                     "scope": scope,
                     "because": because,
                     "preset": self.config.permission_preset,
+                    "ask_before_changes": self.config.ask_before_changes,
                     "limits_handed_on": self.handed_on.is_some(),
                     "tool": call.tool.name(),
                     "call_id": call.ctx.call_id(),
@@ -444,6 +453,7 @@ impl TurnAccess {
         let install_deny = &self.state.active_config().runtime.tools.permissions.deny;
         RunAccess {
             preset: self.config.permission_preset,
+            asks_before_changes: self.config.ask_before_changes,
             refused: deny
                 .iter()
                 .chain(install_deny)

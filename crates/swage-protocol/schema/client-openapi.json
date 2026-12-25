@@ -1488,6 +1488,10 @@
             "description": "The agent definition the session runs under.",
             "type": "string"
           },
+          "ask_before_changes": {
+            "description": "Whether what the session's agent would change waits for the person's\nyes.",
+            "type": "boolean"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -1560,6 +1564,7 @@
           "agent_id",
           "agent_display_name",
           "permission_preset",
+          "ask_before_changes",
           "created_at",
           "last_activity",
           "root_thread_id",
@@ -1662,6 +1667,10 @@
             "description": "The agent definition the session runs under.",
             "type": "string"
           },
+          "ask_before_changes": {
+            "description": "Whether what the session's agent would change waits for the person's\nyes.",
+            "type": "boolean"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -1709,6 +1718,7 @@
           "agent_id",
           "agent_display_name",
           "permission_preset",
+          "ask_before_changes",
           "created_at",
           "last_activity"
         ],
@@ -3017,6 +3027,10 @@
             "$ref": "#/components/schemas/AccessGateMode",
             "description": "How a binding beyond loopback gates requests; loopback is never gated."
           },
+          "ask_before_changes": {
+            "description": "Whether what an agent would change in a new session in the scope\nwaits for the person's yes.",
+            "type": "boolean"
+          },
           "egress_hosts": {
             "description": "The hosts a sandboxed command reaches without the request judge being\nasked, each an exact host or `*.suffix`. Read only while\n`sandbox_network` is `proxy`.",
             "items": {
@@ -3067,6 +3081,7 @@
           "require_approval",
           "access_gate",
           "permission_preset",
+          "ask_before_changes",
           "questions_skipped",
           "local_sockets",
           "egress_hosts",
@@ -5792,11 +5807,6 @@
             "type": "string"
           },
           {
-            "const": "read_only",
-            "description": "Reads, searches and browses; refuses to act, and asks nothing.",
-            "type": "string"
-          },
-          {
             "const": "takes_what_it_needs",
             "description": "What the person gave it, and whatever else it names, with nobody\nasked but for what waits for a yes.",
             "type": "string"
@@ -5819,6 +5829,10 @@
           {
             "description": "The preset the session now runs under.",
             "properties": {
+              "ask_before_changes": {
+                "description": "Whether what the agent would change waits for the person's yes.",
+                "type": "boolean"
+              },
               "preset": {
                 "$ref": "#/components/schemas/PermissionPreset"
               },
@@ -5829,7 +5843,8 @@
             },
             "required": [
               "status",
-              "preset"
+              "preset",
+              "ask_before_changes"
             ],
             "type": "object"
           },
@@ -5839,6 +5854,14 @@
               "approval_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "ask_before_changes": {
+                "description": "What `ask_before_changes` is then.",
+                "type": "boolean"
+              },
+              "current_ask_before_changes": {
+                "description": "Whether what the agent would change waits for a yes meanwhile.",
+                "type": "boolean"
               },
               "current_preset": {
                 "$ref": "#/components/schemas/PermissionPreset",
@@ -5868,7 +5891,9 @@
             "required": [
               "status",
               "current_preset",
+              "current_ask_before_changes",
               "preset",
+              "ask_before_changes",
               "approval_id",
               "subject",
               "offered",
@@ -8909,6 +8934,12 @@
             ],
             "description": "Install scope only; a topic's request carrying it is refused."
           },
+          "ask_before_changes": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "egress_hosts": {
             "items": {
               "type": "string"
@@ -9765,6 +9796,13 @@
               }
             ],
             "description": "Install scope only; a topic's request carrying it is refused."
+          },
+          "ask_before_changes": {
+            "description": "Where this is absent and `permission_preset` is not, the scope's\npreset stands alone and nothing waits.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "egress_hosts": {
             "description": "Replaces the list the scope beneath gives.",
@@ -12765,6 +12803,13 @@
       "SwitchPermissionPresetRequest": {
         "description": "Switch a session's preset. A switch to unrestricted that no remembered\nanswer covers is not made here: the response names the question that\nconfirms it, answered like any other through `/api/approvals`, and the\nswitch is made when the person allows it.",
         "properties": {
+          "ask_before_changes": {
+            "description": "Whether what the agent would change waits for the person's yes after\nthe switch. Absent means it does not.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "preset": {
             "$ref": "#/components/schemas/PermissionPreset"
           }

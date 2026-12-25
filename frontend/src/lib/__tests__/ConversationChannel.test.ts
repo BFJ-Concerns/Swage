@@ -23,7 +23,7 @@ type ChannelOptions = Partial<Omit<
 
 vi.mock("../protocol/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("../protocol/client")>(),
-  getPermissionPreset: async () => ({ status: "current", preset: "workspace" }),
+  getPermissionPreset: async () => ({ status: "current", preset: "workspace", ask_before_changes: false }),
   listReplyControls: async () => ({ controls: [] }),
 }));
 

@@ -2,17 +2,11 @@
 //! including one made by another tool, checks its own call first. A granted
 //! call then checks each location or browser destination it tries to reach.
 
-use std::path::Path;
-
 use serde_json::Value;
 use swage_core::{PermissionDeniedReason, ToolError};
-use swage_protocol::client::{
-    permission::PermissionPreset,
-    question::{LocationAccess, QuestionSubject},
-};
+use swage_protocol::client::{permission::PermissionPreset, question::QuestionSubject};
 
 use crate::{
-    filesystem_authority::{FilesystemAuthority, LocationDecision},
     permission::{PermissionCheckResult, PermissionConfig, check_permission},
     tool::Tool,
 };
@@ -48,6 +42,10 @@ pub enum CallEffect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionPolicy {
     pub preset: PermissionPreset,
+    /// Whether each call that can change something waits for the person's
+    /// yes to that call. No setting that relaxes questions and no answer
+    /// remembered from another call gives it.
+    pub ask_before_changes: bool,
     pub sandbox_enabled: bool,
     pub skip_questions: bool,
     pub allow_unanswered_unattended: bool,
@@ -82,9 +80,15 @@ impl SessionPolicy {
             PermissionPreset::Workspace
             | PermissionPreset::TakesWhatItNeeds
             | PermissionPreset::UnrestrictedButAsks => true,
-            PermissionPreset::ReadOnly | PermissionPreset::Unrestricted => false,
+            PermissionPreset::Unrestricted => false,
         };
         asks && !self.skip_questions
+    }
+
+    /// Whether a call of `tool` with `args` waits for a yes to that call
+    /// alone.
+    pub fn asks_each_time(&self, tool: &dyn Tool, args: &Value) -> bool {
+        self.ask_before_changes && tool.effect(args) != CallEffect::Observe
     }
 
     /// Use the same grant check for dispatch and for the settings account of
@@ -102,13 +106,23 @@ impl SessionPolicy {
     ) -> Result<PermissionCheckResult, ToolError> {
         use PermissionCheckResult::{Allowed, RequiresApproval};
         let review = check_permission(grants, tool.name())?;
-        let effect = tool.effect(args);
-        if effect != CallEffect::Observe && !self.preset.allows_changes() {
-            return Err(ToolError::PermissionDenied {
-                name: tool.name().into(),
-                reason: PermissionDeniedReason::ReadOnlySession,
-            });
+        let asked = |review| match review {
+            Allowed => RequiresApproval {
+                timeout_secs: None,
+                timeout_policy: None,
+            },
+            review => review,
+        };
+        if self.asks_each_time(tool, args) {
+            return match attendance {
+                TurnAttendance::Attended => Ok(asked(review)),
+                TurnAttendance::Unattended => Err(ToolError::PermissionDenied {
+                    name: tool.name().into(),
+                    reason: PermissionDeniedReason::NobodyToAllowChange,
+                }),
+            };
         }
+        let effect = tool.effect(args);
         if !self.reviews_calls() || attendance == TurnAttendance::Unattended {
             return Ok(Allowed);
         }
@@ -119,51 +133,11 @@ impl SessionPolicy {
         // confine is reviewed whatever the sandbox.
         let unconfined = effect == CallEffect::Admit
             || (effect != CallEffect::Observe && self.sandbox_enabled && !sandboxed);
-        let review = if unconfined && review == Allowed {
-            RequiresApproval {
-                timeout_secs: None,
-                timeout_policy: None,
-            }
-        } else {
-            review
-        };
+        let review = if unconfined { asked(review) } else { review };
         if review != Allowed && answered(&crate::approval_subject::approval_subject(tool, args)) {
             return Ok(Allowed);
         }
         Ok(review)
-    }
-
-    pub fn location<'a>(
-        &self,
-        authority: &FilesystemAuthority<'a>,
-        path: &'a Path,
-        access: LocationAccess,
-        attendance: TurnAttendance,
-    ) -> Reach<&'a Path> {
-        if !self.preset.allows_changes() && access == LocationAccess::Write {
-            return Reach::Refuse("This session is read-only".into());
-        }
-        match authority.resolve(path, access) {
-            LocationDecision::Granted(root) => Reach::Granted(root),
-            LocationDecision::ReadOnlyWorkspace(root) => {
-                Reach::Refuse(format!("Workspace {} is read-only", root.display()))
-            }
-            LocationDecision::Unanswered => {
-                let Some(name) = path.to_str() else {
-                    return Reach::Refuse(
-                        "The location cannot be represented in a question".into(),
-                    );
-                };
-                self.unanswered(
-                    path,
-                    QuestionSubject::Location {
-                        path: name.into(),
-                        access,
-                    },
-                    attendance,
-                )
-            }
-        }
     }
 
     /// The navigation consumer supplies the normalised destination and checks
@@ -191,9 +165,6 @@ impl SessionPolicy {
         attendance: TurnAttendance,
     ) -> Reach<T> {
         match (self.preset, attendance) {
-            (PermissionPreset::ReadOnly, _) => {
-                Reach::Refuse("Outside this read-only session's allowed locations and sites".into())
-            }
             (PermissionPreset::Unrestricted, _) => Reach::AllowAndRecord(target, subject),
             (_, TurnAttendance::Unattended) if !self.allow_unanswered_unattended => {
                 Reach::Refuse("No allowance covers this unattended request".into())
@@ -279,6 +250,7 @@ mod tests {
     fn policy(preset: PermissionPreset, skip_questions: bool) -> SessionPolicy {
         SessionPolicy {
             preset,
+            ask_before_changes: false,
             sandbox_enabled: true,
             skip_questions,
             allow_unanswered_unattended: skip_questions,
@@ -306,21 +278,37 @@ mod tests {
     }
 
     #[test]
-    fn a_read_only_session_refuses_acting_and_running_but_reads() {
-        let read_only = policy(PermissionPreset::ReadOnly, false);
+    fn asking_before_changes_holds_every_call_but_one_that_only_reads() {
         let all = grants(&["*"], &[], &[]);
-        assert_eq!(
-            check(read_only, &all, &READ, true).unwrap(),
-            PermissionCheckResult::Allowed
-        );
-        for tool in [&WRITE, &SHELL] {
-            assert!(matches!(
-                check(read_only, &all, tool, true),
-                Err(ToolError::PermissionDenied {
-                    reason: PermissionDeniedReason::ReadOnlySession,
-                    ..
-                })
-            ));
+        for (preset, skip_questions) in [
+            (PermissionPreset::Workspace, false),
+            (PermissionPreset::Workspace, true),
+            (PermissionPreset::Unrestricted, false),
+        ] {
+            let asking = SessionPolicy {
+                ask_before_changes: true,
+                ..policy(preset, skip_questions)
+            };
+            let check = |tool: &Probe, attendance| {
+                // A yes remembered from another call is not a yes to this one.
+                asking.check_call(&all, tool, &Value::Null, attendance, true, |_| true)
+            };
+            for tool in [&WRITE, &SHELL, &INSTALL] {
+                assert!(asks(check(tool, TurnAttendance::Attended)), "{preset:?}");
+                assert!(matches!(
+                    check(tool, TurnAttendance::Unattended),
+                    Err(ToolError::PermissionDenied {
+                        reason: PermissionDeniedReason::NobodyToAllowChange,
+                        ..
+                    })
+                ));
+            }
+            for attendance in [TurnAttendance::Attended, TurnAttendance::Unattended] {
+                assert_eq!(
+                    check(&READ, attendance).unwrap(),
+                    PermissionCheckResult::Allowed
+                );
+            }
         }
     }
 
@@ -444,10 +432,6 @@ mod tests {
             Reach::Refuse(_)
         ));
         assert!(matches!(
-            policy(PermissionPreset::ReadOnly, true).unanswered((), site(), attended),
-            Reach::Refuse(_)
-        ));
-        assert!(matches!(
             policy(PermissionPreset::Unrestricted, false).unanswered((), site(), unattended),
             Reach::AllowAndRecord((), _)
         ));
@@ -456,7 +440,6 @@ mod tests {
     #[test]
     fn only_a_session_that_is_not_unrestricted_asks_for_the_sandbox() {
         assert!(policy(PermissionPreset::Workspace, false).requests_sandbox());
-        assert!(policy(PermissionPreset::ReadOnly, false).requests_sandbox());
         assert!(!policy(PermissionPreset::Unrestricted, false).requests_sandbox());
     }
 }

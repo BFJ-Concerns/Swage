@@ -11,13 +11,14 @@
   import ApprovalCard from "./ApprovalCard.svelte";
   import { getPermissionPreset, switchPermissionPreset } from "../protocol/client";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
+  import { choiceFrom, choicesOffered, choiceValue, type PermissionChoice } from "../permission-choice";
   import type { PermissionPreset } from "../protocol/PermissionPreset";
   import type { PermissionPresetResponse } from "../protocol/PermissionPresetResponse";
 
   interface Props {
     sessionId: string;
-    /** The preset the conversation's detail carried, where it did. */
-    initial?: PermissionPreset;
+    /** How the conversation's detail said it runs, where it did. */
+    initial?: PermissionChoice;
     /** The gateway's session signal; the shared one unless a test supplies its own. */
     openChannel?: () => WorkSurfaceChannel;
   }
@@ -26,23 +27,24 @@
 
   const LABELS: Record<PermissionPreset, string> = {
     workspace: "Workspace",
-    read_only: "Read-only",
     takes_what_it_needs: "Gets what it needs",
     unrestricted_but_asks: "No limits, but the list asks",
     unrestricted: "Unrestricted",
   };
-  const OFFERED: PermissionPreset[] = ["workspace", "read_only", "unrestricted"];
+  function label({ preset, ask_before_changes }: PermissionChoice): string {
+    return ask_before_changes ? `${LABELS[preset]}, asks before changes` : LABELS[preset];
+  }
 
-  let preset = $state<PermissionPreset | null>(null);
+  let choice = $state<PermissionChoice | null>(null);
   let pending = $state<Extract<PermissionPresetResponse, { status: "confirmation_required" }> | null>(null);
   let error = $state<string | null>(null);
 
   function settle(response: PermissionPresetResponse): void {
     if (response.status === "current") {
-      preset = response.preset;
+      choice = { preset: response.preset, ask_before_changes: response.ask_before_changes };
       pending = null;
     } else if (response.status === "confirmation_required") {
-      preset = response.current_preset;
+      choice = { preset: response.current_preset, ask_before_changes: response.current_ask_before_changes };
       pending = response;
     }
   }
@@ -76,7 +78,7 @@
     const id = sessionId;
     const seed = untrack(() => initial);
     activeSessionId = id;
-    preset = seed ?? null;
+    choice = seed ?? null;
     pending = null;
     error = null;
     switching = false;
@@ -96,14 +98,14 @@
     };
   });
 
-  async function request(next: PermissionPreset): Promise<void> {
+  async function request(next: PermissionChoice): Promise<void> {
     const id = activeSessionId;
     if (id === null) return;
     const version = ++responseVersion;
     switching = true;
     error = null;
     try {
-      const response = await switchPermissionPreset(id, { preset: next });
+      const response = await switchPermissionPreset(id, next);
       if (isCurrent(id, version)) settle(response);
     } catch (err) {
       if (isCurrent(id, version)) {
@@ -127,19 +129,17 @@
   <select
     class="input"
     aria-label="Permission preset"
-    value={preset ?? "workspace"}
-    disabled={preset === null || pending !== null}
+    value={choice ? choiceValue(choice) : "workspace"}
+    disabled={choice === null || pending !== null}
     onchange={(event) => {
       const control = event.currentTarget;
-      const next = control.value as PermissionPreset;
-      control.value = preset ?? "workspace";
+      const next = choiceFrom(control.value);
+      control.value = choice ? choiceValue(choice) : "workspace";
       void request(next);
     }}
   >
-    {#each Object.keys(LABELS) as PermissionPreset[] as value (value)}
-      {#if OFFERED.includes(value) || value === preset}
-        <option {value}>{LABELS[value]}</option>
-      {/if}
+    {#each choicesOffered(choice) as offered (choiceValue(offered))}
+      <option value={choiceValue(offered)}>{label(offered)}</option>
     {/each}
   </select>
 </label>

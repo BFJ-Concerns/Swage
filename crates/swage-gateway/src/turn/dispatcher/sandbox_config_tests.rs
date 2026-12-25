@@ -77,6 +77,7 @@ fn sandbox_config_skips_missing_trusted_workspace_paths() {
         missing: Vec::new(),
         read_only_limits: Vec::new(),
         remembered_locations: Vec::new(),
+        changes_wait: false,
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: true,
@@ -342,6 +343,7 @@ fn a_grant_equal_to_a_masked_path_is_carried_beside_its_mask() {
         missing: Vec::new(),
         read_only_limits: Vec::new(),
         remembered_locations: Vec::new(),
+        changes_wait: false,
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: false,
@@ -984,6 +986,7 @@ fn worker_placement_replaces_other_filesystem_authority() {
         missing: Vec::new(),
         read_only_limits: Vec::new(),
         remembered_locations: Vec::new(),
+        changes_wait: false,
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: true,

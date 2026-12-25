@@ -742,13 +742,13 @@ async fn coordinate_turn(
             .get_session(dispatching_id)
             .await?
             .ok_or(GatewayError::ConversationNotFound { id: dispatching_id })?;
-        let preset =
-            heap_future::build(|| crate::permission_preset::session_preset(state, &dispatching))
+        let choice =
+            heap_future::build(|| crate::permission_preset::session_choice(state, &dispatching))
                 .await?;
-        if session.permission_preset != Some(preset) {
+        if session.permission_choice() != Some(choice) {
             session = state
                 .storage
-                .set_session_permission_preset(session_id, preset)
+                .set_session_permission_preset(session_id, choice)
                 .await?;
         }
     }
@@ -859,8 +859,8 @@ async fn coordinate_turn(
     {
         Ok(admitted) => admitted,
         Err(error) => {
-            // A change to the session's authority, a switch to Read-only for
-            // one, stops the work admitted to it. A turn it stopped while
+            // A change to the session's authority, one to ask before changes
+            // for one, stops the work admitted to it. A turn it stopped while
             // admission ran ends stopped, whatever admission met after.
             if admission.is_stopped_by_transition()
                 && let Some(turn_id) = existing_turn_id

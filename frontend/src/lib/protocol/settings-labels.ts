@@ -60,8 +60,10 @@ export const settingsLabels = {
 export const securitySettingsLabels = {
   "access_gate": "Access gate",
   "approval_bundles": "Tool bundles",
+  "ask_before_changes": "Asking before changes",
   "effective.access_gate": "Access gate",
   "effective.approval_bundles": "Tool bundles",
+  "effective.ask_before_changes": "Asking before changes",
   "effective.egress_hosts": "Hosts reached without asking",
   "effective.environment_passthrough": "Variables passed to commands",
   "effective.local_sockets": "Local sockets",
@@ -75,6 +77,7 @@ export const securitySettingsLabels = {
   "local_sockets": "Local sockets",
   "overrides.access_gate": "Access gate",
   "overrides.approval_bundles": "Tool bundles",
+  "overrides.ask_before_changes": "Asking before changes",
   "overrides.egress_hosts": "Hosts reached without asking",
   "overrides.environment_passthrough": "Variables passed to commands",
   "overrides.local_sockets": "Local sockets",

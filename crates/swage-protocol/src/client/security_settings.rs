@@ -78,6 +78,9 @@ pub struct EffectiveSecurityChecks {
     pub access_gate: AccessGateMode,
     /// The preset a new session in the scope starts under.
     pub permission_preset: PermissionPreset,
+    /// Whether what an agent would change in a new session in the scope
+    /// waits for the person's yes.
+    pub ask_before_changes: bool,
     /// Whether `dangerously_skip_permissions` is set for the scope or the
     /// gateway: questions are skipped, while the grants still decide every
     /// call.
@@ -118,6 +121,11 @@ pub struct SecurityOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub permission_preset: Option<PermissionPreset>,
+    /// Where this is absent and `permission_preset` is not, the scope's
+    /// preset stands alone and nothing waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub ask_before_changes: Option<bool>,
     /// Replaces the list the scope beneath gives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
@@ -183,6 +191,13 @@ pub struct SaveSecuritySettingsRequest {
     )]
     #[ts(optional = nullable)]
     pub permission_preset: Option<Option<PermissionPreset>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_override"
+    )]
+    #[ts(optional = nullable)]
+    pub ask_before_changes: Option<Option<bool>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

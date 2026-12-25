@@ -434,6 +434,7 @@ fn unrestricted() -> swage_tool::session_policy::TurnCallPolicy {
     swage_tool::session_policy::TurnCallPolicy {
         session: swage_tool::session_policy::SessionPolicy {
             preset: swage_protocol::client::permission::PermissionPreset::Unrestricted,
+            ask_before_changes: false,
             sandbox_enabled: true,
             skip_questions: false,
             allow_unanswered_unattended: false,
@@ -919,7 +920,8 @@ async fn failed_and_stopped_navigations_audit_the_request_separately_from_the_pa
         .unwrap();
     let (ws, _) = tokio::sync::mpsc::unbounded_channel();
     let mut policy = unrestricted();
-    policy.session.preset = swage_protocol::client::permission::PermissionPreset::ReadOnly;
+    policy.session.preset = swage_protocol::client::permission::PermissionPreset::Workspace;
+    policy.attendance = swage_tool::session_policy::TurnAttendance::Unattended;
     let ctx = swage_gateway::tool_executor::GatewayToolContext::new(&base, ws, storage.clone())
         .with_call_policy(Some(policy));
 

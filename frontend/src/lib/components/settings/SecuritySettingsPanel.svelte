@@ -8,6 +8,7 @@
   import type { AccessGateMode } from "../../protocol/AccessGateMode";
   import type { SandboxNetwork } from "../../protocol/SandboxNetwork";
   import type { PermissionPreset } from "../../protocol/PermissionPreset";
+  import { choiceFrom, choicesOffered, choiceValue, type PermissionChoice } from "../../permission-choice";
   import ApprovalToolPicker from "./ApprovalToolPicker.svelte";
   import RememberedAnswers from "./RememberedAnswers.svelte";
   import WebsitePasswords from "./WebsitePasswords.svelte";
@@ -39,12 +40,20 @@
   };
   const PRESET_LABELS: Record<PermissionPreset, string> = {
     workspace: "Workspace — asks at the boundary",
-    read_only: "Read-only — reads and browses, never acts",
     takes_what_it_needs: "Gets what it needs — asks only for what is on the list",
     unrestricted_but_asks: "No limits — asks only for what is on the list",
     unrestricted: "Unrestricted — asks nothing, no sandbox",
   };
-  const OFFERED: PermissionPreset[] = ["workspace", "read_only", "unrestricted"];
+  const ASKING_LABELS: Record<PermissionPreset, string> = {
+    workspace: "Workspace — asks before it changes anything",
+    takes_what_it_needs: "Gets what it needs — asks before it changes anything",
+    unrestricted_but_asks: "No limits — asks before it changes anything",
+    unrestricted: "Unrestricted — no sandbox, asks before it changes anything",
+  };
+  function presetLabel({ preset, ask_before_changes }: PermissionChoice): string {
+    return (ask_before_changes ? ASKING_LABELS : PRESET_LABELS)[preset];
+  }
+  const startsAs = $derived(security && { preset: security.effective.permission_preset, ask_before_changes: security.effective.ask_before_changes });
   // The list of hosts does nothing under any other network.
   const proxied = $derived(security?.effective.sandbox_network === "proxy");
   const scopeLabel = $derived(topicId ? "this topic" : "the install");
@@ -82,7 +91,13 @@
       reachLines[field] = (own[field] ?? value.effective[field]).join("\n");
     }
     if (!edited.has("access_gate")) access = own.access_gate ?? "inherit";
-    if (!edited.has("permission_preset")) presetDefault = own.permission_preset ?? "inherit";
+    if (!edited.has("permission_preset")) {
+      // Either may be set by itself in the scope's file; the menu then shows
+      // what the two come to.
+      presetDefault = own.permission_preset == null && own.ask_before_changes == null ? "inherit" : choiceValue({
+        preset: value.effective.permission_preset, ask_before_changes: value.effective.ask_before_changes,
+      });
+    }
   }
   async function reload(): Promise<void> {
     const asked = securityRequestOrder();
@@ -123,7 +138,11 @@
     for (const field of ["local_sockets", "egress_hosts"] as const) {
       if (edited.has(field)) overrides[field] = reachMode[field] === "inherit" ? null : reachLines[field].split("\n").map((line) => line.trim()).filter(Boolean);
     }
-    if (edited.has("permission_preset")) overrides.permission_preset = presetDefault === "inherit" ? null : presetDefault as PermissionPreset;
+    if (edited.has("permission_preset")) {
+      const chosen = presetDefault === "inherit" ? null : choiceFrom(presetDefault);
+      overrides.permission_preset = chosen?.preset ?? null;
+      overrides.ask_before_changes = chosen?.ask_before_changes ?? null;
+    }
     if (!topicId && edited.has("access_gate")) overrides.access_gate = access === "inherit" ? null : access as AccessGateMode;
     try {
       const before = latestSecurityRequest();
@@ -169,13 +188,15 @@
   {#if saveError}<p class="notice error" role="alert"><span>{saveError}</span></p>{/if}
   {#if security}
     <div class="in-force" aria-label="Effective security checks">
-      <p>New sessions start: {PRESET_LABELS[security.effective.permission_preset]}</p>
+      <p>New sessions start: {startsAs && presetLabel(startsAs)}</p>
       <p>{labels.sandbox_enabled}{security.effective.sandbox_enabled && security.effective.permission_preset === "unrestricted" ? " for new sessions" : ""}: {security.effective.sandbox_enabled && security.effective.permission_preset !== "unrestricted" ? "On" : "Off"}</p>
       <p>Sandbox network: {NETWORK_LABELS[security.effective.sandbox_network]}</p>
       <p>{labels.local_sockets}: {security.effective.local_sockets.join(", ") || "none"}</p>
       {#if proxied}<p>{labels.egress_hosts}: {security.effective.egress_hosts.join(", ") || "none"}</p>{/if}
       {#if security.effective.environment_passthrough.length}<p>{labels.environment_passthrough}: {security.effective.environment_passthrough.join(", ")}</p>{/if}
-      {#if security.effective.permission_preset === "workspace" && !security.effective.questions_skipped}
+      {#if security.effective.ask_before_changes}
+        <p>Approval prompts for new sessions: before each change</p>
+      {:else if security.effective.permission_preset === "workspace" && !security.effective.questions_skipped}
         <p>Configured approval rules: {security.effective.require_approval.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"}</p>
       {:else}
         <p>Approval prompts for new sessions: none</p>
@@ -196,10 +217,8 @@
           <div class="setting-control">
             <select id="security-preset" class="input" aria-label={`Preset new sessions start under in ${scopeLabel}`} bind:value={presetDefault} onchange={() => edited.add("permission_preset")}>
               <option value="inherit">{topicId ? "Follow the install" : "Use shipped default (workspace)"}</option>
-              {#each Object.keys(PRESET_LABELS) as PermissionPreset[] as value (value)}
-                {#if OFFERED.includes(value) || value === presetDefault}
-                  <option {value}>{PRESET_LABELS[value]}</option>
-                {/if}
+              {#each choicesOffered(presetDefault === "inherit" ? null : choiceFrom(presetDefault)) as offered (choiceValue(offered))}
+                <option value={choiceValue(offered)}>{presetLabel(offered)}</option>
               {/each}
             </select>
           </div>

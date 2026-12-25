@@ -198,6 +198,7 @@ pub(crate) fn build_agent_config_with_workspace(
     agent_config.message_lifetime_secs = config.runtime.communication.message_ttl_secs;
     agent_config.question_timers = config.runtime.hitl.clone();
     agent_config.permission_preset = config.permission_preset;
+    agent_config.ask_before_changes = config.ask_before_changes;
     if !config.default_model_id().is_empty() {
         agent_config.model_id = Some(config.default_model_id().to_string());
     }
@@ -2609,6 +2610,7 @@ mod tests {
         let policy = |preset, skip_questions, sandboxed| TurnCallPolicy {
             session: SessionPolicy {
                 preset,
+                ask_before_changes: false,
                 sandbox_enabled: sandboxed,
                 skip_questions,
                 allow_unanswered_unattended: skip_questions,

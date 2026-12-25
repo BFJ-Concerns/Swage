@@ -387,8 +387,25 @@ pub struct Session {
     /// resolved from its scope's default and when the person switches it.
     /// `None` until then.
     pub permission_preset: Option<swage_protocol::client::permission::PermissionPreset>,
+    /// Whether what the session's agent would change waits for the person's
+    /// yes. Kept with the preset, and says nothing while there is none.
+    pub ask_before_changes: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Session {
+    /// How the session runs, once its preset has been settled.
+    pub fn permission_choice(
+        &self,
+    ) -> Option<swage_protocol::client::permission::PermissionChoice> {
+        self.permission_preset.map(
+            |preset| swage_protocol::client::permission::PermissionChoice {
+                preset,
+                ask_before_changes: self.ask_before_changes,
+            },
+        )
+    }
 }
 
 /// Dispatch authority stored with the session so each turn can resolve its
@@ -2471,7 +2488,7 @@ pub enum SessionQuestionDecision {
         reason: Option<String>,
     },
     AllowPreset {
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
         remember: Option<swage_protocol::client::question::RememberedAnswer>,
         reason: Option<String>,
     },

@@ -5,7 +5,7 @@ pub(super) const DESCRIPTION: &str = "Read or change the security settings of th
      Installation and topic settings determine whether \
      commands run in the sandbox, whether sandboxed commands reach the network, which local \
      sockets they may connect to, which granted tools wait for the person's approval, the \
-     preset new sessions start under, and, for the installation, what is asked of a client on another machine. Each scope \
+     preset new sessions start under and whether they ask before every change, and, for the installation, what is asked of a client on another machine. Each scope \
      holds only the settings it was given: a topic that sets nothing follows the \
      installation, and the installation follows the shipped defaults. `read` returns, for \
      one scope: as `effective`, every setting as it stands there once the scopes beneath \
@@ -18,7 +18,7 @@ pub(super) const DESCRIPTION: &str = "Read or change the security settings of th
      topic's stands in place of the installation's. So to add or remove an entry, read the \
      scope first and save the list `effective` gives with that one change.\n\n\
      `effective` describes the scope and no one session: the checks its sessions run \
-     under, and as `permission_preset` the preset a new session starts under. A session \
+     under, and as `permission_preset` and `ask_before_changes` how a new session starts. A session \
      whose preset has since been switched asks and is confined as its own preset says. \
      `effective` also holds `environment_passthrough`, the names of the gateway's environment \
      variables that commands are given too, which is set in the installation's `config.toml` \
@@ -31,7 +31,7 @@ pub(super) const DESCRIPTION: &str = "Read or change the security settings of th
      the person has asked for that access: each lets every sandboxed command in the scope \
      through from then on, with nobody asked. \
      A topic's checks are read here, one topic at a time; `topic` lists the topics with \
-     their ids. With `scope: session`, `read` returns this session's `permission_preset`, and \
+     their ids. With `scope: session`, `read` returns this session's `permission_preset` and `ask_before_changes`, and \
      `save` is refused: the preset of a session already open, this one or any other, is the \
      person's to change, and no tool changes it. When they ask for that, tell them to choose it \
      from the Permissions menu in that conversation. Which tools an agent may call is not a check and is not \
@@ -49,6 +49,7 @@ pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
         "require_approval",
         "access_gate",
         "permission_preset",
+        "ask_before_changes",
         "local_sockets",
         "egress_hosts",
     ],
@@ -108,8 +109,12 @@ pub(super) fn parameters() -> Value {
             },
             "permission_preset": {
                 "type": ["string", "null"],
-                "enum": ["workspace", "read_only", "unrestricted", null],
-                "description": "For save: the preset a new session in the scope starts under. `workspace`, the shipped default, works inside the session's workspace without asking, sandboxed, and asks at its boundary; `read_only` reads without acting; `unrestricted` asks nothing and runs without the sandbox. Sessions already open keep the preset they have."
+                "enum": ["workspace", "unrestricted", null],
+                "description": "For save: the preset a new session in the scope starts under. `workspace`, the shipped default, works inside the session's workspace without asking, sandboxed, and asks at its boundary; `unrestricted` asks nothing and runs without the sandbox. Sessions already open keep the preset they have."
+            },
+            "ask_before_changes": {
+                "type": ["boolean", "null"],
+                "description": "For save: whether, in new sessions in the scope, each call that would change something waits for the person's approval first, under whichever preset they start. False is the shipped default. A topic that sets `permission_preset` and has nothing set here does not follow the installation's value. Sessions already open keep what they have."
             },
             "local_sockets": {
                 "type": ["array", "null"],
@@ -134,6 +139,7 @@ pub(super) fn parameters() -> Value {
                     { "required": ["require_approval"] },
                     { "required": ["access_gate"] },
                     { "required": ["permission_preset"] },
+                    { "required": ["ask_before_changes"] },
                     { "required": ["local_sockets"] },
                     { "required": ["egress_hosts"] }
                 ]

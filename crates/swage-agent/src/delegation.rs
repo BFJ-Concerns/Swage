@@ -157,7 +157,7 @@ pub type DelegationAdmission = Arc<dyn std::any::Any + Send + Sync>;
 pub type AdmitDelegation = Arc<
     dyn Fn(
             Uuid,
-            swage_protocol::client::permission::PermissionPreset,
+            swage_protocol::client::permission::PermissionChoice,
             tokio_util::sync::CancellationToken,
         ) -> futures::future::BoxFuture<'static, Result<DelegationAdmission, AgentError>>
         + Send
@@ -345,7 +345,7 @@ impl DelegationExecutor {
                     .storage
                     .initialise_session_permission_preset(
                         session.id,
-                        target_config.permission_preset,
+                        target_config.permission_choice(),
                     )
                     .await?;
                 let thread = ThreadStore::create(
@@ -364,7 +364,7 @@ impl DelegationExecutor {
             Some(admit) => Some(
                 admit(
                     session.id,
-                    target_config.permission_preset,
+                    target_config.permission_choice(),
                     cancel_token.clone(),
                 )
                 .await?,

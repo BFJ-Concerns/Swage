@@ -289,7 +289,10 @@
 
     {#if activeConversation}
       <div class="controls">
-        <PermissionPresetControl sessionId={activeConversation.id} initial={activeConversation.permission_preset} />
+        <PermissionPresetControl sessionId={activeConversation.id} initial={activeConversation.permission_preset === undefined ? undefined : {
+          preset: activeConversation.permission_preset,
+          ask_before_changes: activeConversation.ask_before_changes ?? false,
+        }} />
         {#if onSetSurfacesOpen}
           <button
             type="button"

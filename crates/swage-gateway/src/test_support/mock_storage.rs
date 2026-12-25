@@ -1343,6 +1343,7 @@ impl SessionStore for MockStorage {
             unmatched_model_choice: None,
             active_workspace_attachment_id: session.active_workspace_attachment_id,
             permission_preset: None,
+            ask_before_changes: false,
         };
         self.db.lock().await.sessions.insert(s.id, s.clone());
         Ok(s)
@@ -1675,7 +1676,7 @@ impl SessionStore for MockStorage {
     async fn set_session_permission_preset(
         &self,
         id: Uuid,
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
     ) -> Result<Session, StorageError> {
         let mut db = self.db.lock().await;
         let session = db
@@ -1685,14 +1686,15 @@ impl SessionStore for MockStorage {
                 entity: "session".to_string(),
                 id: id.to_string(),
             })?;
-        session.permission_preset = Some(preset);
+        session.permission_preset = Some(choice.preset);
+        session.ask_before_changes = choice.ask_before_changes;
         Ok(session.clone())
     }
 
     async fn initialise_session_permission_preset(
         &self,
         id: Uuid,
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
     ) -> Result<Session, StorageError> {
         let mut db = self.db.lock().await;
         let session = db
@@ -1702,7 +1704,10 @@ impl SessionStore for MockStorage {
                 entity: "session".to_string(),
                 id: id.to_string(),
             })?;
-        session.permission_preset.get_or_insert(preset);
+        if session.permission_preset.is_none() {
+            session.permission_preset = Some(choice.preset);
+            session.ask_before_changes = choice.ask_before_changes;
+        }
         Ok(session.clone())
     }
 

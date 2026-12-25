@@ -7,7 +7,7 @@ use swage_tool::context::ToolContext;
 
 use super::NAME;
 use crate::config_change::ConfigChangeCaller;
-use crate::permission_preset::{read_session, session_preset};
+use crate::permission_preset::{read_session, session_choice};
 use crate::state::AppState;
 use crate::tool::{configuration_call_error, invalid_configuration_call};
 
@@ -33,8 +33,11 @@ pub(super) async fn read(
     };
     let failure = |error| configuration_call_error(NAME, error);
     let session = read_session(state, session_id).await.map_err(failure)?;
-    let preset = session_preset(state, &session)
+    let choice = session_choice(state, &session)
         .await
         .map_err(|error| failure(error.into()))?;
-    Ok(json!({"permission_preset": preset}))
+    Ok(json!({
+        "permission_preset": choice.preset,
+        "ask_before_changes": choice.ask_before_changes,
+    }))
 }

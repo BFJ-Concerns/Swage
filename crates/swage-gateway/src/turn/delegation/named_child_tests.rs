@@ -1039,10 +1039,7 @@ async fn a_continued_named_child_runs_under_its_own_sessions_preset() {
         "the child stores the preset used by its first turn"
     );
     storage
-        .set_session_permission_preset(
-            child.id,
-            swage_protocol::client::permission::PermissionPreset::ReadOnly,
-        )
+        .set_session_permission_preset(child.id, crate::test_support::ASKS_BEFORE_CHANGES)
         .await
         .unwrap();
     delegate("second").await.unwrap();
@@ -1060,7 +1057,7 @@ async fn a_continued_named_child_runs_under_its_own_sessions_preset() {
         acting
             .result
             .as_deref()
-            .is_some_and(|result| result.contains("read-only")),
+            .is_some_and(|result| result.contains("waits for the person's yes")),
         "{acting:?}"
     );
 }

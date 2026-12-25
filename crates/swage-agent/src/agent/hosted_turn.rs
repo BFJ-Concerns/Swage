@@ -335,7 +335,9 @@ impl HostedTurn {
             Some(paused) => paused.subject.clone(),
             None => dispatcher.approval_subject(&tool, &arguments),
         };
-        if progress.approval_scope.passes_review(&subject) {
+        if progress.approval_scope.passes_review(&subject)
+            && !dispatcher.asks_each_time(&subject, &tool, &arguments)
+        {
             return Ok(ActionReview::Allowed("already allowed".into()));
         }
         let ctx = self.tool_context();

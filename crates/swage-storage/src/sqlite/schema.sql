@@ -102,6 +102,9 @@ CREATE TABLE sessions (
     origin_source_id TEXT,
     archived_at TEXT,
     permission_preset TEXT,
+    -- Whether what the session's agent would change waits for the person's
+    -- yes. Taken with the preset, and says nothing while there is none.
+    ask_before_changes INTEGER NOT NULL DEFAULT 0 CHECK (ask_before_changes IN (0, 1)),
     -- A model chosen for the session by a name that was no one model's:
     -- an alias no offered model had, or one that several had. It is kept as
     -- it was given, for the person to read, and is never looked up in the

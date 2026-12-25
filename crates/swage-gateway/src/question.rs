@@ -416,6 +416,7 @@ pub(crate) async fn record_unanswered_reach(
                 "parent_call_id": reach.parent_call_id,
                 "subject": reach.subject,
                 "preset": reach.policy.preset,
+                "ask_before_changes": reach.policy.ask_before_changes,
                 "skip_questions": reach.policy.skip_questions,
             }),
         })

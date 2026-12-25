@@ -101,6 +101,7 @@ async fn orientation_environment_includes_subdirectory_placement_with_its_write_
     let policy = TrustedWorkspacePolicy {
         read_only_limits: Vec::new(),
         remembered_locations: Vec::new(),
+        changes_wait: false,
         attachments: vec![TrustedWorkspacePath {
             path: parent,
             is_trusted: true,
@@ -219,7 +220,7 @@ async fn ssh_guidance_reaches_the_provider_only_for_sandboxed_commands() {
                 .storage
                 .set_session_permission_preset(
                     session_id,
-                    swage_protocol::client::permission::PermissionPreset::Unrestricted,
+                    swage_protocol::client::permission::PermissionPreset::Unrestricted.into(),
                 )
                 .await
                 .unwrap();

@@ -1319,7 +1319,7 @@ pub(crate) fn default_delegated_effort(
 }
 
 pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::AdmitDelegation {
-    Arc::new(move |session_id, preset, stop| {
+    Arc::new(move |session_id, choice, stop| {
         let state = state.clone();
         Box::pin(async move {
             let admission = state.session_authority.admit(session_id, stop).await;
@@ -1328,7 +1328,7 @@ pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::Admi
                 .get_session(session_id)
                 .await?
                 .ok_or(AgentError::SessionNotFound(session_id))?;
-            if session.permission_preset != Some(preset) {
+            if session.permission_choice() != Some(choice) {
                 return Err(AgentError::InvalidConfig(
                     "the delegated session's permission preset changed while starting its turn"
                         .into(),
@@ -1562,13 +1562,14 @@ impl DelegationHandler for GatewayDelegationHandler {
         // session does: the one it started with, or the one it was switched
         // to since. Its configuration and its dispatcher both follow.
         if let Some(existing) = existing_named_child.as_ref() {
-            target_resolved.permission_preset = crate::permission_preset::settle(
+            let choice = crate::permission_preset::settle(
                 self.state.storage.as_ref(),
                 &existing.session,
-                target_resolved.permission_preset,
+                target_resolved.permission_choice(),
             )
             .await
             .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+            target_resolved.set_permission_choice(choice);
         }
         let retain_effort = fixed_selection.is_some();
         let mut conversation_effort = None;

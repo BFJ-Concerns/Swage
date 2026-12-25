@@ -83,7 +83,19 @@ pub async fn save_security_settings(
 
     let file = resolved.file();
     let mut partial = read_partial(&file.path, &file.level).await?;
+    let asked_as_around =
+        partial.permission_preset.is_none() || request.ask_before_changes == Some(None);
     apply_overrides(&mut partial, &request);
+    // A scope that names a preset asks before changes only as it says itself
+    // (`swage_config::merge::ask_before_changes`), so one that begins to
+    // name one is written with what the scope around it had it do.
+    if asked_as_around
+        && partial.permission_preset.is_some()
+        && partial.ask_before_changes.is_none()
+        && resolved.asks_around(state).await?
+    {
+        partial.ask_before_changes = Some(true);
+    }
     write_partial(&file.path, &file.level, &partial).await?;
 
     if file.scope == SettingsScope::Install {
@@ -233,9 +245,22 @@ async fn last_record(
 /// A reading as a record holds it. Records are never rewritten, and those
 /// release 0.1.0 made say nothing of what commands may reach or are given:
 /// each such list reads as empty, so one the configuration already sets is
-/// recorded as the gateway first starts with it.
+/// recorded as the gateway first starts with it. They say nothing of asking
+/// before changes either, but as the preset that read without acting, which
+/// is read as a configuration file's is.
 fn read_record(mut recorded: serde_json::Value) -> Result<RecordedReading, ApiError> {
+    for settings in ["effective", "overrides"] {
+        if recorded[settings]["permission_preset"]
+            == swage_config::validation::RETIRED_READ_ONLY_PRESET
+        {
+            recorded[settings]["permission_preset"] = serde_json::json!("workspace");
+            recorded[settings]["ask_before_changes"] = serde_json::json!(true);
+        }
+    }
     if let Some(effective) = recorded["effective"].as_object_mut() {
+        effective
+            .entry("ask_before_changes")
+            .or_insert(serde_json::json!(false));
         for list in ["local_sockets", "egress_hosts", "environment_passthrough"] {
             effective
                 .entry(list)
@@ -329,6 +354,7 @@ fn gated_tools(
 ) -> Vec<String> {
     let session = swage_tool::session_policy::SessionPolicy {
         preset: PermissionPreset::Workspace,
+        ask_before_changes: false,
         sandbox_enabled: checks.sandbox_enabled,
         skip_questions: checks.questions_skipped,
         allow_unanswered_unattended: checks.questions_skipped,
@@ -498,6 +524,7 @@ impl ResolvedScope {
             require_approval: config.runtime.tools.permissions.require_approval.clone(),
             access_gate: config.server.access,
             permission_preset: config.permission_preset,
+            ask_before_changes: config.ask_before_changes,
             questions_skipped: config.dangerously_skip_permissions
                 || state.config.dangerously_skip_permissions,
             local_sockets: config.sandbox.local_sockets.clone(),
@@ -527,6 +554,19 @@ impl ResolvedScope {
             layers,
             bundles,
         })
+    }
+
+    /// Whether the scope this one lies within asks before changes. Nothing
+    /// lies around the install, and its default is not to.
+    async fn asks_around(&self, state: &AppState) -> Result<bool, ApiError> {
+        if self.files.len() == 1 {
+            return Ok(false);
+        }
+        let (config, _, _) = self
+            .prefix(self.files.len() - 1)
+            .configuration(state)
+            .await?;
+        Ok(config.ask_before_changes)
     }
 
     /// Overlay the scoped files on the running install and retain each
@@ -649,6 +689,12 @@ impl ResolvedScope {
             permission_preset: overrides
                 .permission_preset
                 .unwrap_or(base.permission_preset),
+            ask_before_changes: swage_config::merge::ask_before_changes(
+                Some(base.ask_before_changes),
+                overrides.permission_preset,
+                overrides.ask_before_changes,
+            )
+            .unwrap_or(false),
             questions_skipped: state.config.dangerously_skip_permissions
                 || skip_questions.unwrap_or(base.questions_skipped),
             local_sockets: overrides
@@ -705,6 +751,7 @@ fn shipped_defaults() -> EffectiveSecurityChecks {
         require_approval: permissions.require_approval,
         access_gate: swage_config::ServerConfig::default().access,
         permission_preset: Default::default(),
+        ask_before_changes: false,
         questions_skipped: false,
         local_sockets: sandbox.local_sockets,
         egress_hosts: sandbox.egress_hosts,
@@ -779,9 +826,13 @@ fn relaxations(
         relaxed.push(RelaxedCheck {
             check: SecurityCheck::SessionPreset,
             relaxed_by: relaxed_by(|overrides| overrides.permission_preset.is_some()),
-            detail: "New sessions start unrestricted: they ask nothing and run without the \
-                     sandbox."
-                .into(),
+            detail: if effective.ask_before_changes {
+                "New sessions start unrestricted: they run without the sandbox, and ask only \
+                 before they change something."
+            } else {
+                "New sessions start unrestricted: they ask nothing and run without the sandbox."
+            }
+            .into(),
         });
     }
     if defaults.access_gate == AccessGateMode::Token
@@ -830,6 +881,14 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
         let (before, after) = (find(prior), find(current));
         let movement = match check {
             SecurityCheck::SessionPreset => {
+                let relaxed_by =
+                    |relaxed: &Option<RelaxedCheck>| relaxed.as_ref().map(|r| r.relaxed_by.clone());
+                if prior.effective.permission_preset == current.effective.permission_preset
+                    && relaxed_by(&before) == relaxed_by(&after)
+                {
+                    // Asking before changes alone moved, named below.
+                    return None;
+                }
                 if let Some(movement) = relaxation_movement(before, after, || None) {
                     movement
                 } else if prior.effective.permission_preset != current.effective.permission_preset {
@@ -899,6 +958,16 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
     })
     .collect();
     let (before, after) = (&prior.effective, &current.effective);
+    if before.ask_before_changes != after.ask_before_changes {
+        changes.push(format!(
+            "asking before changes turned {}",
+            if after.ask_before_changes {
+                "on"
+            } else {
+                "off"
+            }
+        ));
+    }
     if before.sandbox_network != after.sandbox_network {
         changes.push(format!(
             "sandbox network changed from {} to {}",
@@ -1005,6 +1074,7 @@ fn overrides_from_partial(partial: &swage_config::PartialConfig) -> SecurityOver
             .and_then(|tools| tools.permissions.require_approval.clone()),
         access_gate: partial.server.as_ref().and_then(|server| server.access),
         permission_preset: partial.permission_preset,
+        ask_before_changes: partial.ask_before_changes,
         local_sockets: partial
             .sandbox
             .as_ref()
@@ -1061,6 +1131,9 @@ fn apply_overrides(
     if let Some(preset) = overrides.permission_preset {
         partial.permission_preset = preset;
     }
+    if let Some(ask) = overrides.ask_before_changes {
+        partial.ask_before_changes = ask;
+    }
     if let Some(access) = overrides.access_gate {
         partial.server.get_or_insert_with(Default::default).access = access;
     }
@@ -1092,6 +1165,7 @@ fn apply_to_active_config(state: &AppState, partial: &swage_config::PartialConfi
         .and_then(|tools| tools.permissions.require_approval.clone())
         .unwrap_or_else(|| swage_config::ToolPermissionConfig::default().require_approval);
     config.permission_preset = partial.permission_preset.unwrap_or_default();
+    config.ask_before_changes = partial.ask_before_changes.unwrap_or(false);
     config.server.access = partial
         .server
         .as_ref()
@@ -2216,9 +2290,13 @@ mod tests {
             permission_preset: Some(Some(preset)),
             ..Default::default()
         };
-        save_security_settings(&state, scope.clone(), req(PermissionPreset::ReadOnly))
-            .await
-            .unwrap();
+        save_security_settings(
+            &state,
+            scope.clone(),
+            req(PermissionPreset::TakesWhatItNeeds),
+        )
+        .await
+        .unwrap();
         let path = topic.location().data_dir(root.path()).join("config.toml");
         let before = std::fs::read_to_string(&path).unwrap();
         std::fs::write(
@@ -2241,7 +2319,7 @@ mod tests {
         assert!(
             event
                 .summary
-                .contains("changed from read-only to workspace")
+                .contains("changed from takes-what-it-needs to workspace")
         );
         assert_eq!(
             event.metadata["prior_state"]["effective"]["questions_skipped"],
@@ -2260,9 +2338,89 @@ mod tests {
         );
         assert!(changes.iter().any(
             |change| change["label"] == "Preset new sessions start under"
-                && change["prior"] == "read_only"
+                && change["prior"] == "takes_what_it_needs"
                 && change["new"] == "workspace"
         ));
+    }
+
+    /// A topic that is given a preset goes on asking as the install does
+    /// unless the save says otherwise.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_topic_given_a_preset_goes_on_asking_as_the_install_does() {
+        let (state, storage, root) = fixture().await;
+        let topic = TopicStore::create(
+            storage.as_ref(),
+            NewTopic {
+                name: "Juniper".into(),
+                slug: "juniper".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let scope = SettingsScope::Topic { topic_id: topic.id };
+        let save = async |scope: &SettingsScope, request: serde_json::Value| {
+            let request = serde_json::from_value(request).unwrap();
+            save_security_settings(&state, scope.clone(), request)
+                .await
+                .unwrap()
+                .effective
+                .ask_before_changes
+        };
+        assert!(
+            save(
+                &SettingsScope::Install,
+                serde_json::json!({"ask_before_changes": true})
+            )
+            .await
+        );
+        let workspace = serde_json::json!({"permission_preset": "workspace"});
+        assert!(save(&scope, workspace.clone()).await);
+        let file = topic.location().data_dir(root.path()).join("config.toml");
+        let written = std::fs::read_to_string(file).unwrap();
+        assert!(written.contains("ask_before_changes = true"), "{written}");
+
+        assert!(!save(&scope, serde_json::json!({"ask_before_changes": false})).await);
+        assert!(!save(&scope, workspace).await, "it says so itself");
+        assert!(save(&scope, serde_json::json!({"ask_before_changes": null})).await);
+        let summaries: Vec<_> = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.summary)
+            .collect();
+        for turned in ["on", "off"] {
+            let expected = format!("for topic Juniper: asking before changes turned {turned}");
+            assert!(
+                summaries.iter().any(|summary| summary.ends_with(&expected)),
+                "{summaries:?}"
+            );
+        }
+    }
+
+    /// The last record 0.1.0 made of an install that read without acting is
+    /// that install as it reads now, so nothing is recorded again.
+    #[test]
+    fn a_record_of_the_read_only_preset_reads_as_asking_before_changes() {
+        let mut recorded = serde_json::json!({
+            "scope": {"kind": "install"},
+            "effective": shipped_defaults(),
+            "overrides": {"permission_preset": "read_only"},
+            "relaxed": [],
+            "available_tools": [],
+            "approval_bundles": {},
+            "skip_questions": null,
+        });
+        let effective = recorded["effective"].as_object_mut().unwrap();
+        effective.remove("ask_before_changes");
+        let unasking = read_record(recorded.clone()).unwrap().response;
+        assert!(!unasking.effective.ask_before_changes);
+        assert_eq!(unasking.overrides.ask_before_changes, Some(true));
+
+        recorded["effective"]["permission_preset"] = "read_only".into();
+        let read = read_record(recorded).unwrap().response.effective;
+        assert_eq!(read.permission_preset, PermissionPreset::Workspace);
+        assert!(read.ask_before_changes);
     }
 
     /// Turning the sandbox off relaxes the sandbox alone: it records no

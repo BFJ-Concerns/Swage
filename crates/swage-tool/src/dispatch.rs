@@ -11,7 +11,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use serde_json::Value;
 use swage_core::ToolError;
-use swage_protocol::client::question::QuestionSubject;
+use swage_protocol::client::question::{LocationAccess, QuestionSubject};
 use swage_safety::LeakDetector;
 
 use crate::context::ToolContext;
@@ -494,6 +494,27 @@ impl ToolDispatcher {
             .filter_map(|name| self.registry.get(name))
             .collect();
         enforced_approvals(&self.permissions, self.call_policy.as_ref(), &tools)
+    }
+
+    /// Whether a question about `subject`, raised by a call of `tool_name`
+    /// with `arguments`, is answered for that call alone: no answer given
+    /// before covers it, and none given to it is kept.
+    pub fn asks_each_time(
+        &self,
+        subject: &QuestionSubject,
+        tool_name: &str,
+        arguments: &Value,
+    ) -> bool {
+        self.call_policy.is_some_and(|policy| match subject {
+            QuestionSubject::Location { access, .. } => {
+                policy.session.ask_before_changes && *access == LocationAccess::Write
+            }
+            QuestionSubject::Site { .. } => false,
+            _ => self
+                .registry
+                .get(tool_name)
+                .is_some_and(|tool| policy.session.asks_each_time(tool.as_ref(), arguments)),
+        })
     }
 
     /// Attach a hook that sees every call before the dispatcher's gates.
@@ -1043,6 +1064,7 @@ mod tests {
     fn a_proposed_action_meets_the_review_of_its_call() {
         use crate::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
         use swage_protocol::client::permission::PermissionPreset;
+        use swage_protocol::client::question::{LocationAccess, QuestionSubject};
 
         #[derive(Debug, PartialEq)]
         enum Review {
@@ -1050,7 +1072,7 @@ mod tests {
             Asks,
             Refused,
         }
-        use PermissionPreset::{ReadOnly, Unrestricted, Workspace};
+        use PermissionPreset::{Unrestricted, Workspace};
         use Review::{Asks, Goes, Refused};
         use TurnAttendance::{Attended, Unattended};
 
@@ -1067,6 +1089,7 @@ mod tests {
             let dispatcher = dispatcher.with_call_policy(TurnCallPolicy {
                 session: SessionPolicy {
                     preset,
+                    ask_before_changes: false,
                     sandbox_enabled: true,
                     skip_questions: skip,
                     allow_unanswered_unattended: skip,
@@ -1089,7 +1112,6 @@ mod tests {
             (true, Workspace, Unattended, false, false, Refused),
             (true, Workspace, Unattended, true, false, Goes),
             (true, Unrestricted, Unattended, false, false, Goes),
-            (true, ReadOnly, Attended, false, true, Refused),
             (false, Workspace, Attended, false, true, Refused),
             (false, Unrestricted, Attended, false, true, Refused),
         ] {
@@ -1101,22 +1123,53 @@ mod tests {
         }
 
         // With nothing on the approval list, only leaving the sandbox asks.
-        let unlisted = make_dispatcher("echo", true, false).with_call_policy(TurnCallPolicy {
+        let policy = TurnCallPolicy {
             session: SessionPolicy {
                 preset: Workspace,
+                ask_before_changes: false,
                 sandbox_enabled: true,
                 skip_questions: false,
                 allow_unanswered_unattended: false,
             },
             attendance: Attended,
             sandboxed: true,
-        });
+        };
+        let unlisted = make_dispatcher("echo", true, false).with_call_policy(policy);
         let standing = |confined| unlisted.standing_of_action("echo", &json!({}), confined);
         assert!(standing(true).is_ok());
         assert!(matches!(
             standing(false),
             Err(ToolError::RequiresApproval { .. })
         ));
+
+        // Asking before changes, a confined one asks too, and each is asked
+        // about by itself.
+        let asking = make_dispatcher("echo", true, false).with_call_policy(TurnCallPolicy {
+            session: SessionPolicy {
+                ask_before_changes: true,
+                ..policy.session
+            },
+            ..policy
+        });
+        assert!(matches!(
+            asking.standing_of_action("echo", &json!({}), true),
+            Err(ToolError::RequiresApproval { .. })
+        ));
+        let location = |access| QuestionSubject::Location {
+            path: "/srv/notes".into(),
+            access,
+        };
+        for (subject, each_time) in [
+            (unlisted.approval_subject("echo", &json!({})), true),
+            (location(LocationAccess::Write), true),
+            (location(LocationAccess::Read), false),
+        ] {
+            let asked = |dispatcher: &ToolDispatcher| {
+                dispatcher.asks_each_time(&subject, "echo", &json!({}))
+            };
+            assert_eq!(asked(&asking), each_time, "{subject:?}");
+            assert!(!asked(&unlisted), "{subject:?}");
+        }
     }
 
     #[test]
@@ -2196,10 +2249,7 @@ mod tests {
         }
     }
 
-    fn labels_dispatcher(
-        preset: swage_protocol::client::permission::PermissionPreset,
-        require_approval: bool,
-    ) -> ToolDispatcher {
+    fn labels_dispatcher(ask_before_changes: bool, require_approval: bool) -> ToolDispatcher {
         use crate::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
 
         let mut registry = crate::registry::ToolRegistry::new();
@@ -2225,7 +2275,8 @@ mod tests {
         )
         .with_call_policy(TurnCallPolicy {
             session: SessionPolicy {
-                preset,
+                preset: Default::default(),
+                ask_before_changes,
                 sandbox_enabled: false,
                 skip_questions: false,
                 allow_unanswered_unattended: false,
@@ -2240,7 +2291,6 @@ mod tests {
     #[tokio::test]
     async fn a_tool_s_normalised_arguments_are_what_every_gate_checks_and_what_runs() {
         use swage_protocol::client::conversation::ToolInvocation;
-        use swage_protocol::client::permission::PermissionPreset;
 
         let canonical = json!({ "action": "list" });
         let padded = json!({ "action": "list", "id": "", "label": "List" });
@@ -2249,12 +2299,13 @@ mod tests {
             arguments: canonical.clone(),
         });
 
-        // A read-only session reviews the normalised call, which observes,
-        // and the schema, which allows `list` no other argument, passes it.
-        // The call settles with what ran beside what was raised.
-        let read_only = labels_dispatcher(PermissionPreset::ReadOnly, false);
+        // A session that asks before changes reviews the normalised call,
+        // which only observes, and the schema, which allows `list` no other
+        // argument, passes it. The call settles with what ran beside what was
+        // raised.
+        let asking = labels_dispatcher(true, false);
         let ctx = RaisedCallContext::raised_as("call-padded");
-        let ran = read_only
+        let ran = asking
             .dispatch("labels", padded.clone(), &ctx, "agent")
             .await
             .expect("the padded list runs as the canonical one");
@@ -2266,7 +2317,7 @@ mod tests {
 
         // A canonical call is handed over as raised.
         let ctx = RaisedCallContext::raised_as("call-canonical");
-        let ran = read_only
+        let ran = asking
             .dispatch("labels", canonical.clone(), &ctx, "agent")
             .await
             .expect("the canonical list runs");
@@ -2278,15 +2329,15 @@ mod tests {
 
         // An action with nothing to discard meets the gates as raised.
         let update = json!({ "action": "update", "id": "a", "label": "" });
-        let refused = read_only
+        let held = asking
             .dispatch("labels", update.clone(), &ctx, "agent")
             .await
-            .expect_err("a read-only session refuses a change");
+            .expect_err("a change waits for a yes");
         assert!(
-            matches!(refused, ToolError::PermissionDenied { .. }),
-            "{refused:?}"
+            matches!(held, ToolError::RequiresApproval { .. }),
+            "{held:?}"
         );
-        let workspace = labels_dispatcher(PermissionPreset::Workspace, false);
+        let workspace = labels_dispatcher(false, false);
         let ran = workspace
             .dispatch("labels", update.clone(), &ctx, "agent")
             .await
@@ -2310,7 +2361,7 @@ mod tests {
 
         // An approval is asked of the normalised call, and the approved
         // dispatch runs exactly the arguments the gate reported.
-        let gated = labels_dispatcher(PermissionPreset::Workspace, true);
+        let gated = labels_dispatcher(false, true);
         let ctx = RaisedCallContext::raised_as("call-gated");
         let ToolError::RequiresApproval { call } = gated
             .dispatch("labels", padded.clone(), &ctx, "agent")

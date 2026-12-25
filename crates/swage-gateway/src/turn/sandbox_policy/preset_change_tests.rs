@@ -132,7 +132,7 @@ async fn configuration_bundle_changes_a_topic_and_leaves_the_sessions_preset_to_
         StreamChunk::ToolUse {
             call_id: "tighten".into(),
             name: "security_settings".into(),
-            arguments: json!({"action": "save", "scope": "session", "permission_preset": "read_only"}),
+            arguments: json!({"action": "save", "scope": "session", "ask_before_changes": true}),
         },
         StreamChunk::ToolUse {
             call_id: "later".into(),

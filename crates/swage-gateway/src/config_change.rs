@@ -483,6 +483,7 @@ fn security_change_states(
         "require_approval",
         "access_gate",
         "permission_preset",
+        "ask_before_changes",
     ] {
         let section = if prior["overrides"][key] != new["overrides"][key] {
             "overrides"

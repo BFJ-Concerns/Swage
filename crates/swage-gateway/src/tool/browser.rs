@@ -115,8 +115,8 @@ impl Tool for BrowserNavigateTool {
 /// session keeps allows opens; otherwise the preset decides — an
 /// attended workspace session asks once, through the running call, and
 /// keeps the answer at the scope the person gives it; an unrestricted
-/// session, or one that skips questions, opens it and records that; a
-/// read-only or unattended one refuses. Outside a turn there is no
+/// session, or one that skips questions, opens it and records that; an
+/// unattended one refuses. Outside a turn there is no
 /// policy, and only the address's own checks apply. A refusal is an error;
 /// a question to ask is returned for the caller to put.
 async fn reach_site(
@@ -806,6 +806,7 @@ mod tests {
         };
         let policy = SessionPolicy {
             preset: PermissionPreset::Workspace,
+            ask_before_changes: false,
             sandbox_enabled: true,
             skip_questions: false,
             allow_unanswered_unattended: false,
@@ -995,6 +996,7 @@ mod tests {
                 .with_call_policy(Some(TurnCallPolicy {
                     session: SessionPolicy {
                         preset,
+                        ask_before_changes: false,
                         sandbox_enabled: true,
                         skip_questions: false,
                         allow_unanswered_unattended: false,
@@ -1252,16 +1254,6 @@ mod tests {
             )
             .await;
         assert!(result.is_err() && asked.is_empty(), "unattended refuses");
-
-        let (result, asked) = fixture
-            .decide(
-                "https://news.example/",
-                PermissionPreset::ReadOnly,
-                TurnAttendance::Attended,
-                Ok(AnswerScope::Once),
-            )
-            .await;
-        assert!(result.is_err() && asked.is_empty(), "read-only refuses");
 
         let (result, asked) = fixture
             .decide(
