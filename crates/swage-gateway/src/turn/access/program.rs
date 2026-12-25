@@ -133,7 +133,9 @@ impl<'a> ProgramAction<'a> {
                     access: LocationAccess::Read,
                     ..
                 } => {
-                    own.iter().any(|root| path.starts_with(root))
+                    // The conversation's own folders were not all given to
+                    // the run that handed on the work.
+                    access.handed_on().is_none() && own.iter().any(|root| path.starts_with(root))
                         || account.standing(resource) == Standing::Has
                 }
                 _ => true,

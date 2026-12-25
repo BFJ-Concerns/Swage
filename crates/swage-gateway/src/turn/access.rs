@@ -257,28 +257,38 @@ impl TurnAccess {
     pub(super) async fn folders(&self) -> (TrustedWorkspacePolicy, RunAccess) {
         let (mut policy, answers) = self.given().await;
         let access = self.account(&policy, &answers);
-        // What the turn was given and may not write, it may still read, as
-        // it may read whatever is not private.
+        // What the turn was given and may not write, it may still read where
+        // the limits its work came with leave it that.
         policy.changes_wait = access.holds_changes();
         for workspace in policy
             .active_workspace
             .iter_mut()
             .chain(&mut policy.attachments)
         {
-            if workspace.is_trusted && workspace.can_write && !writable(&access, &workspace.path) {
+            if !workspace.is_trusted || (workspace.can_write && writable(&access, &workspace.path))
+            {
+                continue;
+            }
+            let reads = readable(&access, &workspace.path);
+            if workspace.can_write {
                 // Attached for reading alone, it would keep the turn from
                 // writing a folder inside it that the turn does have.
                 workspace.is_trusted = false;
-                policy
-                    .remembered_locations
-                    .push((workspace.path.clone(), LocationAccess::Read));
+                if reads {
+                    policy
+                        .remembered_locations
+                        .push((workspace.path.clone(), LocationAccess::Read));
+                }
+            } else {
+                workspace.is_trusted = reads;
             }
         }
-        for (path, granted) in &mut policy.remembered_locations {
+        policy.remembered_locations.retain_mut(|(path, granted)| {
             if !writable(&access, path) {
                 *granted = LocationAccess::Read;
             }
-        }
+            *granted == LocationAccess::Write || readable(&access, path)
+        });
         policy.remembered_locations.extend(self.taken_folders());
         policy
             .remembered_locations
@@ -307,7 +317,8 @@ impl TurnAccess {
             .collect()
     }
 
-    /// Settle the places a call may work in, which are open for writing, and
+    /// Settle the places a call may work in, which are open for writing but
+    /// for what [`Self::check_writes`] holds back, and
     /// give the further ones open to it: what the turn took or was allowed,
     /// what the person allowed before it that is not among them, and what the
     /// run that handed on its work had. Those from the one at
@@ -322,8 +333,15 @@ impl TurnAccess {
         let access = self.account(&policy, &answers);
         let limited = self.handed_on.is_some();
         if limited {
+            // The conversation's own folders, then those a yes to this call
+            // opened, then those attached since the turn began.
+            let own = self.agent_config.allowed_paths.len();
             let mut at = 0..;
-            places.retain(|path| at.next() < Some(known) || writable(&access, path));
+            places.retain(|path| match at.next() {
+                Some(at) if at < own => readable(&access, path),
+                Some(at) if at < known => true,
+                _ => writable(&access, path),
+            });
         }
         let mut further = self.taken_folders();
         further.extend(
@@ -1127,9 +1145,17 @@ fn tool_named(name: &str) -> Resource {
 
 /// Whether a run may write to `path`, by `access`, its account.
 fn writable(access: &RunAccess, path: &Path) -> bool {
-    path_text(&sandbox_path(path)).is_some_and(|path| {
-        access.standing(&Resource::folder(path, LocationAccess::Write)) == Standing::Has
-    })
+    open_for(access, path, LocationAccess::Write)
+}
+
+/// Whether a run was given `path` to read, or may read whatever it names.
+pub(crate) fn readable(access: &RunAccess, path: &Path) -> bool {
+    open_for(access, path, LocationAccess::Read)
+}
+
+fn open_for(access: &RunAccess, path: &Path, level: LocationAccess) -> bool {
+    path_text(&sandbox_path(path))
+        .is_some_and(|path| access.standing(&Resource::folder(path, level)) == Standing::Has)
 }
 
 fn folder_of(resource: Resource) -> Option<(PathBuf, LocationAccess)> {
