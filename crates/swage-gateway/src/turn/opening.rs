@@ -29,13 +29,15 @@ use swage_context::history::HistoryElement;
 use swage_context::opening::{
     KeptElement, OpeningChange, TOOLS, Told, change_note, changes, noted,
 };
+use swage_context::report::{AssemblyOutput, AssemblyReport};
 use swage_context::skills::{SKILLS_ELEMENT, activation_result_in};
 use swage_core::secret_masking::{REDACTED_SECRET, mask_record_text};
-use swage_core::{ChatMessage, ToolReplayPart};
+use swage_core::{ChatMessage, ContentPart, ToolReplayPart};
 use swage_protocol::client::context::{OpeningAccount, OpeningReason};
 use swage_storage::TurnOpeningRecord;
 use uuid::Uuid;
 
+use super::context_selection::TurnAssembler;
 use super::history::RebuiltHistory;
 use crate::experimentation::LOCATION_CONTEXT_OPENING;
 use crate::state::AppState;
@@ -77,6 +79,10 @@ struct SentOpening {
     /// Whose prompt cache holds it: the provider's id and its model's.
     model: [String; 2],
     elements: Vec<KeptElement>,
+    /// Which of the elements the turn's assembly left out. The model was sent
+    /// nothing of one, so a later turn gives its assembly the element as it
+    /// is then, and tells of no change to it.
+    left_out: BTreeSet<String>,
     /// The digest of each tool's definition, by the tool's name.
     tools: BTreeMap<String, String>,
 }
@@ -156,11 +162,29 @@ pub(super) struct SettledOpening {
     /// The definitions to send where they are not the offered tools' own.
     pub definitions: Option<Vec<serde_json::Value>>,
     account: Option<OpeningAccount>,
-    /// What to record of the turn, where it did anything to record.
-    record: Option<(TurnOpeningRecord, Vec<(String, serde_json::Value)>)>,
-    /// The turn's opening were it to open afresh, where that differs from
-    /// what it sends.
+    /// What the turn tells, and the words it does so in.
+    tells: Option<(Vec<OpeningChange>, String)>,
+    /// The turn's opening were it to open afresh, with the definitions of
+    /// its tools.
     afresh: Option<(SentOpening, Vec<(String, serde_json::Value)>)>,
+    /// What the opening stands on, where an earlier turn first sent it.
+    rests_on: Option<RestsOn>,
+}
+
+/// What must reach the model for the opening an earlier turn sent, with what
+/// was told since, to say what holds now.
+struct RestsOn {
+    /// The elements of the opening, by whether its assembly left them out.
+    left_out: BTreeMap<String, bool>,
+    /// The notes that told of changes.
+    notes: Vec<String>,
+    /// The skills whose instructions are the result of a call.
+    skill_results: Vec<OpeningChange>,
+    /// Whether an element was told of that the opening did not have, so that
+    /// the assembly has had no chance to leave it out.
+    told_of_another_element: bool,
+    /// Whether what the turn would open with afresh is what it sends.
+    as_it_stands: bool,
 }
 
 /// Each part of `elements` with every registered secret masked, as a record
@@ -207,7 +231,11 @@ impl StandingOpening {
             same
         };
         let mut whole = true;
+        let left_out = &self.sent.left_out;
         for element in &mut self.sent.elements {
+            if left_out.contains(&element.name) {
+                continue;
+            }
             let name = element.name.clone();
             for part in &mut element.parts {
                 whole &= restore(&name, Some(&part.key), &mut part.text);
@@ -229,7 +257,14 @@ impl StandingOpening {
     /// What the model has been told, the skills loaded in the conversation
     /// included: their instructions were a call's result.
     fn known(&self, history: &[ChatMessage]) -> Told {
-        let mut told = Told::by_opening(&self.sent.elements);
+        let carried: Vec<KeptElement> = self
+            .sent
+            .elements
+            .iter()
+            .filter(|element| !self.sent.left_out.contains(&element.name))
+            .cloned()
+            .collect();
+        let mut told = Told::by_opening(&carried);
         for change in &self.told {
             told.change(change.clone());
         }
@@ -349,8 +384,9 @@ pub(super) async fn settle(
             successor: with_history(&[], &elements, messages),
             definitions: None,
             account: None,
-            record: None,
+            tells: None,
             afresh: None,
+            rests_on: None,
         });
     }
 
@@ -371,6 +407,7 @@ pub(super) async fn settle(
             .map(|model| [model.provider_id.clone(), model.model_id.clone()])
             .unwrap_or_default(),
         elements: now.clone(),
+        left_out: BTreeSet::new(),
         tools: tools
             .iter()
             .map(|(name, (digest, _))| (name.clone(), digest.clone()))
@@ -391,19 +428,26 @@ pub(super) async fn settle(
                 let beside = offered_tools(&turn, |name| standing.sent.tools.contains_key(name));
                 match tools_as_sent(state, &standing, &told, &beside).await? {
                     Some((definitions, tool_changes)) => {
-                        let mut changed = changes(&told, &now);
+                        let carried_now: Vec<KeptElement> = now
+                            .iter()
+                            .filter(|element| !standing.sent.left_out.contains(&element.name))
+                            .cloned()
+                            .collect();
                         // A skill loaded in the conversation is told again
                         // only where its call's answer is not what it says.
-                        changed.retain(|change| {
-                            change.element != SKILLS_ELEMENT
-                                || standing.told.iter().any(|told| {
-                                    told.element == change.element && told.key == change.key
-                                })
-                                || !carried(change, sent_history)
-                        });
+                        let (skill_results, mut changed): (Vec<_>, Vec<_>) =
+                            changes(&told, &carried_now)
+                                .into_iter()
+                                .partition(|change| {
+                                    change.element == SKILLS_ELEMENT
+                                        && !standing.told.iter().any(|told| {
+                                            told.element == change.element && told.key == change.key
+                                        })
+                                        && carried(change, sent_history)
+                                });
                         changed.extend(tool_changes);
                         if changed.is_empty() || tell_on.is_some() {
-                            Ok((standing, definitions, changed))
+                            Ok((standing, definitions, changed, skill_results))
                         } else {
                             Err(OpeningReason::Unrecoverable)
                         }
@@ -417,7 +461,7 @@ pub(super) async fn settle(
     };
 
     let successor = with_history(&now, &elements, messages.clone());
-    let afresh_record = (afresh.clone(), all_definitions());
+    let afresh_record = Some((afresh.clone(), all_definitions()));
     match kept {
         Err(reason) => Ok(SettledOpening {
             turn_id: turn.turn_id,
@@ -429,41 +473,63 @@ pub(super) async fn settle(
                 opened_for: reason,
                 told: Vec::new(),
             }),
-            record: Some((opened(turn.turn_id, reason, &afresh), all_definitions())),
-            afresh: Some(afresh_record),
+            tells: None,
+            afresh: afresh_record,
+            rests_on: None,
         }),
-        Ok((standing, definitions, changed)) => {
+        Ok((standing, definitions, changed, skill_results)) => {
             let mut conversation = under_opening.unwrap_or(messages);
             let note = change_note(&changed);
             if let (Some(note), Some(index)) = (&note, tell_on) {
                 conversation[index] = noted(conversation[index].clone(), note);
             }
             let withdrawn = definitions.len() > tools.len();
-            let as_it_stands =
-                standing.sent == afresh && standing.told.is_empty() && changed.is_empty();
+            let StandingOpening {
+                opened_by,
+                opened_for,
+                sent,
+                told,
+                notes,
+            } = standing;
+            let rests_on = RestsOn {
+                as_it_stands: sent == afresh && told.is_empty() && changed.is_empty(),
+                told_of_another_element: told.iter().chain(&changed).any(|change| {
+                    change.element != TOOLS
+                        && !sent.elements.iter().any(|sent| sent.name == change.element)
+                }),
+                notes: notes
+                    .into_iter()
+                    .map(|(_, note)| note)
+                    .chain(note.clone())
+                    .collect(),
+                skill_results,
+                left_out: sent
+                    .elements
+                    .iter()
+                    .map(|element| (element.name.clone(), sent.left_out.contains(&element.name)))
+                    .collect(),
+            };
+            let given: Vec<KeptElement> = sent
+                .elements
+                .into_iter()
+                .filter_map(|element| match sent.left_out.contains(&element.name) {
+                    true => now.iter().find(|now| now.name == element.name).cloned(),
+                    false => Some(element),
+                })
+                .collect();
             Ok(SettledOpening {
                 turn_id: turn.turn_id,
-                elements: with_history(&standing.sent.elements, &elements, conversation),
+                elements: with_history(&given, &elements, conversation),
                 successor,
                 definitions: withdrawn.then_some(definitions),
                 account: Some(OpeningAccount {
-                    first_sent_by: standing.opened_by,
-                    opened_for: standing.opened_for,
+                    first_sent_by: opened_by,
+                    opened_for,
                     told: changed.iter().map(|change| change.label.clone()).collect(),
                 }),
-                record: note.map(|note| {
-                    (
-                        TurnOpeningRecord {
-                            turn_id: turn.turn_id,
-                            opening: None,
-                            opened_for: None,
-                            changes: serde_json::to_value(&changed).expect("a change is JSON"),
-                            told_text: Some(note),
-                        },
-                        Vec::new(),
-                    )
-                }),
-                afresh: (!as_it_stands).then_some(afresh_record),
+                tells: note.map(|note| (changed, note)),
+                afresh: afresh_record,
+                rests_on: Some(rests_on),
             })
         }
     }
@@ -530,51 +596,132 @@ pub(super) struct SentTurnOpening {
 }
 
 impl SettledOpening {
+    /// Assemble the turn. Where what an earlier turn's opening rests on does
+    /// not reach the model, the turn opens afresh.
+    pub(super) async fn assemble(
+        &mut self,
+        program: &mut dyn TurnAssembler,
+    ) -> Result<AssemblyOutput, String> {
+        let output = program.assemble(&self.elements).await?;
+        let reason = self
+            .rests_on
+            .as_ref()
+            .and_then(|rests_on| rests_on.missing_from(&output, program.carries_every_element()));
+        let Some(reason) = reason else {
+            return Ok(output);
+        };
+        self.open_afresh(reason);
+        program.assemble(&self.successor).await
+    }
+
+    fn open_afresh(&mut self, reason: OpeningReason) {
+        self.definitions = None;
+        self.tells = None;
+        self.rests_on = None;
+        self.account = Some(OpeningAccount {
+            first_sent_by: self.turn_id,
+            opened_for: reason,
+            told: Vec::new(),
+        });
+    }
+
     /// Record what the turn is about to open with or tell, before it is
-    /// sent. Where a summary took the place of the earlier conversation
-    /// (`succeeded`) the turn runs on `successor`, so it opens afresh.
+    /// sent, as `report` accounts for it. Where a summary took the place of
+    /// the earlier conversation (`succeeded`) the turn runs on `successor`,
+    /// so it opens afresh.
     pub(super) async fn record(
-        self,
+        mut self,
         state: &AppState,
         succeeded: bool,
+        report: &AssemblyReport,
     ) -> Result<SentTurnOpening, swage_core::StorageError> {
-        let Self {
-            turn_id,
-            definitions,
-            mut account,
-            mut record,
-            afresh,
-            ..
-        } = self;
-        let mut definitions = definitions;
         if succeeded
-            && let Some(afresh) = afresh
-            && let Some(standing) = &mut account
-            // One that opened afresh already sends the successor's opening.
-            && standing.first_sent_by != turn_id
+            && let Some(rests_on) = &self.rests_on
+            && !rests_on.as_it_stands
         {
-            let (sent, sent_definitions) = afresh;
-            definitions = None;
-            *standing = OpeningAccount {
-                first_sent_by: turn_id,
-                opened_for: OpeningReason::Compaction,
-                told: Vec::new(),
-            };
-            record = Some((
-                opened(turn_id, OpeningReason::Compaction, &sent),
-                sent_definitions,
-            ));
+            self.open_afresh(OpeningReason::Compaction);
         }
-        if let Some((record, sent_definitions)) = record {
+        let opened_for = self
+            .account
+            .as_ref()
+            .filter(|account| account.first_sent_by == self.turn_id)
+            .map(|account| account.opened_for);
+        if let Some(reason) = opened_for
+            && let Some((mut sent, definitions)) = self.afresh
+        {
+            sent.left_out = sent
+                .elements
+                .iter()
+                .map(|element| element.name.clone())
+                .filter(|name| is_left_out(name, report))
+                .collect();
             state
                 .storage
-                .record_turn_opening(record, sent_definitions)
+                .record_turn_opening(opened(self.turn_id, reason, &sent), definitions)
+                .await?;
+        } else if let Some((changes, note)) = self.tells {
+            let record = TurnOpeningRecord {
+                turn_id: self.turn_id,
+                opening: None,
+                opened_for: None,
+                changes: serde_json::to_value(&changes).expect("a change is JSON"),
+                told_text: Some(note),
+            };
+            state
+                .storage
+                .record_turn_opening(record, Vec::new())
                 .await?;
         }
         Ok(SentTurnOpening {
-            definitions,
-            account,
+            definitions: self.definitions,
+            account: self.account,
         })
+    }
+}
+
+/// Whether the assembly `report` accounts for left the element out.
+fn is_left_out(name: &str, report: &AssemblyReport) -> bool {
+    report
+        .declared_omissions
+        .iter()
+        .any(|omission| omission.element == name)
+        || !report.elements.iter().any(|element| element.name == name)
+}
+
+impl RestsOn {
+    /// Why the turn cannot go on opening as an earlier one did, where
+    /// `output` does not carry what that needs.
+    fn missing_from(
+        &self,
+        output: &AssemblyOutput,
+        carries_every_element: bool,
+    ) -> Option<OpeningReason> {
+        if self.told_of_another_element && !carries_every_element
+            || self.left_out.iter().any(|(name, &left_out)| {
+                !left_out && is_left_out(name, &output.report)
+                    || left_out
+                        && output
+                            .report
+                            .elements
+                            .iter()
+                            .any(|element| element.name == *name)
+            })
+        {
+            return Some(OpeningReason::Assembly);
+        }
+        let holds = |note: &String| {
+            output.messages.iter().any(|message| {
+                message.content().iter().any(
+                    |part| matches!(part, ContentPart::Text { text } if text.contains(note.as_str())),
+                )
+            })
+        };
+        let reaches_the_model = self.notes.iter().all(holds)
+            && self
+                .skill_results
+                .iter()
+                .all(|skill| carried(skill, &output.messages));
+        (!reaches_the_model).then_some(OpeningReason::Compaction)
     }
 }
 

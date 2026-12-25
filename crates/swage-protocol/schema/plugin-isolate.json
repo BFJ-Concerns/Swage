@@ -1189,7 +1189,12 @@
         },
         {
           "const": "compaction",
-          "description": "A summary took the place of the earlier conversation.",
+          "description": "A summary took the place of the earlier conversation, or messages\nwere left out of it that told of a change since.",
+          "type": "string"
+        },
+        {
+          "const": "assembly",
+          "description": "What composes the context leaves out other elements than it did.",
           "type": "string"
         },
         {

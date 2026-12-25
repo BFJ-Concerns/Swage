@@ -1700,16 +1700,24 @@ settles it for ordinary and delegated turns alike.
 - A turn opens afresh, for the reason in the report's `opening.opened_for`:
   `first`, the thread had no opening; `model`, another provider or model
   answers; `tools`, a tool was added or its definition altered; `compaction`,
-  a summary took the place of earlier messages; `unrecoverable`, the record
+  a summary took the place of earlier messages, or the assembled request no
+  longer carries a note or a `skill_activate` result the opening rests on, as
+  when a token budget cuts the history; `assembly`, the context program leaves
+  out other elements than the opening's did, or a program that may leave
+  elements out meets one the opening did not have; `unrecoverable`, the record
   cannot give back the bytes that were sent, as when a value in it has since
   been registered as a secret and its part has changed.
+- An element the program left out of the opening (`SentOpening::left_out`) is
+  handed to it as it stands on each turn, and no change to it is told.
 - An element that returns no `opening_text` is built for each turn: memory,
   the history, a succession summary, and an element a step wrote. The text a
   context program or an authored assembly makes of the elements is its own.
 - `skill_activate` results since the opening's turn replay whole. While the
   instructions are in what the model is sent
   (`TurnSkillFiles::set_carried`), a further call returns `name`, `directory`
-  and `status`, without `instructions`.
+  and `status`, without `instructions`. A summary made as the turn starts ends
+  that for instructions the conversation held
+  (`ToolExecutionStrategy::conversation_summarised`).
 
 ## Succession compaction
 

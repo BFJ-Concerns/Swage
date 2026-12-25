@@ -78,7 +78,7 @@ pub(crate) use workspace::expand_require_approval_entries;
 
 pub(crate) use configuration::*;
 pub(crate) use context::*;
-use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};
+use context_selection::{AssemblySettings, ContextProgram, select_context_assembly};
 pub(crate) use delegated_model::ModelStanding;
 pub(crate) use delegated_model::{
     ChildModelRequest, MODEL_CATALOGUE_SCOPE_METADATA_KEY, WORKER_MODEL_METADATA_KEY,
@@ -1799,7 +1799,6 @@ async fn coordinate_turn(
             return Err(error.into());
         }
     };
-    let elements = std::mem::take(&mut opening.elements);
     let tokeniser = assembly_tokeniser(&config);
 
     let mut context_program = heap_future::build(|| {
@@ -1825,7 +1824,7 @@ async fn coordinate_turn(
     })
     .await
     .serving(state, &active_graph, &step_turn);
-    let output = match context_program.assemble(&elements).await {
+    let output = match opening.assemble(&mut context_program).await {
         Ok(output) => output,
         Err(reason) => {
             shutdown_sandbox_guard(&sandbox_guard, "context preparation failed").await;
@@ -1899,6 +1898,7 @@ async fn coordinate_turn(
         .record(
             state,
             summary_took_over(&assembly_report.compaction_applied),
+            &assembly_report,
         )
         .await
     {

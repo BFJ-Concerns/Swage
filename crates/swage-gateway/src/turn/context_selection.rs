@@ -48,6 +48,10 @@ pub(super) trait TurnAssembler: Send {
         &mut self,
         elements: &[Box<dyn ContextElement>],
     ) -> Result<AssemblyOutput, String>;
+
+    /// Whether every element it is given is in what it assembles, so that
+    /// none can be left out by an author's choice.
+    fn carries_every_element(&self) -> bool;
 }
 
 /// A turn's context program selection, retained when succession reassembles
@@ -232,6 +236,23 @@ impl TurnAssembler for ContextProgram<'_> {
             self.assemble_body(elements).await
         };
         self.run_after_steps(output).await
+    }
+
+    fn carries_every_element(&self) -> bool {
+        self.plugin.is_none()
+            && is_default_context_assembly(self.settings.name.trim())
+            && self.steps.as_ref().is_none_or(|steps| {
+                [StepPosition::Before, StepPosition::After]
+                    .into_iter()
+                    .all(|position| {
+                        steps
+                            .graph
+                            .graph
+                            .steps_at(TurnSlot::ContextProgram, position)
+                            .next()
+                            .is_none()
+                    })
+            })
     }
 }
 

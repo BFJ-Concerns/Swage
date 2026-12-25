@@ -95,8 +95,11 @@ pub enum OpeningReason {
     /// A tool was added or its definition altered. A model can be offered a
     /// tool only among the definitions, ahead of everything else.
     Tools,
-    /// A summary took the place of the earlier conversation.
+    /// A summary took the place of the earlier conversation, or messages
+    /// were left out of it that told of a change since.
     Compaction,
+    /// What composes the context leaves out other elements than it did.
+    Assembly,
     /// The opening as it was sent could no longer be read back whole: it
     /// held a value since registered as a secret, or its record was damaged.
     Unrecoverable,

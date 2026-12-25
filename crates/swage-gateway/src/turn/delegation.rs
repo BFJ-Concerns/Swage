@@ -15,9 +15,8 @@ use super::{
     resolve_requested_skills_for_agent, resolve_swage_root, select_context_assembly,
     shutdown_sandbox_guard, turn_reasoning_replay,
 };
-use crate::turn::{
-    context_selection::TurnAssembler,
-    workspace::{ResolvedWorkerDirectory, reauthorise_recorded_placement, recorded_placement},
+use crate::turn::workspace::{
+    ResolvedWorkerDirectory, reauthorise_recorded_placement, recorded_placement,
 };
 use sha2::{Digest, Sha256};
 use swage_agent::{
@@ -701,7 +700,6 @@ impl GatewayDelegatedContextAssembler {
         )
         .await
         .map_err(AgentError::StorageFailed)?;
-        let elements = std::mem::take(&mut settled.elements);
         let tokeniser = super::assembly_tokeniser(&self.config);
         let scope = self.topic.location();
         let mut context_program = ContextProgram::select(
@@ -725,8 +723,8 @@ impl GatewayDelegatedContextAssembler {
         )
         .await
         .serving(&self.state, &active_graph, &step_turn);
-        let output = context_program
-            .assemble(&elements)
+        let output = settled
+            .assemble(&mut context_program)
             .await
             .map_err(AgentError::RequiredStepFailed)?;
         let super::succession::SuccessionOutcome {
@@ -760,6 +758,7 @@ impl GatewayDelegatedContextAssembler {
             .record(
                 &self.state,
                 super::summary_took_over(&assembly_report.compaction_applied),
+                &assembly_report,
             )
             .await
             .map_err(AgentError::StorageFailed)?;

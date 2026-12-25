@@ -212,7 +212,9 @@
       case "tools":
         return "The instructions and tools ahead of the conversation were sent afresh, because a tool was added or changed.";
       case "compaction":
-        return "The instructions and tools ahead of the conversation were sent afresh, because a summary took the place of its earlier messages.";
+        return "The instructions and tools ahead of the conversation were sent afresh, because a summary took the place of its earlier messages, or some of those were left out.";
+      case "assembly":
+        return "The instructions and tools ahead of the conversation were sent afresh, because what composes the context leaves out different parts than before.";
       case "unrecoverable":
         return "The instructions and tools ahead of the conversation were sent afresh, because the ones sent before could not be read back whole.";
     }

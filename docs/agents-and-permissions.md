@@ -1591,11 +1591,18 @@ requests repeat that note where it stands. A tool the session may no longer
 use stays in the list, the model is told it is not to be called, and a call
 to it is refused.
 
-Three things open a conversation afresh, with everything as it now stands:
+A conversation opens afresh, with everything as it now stands, when:
 
 - another model, or another provider, answers it;
 - a tool is added, or its definition changes;
-- a [summary](#succession-compaction) takes the place of its earlier messages.
+- a [summary](#succession-compaction) takes the place of its earlier messages,
+  or a token budget cuts a message that told of a change;
+- an assembly or a plugin leaves out other parts of the context than it did;
+- a part of what was first sent held a stored secret, and that part has since
+  changed.
+
+A part an assembly leaves out is never sent, and neither is news of a change
+to it.
 
 Memory is the exception. It is read again for every turn, as is any part of
 the context a plugin or an assembly builds for the turn.

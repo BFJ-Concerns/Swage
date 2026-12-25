@@ -138,6 +138,23 @@ impl Conversation {
         .unwrap();
     }
 
+    /// Write the named assembly, which carries every element but those in
+    /// `without`.
+    fn write_assembly(&self, name: &str, without: &[&str]) {
+        let directory = self.root().join("assemblies");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join(format!("{name}.js")),
+            format!(
+                r#"for (const element of elements) {{
+                    if ({without:?}.includes(element.name)) omit(element.name, "not for this work");
+                    else add(element);
+                }}"#
+            ),
+        )
+        .unwrap();
+    }
+
     async fn turn(&self, words: &str) {
         process_turn(
             &self.state,
@@ -430,6 +447,126 @@ async fn a_skill_loaded_in_a_conversation_is_sent_once_and_leaves_its_opening_al
     );
     assert!(!last_words(&requests[3]).contains("Then again."));
     assert!(last_words(&requests[5]).contains("File it under G."));
+}
+
+#[tokio::test]
+async fn a_change_whose_note_is_cut_from_the_conversation_opens_it_afresh() {
+    let conversation = Conversation::new(
+        ["One.", "Two.", "Three.", "Four.", "Five."]
+            .map(says)
+            .to_vec(),
+    )
+    .await;
+    conversation.turn("First").await;
+    std::fs::write(conversation.root().join("AGENTS.md"), "Answer at length.").unwrap();
+    conversation.turn("Second").await;
+    // A budget the opening alone goes over leaves the latest exchange and
+    // what is said now.
+    conversation.configure(|config| config.runtime.context.budget = Some(1));
+    conversation.turn("Third").await;
+    conversation.turn("Fourth").await;
+    conversation.turn("Fifth").await;
+
+    let requests = conversation.requests();
+    assert!(last_words(&requests[1]).contains("Answer at length."));
+    assert_eq!(opening(&requests[2]), opening(&requests[0]));
+    assert!(
+        requests[3]
+            .messages
+            .iter()
+            .all(|message| !message.text_content().starts_with("Second"))
+    );
+    assert!(system_text(&requests[3]).contains("Answer at length."));
+    assert!(!system_text(&requests[3]).contains("Answer briefly."));
+    assert_eq!(
+        opening(&requests[4]),
+        opening(&requests[3]),
+        "a conversation cut shorter still opens as it did"
+    );
+    let accounts = conversation.accounts().await;
+    assert_eq!(accounts[3]["opened_for"], "compaction");
+    assert_eq!(accounts[4]["first_sent_by"], accounts[3]["first_sent_by"]);
+}
+
+#[tokio::test]
+async fn a_skill_whose_instructions_are_cut_from_the_conversation_is_in_its_new_opening() {
+    let conversation = Conversation::new(vec![
+        calls(
+            "load",
+            "skill_activate",
+            serde_json::json!({"name": "filing"}),
+        ),
+        says("One."),
+        says("Two."),
+        says("Three."),
+    ])
+    .await;
+    conversation.write_skill("filing", "File it under F.");
+    conversation.turn("First").await;
+    conversation.turn("Second").await;
+    conversation.configure(|config| config.runtime.context.budget = Some(1));
+    conversation.turn("Third").await;
+
+    let requests = conversation.requests();
+    assert_eq!(opening(&requests[2]), opening(&requests[0]));
+    assert!(system_text(&requests[3]).contains("File it under F."));
+}
+
+#[tokio::test]
+async fn what_an_assembly_leaves_out_is_never_told() {
+    let conversation =
+        Conversation::new(["One.", "Two.", "Three.", "Four."].map(says).to_vec()).await;
+    conversation.write_assembly("bare", &["prompts"]);
+    conversation.configure(|config| config.runtime.context.assembly = "bare".into());
+    let holds = |request: &CompletionRequest, text: &str| {
+        request
+            .messages
+            .iter()
+            .any(|message| message.text_content().contains(text))
+    };
+
+    conversation.turn("First").await;
+    std::fs::write(conversation.root().join("AGENTS.md"), "Answer at length.").unwrap();
+    conversation.turn("Second").await;
+    conversation.write_assembly("bare", &[]);
+    conversation.turn("Third").await;
+    conversation.write_assembly("bare", &["prompts"]);
+    std::fs::write(conversation.root().join("AGENTS.md"), "Answer in verse.").unwrap();
+    conversation.turn("Fourth").await;
+
+    let requests = conversation.requests();
+    assert!(!holds(&requests[0], "Answer briefly."));
+    assert!(goes_on_from(&requests[1], &requests[0]));
+    assert!(!holds(&requests[1], "Answer at length."));
+    assert!(system_text(&requests[2]).contains("Answer at length."));
+    assert!(!holds(&requests[3], "Answer in verse."));
+    let accounts = conversation.accounts().await;
+    assert_eq!(accounts[1]["first_sent_by"], accounts[0]["first_sent_by"]);
+    assert_eq!(accounts[2]["opened_for"], "assembly");
+    assert_eq!(accounts[3]["opened_for"], "assembly");
+}
+
+#[tokio::test]
+async fn an_assembly_is_given_a_part_the_opening_did_not_have() {
+    let conversation = Conversation::new(vec![says("One."), says("Two."), says("Three.")]).await;
+    std::fs::remove_file(conversation.root().join("AGENTS.md")).unwrap();
+    conversation.write_assembly("bare", &["prompts"]);
+    conversation.configure(|config| config.runtime.context.assembly = "bare".into());
+    conversation.turn("First").await;
+    std::fs::write(conversation.root().join("AGENTS.md"), "Answer at length.").unwrap();
+    conversation.turn("Second").await;
+    conversation.turn("Third").await;
+
+    let requests = conversation.requests();
+    for request in &requests {
+        assert!(
+            request
+                .messages
+                .iter()
+                .all(|message| { !message.text_content().contains("Answer at length.") })
+        );
+    }
+    assert!(goes_on_from(&requests[2], &requests[1]));
 }
 
 #[tokio::test]
