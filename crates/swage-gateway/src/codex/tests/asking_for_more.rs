@@ -146,6 +146,46 @@ async fn a_folder_named_is_had_once_and_for_the_run() {
     );
 }
 
+/// Codex keeps a folder it was given, so one the person then makes read-only
+/// stops it. One left as it was does not, whatever else changes.
+#[tokio::test]
+async fn a_folder_given_mid_turn_and_closed_again_stops_codex() {
+    for closed in [true, false] {
+        let (_folder, notes) = notes();
+        let network = json!({"network":{"enabled":true},"fileSystem":null});
+        let last = if closed {
+            interrupted()
+        } else {
+            answered("fetch", "accept", successful_turn_notifications())
+        };
+        let ran = Scripted {
+            grants_change_at_a_question: true,
+            answers: (!closed).then_some((Approved, Once)).into_iter().collect(),
+            reach_once_asked: closed.then(|| swage_sandbox::SandboxConfig {
+                read_only_paths: vec![notes.clone().into()],
+                ..workspace_reach()
+            }),
+            ..turn(
+                PermissionPreset::TakesWhatItNeeds,
+                vec![
+                    opening(),
+                    turn_sending(wants("more", &to_write(&notes))),
+                    given("more", to_write(&notes), command_naming("fetch", network)),
+                    last,
+                ],
+            )
+        }
+        .run()
+        .await;
+        assert_eq!(ran.questions().len(), 1);
+        if closed {
+            assert!(matches!(ran.result, Err(AgentError::AccessWithdrawn)));
+        } else {
+            ran.done();
+        }
+    }
+}
+
 /// Where the agent has only what it was given, the person is asked for the
 /// folder, and a no leaves it shut and is told to the model.
 #[tokio::test]

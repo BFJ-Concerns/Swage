@@ -353,10 +353,29 @@ impl<'a> Judging<'a> {
                 wanted.push((resolved, resource));
             }
         }
-        Ok(action
-            .have(&wanted, reviewed, may_write)
-            .await?
-            .map_err(Refused::from))
+        if let Err(error) = action.have(&wanted, reviewed, may_write).await? {
+            return Ok(Err(error.into()));
+        }
+        if wanted.is_empty() {
+            return Ok(Ok(()));
+        }
+        // Codex keeps what it is given, so the turn ends should one of these
+        // be closed again (`Confinement::opens_more_than`). They are noted
+        // and then looked at once more: a change before the note is found
+        // here, and one after it by whoever watches for changes.
+        let now = match action.reach_now().await {
+            Ok(now) => now,
+            Err(error) => return Ok(Err(error.into())),
+        };
+        let folders = wanted.iter().map(|(folder, _)| folder.as_path());
+        if !confinement.give(folders, &now) {
+            return Ok(Err("a folder it names was closed again".into()));
+        }
+        match action.reach_now().await {
+            Ok(now) if !confinement.gave_more_than_opens(&now) => Ok(Ok(())),
+            Ok(_) => Err(AgentError::AccessWithdrawn),
+            Err(error) => Ok(Err(error.into())),
+        }
     }
 
     /// A patch Codex asks to apply. It applies one it is given leave for

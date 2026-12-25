@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Map, Value, json};
 use swage_agent::{AgentError, HostedTurn};
@@ -62,6 +63,12 @@ pub(super) struct Confinement {
     runs_commands: bool,
     /// How far each place is open to it at most: `config` says less of some.
     places: BTreeMap<PathBuf, Access>,
+    /// How far each place is open to the session, whose own judgement gives
+    /// Codex more than `places` does.
+    session: BTreeMap<PathBuf, Access>,
+    /// The folders Codex was given to write in since it started, which it
+    /// keeps, and what was open less far inside them then.
+    given: Mutex<BTreeMap<PathBuf, Access>>,
 }
 
 impl Confinement {
@@ -135,6 +142,8 @@ impl Confinement {
             config,
             runs_commands,
             places,
+            session: reach.map(places_of).unwrap_or_default(),
+            given: Mutex::default(),
         })
     }
 
@@ -149,14 +158,59 @@ impl Confinement {
         access(&self.places, path) == Access::Hidden
     }
 
-    /// Whether `now` closes to Codex any place that this leaves open to it.
+    /// Whether `now` closes to Codex any place that this leaves open to it,
+    /// or that it was given since.
     pub(super) fn opens_more_than(&self, now: &Self) -> bool {
         self.runs_commands
-            && self
+            && (self
                 .places
                 .keys()
                 .chain(now.places.keys())
                 .any(|place| access(&self.places, place) > access(&now.places, place))
+                || self.gave_more_than(&now.session))
+    }
+
+    /// Note that Codex is given `folders` to write in, under `reach`. False
+    /// where `reach` does not open them all, and Codex is to have none.
+    pub(super) fn give<'f>(
+        &self,
+        folders: impl Iterator<Item = &'f Path>,
+        reach: &SandboxConfig,
+    ) -> bool {
+        let session = places_of(reach);
+        let mut more = BTreeMap::new();
+        for folder in folders {
+            if access(&session, folder) != Access::Write {
+                return false;
+            }
+            more.insert(folder.to_owned(), Access::Write);
+            more.extend(
+                session
+                    .iter()
+                    .filter(|(place, _)| place.starts_with(folder))
+                    .map(|(place, access)| (place.clone(), *access)),
+            );
+        }
+        self.given().extend(more);
+        true
+    }
+
+    /// Whether `reach` closes any place that Codex was given since it started.
+    pub(super) fn gave_more_than_opens(&self, reach: &SandboxConfig) -> bool {
+        self.gave_more_than(&places_of(reach))
+    }
+
+    fn gave_more_than(&self, session: &BTreeMap<PathBuf, Access>) -> bool {
+        let given = self.given();
+        let inside = |place: &&PathBuf| place.ancestors().any(|around| given.contains_key(around));
+        given
+            .keys()
+            .chain(session.keys().filter(inside))
+            .any(|place| access(&given, place) > access(session, place))
+    }
+
+    fn given(&self) -> MutexGuard<'_, BTreeMap<PathBuf, Access>> {
+        self.given.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -193,7 +247,7 @@ impl Access {
 /// deepest place holding a path decides for it, and at one place a write
 /// grant wins over a mask and a read-only grant over both, as in the
 /// session's own sandbox.
-fn places(reach: &SandboxConfig) -> BTreeMap<PathBuf, Access> {
+fn places_of(reach: &SandboxConfig) -> BTreeMap<PathBuf, Access> {
     let paths = |paths| <[PathBuf]>::iter(paths).cloned();
     let mut places = BTreeMap::new();
     places.extend(paths(&reach.masked_paths).map(|path| (path, Access::Hidden)));
@@ -220,14 +274,14 @@ fn access(places: &BTreeMap<PathBuf, Access>, path: &Path) -> Access {
 
 /// Whether the session may write `path`, with its links resolved.
 pub(super) fn may_write(reach: &SandboxConfig, path: &Path) -> bool {
-    access(&places(reach), path) == Access::Write
+    access(&places_of(reach), path) == Access::Write
 }
 
 /// The places `reach` says something about, writable only where `writes`
 /// allows it too.
 fn places_open(reach: Option<&SandboxConfig>, writes: bool) -> BTreeMap<PathBuf, Access> {
     let most = if writes { Access::Write } else { Access::Read };
-    let mut places = reach.map(places).unwrap_or_default();
+    let mut places = reach.map(places_of).unwrap_or_default();
     for access in places.values_mut() {
         *access = (*access).min(most);
     }
@@ -287,6 +341,8 @@ mod tests {
                 .iter()
                 .map(|(place, access)| (PathBuf::from(place), *access))
                 .collect(),
+            session: BTreeMap::new(),
+            given: Mutex::default(),
         };
         let started = [
             ("/work", Write),
@@ -312,6 +368,52 @@ mod tests {
                 closes
             );
             assert!(!under(&started, false).opens_more_than(&under(now, false)));
+        }
+    }
+
+    /// What Codex is given on the way is held to what the session has, since
+    /// a command that has to ask is told of no place it may write.
+    #[test]
+    fn a_folder_given_since_and_closed_again_is_told_from_one_still_open() {
+        let reach = |writes: &[&str], reads: &[&str]| SandboxConfig {
+            write_paths: writes.iter().map(PathBuf::from).collect(),
+            read_only_paths: reads.iter().map(PathBuf::from).collect(),
+            ..SandboxConfig::builder()
+                .working_directory("/work")
+                .build()
+                .unwrap()
+        };
+        let under = |reach: &SandboxConfig| Confinement {
+            approval_policy: "untrusted",
+            config: Value::Null,
+            runs_commands: true,
+            places: places_open(Some(reach), false),
+            session: places_of(reach),
+            given: Mutex::default(),
+        };
+        let started = under(&reach(&["/work"], &[]));
+        let notes = || [Path::new("/notes")].into_iter();
+        assert!(!started.give(notes(), &reach(&["/work"], &[])));
+        assert!(started.give(notes(), &reach(&["/work", "/notes"], &["/notes/kept"])));
+        for (writes, reads, closes) in [
+            (&["/work", "/notes"][..], &["/notes/kept"][..], false),
+            (
+                &["/work", "/notes", "/more"],
+                &["/notes/kept", "/etc/x"],
+                false,
+            ),
+            (&["/work", "/notes"], &[], false),
+            (&["/work"], &["/notes/kept"], true),
+            (&["/work", "/notes"], &["/notes"], true),
+            (&["/work", "/notes"], &["/notes/kept", "/notes/new"], true),
+        ] {
+            let now = reach(writes, reads);
+            assert_eq!(
+                started.gave_more_than_opens(&now),
+                closes,
+                "{writes:?} {reads:?}"
+            );
+            assert_eq!(started.opens_more_than(&under(&now)), closes);
         }
     }
 }
