@@ -508,7 +508,7 @@ impl CompletionAccount {
     /// The completion's event, recorded as `id`, and what a list of model
     /// calls shows of the call, kept beside it.
     fn event(
-        self,
+        mut self,
         id: Uuid,
         secret_values: Option<&[String]>,
         duration_ms: u64,
@@ -516,6 +516,13 @@ impl CompletionAccount {
     ) -> (NewAuditEvent, NewModelCall) {
         let outcome = self.outcome();
         let (input_tokens, output_tokens) = self.reported_tokens();
+        // A wrapper or provider may have supplied the name, including
+        // on a failed call. All copies must use the same safe value.
+        if let Some(values) = secret_values {
+            swage_core::secret_masking::mask_record_text(&mut self.model, values);
+        } else {
+            self.model = swage_core::secret_masking::REDACTED_SECRET.into();
+        }
         let call = NewModelCall {
             turn_id: self.attribution.and_then(|attribution| attribution.turn_id),
             purpose: self
@@ -713,10 +720,7 @@ impl CompletionRecorder {
                     &handle,
                 );
             }
-            Err(_) => tracing::warn!(
-                model = %account.model,
-                "completion dropped outside a runtime was not recorded"
-            ),
+            Err(_) => tracing::warn!("completion dropped outside a runtime was not recorded"),
         }
     }
 }
@@ -2037,12 +2041,23 @@ mod tests {
             let mut account = CompletionAccount::new(&CutOffProvider::default(), None, None, true);
             account.take_chunk(&StreamChunk::ProviderResponseWitness(
                 swage_core::ProviderResponseWitness {
+                    model: Some(format!("served-{secret}")),
                     stop_reason: Some(format!("Blocked because of {secret}")),
                     ..Default::default()
                 },
             ));
-            let (event, _) = account.event(Uuid::new_v4(), secrets, 0, None);
+            let (event, call) = account.event(Uuid::new_v4(), secrets, 0, None);
             assert!(!event.metadata.to_string().contains(&secret));
+            assert!(!event.summary.contains(&secret));
+            assert_eq!(
+                call.model,
+                if secrets.is_some() {
+                    "served-[REDACTED_SECRET]"
+                } else {
+                    "[REDACTED_SECRET]"
+                }
+            );
+            assert_eq!(event.metadata["model"], call.model);
             if secrets.is_some() {
                 assert_eq!(
                     event.metadata["provider_witness"]["stop_reason"],

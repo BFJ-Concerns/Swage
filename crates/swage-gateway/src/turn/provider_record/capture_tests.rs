@@ -315,7 +315,7 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         provider_id: None,
         contributed_output: false,
         provider: "anthropic".into(),
-        model_id: "m".into(),
+        model_id: format!("served-{secret}"),
         route_id: "direct".into(),
         destination: Some(ProviderAttemptDestination {
             url: format!("https://proxy.example/v1/messages?key={secret}"),
@@ -344,6 +344,10 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
     );
     assert!(!report.to_string().contains(secret));
 
+    assert_eq!(
+        report["provider_attempts"][0]["model_id"],
+        "served-[REDACTED_SECRET]"
+    );
     storage.fail_secret_reads();
     record.ended_at_ms = Some(2);
     record.outcome = ProviderAttemptOutcome::Succeeded;
@@ -359,6 +363,11 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         report["provider_visible"]["requests"][0]["request"],
         request
     );
+    assert_eq!(
+        report["provider_attempts"][0]["model_id"],
+        "[REDACTED_SECRET]"
+    );
+    assert!(!report.to_string().contains(secret));
     assert_eq!(report["provider_attempts"][0]["request"], request);
     assert!(report["provider_attempts"][0]["destination"].is_null());
     assert_eq!(report["provider_attempts"][0]["outcome"], "succeeded");

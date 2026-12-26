@@ -124,14 +124,14 @@ pub(crate) async fn apply_provider_snapshot_event(
                     }
                 }
             }
-            let secrets = if record.request.is_some()
-                || record.destination.is_some()
-                || record.error.is_some()
-            {
-                known_secret_values(state).await.ok()
+            // Even a settlement with no request can name a model supplied
+            // by the provider.
+            let secrets = known_secret_values(state).await.ok();
+            if let Some(values) = &secrets {
+                mask_record_text(&mut record.model_id, values);
             } else {
-                None
-            };
+                record.model_id = REDACTED_SECRET.into();
+            }
             if secrets.is_none() && (record.request.is_some() || record.destination.is_some()) {
                 append_provider_visible_capture_error(report_json, record.round);
             }
