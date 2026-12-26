@@ -213,3 +213,42 @@ test("shows a topic, a folder and a conversation's references and branches chang
     await rm(folder, { recursive: true, force: true });
   }
 });
+
+test("a long deletion notice keeps the confirmation and every folder within reach", async ({ page, request }) => {
+  await page.setViewportSize({ width: 375, height: 667 });
+  const response = await request.post("/api/topics", { data: { name: "Garden reports" } });
+  await expect(response).toBeOK();
+  const topic: TopicResponse = await response.json();
+  const url = `/api/topics/${topic.id}`;
+  try {
+    await page.goto(`/settings/topic/${topic.slug}/overview`);
+    await page.getByRole("button", { name: "Delete topic…" }).click();
+    // Give the real deletion a long list without running ten schedule scripts.
+    await page.route(url, async (route) => {
+      if (route.request().method() !== "DELETE") return route.continue();
+      const response = await route.fetch();
+      const answer = await response.json();
+      for (let i = 1; i <= 10; i++) {
+        answer.folders_kept.push({
+          path: `/home/sam/.swage/scratch/topics/${topic.slug}/sessions/schedule-${i}`,
+          because: "it may contain files from a schedule or earlier work",
+        });
+      }
+      await route.fulfill({ response, json: answer });
+    });
+    await page.getByRole("button", { name: "Delete Garden reports" }).click();
+    const notice = page.getByRole("status").filter({ hasText: "The topic was deleted." });
+    const dismiss = notice.getByRole("button", { name: "Dismiss notice" });
+    const confirmation = notice.getByText("The topic was deleted.", { exact: true });
+    await expect(confirmation).toBeInViewport({ ratio: 1 });
+    await expect(dismiss).toBeInViewport({ ratio: 1 });
+    await confirmation.hover();
+    await page.mouse.wheel(0, 3000);
+    await expect(notice.getByText(/schedule-10/)).toBeInViewport({ ratio: 1 });
+    await expect(dismiss).toBeInViewport({ ratio: 1 });
+    await dismiss.click();
+    await expect(notice).toHaveCount(0);
+  } finally {
+    await request.delete(url);
+  }
+});

@@ -180,6 +180,8 @@ struct GeminiThinkingConfig {
 /// The request builder expresses an already-resolved control only.
 fn google_thinking_config(control: EffortControl) -> Option<GeminiThinkingConfig> {
     match control {
+        // A caller supplying an unresolved zero must not disable thinking.
+        EffortControl::Budget { tokens: 0 } => None,
         EffortControl::Budget { tokens } => Some(GeminiThinkingConfig {
             thinking_budget: tokens,
         }),
@@ -1822,6 +1824,46 @@ mod tests {
             snapshot["body"]["tools"][0]["functionDeclarations"][0]["name"],
             "ping"
         );
+    }
+
+    #[test]
+    fn only_explicit_supported_off_sends_a_zero_google_budget() {
+        use swage_core::Effort;
+        assert!(google_thinking_config(EffortControl::Budget { tokens: 0 }).is_none());
+        for (model, floor) in [
+            ("gemini-2.5-flash", 1),
+            ("gemini-2.5-flash-lite", 512),
+            ("custom", 1),
+        ] {
+            for can_disable in [false, true] {
+                for max_tokens in [0, 1, 24576] {
+                    let capability = swage_config::Protocol::Google.served_effort_capability(
+                        model,
+                        Some(EffortCapability::Budget {
+                            min_tokens: 0,
+                            max_tokens,
+                            can_disable,
+                        }),
+                        None,
+                    );
+                    for level in Effort::ALL {
+                        let resolved = swage_core::resolve_effort(level, &capability);
+                        let sent = google_thinking_config(resolved.control)
+                            .map(|config| config.thinking_budget);
+                        if can_disable && level == Effort::Off {
+                            assert_eq!(sent, Some(0));
+                        } else if max_tokens < floor {
+                            assert_eq!(sent, None);
+                        } else {
+                            assert!((floor..=max_tokens).contains(&sent.unwrap()));
+                            if matches!(level, Effort::Off | Effort::Minimal) {
+                                assert_eq!(sent, Some(floor));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -401,7 +401,8 @@
           />
         {/if}
         {#if settingsTopicSlug}
-          {#key settingsTopic?.id}
+          <!-- The address stays put while deletion removes the topic from the list. -->
+          {#key settingsTopicSlug}
             <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {modelNames} {generalName} {onNavigate} deleteTopic={onDeleteTopic} onTopicsChanged={() => topicStore?.loadTopics()} />
           {/key}
         {/if}
@@ -667,6 +668,7 @@
   }
 
   .opening {
+    background: var(--ground);
     padding: var(--space-6);
     color: var(--ink-mute);
   }

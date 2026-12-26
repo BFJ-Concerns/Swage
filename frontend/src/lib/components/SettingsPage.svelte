@@ -402,7 +402,7 @@
 
   let readSettingsRevision = 0;
   let readings = $state(0);
-  let refreshRetry: ReturnType<typeof window.setTimeout> | undefined;
+  let refreshRetry: number | undefined;
   let refreshAttempts = $state(0);
   $effect(() => {
     void refreshAttempts;

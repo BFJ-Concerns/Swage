@@ -46,7 +46,7 @@
       const providerId = models[id].provider_id;
       const name = providerName(providerId);
       const provider = (named.get(name)?.size ?? 0) > 1 ? `${name} (${providerId})` : name;
-      return [id, `${models[id].model_id} · ${provider}`];
+      return [id, `${id} · ${provider}`];
     }));
   });
 

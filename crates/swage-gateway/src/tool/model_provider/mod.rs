@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swage_config::{CapabilitySource, Sourced};
-use swage_core::{Effort, ReasoningReplay, ToolError};
+use swage_core::{Effort, EffortCapability, ReasoningReplay, ToolError};
 use swage_tool::{
     configuration, context::ToolContext, normalisation::without_ignored_arguments,
     session_policy::CallEffect,
@@ -56,6 +56,10 @@ enum Request {
         reads_images: Given<bool>,
         #[serde(default)]
         supports_tools: Given<bool>,
+        #[serde(default)]
+        several_tool_calls: Given<bool>,
+        #[serde(default)]
+        effort: Given<EffortCapability>,
         #[serde(default)]
         make_default: bool,
         #[serde(default)]
@@ -109,6 +113,7 @@ struct InForce {
     /// Set where the model's reasoning only switches on or off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     effort_switches_reasoning: bool,
+    effort_levels: Vec<Effort>,
     reasoning_replay: ReasoningReplay,
     reasoning_replay_source: CapabilitySource,
     accepts_supplied_reasoning: bool,
@@ -121,6 +126,10 @@ struct InForce {
     reads_images_source: CapabilitySource,
     supports_tools: bool,
     supports_tools_source: CapabilitySource,
+    several_tool_calls: Option<bool>,
+    several_tool_calls_source: Option<CapabilitySource>,
+    effort: Option<EffortCapability>,
+    effort_source: Option<CapabilitySource>,
 }
 
 /// Where a model's output limit comes from: [`CapabilitySource`]'s three,
@@ -184,12 +193,14 @@ impl InForce {
         let served_effort = entry.served_effort(&protocol);
         let (default_effort, default_effort_source) =
             served_default_effort(entry.default_effort_in_force(&protocol), &served_effort);
-        let effort_switches_reasoning = served_effort.choices().switch_on.is_some();
+        let choices = served_effort.choices();
         let replay = entry.reasoning_replay_in_force(&protocol, None);
         let accepts = entry.accepts_supplied_reasoning(&protocol);
         let drops = entry.drops_earlier_reasoning(&protocol);
         let costs_cache = entry.effort_change_costs_cache(&protocol);
         let reads_images = entry.reads_images(&protocol);
+        let several = entry.several_tool_calls();
+        let effort = entry.effort_answer(&protocol);
         let supports_tools = entry.supports_tools(&protocol);
         Ok(Self {
             context_window,
@@ -198,7 +209,8 @@ impl InForce {
             output_limit_source,
             default_effort,
             default_effort_source,
-            effort_switches_reasoning,
+            effort_switches_reasoning: choices.switch_on.is_some(),
+            effort_levels: choices.levels,
             reasoning_replay: replay.value,
             reasoning_replay_source: replay.source,
             accepts_supplied_reasoning: accepts.answer,
@@ -211,6 +223,10 @@ impl InForce {
             reads_images_source: reads_images.source,
             supports_tools: supports_tools.answer,
             supports_tools_source: supports_tools.source,
+            several_tool_calls: several.as_ref().map(|a| a.answer),
+            several_tool_calls_source: several.map(|a| a.source),
+            effort_source: effort.as_ref().map(|a| a.source),
+            effort: effort.map(|a| a.answer),
         })
     }
 }
@@ -334,6 +350,8 @@ impl super::Tool for ModelProviderTool {
                 effort_change_costs_cache,
                 reads_images,
                 supports_tools,
+                several_tool_calls,
+                effort,
                 make_default,
                 make_light_work,
             } => {
@@ -346,6 +364,8 @@ impl super::Tool for ModelProviderTool {
                     && effort_change_costs_cache == Given::Absent
                     && reads_images == Given::Absent
                     && supports_tools == Given::Absent
+                    && several_tool_calls == Given::Absent
+                    && effort == Given::Absent
                 {
                     return Err(super::invalid_configuration_call(
                         NAME,
@@ -451,6 +471,21 @@ impl super::Tool for ModelProviderTool {
                             });
                             actions.push("set_model_reads_images");
                         }
+                        if several_tool_calls != Given::Absent {
+                            entry.capabilities.several_tool_calls = several_tool_calls.into_option();
+                            summary.push(format!("Multiple tool calls for {model}: {}", match entry.capabilities.several_tool_calls {
+                                Some(true) => "supported", Some(false) => "unsupported", None => "automatic",
+                            }));
+                            actions.push("set_model_several_tool_calls");
+                        }
+                        if effort != Given::Absent {
+                            entry.capabilities.effort = effort.into_option();
+                            summary.push(format!("Effort control for {model}: {}", match &entry.capabilities.effort {
+                                Some(control) => serde_json::to_string(control).map_err(|error| ApiError::internal(error.to_string()))?,
+                                None => "automatic".into(),
+                            }));
+                            actions.push("set_model_effort");
+                        }
                         if supports_tools != Given::Absent {
                             let answer = supports_tools.into_option();
                             entry.capabilities.supports_tools = answer;
@@ -514,6 +549,7 @@ impl super::Tool for ModelProviderTool {
                 let mut result = json!({
                     "provider": provider,
                     "model": model,
+                    "capabilities": entry.capabilities,
                     "default_model": settings.default_model,
                     "light_model": light_model(&settings),
                 });
@@ -546,6 +582,12 @@ mod tests {
     /// A gateway whose Settings hold one provider serving one model, and the
     /// context a turn of one session would hand the tool.
     async fn configured_session() -> (GatewayToolContext, AppState, Uuid, SwageHomeGuard) {
+        configured_session_on("openai").await
+    }
+
+    async fn configured_session_on(
+        protocol: &str,
+    ) -> (GatewayToolContext, AppState, Uuid, SwageHomeGuard) {
         let home = SwageHomeGuard::new();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let general = storage.general_scope().await.unwrap();
@@ -562,15 +604,20 @@ mod tests {
             None,
             home.path().to_path_buf(),
         );
+        let fast_control = if protocol == "google" {
+            json!({"control":"budget", "min_tokens":1, "max_tokens":24576, "can_disable":true})
+        } else {
+            json!({"control":"levels", "levels":["low","medium","high"], "can_disable":false})
+        };
         let document = serde_json::from_value(json!({
             "default_provider": "local",
             "providers": {
-                "local": {"protocol": "openai", "base_url": "http://127.0.0.1:65535/v1"},
+                "local": {"protocol": protocol, "base_url": "http://127.0.0.1:65535/v1"},
                 "other": {"protocol": "openai", "base_url": "https://fixture-user:fixture-password@127.0.0.1:65534/v1?token=fixture-token", "api_key_env": "SWAGE_TEST_OTHER_KEY"}
             },
             "default_model": "local:fast",
             "models": {
-                "local:fast": {"provider_id": "local", "model_id": "fast-wire", "aliases": [], "capabilities": {"effort": {"control": "levels", "levels": ["low", "medium", "high"], "can_disable": false}}},
+                "local:fast": {"provider_id": "local", "model_id": "fast-wire", "aliases": [], "capabilities": {"effort": fast_control}},
                 "local:plain": {"provider_id": "local", "model_id": "plain-wire", "aliases": []},
                 "other:fast": {"provider_id": "other", "model_id": "other-wire", "aliases": [], "capabilities": {"effort": {"control": "levels", "levels": ["low", "medium", "high"], "can_disable": false}}}
             },
@@ -604,6 +651,135 @@ mod tests {
             .into_iter()
             .filter(|event| event.entity_kind == NAME && event.metadata["source"] == NAME)
             .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn google_budget_reports_the_positive_range_used_for_named_efforts() {
+        let (context, _, _, _home) = configured_session_on("google").await;
+        let update = |max_tokens| {
+            json!({
+                "action":"update","provider":"local","model":"local:plain",
+                "effort":{"control":"budget","min_tokens":0,"max_tokens":max_tokens,"can_disable":false},
+                "default_effort":"minimal"
+            })
+        };
+        assert!(
+            ModelProviderTool
+                .execute(update(0), &context)
+                .await
+                .is_err()
+        );
+        let changed = ModelProviderTool
+            .execute(update(24576), &context)
+            .await
+            .unwrap();
+        let listed = ModelProviderTool
+            .execute(json!({"action":"list"}), &context)
+            .await
+            .unwrap();
+        for row in [
+            &changed,
+            &listed["providers"]["local"]["models"]["local:plain"],
+        ] {
+            assert_eq!(row["capabilities"]["effort"]["min_tokens"], 0);
+            assert_eq!(row["effort"]["min_tokens"], 1);
+            assert_eq!(row["default_effort"], "minimal");
+            assert!(
+                !row["effort_levels"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("off"))
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn off_only_accepts_off_and_clears_without_promising_on() {
+        let (context, _, _, _home) = configured_session_on("anthropic").await;
+        let change = |control: Value, default: Value| {
+            json!({
+                "action":"update","provider":"local","model":"local:plain",
+                "effort":control, "default_effort":default
+            })
+        };
+        let control = json!({"control":"off_only"});
+        assert!(
+            ModelProviderTool
+                .execute(change(control.clone(), json!("high")), &context)
+                .await
+                .is_err()
+        );
+        let changed = ModelProviderTool
+            .execute(change(control.clone(), json!("off")), &context)
+            .await
+            .unwrap();
+        let listed = ModelProviderTool
+            .execute(json!({"action":"list"}), &context)
+            .await
+            .unwrap();
+        for row in [
+            &changed,
+            &listed["providers"]["local"]["models"]["local:plain"],
+        ] {
+            assert_eq!(row["effort"], control);
+            assert_eq!(row["effort_levels"], json!(["off"]));
+            assert!(row.get("effort_switches_reasoning").is_none());
+            assert_eq!(row["default_effort"], "off");
+        }
+        let cleared = ModelProviderTool
+            .execute(change(Value::Null, Value::Null), &context)
+            .await
+            .unwrap();
+        assert_eq!(cleared["effort"], Value::Null);
+        assert_eq!(cleared["default_effort"], Value::Null);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn capability_overrides_are_reported_and_clear_together() {
+        let (context, _state, _, _home) = configured_session().await;
+        let update = |effort: Value, several: Value| {
+            json!({
+                "action":"update", "provider":"local", "model":"local:plain",
+                "effort": effort, "several_tool_calls": several
+            })
+        };
+        let control = json!({"control":"levels","levels":["high"],"can_disable":false});
+        let changed = ModelProviderTool
+            .execute(update(control.clone(), json!(true)), &context)
+            .await
+            .unwrap();
+        assert!(
+            ModelProviderTool
+                .execute(
+                    update(
+                        json!({"control":"levels","levels":[],"can_disable":true}),
+                        json!(false)
+                    ),
+                    &context
+                )
+                .await
+                .is_err()
+        );
+        let listed = ModelProviderTool
+            .execute(json!({"action":"list"}), &context)
+            .await
+            .unwrap();
+        for row in [
+            &changed,
+            &listed["providers"]["local"]["models"]["local:plain"],
+        ] {
+            assert_eq!(row["effort"], control);
+            assert_eq!(row["capabilities"]["effort"], control);
+            assert_eq!(row["effort_source"], "model");
+            assert_eq!(row["several_tool_calls"], true);
+            assert_eq!(row["several_tool_calls_source"], "model");
+        }
+        let cleared = ModelProviderTool
+            .execute(update(Value::Null, Value::Null), &context)
+            .await
+            .unwrap();
+        assert_eq!(cleared["effort"], Value::Null);
+        assert_eq!(cleared["several_tool_calls"], Value::Null);
     }
 
     #[tokio::test(flavor = "multi_thread")]
