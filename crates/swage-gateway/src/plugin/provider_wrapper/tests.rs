@@ -801,6 +801,55 @@ async fn a_start_records_a_change_of_placement_with_the_prior_and_the_new() {
     assert_eq!(recorded[1].metadata["new_state"], json!({ "wrappers": [] }));
 }
 
+/// A file that cannot be read as a list is not taken for an empty one: a
+/// save that does not say what it was made from is refused and the file
+/// stays as it was written, and one made from what was read of it, which
+/// said the file cannot be read, replaces it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_does_not_write_unseen_over_a_list_that_cannot_be_read() {
+    use crate::config_change::RouteCaller;
+    use crate::plugin::provider_wrapper_settings::{read, save};
+    use swage_protocol::client::plugin::SaveProviderWrappersRequest;
+
+    let (state, _storage) = gateway(
+        "http://127.0.0.1:9/v1",
+        &[ATTESTED, SEALED],
+        vec![placed("attested-calls", "attested", 1)],
+    )
+    .await;
+    let path = ProviderCallPlacement::path(&state.config_root);
+    let by_hand = "[[wrappers]]\nplugin = \"attested-calls\"\nwrapper = ";
+    std::fs::write(&path, by_hand).unwrap();
+    let shown = read(&state).await.unwrap();
+    assert!(shown.saved.is_empty() && shown.problem.is_some());
+
+    let refusal = save(
+        &state,
+        SaveProviderWrappersRequest {
+            wrappers: Vec::new(),
+            replaces: None,
+        },
+        RouteCaller::default().config_change(),
+    )
+    .await
+    .expect_err("the file holds something nobody was shown");
+    assert!(refusal.to_string().contains("cannot be read"), "{refusal}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), by_hand);
+
+    let replaced = save(
+        &state,
+        SaveProviderWrappersRequest {
+            wrappers: Vec::new(),
+            replaces: Some(Vec::new()),
+        },
+        RouteCaller::default().config_change(),
+    )
+    .await
+    .expect("made from what was read, which said the file cannot be read");
+    assert!(replaced.saved.is_empty() && replaced.problem.is_none());
+    assert_ne!(std::fs::read_to_string(&path).unwrap(), by_hand);
+}
+
 /// A save changes the file and the record and not what calls pass now, says
 /// a restart is due while the two differ, and refuses a wrapper that would
 /// stop every call.

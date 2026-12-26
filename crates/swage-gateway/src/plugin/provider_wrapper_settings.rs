@@ -44,7 +44,9 @@ fn awaits_restart(state: &AppState, saved: &Result<ProviderCallPlacement, String
 /// Replace the saved list with `request`'s, to be taken up at the next
 /// start, and record the change. Refused where the request says which list
 /// it was made from and another has been saved since: it would undo that
-/// change without its author knowing.
+/// change without its author knowing. Refused too where the file holds
+/// something that cannot be read as a list and the request does not say it
+/// was made from what was read of it, since it would write over that unseen.
 pub async fn save(
     state: &AppState,
     request: SaveProviderWrappersRequest,
@@ -58,10 +60,24 @@ pub async fn save(
         .check_each_placed_once()
         .map_err(ApiError::validation)?;
     let prior = load(state).await?;
-    let kept = prior
-        .as_ref()
-        .map(|prior| prior.wrappers.as_slice())
-        .unwrap_or_default();
+    // A file that cannot be read as a list is not an empty list. A save made
+    // from what was read of it was told so and replaces it, as the page says
+    // it will; one that names no list it was made from would write over what
+    // was put there by hand without anybody having been told.
+    let kept: &[PlacedWrapper] = match &prior {
+        Ok(prior) => prior.wrappers.as_slice(),
+        Err(problem) if request.replaces.is_none() => {
+            return Err(ApiError::new(
+                swage_protocol::client::error::ErrorCode::Conflict,
+                format!(
+                    "Nothing was saved: the saved list cannot be read, and this would have \
+                     replaced it: {problem}. Put the file right, or read the list and save \
+                     from what it shows to replace it."
+                ),
+            ));
+        }
+        Err(_) => &[],
+    };
     if let Some(replaces) = request.replaces
         && placed(replaces) != kept
     {
