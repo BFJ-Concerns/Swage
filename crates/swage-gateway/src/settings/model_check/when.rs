@@ -249,7 +249,10 @@ impl Target {
             reads_images: protocol.carries_images()
                 && self.model.listed.reads_images.is_none()
                 && open(own.reads_images, checked.reads_images),
-            tools: takes_tools != Some(false) && open(None, checked.several_tool_calls),
+            tools: takes_tools != Some(false)
+                && ((takes_tools.is_none() && open(None, checked.supports_tools))
+                    || (self.model.listed.several_tool_calls.is_none()
+                        && open(own.several_tool_calls, checked.several_tool_calls))),
         }
     }
 }

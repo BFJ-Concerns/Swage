@@ -1369,7 +1369,6 @@ fn content_bytes(value: &Value) -> u64 {
 mod tests {
     use super::*;
     use crate::test_support::{empty_completion_request, local_provider_config};
-    use swage_config::effort_control::openai_effort_capability;
     use swage_core::ReasoningReplay;
     use swage_core::{ChatMessage, Role, ToolCall};
 
@@ -1591,17 +1590,21 @@ mod tests {
     fn every_native_level_maps_to_responses_reasoning_effort() {
         use swage_core::Effort;
         let provider = ResponsesProvider::from_config(local_provider_config());
-        for (level, expected) in [
-            (Effort::Minimal, "minimal"),
-            (Effort::Low, "low"),
-            (Effort::Medium, "medium"),
-            (Effort::High, "high"),
-            (Effort::Xhigh, "xhigh"),
+        for (model, level, expected) in [
+            ("gpt-5", Effort::Minimal, "minimal"),
+            ("gpt-5.1", Effort::Low, "low"),
+            ("gpt-5.2-pro", Effort::Medium, "medium"),
+            ("gpt-5-pro", Effort::High, "high"),
+            ("gpt-5.3-codex", Effort::Xhigh, "xhigh"),
+            ("gpt-6.3-astra", Effort::Max, "max"),
+            ("gpt-5-pro", Effort::Off, "high"),
+            ("gpt-5.4", Effort::Off, "none"),
         ] {
             let request = CompletionRequest {
+                model: Some(model.into()),
                 effort: Some(swage_core::resolve_effort(
                     level,
-                    &openai_effort_capability(),
+                    &provider.effort_capability(model).unwrap(),
                 )),
                 ..empty_completion_request()
             };
@@ -1770,7 +1773,7 @@ mod tests {
         let with_effort = CompletionRequest {
             effort: Some(swage_core::resolve_effort(
                 swage_core::Effort::Low,
-                &openai_effort_capability(),
+                &provider.effort_capability("gpt-5.5").unwrap(),
             )),
             ..empty_completion_request()
         };

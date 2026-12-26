@@ -94,19 +94,17 @@ impl Tool for ModelListTool {
          id outside the list fails the call that names it. Each entry gives the `id`, any \
          `aliases` that name the same model, `model` (the provider's own name for it), \
          `family` (`claude`, `gpt` or `gemini`; left out when the name matches none of them), \
-         and `effort_levels`: the levels the model is served at as asked, lowest first. A \
-         call asking for a level not in that list is served at the nearest listed level below \
-         it, or at the lowest when none is below it, and `off` never counts as either: it is \
-         listed where the model can switch reasoning off, and only a call that asks for `off` \
-         is served it. A model whose list is empty takes no effort setting. A model that \
-         takes no level, because its reasoning is only on or off, carries \
-         `effort_switches_reasoning: true`, which every other entry leaves out, and its list \
-         holds `off` alone. A call that asks it for `off` runs with reasoning off; a call \
-         that asks for any other level runs with reasoning on, at a depth the model chooses \
-         and the same whichever level was asked. A workflow call that gives `minEffort` is \
-         refused rather than served below that level; reasoning that is only switched on is \
-         served at no level, so a call to such a model that asks for any level but `off` is \
-         refused by every `minEffort` but `off`. \
+         and `effort_levels`, the levels the model serves as asked, lowest first. An empty \
+         list means the model takes no effort setting. Where reasoning levels are listed, \
+         an unlisted level falls back to the nearest lower reasoning level or, failing \
+         that, the lowest. Swage never substitutes `off` for another level. \
+         If the list holds only `off`, asking for `off` disables reasoning. With \
+         `effort_switches_reasoning: true` beside that list, any other level switches \
+         reasoning on at a depth the model chooses. Without that flag, the only choices \
+         are `off` and the model's own default. Swage omits any other requested level. \
+         A workflow call fails if the effort served falls below its `minEffort`. Switching \
+         reasoning on without a level meets only a minimum of `off`. An omitted effort \
+         meets no minimum. \
          `conversation_model` is the model this conversation is on, by the same `id`, \
          `model` and `family`: a workflow call runs on it when neither the call nor its \
          script's `defaults` gives a `model`, an `agent` or a `task`. The listing is read from configuration: it \

@@ -36,7 +36,7 @@
     context: SettingsResponse["context"];
     models: [string, ModelSettings][]; modelEffortChoices: SettingsResponse["model_effort_choices"]; defaultModel: string; automaticDefault: boolean; saved: boolean; baseUrlDraft?: string;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
-    selected: boolean; discoveryWaiting: boolean; query: string; listedCount: number | null; listingNote?: string | null; isPersisting: boolean;
+    listingError?: string; discoveryWaiting: boolean; listedCount: number | null; listingNote?: string | null; isPersisting: boolean;
     /** Whether the section starts open: the provider was added on this visit, or a link opened the page on it. Every other starts closed. */
     startsOpen?: boolean;
     /** Whether the provider's endpoint refused the key the provider uses now. */
@@ -48,12 +48,12 @@
     /** Whether an agent set the saved address, and the way to trust it. */
     agentSetAddress?: boolean; ontrustaddress?: () => Promise<void>;
     onremoveprovider: (id: string) => void; onmanualadd: (id: string, model: string) => string | null;
-    onremovemodel: (id: string) => void; ondefault: (id: string) => void; onselect: (id: string) => void;
-    onquery: (id: string, query: string) => void; onrefresh: (id: string) => void;
+    onremovemodel: (id: string) => void; ondefault: (id: string) => void; onselect: (id: string, open: boolean) => void;
+    onrefresh: (id: string) => void;
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider's section is closed until the person opens it, and then stays
   // as they left it whatever they do with the others. One just added, or one
   // a link named, starts open.
@@ -62,7 +62,7 @@
   function toggle(): void {
     const opening = collapsed;
     openChoice = opening;
-    if (opening && !selected) onselect(id);
+    onselect(id, opening);
   }
   let confirmingRemoval = $state(false);
   // Whether the provider names its own address, as a proxy or a server of
@@ -95,7 +95,17 @@
       .then((answer) => { if (ask === capabilityAsk) capabilities = { request, answer }; })
       .catch((err) => console.error("Failed to read the provider's model capabilities:", err));
   });
-  const effortChoices = $derived({ ...modelEffortChoices, ...capabilities?.answer.effort_choices });
+  // The draft endpoint resolves the available choices. Only the saved
+  // catalogue also knows how a saved, unavailable default was adjusted.
+  const effortChoices = $derived.by(() => {
+    const choices = { ...modelEffortChoices };
+    for (const [key, draft] of Object.entries(capabilities?.answer.effort_choices ?? {})) {
+      const saved = modelEffortChoices[key];
+      const sameLevels = saved?.switch_on === draft.switch_on && saved?.levels.join() === draft.levels.join();
+      choices[key] = sameLevels ? { ...draft, served_default: saved.served_default } : draft;
+    }
+    return choices;
+  });
   const sendsEarlierReasoning = $derived(capabilities?.answer.sends_earlier_reasoning ?? false);
   // A provider that cannot be sent earlier reasoning has no setting for it:
   // one its rows carried from another protocol is dropped, not saved.
@@ -128,6 +138,11 @@
     provider.base_url = value || null;
   }
   const selectedSecret = $derived(secrets.find((secret) => secret.reference === provider.api_key_secret_ref));
+  function keyLabel(secret: SecretResponse): string {
+    if (!secrets.some(other => other.id !== secret.id && other.name === secret.name)) return secret.name;
+    const owner = (secret.metadata as { provider_id?: string } | null)?.provider_id;
+    return `${secret.name} (${owner ? owner + " · " : ""}${secret.id})`;
+  }
   /** Whether a saved key is one this provider's own pasted key became, which a newly pasted key replaces. */
   function storedFor(secret: SecretResponse | undefined): boolean {
     return secret?.backend_kind === "managed" && (secret.metadata as { provider_id?: unknown } | null)?.provider_id === id;
@@ -152,8 +167,8 @@
     if (provider.api_key_secret_ref) {
       if (!selectedSecret) return secretsReading === "read" ? "The saved key this provider used cannot be found." : "This provider uses a saved key.";
       const shared = keySharedWith.length > 0 ? ` ${new Intl.ListFormat("en", { type: "conjunction" }).format(keySharedWith)} ${keySharedWith.length === 1 ? "uses" : "use"} it too.` : "";
-      if (storedFor(selectedSecret)) return `This provider's key is stored on this machine as “${selectedSecret.name}” and is never shown again.${shared}`;
-      return `This provider uses the saved key “${selectedSecret.name}”, ${whereKept(selectedSecret)}.${shared}`;
+      if (storedFor(selectedSecret)) return `This provider's key is stored on this machine as “${keyLabel(selectedSecret)}” and is never shown again.${shared}`;
+      return `This provider uses the saved key “${keyLabel(selectedSecret)}”, ${whereKept(selectedSecret)}.${shared}`;
     }
     if (provider.api_key_env) return `This provider's key is read from the environment variable ${provider.api_key_env}.`;
     return "This provider has no key yet.";
@@ -275,7 +290,7 @@
   </div>
   {#if !collapsed}
     <!-- Whichever provider a person is at work in is the one whose listing the page follows. -->
-    <div class="provider-body" onfocusin={() => { if (!selected) onselect(id); }}>
+    <div class="provider-body">
       {#if provider.protocol === "plugin"}
         <div class="setting">
           <div class="setting-text"><label for={`provider-${id}-adapter`}>{settingsLabels["providers.*.adapter"]}</label><small>The installed plugin that translates this endpoint's requests and replies.</small></div>
@@ -320,7 +335,7 @@
                 {#if otherSecrets.length > 0}
                   <select class="input" aria-label={`Use another saved key for ${displayName}`} onchange={useSavedKey}>
                     <option value="">Use another saved key…</option>
-                    {#each otherSecrets as secret (secret.id)}<option value={secret.reference}>{secret.name} — {whereKept(secret)}</option>{/each}
+                    {#each otherSecrets as secret (secret.id)}<option value={secret.reference}>{keyLabel(secret)} — {whereKept(secret)}</option>{/each}
                   </select>
                 {/if}
                 {#if hasKeyChoice}<button type="button" class="btn small quiet" aria-label={`Use no key for ${displayName}`} onclick={removeKey}>Use no key</button>{/if}
@@ -378,7 +393,8 @@
         <CodexProviderAuthentication providerId={id} {saved} state={signInState} {deviceCode} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
       {#if discoveryWaiting}<p class="setting-note waiting" role="status">The provider's list of models is read as soon as these changes are saved.</p>{/if}
-      <ProviderModelManagement {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {nameRefusal} />
+      {#if listingError}<p role="alert" class="setting-error">{listingError}</p>{/if}
+      <ProviderModelManagement protocol={provider.protocol} {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onrefresh} {nameRefusal} />
 
       <div class="removal">
         {#if confirmingRemoval}
