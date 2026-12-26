@@ -748,7 +748,12 @@ describe("SettingsPage", () => {
     await openProvider("claude");
     const section = providerSection("claude");
     expect(section.querySelector(".sign-in-guidance")?.textContent).toContain("set up with ANTHROPIC_AUTH_TOKEN");
-    expect(section.querySelector("#provider-claude-command")).toBeNull();
+    expect(section.querySelector(".sign-in-guidance")?.textContent).not.toContain("Swage starts it with");
+    // What the person agrees to by the switch is said beside it.
+    const agreedTo = section.querySelector("#provider-claude-own-setup-help")?.textContent;
+    for (const handedOver of ["the commands that sign it in", "your choice of models", "the variables they set"]) {
+      expect(agreedTo).toContain(handedOver);
+    }
 
     vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account });
     flushSync(() => section.querySelector<HTMLInputElement>("#provider-claude-own-setup")!.click());
@@ -762,6 +767,27 @@ describe("SettingsPage", () => {
     flushSync(() => command.dispatchEvent(new Event("change", { bubbles: true })));
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.claude.command).toBe("/opt/tools/claude-through-the-gateway");
+  });
+
+  it("shows the command Claude Code is started with while it may not use its own setup, and lets the person clear it", async () => {
+    const settings = emptySettings();
+    settings.providers.claude = { protocol: "claude-subscription", display_name: "Claude", has_credential: false, command: "/opt/tools/claude-through-the-gateway", program_setup: false };
+    settings.default_provider = "claude";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "not_on_plan", account: { kind: "own_setup", named: "ANTHROPIC_AUTH_TOKEN" } });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("claude");
+    const section = providerSection("claude");
+    expect(section.querySelector(".sign-in-guidance")?.textContent).toContain("Swage starts it with /opt/tools/claude-through-the-gateway, which may be what sets it up that way. If so, empty “Command” below");
+
+    const command = section.querySelector<HTMLInputElement>("#provider-claude-command")!;
+    expect(command.value).toBe("/opt/tools/claude-through-the-gateway");
+    command.value = "";
+    flushSync(() => command.dispatchEvent(new Event("change", { bubbles: true })));
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.claude.command).toBeNull();
+    expect(section.querySelector(".sign-in-guidance")?.textContent).not.toContain("Swage starts it with");
   });
 
   it("says which address an agent set and lets the person trust it", async () => {

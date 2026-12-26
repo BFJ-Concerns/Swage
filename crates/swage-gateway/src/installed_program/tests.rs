@@ -212,6 +212,9 @@ struct Session {
     thread_id: Uuid,
     program: Program,
     sign_in: Option<&'static str>,
+    /// What the provider starts its program with, where that is not what the
+    /// program is installed as.
+    command: Option<&'static str>,
     provider_id: &'static str,
     /// Whether the person lets the program work on whatever it is set up
     /// with.
@@ -311,6 +314,7 @@ impl Session {
                 }
                 Program::Codex => unreachable!("Codex serves its turns from one process"),
             }),
+            command: None,
             provider_id: "subscription",
             on_own_setup: false,
             moved_to: None,
@@ -434,7 +438,10 @@ impl Session {
                 .here
                 .then(|| Arc::new(Workspace(workspace)) as Arc<dyn crate::turn::GrantedReach>),
             program: self.program,
-            command: self.program.default_command().to_owned(),
+            command: self
+                .command
+                .unwrap_or(self.program.default_command())
+                .to_owned(),
             launcher: playing.clone(),
             on_own_setup: self.on_own_setup,
             model: "a-model".to_owned(),
@@ -1167,7 +1174,18 @@ async fn a_program_let_work_on_its_own_setup_runs_the_turn_and_the_record_names_
     let refused = session.run(vec![user("Hello?")], "Hello?", []).await;
     let error = refused.result.as_ref().unwrap_err().to_string();
     assert!(error.contains("Settings, under Providers"), "{error}");
+    assert!(!error.contains("empty Command"), "{error}");
     assert_eq!(refused.attempt().outcome, ProviderAttemptOutcome::NotSent);
+
+    // A script the person entered may be all that keeps it off their plan.
+    session.command = Some("/opt/through-the-gateway");
+    let refused = session.run(vec![user("Hello?")], "Hello?", []).await;
+    let error = refused.result.as_ref().unwrap_err().to_string();
+    assert!(
+        error.contains("If `/opt/through-the-gateway` is what sets that up, empty Command"),
+        "{error}"
+    );
+    session.command = None;
 
     session.on_own_setup = true;
     let settings = session.folder.path().join("home/.claude/settings.json");

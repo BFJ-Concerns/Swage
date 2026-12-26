@@ -134,7 +134,16 @@ impl ProgramTurn {
                 sign_in()
             ),
             Failure::NotOnPlan(how) => {
-                let otherwise = if self.program.may_use_own_setup() {
+                let own = self.program.may_use_own_setup();
+                let started_by_another = if own && self.command != self.program.default_command() {
+                    format!(
+                        ". If `{}` is what sets that up, empty Command for this provider in Settings, under Providers, and Swage starts {name} itself",
+                        self.command
+                    )
+                } else {
+                    String::new()
+                };
+                let otherwise = if own {
                     format!(
                         ". To run turns on '{how}' instead, say so for this provider in Settings, under Providers"
                     )
@@ -142,7 +151,7 @@ impl ProgramTurn {
                     String::new()
                 };
                 format!(
-                    "{name}, on the computer Swage runs on, would run this turn on '{how}' and not on your {plan}, so it was not run. {} with your {plan}, then send the message again{otherwise}",
+                    "{name}, on the computer Swage runs on, would run this turn on '{how}' and not on your {plan}, so it was not run. {} with your {plan}, then send the message again{started_by_another}{otherwise}",
                     sign_in(),
                     plan = self.program.plan(),
                 )

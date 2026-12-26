@@ -1675,17 +1675,17 @@ If you keep Claude Code's files in a folder of your own choosing, start Swage
 with `CLAUDE_CONFIG_DIR` set to that folder. Claude Code then finds its sign-in
 there, and Swage your settings.
 
-Of that `settings.json` a turn is given only what connects Claude Code to its
-model. Swage reads it each time it starts Claude Code and hands it over in a
-file only you can read. The file is deleted when Claude Code ends, or when Swage
-next starts if Swage was cut off before that. A key or token among the `env`
-variables is masked if your gateway repeats it in an error. What is handed over
-is:
+Swage reads that `settings.json` each time it starts Claude Code and hands over
+part of it, in a file only you can read. The file is deleted when Claude Code
+ends, or when Swage next starts if Swage was cut off before that. What is handed
+over is:
 
-- `env`, without the variables of Claude Code's own that do anything other
-  than connect it or say what its model takes;
+- the variables under `env`, whatever they are for, except those of Claude
+  Code's own that would change how it works in a session. The ones that connect
+  it or say what its model takes are among those handed over;
 - `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport` and
-  `gcpAuthRefresh`;
+  `gcpAuthRefresh`, the commands that sign it in. Claude Code runs them on the
+  computer Swage runs on, as you;
 - `availableModels`, `modelOverrides` and `modelPicker`.
 
 Your output style, language, plugins, agents, hooks, status line and
@@ -1693,6 +1693,22 @@ everything else in the file stay out of Swage's turns, which have the
 session's instructions and tools and no others. Claude Code takes
 `customHeadersHelper` from your own file and from nowhere else, so a gateway
 that needs it cannot be used in Swage.
+
+If your gateway repeats a key in an error, Swage masks it in the conversation,
+in the turn's record and in Settings wherever it can tell the key from your
+settings: a variable, header, cookie or part of an address whose name says that
+it is a key, token or password, a password in an address, and anything that
+looks like a key, whatever its name. It cannot know:
+
+- a key that `apiKeyHelper` or another such command prints;
+- a key that your script sets, as the one above does;
+- a short key under a name that does not say it is one;
+- a key of fewer than eight characters that is a plain word or a number, and
+  any key of fewer than four.
+
+To go back to your subscription, turn the setting off. If you had entered a
+script under **Command** that sets an address or key, empty that field as well,
+since Swage starts what it names whether the setting is on or off.
 
 ### Turns in an installed program
 
