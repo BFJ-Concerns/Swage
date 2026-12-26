@@ -199,28 +199,32 @@
   );
   const toolTokens = $derived(toolDefinitions.reduce((sum, tool) => sum + tool.token_count, 0));
   const opening = $derived(report?.opening ?? null);
+  const openingSent = $derived(attempts.some((attempt) => attempt.outcome !== "not_sent"));
 
-  function openingStatement(opening: OpeningAccount): string {
+  function openingStatement(opening: OpeningAccount, sent: boolean): string {
     if (opening.first_sent_by !== turnId) {
-      return "System instructions and tool definitions were reused from an earlier turn so the provider can use its prompt cache.";
+      return sent
+        ? "System instructions and tool definitions were reused from an earlier turn so the provider can use its prompt cache."
+        : "System instructions and tool definitions were prepared from an earlier turn so the provider can use its prompt cache.";
     }
+    const lead = sent ? "were resent" : "were prepared fresh";
     switch (opening.opened_for) {
       case "first":
-        return "System instructions and tool definitions were sent fresh because there was no earlier opening to reuse.";
+        return `System instructions and tool definitions ${sent ? "were sent fresh" : "were prepared fresh"} because there was no earlier opening to reuse.`;
       case "model":
-        return "System instructions and tool definitions were resent because another model answered this turn.";
+        return `System instructions and tool definitions ${lead} because a different model was selected for this turn.`;
       case "tools":
-        return "System instructions and tool definitions were resent because a tool was added or changed.";
+        return `System instructions and tool definitions ${lead} because a tool was added or changed.`;
       case "compaction":
-        return "System instructions and tool definitions were resent because earlier messages were summarised or omitted.";
+        return `System instructions and tool definitions ${lead} because earlier messages were summarised or omitted.`;
       case "assembly":
-        return "System instructions and tool definitions were resent because context assembly changed which elements were included.";
+        return `System instructions and tool definitions ${lead} because context assembly changed which elements were included.`;
       case "taken_away":
-        return "System instructions and tool definitions were resent because a folder or reference file they drew on is no longer available to the agent.";
+        return `System instructions and tool definitions ${lead} because a folder or reference file they drew on is no longer available to the agent.`;
       case "secret":
-        return "System instructions and tool definitions were resent because an earlier version or change contained a stored secret.";
+        return `System instructions and tool definitions ${lead} because an earlier version or change contained a stored secret.`;
       case "unrecoverable":
-        return "System instructions and tool definitions were resent because the previous opening could not be verified or updated in place.";
+        return `System instructions and tool definitions ${lead} because the previous opening could not be verified or updated in place.`;
     }
   }
 
@@ -330,9 +334,9 @@
     {#if opening}
       <section aria-label="Opening">
         <h3>Opening</h3>
-        <p>{openingStatement(opening)}</p>
+        <p>{openingStatement(opening, openingSent)}</p>
         {#if opening.told?.length}
-          <p>Changes this turn told the model of: {opening.told.join(", ")}</p>
+          <p>{openingSent ? "Changes this turn told the model of" : "Changes prepared for the model"}: {opening.told.join(", ")}</p>
         {/if}
       </section>
     {/if}

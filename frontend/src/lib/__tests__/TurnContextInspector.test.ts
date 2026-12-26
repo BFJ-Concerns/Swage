@@ -585,7 +585,8 @@ it("shows what each tool's definition adds to a request, the dearest first", asy
 });
 
 it.each([
-  ["this-turn", "first" as const, [], "no earlier opening to reuse"],
+  ["this-turn", "first" as const, [], "sent fresh because there was no earlier opening to reuse"],
+  ["this-turn", "model" as const, [], "resent because a different model was selected for this turn"],
   ["this-turn", "tools" as const, [], "resent because a tool was added or changed"],
   ["this-turn", "assembly" as const, [], "context assembly changed which elements were included"],
   ["this-turn", "taken_away" as const, [], "a folder or reference file they drew on is no longer available to the agent"],
@@ -600,4 +601,23 @@ it.each([
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "this-turn", onClose: () => {} } });
   await vi.waitFor(() => expect(document.querySelector('[aria-label="Opening"]')).not.toBeNull());
   expect(document.querySelector('[aria-label="Opening"]')!.textContent).toContain(expected);
+});
+
+it.each([
+  ["not_sent attempt, first", [{ ...recordedRequest().provider_attempts[0], outcome: "not_sent" as const }], "this-turn", "first" as const, [], "prepared fresh because there was no earlier opening to reuse"],
+  ["no attempts, model", [], "this-turn", "model" as const, ["The skill filing"], "prepared fresh because a different model was selected for this turn"],
+  ["not_sent attempt, reused", [{ ...recordedRequest().provider_attempts[0], outcome: "not_sent" as const }], "earlier-turn", "first" as const, ["Where you are"], "prepared from an earlier turn so the provider can use its prompt cache"],
+])("distinguishes prepared from sent openings when no request was sent (%s)", async (_label, provider_attempts, first_sent_by, opened_for, told, expected) => {
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
+    provider_attempts,
+    opening: { first_sent_by, opened_for, told },
+  }, running: false, isolation: null });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "this-turn", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Opening"]')).not.toBeNull());
+  const text = document.querySelector('[aria-label="Opening"]')!.textContent!;
+  expect(text).toContain(expected);
+  expect(text).not.toContain("sent fresh");
+  expect(text).not.toContain("resent");
+  expect(text).not.toContain("answered");
+  if (told.length) expect(text).toContain(`Changes prepared for the model: ${told.join(", ")}`);
 });
