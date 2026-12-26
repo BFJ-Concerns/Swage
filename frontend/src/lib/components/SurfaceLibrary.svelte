@@ -77,7 +77,9 @@
     error = null;
     try {
       const surface = await store.createSurface(sessionId, name, entryId);
-      if (surface && !left) onSurfaceAdded?.(surface.id);
+      if (!surface || left || surface.session_id !== sessionId) return;
+      void store.openSurface(surface);
+      onSurfaceAdded?.(surface.id);
     } catch (err) {
       error = err instanceof Error ? err.message : "The surface could not be added to the session.";
     } finally {

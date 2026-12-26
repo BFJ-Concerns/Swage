@@ -88,6 +88,7 @@
   }
 
   async function reportAndRefreshFailure(error: unknown, surfaceId: string): Promise<void> {
+    if (store.activeSurface?.id !== surfaceId) return;
     moduleError = error instanceof Error ? error.message : "The change was not applied.";
     try {
       await store.openSurface(surfaceId);
@@ -262,6 +263,8 @@
     const title = newTitle.trim();
     if (!title || creating) return;
     const revision = sessionRevision;
+    const previousRoute = routedSurfaceId;
+    const previousSurface = store.activeSurface?.id;
     creating = true;
     adding = true;
     createError = null;
@@ -280,6 +283,8 @@
     newTitle = "";
     newEntryId = "";
     adding = false;
+    if (previousRoute !== routedSurfaceId || previousSurface !== store.activeSurface?.id) return;
+    void store.openSurface(created);
     onOpenSurface?.(created.id);
   }
 

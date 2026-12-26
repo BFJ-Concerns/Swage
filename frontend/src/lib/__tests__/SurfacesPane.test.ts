@@ -183,6 +183,7 @@ describe("SurfacesPane module controls", () => {
     await settled();
 
     expect(store.createSurface).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "Boreal plan", undefined);
+    expect(store.openSurface).toHaveBeenCalledExactlyOnceWith(created);
     expect(onOpenSurface).toHaveBeenCalledExactlyOnceWith(created.id);
     expect(newSurface.getAttribute("aria-expanded")).toBe("false");
     expect(form()).toBeNull();
@@ -599,6 +600,7 @@ describe("what the surfaces pane says of a list or a library it could not read",
     component = undefined;
     pending.resolve({ ...surface([]), id: "new-surface", title: "Boreal plan" });
     await settled();
+    expect(store.openSurface).not.toHaveBeenCalled();
     expect(onOpenSurface).not.toHaveBeenCalled();
   });
 });
@@ -886,6 +888,7 @@ describe("what the library page says of a catalogue it could not read", () => {
     pending.resolve({ ...surface([]), id: "new-surface" });
     await settled();
     expect(store.createSurface).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "Plan", "saved");
+    expect(store.openSurface).not.toHaveBeenCalled();
     expect(onSurfaceAdded).not.toHaveBeenCalled();
   });
 });

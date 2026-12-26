@@ -43,10 +43,12 @@ export interface SurfacesStore {
   // rejects: `listRead` and `libraryRead` say what came of them. Calling it
   // again for the same session reads again, which is how a view retries.
   loadSurfaces(sessionId: string, options?: { titlesOnly?: boolean }): Promise<void>;
-  openSurface(surfaceId: string): Promise<void>;
+  // A view that just created a surface already has its contents.
+  openSurface(surface: string | SurfaceResponse): Promise<void>;
   closeSurface(): void;
   // Create a surface for the session: blank, or seeded from a library entry.
-  // Resolves to the surface, or null when the session was left meanwhile.
+  // Lists it without opening it. Only the requesting view knows whether
+  // it is still there to open the result. Returns null after a session switch.
   createSurface(
     sessionId: string,
     title: string,
@@ -113,6 +115,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
   const catalogue = keptRead<LibraryEntrySummary[]>([]);
 
   let currentSessionId: string | null = null;
+  let selectedId: string | null = null;
 
   // Make `sessionId` the session whose surfaces are on show. A switch
   // closes the previous session's surface — the pane must never leave
@@ -120,18 +123,23 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
   // until the new session's has been read.
   function turnTo(sessionId: string): void {
     if (currentSessionId === sessionId) return;
-    if (currentSessionId !== null) activeSurfaceStore.set(null);
+    if (currentSessionId !== null) {
+      selectedId = null;
+      activeSurfaceStore.set(null);
+    }
     currentSessionId = sessionId;
     list.reset();
   }
 
-  // The surface read is checked against the session current when it
-  // settles, not when it started: a read that outlives a session switch
-  // must never reinstate the previous session's surface.
-  async function refreshActive(surfaceId: string): Promise<void> {
-    const surface = await surfacesApi.getSurface(surfaceId);
+  // A delayed open or a refresh after a write must not undo a later choice.
+  function showSelected(surface: SurfaceResponse): void {
+    if (surface.id !== selectedId) return;
     if (currentSessionId !== null && surface.session_id !== currentSessionId) return;
     activeSurfaceStore.set(surface);
+  }
+
+  async function refreshActive(surfaceId: string): Promise<void> {
+    showSelected(await surfacesApi.getSurface(surfaceId));
   }
 
   // Read the list of the session on show; a session that is not on show has
@@ -217,11 +225,14 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
       await Promise.all(reads);
     },
 
-    async openSurface(surfaceId: string): Promise<void> {
-      await refreshActive(surfaceId);
+    async openSurface(surface): Promise<void> {
+      selectedId = typeof surface === "string" ? surface : surface.id;
+      if (typeof surface === "string") await refreshActive(surface);
+      else showSelected(surface);
     },
 
     closeSurface(): void {
+      selectedId = null;
       activeSurfaceStore.set(null);
     },
 
@@ -231,8 +242,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
       libraryEntryId?: string,
     ): Promise<SurfaceResponse | null> {
       // A session that has not listed its surfaces yet (the library page
-      // reached straight from a conversation) becomes the current one: the
-      // surface it just gained is the one to show.
+      // reached straight from a conversation) needs a list for the new row.
       if (currentSessionId === null) turnTo(sessionId);
       const surface = await surfacesApi.createSurface(sessionId, title, libraryEntryId);
       // Once creation succeeds a retry would make a second copy, so the
@@ -245,7 +255,6 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
       };
       await refreshList(sessionId, withCreated);
       if (sessionId !== currentSessionId) return null;
-      activeSurfaceStore.set(surface);
       return surface;
     },
 

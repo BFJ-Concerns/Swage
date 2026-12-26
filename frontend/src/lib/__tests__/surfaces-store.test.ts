@@ -495,6 +495,41 @@ describe("surfaces store", () => {
     expect(store.activeSurface).toBeNull();
   });
 
+  it.each([undefined, ENTRY_ID])("lists a late creation without replacing the open surface after reopening (entry %s)", async (entryId) => {
+    const pending = Promise.withResolvers<Response>();
+    const created = { ...surfaceBody(""), id: "new", title: "New" };
+    let rows = listBody;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") return pending.promise;
+      if (url === "/api/surface-library") return jsonResponse(libraryBody);
+      if (url === `/api/surfaces/${SURFACE_ID}`) return jsonResponse(surfaceBody("Plan"));
+      return jsonResponse(rows);
+    }));
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    await store.loadSurfaces(SESSION_ID);
+    await store.openSurface(SURFACE_ID);
+    const adding = store.createSurface(SESSION_ID, "New", entryId);
+    await store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+    await store.loadSurfaces(SESSION_ID);
+    rows = { surfaces: [...listBody.surfaces, created] };
+    pending.resolve(jsonResponse(created));
+    expect((await adding)?.id).toBe("new");
+    expect(store.surfaces.map(row => row.id)).toEqual([SURFACE_ID, "new"]);
+    expect(store.activeSurface?.id).toBe(SURFACE_ID);
+  });
+
+  it("drops a late open after selecting a different surface in the same session", async () => {
+    const pending = Promise.withResolvers<Response>();
+    vi.stubGlobal("fetch", vi.fn().mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(jsonResponse({ ...surfaceBody(""), id: "new" })));
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    const earlier = store.openSurface(SURFACE_ID);
+    await store.openSurface("new");
+    pending.resolve(jsonResponse(surfaceBody("Plan")));
+    await earlier;
+    expect(store.activeSurface?.id).toBe("new");
+  });
+
   it("offers the library and adds a surface seeded from the chosen entry", async () => {
     const seeded = {
       ...surfaceBody("## Yesterday"),
@@ -514,7 +549,9 @@ describe("surfaces store", () => {
     await store.loadSurfaces(SESSION_ID);
     expect(store.library.map((entry) => entry.name)).toEqual(["Standup"]);
 
-    await store.createSurface(SESSION_ID, "Monday standup", ENTRY_ID);
+    const created = await store.createSurface(SESSION_ID, "Monday standup", ENTRY_ID);
+    expect(store.activeSurface).toBeNull();
+    await store.openSurface(created!);
     const createCall = fetchMock.mock.calls[2];
     expect(createCall[0]).toBe(`/api/sessions/${SESSION_ID}/surfaces`);
     expect(requestBody(createCall)).toEqual({
@@ -558,6 +595,8 @@ describe("surfaces store", () => {
     const created = await store.createSurface(SESSION_ID, "Standup", ENTRY_ID);
 
     expect(created?.id).toBe(SURFACE_ID);
+    expect(store.activeSurface).toBeNull();
+    await store.openSurface(created!);
     expect(store.activeSurface?.id).toBe(SURFACE_ID);
     expect(store.surfaces.map((surface) => surface.id)).toEqual([SURFACE_ID]);
   });
@@ -625,7 +664,7 @@ describe("surfaces store", () => {
 
   it.each(["reconnect", "lagged", "reopen"])("reports failed refreshes after empty reads on %s until both reads recover", async (trigger) => {
     vi.useFakeTimers();
-    onTestFinished(() => vi.useRealTimers());
+    onTestFinished(() => { vi.useRealTimers(); });
     let phase = "empty";
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
       if (phase === "failed") return new Response("Unavailable", { status: 503 });
