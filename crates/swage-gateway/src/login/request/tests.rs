@@ -24,6 +24,7 @@ fn mail(session_id: Uuid) -> NewLoginRequest {
         material_kind: "password".into(),
         username: Some("ada@example.org".into()),
         site: None,
+        schedule_ids: Vec::new(),
     }
 }
 
@@ -351,4 +352,215 @@ async fn a_credential_swage_presents_itself_is_not_asked_for() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// The turn of `session_id` that `state` is told asked for a login.
+async fn asking_turn(
+    state: &AppState,
+    session_id: Uuid,
+    turn_state: swage_storage::TurnState,
+    attended: bool,
+) -> Uuid {
+    let thread =
+        crate::thread_selection::resolve_thread_for_session(&*state.storage, session_id, None)
+            .await
+            .unwrap();
+    state
+        .storage
+        .create_attributed_turn(
+            swage_storage::model::NewTurn {
+                thread_id: thread.id,
+                agent_id: ASKER.into(),
+                state: turn_state,
+                user_input: Some("fetch my mail".into()),
+                parent_turn_id: None,
+            },
+            swage_storage::model::TurnAttribution {
+                attended,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+/// A session beside `beside`, opened by `origin`, with a thread of its own.
+async fn opened_by(state: &AppState, beside: Uuid, origin: swage_storage::SessionOrigin) -> Uuid {
+    let topic_id = topic_of(state, beside).await;
+    let mut session = swage_storage::fixtures::new_session(topic_id);
+    session.origin = origin;
+    let session = state.storage.create_session(session).await.unwrap();
+    state
+        .storage
+        .create(swage_storage::model::NewThread {
+            session_id: session.id,
+            agent_id: ASKER.into(),
+        })
+        .await
+        .unwrap();
+    session.id
+}
+
+async fn topic_of(state: &AppState, session_id: Uuid) -> Uuid {
+    let session = state.storage.get_session(session_id).await.unwrap();
+    session.unwrap().topic_id
+}
+
+/// A schedule that sends what its runs reply to the chat `reports`, and the
+/// run of it that `turn_id` is.
+async fn scheduled(state: &AppState, turn_id: Uuid) -> Uuid {
+    use swage_storage::model::{NewSchedule, NewScheduleRun, ScheduleRunUpdate};
+    let topic = state.topic_store.general_scope().await.unwrap();
+    let schedule = state
+        .storage
+        .create_schedule(NewSchedule {
+            id: Uuid::new_v4(),
+            message: "check the mail".into(),
+            status: swage_storage::ScheduleStatus::Active,
+            kind: swage_storage::ScheduleKind::Interval,
+            expression: "3600".into(),
+            session_policy: swage_storage::SessionPolicy::Fresh {
+                topic_id: Some(topic.id),
+                agent_id: ASKER.into(),
+            },
+            creator: swage_storage::ScheduleCreator::User,
+            delivery_routing: json!({
+                "deliver_to_origin": false,
+                "explicit_targets": [{
+                    "kind": "channel", "integration": "dev_dm", "account": "bot",
+                    "conversation": "reports",
+                }],
+            }),
+            gate: None,
+            script: None,
+            next_run_at: None,
+            last_run_at: None,
+        })
+        .await
+        .unwrap();
+    let run = state
+        .storage
+        .create_schedule_run(NewScheduleRun::pending(
+            schedule.id,
+            swage_storage::ScheduleRunTrigger::Tick,
+            None,
+        ))
+        .await
+        .unwrap();
+    state
+        .storage
+        .update_schedule_run(
+            run.id,
+            ScheduleRunUpdate {
+                turn_id: Some(turn_id),
+                state: Some(swage_storage::ScheduleRunState::Completed),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    schedule.id
+}
+
+/// Ask for a login in `turn_id` of `session_id` and decline to give it.
+async fn asked_and_declined(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    meanwhile: impl AsyncFnOnce(),
+) {
+    let mut wanted = mail(session_id);
+    wanted.turn_id = Some(turn_id);
+    let request = ask(state, wanted).await.unwrap();
+    meanwhile().await;
+    decline(state, request.id).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_the_person_stopped_is_not_started_again_by_their_answer() {
+    let (state, session_id) = make_state_with_session(Vec::new()).await;
+    state
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
+    let stopped = swage_storage::TurnState::Cancelled;
+    let turn_id = asking_turn(&state, session_id, stopped, true).await;
+    asked_and_declined(&state, session_id, turn_id, async || ()).await;
+    let heard = told(&state, session_id).await;
+    assert!(heard.is_empty(), "{heard:?}");
+    let waiting = state.storage.waiting_login_requests(None).await.unwrap();
+    assert!(waiting.is_empty(), "the request is settled all the same");
+}
+
+/// A schedule can go on in a conversation a person opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_that_nobody_attended_goes_on_with_nobody_there() {
+    let (state, session_id) = make_state_with_session(Vec::new()).await;
+    state
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
+    for attended in [false, true] {
+        let ended = swage_storage::TurnState::Completed;
+        let turn_id = asking_turn(&state, session_id, ended, attended).await;
+        asked_and_declined(&state, session_id, turn_id, async || ()).await;
+        let queued = state
+            .storage
+            .list_queued_turn_inputs(session_id)
+            .await
+            .unwrap();
+        assert_eq!(queued.last().unwrap().attended, attended);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reply_goes_where_the_schedule_sends_when_its_workflow_asked_or_its_history_is_gone() {
+    let (state, beside) = crate::test_support::sqlite_state_with_session().await;
+    for through_a_workflow in [false, true] {
+        let origin = swage_storage::SessionOrigin::ScheduleRun {
+            schedule_id: Uuid::new_v4(),
+        };
+        let session_id = opened_by(&state, beside, origin).await;
+        state
+            .occupy_session(session_id, CancellationToken::new())
+            .await;
+        let ended = swage_storage::TurnState::Completed;
+        let turn_id = asking_turn(&state, session_id, ended.clone(), false).await;
+        scheduled(&state, turn_id).await;
+        if through_a_workflow {
+            let run = state
+                .storage
+                .create_workflow_run(swage_storage::NewWorkflowRun {
+                    dispatching_session_id: Some(session_id),
+                    ..swage_storage::fixtures::new_workflow_run(topic_of(&state, beside).await)
+                })
+                .await
+                .unwrap();
+            // A turn begun since had no part in it.
+            asking_turn(&state, session_id, ended.clone(), false).await;
+            let origin = swage_storage::SessionOrigin::WorkflowWorker { run_id: run.id };
+            let worker = opened_by(&state, beside, origin).await;
+            let asked_in = asking_turn(&state, worker, ended, false).await;
+            asked_and_declined(&state, worker, asked_in, async || ()).await;
+        } else {
+            asked_and_declined(&state, session_id, turn_id, async || {
+                let forgotten = state
+                    .storage
+                    .prune_schedule_runs(chrono::Utc::now(), std::time::Duration::ZERO, 0)
+                    .await
+                    .unwrap();
+                assert_eq!(forgotten, 1);
+            })
+            .await;
+        }
+        let queued = state
+            .storage
+            .list_queued_turn_inputs(session_id)
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert!(!queued[0].attended);
+        let targets = &queued[0].delivery_targets;
+        assert_eq!(targets.len(), 1, "workflow: {through_a_workflow}");
+        assert_eq!(targets[0]["conversation"], "reports");
+    }
 }

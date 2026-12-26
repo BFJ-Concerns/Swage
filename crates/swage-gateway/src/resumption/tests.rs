@@ -87,9 +87,15 @@ async fn the_next_reply_goes_to_the_chat_the_asking_turn_answered() {
         .await
         .expect("the chat has its reply");
 
-    take_up(&state, session_id, Some(asked_in), "The login is there.")
-        .await
-        .unwrap();
+    take_up(
+        &state,
+        session_id,
+        Some(asked_in),
+        &[],
+        "The login is there.",
+    )
+    .await
+    .unwrap();
     let replies = observe_until(async || {
         let replies = replied(&state, session_id).await;
         (replies.len() == 2).then_some(replies)
@@ -100,7 +106,9 @@ async fn the_next_reply_goes_to_the_chat_the_asking_turn_answered() {
     // same.
     let next = state.storage.get_turn(replies[1]).await.unwrap().unwrap();
     assert_eq!(next.user_input.as_deref(), Some("The login is there."));
-    let targets = reply_targets(&state, session_id, &next).await.unwrap();
+    let targets = reply_targets(&state, session_id, Some(&next), &[])
+        .await
+        .unwrap();
     assert_eq!(targets.len(), 1, "{targets:?}");
 
     // A chat the person has unlinked since hears no more.
@@ -110,7 +118,9 @@ async fn the_next_reply_goes_to_the_chat_the_asking_turn_answered() {
         .await
         .unwrap();
     let first = state.storage.get_turn(asked_in).await.unwrap().unwrap();
-    let targets = reply_targets(&state, session_id, &first).await.unwrap();
+    let targets = reply_targets(&state, session_id, Some(&first), &[])
+        .await
+        .unwrap();
     assert!(targets.is_empty(), "{targets:?}");
 }
 
@@ -221,9 +231,15 @@ async fn a_schedules_work_goes_on_unattended_and_replies_where_the_schedule_send
     state
         .occupy_session(session_id, CancellationToken::new())
         .await;
-    take_up(&state, session_id, Some(turn.id), "The login is there.")
-        .await
-        .unwrap();
+    take_up(
+        &state,
+        session_id,
+        Some(turn.id),
+        &[],
+        "The login is there.",
+    )
+    .await
+    .unwrap();
     let queued = state
         .storage
         .list_queued_turn_inputs(session_id)
@@ -248,7 +264,7 @@ async fn a_helpers_work_is_taken_up_by_the_conversation_that_handed_it_on() {
     assert_eq!(conversation_of(&state, helper).await.unwrap(), conversation);
     let handed_on_in = turn_in(&state, conversation, None).await;
     let asked_in = turn_in(&state, helper, Some(handed_on_in.id)).await;
-    let (thread, turn) = asking_place(&state, conversation, Some(asked_in.id))
+    let AskingPlace { thread, turn, .. } = asking_place(&state, conversation, Some(asked_in.id))
         .await
         .unwrap();
     assert_eq!(thread.id, handed_on_in.thread_id);

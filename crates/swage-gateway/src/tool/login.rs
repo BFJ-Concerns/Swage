@@ -187,6 +187,7 @@ async fn ask(
             material_kind: text("kind").unwrap_or_else(|| "password".into()),
             username: text("username"),
             site: text("site"),
+            schedule_ids: Vec::new(),
         },
     )
     .await

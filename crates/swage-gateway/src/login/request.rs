@@ -101,6 +101,8 @@ pub(crate) async fn ask(
     }) {
         return Ok(waiting);
     }
+    wanted.schedule_ids =
+        crate::resumption::schedules_of(state, wanted.session_id, wanted.turn_id).await?;
     let request = state.storage.create_login_request(wanted).await?;
     record(state, &request, "asked", None).await?;
     announce_session_updated(&state.broadcast, request.session_id);
@@ -310,7 +312,15 @@ async fn tell(state: &AppState, request: &LoginRequest, name: &str) -> Result<()
              left undone. Ask for it again only if they bring it up."
         ),
     };
-    crate::resumption::take_up(state, request.session_id, request.turn_id, &told).await
+    let schedules = state.storage.login_request_schedules(request.id).await?;
+    crate::resumption::take_up(
+        state,
+        request.session_id,
+        request.turn_id,
+        &schedules,
+        &told,
+    )
+    .await
 }
 
 async fn record(
