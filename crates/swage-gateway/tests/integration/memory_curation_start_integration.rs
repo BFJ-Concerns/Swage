@@ -92,9 +92,14 @@ async fn session_with_thread(
     (session.id, thread.id)
 }
 
-/// A conversation curated once on `model`, with one message said since.
-async fn curated_on(storage: &SqliteStorage, model: &str) -> Uuid {
+/// A conversation curated once on `model`, with one message said since and
+/// `chosen` as the model it is on now.
+async fn curated_on(storage: &SqliteStorage, model: &str, chosen: Option<&str>) -> Uuid {
     let (attended, thread) = session_with_thread(storage, "gateway", SessionOrigin::Direct).await;
+    storage
+        .set_session_selected_model(attended, chosen.map(str::to_owned))
+        .await
+        .unwrap();
     for said in ["I live in Leeds.", "I have moved to York."] {
         storage
             .append_message(fixtures::append_message(thread, Role::User, said))
@@ -127,7 +132,7 @@ async fn curated_on(storage: &SqliteStorage, model: &str) -> Uuid {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn passes_as_a_gateway_starts_run_on_the_model_memory_is_set_to_use_now() {
+async fn passes_as_a_gateway_starts_run_on_the_model_each_conversation_is_on_now() {
     let root = scratch_tempdir();
     let home = scratch_tempdir();
     let asked = Asked::default();
@@ -140,8 +145,12 @@ async fn passes_as_a_gateway_starts_run_on_the_model_memory_is_set_to_use_now() 
     let store = root.path().join("swage.db");
     let storage = SqliteStorage::open(&store).unwrap();
     let mut attended = BTreeSet::new();
-    for model in ["first", "second", "third"] {
-        attended.insert(curated_on(&storage, model).await);
+    for (model, chosen) in [
+        ("first", None),
+        ("second", Some("third")),
+        ("third", Some("first")),
+    ] {
+        attended.insert(curated_on(&storage, model, chosen).await);
     }
     rusqlite::Connection::open(&store)
         .unwrap()
@@ -182,9 +191,11 @@ async fn passes_as_a_gateway_starts_run_on_the_model_memory_is_set_to_use_now() 
     gateway.kill().await.unwrap();
     provider.abort();
 
+    let mut asked = asked.lock().unwrap().clone();
+    asked.sort();
     assert_eq!(
-        *asked.lock().unwrap(),
-        ["current"; 3],
-        "one call for each pass, every one on the model configured now"
+        asked,
+        ["current", "first", "third"],
+        "one call for each pass, on its conversation's model or else the default"
     );
 }

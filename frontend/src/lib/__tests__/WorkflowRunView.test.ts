@@ -181,11 +181,10 @@ describe("WorkflowRunView", () => {
     component = render(run(account));
     expect(getComputedStyle(document.querySelector(".detail")!).textTransform).toBe("none");
     const text = document.querySelector(".ending")?.textContent;
-    expect(text).toContain("API request");
+    expect(text).toContain("Cancelled by operator");
     expect(text).toContain(new Date("2026-10-15T10:00:00Z").toLocaleString());
     expect(document.querySelector(".ending time")?.getAttribute("datetime")).toBe("2026-10-15T10:00:00Z");
-    expect(text).toContain("operator");
-    expect(text).toContain("session-1");
+    expect(document.querySelector('.ending a[href="/conversations/session-1"]')?.textContent).toBe("its session");
   });
 
   afterEach(() => {
@@ -346,7 +345,7 @@ describe("WorkflowRunView", () => {
     expect(appender.textContent).toContain("Dispatched again after a gateway interruption");
     expect(appender.textContent).toContain("Earlier tool calls may have been applied twice");
     const retried = done.find((item) => item.textContent?.includes("retried worker"))!;
-    expect(retried.textContent).toContain("Dispatched again after a recorded provider failure (provider unavailable)");
+    expect(retried.textContent).toContain("Dispatched again after a provider failure (provider unavailable)");
     expect(retried.textContent).toContain("Earlier tool calls may have been applied twice");
     const clean = done.find((item) => item.textContent?.includes("clean"))!;
     expect(clean.textContent).not.toContain("Dispatched again");

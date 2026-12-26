@@ -82,8 +82,8 @@ describe("a running turn's output", () => {
     send(preparing(2, "file_list"), fragment(1, '"a'), fragment(2, "{"),
       fragment(1, '{"path":"abc', true), fragment(2, '"path"'), fragment(1, '"}'));
     expect(stream().preparingTools).toEqual([
-      { index: 1, tool: "file_read", arguments: '{"path":"abc"}' },
-      { index: 2, tool: "file_list", arguments: '{"path"' },
+      { index: 1, tool: "file_read", arguments: '{"path":"abc"}', startedAt: expect.any(String) },
+      { index: 2, tool: "file_list", arguments: '{"path"', startedAt: expect.any(String) },
     ]);
     send({ type: "tool_preparation_ended" }, fragment(1, "late"), toolStart("a"));
     expect(stream().preparingTools).toEqual([]);
@@ -94,12 +94,57 @@ describe("a running turn's output", () => {
     expect(JSON.stringify(messages)).not.toContain("file_write");
   });
 
+  it("dates what a replay says began by when it did, and keeps the dates it had", () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-26T12:02:00Z") });
+    try {
+      const { send, stream } = openStore();
+      send(attached("one"), { type: "turn_replay_started", turn_id: "one" },
+        { type: "turn_started", turn_id: "one", thread_id: "root-1", began_ms_ago: 120_000 },
+        { type: "context_compaction", active: true, began_ms_ago: 90_000 },
+        { type: "context_compaction", active: false },
+        { type: "tool_preparing", index: 0, tool: "file_read", began_ms_ago: 5_000 },
+        { type: "turn_replay_ended", turn_id: "one" });
+      expect(stream().turnStartedAt).toBe("2026-12-26T12:00:00.000Z");
+      expect(stream().compactingSince).toBeNull();
+      expect(stream().preparingTools?.[0].startedAt).toBe("2026-12-26T12:01:55.000Z");
+      send({ type: "context_compaction", active: true, began_ms_ago: 30_000 });
+      expect(stream().compactingSince).toBe("2026-12-26T12:01:30.000Z");
+
+      // The same turn sent again to a window that has it is no new wait.
+      vi.setSystemTime(Date.parse("2026-12-26T12:03:00Z"));
+      send(attached("one"), { type: "turn_replay_started", turn_id: "one" },
+        { type: "turn_started", turn_id: "one", thread_id: "root-1", began_ms_ago: 180_004 },
+        { type: "turn_replay_ended", turn_id: "one" });
+      expect(stream().turnStartedAt).toBe("2026-12-26T12:00:00.000Z");
+      send({ type: "cancelled", turn_id: "one" },
+        { type: "queue_drained", session_id: CONVERSATION, turn_id: "two", thread_id: "root-1", queued_ids: [] });
+      expect(stream().turnStartedAt).toBe("2026-12-26T12:03:00.000Z");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("dates the turn by its recorded request in a window that is sent nothing of it", () => {
+    const { send, stream, messages } = openStore();
+    const recorded = (role: string, turn_id: string, timestamp: string, turn_state: MessageView["turn_state"]) =>
+      messages.push({ role, turn_id, timestamp, turn_state, content: "", thread_id: "root-1" } as MessageView);
+    recorded("user", "one", "2026-12-26T11:50:00Z", "completed");
+    recorded("assistant", "one", "2026-12-26T11:51:00Z", "completed");
+    expect(stream().turnStartedAt).toBeNull();
+    recorded("user", "two", "2026-12-26T12:00:00Z", "processing");
+    recorded("assistant", "two", "2026-12-26T12:01:00Z", "processing");
+    expect(stream().turnStartedAt).toBe("2026-12-26T12:00:00Z");
+    // What the gateway tells a window it follows the turn with comes first.
+    send({ ...started("two"), began_ms_ago: 0 } as ServerEvent);
+    expect(stream().turnStartedAt).not.toBe("2026-12-26T12:00:00Z");
+  });
+
   it("keeps reasoning out of the answer through replay, more output and settlement", () => {
     const { send, stream, messages } = openStore();
     send(attached(), started("turn-1"), { type: "context_compaction", active: true });
-    expect(stream().compacting).toBe(true);
+    expect(stream().compactingSince).not.toBeNull();
     send({ type: "context_compaction", active: false }, { type: "reasoning", content: "Check" });
-    expect(stream().compacting).toBe(false);
+    expect(stream().compactingSince).toBeNull();
     expect(stream().parts).toEqual([{ type: "reasoning", text: "Check" }]);
     expect(stream().streamedContent).toBe("");
     send(attached("turn-1"), { type: "turn_replay_started", turn_id: "turn-1" },

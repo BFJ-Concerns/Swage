@@ -10,6 +10,7 @@ use swage_storage::store::{ApprovalStore, ThreadStore, ToolCallStore, TurnStore}
 
 use super::*;
 
+use crate::subscription::SubscriptionState;
 use crate::test_support::{
     CapturingMultiRoundProvider, MockProvider, MockStorage, SwageHomeGuard, echo_tool,
     make_state_with_capturing_approval_gated_echo, make_state_with_provider_and_root,

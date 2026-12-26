@@ -234,9 +234,17 @@ in. `memory.curator_idle_minutes` sets the quiet time before an idle pass.
 The sweep (`curate_due_sessions` in `memory_curation.rs`) runs at start and
 60 seconds after each sweep ends, and begins at most `PASSES_PER_SWEEP` (3) passes, in
 sequence, latest-spoken conversation first; a failed pass counts. Archived
-conversations are not swept. A pass's turn runs on the model the curator's
-configuration names as the turn starts (`TurnInput::on_configured_model`):
-it ignores the curator session's `selected_model_id` and pins none. A
+conversations are not swept. A pass over a conversation runs on the model that
+conversation's next turn would run on, read afresh for each pass
+(`pass_model`, `ModelFrom::Conversation`), with the entry, endpoint and
+generation settings the conversation's configuration gives it; a model that
+turn would be refused for fails the pass, never replaced by another. Where
+the curator's agent file names a model (`models.default`), a pass runs on
+that (`ModelFrom::AgentConfiguration`); a topic's or the installation's
+default does not count as one. An instruction follows no conversation and
+runs on the curator's resolved configuration. The steps around the pass and
+the hooks at its `turn_end` read the same model. Every pass ignores the
+curator session's `selected_model_id` and pins none. A
 failed pass keeps `memory_curation_retry` `{failures, not_before}` in the
 attended session's metadata: 5 minutes, doubling, at most 6 hours; a
 completed pass removes it.
@@ -620,23 +628,46 @@ stores none of it.
 `GET /api/access` (`AccessStatusResponse`) carries `kept_for` on an
 admitted request: a name for the install and its token together, derived
 one way from the token (SHA-384, `AccessGate::kept_for`). The page opens
-its store under that name and clears a store kept under another before
-reading it, so a browser shows what it kept only to the install and pairing
-it was written under. Redeeming a pairing code in the page deletes the
-store. Absent `kept_for`, or where the browser refuses storage, the page
-keeps the same things in memory until it is closed.
+its store under that name, clears a store kept under another before
+reading it, and re-checks ownership inside every read and write transaction
+so a tab left open on an earlier install never writes into another's storage.
+A small synchronous `localStorage` write-ahead journal (`swage-kept-pending`)
+records pending puts and deletes until their IndexedDB transactions commit
+and replays them on open, so a cleared draft does not reappear after an
+immediate reload. Redeeming a pairing code in the page deletes the store
+and journal. Absent `kept_for`, or where the browser refuses storage, the
+page keeps the same things in memory until it is closed.
 
 - **Drafts** (`frontend/src/lib/stores/drafts.ts`): one for each
   conversation, shared by its threads, and one for the session not yet
   started, as `draft-text:<conversation>` and `draft-pictures:<conversation>`.
-  A component that takes a secret does not use this store.
-- **Sent messages** (`KeptSend`, `sent:<client_id>`): each `send_message`
-  from the send until a frame naming its `client_id` accounts for it. Its
-  `state` is `waiting` before it is written to a socket, `written` after,
-  and `returned` once it is given back with a reason. On load, `waiting`
-  becomes a returned message and is not sent; `written` is looked for by
-  `client_id` in its thread's record, and shown as not sent where an idle
-  record lacks it.
+  Each conversation carries a local revision so a stale cross-tab read
+  never resurrects a deleted draft. A component that takes a secret does
+  not use this store.
+- **Sent messages** (`frontend/src/lib/stores/kept-sends.ts`, `KeptSend`,
+  `sent:<client_id>`): one ledger decides when a kept message may be
+  forgotten — only when the gateway accounts for its `client_id`, when the
+  person takes it back into their draft, clears it, or sends it again, or
+  when its conversation is confirmed deleted. The gateway accounts for it
+  with a `request_recorded` frame, sent as soon as storage holds the message
+  and its attachments, or by replying to it. A turn that ends in any way
+  (`cancelled`, `turn_failed`, `turn_interrupted`, `error`, `shutdown`) with
+  neither leaves the send kept, and its thread's record decides whether it
+  is given back. Another turn replaying drops no kept send either.
+  Its `state` is `waiting` before it is written to a socket, `written`
+  after, `unconfirmed` once an idle record lacks it, and `returned` once
+  given back with a reason; `retry_of` is preserved across refusals and
+  resends. Notices are tracked per message and thread. On load, startup
+  verifies kept sends per conversation in the background so one slow read
+  never blocks the page; `waiting` becomes a returned message and is not
+  sent, and `written` is looked for by `client_id` in its thread's record
+  and re-checked on `session_updated` once a working conversation finishes.
+  The same check asks whether a conversation out of view that holds a
+  returned message or a draft still exists, and moves both to the unstarted
+  session's draft where it does not. A send whose attachments are too large
+  for the `localStorage` journal is journaled without them; cut off before
+  its IndexedDB write, it is read back with `left_out: ["attachments"]`, and
+  the page says that its pictures did not come back.
 
 The conversation socket client reports on admission which waiting
 `send_message` frames it wrote. A reconnect reads the record for every
@@ -1783,7 +1814,16 @@ The description is required — it is what an agent chooses by.
 `GET /api/surface-library?tag=` is the catalogue (`LibraryListResponse`:
 names, descriptions, tags, origin; no module content);
 `GET /api/surface-library/{entry_id}` reads an entry with its module rows;
-`DELETE` removes it, leaving surfaces added from it untouched.
+`PUT` (`UpdateLibraryEntryRequest`: `name`, `description`, `tags`, each
+optional) changes how the entry is catalogued and leaves a field it does not
+name as it is; `DELETE` removes the entry. Neither touches the surfaces added
+from it, and `PUT` leaves the entry's saved modules as they are. A change
+and its `surface_library_entry_updated` audit event are written in one
+transaction (`SurfaceStore::update_library_entry`); the event's metadata
+holds the entry's name, description and tags as they now stand and, under
+`prior`, as they were. The store settles both from its own read inside the
+transaction, so the record of a change that met another is still true. A
+request that asks for what the entry already has writes and records nothing.
 
 Creating a surface with `library_entry_id` set seeds it from the entry
 (`library_entry_id`, `seeded_at`, and `seeded_from_name` on
@@ -1801,8 +1841,11 @@ default entries; the gateway opens them in every person-opened session of
 the topic (sessions with origin `direct`). Schedule runs and other
 automated sessions do not open default surfaces. General uses its own
 defaults. `topics.tags` (`UpdateTopicRequest.tags`) are the
-labels the `surface_library` tool narrows the catalogue by for a topic's
-sessions.
+labels the `surface_library` tool orders the catalogue by for a topic's
+sessions: it lists the whole library, the entries carrying one of the tags
+first and each marked `carries_topic_tag`. Its `tag` argument lists one
+tag's entries alone, and `entries_not_shown` in the result is the number of
+entries that left out.
 
 Library entries carry an `origin_topic_deleted` boolean, set when the entry's
 origin topic is deleted. Deleting a topic keeps the entries saved from it
@@ -1811,7 +1854,7 @@ catalogue marks the origin as deleted (`origin_topic_deleted: true`), and a
 surface seeded from such an entry carries its shape only, because the
 entry's content travels to no session once its origin topic is gone.
 
-A save or delete broadcasts `ServerEvent::LibraryUpdated { entry_id }` on
+A save, change or delete broadcasts `ServerEvent::LibraryUpdated { entry_id }` on
 the work-surface channel (`/api/work-surface/ws`), delivered like
 `surface_updated`: identity only, no content. The frontend's surfaces store
 answers it by refetching the catalogue, so the library page
@@ -1819,6 +1862,20 @@ answers it by refetching the catalogue, so the library page
 new entry without a reload. From a session the page adds an entry through
 the ordinary create route and navigates to the new surface; from the front
 door, removal is available and adding a surface requires an open session.
+**Edit** on an entry changes its name, description and tags through the
+`PUT` route, sending only the fields the person altered.
+
+The store keeps the open surface, the session's list of surfaces and the
+catalogue as last read, with `keptRead` (`frontend/src/lib/stores/kept-read.ts`).
+A kept read holds the value and the state of its latest read (`pending`, `read` or
+`failed`), never lets an answer that comes late replace a newer one, and
+makes a read that failed again by itself, after one second and then at
+doubling intervals up to thirty, unless the gateway refused the request. A
+read never rejects, so a save that worked is not reported as failed because
+the read after it was. The store reads all three again on a `lagged` signal and
+when the channel reconnects. A view shows "could not load" from the state,
+and "none yet" only for a list that was read and is empty. A view or store
+that reads something the gateway holds and shows it keeps it the same way.
 
 ### Annotations
 
@@ -2193,7 +2250,11 @@ A `--host` or `--port` given then still applies; one left out is read again from
 `service.json` (`swage gateway set-defaults`), so a value saved since applies.
 A gateway set to port `0` listens again on the port it had, unless something
 else has taken it.
-A stop asked for meanwhile is a stop.
+A stop asked for meanwhile is a stop. When an agent called `restart_gateway`,
+that turn completes cleanly without a fault during shutdown (other running
+turns are interrupted as usual), and once the fresh gateway starts it posts
+one confirmation line ("Swage restarted and is running.") to that
+conversation's thread from `restart-notice.json` and removes the file.
 
 ## Recovery exports
 
@@ -2327,6 +2388,17 @@ a view it has not heard from for one interval less than the silence limit,
 which releases the conversation to another view. The answer does not count
 as activity in the conversation.
 
+Every turn's frames reach the sockets attached to its conversation, whatever
+started it: a person, an HTTP submission, a schedule, a channel, a memory
+pass, a workflow or a delegating agent. The coordinator
+(`turn.rs`, `coordinate_turn`) opens each turn it runs on the conversation
+through `turn_queue::deliver_turn_to_session`, and a delegated child's turn is
+opened by `turn/delegation.rs`, `track_delegated_session`; nothing that starts a
+turn has to ask for it. Something that also reads a turn's frames for itself,
+as a workflow does to decide whether another model may be tried, passes a
+`TurnEventReader`. The frames of a turn nobody watches are kept only for the
+replay below, and dropped when the turn ends.
+
 Where a turn is running when the socket attaches, the gateway then sends
 that turn from its start: `turn_replay_started`, the turn's frames in the
 order they were sent — with each run of `token` or `reasoning` frames
@@ -2334,7 +2406,13 @@ coalesced separately, and oversized tool arguments or results replaced by a shor
 notice if the turn's retained tool payloads exceed the replay budget (the
 full values remain in the record) — then `turn_replay_ended`. Build the
 replay separately, replace the running output when the replay ends and
-read subsequent frames as live. A turn's
+read subsequent frames as live. In a replay, the frames that begin something —
+`turn_started`, `queue_drained`, `tool_preparing`, and `context_compaction` with
+`active: true` — carry `began_ms_ago`, how many milliseconds ago it began, so
+count a wait from then. The web UI times "Preparing reply" from the start of
+the turn, and "Preparing" a tool or "Summarising conversation history" from the
+start of that. A second window, whose socket is refused while the first holds
+the conversation, counts from when the turn's request was recorded. A turn's
 frames open with `turn_started` or `queue_drained` and close with
 `turn_complete`, `turn_failed`, `turn_interrupted`, `cancelled`,
 `output_schema_failed`, or a turn-ending `error` (such as `approval_timeout`
@@ -2433,7 +2511,8 @@ message ID. A request that turn refuses ends it `failed`, with
 - Refused at admission, or blocked by an inbound hook from the gateway's
   hook registry (`InboundRefusal::Refused`, which also covers attachments the
   turn's provider does not accept): the message is
-  kept on the failed turn, and `request_recorded` carries it; read it from
+  kept on the failed turn with its attachments, out of the model's history,
+  and `request_recorded` carries it; read it from
   the thread `queue_drained.thread_id` names: `GET /api/threads/{id}`
   (`ConversationThreadDetail`). `GET /api/conversations/<id>`
   (`ConversationDetail.messages`) reads the root thread alone, so it does
@@ -3231,7 +3310,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 |---|---|
 | `surface_read` | `surface.rs` — the calling session's surfaces |
 | `surface_write` | `surface.rs` — create, write, annotate, or save to the library |
-| `surface_library` | `surface.rs` — the catalogue narrowed by the session's topic tags, widened on request; add an entry to the session |
+| `surface_library` | `surface.rs` — the whole catalogue, the entries carrying one of the session's topic tags first; one tag's entries on request, with a count of those left out; add an entry to the session |
 | `run_event_post` | Post an event to a workflow run. |
 
 ### Scheduling

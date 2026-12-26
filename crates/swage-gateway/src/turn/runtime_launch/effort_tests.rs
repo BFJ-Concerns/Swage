@@ -84,8 +84,10 @@ async fn capture_provider_effort_for_model(
         session_id,
         None,
         TurnInput::from("hi"),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,

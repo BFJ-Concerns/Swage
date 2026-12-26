@@ -271,7 +271,10 @@ impl SummaryVisit {
         self.state
             .send_to_session(
                 self.session_id,
-                &swage_protocol::client::websocket::ServerEvent::ContextCompaction { active },
+                &swage_protocol::client::websocket::ServerEvent::ContextCompaction {
+                    active,
+                    began_ms_ago: None,
+                },
             )
             .await;
     }

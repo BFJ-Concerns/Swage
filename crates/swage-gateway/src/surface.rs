@@ -27,14 +27,14 @@ use swage_protocol::client::surface::{
     DeleteSurfaceModuleResponse, LibraryEntryModuleView, LibraryEntryResponse, LibraryEntrySummary,
     LibraryListResponse, ModuleDelivery, MoveSurfaceModuleRequest, RenameSurfaceRequest,
     SaveSurfaceToLibraryRequest, SurfaceAnnotationView, SurfaceListResponse, SurfaceModuleView,
-    SurfaceResponse, SurfaceSummary, TopicDefaultSurfaceRequest, UpdateSurfaceAnnotationRequest,
-    WriteSurfaceModuleRequest, WriteSurfaceModuleResponse,
+    SurfaceResponse, SurfaceSummary, TopicDefaultSurfaceRequest, UpdateLibraryEntryRequest,
+    UpdateSurfaceAnnotationRequest, WriteSurfaceModuleRequest, WriteSurfaceModuleResponse,
 };
 use swage_protocol::client::websocket::ServerEvent;
 use swage_storage::{
-    LibraryEntry, LibrarySeeding, ModuleSourceReplacement, NewAuditEvent, NewLibraryEntry,
-    NewLibraryEntryModule, NewSurface, NewSurfaceAnnotation, Session, Surface, SurfaceAnnotation,
-    SurfaceModule,
+    LibraryEntry, LibraryEntryChange, LibrarySeeding, ModuleSourceReplacement, NewAuditEvent,
+    NewLibraryEntry, NewLibraryEntryModule, NewSurface, NewSurfaceAnnotation, Session, Surface,
+    SurfaceAnnotation, SurfaceModule,
 };
 
 use crate::config_change::{AgentCaller, RouteCaller};
@@ -341,24 +341,41 @@ fn normalised_tags(tags: &[String]) -> Vec<String> {
     swage_core::tags::canonical_tags(tags)
 }
 
-/// The library's catalogue: names, descriptions and tags, never module
-/// content. `tags` narrows to entries carrying any of them; an empty list is
-/// the whole library.
+/// Both agent tools use the calling topic's tags. The person's catalogue
+/// has no calling topic and keeps the store's order.
 pub async fn library_catalogue(
     state: &AppState,
-    tags: &[String],
-) -> Result<LibraryListResponse, GatewayError> {
-    let wanted = normalised_tags(tags);
+    tag: Option<&str>,
+    topic_id: Option<Uuid>,
+) -> Result<(LibraryListResponse, Vec<String>), GatewayError> {
+    let wanted = tag.and_then(swage_core::tags::canonical_tag);
     let scopes = state.topic_store.list_scopes().await?;
-    let entries = state
-        .storage
-        .list_library_entries()
-        .await?
+    let topic_tags = scopes
+        .iter()
+        .find(|scope| Some(scope.id) == topic_id)
+        .map(|scope| normalised_tags(&scope.tags))
+        .unwrap_or_default();
+    let all = state.storage.list_library_entries().await?;
+    let total = all.len();
+    let mut entries: Vec<_> = all
         .into_iter()
-        .filter(|entry| wanted.is_empty() || entry.tags.iter().any(|tag| wanted.contains(tag)))
+        .filter(|entry| wanted.as_ref().is_none_or(|tag| entry.tags.contains(tag)))
         .map(|entry| entry_summary(entry, &scopes))
         .collect();
-    Ok(LibraryListResponse { entries })
+    if !topic_tags.is_empty() {
+        entries.sort_by_key(|entry| !carries_topic_tag(entry, &topic_tags));
+    }
+    Ok((
+        LibraryListResponse {
+            entries_not_shown: Some(total - entries.len()),
+            entries,
+        },
+        topic_tags,
+    ))
+}
+
+pub fn carries_topic_tag(entry: &LibraryEntrySummary, topic_tags: &[String]) -> bool {
+    entry.tags.iter().any(|tag| topic_tags.contains(tag))
 }
 
 fn entry_summary(entry: LibraryEntry, scopes: &[swage_storage::Topic]) -> LibraryEntrySummary {
@@ -383,6 +400,13 @@ pub async fn library_entry_response(
     entry_id: Uuid,
 ) -> Result<LibraryEntryResponse, GatewayError> {
     let entry = entry_or_invalid(state.storage.as_ref(), entry_id).await?;
+    describe_library_entry(state, entry).await
+}
+
+async fn describe_library_entry(
+    state: &AppState,
+    entry: LibraryEntry,
+) -> Result<LibraryEntryResponse, GatewayError> {
     let origin = state.topic_store.get(entry.origin_topic_id).await?;
     let modules = state.storage.list_library_entry_modules(entry.id).await?;
     Ok(LibraryEntryResponse {
@@ -407,6 +431,64 @@ pub async fn library_entry_response(
             })
             .collect(),
     })
+}
+
+/// Change how a library entry is catalogued: its name, its description or
+/// its tags. A part the request leaves out stays as it is. The modules the
+/// entry saved are not changed, and neither is any surface started from it.
+/// The change and its record are written together, and the store settles
+/// what the entry had and has from its own read, so the record is true of a
+/// change that met another on its way. A request that asks for what the
+/// entry already has writes and records nothing.
+pub async fn update_library_entry(
+    state: &AppState,
+    entry_id: Uuid,
+    request: UpdateLibraryEntryRequest,
+    author: impl Into<Author<'_>>,
+) -> Result<LibraryEntryResponse, GatewayError> {
+    let author = author.into();
+    let name = request.name.as_deref().map(str::trim);
+    if name.is_some_and(str::is_empty) {
+        return Err(GatewayError::ValidationError(
+            "a library entry needs a non-empty name".into(),
+        ));
+    }
+    let description = request.description.as_deref().map(str::trim);
+    if description.is_some_and(str::is_empty) {
+        return Err(GatewayError::ValidationError(
+            "a library entry needs a description of what the surface does and when to use it"
+                .into(),
+        ));
+    }
+    let audit = NewAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        session_id: None,
+        entity_kind: "surface_library_entry".into(),
+        entity_id: entry_id.to_string(),
+        event_kind: "surface_library_entry_updated".into(),
+        summary: "library entry changed".into(),
+        // Who made the change; the store adds what the entry had and has.
+        metadata: author.signed(json!({})),
+    };
+    let change = LibraryEntryChange {
+        name: name.map(str::to_owned),
+        description: description.map(str::to_owned),
+        tags: request.tags.as_deref().map(normalised_tags),
+    };
+    let update = state
+        .storage
+        .update_library_entry(entry_id, change, audit)
+        .await?
+        .ok_or_else(|| {
+            GatewayError::ValidationError(format!("no library entry with id {entry_id}"))
+        })?;
+    if update.changed {
+        let _ = state
+            .broadcast
+            .send(ServerEvent::LibraryUpdated { entry_id });
+    }
+
+    describe_library_entry(state, update.entry).await
 }
 
 pub async fn delete_library_entry(
@@ -462,7 +544,10 @@ pub async fn topic_defaults(
         .into_iter()
         .map(|entry| entry_summary(entry, &scopes))
         .collect();
-    Ok(LibraryListResponse { entries })
+    Ok(LibraryListResponse {
+        entries,
+        entries_not_shown: None,
+    })
 }
 
 pub async fn add_topic_default(
@@ -1373,10 +1458,19 @@ pub struct LibraryQuery {
 
 pub async fn list_library_handler(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Query(query): Query<LibraryQuery>,
 ) -> Result<Json<LibraryListResponse>, ApiError> {
-    let tags: Vec<String> = query.tag.into_iter().collect();
-    Ok(Json(library_catalogue(&state, &tags).await?))
+    let topic_id = match caller.session_id() {
+        Some(id) => Some(
+            session_or_not_found(state.storage.as_ref(), id)
+                .await?
+                .topic_id,
+        ),
+        None => None,
+    };
+    let (catalogue, _) = library_catalogue(&state, query.tag.as_deref(), topic_id).await?;
+    Ok(Json(catalogue))
 }
 
 pub async fn get_library_entry_handler(
@@ -1384,6 +1478,17 @@ pub async fn get_library_entry_handler(
     Path(entry_id): Path<Uuid>,
 ) -> Result<Json<LibraryEntryResponse>, ApiError> {
     Ok(Json(library_entry_response(&state, entry_id).await?))
+}
+
+pub async fn update_library_entry_handler(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path(entry_id): Path<Uuid>,
+    Json(request): Json<UpdateLibraryEntryRequest>,
+) -> Result<Json<LibraryEntryResponse>, ApiError> {
+    Ok(Json(
+        update_library_entry(&state, entry_id, request, &caller).await?,
+    ))
 }
 
 pub async fn delete_library_entry_handler(
@@ -2342,19 +2447,22 @@ mod tests {
         .await
         .unwrap();
 
-        let whole = library_catalogue(&state, &[]).await.unwrap();
+        let (whole, _) = library_catalogue(&state, None, None).await.unwrap();
         assert_eq!(whole.entries.len(), 2);
         let serialised = serde_json::to_string(&whole).unwrap();
         assert!(serialised.contains("use at the start of a working day"));
         assert!(!serialised.contains("# Draft") && !serialised.contains("# Other"));
 
-        let narrowed = library_catalogue(&state, &["Sprint".into()]).await.unwrap();
+        let (narrowed, _) = library_catalogue(&state, Some("Sprint"), None)
+            .await
+            .unwrap();
         assert_eq!(narrowed.entries.len(), 1);
         assert_eq!(narrowed.entries[0].name, "Retro");
         assert!(
-            library_catalogue(&state, &["nothing".into()])
+            library_catalogue(&state, Some("nothing"), None)
                 .await
                 .unwrap()
+                .0
                 .entries
                 .is_empty()
         );

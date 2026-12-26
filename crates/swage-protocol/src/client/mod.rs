@@ -88,6 +88,7 @@ pub struct ClientSurface {
     surface: surface::SurfaceResponse,
     surface_list: surface::SurfaceListResponse,
     save_surface_to_library_request: surface::SaveSurfaceToLibraryRequest,
+    update_library_entry_request: surface::UpdateLibraryEntryRequest,
     library_entry: surface::LibraryEntryResponse,
     library_list: surface::LibraryListResponse,
     topic_default_surface_request: surface::TopicDefaultSurfaceRequest,

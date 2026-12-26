@@ -88,7 +88,7 @@ function openCall(tool = "read_file"): void {
 /** The button that shows or folds a long result, found by what it says. */
 function resultToggle(): HTMLButtonElement | undefined {
   return [...document.querySelectorAll<HTMLButtonElement>("button")].find(
-    (button) => button.textContent?.trim() === "Show all of the result" || button.textContent?.trim() === "Show less",
+    (button) => button.textContent?.trim() === "Show full result" || button.textContent?.trim() === "Show less",
   );
 }
 
@@ -371,7 +371,7 @@ describe("collapsible result", () => {
     openCall();
 
     const toggleBtn = resultToggle();
-    expect(toggleBtn?.textContent?.trim()).toBe("Show all of the result");
+    expect(toggleBtn?.textContent?.trim()).toBe("Show full result");
     expect(toggleBtn?.getAttribute("aria-expanded")).toBe("false");
   });
 
@@ -415,7 +415,7 @@ describe("collapsible result", () => {
 
     const resultEl = document.querySelector(".tool-result");
     expect(resultEl!.classList.contains("collapsed")).toBe(true);
-    expect(toggleBtn.textContent?.trim()).toBe("Show all of the result");
+    expect(toggleBtn.textContent?.trim()).toBe("Show full result");
   });
 
   it("does not show a toggle button for short results", () => {
@@ -517,7 +517,7 @@ describe("truncation notice", () => {
     openCall();
 
     const notice = document.querySelector(".truncated-notice");
-    expect(notice?.textContent?.replace(/\s+/g, " ").trim()).toBe("Output cut short (4.0 KB in all)");
+    expect(notice?.textContent?.replace(/\s+/g, " ").trim()).toBe("Output truncated (4.0 KB total)");
   });
 
   it("does not show a truncation notice when result was not truncated", () => {

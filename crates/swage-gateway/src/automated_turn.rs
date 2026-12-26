@@ -1,13 +1,9 @@
-use std::sync::Arc;
-
-use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
 use swage_core::{GatewayError, StorageError};
 use swage_storage::NewTurn;
 
 use crate::state::AppState;
-use crate::subscription::SubscriptionState;
 use crate::thread_selection::resolve_thread_for_session;
 
 /// Map a placeholder-turn insertion failure to a gateway error.
@@ -70,17 +66,13 @@ pub async fn run_placeholder_turn(
     let input: crate::turn::TurnInput = input.into();
     let has_step_dependencies = input.step_failure_plan.is_some();
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
-    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
-    let subscription = Arc::new(Mutex::new(SubscriptionState::new(false)));
-    tokio::spawn(async move { while ws_rx.recv().await.is_some() {} });
 
     Box::pin(crate::turn::process_turn_with_existing_turn(
         state,
         session_id,
         Some(thread.id),
         input,
-        ws_tx,
-        subscription,
+        None,
         None,
         None,
         None,
@@ -114,6 +106,8 @@ pub async fn run_placeholder_turn(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use serde_json::Value;
 
     use swage_core::{FinishReason, StreamChunk};
@@ -233,6 +227,31 @@ mod tests {
             session_id,
         );
         assert!(matches!(mapped, GatewayError::Storage(_)));
+    }
+
+    /// What a schedule and a memory pass run.
+    #[tokio::test]
+    async fn a_view_opened_on_an_automated_turn_is_given_the_turn_so_far() {
+        let (state, session_id) = crate::test_support::make_state_with_tool_provider(
+            crate::test_support::half_written_turn("echo"),
+        )
+        .await;
+        let turn_id = create_placeholder_turn(&state, session_id, "gateway", "Sort the entries")
+            .await
+            .unwrap();
+        let running = tokio::spawn({
+            let state = state.clone();
+            async move { run_placeholder_turn(&state, session_id, "Sort the entries", turn_id).await }
+        });
+
+        let (opened, mut events) =
+            crate::test_support::open_half_written_turn(&state, session_id).await;
+        assert_eq!(opened, turn_id);
+        crate::turn::cancel_turn(&state, session_id).await.unwrap();
+        let _ = running.await.unwrap();
+        let ended = std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, crate::websocket::ServerEvent::Cancelled { turn_id } if turn_id == opened));
+        assert!(ended, "the view hears the turn end");
     }
 
     #[tokio::test]

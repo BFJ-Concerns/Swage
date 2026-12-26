@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 
 import type { Shelf } from "../kept-in-browser";
 import {
-  addDraftPictures, discardDraft, draftOf, drafts, forgetDraftsForTest, keepDrafts, moveDraft, removeDraftPictures,
-  UNSTARTED_SESSION, writeDraftText,
+  addDraftPictures, appendToDraft, clearDraftRetry, discardDraft, draftOf, drafts, forgetDraftsForTest, keepDrafts,
+  moveDraft, removeDraftPictures, UNSTARTED_SESSION, writeDraftText,
 } from "../stores/drafts";
 
 /** A browser's kept records, held in memory, with a way to change one as another tab would. */
@@ -140,5 +140,78 @@ describe("drafts kept in the browser", () => {
       text: "",
       pictures: [{ id: "one", name: "kept.png", url: "data:image/png;base64,a2VwdA==" }],
     });
+  });
+
+  it("do not let a deleted draft come back from a stale cross-tab read", async () => {
+    const pendingReads: Array<() => void> = [];
+    const { shelf, kept, changeElsewhere } = shelfHolding({ "draft-text:first": "old text" });
+    const delayedShelf: Shelf = {
+      ...shelf,
+      get: (key) => new Promise((resolve) => {
+        const snapshot = kept.get(key);
+        pendingReads.push(() => resolve(snapshot));
+      }),
+    };
+    forgetDraftsForTest();
+    await keepDrafts(delayedShelf);
+
+    // Another tab changes the draft; its async read begins while text is present.
+    changeElsewhere("draft-text:first", "from other tab");
+    const staleResolvers = pendingReads.splice(0);
+    // This tab deletes the draft before that read finishes.
+    discardDraft("first");
+    expect(get(drafts).has("first")).toBe(false);
+
+    // The older cross-tab read resolves later and must not resurrect the draft.
+    for (const resolve of staleResolvers) resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(get(drafts).has("first")).toBe(false);
+  });
+
+  it("do not resurrect a draft discarded before browser storage finished opening", async () => {
+    forgetDraftsForTest();
+    discardDraft("first");
+    const { shelf, kept } = shelfHolding({ "draft-text:first": "kept from before" });
+
+    await keepDrafts(shelf);
+
+    expect(get(drafts).has("first")).toBe(false);
+    expect(kept.has("draft-text:first")).toBe(false);
+  });
+
+  it("keeps a restored retry link across reloads and tabs, and drops it when cleared or moved to another session", async () => {
+    const { shelf, kept, changeElsewhere } = shelfHolding();
+    await keepDrafts(shelf);
+
+    appendToDraft("conv-1", "Retry me", [], { turnId: "failed-turn-4", threadId: "branch-2" });
+    expect(draftOf(get(drafts), "conv-1").retry).toEqual({ turnId: "failed-turn-4", threadId: "branch-2" });
+    expect(kept.get("draft-retry:conv-1")).toEqual({ turnId: "failed-turn-4", threadId: "branch-2" });
+
+    // Simulate page reload into a fresh store reading the same browser shelf.
+    forgetDraftsForTest();
+    await keepDrafts(shelf);
+    expect(draftOf(get(drafts), "conv-1")).toEqual({
+      text: "Retry me",
+      pictures: [],
+      retry: { turnId: "failed-turn-4", threadId: "branch-2" },
+    });
+
+    // Moving the draft to another session does not carry the original turn id.
+    moveDraft("conv-1", "unstarted");
+    expect(draftOf(get(drafts), "unstarted").text).toBe("Retry me");
+    expect(draftOf(get(drafts), "unstarted").retry).toBeUndefined();
+    expect(kept.has("draft-retry:conv-1")).toBe(false);
+
+    // Another tab writing a retry draft updates this tab too.
+    kept.set("draft-text:conv-2", "Tab 2 retry");
+    changeElsewhere("draft-retry:conv-2", { turnId: "failed-turn-9", threadId: null });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(draftOf(get(drafts), "conv-2").retry).toEqual({ turnId: "failed-turn-9", threadId: null });
+
+    clearDraftRetry("conv-2");
+    expect(draftOf(get(drafts), "conv-2").retry).toBeUndefined();
+    expect(draftOf(get(drafts), "conv-2").text).toBe("Tab 2 retry");
   });
 });

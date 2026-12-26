@@ -19,7 +19,7 @@
     alert: { accept: "Close", refuse: null },
     confirm: { accept: "OK", refuse: "Cancel" },
     prompt: { accept: "OK", refuse: "Cancel" },
-    leaving: { accept: "Leave the page", refuse: "Stay on it" },
+    leaving: { accept: "Leave page", refuse: "Stay" },
   };
   const answers = $derived(ANSWERS[dialog.kind]);
   const says = $derived(dialog.message || (dialog.kind === "leaving" ? "What you typed on this page may be lost." : ""));
