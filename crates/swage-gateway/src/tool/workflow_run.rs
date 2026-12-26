@@ -36,20 +36,20 @@ impl Tool for WorkflowRunTool {
          does what is being asked for, starting it is the way to do the job, in place of \
          carrying the work out by hand in the conversation. A script run from `source` can \
          reach no further than this session can, and can deliver nothing outside the run. \
-         The call returns the run's record once the run has started: `id` and `state` are \
-         fields of the result itself, beside `view_url`, the address of the run's page, and \
-         `workflow_run_status` reads the run by that id later. With `wait` the call holds \
-         until the run stops running or ten minutes have passed, whichever comes first, and \
-         returns the record as it then stands: `final_output` holds what the script returned \
-         once `state` is `completed`, and a run that has parked on a wait of its own comes \
-         back `parked`, with no output yet. A run still running at ten minutes comes back \
-         with `state` `running`: it goes on, and `workflow_run_status` reads it by its `id` \
-         later. A run that \
-         has failed by the time the call returns is reported as a failed call. \
-         A script's calls name models by the ids `model_list` returns. Each id comes with \
-         its family and the effort levels it serves, which is what a script needs to put a \
-         check on a different family from the work it checks, and to set the least effort a \
-         call accepts (`minEffort`). \
+         The result gives `id`, `state` and `view_url` (the run's page). By default it \
+         returns on launch. If this turn needs the result, set `wait: true` to wait until \
+         the run first leaves `running` or ten minutes pass, whichever comes first. \
+         `completed` gives the script's return value in `final_output`. A run that has \
+         already failed is reported as a failed call. `parked` means the run is waiting. \
+         Give the `id` as `run_id` to `workflow_run_status` to see what it needs. A person \
+         can answer an open decision on the run's page.\n\n\
+         A run still `running` at ten minutes continues. Stopping the reply does not \
+         cancel a run. Its later ending, including any failure, reaches the starting \
+         conversation like a delegated result. This needs no new user message and \
+         starts no turn. There's no need to poll for it.\n\n\
+         Use `model_list` for model ids, families and supported effort levels (`minEffort` \
+         sets a floor). To tell whether a second family checked the work, compare the \
+         answers with `familiesDiffer` after the workers finish. \
          The script interface is set out by the `workflow-authoring` skill and by the \
          `workflow-engine` document that `docs_read` returns."
     }
@@ -106,7 +106,7 @@ impl Tool for WorkflowRunTool {
                 "wait": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Hold the call until the run stops running, for at most ten minutes, and return its record as it then stands, for when this turn cannot go on without the run's result. A run still going at ten minutes comes back with `state` `running`. Left out or false, the call returns once the run has started."
+                    "description": "True waits for the first state other than running, including parked, for at most ten minutes. False or omitted returns on launch. Either way the call returns the current run record."
                 }
             },
             "additionalProperties": false

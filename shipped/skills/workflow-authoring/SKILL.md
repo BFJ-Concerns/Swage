@@ -18,15 +18,35 @@ runs a script written in this conversation; with `name` it starts a workflow
 this session already has, which `workflow_list` shows: the topic's saved
 workflows and those the session's skills carry, a saved one winning a shared
 name. Either way `args` is the JSON value the script reads as `args`, and
-`budget` sets the run's limits (*Budgets* below). The call returns the run's
-record as soon as the run has started, the run's `id` and `state` among its
-fields. With `wait: true` it holds until the run stops running, for at most
-ten minutes, and returns the record as it then stands, with what the script
-returned in `final_output`; a run still going at ten minutes comes back with
-`state` `running`, and goes on. `workflow_run_status` shows the runs that have not ended and what
-each is waiting on, and `workflow_run_account` shows how a run ended and
-where each worker stood. A session holds whichever of these tools it was
-granted.
+`budget` sets the run's limits (*Budgets* below). A session has whichever
+of these tools it was granted.
+
+### Waiting for a run
+
+By default `workflow_run` returns the run record on launch, including `id`,
+`state` and `view_url` (the run's page). If this turn needs the result, give
+`wait: true`. The call then returns when the run first leaves `running` or
+after ten minutes, whichever comes first. A `completed` run has the script's
+return value in `final_output`. A `parked` run is waiting on a timer, event
+or hold. A run still going at ten minutes comes back as `running`.
+
+Neither the ten-minute limit nor stopping the reply cancels a run. A later
+ending, including a failure, reaches the starting conversation like a
+delegated result. It needs no new user message and starts no turn. There's
+no need to poll for it.
+
+Use `workflow_run_status` to see what needs attention. An open hold needs
+an answer (*Decisions* below). A script asking for an event needs the kind
+and payload it specifies (*Events* below). Give the run's `id` as `run_id`
+for one run in any state, or omit it for all unfinished runs in this topic.
+Either way `runs[].workers` shows activity without instructions or output.
+For one worker's full request and any result, give both `run_id` and
+`worker_id` (the UUID from `workers[].id`). Only that worker's journal
+entry comes back in the run's `workers` array.
+
+`ended_runs` lists endings this session has yet to acknowledge. Send up to
+100 of their `run_id` values in `acknowledge_run_ids` once dealt with.
+`workflow_run_account` shows how a run ended and what work survived it.
 
 ## How a script runs
 
@@ -106,6 +126,7 @@ come from the session that started the run and can only be narrowed.
 | Option | Meaning |
 |---|---|
 | `model` | The id or an alias of a model in the run's catalogue (*Choosing a model* below). `null` names none, and replaces a `model` given in `defaults`. |
+| `role` | In place of `model`, a name from `meta.modelRoles`. Uses the role's model and counts this call as the role's work (*Which models answered* below). |
 | `fallbackModel` | A catalogue id used only when `model` is unavailable, or its provider refuses or fails the call before any output. It is not tried after a failure that follows output, or when schema attempts run out. The call's record names the model that served it as `served_model`. |
 | `effort` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. A level the model lacks becomes the nearest lower one it has, or its lowest when none is lower, and the record shows what was used. `off` is never what another level becomes: only a call that asks for `off` runs with reasoning switched off. On a model whose reasoning is only on or off, every other level switches it on (*Choosing a model* below). Left out, the call runs at the default effort the model is configured with, or with no effort setting where it has none. |
 | `minEffort` | The least effort the call accepts, from the same seven levels. A call that would be served below it throws `EffortFloorError` before its worker exists: when its model would turn the call's `effort` into a level below this one, when no effort applies to the call, when the model takes no effort setting, or when its reasoning is only on or off and the call asks for any level but `off` under a floor above `off`; a floor of `off` admits such a call. Give `effort` with it. A `fallbackModel` that ends up serving the call is not held to the floor. *Choosing a model* below says when a floor is worth setting. |
@@ -146,7 +167,8 @@ worker exists.
 - **With `identity: true`**: `{ label, phase, output, failure, answeredBy }`. A completed
   call has `failure: null`, so `output: null` beside it is a real null
   result. A call whose schema attempts ran out has `output: null` and
-  `failure: { message }`.
+  `failure: { message }`. `answeredBy` identifies the model that answered,
+  or is `null` if there was no answer (*Which models answered* below).
 - **Any other failure** throws: `AgentCallError` for a worker or provider
   failure, `AgentCallTimeoutError` past `timeoutMs`, `WorkerPlacementError`
   for a `cwd` or `isolation` the run cannot provide, `BudgetWindDownError`
@@ -169,6 +191,7 @@ const handle = agentStart("Build the fix described in PLAN.md.", { label: "build
 // handle.label            — the label passed, or null
 // handle.done             — false until the worker settles
 // handle.result           — a promise of what agent() would have returned
+// handle.answeredBy       — who answered, null while pending or if nobody answered
 // handle.session          — the worker's continuation token, set when the call completes
 // handle.workingDirectory — where the worker ran, set when the call completes
 ```
@@ -228,9 +251,10 @@ await close(builder);
 
 - **`session(options)`** fixes the worker at creation and dispatches nothing
   until the first `send()`. Its options are `agent`, `task`, `tools`,
-  `skills`, `model`, `fallbackModel`, `effort`, `cwd`, `isolation` and
-  `label`. From a `defaults` header it takes only those. The worker object
-  shows `label`, `turns`, `busy` and `closed`.
+  `skills`, `model` or `role`, `fallbackModel`, `effort`, `cwd`, `isolation`
+  and `label`. From a `defaults` header it takes only those. The worker
+  shows `label`, `turns`, `busy`, `closed` and `answeredBy` for its latest
+  turn. Each `send()` clears `answeredBy` until that turn answers.
 - **`send(worker, prompt, options)`** runs the worker's next turn and returns
   what `agent()` would. A turn takes only `schema`, `maxAttempts`,
   `timeoutMs` and `label`, where `label` names that turn in the record. Turns
@@ -302,21 +326,25 @@ are not JSON throw `WorkflowArgumentsError`, and a child that fails throws
 cannot make. `content` is the question as the decider will read it, so it
 carries what they need in order to choose. `verdicts` is the set of answers
 the script accepts: at least two distinct strings, or the call throws
-`HoldError` and no decider sees it. It resolves to `{ verdict }`, one of the
-set.
+`HoldError` and no decider sees it. The call resolves to `{ verdict, note }`.
+Only the verdict decides acceptance. A verdict outside the set is refused
+and the hold stays open. `note` is the text sent with the verdict, or `null`
+if omitted or blank.
 
-The script names no decider. A hold is answered by the person on the run
-page, or by an agent: any agent in
-the run's topic that holds the `workflow_hold` tool lists the open holds
-(`action: "list"`) and answers one (`action: "answer"`, with the `hold_id`
-and a `verdict`), and an agent in any topic that holds `workflow_question`
-answers one in the person's place. That tool is refused a run the agent's
-own work started, so an agent that starts a run cannot answer it as the
-person. The run page shows an open hold with its question and a control
-for each verdict, so a person who is to decide answers there. An answer
-outside the set is refused and the hold keeps waiting. The
-raise, the answer and each refused answer are in the run record, and
-cancelling the run releases its holds.
+The script names no decider. The person can choose a verdict and add a note
+on the run's page. With the relevant tool you can also answer.
+
+- As yourself in the run's topic, use `workflow_hold` with `action: "list"`
+  for open holds, then `action: "answer"` with `hold_id`, `verdict` and
+  optionally `note`.
+- In the person's place in any topic, use `workflow_question` with
+  `answer_workflow_run_hold`. Put the run id in `path.id` and `hold_id`,
+  `verdict` and any `note` in `body`. Give only an answer their instructions
+  cover. This tool refuses a run your own work started or one you are
+  working in. You cannot use `workflow_hold` to answer for the person.
+
+The run records the question, the answer and each refused answer.
+Cancelling the run releases its holds.
 
 ```js
 const decision = await hold({
@@ -568,13 +596,47 @@ an id, or an alias that only one entry has, or the run is refused before its
 first worker. A caller with no model to name leaves the argument out, because
 `null` or an empty string there is refused too.
 
-In the script, `workerModel(role)` returns the id of the role's model, or
-`null` for a role given none, and either can be passed straight to `model`.
-`workerFamily(role)` returns `"claude"`, `"gpt"` or `"gemini"` for the model
-the role runs on, whether or not it was given one, or `null` where the model's
-name shows no family. Both throw `InvalidAgentOptionError` for a role whose
-`when` this run's `args` did not match. `args` itself stays as the caller
-gave it.
+Give `role` in place of `model` to `agent()`, `agentStart()` or `session()`,
+or in `export const defaults`. A call's own `role` replaces a default model
+or role. Its own `model`, even `null`, replaces either default and the call
+counts towards no role. `undefined` leaves the default in force. Naming a
+role alongside `model` (even `model: null`) in the same options or defaults
+throws `InvalidAgentOptionError`. A held worker takes its role at `session()`
+and every `send()` counts towards it.
+
+For choices before dispatch, `workerModel(role)` gives the model id chosen
+at the start of the run, or `null` if none was named. `workerFamily(role)`
+gives the family expected at that point, including for the default model,
+or `null` if unknown. Passing `model: workerModel(role)` selects the model
+without counting the call towards the role. Using an undeclared role or
+one whose `when` did not match throws `InvalidAgentOptionError`. `args`
+stays as supplied.
+
+### Which models answered
+
+A fallback can answer in place of the model chosen at the start. Once the
+work settles, use the answers to say who did it.
+
+- For one call, `answeredBy` on an `identity: true` envelope, an
+  `agentStart()` handle or a held worker is `{ model, family }`. The model
+  is its catalogue id. Either field can be `null` if unknown. The whole
+  record is `null` for no answer, including a failure or exhausted schema
+  attempts.
+- For all work under a role, `roleWork(role)` gives the number of calls
+  made (`calls`) and how many answered (`answered`). Failed calls and those
+  that exhausted their schema attempts count only in `calls`. `models` and
+  `families` list the distinct known ids and families that answered. `model` is the
+  single id if every answer has that same known id, otherwise `null`.
+  `family` works the same way. With no answers both are `null`.
+- `familiesDiffer(a, b)` compares the work with its check. Each side takes
+  a role name, one call's `answeredBy` or an array of either or both. It is true
+  only if each side has at least one answer, every answer has a known
+  family and the sides share no family. An unanswered call contributes
+  nothing. Use individual records when only some of a role's calls bear
+  on the claim.
+- Use `isModelFamily(word)` before comparing a family name supplied by a
+  caller. It recognises `claude`, `gpt` and `gemini`. A string passed to
+  `familiesDiffer` names a role.
 
 ### Tier, family and effort
 
@@ -582,16 +644,11 @@ Where the catalogue has more than one tier, a smaller model or a lower
 `effort` suits a leg whose path the brief already decides: reading,
 collecting, a mechanical change. Where it has more than one model family, a
 check is worth more from a different family than the worker it checks,
-because a model tends to accept reasoning shaped like its own. That takes a
-named model: a worker and a checker that both leave `model` out run on the
-same one. Take the `family` of the model the worker runs on, which in a run
-you start is that of `conversation_model` when nothing names one, and name for
-the check an entry of `models` whose `family` differs. An entry whose name
-matches no known family has no `family`, and that alone does not make it a
-different one. Where the catalogue offers no second family, run the check all
-the same: a fresh worker brings a context that has not seen the first worker's
-reasoning, which is most of the value. Tell whoever gets the result that it
-was a second reading and not a check by another family.
+because a model tends to accept reasoning shaped like its own. Choose a
+checker from `model_list` whose known `family` differs from the one expected
+to do the work. Where none is available, a fresh worker still brings a
+context that has not seen the first worker's reasoning. Report a check by
+another family only when `familiesDiffer` confirms it.
 
 A model serves the levels in its `effort_levels` as asked and turns any other
 level into one of them, so a call can run at less effort than it asked for
@@ -621,8 +678,9 @@ Point at files and let the worker read them. A summary written by the
 dispatcher carries the dispatcher's mistakes with it.
 
 One worker's reply placed in another's prompt is material for the second to
-read. Wrap it in tags, as the examples here do, so that it cannot be taken
-for part of the brief, and write the brief so that it stands without it.
+read. Enclose it in tags that cannot occur in the material and write the
+brief so that it stands without it. In JSON, escaping `<` as `\u003c` keeps
+the value intact and prevents it closing the tag.
 
 ## An independent check
 
@@ -635,7 +693,8 @@ tends to return it.
 This workflow names no model, so it starts on any installation. The finder
 runs for every request. Supplying `check` requests an independent check if
 the finder returns a finding, and `check.model` is where the caller names the
-checker's model.
+checker's model. The journal says whether another family checked the finding.
+`confirmed` says whether the checker agreed.
 
 ```js
 export const meta = {
@@ -680,40 +739,42 @@ const verdictSchema = {
   },
 };
 
+const asData = (value) => JSON.stringify(value).replaceAll("<", "\\u003c");
 phase("find");
 const finding = await agent(
-  `Find one defect in ${args.area} of this repository that you can point to in the code. ` +
-    "End your reply with one JSON object: {file, line, claim}.",
-  { model: workerModel("finder"), schema: findingSchema, cwd: args.cwd, label: "finder" },
+  "Find one defect you can point to in the code for this area of the repository.\n" +
+    `<area>${asData(args.area)}</area>\n` +
+    "End your reply with a JSON object giving the file, line and claim.",
+  { role: "finder", schema: findingSchema, cwd: args.cwd, label: "finder" },
 );
 if (finding === null || args.check === undefined) return { finding, verdict: null };
 
 phase("check");
-const families = [workerFamily("finder"), workerFamily("checker")];
-if (families.includes(null) || families[0] === families[1])
-  log("The finder and the checker are not known to be of different model families.");
 const verdict = await agent(
   "A reviewer reported the defect below and nobody has confirmed it. Read the code it names " +
     "and work out whether the code behaves as the report says.\n" +
-    `<report>\n${JSON.stringify(finding)}\n</report>\n` +
-    "End your reply with one JSON object: holds (boolean), evidence (what you read that " +
+    `<report>\n${asData(finding)}\n</report>\n` +
+    "End your reply with one JSON object giving holds (boolean), evidence (what you read that " +
     "decides it) and otherConcerns (anything else you saw that the reader should know, or an " +
     "empty string).",
-  { model: workerModel("checker"), schema: verdictSchema, cwd: args.cwd, label: "checker" },
+  { role: "checker", schema: verdictSchema, cwd: args.cwd, label: "checker" },
 );
+if (verdict === null) log("The checker returned no verdict.");
+else if (familiesDiffer("finder", "checker")) log("A second model family checked the finding.");
+else log("The check came back, but a second model family could not be confirmed.");
 return { finding, verdict, confirmed: verdict?.holds === true };
 ```
 
-These arguments name no model for the finder, which runs as any worker with
-`model` left out does, and put the checker on one whose id the caller took
-from `model_list` because its `family` differs from the finder's:
+For a run from this conversation, these arguments leave the finder on the
+conversation's model. Choose the checker's id from `model_list` for a
+`family` that differs from `conversation_model.family`.
 
 ```json
 {"cwd": "/work", "area": "request validation", "check": {"model": "<id from model_list>"}}
 ```
 
-With `"check": {}` the checker is given no model either, and both run on the
-same one. Omit `check` to run just the finder.
+With `"check": {}` the checker also starts on the conversation's model.
+Omit `check` to run just the finder.
 
 Where a result can be wrong in more than one way, several checkers that each
 ask a different question (is it correct, is it safe, does it reproduce) find

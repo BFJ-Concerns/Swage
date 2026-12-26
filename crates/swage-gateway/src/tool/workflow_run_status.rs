@@ -181,25 +181,33 @@ impl Tool for WorkflowRunStatusTool {
     }
 
     fn description(&self) -> &str {
-        "Read the state of the workflow runs in this session's topic. Without a `run_id` \
-         it lists every run that has not ended, whether running, parked or interrupted, \
-         with its undelivered events: a pipeline holding for a decision shows \
-         the hold's content and the verdicts it accepts, and you answer it with \
-         run_event_post. With a `run_id` it reads that one run, whatever its state. Either \
-         way the result also names, in `ended_runs`, the runs that have ended and not yet \
-         been acknowledged; `acknowledge_run_ids` takes the ones that have been dealt with \
-         off that list. Use this at the \
-         start of a wake to find the decisions waiting for you, and after acting to confirm \
-         a run moved on."
+        "Check workflow runs in this session's topic for progress and decisions waiting \
+         for you. Each run shows its state, `pending_events` and open holds. To answer a \
+         hold as yourself, use `workflow_hold`. Use `run_event_post` when the script asks \
+         for an event. \
+         With or without `run_id`, `runs[].workers` shows activity only (`id`, `seq`, \
+         `label`, `status`, `agent_definition_id` and `liveness`), without instructions or \
+         output. Give both `run_id` and `worker_id` to inspect one worker. Every response \
+         includes `ended_runs`, up to 100 endings this session has yet to acknowledge. \
+         Reading leaves them there. `more_ended_runs` says whether more remain beyond \
+         this batch.\n\n\
+         To wait when starting a run, use `workflow_run` with `wait: true`. It returns \
+         when the run first leaves `running` or after ten minutes, whichever comes first. \
+         Stopping the reply leaves the run going. Its later ending reaches the starting \
+         conversation like a delegated result, without a new user message or an automatic \
+         turn. No need to poll for an ending. An open decision still needs an answer."
     }
 
     fn parameters(&self) -> Value {
         let mut schema = swage_protocol::client::workflow::WorkflowRunStatusRequest::json_schema();
         schema["properties"]["run_id"]["description"] = json!(
-            "The id of one run to read, whatever its state, as `workflow_run` or an earlier listing gave it. Omitted or empty, every run that has not ended is listed."
+            "One run in any state, by UUID (the id from workflow_run or run_id from a listing). Omit or leave blank for all running, parked and interrupted runs. A run outside this topic reads as missing."
+        );
+        schema["properties"]["worker_id"]["description"] = json!(
+            "Requires run_id. Give the UUID from that run's workers[].id to return only this worker's full journal entry in its workers array, including the request and any result."
         );
         schema["properties"]["acknowledge_run_ids"]["description"] = json!(
-            "The ids of ended runs that have been dealt with, at most 100 in a call. An acknowledged run is not named in `ended_runs` again."
+            "Up to 100 run_id values from ended_runs that you have dealt with. Removes those notices from this session's list, including in this response. The runs remain readable by run_id."
         );
         schema
     }
