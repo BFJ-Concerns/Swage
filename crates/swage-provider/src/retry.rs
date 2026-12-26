@@ -1,8 +1,8 @@
 //! Retry decorator for LLM providers.
 //!
 //! Wraps any `LlmProvider` with automatic retry using exponential backoff
-//! and jitter. Only transient errors trigger retries — permanent errors pass
-//! through immediately.
+//! and jitter. A rejected request can be corrected once when the provider
+//! states a restriction. Only transient failures retry the same request.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -26,6 +26,43 @@ use crate::provider::{
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
+
+tokio::task_local! {
+    // An adapter that learnt a restriction from a rejected request lets
+    // the retry layer open a fresh attempt for the corrected request.
+    static CORRECTED: Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// Captured when opening the stream, before the adapter spawns its sender.
+/// Without a retry layer the adapter makes the corrected request itself.
+pub(crate) fn correction_reporter() -> Option<impl FnOnce()> {
+    let corrected = CORRECTED.try_with(Arc::clone).ok()?;
+    Some(move || corrected.store(true, std::sync::atomic::Ordering::Release))
+}
+
+/// A bare adapter has no attempt recorder to resend a corrected request.
+/// Tell its reader the new request before forwarding the second stream.
+pub(crate) async fn resend_stream(
+    provider: &dyn LlmProvider,
+    request: CompletionRequest,
+    tx: tokio::sync::mpsc::UnboundedSender<StreamChunk>,
+) {
+    if tx
+        .send(StreamChunk::ProviderRequestSent {
+            request: provider.provider_request_snapshot(&request, true),
+            destination: provider.provider_request_destination(&request, true),
+        })
+        .is_err()
+    {
+        return;
+    }
+    let mut stream = provider.stream(request);
+    while let Some(chunk) = stream.next().await {
+        if tx.send(chunk).is_err() {
+            return;
+        }
+    }
+}
 
 /// Retry configuration for `RetryProvider`.
 #[derive(Debug, Clone)]
@@ -333,7 +370,7 @@ impl LlmProvider for RetryProvider {
             let sends = inner.sends_requests(&request);
             let mut attempt = 0u32;
             let mut active_retry: Option<u32> = None;
-            let mut resent_at_learned_limit = false;
+            let mut resent_after_refusal = false;
 
             loop {
                 if tx.is_closed() {
@@ -358,7 +395,7 @@ impl LlmProvider for RetryProvider {
                     request: Some(snapshot),
                     id: format!("{:032x}", rand::random::<u128>()),
                     round: 0,
-                    attempt: attempt + u32::from(resent_at_learned_limit) + 1,
+                    attempt: attempt + u32::from(resent_after_refusal) + 1,
                     started_at_ms: now_ms(),
                     ended_at_ms: None,
                     outcome: ProviderAttemptOutcome::Outstanding,
@@ -376,8 +413,9 @@ impl LlmProvider for RetryProvider {
                 }
                 // Everything beneath, down to what stands around the
                 // request, reads this attempt's name as its record has it.
+                let corrected = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let mut stream = opening_attempt(AttemptId(attempt_record.id.clone()), || {
-                    inner.stream(request.clone())
+                    CORRECTED.sync_scope(corrected.clone(), || inner.stream(request.clone()))
                 });
                 let mut output_started = false;
                 let mut pending_chunks = Vec::new();
@@ -568,12 +606,13 @@ impl LlmProvider for RetryProvider {
                 }
 
                 if matches!(terminal, StreamChunk::Error { .. })
-                    && !resent_at_learned_limit
-                    && request.max_tokens.is_none()
-                    && provider_output_limit(inner.as_ref(), request.model.as_deref())
-                        != limit_before
+                    && !resent_after_refusal
+                    && (corrected.load(std::sync::atomic::Ordering::Acquire)
+                        || (request.max_tokens.is_none()
+                            && provider_output_limit(inner.as_ref(), request.model.as_deref())
+                                != limit_before))
                 {
-                    resent_at_learned_limit = true;
+                    resent_after_refusal = true;
                     continue;
                 }
 
