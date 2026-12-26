@@ -152,62 +152,153 @@ fn setup_in(settings: &Value) -> Value {
     setup
 }
 
-/// What of a variable the person's settings give the program could sign
-/// somebody in: all of it where its name says so, and of an address or a list
-/// of headers the part that does.
-fn secrets_in(variable: &str, value: &str) -> Vec<String> {
+/// The settings that each name a command, which signs the program in.
+const SIGN_IN_COMMANDS: &[&str] = &[
+    "apiKeyHelper",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "gcpAuthRefresh",
+];
+
+/// What of the `setup` handed on could sign somebody in, as far as can be
+/// told from it: by the name something has, or by its look. A key that a
+/// command prints, or that is set in a script the program is started by, is
+/// in no setting and cannot be known here.
+fn secrets_in(setup: &Value) -> Vec<String> {
     let mut secrets = Vec::new();
-    if variable == "ANTHROPIC_CUSTOM_HEADERS" {
-        for (name, value) in value.lines().filter_map(|line| line.split_once(':')) {
-            if names_a_secret(name) {
-                let value = value.trim();
-                // An `Authorization` names its scheme first.
-                let value = value.split_once(' ').map_or(value, |(_, value)| value);
-                secrets.push(value.to_owned());
+    for (name, value) in setup["env"].as_object().into_iter().flatten() {
+        let value = text_of(value);
+        if name == "ANTHROPIC_CUSTOM_HEADERS" {
+            for (name, value) in value.lines().filter_map(|line| line.split_once(':')) {
+                find_secrets(name, value, &mut secrets);
             }
+        } else {
+            find_secrets(name, &value, &mut secrets);
+        }
+    }
+    for name in SIGN_IN_COMMANDS {
+        secrets.extend(keys_among(&text_of(&setup[*name])));
+    }
+    secrets.retain(|secret| is_told_from_words(secret));
+    secrets
+}
+
+fn text_of(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned)
+}
+
+/// Add to `secrets` what of `value`, which goes by `name`, could sign
+/// somebody in: all of it where the name says so, and otherwise the parts
+/// that are named or look like a key.
+fn find_secrets(name: &str, value: &str, secrets: &mut Vec<String>) {
+    let value = value.trim();
+    if let Ok(Value::Object(parts)) = serde_json::from_str(value) {
+        for (name, value) in &parts {
+            find_secrets(name, &text_of(value), secrets);
         }
     } else if let Ok(address) = url::Url::parse(value)
         && address.has_host()
     {
-        secrets.extend(address.password().map(str::to_owned));
-        let parameters = address.query_pairs();
-        secrets.extend(
-            parameters
-                .filter(|(name, _)| names_a_secret(name))
-                .map(|(_, value)| value.into_owned()),
+        // A key is given as the name alone where there is no password.
+        let signed_in_as = address.password().unwrap_or(address.username());
+        secrets.push(signed_in_as.to_owned());
+        secrets.push(
+            percent_encoding::percent_decode_str(signed_in_as)
+                .decode_utf8_lossy()
+                .into_owned(),
         );
-    } else if names_a_secret(variable) {
+        for (name, value) in address.query_pairs() {
+            find_secrets(&name, &value, secrets);
+        }
+        for part in address.path_segments().into_iter().flatten() {
+            secrets.extend(keys_among(part));
+        }
+    } else if names_a_secret(name) {
         secrets.push(value.to_owned());
+        if name.to_ascii_uppercase().ends_with("COOKIE") {
+            let cookies = value.split(';').filter_map(|cookie| cookie.split_once('='));
+            // Any of them may be the one that signs in, and a short one that
+            // does not say so is as likely a preference.
+            secrets.extend(
+                cookies
+                    .map(|(name, value)| (name, value.trim()))
+                    .filter(|(name, value)| names_a_secret(name) || value.len() >= SHORTEST_KEY)
+                    .map(|(_, value)| value.to_owned()),
+            );
+        } else if let Some((_, value)) = value.split_once(' ') {
+            // An `Authorization` names its scheme first.
+            secrets.push(value.trim().to_owned());
+        }
+    } else if !name.to_ascii_uppercase().contains("MODEL") {
+        let named = value
+            .split([',', '\n'])
+            .filter_map(|part| part.split_once('='))
+            .filter(|(name, _)| names_a_secret(name));
+        for (name, value) in named {
+            find_secrets(name, value, secrets);
+        }
+        secrets.extend(keys_among(value));
     }
-    // A stand-in such as `none`, and a switch, are words that turn up in any
-    // text.
-    secrets.retain(|secret| secret.trim().len() >= SHORTEST_KEY);
-    secrets
 }
 
-/// The fewest characters of what is taken for a key.
+/// The parts of `text` that look like a key, whatever they are called.
+fn keys_among(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || "-_.+/~".contains(c)))
+        // A path is no key, and an error that names one is of use.
+        .filter(|word| !word.starts_with(['/', '.', '~']) && looks_like_a_key(word))
+        .map(str::to_owned)
+}
+
+/// Whether `word` holds a long run of letters and digits together, as keys do
+/// and the names of models, regions and hosts do not.
+fn looks_like_a_key(word: &str) -> bool {
+    word.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
+        run.len() >= LONG_RUN
+            && run.contains(|c: char| c.is_ascii_digit())
+            && run.contains(|c: char| c.is_ascii_alphabetic())
+    })
+}
+
+/// The fewest characters of a run that no ordinary word or name has.
+const LONG_RUN: usize = 16;
+
+/// The fewest characters of what is taken for a key by its length alone.
 const SHORTEST_KEY: usize = 8;
 
+/// The fewest of one that has more than letters in it.
+const SHORTEST_MIXED_KEY: usize = 4;
+
+/// Whether what could be a key can be hidden and leave other text readable:
+/// a short stand-in such as `none`, a switch and a count turn up in any text.
+fn is_told_from_words(secret: &str) -> bool {
+    let mixed =
+        secret.contains(char::is_alphabetic) && secret.contains(|c: char| !c.is_alphabetic());
+    let length = secret.chars().count();
+    length >= SHORTEST_KEY || (mixed && length >= SHORTEST_MIXED_KEY)
+}
+
+/// Whether what goes by `name` is a secret, by the words of the name.
 fn names_a_secret(name: &str) -> bool {
-    let parts = name.trim().split(['_', '-']);
+    let name = name.trim().to_ascii_uppercase();
     !name.ends_with("_MS")
-        && parts.map(str::to_ascii_uppercase).any(|part| {
-            matches!(
-                part.as_str(),
-                "KEY"
-                    | "APIKEY"
-                    | "TOKEN"
-                    | "SECRET"
-                    | "PASSWORD"
-                    | "PASSWD"
-                    | "PASS"
-                    | "PASSPHRASE"
-                    | "AUTH"
-                    | "AUTHORIZATION"
-                    | "COOKIE"
-            )
+        && name.split(['_', '-']).any(|part| {
+            matches!(part, "PASS" | "AUTH" | "AUTHORIZATION")
+                || SECRET_ENDINGS.iter().any(|ending| part.ends_with(ending))
         })
 }
+
+/// How a word that names a secret ends, `apiKey` and `authtoken` included.
+const SECRET_ENDINGS: &[&str] = &[
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "PASSPHRASE",
+    "COOKIE",
+];
 
 impl OwnSetup {
     /// What the program that `launcher` starts is set up to work on. The
@@ -239,11 +330,8 @@ impl OwnSetup {
             None => Value::Null,
         };
         let setup = setup_in(&settings);
-        for (name, value) in setup["env"].as_object().into_iter().flatten() {
-            let value = value.as_str().unwrap_or_default();
-            for secret in secrets_in(name, value) {
-                launcher.conceal(&secret);
-            }
+        for secret in secrets_in(&setup) {
+            launcher.conceal(&secret);
         }
         let folder = launcher.folder().map_err(|error| unwritten(&error))?;
         let file = private_file(folder.path(), "setup.json", &setup.to_string())
@@ -619,6 +707,99 @@ fn listed_model(model: &Value) -> Option<DiscoveredModel> {
 mod tests {
     use super::*;
     use swage_core::Effort;
+
+    #[test]
+    fn what_could_sign_somebody_in_is_found_and_what_could_not_is_left() {
+        let found = |setup: Value| secrets_in(&setup);
+        let in_variable = |name: &str, value: &str| found(json!({ "env": { name: value } }));
+        for (name, value, secret) in [
+            ("ANTHROPIC_AUTH_TOKEN", "k3y!", "k3y!"),
+            ("ANTHROPIC_AUTH_TOKEN", "lettersonly", "lettersonly"),
+            // No part of the name says what these are.
+            (
+                "GATEWAY_LOGIN",
+                "sk-live-9f8Kq27XwZ41mN0pLr",
+                "sk-live-9f8Kq27XwZ41mN0pLr",
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_HEADERS",
+                "team=builders,api-key=short7",
+                "short7",
+            ),
+            (
+                "CLAUDE_CODE_EXTRA_BODY",
+                r#"{"metadata":{"apiKey":"short8"}}"#,
+                "short8",
+            ),
+            ("HTTPS_PROXY", "http://me:p%40ss7@proxy.example", "p@ss7"),
+            ("HTTPS_PROXY", "http://me:p%40ss7@proxy.example", "p%40ss7"),
+            (
+                "ANTHROPIC_BASE_URL",
+                "https://0123abcd4567@gateway.example",
+                "0123abcd4567",
+            ),
+            (
+                "ANTHROPIC_BASE_URL",
+                "https://gateway.example/9f8Kq27XwZ41mN0pLr/v1",
+                "9f8Kq27XwZ41mN0pLr",
+            ),
+            (
+                "ANTHROPIC_BASE_URL",
+                "https://gateway.example/v1?key=short9",
+                "short9",
+            ),
+            (
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "X-Team: builders\nAuthorization: Basic dXM6cHc=",
+                "dXM6cHc=",
+            ),
+            (
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "Cookie: first=1f2e3d4c5b; second=6a7b8c9d0e",
+                "1f2e3d4c5b",
+            ),
+            (
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "X-Caller: 9f8Kq27XwZ41mN0pLr",
+                "9f8Kq27XwZ41mN0pLr",
+            ),
+        ] {
+            let found = in_variable(name, value);
+            assert!(
+                found.iter().any(|found| found == secret),
+                "{secret} in {found:?}"
+            );
+        }
+        assert_eq!(
+            found(json!({ "apiKeyHelper": "print-key --with 9f8Kq27XwZ41mN0pLr" })),
+            ["9f8Kq27XwZ41mN0pLr"]
+        );
+        assert_eq!(
+            found(json!({ "env": { "GATEWAY_KEY": 12345678 } })),
+            ["12345678"]
+        );
+        for (name, value) in [
+            ("ANTHROPIC_AUTH_TOKEN", "none"),
+            ("CLAUDE_CODE_SKIP_BEDROCK_AUTH", "1"),
+            ("CLAUDE_CODE_API_KEY_HELPER_TTL_MS", "3600000000"),
+            ("ANTHROPIC_BASE_URL", "https://gateway.example/v1"),
+            ("ANTHROPIC_MODEL", "claude3sonnet20240229v1"),
+            ("SONNET", "us.anthropic.claude-sonnet-4-5-20250929-v1:0"),
+            ("AWS_REGION", "ap-southeast-2"),
+            ("NODE_EXTRA_CA_CERTS", "/etc/ssl/0123456789abcdef0123.pem"),
+            (
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "X-Team: builders\nCookie: theme=dark",
+            ),
+        ] {
+            let found = in_variable(name, value);
+            // A whole `Cookie` header is one that signs in.
+            assert!(
+                found.iter().all(|found| found == "theme=dark"),
+                "{value}: {found:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_listed_model_gives_the_levels_the_program_names_for_it() {

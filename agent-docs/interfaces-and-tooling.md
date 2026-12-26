@@ -1509,8 +1509,12 @@ Antigravity and Claude Code are started once for each prompt:
   for the turn, `auth status` and the list of models alike. That part, the
   instructions and the MCP configuration are passed in files of mode 0600 under
   `program-runs/` in the data root, removed after the run, or as the gateway
-  starts where it was cut off in one. A key among the variables handed on is
-  masked like a stored secret (`Launcher::conceal`).
+  starts where it was cut off in one. A key in that part is masked like a stored
+  secret (`Launcher::conceal`), in what a sign-in check or a model listing
+  answers too: `claude::secrets_in` knows one by its name (variables, headers,
+  each cookie, query values, JSON members), by its place in an address, or by a
+  run of 16 or more letters and digits. A key that a helper command prints or a
+  wrapper script sets is not known.
 - `antigravity.rs` speaks the Agent Client Protocol to `agy acp --sandbox`
   under `--cli_dir_name swage`, whose settings
   (`~/.gemini/antigravity-cli/swage/settings.json`) have it ask leave for every

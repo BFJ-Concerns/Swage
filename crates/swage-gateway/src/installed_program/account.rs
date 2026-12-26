@@ -67,6 +67,14 @@ pub(crate) async fn sign_in_state(
         on_own_setup(program, provider),
     )
     .await
+    .map_err(|why| without_keys(state, why))
+}
+
+/// `why` with no key in it: whoever the program calls can repeat one it was
+/// handed.
+fn without_keys(state: &AppState, mut why: String) -> String {
+    state.storage.registered_secret_values().mask(&mut why);
+    why
 }
 
 async fn state_from(
@@ -281,14 +289,15 @@ pub(crate) async fn models(
 ) -> Result<Vec<DiscoveredModel>, String> {
     let command = command(program, provider);
     let launcher = state.installed_programs.as_ref();
-    match program {
+    let listed = match program {
         Program::Antigravity => answered(program, antigravity::models(launcher, &command)).await,
         Program::ClaudeCode => {
             let on_own_setup = on_own_setup(program, provider);
             answered(program, claude::models(launcher, &command, on_own_setup)).await
         }
         Program::Codex => codex::models(state).await,
-    }
+    };
+    listed.map_err(|why| without_keys(state, why))
 }
 
 async fn answered<T>(

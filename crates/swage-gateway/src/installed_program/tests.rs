@@ -1157,8 +1157,8 @@ async fn a_program_that_would_bill_another_way_is_not_given_the_turn() {
 }
 
 /// A program whose person lets it work on a gateway or a key it is set up with
-/// does so, given what their settings say of that and nothing else they hold,
-/// and the turn's record says what it worked on.
+/// does so, given what their settings say of that and none of what would change
+/// how it works, and the turn's record says what it worked on.
 #[tokio::test]
 async fn a_program_let_work_on_its_own_setup_runs_the_turn_and_the_record_names_it() {
     let mut session = Session::new(Program::ClaudeCode).await;
@@ -1281,7 +1281,10 @@ async fn a_key_the_person_s_gateway_repeats_is_not_shown() {
     let held = json!({ "env": {
         "ANTHROPIC_BASE_URL": "https://me:addressed-7Kq2@gateway.example",
         "ANTHROPIC_AUTH_TOKEN": "handed-over-9Xw4",
-        "ANTHROPIC_CUSTOM_HEADERS": "X-Team: builders\nX-Api-Key: in-a-header-3Vb8",
+        "ANTHROPIC_CUSTOM_HEADERS": "X-Team: builders\nX-Api-Key: in-a-header-3Vb8\n\
+                                     Cookie: first=in-a-cookie-5Tn1; second=its-second-2Hd6",
+        "GATEWAY_LOGIN": "oddly-named-9f8Kq27XwZ41mN0pLr",
+        "GATEWAY_PASS": "sh0rt",
     }});
     std::fs::write(&settings, held.to_string()).unwrap();
     let ran = session
@@ -1295,7 +1298,8 @@ async fn a_key_the_person_s_gateway_repeats_is_not_shown() {
                     .say(json!({
                         "type": "result", "subtype": "success", "is_error": true,
                         "result": "401 for builders: no such key as handed-over-9Xw4, \
-                                   in-a-header-3Vb8 or addressed-7Kq2",
+                                   in-a-header-3Vb8, addressed-7Kq2, in-a-cookie-5Tn1, \
+                                   its-second-2Hd6, oddly-named-9f8Kq27XwZ41mN0pLr or sh0rt",
                     }))
                     .await;
             })],
@@ -1308,7 +1312,15 @@ async fn a_key_the_person_s_gateway_repeats_is_not_shown() {
         ran.events,
         session.turn(ran.turn_id).await
     );
-    for key in ["handed-over-9Xw4", "in-a-header-3Vb8", "addressed-7Kq2"] {
+    for key in [
+        "handed-over-9Xw4",
+        "in-a-header-3Vb8",
+        "addressed-7Kq2",
+        "in-a-cookie-5Tn1",
+        "its-second-2Hd6",
+        "oddly-named-9f8Kq27XwZ41mN0pLr",
+        "sh0rt",
+    ] {
         assert!(!told.contains(key), "{key} in {told}");
     }
 }

@@ -243,6 +243,28 @@ esac
         );
     }
 
+    /// Whoever a program calls can repeat the key it was handed, which the
+    /// Providers page then shows no more than a turn does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_a_program_repeats_is_not_shown_where_it_gives_no_models() {
+        use crate::installed_program::process::Launcher;
+
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("program");
+        swage_sandbox::fixtures::write_executable(
+            &program,
+            "#!/bin/sh\nread -r asked\necho 'no such key as handed-over-9Xw4' >&2\nsleep 0.5\n",
+        );
+        let state = state_with(&program);
+        state.installed_programs.conceal("handed-over-9Xw4");
+        let refused = crate::settings::discover_models(&state, "subscription".into(), None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("no such key as"), "{refused}");
+        assert!(!refused.contains("handed-over-9Xw4"), "{refused}");
+    }
+
     /// Listing a program's models runs it, so a program a request names and
     /// no saved provider does is not run.
     #[tokio::test]

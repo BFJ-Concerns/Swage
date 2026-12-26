@@ -178,8 +178,13 @@ impl Running {
                 let mut kept = kept.lock().unwrap_or_else(|error| error.into_inner());
                 kept.push_str(&String::from_utf8_lossy(&piece[..read]));
                 let excess = kept.len().saturating_sub(ERROR_OUTPUT_KEPT);
-                let excess = kept.ceil_char_boundary(excess);
-                kept.drain(..excess);
+                if excess > 0 {
+                    let excess = kept.ceil_char_boundary(excess);
+                    // From the start of a word: the end of a key would not be
+                    // known for one.
+                    let word = kept[excess..].find(char::is_whitespace);
+                    kept.drain(..word.map_or(excess, |word| excess + word));
+                }
             }
         }));
     }
@@ -218,7 +223,11 @@ impl Running {
             match serde_json::from_str(&line) {
                 Ok(message) => return Ok(Some(message)),
                 Err(_) if line.trim().is_empty() => {}
-                Err(_) => tracing::debug!(%line, "a program wrote a line that is no message"),
+                // It may hold a key: nothing says what the program printed.
+                Err(_) => tracing::debug!(
+                    length = line.len(),
+                    "a program wrote a line that is no message"
+                ),
             }
         }
         Ok(None)
