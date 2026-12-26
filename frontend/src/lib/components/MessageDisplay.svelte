@@ -476,7 +476,15 @@
   };
 
   function turnEnding(message: (typeof messages)[number]): string | undefined {
-    return message.role === "assistant" ? TURN_ENDINGS[message.turn_state ?? ""] : undefined;
+    if (message.role !== "assistant") return undefined;
+    return stopAccount(message) ?? TURN_ENDINGS[message.turn_state ?? ""];
+  }
+
+  // What stopped a turn, where its record says, such as a change to the
+  // conversation's permissions. It is said where the stop is said, in place
+  // of the bare account, and never as a failure: the turn did as it was told.
+  function stopAccount(message: (typeof messages)[number]): string | undefined {
+    return message.turn_state === "cancelled" ? message.failure_message ?? undefined : undefined;
   }
 
   // A recorded message as it is drawn: its passages and calls in the order
@@ -870,7 +878,7 @@
           {/if}
           {#if message.turn_state !== "failed" || !message.failure_message}
             <p class="turn-note" class:stopped={message.turn_state === "cancelled"}>
-              {message.turn_state === "cancelled" ? "Stopped before a reply." : message.turn_state === "interrupted" ? "Interrupted before a reply." : "The turn failed before a reply."}
+              {message.turn_state === "cancelled" ? stopAccount(message) ?? "Stopped before a reply." : message.turn_state === "interrupted" ? "Interrupted before a reply." : "The turn failed before a reply."}
             </p>
           {/if}
         {/if}
@@ -879,7 +887,7 @@
             <p class="turn-note">{notice}</p>
           {/if}
         {/each}
-        {#if message.failure_message && isLastTurnMessage(message)}
+        {#if message.failure_message && message.turn_state !== "cancelled" && isLastTurnMessage(message)}
           {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted")}
         {/if}
         {#if !message.failure_message && retryRequest(message) !== null && !isStreaming}

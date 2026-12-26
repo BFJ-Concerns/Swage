@@ -66,6 +66,7 @@ impl SessionAuthority {
     pub(crate) async fn transition(&self, session: Uuid) -> SessionTransition {
         SessionTransition {
             running: self.gate(session).lock_owned().await,
+            stopped: 0,
         }
     }
 }
@@ -90,6 +91,8 @@ impl Admission {
 #[must_use = "hold the transition while reading and changing the session's authority"]
 pub(crate) struct SessionTransition {
     running: OwnedMutexGuard<Vec<RunningWork>>,
+    /// How many executions this transition has stopped.
+    stopped: usize,
 }
 
 impl SessionTransition {
@@ -113,7 +116,14 @@ impl SessionTransition {
             work.ended.cancelled().await;
         }
         self.running.clear();
+        self.stopped += stopped;
         stopped
+    }
+
+    /// Whether this transition stopped work that was still running, so that
+    /// whoever made the change can say it was what stopped the work.
+    pub(crate) fn stopped_running_work(&self) -> bool {
+        self.stopped > 0
     }
 }
 
@@ -141,5 +151,28 @@ mod tests {
         authority.transition(session).await.stop_and_drain().await;
 
         assert!(stops.iter().all(CancellationToken::is_cancelled));
+    }
+
+    #[tokio::test]
+    async fn a_transition_says_whether_it_stopped_running_work() {
+        let authority = SessionAuthority::default();
+        let session = Uuid::new_v4();
+
+        // Nothing was running, so nothing was stopped.
+        let mut idle = authority.transition(session).await;
+        assert_eq!(idle.stop_and_drain().await, 0);
+        assert!(!idle.stopped_running_work());
+        drop(idle);
+
+        let stop = CancellationToken::new();
+        let admission = authority.admit(session, stop.clone()).await;
+        tokio::spawn(async move {
+            stop.cancelled().await;
+            drop(admission);
+        });
+        let mut transition = authority.transition(session).await;
+        assert!(!transition.stopped_running_work());
+        assert_eq!(transition.stop_and_drain().await, 1);
+        assert!(transition.stopped_running_work());
     }
 }

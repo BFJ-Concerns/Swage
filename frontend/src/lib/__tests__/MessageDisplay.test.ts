@@ -1099,6 +1099,44 @@ describe("turns that ended without a reply, as loaded", () => {
     expect(note?.classList.contains("stopped")).toBe(turnState === "cancelled");
   });
 
+  it("says what stopped a turn in place of the bare account, and not as a failure", () => {
+    const account = "Stopped because this conversation's permissions were changed.";
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: {
+        store: makeConversationStore([makeRequest({ turn_state: "cancelled", failure_message: account })]),
+        streamingStore: makeStreamingStore(),
+      },
+    });
+
+    const notes = [...document.querySelectorAll("article.message .turn-note")];
+    expect(notes.map((note) => note.textContent?.trim())).toEqual([account]);
+    expect(notes[0].classList.contains("stopped")).toBe(true);
+    expect(document.body.textContent).not.toContain("Stopped before a reply.");
+    // The account is the turn's own, so no failure is drawn and nothing offers to try again.
+    expect(document.querySelector(".turn-error")).toBeNull();
+    expect([...document.querySelectorAll("button")].some((button) => button.textContent?.includes("Try again")))
+      .toBe(false);
+  });
+
+  it("says what stopped a turn after the part of its reply that was written", () => {
+    const account = "Stopped because this conversation's permissions were changed.";
+    const store = makeConversationStore([
+      makeRequest({ content: "Hi", turn_state: "cancelled" }),
+      { ...makeAssistantMessage("Partial", undefined, undefined, "cancelled", "turn-1"), failure_message: account },
+    ]);
+
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore() },
+    });
+
+    const note = document.querySelector("article.message .turn-note.stopped");
+    expect(note?.textContent?.trim()).toBe(account);
+    expect(document.body.textContent).not.toContain("Stopped before the reply was finished.");
+    expect(document.querySelector(".turn-error")).toBeNull();
+  });
+
   it("leaves a request whose turn replied without a failure account", () => {
     const store = makeConversationStore([
       makeRequest({ content: "Hi", turn_state: "failed" }),
