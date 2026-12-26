@@ -934,14 +934,14 @@ async fn deliver_to_target(
         }
         DeliveryTarget::Channel {
             integration: ExternalChannelIntegration::Telegram,
+            account,
             conversation,
-            ..
         } => {
             let telegram = state.telegram.as_ref().ok_or_else(|| {
                 GatewayError::ValidationError("telegram channel is not configured".into())
             })?;
             telegram
-                .send_message(conversation, content)
+                .send_message_for_bot(account, conversation, content)
                 .await
                 .map(|()| DeliveryOutcome::Sent)
         }

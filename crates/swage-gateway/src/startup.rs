@@ -346,7 +346,6 @@ async fn run_admitted(
         provider_call_wrapper,
     )
     .await;
-    let telegram = create_telegram_client(&config, &startup_secret_manager).await;
 
     // Step 6: Build the tool dispatch pipeline from the root selected above.
     let tool_dispatcher = build_tool_dispatcher(
@@ -365,7 +364,7 @@ async fn run_admitted(
         placement_file,
     );
     state.replace_voice_provider(voice_provider);
-    state.telegram = telegram;
+    state.telegram = create_telegram_client(&state);
     state.fresh_start = Some(Arc::new(fresh_start));
     // The wrappers are served from the plugins this state holds, loaded
     // below; a call made before they load is stopped, never sent unwrapped.
@@ -1029,30 +1028,28 @@ pub(crate) async fn read_provider_api_key(
     })
 }
 
-async fn create_telegram_client(
-    config: &swage_config::ResolvedConfig,
-    secret_manager: &crate::secret::SecretManager,
+pub(crate) fn create_telegram_client(
+    state: &crate::state::AppState,
 ) -> Option<Arc<crate::telegram::TelegramClient>> {
-    let telegram = config.channels.telegram.as_ref()?;
+    use crate::telegram::{TelegramClient, TelegramClientConfig};
 
-    let token = match resolve_telegram_token(telegram, secret_manager).await {
-        Ok(token) => token,
-        Err(error) => {
-            tracing::warn!(
-                "Telegram channel credential resolution failed: {error}. \
-                 The server will start, but Telegram polling will stay disabled \
-                 until configuration is fixed."
-            );
-            return None;
-        }
-    };
-
+    let telegram = state.config.channels.telegram.as_ref()?;
     let timeout = std::time::Duration::from_secs(telegram.poll_timeout_secs.saturating_add(10));
-    match crate::telegram::TelegramClient::new(crate::telegram::TelegramClientConfig {
-        base_url: telegram.api_base_url.clone(),
-        token,
-        request_timeout: timeout,
-    }) {
+    let client = if let Some(reference) = &telegram.bot_token_secret_ref {
+        // A revoked token can be restored while the gateway is running.
+        TelegramClient::with_secret(&telegram.api_base_url, timeout, state, reference.clone())
+    } else {
+        resolve_telegram_env_token(telegram)
+            .map_err(swage_core::GatewayError::ValidationError)
+            .and_then(|token| {
+                TelegramClient::new(TelegramClientConfig {
+                    base_url: telegram.api_base_url.clone(),
+                    token,
+                    request_timeout: timeout,
+                })
+            })
+    };
+    match client {
         Ok(client) => Some(Arc::new(client)),
         Err(error) => {
             tracing::warn!(
@@ -1065,23 +1062,9 @@ async fn create_telegram_client(
     }
 }
 
-async fn resolve_telegram_token(
+fn resolve_telegram_env_token(
     telegram: &swage_config::TelegramChannelConfig,
-    secret_manager: &crate::secret::SecretManager,
 ) -> Result<String, String> {
-    if let Some(reference) = telegram.bot_token_secret_ref.as_deref() {
-        let resolved = secret_manager.resolve(reference).await.map_err(|error| {
-            format!("failed to resolve telegram credential {reference}: {error}")
-        })?;
-        if resolved.record.material_kind != "channel_token" {
-            return Err(format!(
-                "telegram credential {reference} has material_kind '{}', expected 'channel_token'",
-                resolved.record.material_kind
-            ));
-        }
-        return Ok(resolved.value);
-    }
-
     if let Some(env_var) = telegram.bot_token_env.as_deref() {
         warn!(
             "Telegram channel is using legacy bot_token_env credential resolution. \
@@ -4059,8 +4042,7 @@ mod tests {
                     None,
                 )
                 .await;
-                resolve_telegram_token(&telegram, &secret_manager)
-                    .await
+                resolve_telegram_env_token(&telegram)
                     .expect("legacy Telegram environment credential should still resolve")
             })
             .await;
