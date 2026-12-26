@@ -419,6 +419,20 @@ describe("the ways out", () => {
     expect(onNavigate).toHaveBeenCalledOnce();
   });
 
+  it("offers no way to take back a page that is being handed back", async () => {
+    await open(showing({}));
+    let answered = () => {};
+    vi.mocked(generated.closeBrowserPage).mockReturnValueOnce(new Promise((_, reject) => { answered = () => reject(new Error("offline")); }));
+    button("Hand it back to the agent").click();
+    await vi.waitFor(() => expect(button("Close without finishing").disabled).toBe(true));
+    button("Close without finishing").click();
+    await settle();
+    expect(vi.mocked(generated.closeBrowserPage).mock.calls).toEqual([["page-1", { finished: true }]]);
+    // It can be closed again where that came to nothing.
+    answered();
+    await vi.waitFor(() => expect(button("Close without finishing").disabled).toBe(false));
+  });
+
   it("does what was done on a page to that page, though another is shown", async () => {
     await open(showing({ parts: [{ kind: "button", reference: "b", text: "Sign in", disabled: false }] }));
     let reached = () => {};

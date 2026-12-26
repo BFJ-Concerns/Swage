@@ -1869,6 +1869,7 @@ The agent gets the page itself, not a window the website has opened over it.
 Finish with such a window or close it, and answer any message the website is
 showing, before you hand the page back; Swage asks you to if you have not. If
 the page has stopped answering, **Close without finishing** always closes it.
+You can't take back a page once Swage has begun to hand it over.
 
 Handing a page back also lets that session's agent open the website it is on
 without asking you, whatever the session's permissions, and no other website.

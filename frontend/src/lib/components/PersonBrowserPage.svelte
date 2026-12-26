@@ -50,6 +50,8 @@
   let asked: string | null = null;
   // How the person is ending their use of the page, if they are.
   let ending = $state<"finish" | "close" | null>(null);
+  // Whether Swage has been told. Nothing takes that back.
+  let told = $state(false);
   // The page's controls, which wait where they are while it shows a message.
   let parts = $state.raw<{ parts: BrowserPagePart[]; missing: boolean } | null>(null);
   const moved = $derived(address !== null && !!view?.address && view.address !== address.from);
@@ -164,6 +166,7 @@
       // short. Where it did not reach the page, the step is not finished.
       if (how === "finish") await queue.settled();
       if (refused || overtaken()) return;
+      told = true;
       await generated.closeBrowserPage(id, { finished: how === "finish" });
       if (!overtaken()) onNavigate?.(sessionId ? conversationPath(sessionId) : newBrowserPagePath());
     } catch (error) {
@@ -171,7 +174,10 @@
       if (error instanceof ApiError && error.is("not_found")) ended = error.message;
       else refused = error instanceof ApiError ? error.message : "Swage did not answer. Try again.";
     } finally {
-      if (ending === how) ending = null;
+      if (ending === how) {
+        ending = null;
+        told = false;
+      }
     }
   }
 
@@ -212,10 +218,10 @@
         {#if sessionId}
           <p id="before-handing-back" class="lead">Finish the step before you hand the page back: the agent may read a password or a code that the page itself still shows.</p>
           <button type="button" class="btn primary" aria-describedby="before-handing-back" disabled={ending !== null} onclick={() => void close("finish")}>Hand it back to the agent</button>
-          <button type="button" class="btn" disabled={ending === "close"} onclick={() => void close("close")}>Close without finishing</button>
+          <button type="button" class="btn" disabled={told} onclick={() => void close("close")}>Close without finishing</button>
         {:else}
           <button type="button" class="btn primary" disabled={ending !== null} onclick={() => void close("finish")}>Done</button>
-          {#if ending}<button type="button" class="btn" disabled={ending === "close"} onclick={() => void close("close")}>Close it now</button>{/if}
+          {#if ending}<button type="button" class="btn" disabled={told} onclick={() => void close("close")}>Close it now</button>{/if}
         {/if}
       </div>
     {/if}
