@@ -77,6 +77,7 @@ mod channel;
 mod conversation;
 mod conversation_turn;
 mod definition;
+mod mcp_server;
 mod pending_question;
 #[cfg(test)]
 mod recorded_acts_tests;

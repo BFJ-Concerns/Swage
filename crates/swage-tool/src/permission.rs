@@ -93,6 +93,7 @@ pub struct PermissionConfig {
 /// of worker grants use this list so narrowing cannot add authority.
 ///
 /// - `security_settings` changes the security checks themselves.
+/// - `mcp_server` adds a command or destination for other turns to use.
 /// - `turn_graph` can remove a plugin's veto hook, or replace the step that
 ///   judges a request the session's grants do not cover.
 /// - `settings` saves the tool allow and deny lists and the bundles, and
@@ -106,6 +107,7 @@ pub struct PermissionConfig {
 ///   on and what a plugin or tool may read.
 pub const EXPLICIT_GRANT_TOOLS: &[&str] = &[
     crate::configuration::SECURITY_SETTINGS.kind(),
+    crate::configuration::MCP_SERVER.kind(),
     crate::configuration::TURN_GRAPH.kind(),
     crate::configuration::SETTINGS.kind(),
     crate::configuration::CHANNEL.kind(),

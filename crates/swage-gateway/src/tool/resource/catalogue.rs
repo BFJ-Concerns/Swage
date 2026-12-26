@@ -15,6 +15,7 @@ pub(super) const RESOURCES: &[ResourceRoutes] = &[
     super::channel::CHANNEL,
     super::conversation::CONVERSATION,
     super::conversation_turn::CONVERSATION_TURN,
+    super::mcp_server::MCP_SERVER,
     super::pending_question::PENDING_QUESTION,
     super::recovery_export::RECOVERY_EXPORT,
     super::remembered_answer::REMEMBERED_ANSWER,

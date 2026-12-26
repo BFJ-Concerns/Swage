@@ -13,6 +13,7 @@ pub mod error;
 pub mod host;
 pub mod knowledge;
 pub mod material;
+pub mod mcp;
 pub mod memory;
 pub mod openapi;
 pub mod page_token;
@@ -54,6 +55,8 @@ use schemars::JsonSchema;
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 pub struct ClientSurface {
+    add_mcp_server_request: mcp::AddMcpServerRequest,
+    mcp_server: mcp::McpServer,
     secret_list: crate::hosting::SecretListResponse,
     create_secret_request: crate::hosting::CreateSecretRequest,
     change_secret_request: crate::hosting::ChangeSecretRequest,

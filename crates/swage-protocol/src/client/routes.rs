@@ -48,6 +48,7 @@ use super::{
     material::{
         AttachedMaterialsResponse, CreateMaterialRequest, MaterialListResponse, MaterialResponse,
     },
+    mcp::{AddMcpServerRequest, McpServer},
     memory::{
         MemoryInstructionRequest, MemoryInstructionResponse, MemoryPageListResponse,
         MemoryPageQuery, MemoryPageResponse, MemoryScopeQuery,
@@ -1331,6 +1332,20 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<PluginSummary>(),
+            },
+        },
+        Route {
+            operation_id: "add_mcp_server",
+            method: Method::Post,
+            path: "/api/mcp/servers",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "",
+            request_optional: false,
+            request: schema::<AddMcpServerRequest>(),
+            response: Response {
+                status: 201,
+                body: schema::<McpServer>(),
             },
         },
         Route {

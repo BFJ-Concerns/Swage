@@ -3,6 +3,7 @@
 // change the manifest and regenerate.
 
 import type { AccessStatusResponse } from "./AccessStatusResponse";
+import type { AddMcpServerRequest } from "./AddMcpServerRequest";
 import type { AllowStoredLoginRequest } from "./AllowStoredLoginRequest";
 import type { AnswerWorkflowRunHoldRequest } from "./AnswerWorkflowRunHoldRequest";
 import type { AnswerWorkflowRunHoldResponse } from "./AnswerWorkflowRunHoldResponse";
@@ -56,6 +57,7 @@ import type { LoginRequest } from "./LoginRequest";
 import type { LoginRequestListResponse } from "./LoginRequestListResponse";
 import type { MaterialListResponse } from "./MaterialListResponse";
 import type { MaterialResponse } from "./MaterialResponse";
+import type { McpServer } from "./McpServer";
 import type { MemoryInstructionRequest } from "./MemoryInstructionRequest";
 import type { MemoryInstructionResponse } from "./MemoryInstructionResponse";
 import type { MemoryPageListResponse } from "./MemoryPageListResponse";
@@ -493,6 +495,11 @@ export async function listPlugins(): Promise<PluginListResponse> {
 /** Install a plugin package from a directory on the gateway's host and enable it where the request says (the whole install by default); an installed name takes a new revision. */
 export async function installPlugin(body: InstallPluginRequest): Promise<PluginSummary> {
   return request<PluginSummary>("POST", `/api/plugins`, body);
+}
+
+/**  */
+export async function addMcpServer(body: AddMcpServerRequest): Promise<McpServer> {
+  return request<McpServer>("POST", `/api/mcp/servers`, body);
 }
 
 /** The turn graph: the active revision and every revision recorded. */

@@ -62,6 +62,22 @@
         ],
         "type": "object"
       },
+      "AddMcpServerRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "$ref": "#/components/schemas/McpConnection"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "connection"
+        ],
+        "type": "object"
+      },
       "AllowStoredLoginRequest": {
         "description": "Let the agent that asked for a login use one the person already has.",
         "properties": {
@@ -6101,6 +6117,131 @@
         "required": [
           "id",
           "title"
+        ],
+        "type": "object"
+      },
+      "McpConnection": {
+        "description": "A command and its arguments are separate, public parts of the definition.\nA credential belongs in a stored login, never in an argument or URL.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "args": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "command": {
+                "type": "string"
+              },
+              "logins": {
+                "additionalProperties": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "default": {},
+                "description": "Environment variable to stored login id.",
+                "type": "object"
+              },
+              "transport": {
+                "const": "stdio",
+                "type": "string"
+              }
+            },
+            "required": [
+              "transport",
+              "command"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "login": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/McpHttpLogin"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "transport": {
+                "const": "streamable_http",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "transport",
+              "url"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "McpHttpLogin": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "bearer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Absent until the person completes browser sign-in.",
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "oauth",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "McpServer": {
+        "properties": {
+          "definition": {
+            "$ref": "#/components/schemas/AddMcpServerRequest"
+          },
+          "id": {
+            "description": "Assigned by the gateway. Replacing the command or destination gives\nthe replacement a fresh identity, even under the same display name.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "definition"
         ],
         "type": "object"
       },
@@ -21810,6 +21951,38 @@
           }
         },
         "summary": "Remove attached material from the conversation it was attached to."
+      }
+    },
+    "/api/mcp/servers": {
+      "post": {
+        "operationId": "add_mcp_server",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddMcpServerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpServer"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": ""
       }
     },
     "/api/memory/instructions": {

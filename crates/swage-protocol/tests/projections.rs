@@ -188,6 +188,7 @@ fn typescript_bindings_are_regenerated() {
     client::plugin::InvokeReplyControlRequest::export_all(&cfg)
         .expect("export reply control invocation");
     client::plugin::ReplyControlOutcome::export_all(&cfg).expect("export reply control outcome");
+    client::mcp::McpServer::export_all(&cfg).expect("export MCP server");
     client::turn_graph::TurnGraphResponse::export_all(&cfg).expect("export turn graph");
     client::turn_graph::ProposeTurnGraphRequest::export_all(&cfg)
         .expect("export propose turn graph");

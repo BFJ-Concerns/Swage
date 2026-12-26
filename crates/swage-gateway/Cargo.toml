@@ -21,6 +21,7 @@ tempfile = { workspace = true }
 pulldown-cmark = { workspace = true }
 swage-core = { path = "../swage-core" }
 swage-tool = { path = "../swage-tool" }
+swage-mcp = { path = "../swage-mcp" }
 swage-config = { path = "../swage-config" }
 swage-provider = { path = "../swage-provider" }
 swage-storage = { path = "../swage-storage" }

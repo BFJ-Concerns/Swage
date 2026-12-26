@@ -49,6 +49,8 @@ pub const CONVERSATION: ConfigurationResource = resource("conversation");
 /// The turns an agent starts in a conversation that is not its own: a
 /// message sent to it, or an earlier request of it sent again.
 pub const CONVERSATION_TURN: ConfigurationResource = resource("conversation_turn");
+/// Servers whose tools the installation can use.
+pub const MCP_SERVER: ConfigurationResource = resource("mcp_server");
 /// The model providers Settings configures, each with the models it serves.
 pub const MODEL_PROVIDER: ConfigurationResource = resource("model_provider");
 /// The questions sessions are waiting on the person to answer, as Activity
@@ -96,6 +98,7 @@ pub const RESOURCES: &[ConfigurationResource] = &[
     CHANNEL,
     CONVERSATION,
     CONVERSATION_TURN,
+    MCP_SERVER,
     MODEL_PROVIDER,
     PENDING_QUESTION,
     PLUGIN_SETTINGS,

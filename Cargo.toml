@@ -9,6 +9,7 @@ members = [
     "crates/swage-hook",
     "crates/swage-provider",
     "crates/swage-tool",
+    "crates/swage-mcp",
     "crates/swage-storage",
     "crates/swage-agent",
     "crates/swage-sandbox",

@@ -949,6 +949,17 @@ CREATE TRIGGER trg_channel_inbound_state_audit
         );
     END;
 
+-- One installation's server definitions (client::mcp::AddMcpServerRequest).
+-- Login ids remain references if the login ends. A missing login must stop
+-- the connection, never turn it into an anonymous one.
+CREATE TABLE mcp_servers (
+    id              TEXT NOT NULL PRIMARY KEY,
+    definition_json TEXT NOT NULL CHECK (json_valid(definition_json)),
+    -- Limits of the caller that supplied the command or address. NULL
+    -- when the person added it directly.
+    limits_handed_on_json TEXT
+);
+
 CREATE TABLE secrets (
     id                 TEXT NOT NULL PRIMARY KEY,
     name               TEXT NOT NULL,

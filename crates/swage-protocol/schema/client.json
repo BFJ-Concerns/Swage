@@ -49,6 +49,22 @@
       ],
       "type": "object"
     },
+    "AddMcpServerRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "connection": {
+          "$ref": "#/$defs/McpConnection"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "connection"
+      ],
+      "type": "object"
+    },
     "AllowStoredLoginRequest": {
       "description": "Let the agent that asked for a login use one the person already has.",
       "properties": {
@@ -6088,6 +6104,131 @@
       "required": [
         "id",
         "title"
+      ],
+      "type": "object"
+    },
+    "McpConnection": {
+      "description": "A command and its arguments are separate, public parts of the definition.\nA credential belongs in a stored login, never in an argument or URL.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "command": {
+              "type": "string"
+            },
+            "logins": {
+              "additionalProperties": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "default": {},
+              "description": "Environment variable to stored login id.",
+              "type": "object"
+            },
+            "transport": {
+              "const": "stdio",
+              "type": "string"
+            }
+          },
+          "required": [
+            "transport",
+            "command"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "login": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/McpHttpLogin"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "transport": {
+              "const": "streamable_http",
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "transport",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "McpHttpLogin": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "kind": {
+              "const": "bearer",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Absent until the person completes browser sign-in.",
+          "properties": {
+            "id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "oauth",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "McpServer": {
+      "properties": {
+        "definition": {
+          "$ref": "#/$defs/AddMcpServerRequest"
+        },
+        "id": {
+          "description": "Assigned by the gateway. Replacing the command or destination gives\nthe replacement a fresh identity, even under the same display name.",
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "definition"
       ],
       "type": "object"
     },
@@ -20512,6 +20653,9 @@
     "access_status": {
       "$ref": "#/$defs/AccessStatusResponse"
     },
+    "add_mcp_server_request": {
+      "$ref": "#/$defs/AddMcpServerRequest"
+    },
     "allow_stored_login_request": {
       "$ref": "#/$defs/AllowStoredLoginRequest"
     },
@@ -20697,6 +20841,9 @@
     },
     "material_list": {
       "$ref": "#/$defs/MaterialListResponse"
+    },
+    "mcp_server": {
+      "$ref": "#/$defs/McpServer"
     },
     "memory_instruction_request": {
       "$ref": "#/$defs/MemoryInstructionRequest"
@@ -21075,6 +21222,8 @@
     }
   },
   "required": [
+    "add_mcp_server_request",
+    "mcp_server",
     "secret_list",
     "create_secret_request",
     "change_secret_request",
