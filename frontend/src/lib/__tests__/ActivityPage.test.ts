@@ -521,10 +521,19 @@ describe("ActivityPage", () => {
       await vi.advanceTimersByTimeAsync(100);
       expect(operatorApi.fetchOperatorOverview).toHaveBeenCalledTimes(reads + 6);
 
+      // Deleting an agent can stop a schedule before its next run.
+      vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue({
+        ...overview,
+        schedules: { schedules: [makeSchedule({ message: "Read the news.", agent_missing: true })] },
+      });
+      channel.signal({ type: "agent_definitions_changed" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(document.body.textContent).toContain("Read the news.” does not run");
+
       // Signals that say nothing about running work are ignored.
       channel.signal({ type: "library_updated", entry_id: "entry-1" });
       await vi.advanceTimersByTimeAsync(100);
-      expect(operatorApi.fetchOperatorOverview).toHaveBeenCalledTimes(reads + 6);
+      expect(operatorApi.fetchOperatorOverview).toHaveBeenCalledTimes(reads + 7);
 
       unmount(component);
       component = undefined;

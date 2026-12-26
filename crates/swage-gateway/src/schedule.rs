@@ -338,9 +338,7 @@ pub(crate) async fn resolve_create_schedule(
     let parsed = ParsedSpec::parse(&request.spec)?;
     let session_policy = resolve_session_policy(state, request.session).await?;
     validate_session_policy(state, &session_policy).await?;
-    if let SessionPolicy::Fresh { .. } = &session_policy
-        && let Some(agent_id) = missing_agent(state, &session_policy).await?
-    {
+    if let Some(agent_id) = missing_agent(state, &session_policy).await? {
         return Err(GatewayError::ValidationError(format!(
             "There is no agent “{agent_id}” in this topic, so the schedule was not made. Name one \
              that exists."
@@ -2034,6 +2032,26 @@ fn unsent_words(error: &GatewayError) -> String {
          again.",
         reason_words(error)
     )
+}
+
+/// A queued brief may have waited through deletion of its agent. Refuse
+/// just that message before it can enter history, even in a mixed batch.
+pub(crate) async fn admit_queued_run(state: &AppState, run_id: Uuid) -> Result<(), GatewayError> {
+    let run = fetch_run(state, run_id).await?;
+    let schedule = get_schedule(state, run.schedule_id).await?;
+    if let Err(failure) = refuse_missing_agent(state, &schedule, run_id).await {
+        fail_run(
+            state,
+            &schedule,
+            run_id,
+            failure.message.clone(),
+            failure.output,
+            failure.delivery_attempted,
+        )
+        .await?;
+        return Err(GatewayError::ValidationError(failure.message));
+    }
+    Ok(())
 }
 
 /// Refuse to go on with a run whose schedule's agent has been deleted, so

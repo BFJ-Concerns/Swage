@@ -1096,13 +1096,8 @@ async fn output_that_did_not_arrive_is_sent_again_from_the_record() {
     server.abort();
 }
 
-/// A run whose agent has been deleted starts neither its script nor a
-/// session, on whichever of the two the agent was kept from, and says what
-/// to do. Whoever the schedule delivers to is told once.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_schedule_does_not_run_once_its_agent_is_deleted() {
-    let fixture = fixture(1, |_| {}).await;
-    let reader = || swage_storage::NewAgentDefinition {
+fn reader() -> swage_storage::NewAgentDefinition {
+    swage_storage::NewAgentDefinition {
         light_work: false,
         id: "reader".into(),
         topic_id: None,
@@ -1110,11 +1105,86 @@ async fn a_schedule_does_not_run_once_its_agent_is_deleted() {
         description: "Reads.".into(),
         instructions: "Read.".into(),
         model_id: None,
-        tool_permissions: Some(json!({ "deny": ["shell"] })),
+        tool_permissions: Some(json!({ "allow": [], "deny": ["shell"], "bundles": {} })),
         skills: Vec::new(),
         output_schema: None,
         output_max_retries: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_schedule_loses_its_agent_while_the_conversation_is_busy() {
+    let fixture = fixture(1, |_| {}).await;
+    let state = &fixture.state;
+    crate::service::upsert_agent_definition(state, reader(), "test", None)
+        .await
+        .unwrap();
+    let make = async |session| {
+        crate::schedule::create_schedule(
+            state,
+            wire::CreateScheduleRequest {
+                session,
+                script: None,
+                ..request("true", ScriptFollowUp::WakeAgent)
+            },
+            ScheduleCreator::User,
+        )
+        .await
     };
+    let first = make(SessionPolicy::Fresh {
+        topic_id: None,
+        agent_id: "reader".into(),
+    })
+    .await
+    .unwrap();
+    let session_id = fixture.run(first.id).await.session_id.unwrap();
+    let continuation = || SessionPolicy::Continuation { session_id };
+    let schedule = make(continuation()).await.unwrap();
+    state
+        .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+        .await;
+    let queued = fixture.run(schedule.id).await;
+    assert_eq!(queued.state, ScheduleRunState::Pending);
+    crate::service::delete_agent_definition(state, "reader", None, "test", None)
+        .await
+        .unwrap();
+    assert!(
+        make(continuation())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("no agent")
+    );
+    state.vacate_session(session_id).await;
+    let error = crate::turn_queue::drain_queue(state, session_id)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("has been deleted"), "{error}");
+    let run = fixture
+        .storage
+        .get_schedule_run(queued.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, ScheduleRunState::Failed);
+    assert!(run.error_message.unwrap().contains("has been deleted"));
+    assert_eq!(fixture.times_asked(), 1);
+    assert!(
+        fixture
+            .sent()
+            .await
+            .iter()
+            .any(|record| record.run_id == Some(queued.id)
+                && record.content.contains("has been deleted"))
+    );
+}
+
+/// A run whose agent has been deleted starts neither its script nor a
+/// session, on whichever of the two the agent was kept from, and says what
+/// to do. Whoever the schedule delivers to is told once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_does_not_run_once_its_agent_is_deleted() {
+    let fixture = fixture(1, |_| {}).await;
     let as_reader = |script| wire::CreateScheduleRequest {
         session: SessionPolicy::Fresh {
             topic_id: None,
