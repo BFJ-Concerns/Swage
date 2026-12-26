@@ -13,10 +13,9 @@
 //! what it cost and how it ended. Asked for no session, it lists the calls
 //! that belong to none, so those can still be found.
 //!
-//! A call made outside any session is recorded under the session whose
-//! work set it going where one did ([`outside_a_session_for_any`]): a workflow
-//! run's wake check under the session that dispatched the run, a
-//! schedule's check under the conversation the schedule returns to.
+//! A call made outside any session belongs to every stored session
+//! that caused it ([`outside_a_session_for_any`]). A schedule check may
+//! belong to both the conversation that created it and the one that ran it.
 //!
 //! The list holds none of what a call was sent or returned, and is read
 //! without it: what it shows of a call is recorded beside the call's
@@ -55,7 +54,7 @@ const MODEL_CALL_PAGE_DEFAULT: usize = 100;
 const MICROCENTS_PER_DOLLAR: f64 = 100_000_000.0;
 
 /// What a call made outside any session is for, named as the work of the
-/// first session in `candidates` that is still stored. Used where a call
+/// sessions in `candidates` that are still stored. Used where a call
 /// has a chain of sessions behind it — such as a fresh schedule's gate
 /// check — and an intermediate one may have been deleted.
 pub(crate) async fn outside_a_session_for_any(
@@ -63,12 +62,11 @@ pub(crate) async fn outside_a_session_for_any(
     purpose: ModelCallPurpose,
     candidates: &[Uuid],
 ) -> MadeFor {
-    let mut stored = None;
+    let mut stored = Vec::new();
     for &session in candidates {
         match state.storage.get_session(session).await {
             Ok(Some(found)) => {
-                stored = Some(found.id);
-                break;
+                stored.push(found.id);
             }
             Ok(None) => {}
             Err(error) => {
@@ -712,6 +710,14 @@ mod tests {
     async fn a_call_outside_a_session_names_only_a_session_that_is_stored() {
         let (state, storage, topic) = state().await;
         let conversation = open(&storage, topic, SessionOrigin::Direct).await;
+        let creator = open(&storage, topic, SessionOrigin::Direct).await;
+        let check = outside_a_session_for_any(
+            &state,
+            ModelCallPurpose::ScheduleCheck,
+            &[conversation, Uuid::new_v4(), creator, conversation],
+        )
+        .await;
+        assert_eq!(check.causing_sessions(), &[conversation, creator]);
         let purpose = ModelCallPurpose::WorkflowWakeCheck;
 
         assert_eq!(

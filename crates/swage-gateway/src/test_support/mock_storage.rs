@@ -5160,14 +5160,19 @@ impl swage_storage::store::AuditStore for MockStorage {
         &self,
         filter: swage_storage::ModelCallFilter,
     ) -> Result<swage_storage::ModelCallPage, StorageError> {
-        let mut calls: Vec<swage_storage::ModelCallRecord> = self
-            .db
-            .lock()
-            .await
+        let db = self.db.lock().await;
+        let mut calls: Vec<swage_storage::ModelCallRecord> = db
             .model_calls
             .iter()
             .filter(|call| match (&filter.sessions, call.session_id) {
-                (Some(sessions), Some(session)) => sessions.contains(&session),
+                (Some(sessions), Some(session)) => {
+                    sessions.contains(&session)
+                        || db.audit_events.iter().any(|event| {
+                            event.event_kind == swage_storage::model::MODEL_CALL_CAUSE_EVENT
+                                && event.entity_id == call.id
+                                && event.session_id.is_some_and(|id| sessions.contains(&id))
+                        })
+                }
                 (None, None) => true,
                 _ => false,
             })

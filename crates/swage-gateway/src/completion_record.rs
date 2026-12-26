@@ -1253,6 +1253,39 @@ mod tests {
         assert_eq!(events[0].metadata["purpose"], "reply");
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_schedule_check_is_listed_for_both_sessions_without_a_following_turn() {
+        use swage_provider::attribution::{ModelCallPurpose, made_for};
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let runner = stored_session(&storage).await;
+        let creator = storage
+            .create_session(swage_storage::fixtures::new_session(
+                storage.general_scope().await.unwrap().id,
+            ))
+            .await
+            .unwrap()
+            .id;
+        let check =
+            MadeFor::outside_a_session(ModelCallPurpose::ScheduleCheck, [runner, creator, runner]);
+        made_for(check, recording(&storage).complete(request(None)))
+            .await
+            .unwrap();
+        let events = completions(&storage, 1).await;
+        for sessions in [vec![runner], vec![creator], vec![creator, runner]] {
+            let listed = storage
+                .list_model_calls(swage_storage::ModelCallFilter {
+                    sessions: Some(sessions),
+                    before: None,
+                    limit: 10,
+                })
+                .await
+                .unwrap();
+            assert_eq!(listed.totals.calls, 1);
+            assert_eq!(listed.totals.input_tokens, Some(40));
+            assert_eq!(listed.calls[0].id, events[0].id);
+        }
+    }
+
     #[test]
     fn a_partial_count_is_not_a_free_call_or_a_missing_report() {
         for usage in [

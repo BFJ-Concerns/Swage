@@ -50,3 +50,27 @@ CREATE TEMP TRIGGER firing_links_removed AFTER DELETE ON main.audit_events
 WHEN OLD.event_kind = 'work_behind' BEGIN
     DELETE FROM call_links WHERE source_table = 'audit_events' AND source = OLD.id;
 END;
+
+-- Move a shared completion before either foreign key can cascade. This
+-- runs for individual conversations and for sessions deleted with a topic.
+-- The pointing event remains under its session and is harmless when that
+-- session owns the call too. Never choose the departing owner again.
+CREATE TEMP TRIGGER shared_call_owner_leaving BEFORE DELETE ON main.sessions BEGIN
+    UPDATE audit_events
+       SET session_id = causes.successor
+      FROM (
+        SELECT call.event_id, MIN(link.session_id) AS successor
+          FROM model_calls AS call
+          JOIN audit_events AS link
+            ON link.entity_kind = 'completion' AND link.entity_id = call.event_id
+           AND link.event_kind = 'model_call_cause' AND link.session_id != OLD.id
+         WHERE call.session_id = OLD.id
+         GROUP BY call.event_id
+      ) AS causes
+     WHERE audit_events.id = causes.event_id;
+    UPDATE model_calls
+       SET session_id = owner.session_id
+      FROM audit_events AS owner
+     WHERE model_calls.session_id = OLD.id AND owner.id = model_calls.event_id
+       AND owner.session_id != OLD.id;
+END;

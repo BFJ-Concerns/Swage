@@ -132,7 +132,6 @@ async fn evaluate_run_gate(
         .map(|model| model.model_id.clone())
         .unwrap_or_default();
     let prompt = build_run_gate_prompt(&request.criteria, &events);
-    let provider = crate::startup::catalogue_entry_provider(state, &config, &entry_key).await;
     // The run keeps its ancestry even if the dispatching session is gone.
     let behind = crate::work_behind::of_workers_run(state, run_id)
         .await
@@ -143,19 +142,21 @@ async fn evaluate_run_gate(
         &behind.sessions,
     )
     .await;
-    let completion = swage_provider::attribution::made_for(
-        made_for,
-        provider.complete(CompletionRequest {
-            effort: None,
-            messages: vec![ChatMessage::new(Role::User, prompt)],
-            model: Some(model_id),
-            max_tokens: Some(RUN_GATE_MAX_TOKENS),
-            temperature: None,
-            stop_sequences: None,
-            metadata: None,
-            tool_definitions: Vec::new(),
-        }),
-    );
+    let completion = swage_provider::attribution::made_for(made_for, async {
+        let provider = crate::startup::catalogue_entry_provider(state, &config, &entry_key).await;
+        provider
+            .complete(CompletionRequest {
+                effort: None,
+                messages: vec![ChatMessage::new(Role::User, prompt)],
+                model: Some(model_id),
+                max_tokens: Some(RUN_GATE_MAX_TOKENS),
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: Vec::new(),
+            })
+            .await
+    });
     tokio::pin!(completion);
     let response = tokio::select! {
         response = &mut completion => response

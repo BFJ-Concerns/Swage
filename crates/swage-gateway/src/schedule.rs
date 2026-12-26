@@ -2747,8 +2747,8 @@ async fn run_gate_check(
     digest.script_output = script_output.map(|output| excerpt(output, SCRIPT_EXCERPT_CHARS));
     let prompt = build_gate_prompt(schedule, gate, &digest);
     // The check runs before any turn of the schedule's, so in no session:
-    // record it under the conversation the schedule returns to, or under the
-    // session that ran or made the schedule when it opens a fresh one.
+    // keep it with the target conversation and every cause of this firing,
+    // even if the check decides against starting a conversation.
     let mut candidates = Vec::with_capacity(caused_by.len() + 1);
     if let SessionPolicy::Continuation { session_id } = &schedule.session_policy {
         candidates.push(*session_id);
@@ -2764,20 +2764,21 @@ async fn run_gate_check(
         &candidates,
     )
     .await;
-    let provider = crate::startup::catalogue_entry_provider(state, &config, &entry_key).await;
-    let response = swage_provider::attribution::made_for(
-        made_for,
-        provider.complete(CompletionRequest {
-            effort: None,
-            messages: vec![ChatMessage::new(Role::User, prompt)],
-            model: Some(model_id),
-            max_tokens: Some(GATE_MAX_TOKENS),
-            temperature: None,
-            stop_sequences: None,
-            metadata: None,
-            tool_definitions: Vec::new(),
-        }),
-    )
+    let response = swage_provider::attribution::made_for(made_for, async {
+        let provider = crate::startup::catalogue_entry_provider(state, &config, &entry_key).await;
+        provider
+            .complete(CompletionRequest {
+                effort: None,
+                messages: vec![ChatMessage::new(Role::User, prompt)],
+                model: Some(model_id),
+                max_tokens: Some(GATE_MAX_TOKENS),
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: Vec::new(),
+            })
+            .await
+    })
     .await
     .map_err(|error| GatewayError::ValidationError(format!("gate model call failed: {error}")))?;
 
