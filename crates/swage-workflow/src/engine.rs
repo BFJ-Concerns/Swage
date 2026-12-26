@@ -432,29 +432,11 @@ impl WorkflowEngine {
             &serde_json::to_string(&serde_json::json!({
                 "keys": models.keys,
                 "families": models.families,
+                "familyNames": models.family_names,
             }))
             .map_err(|error| WorkflowEngineError::Runtime(error.to_string()))?,
         )?;
-        program.execute(
-            "swage:worker-model",
-            r#"(() => {
-                const { keys, families } = globalThis.__workerModels;
-                const hasOwn = Object.hasOwn;
-                delete globalThis.__workerModels;
-                const known = (name) => {
-                    if (typeof name !== "string" || !hasOwn(keys, name)) {
-                        const error = new Error(`no model role '${name}' applied when this run started`);
-                        error.name = "InvalidAgentOptionError";
-                        throw error;
-                    }
-                    return name;
-                };
-                // null is a call's own "no model named": it overrides a
-                // default the script's header gives, as undefined would not.
-                globalThis.workerModel = (name) => keys[known(name)];
-                globalThis.workerFamily = (name) => families[known(name)] ?? null;
-            })();"#.to_owned(),
-        )?;
+        program.execute("swage:worker-model", ROLE_PRELUDE.to_owned())?;
         // The defaults header is a JavaScript object literal, evaluated as one.
         program.execute(
             "swage:workflow-defaults",
@@ -476,6 +458,13 @@ impl WorkflowEngine {
                 .to_string(),
             )?;
             program.execute("swage:workflow-host", HOST_SHIM.to_owned())?;
+        } else {
+            // With no host there is no shim to take the role prelude's
+            // private door, so it is closed here.
+            program.execute(
+                "swage:role-work-door",
+                "delete globalThis.__swageRoleWork;".to_owned(),
+            )?;
         }
 
         let pending = program.execute(
@@ -517,6 +506,137 @@ impl WorkflowEngine {
     }
 }
 
+/// What a script reads about its model roles, evaluated before anything else
+/// of the script's. It holds two different things and keeps them apart.
+///
+/// `workerModel(role)` and `workerFamily(role)` are the bindings the run
+/// started with: what a script chooses by before any worker has run, such as
+/// an effort level. They never say which model did the work.
+///
+/// `roleWork(role)` and `familiesDiffer(a, b)` are made from the calls that
+/// were named as a role's work and from what the host recorded as answering
+/// each. The count lives here, in the script's own memory, and is written
+/// nowhere: a resumed run executes the script again from its start against
+/// the journalled reply to every call, so the same replies build the same
+/// count. The shim reports each call through `__swageRoleWork`, which it
+/// takes and deletes before the script's own source is evaluated.
+const ROLE_PRELUDE: &str = r#"
+(() => {
+                const { keys, families, familyNames } = globalThis.__workerModels;
+                const hasOwn = Object.hasOwn;
+                delete globalThis.__workerModels;
+                const known = (name) => {
+                    if (typeof name !== "string" || !hasOwn(keys, name)) {
+                        const error = new Error(`no model role '${name}' applied when this run started`);
+                        error.name = "InvalidAgentOptionError";
+                        throw error;
+                    }
+                    return name;
+                };
+                // null is a call's own "no model named": it overrides a
+                // default the script's header gives, as undefined would not.
+                globalThis.workerModel = (name) => keys[known(name)];
+                globalThis.workerFamily = (name) => families[known(name)] ?? null;
+                globalThis.isModelFamily = (word) =>
+                    typeof word === "string" && familyNames.includes(word);
+                // One tally for each role that has had a call: the calls made
+                // as its work, those that answered, and the distinct models
+                // and families that answered, in the order first seen. An
+                // answer whose model or family the host could not name is
+                // remembered as such, since it leaves the role's single model
+                // or family unknown.
+                const tallies = new Map();
+                const tallyFor = (role) => {
+                    let tally = tallies.get(role);
+                    if (tally === undefined) {
+                        tally = {
+                            calls: 0,
+                            answered: 0,
+                            models: [],
+                            families: [],
+                            unnamedModel: false,
+                            unknownFamily: false,
+                        };
+                        tallies.set(role, tally);
+                    }
+                    return tally;
+                };
+                Object.defineProperty(globalThis, "__swageRoleWork", {
+                    configurable: true,
+                    value: {
+                        model: (role) => keys[known(role)],
+                        // Counts one call as the role's work and returns the
+                        // function its reply is reported through. A call that
+                        // threw never reports, and one that settled with no
+                        // answer reports null: both stay calls that did not
+                        // answer.
+                        begin: (role) => {
+                            const tally = tallyFor(known(role));
+                            tally.calls += 1;
+                            return (answeredBy) => {
+                                if (answeredBy === null || answeredBy === undefined) return;
+                                tally.answered += 1;
+                                const model = answeredBy.model ?? null;
+                                const family = answeredBy.family ?? null;
+                                if (model === null) tally.unnamedModel = true;
+                                else if (!tally.models.includes(model)) tally.models.push(model);
+                                if (family === null) tally.unknownFamily = true;
+                                else if (!tally.families.includes(family)) tally.families.push(family);
+                            };
+                        },
+                    },
+                });
+                globalThis.roleWork = (name) => {
+                    const tally = tallyFor(known(name));
+                    return {
+                        calls: tally.calls,
+                        answered: tally.answered,
+                        models: [...tally.models],
+                        families: [...tally.families],
+                        model: !tally.unnamedModel && tally.models.length === 1
+                            ? tally.models[0]
+                            : null,
+                        family: !tally.unknownFamily && tally.families.length === 1
+                            ? tally.families[0]
+                            : null,
+                    };
+                };
+                // One side of a comparison: role names, single calls'
+                // `answeredBy` records, or an array mixing them. A null
+                // record is a call that did not answer and adds nothing.
+                const sideOf = (work) => {
+                    const side = { answered: 0, unknownFamily: false, families: new Set() };
+                    for (const part of Array.isArray(work) ? work : [work]) {
+                        if (part === null || part === undefined) continue;
+                        if (typeof part === "object") {
+                            side.answered += 1;
+                            if (typeof part.family === "string") side.families.add(part.family);
+                            else side.unknownFamily = true;
+                            continue;
+                        }
+                        const tally = tallyFor(known(part));
+                        side.answered += tally.answered;
+                        if (tally.unknownFamily) side.unknownFamily = true;
+                        for (const family of tally.families) side.families.add(family);
+                    }
+                    return side;
+                };
+                // The one definition of "checked by a second family": both
+                // sides answered, every answer on both came from a model
+                // whose family is known, and no family answered on both.
+                globalThis.familiesDiffer = (first, second) => {
+                    const left = sideOf(first);
+                    const right = sideOf(second);
+                    if (left.answered === 0 || right.answered === 0) return false;
+                    if (left.unknownFamily || right.unknownFamily) return false;
+                    for (const family of left.families) {
+                        if (right.families.has(family)) return false;
+                    }
+                    return true;
+                };
+})();
+"#;
+
 /// The script-facing surface, evaluated before the workflow source once a
 /// host is present. The first block binds each `__name` host function to a
 /// named call through the isolate's door — a granted capability's function is
@@ -530,6 +650,11 @@ const HOST_SHIM: &str = r#"
                         // below, never the door or the raw call functions.
                         const __host = globalThis.__swageHost;
                         delete globalThis.__swageHost;
+                        // The role prelude's door: how a call is counted as
+                        // a role's work. Taken here so the script never
+                        // holds it.
+                        const __roles = globalThis.__swageRoleWork;
+                        delete globalThis.__swageRoleWork;
                         const __call = (name, ...args) => __host.call(name, JSON.stringify(args));
                         const __unwrapSync = (json) => {
                             const response = JSON.parse(json);
@@ -623,6 +748,10 @@ const HOST_SHIM: &str = r#"
                                     : response.value,
                                 session: response.session ?? null,
                                 workingDirectory: response.working_directory ?? null,
+                                // Present only on a call that answered: a
+                                // schema that ran out of attempts settles
+                                // with a value and nobody behind it.
+                                answeredBy: response.answered_by ?? null,
                             };
                         };
                         // Script-level defaults fill options a call site leaves
@@ -654,8 +783,38 @@ const HOST_SHIM: &str = r#"
                             }
                             return merged;
                         };
+                        // `role` names a call as one model role's work: it
+                        // runs on that role's model and is counted in
+                        // roleWork(role). Naming a model beside it would say
+                        // two things, so that is refused. A call's own
+                        // options decide before the header's: a call naming
+                        // its own model is not the header role's work, and
+                        // one naming its own role does not run on the
+                        // header's model. `merged` is left with no `role`,
+                        // which the host is never sent.
+                        const settleRole = (merged, options) => {
+                            const own = options.role !== undefined;
+                            const role = (own || options.model === undefined)
+                                ? (merged.role ?? null)
+                                : null;
+                            delete merged.role;
+                            if (role === null) return null;
+                            if ((own ? options : __defaults).model !== undefined) {
+                                const error = new Error(
+                                    `opts.role and opts.model cannot both be given: work done as role '${role}' runs on that role's model`
+                                );
+                                error.name = "InvalidAgentOptionError";
+                                throw error;
+                            }
+                            merged.model = __roles.model(role);
+                            return role;
+                        };
+                        const beginRoleCall = (role) => role === null ? () => {} : __roles.begin(role);
+                        // Returns the request the host is sent and the role
+                        // the call is counted under, if it named one.
                         const buildAgentRequest = (options) => {
                             const merged = mergeDefaults(options);
+                            const role = settleRole(merged, options);
                             const knownOptions = new Set([
                                 "agent", "task", "tools", "skills", "model", "fallbackModel", "effort", "minEffort",
                                 "timeoutMs", "cwd", "isolation", "schema", "maxAttempts", "label", "phase", "identity",
@@ -694,7 +853,7 @@ const HOST_SHIM: &str = r#"
                                     throw error;
                                 }
                             }
-                            return {
+                            const request = {
                                 prompt: "",
                                 ...(merged.agent === undefined || merged.agent === null
                                     ? {}
@@ -742,6 +901,7 @@ const HOST_SHIM: &str = r#"
                                 variables: merged.variables ?? null,
                                 assembly: merged.assembly ?? null,
                             };
+                            return { request, role };
                         };
                         const agentRequestJson = (request, caller) => {
                             if (!isJsonValue(request)) {
@@ -768,11 +928,14 @@ const HOST_SHIM: &str = r#"
                         globalThis.agent = async (prompt, options = {}) => {
                             validateAgentPrompt(prompt, "agent");
                             validateAgentOptions(options, "agent");
-                            const request = buildAgentRequest(options);
+                            const { request, role } = buildAgentRequest(options);
+                            const requestJson = agentRequestJson(request, "agent");
+                            const answered = beginRoleCall(role);
                             const response = unwrapAgentResponse(
-                                await __agent(prompt, agentRequestJson(request, "agent")),
+                                await __agent(prompt, requestJson),
                                 request,
                             );
+                            answered(response.answeredBy);
                             return response.value;
                         };
                         globalThis.workerPlacements = async () => {
@@ -791,24 +954,30 @@ const HOST_SHIM: &str = r#"
                         // when the call completes. Pass it back whole as the
                         // `session` option to land the worker's next turn in
                         // the same session: worker restates, worker proceeds,
-                        // one session.
+                        // one session. `answeredBy` is set with it: the
+                        // model that answered and its family, and null for a
+                        // call that failed or whose schema attempts ran out.
                         globalThis.agentStart = (prompt, options = {}) => {
                             validateAgentPrompt(prompt, "agentStart");
                             validateAgentOptions(options, "agentStart");
-                            const request = buildAgentRequest(options);
+                            const { request, role } = buildAgentRequest(options);
                             const requestJson = agentRequestJson(request, "agentStart");
                             const handle = {
                                 label: request.label,
                                 done: false,
                                 session: request.session ?? null,
                                 workingDirectory: null,
+                                answeredBy: null,
                             };
+                            const answered = beginRoleCall(role);
                             handle.result = __agent(prompt, requestJson)
                                 .then((json) => {
                                     const response = unwrapAgentResponse(json, request);
                                     handle.done = true;
                                     handle.session = response.session ?? handle.session;
                                     handle.workingDirectory = response.workingDirectory;
+                                    handle.answeredBy = response.answeredBy;
+                                    answered(response.answeredBy);
                                     return response.value;
                                 }, (error) => {
                                     handle.done = true;
@@ -827,7 +996,7 @@ const HOST_SHIM: &str = r#"
                         // path re-derives effective authority every turn.
                         const workerCreationOptions = new Set([
                             "agent", "task", "tools", "skills", "model", "fallbackModel",
-                            "effort", "cwd", "isolation", "label",
+                            "effort", "cwd", "isolation", "label", "role",
                         ]);
                         // What a single turn may vary. Everything else about
                         // a worker was settled when it opened, so a bigger
@@ -871,6 +1040,10 @@ const HOST_SHIM: &str = r#"
                                     );
                                 }
                             }
+                            // A worker opened as a role's work runs on that
+                            // role's model, and every turn sent to it counts
+                            // as that role's.
+                            const role = settleRole(merged, options);
                             const open = {
                                 ...(merged.agent === undefined || merged.agent === null
                                     ? {} : { agent: String(merged.agent) }),
@@ -897,8 +1070,10 @@ const HOST_SHIM: &str = r#"
                             const creation = opened.creation ?? open;
                             const state = {
                                 creation,
+                                role,
                                 session: null,
                                 turns: 0,
+                                answeredBy: null,
                                 closed: false,
                                 busy: false,
                             };
@@ -911,6 +1086,10 @@ const HOST_SHIM: &str = r#"
                                 creation: {enumerable: true, get: () => state.creation},
                                 session: {enumerable: true, get: () => state.session},
                                 turns: {enumerable: true, get: () => state.turns},
+                                // Who answered the latest turn: its model and
+                                // family, and null where that turn did not
+                                // answer or none has been sent.
+                                answeredBy: {enumerable: true, get: () => state.answeredBy},
                                 closed: {enumerable: true, get: () => state.closed},
                                 busy: {enumerable: true, get: () => state.busy},
                             });
@@ -944,9 +1123,13 @@ const HOST_SHIM: &str = r#"
                                 throw heldWorkerError("this worker is already taking a turn; a worker's turns are sequential");
                             }
                             const { fallback_model: fallbackModel, ...creation } = state.creation;
-                            const request = buildAgentRequest({
+                            // The worker's role and model were settled when it
+                            // opened, so a turn names no role of its own and
+                            // takes none from the header.
+                            const { request } = buildAgentRequest({
                                 ...creation,
                                 fallbackModel,
+                                role: null,
                                 schema: options.schema,
                                 maxAttempts: options.maxAttempts,
                                 timeoutMs: options.timeoutMs,
@@ -960,6 +1143,8 @@ const HOST_SHIM: &str = r#"
                                 delete request.isolation;
                                 delete request.fallback_model;
                             }
+                            const answered = beginRoleCall(state.role);
+                            state.answeredBy = null;
                             state.busy = true;
                             try {
                                 const response = unwrapAgentResponse(
@@ -967,6 +1152,8 @@ const HOST_SHIM: &str = r#"
                                 );
                                 state.session = response.session ?? state.session;
                                 state.turns += 1;
+                                state.answeredBy = response.answeredBy;
+                                answered(response.answeredBy);
                                 return response.value;
                             } finally {
                                 state.busy = false;
@@ -1117,6 +1304,7 @@ const HOST_SHIM: &str = r#"
                                             phase: identity.phase,
                                             output: null,
                                             failure: { message: error.message },
+                                            answeredBy: null,
                                         });
                                     }
                                     return null;
@@ -1144,6 +1332,7 @@ const HOST_SHIM: &str = r#"
                                                 phase: identity.phase,
                                                 output: null,
                                                 failure: { message: error.message },
+                                                answeredBy: null,
                                             });
                                         }
                                         return null;
@@ -1244,6 +1433,7 @@ mod tests {
                 },
                 working_directory: None,
                 served_model: None,
+                served_family: None,
                 provider_route: None,
                 session_id: None,
                 thread_id: None,
@@ -1296,6 +1486,7 @@ mod tests {
                 },
                 working_directory: None,
                 served_model: None,
+                served_family: None,
                 provider_route: None,
                 session_id: None,
                 thread_id: None,
@@ -1328,6 +1519,7 @@ mod tests {
                 .map(|(role, key)| ((*role).to_owned(), key.map(str::to_owned)))
                 .collect(),
             families: BTreeMap::new(),
+            family_names: ["claude", "gpt", "gemini"].map(str::to_owned).to_vec(),
         }
     }
 
@@ -1371,6 +1563,563 @@ mod tests {
         assert_eq!(requests[1].model, None);
     }
 
+    /// A host whose calls are answered, in order, by the models and families
+    /// given: `("opus", Some("claude"))` is a call the host records as
+    /// answered by the catalogue model `opus`, of the Claude family.
+    fn answered_by(answerers: &[(&str, Option<&str>)]) -> Arc<SurfaceHost> {
+        let host = SurfaceHost::new();
+        host.answerers
+            .lock()
+            .unwrap()
+            .extend(answerers.iter().map(|(model, family)| {
+                (Some((*model).to_owned()), family.map(str::to_owned))
+            }));
+        Arc::new(host)
+    }
+
+    async fn run_with_roles(
+        host: &Arc<SurfaceHost>,
+        models: &RoleModels,
+        source: &str,
+    ) -> Result<Value, WorkflowEngineError> {
+        let output = WorkflowEngine::new(EngineLimits::default())
+            .execute_with_models(
+                source,
+                "null",
+                CancellationToken::new(),
+                Some(Arc::clone(host) as Arc<dyn WorkflowHost>),
+                ScriptCapabilities::default(),
+                models,
+            )
+            .await?;
+        Ok(serde_json::from_str(&output).expect("JSON result"))
+    }
+
+    /// A role's count is of the calls made as its work: the ones that
+    /// answered, with the models and families that answered them, and not
+    /// the ones that failed or ran out of schema attempts.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_roles_work_counts_the_calls_that_answered_and_who_answered_them() {
+        let host = answered_by(&[("opus", Some("claude")), ("opus", Some("claude"))]);
+        host.agent_outputs.lock().unwrap().extend([
+            Ok(json!("read")),
+            Err("provider unavailable".into()),
+            Err(WorkflowHostError::SchemaExhausted {
+                host_reference: None,
+                message: "SchemaExhaustedError: no valid object".into(),
+            }),
+            Ok(json!("read again")),
+        ]);
+        let output = run_with_roles(
+            &host,
+            &role_models(&[("reader", Some("strong")), ("idle", None)]),
+            r#"
+            const before = roleWork("reader");
+            await agent("first", { role: "reader" });
+            let thrown = null;
+            try { await agent("second", { role: "reader" }); }
+            catch (error) { thrown = error.name; }
+            const exhausted = await agent("third", { role: "reader", schema: { type: "object" } });
+            await agent("fourth", { role: "reader" });
+            await agent("nobody's work", {});
+            return { before, thrown, exhausted, reader: roleWork("reader"), idle: roleWork("idle") };
+            "#,
+        )
+        .await
+        .expect("role work run");
+        assert_eq!(
+            output,
+            json!({
+                "before": {
+                    "calls": 0, "answered": 0, "models": [], "families": [],
+                    "model": null, "family": null,
+                },
+                "thrown": "AgentCallError",
+                "exhausted": null,
+                "reader": {
+                    "calls": 4, "answered": 2, "models": ["opus"], "families": ["claude"],
+                    "model": "opus", "family": "claude",
+                },
+                "idle": {
+                    "calls": 0, "answered": 0, "models": [], "families": [],
+                    "model": null, "family": null,
+                },
+            })
+        );
+        let requests = host.agent_requests.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(
+            requests[..4]
+                .iter()
+                .all(|request| request.model.as_deref() == Some("strong")),
+            "a call named as a role's work runs on the role's model"
+        );
+        assert_eq!(requests[4].model, None, "a call naming no role is no role's");
+    }
+
+    /// A role whose calls were answered by more than one model, or by a model
+    /// whose family is not known, has no single model or family to report.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_role_answered_by_two_models_or_an_unknown_family_names_no_single_one() {
+        let host = answered_by(&[
+            ("opus", Some("claude")),
+            ("sol", Some("gpt")),
+            ("opus", Some("claude")),
+            ("local", None),
+        ]);
+        let output = run_with_roles(
+            &host,
+            &role_models(&[("moved", Some("strong")), ("unknown", None)]),
+            r#"
+            await agent("first", { role: "moved" });
+            await agent("second", { role: "moved" });
+            await agent("third", { role: "moved" });
+            await agent("fourth", { role: "unknown" });
+            await agent("fifth", { role: "unknown" });
+            return { moved: roleWork("moved"), unknown: roleWork("unknown") };
+            "#,
+        )
+        .await
+        .expect("role work run");
+        assert_eq!(
+            output,
+            json!({
+                "moved": {
+                    "calls": 3, "answered": 3,
+                    "models": ["opus", "sol"], "families": ["claude", "gpt"],
+                    "model": null, "family": null,
+                },
+                // The fifth call's answerer is past the end of the host's
+                // list: a model the host cannot name, of no known family.
+                "unknown": {
+                    "calls": 2, "answered": 2, "models": ["local"], "families": [],
+                    "model": null, "family": null,
+                },
+            })
+        );
+    }
+
+    /// Two roles' work was done by different families only where both
+    /// answered, every answer came from a known family, and no family
+    /// answered on both sides.
+    #[tokio::test(flavor = "current_thread")]
+    async fn families_differ_only_where_both_sides_answered_from_known_and_separate_families() {
+        let host = answered_by(&[
+            ("opus", Some("claude")),
+            ("sol", Some("gpt")),
+            ("haiku", Some("claude")),
+            ("local", None),
+            ("sol", Some("gpt")),
+            ("opus", Some("claude")),
+        ]);
+        host.agent_outputs.lock().unwrap().extend([
+            Ok(json!("claude one")),
+            Ok(json!("gpt one")),
+            Ok(json!("claude two")),
+            Ok(json!("unknown")),
+            Ok(json!("mixed gpt")),
+            Ok(json!("mixed claude")),
+            Err("provider unavailable".into()),
+        ]);
+        let roles = role_models(&[
+            ("claude", None),
+            ("gpt", None),
+            ("claude-too", None),
+            ("unknown", None),
+            ("mixed", None),
+            ("failed", None),
+            ("silent", None),
+        ]);
+        let output = run_with_roles(
+            &host,
+            &roles,
+            r#"
+            const claude = agentStart("a", { role: "claude" });
+            await claude.result;
+            await agent("b", { role: "gpt" });
+            await agent("c", { role: "claude-too" });
+            await agent("d", { role: "unknown" });
+            await agent("e", { role: "mixed" });
+            await agent("f", { role: "mixed" });
+            const failed = await parallel([() => agent("g", { role: "failed", identity: true })]);
+            let unknownRole = null;
+            try { familiesDiffer("claude", "nobody"); }
+            catch (error) { unknownRole = `${error.name}: ${error.message}`; }
+            return {
+                differ: familiesDiffer("claude", "gpt"),
+                differEitherWay: familiesDiffer("gpt", "claude"),
+                sameFamily: familiesDiffer("claude", "claude-too"),
+                unknownFamily: familiesDiffer("claude", "unknown"),
+                oneSideFailed: familiesDiffer("claude", "failed"),
+                oneSideNeverRan: familiesDiffer("claude", "silent"),
+                sharedFamily: familiesDiffer("claude", "mixed"),
+                sharedAcrossAList: familiesDiffer(["claude", "gpt"], "claude-too"),
+                separateLists: familiesDiffer(["claude", "claude-too"], ["gpt"]),
+                emptySide: familiesDiffer("claude", []),
+                oneCallEach: familiesDiffer(claude.answeredBy, { model: "sol", family: "gpt" }),
+                oneCallSame: familiesDiffer(claude.answeredBy, { model: "haiku", family: "claude" }),
+                oneCallFailed: familiesDiffer(claude.answeredBy, failed[0].answeredBy),
+                oneCallUnknown: familiesDiffer(claude.answeredBy, { model: "local", family: null }),
+                roleAgainstCall: familiesDiffer("gpt", claude.answeredBy),
+                unknownRole,
+            };
+            "#,
+        )
+        .await
+        .expect("comparison run");
+        assert_eq!(
+            output,
+            json!({
+                "differ": true,
+                "differEitherWay": true,
+                "sameFamily": false,
+                "unknownFamily": false,
+                "oneSideFailed": false,
+                "oneSideNeverRan": false,
+                "sharedFamily": false,
+                "sharedAcrossAList": false,
+                "separateLists": true,
+                "emptySide": false,
+                "oneCallEach": true,
+                "oneCallSame": false,
+                "oneCallFailed": false,
+                "oneCallUnknown": false,
+                "roleAgainstCall": true,
+                "unknownRole": "InvalidAgentOptionError: no model role 'nobody' applied when this run started",
+            })
+        );
+    }
+
+    /// A call names a role or a model, never both, and the call's own choice
+    /// is taken before the header's.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_call_names_a_role_or_a_model_and_never_both() {
+        let host = answered_by(&[
+            ("small", Some("gpt")),
+            ("strong", Some("claude")),
+            ("other", Some("gemini")),
+        ]);
+        let output = run_with_roles(
+            &host,
+            &role_models(&[("cheap", Some("small")), ("reader", Some("strong"))]),
+            r#"
+            export const defaults = { role: "cheap" };
+            const refusals = [];
+            for (const options of [
+                { role: "reader", model: "other" },
+                { role: "reader", model: null },
+                { role: "nobody" },
+                { role: 7 },
+            ]) {
+                try { await agent("refused", options); }
+                catch (error) { refusals.push(`${error.name}: ${error.message}`); }
+            }
+            let started = null;
+            try { agentStart("refused", { role: "reader", model: "other" }); }
+            catch (error) { started = error.name; }
+            await agent("the header's role");
+            await agent("its own role", { role: "reader" });
+            await agent("its own model", { model: "other" });
+            return { refusals, started, cheap: roleWork("cheap"), reader: roleWork("reader") };
+            "#,
+        )
+        .await
+        .expect("role option run");
+        assert_eq!(
+            output,
+            json!({
+                "refusals": [
+                    "InvalidAgentOptionError: opts.role and opts.model cannot both be given: work done as role 'reader' runs on that role's model",
+                    "InvalidAgentOptionError: opts.role and opts.model cannot both be given: work done as role 'reader' runs on that role's model",
+                    "InvalidAgentOptionError: no model role 'nobody' applied when this run started",
+                    "InvalidAgentOptionError: no model role '7' applied when this run started",
+                ],
+                "started": "InvalidAgentOptionError",
+                "cheap": {
+                    "calls": 1, "answered": 1, "models": ["small"], "families": ["gpt"],
+                    "model": "small", "family": "gpt",
+                },
+                "reader": {
+                    "calls": 1, "answered": 1, "models": ["strong"], "families": ["claude"],
+                    "model": "strong", "family": "claude",
+                },
+            })
+        );
+        let requests = host.agent_requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.model.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("small"), Some("strong"), Some("other")],
+            "a refused call reaches no worker, and a call naming its own model is not the header role's work"
+        );
+    }
+
+    /// A header that names a role and a model says two things about every
+    /// call it fills, so the first such call is refused.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_header_naming_a_role_and_a_model_is_refused_at_the_first_call() {
+        let host = answered_by(&[]);
+        let error = run_with_roles(
+            &host,
+            &role_models(&[("cheap", Some("small"))]),
+            r#"
+            export const defaults = { role: "cheap", model: "other" };
+            await agent("refused");
+            "#,
+        )
+        .await
+        .expect_err("a header naming both must fail the run");
+        assert!(
+            error
+                .to_string()
+                .contains("opts.role and opts.model cannot both be given"),
+            "unexpected error: {error:?}"
+        );
+        assert!(host.agent_requests.lock().unwrap().is_empty());
+    }
+
+    /// An identified envelope and a started call's handle each say who
+    /// answered that one call, and nobody where it did not answer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_envelope_and_a_handle_say_who_answered_their_call() {
+        let host = answered_by(&[("opus", Some("claude")), ("sol", Some("gpt"))]);
+        host.agent_outputs.lock().unwrap().extend([
+            Ok(json!("enveloped")),
+            Ok(json!("handled")),
+            Err(WorkflowHostError::SchemaExhausted {
+                host_reference: None,
+                message: "SchemaExhaustedError: no valid object".into(),
+            }),
+            Err("provider unavailable".into()),
+        ]);
+        let output = run_with_roles(
+            &host,
+            &RoleModels::default(),
+            r#"
+            const envelope = await agent("a", { identity: true, label: "leg" });
+            const handle = agentStart("b");
+            const pending = handle.answeredBy;
+            const bare = await handle.result;
+            const exhausted = agentStart("c", { schema: { type: "object" } });
+            await exhausted.result;
+            const failed = agentStart("d");
+            let thrown = null;
+            try { await failed.result; } catch (error) { thrown = error.name; }
+            return {
+                envelope: envelope.answeredBy,
+                pending,
+                bare,
+                handle: handle.answeredBy,
+                exhausted: exhausted.answeredBy,
+                thrown,
+                failed: failed.answeredBy,
+            };
+            "#,
+        )
+        .await
+        .expect("answered-by run");
+        assert_eq!(
+            output,
+            json!({
+                "envelope": {"model": "opus", "family": "claude"},
+                "pending": null,
+                "bare": "handled",
+                "handle": {"model": "sol", "family": "gpt"},
+                "exhausted": null,
+                "thrown": "AgentCallError",
+                "failed": null,
+            })
+        );
+    }
+
+    /// A worker opened as a role's work runs on the role's model, and each
+    /// turn sent to it counts as the role's, whichever model answers it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_held_workers_turns_count_as_the_work_of_the_role_it_was_opened_for() {
+        let host = answered_by(&[("strong", Some("claude")), ("steady", Some("gpt"))]);
+        host.agent_outputs.lock().unwrap().extend([
+            Ok(json!("first")),
+            Ok(json!("second")),
+            Err("provider unavailable".into()),
+        ]);
+        let output = run_with_roles(
+            &host,
+            &role_models(&[("builder", Some("strong")), ("verifier", None)]),
+            r#"
+            export const defaults = { model: "header" };
+            const worker = await session({ role: "builder", label: "builder" });
+            const unanswered = worker.answeredBy;
+            await send(worker, "build");
+            const first = worker.answeredBy;
+            await send(worker, "mend");
+            const second = worker.answeredBy;
+            let thrown = null;
+            try { await send(worker, "land"); } catch (error) { thrown = error.name; }
+            let turnRole = null;
+            try { await send(worker, "again", { role: "verifier" }); }
+            catch (error) { turnRole = error.message; }
+            let both = null;
+            try { await session({ role: "builder", model: "other" }); }
+            catch (error) { both = error.name; }
+            return {
+                unanswered, first, second, afterFailure: worker.answeredBy,
+                thrown, turnRole, both, builder: roleWork("builder"),
+            };
+            "#,
+        )
+        .await
+        .expect("held worker role run");
+        assert_eq!(
+            output,
+            json!({
+                "unanswered": null,
+                "first": {"model": "strong", "family": "claude"},
+                "second": {"model": "steady", "family": "gpt"},
+                "afterFailure": null,
+                "thrown": "AgentCallError",
+                "turnRole": "'role' is fixed when a worker is created; open a new worker instead of changing it mid-session",
+                "both": "InvalidAgentOptionError",
+                "builder": {
+                    "calls": 3, "answered": 2,
+                    "models": ["strong", "steady"], "families": ["claude", "gpt"],
+                    "model": null, "family": null,
+                },
+            })
+        );
+        let opened = host.opened_workers.lock().unwrap();
+        assert_eq!(opened.len(), 1, "the refused opening reaches no host");
+        assert_eq!(opened[0].model.as_deref(), Some("strong"));
+        assert_eq!(
+            host.agent_requests.lock().unwrap()[0].model.as_deref(),
+            Some("strong")
+        );
+    }
+
+    /// The count is rebuilt from the replies alone, so a run executed again
+    /// against the same recorded replies reports the same work.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_run_executed_again_against_the_same_replies_reports_the_same_work() {
+        const SOURCE: &str = r#"
+            await agent("first", { role: "first" });
+            await parallel([() => agent("second", { role: "second" })]);
+            await agent("third", { role: "second" });
+            return {
+                first: roleWork("first"),
+                second: roleWork("second"),
+                differ: familiesDiffer("first", "second"),
+            };
+        "#;
+        let mut outputs = Vec::new();
+        for _ in 0..2 {
+            let host = answered_by(&[("opus", Some("claude")), ("sol", Some("gpt"))]);
+            host.agent_outputs.lock().unwrap().extend([
+                Ok(json!("first")),
+                Err("provider unavailable".into()),
+                Ok(json!("third")),
+            ]);
+            outputs.push(
+                run_with_roles(
+                    &host,
+                    &role_models(&[("first", None), ("second", None)]),
+                    SOURCE,
+                )
+                .await
+                .expect("role work run"),
+            );
+        }
+        assert_eq!(outputs[0], outputs[1]);
+        assert_eq!(
+            outputs[0],
+            json!({
+                "first": {
+                    "calls": 1, "answered": 1, "models": ["opus"], "families": ["claude"],
+                    "model": "opus", "family": "claude",
+                },
+                "second": {
+                    "calls": 2, "answered": 1, "models": ["sol"], "families": ["gpt"],
+                    "model": "sol", "family": "gpt",
+                },
+                "differ": true,
+            })
+        );
+    }
+
+    /// A word is a family only where the host gives that name to one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_word_is_a_family_only_where_the_host_names_one_so() {
+        let output = run_with_roles(
+            &answered_by(&[]),
+            &role_models(&[]),
+            r#"return ["claude", "gpt", "gemini", "unknown", "Claude", "", null, 7].map(isModelFamily);"#,
+        )
+        .await
+        .expect("family word run");
+        assert_eq!(
+            output,
+            json!([true, true, true, false, false, false, false, false])
+        );
+    }
+
+    /// With no host there is no agent to call, and the script still reads its
+    /// roles; the door calls are counted through is not left in its reach.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_script_with_no_host_reads_its_roles_and_holds_no_way_to_count() {
+        let output = WorkflowEngine::new(EngineLimits::default())
+            .execute_with_models(
+                r#"return { work: roleWork("reader"), door: typeof globalThis.__swageRoleWork };"#,
+                "null",
+                CancellationToken::new(),
+                None,
+                ScriptCapabilities::default(),
+                &role_models(&[("reader", None)]),
+            )
+            .await
+            .expect("unhosted run");
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap(),
+            json!({
+                "work": {
+                    "calls": 0, "answered": 0, "models": [], "families": [],
+                    "model": null, "family": null,
+                },
+                "door": "undefined",
+            })
+        );
+    }
+
+    /// What a test's script says of one call: its reply, and the model and
+    /// family recorded as answering it. A part left out is taken from the
+    /// host's lists as usual.
+    #[derive(Default)]
+    struct Scripted {
+        output: Option<Result<Value, WorkflowHostError>>,
+        answered_by: Option<(Option<String>, Option<String>)>,
+    }
+
+    /// The model and family that answer each call asking for the model
+    /// keyed: `(Some("opus-key"), "opus", Some("claude"))` has a call for
+    /// `opus-key` answered by `opus`, of the Claude family, and a `None` key
+    /// is a call naming no model.
+    type StandIns<'a> = &'a [(Option<&'a str>, &'a str, Option<&'a str>)];
+
+    fn stood_in_for(
+        stand_ins: StandIns<'_>,
+    ) -> Box<dyn Fn(&AgentCallRequest) -> Option<(Option<String>, Option<String>)> + Send + Sync>
+    {
+        let stand_ins: BTreeMap<Option<String>, (Option<String>, Option<String>)> = stand_ins
+            .iter()
+            .map(|(asked_for, model, family)| {
+                (
+                    asked_for.map(str::to_owned),
+                    (Some((*model).to_owned()), family.map(str::to_owned)),
+                )
+            })
+            .collect();
+        Box::new(move |request: &AgentCallRequest| stand_ins.get(&request.model).cloned())
+    }
+
     struct SurfaceHost {
         agent_requests: Mutex<Vec<AgentCallRequest>>,
         resolved_working_directories: Mutex<Vec<Option<String>>>,
@@ -1381,6 +2130,14 @@ mod tests {
             )>,
         >,
         agent_outputs: Mutex<VecDeque<Result<Value, WorkflowHostError>>>,
+        /// The model and family recorded as answering each call that
+        /// answers, in the order those calls settle. A call past the end of
+        /// the list is answered by a model the host cannot name.
+        answerers: Mutex<VecDeque<(Option<String>, Option<String>)>>,
+        /// What a test says of a call by reading its request, ahead of the
+        /// two lists above. It lets calls made side by side be answered by
+        /// what they asked for, whichever reaches the host first.
+        script: Option<Box<dyn Fn(&AgentCallRequest) -> Scripted + Send + Sync>>,
         workflow_calls: Mutex<Vec<WorkflowCallRequest>>,
         workflow_output: Value,
         timer_calls: Mutex<Vec<u64>>,
@@ -1408,6 +2165,8 @@ mod tests {
                 resolved_working_directories: Mutex::new(Vec::new()),
                 placement_requests: Mutex::new(Vec::new()),
                 agent_outputs: Mutex::new(VecDeque::new()),
+                answerers: Mutex::new(VecDeque::new()),
+                script: None,
                 workflow_calls: Mutex::new(Vec::new()),
                 workflow_output: Value::Null,
                 timer_calls: Mutex::new(Vec::new()),
@@ -1449,6 +2208,11 @@ mod tests {
             resolved_placement: Option<crate::host::ResolvedWorkerPlacement>,
             _: CancellationToken,
         ) -> Result<AgentCallResult, WorkflowHostError> {
+            let scripted = self
+                .script
+                .as_ref()
+                .map(|script| script(&request))
+                .unwrap_or_default();
             self.agent_requests.lock().expect("requests").push(request);
             let working_directory = resolved_placement
                 .as_ref()
@@ -1460,12 +2224,24 @@ mod tests {
             if self.agent_delay_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(self.agent_delay_ms)).await;
             }
-            let output = self
-                .agent_outputs
-                .lock()
-                .expect("outputs")
-                .pop_front()
-                .unwrap_or(Ok(json!("ok")))?;
+            let output = match scripted.output {
+                Some(output) => output,
+                None => self
+                    .agent_outputs
+                    .lock()
+                    .expect("outputs")
+                    .pop_front()
+                    .unwrap_or(Ok(json!("ok"))),
+            }?;
+            let (served_model, served_family) = match scripted.answered_by {
+                Some(answerer) => answerer,
+                None => self
+                    .answerers
+                    .lock()
+                    .expect("answerers")
+                    .pop_front()
+                    .unwrap_or_default(),
+            };
             Ok(AgentCallResult {
                 output,
                 usage: WorkflowCallUsage::Known {
@@ -1473,7 +2249,8 @@ mod tests {
                     output_tokens: 1,
                 },
                 working_directory,
-                served_model: None,
+                served_model,
+                served_family,
                 provider_route: None,
                 session_id: Some(uuid::Uuid::from_u128(0xA)),
                 thread_id: Some(uuid::Uuid::from_u128(0xB)),
@@ -2074,7 +2851,19 @@ mod tests {
         decisions: Vec<Value>,
         repair: bool,
     ) -> (Value, Arc<SurfaceHost>) {
-        let host = Arc::new(SurfaceHost::new());
+        run_pipeline_decisions_answered(source, decisions, repair, &[]).await
+    }
+
+    /// As `run_pipeline_decisions`, with the model and family the host
+    /// records as answering each worker turn, in the order the turns are
+    /// taken.
+    async fn run_pipeline_decisions_answered(
+        source: &str,
+        decisions: Vec<Value>,
+        repair: bool,
+        answerers: &[(&str, Option<&str>)],
+    ) -> (Value, Arc<SurfaceHost>) {
+        let host = answered_by(answerers);
         let verdict = json!({
             "examined": "fixture implementation and tests",
             "findings": [{"severity": "severe", "unresolved_prior": true, "description": "unfixed defect"}],
@@ -2185,6 +2974,59 @@ mod tests {
                     EventDelivery::One { event_seq: 3 },
                 ]
             );
+        }
+    }
+
+    /// A unit's staffing is read from the turns that built and verified it.
+    /// A verifier set up on another family whose turn a model of the
+    /// builder's family answered leaves a check no second family made.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_pipelines_report_the_models_that_built_and_verified() {
+        let builder = ("opus", Some("claude"));
+        let verifier = ("sol", Some("gpt"));
+        let decisions = || {
+            vec![
+                json!({"nonce": "triage1-2", "verdict": "land", "dispositions": [{"finding": 0, "disposition": "fix"}]}),
+                json!({"nonce": "triage2-3", "verdict": "land", "dispositions": [{"finding": 0, "disposition": "accept-with-note", "note": "Explicitly accept the measured residue"}]}),
+            ]
+        };
+        for source in DECISION_PIPELINES {
+            // The turns, in order: restate, build, verify, fix, verify, fix,
+            // verify, land.
+            let (output, _) = run_pipeline_decisions_answered(
+                source,
+                decisions(),
+                true,
+                &[builder, builder, verifier, builder, verifier, builder, verifier, builder],
+            )
+            .await;
+            let staffing = &output["staffing"];
+            assert_eq!(staffing["cross_family"], true, "{staffing}");
+            assert_eq!(
+                staffing["verifier"],
+                json!({
+                    "calls": 3, "answered": 3, "models": ["sol"], "families": ["gpt"],
+                    "model": "sol", "family": "gpt",
+                })
+            );
+            let made_by = staffing
+                .get("builder")
+                .or_else(|| staffing.get("writer"))
+                .expect("the role that made the unit");
+            assert_eq!(made_by["model"], "opus", "{staffing}");
+            assert_eq!(made_by["family"], "claude", "{staffing}");
+
+            let (output, _) = run_pipeline_decisions_answered(
+                source,
+                decisions(),
+                true,
+                &[builder, builder, verifier, builder, builder, builder, verifier, builder],
+            )
+            .await;
+            let staffing = &output["staffing"];
+            assert_eq!(staffing["cross_family"], false, "{staffing}");
+            assert_eq!(staffing["verifier"]["model"], Value::Null);
+            assert_eq!(staffing["verifier"]["families"], json!(["gpt", "claude"]));
         }
     }
 
@@ -2840,6 +3682,7 @@ mod tests {
                 "phase": "research",
                 "output": {"answer": "ready"},
                 "failure": null,
+                "answeredBy": {"model": null, "family": null},
             })
         );
     }
@@ -2869,6 +3712,7 @@ mod tests {
                 "phase": "research",
                 "output": null,
                 "failure": null,
+                "answeredBy": {"model": null, "family": null},
             })
         );
     }
@@ -2901,6 +3745,7 @@ mod tests {
                 "phase": "research",
                 "output": null,
                 "failure": {"message": "SchemaExhaustedError: no valid object"},
+                "answeredBy": null,
             })
         );
     }
@@ -2930,6 +3775,7 @@ mod tests {
                 "phase": "research",
                 "output": null,
                 "failure": {"message": "provider unavailable"},
+                "answeredBy": null,
             }])
         );
     }
@@ -2959,6 +3805,7 @@ mod tests {
                 "phase": "research",
                 "output": null,
                 "failure": {"message": "agent returned empty output"},
+                "answeredBy": null,
             }])
         );
     }
@@ -3274,18 +4121,34 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn shipped_judgement_wave_runs_each_pass_on_its_role_and_says_what_judged() {
-        let host = Arc::new(SurfaceHost::new());
+    /// Runs the shipped judgement wave over one high-risk session, its sweep
+    /// set up on no model of its own and its deep pass on `deep-key`, with
+    /// the caller naming `driver_family` as the family that drove. The host
+    /// answers a call by `stand_ins`.
+    async fn judgement_wave_staffing(
+        driver_family: &str,
+        stand_ins: StandIns<'_>,
+    ) -> (Value, Arc<SurfaceHost>) {
+        let answered_by = stood_in_for(stand_ins);
+        let mut host = SurfaceHost::new();
+        host.script = Some(Box::new(move |request: &AgentCallRequest| Scripted {
+            output: None,
+            answered_by: answered_by(request),
+        }));
+        let host = Arc::new(host);
+        let args = json!({
+            "driverFamily": driver_family,
+            "findingsRef": "severity vocabulary",
+            "deep": {"model": "deep-alias", "effort": "high"},
+            "sessions": [{
+                "id": "session", "evidenceDir": "/evidence", "charter": "fixture",
+                "riskTier": "high", "sampleSize": 1,
+            }],
+        });
         let output = WorkflowEngine::new(EngineLimits::default())
             .execute_with_models(
                 include_str!("../../../shipped/skills/shakedown/workflows/judgement-wave.js"),
-                r#"{
-                    "driverFamily":"gpt",
-                    "findingsRef":"severity vocabulary",
-                    "deep":{"model":"deep-alias","effort":"high"},
-                    "sessions":[{"id":"session","evidenceDir":"/evidence","charter":"fixture","riskTier":"high","sampleSize":1}]
-                }"#,
+                &args.to_string(),
                 CancellationToken::new(),
                 Some(Arc::clone(&host) as Arc<dyn WorkflowHost>),
                 ScriptCapabilities::default(),
@@ -3296,6 +4159,20 @@ mod tests {
             )
             .await
             .expect("shipped judgement wave");
+        let staffing = serde_json::from_str::<Value>(&output).unwrap()["staffing"].clone();
+        (staffing, host)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_judgement_wave_runs_each_pass_on_its_role_and_says_what_judged() {
+        let (staffing, host) = judgement_wave_staffing(
+            "gpt",
+            &[
+                (None, "sol", Some("gpt")),
+                (Some("deep-key"), "deep-key", Some("claude")),
+            ],
+        )
+        .await;
         let requests = host.agent_requests.lock().unwrap();
         let model_for = |label| {
             requests
@@ -3305,14 +4182,351 @@ mod tests {
         };
         assert_eq!(model_for("sweep:session"), None);
         assert_eq!(model_for("deep:session"), Some("deep-key"));
-        // The sweep's family is not known, so it is not called cross-family.
+        // The sweep named no model and ran on the conversation's own, which
+        // the result names. It was of the driver's family; the deep pass was
+        // not.
         assert_eq!(
-            serde_json::from_str::<Value>(&output).unwrap()["staffing"],
+            staffing,
             json!({
-                "sweep": {"model": null, "family": null, "cross_family": null},
-                "deep": {"model": "deep-key", "family": "claude", "cross_family": true},
+                "sweep": {
+                    "calls": 1, "answered": 1, "models": ["sol"], "families": ["gpt"],
+                    "model": "sol", "family": "gpt", "cross_family": false,
+                },
+                "deep": {
+                    "calls": 1, "answered": 1, "models": ["deep-key"], "families": ["claude"],
+                    "model": "deep-key", "family": "claude", "cross_family": true,
+                },
             })
         );
+    }
+
+    /// The deep pass is set up on a Claude model, and a model of the
+    /// driver's family answers in its place: the claim follows the answer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_judgement_wave_judges_by_the_model_that_answered_a_pass() {
+        let (staffing, _) = judgement_wave_staffing(
+            "gpt",
+            &[
+                (None, "sol", Some("gpt")),
+                (Some("deep-key"), "sol", Some("gpt")),
+            ],
+        )
+        .await;
+        assert_eq!(staffing["deep"]["model"], "sol");
+        assert_eq!(staffing["deep"]["cross_family"], false);
+    }
+
+    /// A word that names no family is no family to differ from, and a judge
+    /// whose family is not known differs from none.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_judgement_wave_calls_no_judge_cross_family_on_an_unknown_family() {
+        let (staffing, _) = judgement_wave_staffing(
+            "unknown",
+            &[
+                (None, "sol", Some("gpt")),
+                (Some("deep-key"), "deep-key", Some("claude")),
+            ],
+        )
+        .await;
+        assert_eq!(staffing["sweep"]["cross_family"], Value::Null);
+        assert_eq!(staffing["deep"]["cross_family"], Value::Null);
+        assert_eq!(staffing["deep"]["family"], "claude");
+
+        let (staffing, _) = judgement_wave_staffing(
+            "gpt",
+            &[
+                (None, "sol", Some("gpt")),
+                (Some("deep-key"), "house-model", None),
+            ],
+        )
+        .await;
+        assert_eq!(staffing["deep"]["model"], "house-model");
+        assert_eq!(staffing["deep"]["family"], Value::Null);
+        assert_eq!(staffing["deep"]["cross_family"], Value::Null);
+    }
+
+    /// A GPT model answers what is asked of `sol-key` and a Claude model what
+    /// is asked of `opus-key`: two readers of two families, each answered by
+    /// the model it was set up on.
+    const TWO_FAMILIES: StandIns<'static> = &[
+        (Some("sol-key"), "sol", Some("gpt")),
+        (Some("opus-key"), "opus", Some("claude")),
+    ];
+
+    /// Readers `first` and `second` set up on `sol-key` and `opus-key`, of
+    /// the GPT and Claude families.
+    fn two_readers() -> RoleModels {
+        RoleModels {
+            families: BTreeMap::from([
+                ("first".into(), "gpt".into()),
+                ("second".into(), "claude".into()),
+            ]),
+            ..role_models(&[("first", Some("sol-key")), ("second", Some("opus-key"))])
+        }
+    }
+
+    /// Runs a shipped script on a host that answers each call as `script`
+    /// says, and returns the script's result.
+    async fn run_shipped(
+        source: &str,
+        args: Value,
+        models: &RoleModels,
+        script: impl Fn(&AgentCallRequest) -> Scripted + Send + Sync + 'static,
+    ) -> Value {
+        let mut host = SurfaceHost::new();
+        host.script = Some(Box::new(script));
+        let output = WorkflowEngine::new(EngineLimits::default())
+            .execute_with_models(
+                source,
+                &args.to_string(),
+                CancellationToken::new(),
+                Some(Arc::new(host) as Arc<dyn WorkflowHost>),
+                ScriptCapabilities::default(),
+                models,
+            )
+            .await
+            .expect("shipped workflow");
+        serde_json::from_str(&output).expect("JSON result")
+    }
+
+    fn no_valid_reply() -> Result<Value, WorkflowHostError> {
+        Err(WorkflowHostError::SchemaExhausted {
+            host_reference: None,
+            message: "SchemaExhaustedError: no valid object".into(),
+        })
+    }
+
+    /// Runs the shipped draft review over one lens with the two readers set
+    /// up on two families. A call is answered by `stand_ins`, and an attack
+    /// whose label starts with one of `lost` gets no reply that validates.
+    async fn draft_review(stand_ins: StandIns<'_>, lost: &'static [&'static str]) -> Value {
+        let answered_by = stood_in_for(stand_ins);
+        run_shipped(
+            include_str!("../../../shipped/skills/commission/workflows/draft-review.js"),
+            json!({"draft": "Notes are kept.", "lenses": ["consistency"]}),
+            &two_readers(),
+            move |request: &AgentCallRequest| {
+                let label = request.label.as_deref().unwrap_or_default();
+                let output = if lost.iter().any(|prefix| label.starts_with(prefix)) {
+                    no_valid_reply()
+                } else if label.starts_with("attack:") {
+                    Ok(json!({"findings": [{"severity": "material", "claim": "two clauses disagree"}]}))
+                } else {
+                    Ok(json!({
+                        "material_findings": [], "reopen_prompts": [],
+                        "traceability_gaps": [], "held_findings_count": 0,
+                    }))
+                };
+                Scripted {
+                    output: Some(output),
+                    answered_by: answered_by(request),
+                }
+            },
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_draft_review_names_the_models_that_read_the_draft() {
+        let output = draft_review(TWO_FAMILIES, &[]).await;
+        assert_eq!(output["cross_family"], true, "{output}");
+        assert_eq!(
+            output["readers"],
+            json!({
+                "first": {
+                    "calls": 2, "answered": 2, "models": ["sol"], "families": ["gpt"],
+                    "model": "sol", "family": "gpt", "attacks": 1, "attacks_answered": 1,
+                },
+                "second": {
+                    "calls": 2, "answered": 2, "models": ["opus"], "families": ["claude"],
+                    "model": "opus", "family": "claude", "attacks": 1, "attacks_answered": 1,
+                },
+            })
+        );
+        assert_eq!(output["findings"][0]["by"], "first");
+        assert_eq!(output["findings"][0]["family"], "gpt");
+        assert_eq!(output["findings"][1]["family"], "claude");
+        assert_eq!(output["reviews"][0]["family"], "gpt");
+    }
+
+    /// One reader's attacks all fail and its merge still answers: both
+    /// readers worked, on two families, and only one of them read the draft.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_draft_review_claims_no_second_family_where_one_readers_attacks_all_failed() {
+        let output = draft_review(TWO_FAMILIES, &["attack:first"]).await;
+        assert_eq!(output["cross_family"], false, "{output}");
+        let first = &output["readers"]["first"];
+        assert_eq!(first["attacks"], 1);
+        assert_eq!(first["attacks_answered"], 0);
+        assert_eq!(first["answered"], 1, "its merge answered: {first}");
+        assert_eq!(first["family"], "gpt");
+        assert_eq!(output["readers"]["second"]["attacks_answered"], 1);
+    }
+
+    /// The second reader is set up on a Claude model and a GPT model answers
+    /// in its place.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_draft_review_claims_no_second_family_where_one_family_answered_for_both() {
+        let output = draft_review(
+            &[
+                (Some("sol-key"), "sol", Some("gpt")),
+                (Some("opus-key"), "sol", Some("gpt")),
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(output["cross_family"], false, "{output}");
+        assert_eq!(output["readers"]["second"]["model"], "sol");
+        assert_eq!(output["readers"]["second"]["family"], "gpt");
+    }
+
+    /// Runs the shipped grounding over two candidates, each judged built by
+    /// its finder and confirmed by its verifier. The first reader finds the
+    /// first candidate and verifies the second. A call is answered by the
+    /// model it asked for, except that `strays` names who answers a call
+    /// whose label starts with its first part.
+    async fn grounding(strays: &'static [(&'static str, &'static str, &'static str)]) -> Value {
+        let answered_by = stood_in_for(TWO_FAMILIES);
+        run_shipped(
+            include_str!("../../../shipped/skills/commission/workflows/grounding.js"),
+            json!({
+                "repo": "/repo",
+                "candidates": [
+                    {"id": "c1", "feature": "Notes are kept."},
+                    {"id": "c2", "feature": "Notes are found again."},
+                ],
+            }),
+            &two_readers(),
+            move |request: &AgentCallRequest| {
+                let label = request.label.as_deref().unwrap_or_default();
+                let output = if label.starts_with("verify:") {
+                    json!({
+                        "confirmed_built": true, "reason": "it is there",
+                        "evidence": "src/notes.rs", "out_of_scope_concerns": "",
+                    })
+                } else {
+                    json!({
+                        "built": "built", "evidence": "src/notes.rs",
+                        "files": ["src/notes.rs"], "observed_vs_inferred": "observed",
+                    })
+                };
+                let stray = strays
+                    .iter()
+                    .find(|(prefix, _, _)| label.starts_with(prefix))
+                    .map(|(_, model, family)| {
+                        (Some((*model).to_owned()), Some((*family).to_owned()))
+                    });
+                Scripted {
+                    output: Some(Ok(output)),
+                    answered_by: stray.or_else(|| answered_by(request)),
+                }
+            },
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_grounding_sheds_what_two_families_found_and_confirmed() {
+        let output = grounding(&[]).await;
+        assert_eq!(output["cross_family"], true, "{output}");
+        let list = output["cut_keep_list"].as_array().expect("cut/keep list");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["verdict"], "shed", "{output}");
+        assert_eq!(list[0]["finder"], "first");
+        assert_eq!(list[0]["finder_family"], "gpt");
+        assert_eq!(list[0]["verifier_family"], "claude");
+        assert_eq!(list[0]["cross_family"], true);
+        assert_eq!(list[1]["verdict"], "shed", "{output}");
+        assert_eq!(list[1]["finder_family"], "claude");
+        assert_eq!(list[1]["verifier_family"], "gpt");
+    }
+
+    /// The first reader's confirm of the second candidate is answered by a
+    /// model of the family that found it. That candidate is kept; the other,
+    /// found and confirmed by two families, still sheds.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_grounding_keeps_a_candidate_one_family_found_and_confirmed() {
+        let output = grounding(&[("verify:first", "opus", "claude")]).await;
+        let list = output["cut_keep_list"].as_array().expect("cut/keep list");
+        assert_eq!(list[0]["verdict"], "shed", "{output}");
+        assert_eq!(list[0]["cross_family"], true);
+        assert_eq!(list[1]["verdict"], "keep", "{output}");
+        assert_eq!(list[1]["confirmed_built"], true);
+        assert_eq!(list[1]["finder_family"], "claude");
+        assert_eq!(list[1]["verifier_family"], "claude");
+        assert_eq!(list[1]["cross_family"], false);
+        // Over the whole run the first reader answered from both families.
+        assert_eq!(output["cross_family"], false);
+        assert_eq!(output["readers"]["first"]["family"], Value::Null);
+    }
+
+    /// Runs the shipped commitment audit over one transcript and one
+    /// commitment, its readers set up on two families and its miners on the
+    /// models given.
+    async fn commitment_audit(miners: [&str; 2]) -> Value {
+        let answered_by = stood_in_for(&[
+            (Some("sol-key"), "sol", Some("gpt")),
+            (Some("opus-key"), "opus", Some("claude")),
+            (Some("light-key"), "haiku", Some("claude")),
+        ]);
+        run_shipped(
+            include_str!("../../../shipped/skills/commission/workflows/commitment-audit.js"),
+            json!({
+                "transcripts": ["transcript.jsonl"],
+                "commitments": [{"id": "C1", "text": "Notes are kept."}],
+            }),
+            &role_models(&[
+                ("miner.first", Some(miners[0])),
+                ("miner.second", Some(miners[1])),
+                ("reader.first", Some("sol-key")),
+                ("reader.second", Some("opus-key")),
+            ]),
+            move |request: &AgentCallRequest| {
+                let label = request.label.as_deref().unwrap_or_default();
+                let output = if label.starts_with("mine:") {
+                    json!({
+                        "read_complete": true, "read_note": "",
+                        "wants": [{"want": "notes are kept", "quote": "keep my notes"}],
+                    })
+                } else if label.starts_with("diff:") {
+                    json!({"unmatched": [], "out_of_scope_concerns": ""})
+                } else {
+                    json!({
+                        "cheapest_implementation": "a file", "hollow": false,
+                        "covered_by_siblings": "", "reason": "the words force it",
+                        "out_of_scope_concerns": "",
+                    })
+                };
+                Scripted {
+                    output: Some(Ok(output)),
+                    answered_by: answered_by(request),
+                }
+            },
+        )
+        .await
+    }
+
+    /// Two readers of two families stand over two miners of one: the audit
+    /// was read by a second family and mined by only one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_commitment_audit_claims_a_second_family_only_where_it_mined_and_read() {
+        let output = commitment_audit(["light-key", "light-key"]).await;
+        assert_eq!(output["reading_cross_family"], true, "{output}");
+        assert_eq!(output["mining_cross_family"], false, "{output}");
+        assert_eq!(output["cross_family"], false);
+        assert_eq!(
+            output["miners"]["first"],
+            json!({
+                "calls": 1, "answered": 1, "models": ["haiku"], "families": ["claude"],
+                "model": "haiku", "family": "claude",
+            })
+        );
+        assert_eq!(output["readers"]["first"]["model"], "sol");
+        assert_eq!(output["hollow_verdicts"][0]["family"], "gpt");
+
+        let output = commitment_audit(["sol-key", "opus-key"]).await;
+        assert_eq!(output["mining_cross_family"], true, "{output}");
+        assert_eq!(output["cross_family"], true);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3488,6 +4702,7 @@ mod tests {
                     "phase": "research",
                     "output": null,
                     "failure": {"message": "SchemaExhaustedError: no valid object"},
+                    "answeredBy": null,
                 }],
                 "laterStageRan": false,
             })
@@ -3533,6 +4748,7 @@ mod tests {
                     "phase": "research",
                     "output": null,
                     "failure": {"message": "agent returned empty output"},
+                    "answeredBy": null,
                 }],
                 "laterStageRan": false,
             })

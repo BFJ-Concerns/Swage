@@ -10,7 +10,13 @@ export type WorkflowAgentCallDetail = { agent_definition_id?: string | null, ses
 /**
  * The resolved state of the isolated worktree after the worker settled.
  */
-worktree?: WorkflowWorktreeCompletion | null, served_model?: string | null, provider_route?: string | null,
+worktree?: WorkflowWorktreeCompletion | null, served_model?: string | null,
+/**
+ * The vendor family of the model that answered, as the call recorded it
+ * when it settled. Absent where that model's name says no family and
+ * for a call recorded before the family was kept.
+ */
+served_family?: string | null, provider_route?: string | null,
 /**
  * What the call spent, or why that is not known. A call the provider
  * reported no usage for reads as unavailable with a reason, so budget

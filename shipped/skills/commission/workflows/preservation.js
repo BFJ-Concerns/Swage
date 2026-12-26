@@ -19,21 +19,22 @@ export const meta = {
 };
 
 const READERS = ["first", "second"];
-// What each reader ran on, for whoever reads the result: a finding counts as
-// cross-family only where both families are known and differ.
-const readers = Object.fromEntries(
-  READERS.map((name) => [name, { model: workerModel(name), family: workerFamily(name) }]),
-);
-const crossFamily = Boolean(readers.first.family && readers.second.family
-  && readers.first.family !== readers.second.family);
-if (!crossFamily)
-  log("[staffing] the two readers are not known to be of different model families; name one of each in args.models.first and args.models.second for a cross-family review");
+// Before any reader has run, all that is known is what each is set up on.
+// Which models read and adjudicated is reported from the calls that came
+// back, at the end of the run.
+const setUpToDiffer = Boolean(workerFamily("first") && workerFamily("second")
+  && workerFamily("first") !== workerFamily("second"));
+if (!setUpToDiffer)
+  log("[staffing] the two readers are not set up on models of different families; name one of each in args.models.first and args.models.second for a cross-family review");
 
 // Adversarial reading is priced at high effort on a Claude model and at the
-// resting level on any other (references/effort-calibration.md).
-const readerEffort = (name) => (readers[name].family === "claude" ? "high" : "medium");
+// resting level on any other (references/effort-calibration.md). The effort
+// is chosen before the reader runs, so it goes by the model it is set up on.
+const readerEffort = (name) => (workerFamily(name) === "claude" ? "high" : "medium");
+// Every call a reader makes is named as its role's work, so the run can say
+// at its end which models answered for each reader.
 const WORKER = Object.fromEntries(
-  READERS.map((name) => [name, () => ({ model: workerModel(name), effort: readerEffort(name) })]),
+  READERS.map((name) => [name, () => ({ role: name, effort: readerEffort(name) })]),
 );
 
 // Run this before the sign-off read whenever a run shed something or materially rewrote
@@ -70,6 +71,10 @@ const WORKER = Object.fromEntries(
 //
 // OUTPUT (the run's result): { readers, cross_family, blind_findings[], adjudications: [ { reader, family, adjudications[],
 // claim_adjudications[], additional_issues[] } ] } — one entry per adjudicating reader.
+// readers gives, for each of the two, the model and family that answered its calls (null
+// where more than one did, none answered, or the family is not known) and how many of its
+// calls answered. cross_family is true only where both readers' blind passes and both
+// adjudications came back, from models of known families that are not the same.
 // The main session reads both entries, reinstates confirmed losses and additional issues,
 // and takes unsettled additions and collisions back through the handshake (sign-off
 // input, not commentary), surfacing disputed ones to the human.
@@ -501,7 +506,7 @@ const blind = (
         ...WORKER[reader](),
         schema: blindSchema,
         label: `blind:${reader}`,
-      }).then((b) => (b ? { reader, family: readers[reader].family, ...b } : null));
+      }).then((b) => (b ? { reader, ...b } : null));
     }),
   )
 ).filter(Boolean);
@@ -576,7 +581,6 @@ const adjudicate = async (reader) => {
   if (parts.length === 0) return null;
   return {
     reader,
-    family: readers[reader].family,
     adjudications: parts.flatMap((p) => p.adjudications || []),
     claim_adjudications: parts.flatMap((p) => p.claim_adjudications || []),
     additional_issues: parts.flatMap((p) => p.additional_issues || []),
@@ -599,4 +603,21 @@ for (const a of adjudications) {
   }
 }
 
-return { readers, cross_family: crossFamily, blind_findings: blind, adjudications };
+// What each reader ran on, from the calls that answered, for whoever reads
+// the result. Both halves of the check are owed by both readers: a reader
+// whose blind pass or adjudication never came back leaves the other's
+// standing alone.
+const readers = Object.fromEntries(READERS.map((name) => [name, roleWork(name)]));
+const crossFamily = blind.length === READERS.length
+  && adjudications.length === READERS.length
+  && familiesDiffer("first", "second");
+if (!crossFamily)
+  log(`[staffing] this review is not one by two model families: ${blind.length} of ${READERS.length} blind passes and ${adjudications.length} of ${READERS.length} adjudications came back, and the readers answered from the families [${readers.first.families.join(", ")}] and [${readers.second.families.join(", ")}]`);
+const withFamily = ({ reader, ...rest }) => ({ reader, family: readers[reader].family, ...rest });
+
+return {
+  readers,
+  cross_family: crossFamily,
+  blind_findings: blind.map(withFamily),
+  adjudications: adjudications.map(withFamily),
+};

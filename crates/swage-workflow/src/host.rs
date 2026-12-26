@@ -169,6 +169,13 @@ pub struct AgentCallResult {
     /// The catalogue model that supplied this call's output.
     #[serde(default)]
     pub served_model: Option<String>,
+    /// The vendor family of the model that supplied this call's output, read
+    /// from the record of the turn that ran. `None` where that model's name
+    /// says no family, and for a call journalled before the family was
+    /// recorded: a replayed call keeps what its journal says and is never
+    /// classified again against the catalogue of the day.
+    #[serde(default)]
+    pub served_family: Option<String>,
     /// The provider route that supplied this call's output.
     #[serde(default)]
     pub provider_route: Option<String>,

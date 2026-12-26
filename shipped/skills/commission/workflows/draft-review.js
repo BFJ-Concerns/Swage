@@ -16,21 +16,22 @@ export const meta = {
 };
 
 const READERS = ["first", "second"];
-// What each reader ran on, for whoever reads the result: a finding counts as
-// cross-family only where both families are known and differ.
-const readers = Object.fromEntries(
-  READERS.map((name) => [name, { model: workerModel(name), family: workerFamily(name) }]),
-);
-const crossFamily = Boolean(readers.first.family && readers.second.family
-  && readers.first.family !== readers.second.family);
-if (!crossFamily)
-  log("[staffing] the two readers are not known to be of different model families; name one of each in args.models.first and args.models.second for a cross-family review");
+// Before any reader has run, all that is known is what each is set up on.
+// Which models read the draft is reported from the calls that came back, at
+// the end of the run.
+const setUpToDiffer = Boolean(workerFamily("first") && workerFamily("second")
+  && workerFamily("first") !== workerFamily("second"));
+if (!setUpToDiffer)
+  log("[staffing] the two readers are not set up on models of different families; name one of each in args.models.first and args.models.second for a cross-family review");
 
 // Adversarial reading is priced at high effort on a Claude model and at the
-// resting level on any other (references/effort-calibration.md).
-const readerEffort = (name) => (readers[name].family === "claude" ? "high" : "medium");
+// resting level on any other (references/effort-calibration.md). The effort
+// is chosen before the reader runs, so it goes by the model it is set up on.
+const readerEffort = (name) => (workerFamily(name) === "claude" ? "high" : "medium");
+// Every call a reader makes is named as its role's work, so the run can say
+// at its end which models answered for each reader.
 const WORKER = Object.fromEntries(
-  READERS.map((name) => [name, () => ({ model: workerModel(name), effort: readerEffort(name) })]),
+  READERS.map((name) => [name, () => ({ role: name, effort: readerEffort(name) })]),
 );
 
 // Run this shortly before the sign-off read, scaled by the size of the change.
@@ -60,10 +61,15 @@ const WORKER = Object.fromEntries(
 //   }
 //
 // OUTPUT (the run's result): { readers, cross_family, lenses, findings[], reviews[] }. readers
-// gives the model and family each of the two ran on. Each raw finding carries the lens and
-// reader (`by`) that produced it, so per-lens performance is readable after the
-// run. The main session reads the merged reviews, applies the reconciliation beat, and
-// relays material items to the human.
+// gives, for each of the two, the model and family that answered its calls (null where
+// more than one did, or the family is not known), how many calls it made and how many
+// answered, and how many of its attacks came back (attacks_answered of attacks).
+// cross_family is true only where attacks came back from both readers, from models of
+// known families that are not the same: a reader whose attacks all failed read nothing,
+// however its merges went. Each raw finding carries the lens and
+// reader (`by`) that produced it, with the family of the model that found it, so per-lens
+// performance is readable after the run. The main session reads the merged reviews,
+// applies the reconciliation beat, and relays material items to the human.
 
 const cfg = args || {};
 const draft = cfg.draft || "";
@@ -279,20 +285,27 @@ const raw = (
   await parallel(
     lensRuns.map((r) => () => {
       dispatching(`attack:${r.reader}:${r.i}`, "re-briefed", "one fresh attacker per lens and reader: an attacker sharing another lens's context would attack through that lens too, and the per-lens performance the reconciliation reads would blur");
-      return agent(attackPrompt(r.lens), {
+      // Started with a handle, which says which model answered this attack.
+      const attack = agentStart(attackPrompt(r.lens), {
         ...WORKER[r.reader](),
         schema: findingSchema,
         label: `attack:${r.reader}:${r.i}`,
-      }).then((res) => (res ? { reader: r.reader, lens: r.lens, ...res } : null));
+      });
+      return attack.result.then((res) =>
+        (res ? { reader: r.reader, lens: r.lens, answeredBy: attack.answeredBy, ...res } : null));
     }),
   )
 ).filter(Boolean);
+// The models that answered each reader's attacks: the reading the claim of a
+// second family is about.
+const attacksAnsweredBy = (reader) =>
+  raw.filter((r) => r.reader === reader).map((r) => r.answeredBy);
 
 // Keep lens attribution alongside reader attribution: the reconciliation beat
 // reads per-lens performance (material vs noise), which is impossible to
 // reconstruct once findings are flattened.
 const allFindings = raw.flatMap((r) =>
-  (r.findings || []).map((f) => ({ ...f, lens: r.lens, by: r.reader, family: readers[r.reader].family })),
+  (r.findings || []).map((f) => ({ ...f, lens: r.lens, by: r.reader, family: r.answeredBy.family })),
 );
 log(`${allFindings.length} raw findings from ${raw.length}/${lensRuns.length} attackers`);
 
@@ -367,12 +380,26 @@ const treeMerge = async (reader) => {
   };
 };
 
-const reviews = (
+const merged = (
   await parallel(
     READERS.map((reader) => () =>
-      treeMerge(reader).then((m) => (m ? { reader, family: readers[reader].family, ...m } : null)),
+      treeMerge(reader).then((m) => (m ? { reader, ...m } : null)),
     ),
   )
 ).filter(Boolean);
+
+// What each reader ran on, from the calls that answered, for whoever reads
+// the result.
+const readers = Object.fromEntries(
+  READERS.map((name) => [name, {
+    ...roleWork(name),
+    attacks: lenses.length,
+    attacks_answered: attacksAnsweredBy(name).length,
+  }]),
+);
+const reviews = merged.map(({ reader, ...m }) => ({ reader, family: readers[reader].family, ...m }));
+const crossFamily = familiesDiffer(attacksAnsweredBy("first"), attacksAnsweredBy("second"));
+if (!crossFamily)
+  log(`[staffing] this review is not one by two model families: attacks came back from ${readers.first.attacks_answered} of ${readers.first.attacks} for the first reader and ${readers.second.attacks_answered} of ${readers.second.attacks} for the second, from the families [${readers.first.families.join(", ")}] and [${readers.second.families.join(", ")}]`);
 
 return { readers, cross_family: crossFamily, lenses, findings: allFindings, reviews };

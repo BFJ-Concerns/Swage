@@ -234,8 +234,12 @@ async fn every_shipped_workflow_starts_on_an_install_with_several_models() {
         .await;
 }
 
+/// Both readers' models are asked, and neither gives a reply the review can
+/// use: every worker here answers with one word. The review then reports
+/// what came back, which is nothing from either, and makes no claim of a
+/// second family on the strength of how it was set up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_review_runs_on_the_two_models_its_starter_names_and_says_so() {
+async fn a_review_runs_on_the_two_models_its_starter_names_and_claims_only_what_came_back() {
     let (state, storage, served) =
         installation(&["house-model", "claude-opus-5-5", "gpt-6.1-sol"]).await;
     let topic = storage.general_scope().await.expect("topic");
@@ -258,15 +262,22 @@ async fn a_review_runs_on_the_two_models_its_starter_names_and_says_so() {
         served.take(),
         ["claude-opus-5-5".to_owned(), "gpt-6.1-sol".to_owned()].into()
     );
-    let output = run.final_output.expect("review output");
-    assert_eq!(output["cross_family"], true);
     assert_eq!(
-        output["readers"],
-        json!({
-            "first": {"model": "served/gpt-6.1-sol", "family": "gpt"},
-            "second": {"model": "served/claude-opus-5-5", "family": "claude"},
-        })
+        run.models.roles["first"].as_deref(),
+        Some("served/gpt-6.1-sol")
     );
+    assert_eq!(run.models.role_families["first"], "gpt");
+    assert_eq!(run.models.role_families["second"], "claude");
+    let output = run.final_output.expect("review output");
+    assert_eq!(output["cross_family"], false, "{output}");
+    for reader in ["first", "second"] {
+        let read = &output["readers"][reader];
+        assert_eq!(read["attacks"], 1, "{output}");
+        assert_eq!(read["attacks_answered"], 0, "{output}");
+        assert_eq!(read["answered"], 0, "{output}");
+        assert_eq!(read["model"], Value::Null, "{output}");
+        assert_eq!(read["family"], Value::Null, "{output}");
+    }
 }
 
 /// The commitment audit marks its mining light and leaves its judgement on

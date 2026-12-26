@@ -81,11 +81,14 @@ export const meta = {
 //     "existing": "optional: the settled design text to compare against — never shown to designers. Omit it to run derivation only (the greenfield counterpoint case, where the comparison is the conversation itself)."
 //   }
 //
-// OUTPUT (the run's result): { designs[], comparisons[], cross_family }. Each design entry carries the
+// OUTPUT (the run's result): { designs[], comparisons[], cross_family, designer, readers }. Each design entry carries the
 // document's file path (in the run directory), the designer's own load-bearing choices,
 // and any amendments it proposed to earlier chunks. Comparisons (one per reader, naming the
-// model family it ran on, when `existing` was supplied; cross_family is null without it)
-// report convergences, divergences, and open questions. The main
+// family of the model that answered it, when `existing` was supplied; cross_family is null
+// without it, and otherwise true only where the two comparisons came back from models of
+// known, different families) report convergences, divergences, and open questions. designer
+// and readers give the model and family that answered each role's calls and how many
+// answered (readers is null without `existing`). The main
 // session relays both to the user — convergence as validation, divergence as findings —
 // and the amendments are settled explicitly, never silently absorbed.
 
@@ -293,7 +296,7 @@ for (const chunk of chunks) {
     ? "a later chunk takes the earlier blind output as a fixed contract read from disk, not as its own memory of deriving it: a designer continuing its own session would warp the new chunk around reasoning the contract never recorded"
     : "the first designer opens blind by construction in the empty run directory");
   const result = await agent(designPrompt(chunk, designs), {
-    model: workerModel("designer"),
+    role: "designer",
     effort: "high",
     cwd: runDir,
     schema: designSchema,
@@ -311,37 +314,40 @@ for (const chunk of chunks) {
 // documents from disk — two fixed documents per worker, bounded by construction.
 let comparisons = [];
 let comparisonCrossFamily = null;
+let readers = null;
 if (existing) {
   phase("compare");
   const READERS = ["first", "second"];
-  // What each reader ran on, for whoever reads the result: a finding counts as
-  // cross-family only where both families are known and differ.
-  const readers = Object.fromEntries(
-    READERS.map((name) => [name, { model: workerModel(name), family: workerFamily(name) }]),
-  );
-  const crossFamily = Boolean(readers.first.family && readers.second.family
-    && readers.first.family !== readers.second.family);
-  if (!crossFamily)
-    log("[staffing] the two readers are not known to be of different model families; name one of each in args.models.first and args.models.second for a cross-family comparison");
-  comparisonCrossFamily = crossFamily;
+  // Before either reader has run, all that is known is what each is set up
+  // on. Which models compared is reported from the calls that came back.
+  const setUpToDiffer = Boolean(workerFamily("first") && workerFamily("second")
+    && workerFamily("first") !== workerFamily("second"));
+  if (!setUpToDiffer)
+    log("[staffing] the two readers are not set up on models of different families; name one of each in args.models.first and args.models.second for a cross-family comparison");
 
   // Adversarial reading is priced at high effort on a Claude model and at the
-  // resting level on any other (references/effort-calibration.md).
-  const readerEffort = (name) => (readers[name].family === "claude" ? "high" : "medium");
-  comparisons = (
+  // resting level on any other (references/effort-calibration.md). The effort
+  // is chosen before the reader runs, so it goes by the model it is set up on.
+  const readerEffort = (name) => (workerFamily(name) === "claude" ? "high" : "medium");
+  const compared = (
     await parallel(
       READERS.map((reader) => () => {
         dispatching(`compare:${reader}`, "re-briefed", "the comparison is a fresh read of two finished texts; a designer comparing its own document would defend it");
         return agent(comparisonPrompt(designs), {
-          model: workerModel(reader),
+          role: reader,
           effort: readerEffort(reader),
           cwd: runDir,
           schema: comparisonSchema,
           label: `compare:${reader}`,
-        }).then((c) => (c ? { reader, family: readers[reader].family, ...c } : null));
+        }).then((c) => (c ? { reader, ...c } : null));
       }),
     )
   ).filter(Boolean);
+  // What each reader ran on, from the call that answered, for whoever reads
+  // the result.
+  readers = Object.fromEntries(READERS.map((name) => [name, roleWork(name)]));
+  comparisons = compared.map(({ reader, ...c }) => ({ reader, family: readers[reader].family, ...c }));
+  comparisonCrossFamily = familiesDiffer("first", "second");
   // Two independent reads are the point: a lost comparator is a failed run, not a
   // quietly thinner result the main session would read as complete.
   if (comparisons.length < 2) {
@@ -353,4 +359,10 @@ if (existing) {
   log("no settled design supplied — derivation only; the comparison is the conversation's job");
 }
 
-return { designs, comparisons, cross_family: comparisonCrossFamily };
+return {
+  designs,
+  comparisons,
+  cross_family: comparisonCrossFamily,
+  designer: roleWork("designer"),
+  readers,
+};

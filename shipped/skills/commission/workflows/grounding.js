@@ -4,8 +4,9 @@
 // remembers), then — only for the candidates judged built, the shed direction
 // that deletes intent — the OTHER reader independently verifies the claim
 // before it is allowed to shed. Returns a cut/keep list; a feature sheds only
-// on a positive find AND a cross-family confirm, so a run whose two readers are
-// not known to be of different families keeps everything.
+// on a positive find AND a cross-family confirm, judged on the two models that
+// answered for that feature, so a find and a confirm that did not come from
+// models of two known, different families keep it.
 
 export const meta = {
   // Each role runs on the model the caller names for it under args.models,
@@ -18,15 +19,19 @@ export const meta = {
 };
 
 const READERS = ["first", "second"];
-// What each reader ran on, for whoever reads the result: a finding counts as
-// cross-family only where both families are known and differ.
-const readers = Object.fromEntries(
-  READERS.map((name) => [name, { model: workerModel(name), family: workerFamily(name) }]),
-);
-const crossFamily = Boolean(readers.first.family && readers.second.family
-  && readers.first.family !== readers.second.family);
-if (!crossFamily)
-  log("[staffing] the two readers are not known to be of different model families; name one of each in args.models.first and args.models.second for a cross-family confirm, without which nothing sheds");
+// Before any reader has run, all that is known is what each is set up on.
+// Whether a confirm was cross-family is judged on the models that answered.
+const setUpToDiffer = Boolean(workerFamily("first") && workerFamily("second")
+  && workerFamily("first") !== workerFamily("second"));
+if (!setUpToDiffer)
+  log("[staffing] the two readers are not set up on models of different families; name one of each in args.models.first and args.models.second for a cross-family confirm, without which nothing sheds");
+// What each reader ran on, from the calls that answered, and whether the two
+// readers' work as a whole came from two families: for whoever reads the
+// result. A shed is decided per candidate, below, and not on this.
+const staffingReport = () => ({
+  readers: Object.fromEntries(READERS.map((name) => [name, roleWork(name)])),
+  cross_family: familiesDiffer("first", "second"),
+});
 
 // This is shedding's beat 2 (see references/shedding-workflow.md).
 // Workers must read the real code: the repo path arrives as an arg and every
@@ -57,10 +62,16 @@ if (!crossFamily)
 //     ]
 //   }
 //
-// OUTPUT (the run's result): { repo, readers, cross_family, cut_keep_list[] }. readers gives
-// the model and family each of the two ran on. Each entry carries the verdict
-// (shed|keep), the finder's build judgement and evidence, and — for the built set — the
-// cross-family verifier's confirmation and evidence. The main session sheds the "shed"
+// OUTPUT (the run's result): { repo, readers, cross_family, cut_keep_list[] }. readers gives,
+// for each of the two, the model and family that answered its calls (null where more than
+// one did, none answered, or the family is not known) and how many of its calls answered;
+// cross_family says whether the two readers' answers came from two known, different
+// families over the whole run. Each entry carries the verdict
+// (shed|keep), the finder's build judgement and evidence, the family that answered as
+// finder (finder_family) and — for the built set — the
+// cross-family verifier's confirmation and evidence, the family that answered as verifier
+// (verifier_family) and whether that confirm was cross-family (cross_family; null where no
+// verifier ran). The main session sheds the "shed"
 // entries, keeps and reports the rest, and surfaces any finder/verifier disagreement to the
 // human rather than resolving it silently. The cut_keep_list is also the
 // `deliberate_changes.cut_keep_list` input the preservation workflow expects.
@@ -77,7 +88,7 @@ const candidates = Array.isArray(cfg.candidates) ? cfg.candidates : [];
 if (!repo) throw new Error("grounding needs a repo path for the workers to investigate");
 if (candidates.length === 0) {
   // An empty sweep is a valid answer — nothing to ground, nothing to shed.
-  return { repo, readers, cross_family: crossFamily, cut_keep_list: [] };
+  return { repo, ...staffingReport(), cut_keep_list: [] };
 }
 
 // Load-balance the finders 50/50 so neither reader dominates the fact pool; the verifier is
@@ -202,13 +213,15 @@ const results = await pipeline(
   (item) => {
     const finder = finderFor(item.i);
     dispatching(`find:${finder}:${item.i}`, "re-briefed", "each candidate is found blind by one reader; a finder sharing another candidate's context would read the code with expectations");
-    return agent(findPrompt(item), {
-      model: workerModel(finder),
+    // Started with a handle, which says which model answered this find.
+    const find = agentStart(findPrompt(item), {
+      role: finder,
       effort: "medium",
       cwd: repo,
       schema: findingSchema,
       label: `find:${finder}:${item.i}`,
-    }).then((finding) => ({ item, finder, finding }));
+    });
+    return find.result.then((finding) => ({ item, finder, finding, found_by: find.answeredBy }));
   },
   // Stage 2 — VERIFY, but only the shed direction. Not-built/partial/unknown keep without
   // spending a second check; "built" is confirmed by the OTHER reader before it sheds.
@@ -219,8 +232,11 @@ const results = await pipeline(
         item,
         finder: prev ? prev.finder : null,
         finding: null,
+        found_by: null,
         verifier: null,
         verification: null,
+        verified_by: null,
+        confirm_cross_family: null,
         verdict: "keep",
         reason: "finder produced no result; kept (never shed without evidence)",
       };
@@ -232,35 +248,47 @@ const results = await pipeline(
         ...prev,
         verifier: null,
         verification: null,
+        verified_by: null,
+        confirm_cross_family: null,
         verdict: "keep",
         reason: `finder judged "${finding.built}"`,
       };
     }
     const verifier = other(prev.finder);
     dispatching(`verify:${verifier}:${item.i}`, "re-briefed", "the verifier is the other reader by design and reads the code itself: a finder continuing into its own verification would confirm its own call");
-    return agent(verifyPrompt(item, finding), {
-      model: workerModel(verifier),
+    const verify = agentStart(verifyPrompt(item, finding), {
+      role: verifier,
       // An adversarial re-derivation whose "yes" deletes intent from the
       // contract earns the step up from the finders' effort.
       effort: "high",
       cwd: repo,
       schema: verifySchema,
       label: `verify:${verifier}:${item.i}`,
-    }).then((verification) => ({
-      ...prev,
-      verifier,
-      verification,
-      // Shed ONLY on a positive find AND a cross-family confirm. Anything else keeps.
-      verdict: crossFamily && verification && verification.confirmed_built === true ? "shed" : "keep",
-      reason:
-        verification == null
-          ? "verification inconclusive; kept (built unconfirmed)"
-          : verification.confirmed_built
-            ? crossFamily
-              ? "built (finder) and confirmed built (cross-family verifier)"
-              : "built (finder) and confirmed built, but the two readers are not known to be of different model families; kept (a shed needs a cross-family confirm)"
-            : `finder said built, but the verifier did not confirm: ${verification.reason}`,
-    }));
+    });
+    return verify.result.then((verification) => {
+      // Judged on the two calls behind this one candidate: the model that
+      // answered as its finder and the one that answered as its verifier. A
+      // reader whose model was changed mid-run is caught here, where the
+      // readers' set-up would not show it.
+      const crossFamily = familiesDiffer(prev.found_by, verify.answeredBy);
+      return {
+        ...prev,
+        verifier,
+        verification,
+        verified_by: verify.answeredBy,
+        confirm_cross_family: crossFamily,
+        // Shed ONLY on a positive find AND a cross-family confirm. Anything else keeps.
+        verdict: crossFamily && verification && verification.confirmed_built === true ? "shed" : "keep",
+        reason:
+          verification == null
+            ? "verification inconclusive; kept (built unconfirmed)"
+            : verification.confirmed_built
+              ? crossFamily
+                ? "built (finder) and confirmed built (cross-family verifier)"
+                : "built (finder) and confirmed built, but the finder and the verifier did not answer from models of two known, different families; kept (a shed needs a cross-family confirm)"
+              : `finder said built, but the verifier did not confirm: ${verification.reason}`,
+      };
+    });
   },
 );
 
@@ -281,7 +309,10 @@ const cut_keep_list = results.map((r, i) => {
       verdict: "keep",
       built: "unknown",
       finder: null,
+      finder_family: null,
       verifier: null,
+      verifier_family: null,
+      cross_family: null,
       confirmed_built: null,
       finder_evidence: null,
       finder_files: null,
@@ -297,7 +328,10 @@ const cut_keep_list = results.map((r, i) => {
     verdict: r.verdict, // "shed" | "keep"
     built: r.finding ? r.finding.built : "unknown",
     finder: r.finder || null,
+    finder_family: r.found_by ? r.found_by.family : null,
     verifier: r.verifier || null,
+    verifier_family: r.verified_by ? r.verified_by.family : null,
+    cross_family: r.confirm_cross_family,
     confirmed_built: r.verification ? r.verification.confirmed_built : null,
     finder_evidence: r.finding ? r.finding.evidence : null,
     finder_files: r.finding ? r.finding.files : null,
@@ -322,4 +356,4 @@ if (flagged.length) {
   log(`${flagged.length} candidate(s) carry a verifier concern about the question itself — read these before acting on the verdicts: ${flagged.map((c) => c.id).join(", ")}`);
 }
 
-return { repo, readers, cross_family: crossFamily, cut_keep_list };
+return { repo, ...staffingReport(), cut_keep_list };

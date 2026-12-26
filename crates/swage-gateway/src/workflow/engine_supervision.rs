@@ -545,6 +545,9 @@ async fn start_generation(
     let models = swage_workflow::RoleModels {
         keys: record.models.roles.clone(),
         families: record.models.role_families.clone(),
+        family_names: swage_context::working_norms::ModelFamily::names()
+            .map(str::to_owned)
+            .collect(),
     };
     // Composition is a top-level capability only: a child run (one carrying
     // parentage) gets no `workflow()`, which bounds nesting to one level.

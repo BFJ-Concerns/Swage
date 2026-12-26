@@ -59,6 +59,17 @@ impl ModelFamily {
             Self::Unknown => None,
         }
     }
+
+    /// Every family a model id can be read as. A family added to the enum
+    /// joins this list, so that whoever asks whether a word is a family's
+    /// name is asking [`Self::name`].
+    const NAMED: [Self; 3] = [Self::Claude, Self::Gpt, Self::Gemini];
+
+    /// Every name [`Self::name`] gives, for a caller that is handed a word
+    /// and must tell a family's name from any other.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Self::NAMED.into_iter().filter_map(Self::name)
+    }
 }
 
 /// What every model is told, whatever its family. It is read by every kind
@@ -494,6 +505,19 @@ mod tests {
         assert_eq!(ModelFamily::from_model_id(""), ModelFamily::Unknown);
         // "ollama" must not read as an o-series id.
         assert_eq!(ModelFamily::from_model_id("ollama"), ModelFamily::Unknown);
+    }
+
+    #[test]
+    fn the_family_names_are_those_a_model_id_can_be_given() {
+        let names = ModelFamily::names().collect::<Vec<_>>();
+        assert_eq!(names, ["claude", "gpt", "gemini"]);
+        for id in ["claude-fable-5", "gpt-5.6-sol", "o4-mini", "gemini-2.5-pro"] {
+            let name = ModelFamily::from_model_id(id)
+                .name()
+                .expect("a recognised model id has a family name");
+            assert!(names.contains(&name), "{name} is missing from the names");
+        }
+        assert_eq!(ModelFamily::Unknown.name(), None);
     }
 
     #[test]

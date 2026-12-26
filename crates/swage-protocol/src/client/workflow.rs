@@ -825,6 +825,10 @@ pub struct WorkflowAgentCallDetail {
     /// The resolved state of the isolated worktree after the worker settled.
     pub worktree: Option<WorkflowWorktreeCompletion>,
     pub served_model: Option<String>,
+    /// The vendor family of the model that answered, as the call recorded it
+    /// when it settled. Absent where that model's name says no family and
+    /// for a call recorded before the family was kept.
+    pub served_family: Option<String>,
     pub provider_route: Option<String>,
     /// What the call spent, or why that is not known. A call the provider
     /// reported no usage for reads as unavailable with a reason, so budget
@@ -903,6 +907,9 @@ pub enum WorkflowJournalResult {
         usage: WorkflowCallUsage,
         working_directory: Option<String>,
         served_model: Option<String>,
+        /// The vendor family of the model that answered, where its name says
+        /// one.
+        served_family: Option<String>,
         provider_route: Option<String>,
         session_id: Option<Uuid>,
         thread_id: Option<Uuid>,

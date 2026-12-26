@@ -85,6 +85,7 @@ async fn resumed_pre_change_agent_call_replays_before_schema_validation() {
                 thread_id: None,
                 turn_id: None,
                 served_model: None,
+                served_family: None,
                 worktree: None,
                 provider_route: None,
             })
@@ -131,6 +132,145 @@ async fn resumed_pre_change_agent_call_replays_before_schema_validation() {
     assert!(
         provider.requests.lock().expect("requests").is_empty(),
         "a replayed journal result must not spawn a provider request"
+    );
+}
+
+/// A resumed run executes its script again against the journal, so each
+/// role's count is rebuilt from the replies recorded there. What the run
+/// reports as having answered is what the journal says answered, where the
+/// bindings it started with say otherwise and no model is asked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_run_counts_each_roles_work_from_the_journalled_answers() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let source = r#"
+        await agent("first reader", { role: "first" });
+        await agent("second reader", { role: "second" });
+        return {
+            started_with: [workerFamily("first"), workerFamily("second")],
+            first: roleWork("first"),
+            second: roleWork("second"),
+            differ: familiesDiffer("first", "second"),
+        };
+    "#;
+    let run = storage
+        .create_workflow_run(NewWorkflowRun {
+            source: Some(source.into()),
+            source_hash: source_hash(source),
+            budget: serde_json::to_value(WorkflowBudget::default()).expect("budget"),
+            // Both roles name no model and started on one family.
+            models: swage_storage::WorkflowRunModels {
+                roles: ["first", "second"]
+                    .into_iter()
+                    .map(|role| (role.to_owned(), None))
+                    .collect(),
+                role_families: ["first", "second"]
+                    .into_iter()
+                    .map(|role| (role.to_owned(), "claude".to_owned()))
+                    .collect(),
+                ..Default::default()
+            },
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .expect("run");
+    // The journal records the second reader as answered by another family:
+    // the model its role runs on was changed while the run was out.
+    for (seq, prompt, served_model, served_family) in [
+        (0, "first reader", "opus", "claude"),
+        (1, "second reader", "sol", "gpt"),
+    ] {
+        let request = AgentCallRequest {
+            max_attempts: 3,
+            ..swage_workflow::fixtures::agent_call_request(prompt.into())
+        };
+        let request_json = serde_json::to_value(&request).expect("agent request");
+        let recorded = storage
+            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                run_id: run.id,
+                seq,
+                kind: "agent_call".into(),
+                args_hash: journal_args_hash(&request_json),
+                request: request_json,
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            })
+            .await
+            .expect("recorded agent call");
+        storage
+            .complete_workflow_journal_entry(
+                recorded.id,
+                serde_json::to_value(AgentCallResult {
+                    output: Value::String("read".into()),
+                    usage: WorkflowCallUsage::Known {
+                        input_tokens: 1,
+                        output_tokens: 1,
+                    },
+                    working_directory: None,
+                    session_id: None,
+                    thread_id: None,
+                    turn_id: None,
+                    served_model: Some(served_model.into()),
+                    served_family: Some(served_family.into()),
+                    worktree: None,
+                    provider_route: None,
+                })
+                .expect("recorded result"),
+            )
+            .await
+            .expect("complete recorded call");
+    }
+    storage
+        .update_workflow_run_state(run.id, "interrupted", None, None, None)
+        .await
+        .expect("interrupt run");
+
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+
+    let Json(resumed) = resume_run(State(state.clone()), Path(run.id))
+        .await
+        .expect("resume run");
+    wait_for_terminal(&state, resumed.id).await;
+    let resumed = storage
+        .get_workflow_run(run.id)
+        .await
+        .expect("run query")
+        .expect("resumed run");
+    assert_eq!(
+        resumed.state, "completed",
+        "run error: {:?}",
+        resumed.error_message
+    );
+    assert_eq!(
+        resumed.final_output,
+        Some(serde_json::json!({
+            "started_with": ["claude", "claude"],
+            "first": {
+                "calls": 1, "answered": 1, "models": ["opus"], "families": ["claude"],
+                "model": "opus", "family": "claude",
+            },
+            "second": {
+                "calls": 1, "answered": 1, "models": ["sol"], "families": ["gpt"],
+                "model": "sol", "family": "gpt",
+            },
+            "differ": true,
+        }))
+    );
+    assert!(
+        provider.requests.lock().expect("requests").is_empty(),
+        "a replayed call must not ask a model again"
     );
 }
 
