@@ -87,7 +87,7 @@ pub async fn save_security_settings(
     write_partial(&file.path, &file.level, &partial).await?;
 
     if file.scope == SettingsScope::Install {
-        apply_to_active_config(state, &partial);
+        apply_to_active_config(state, &partial, &request);
     }
 
     let current = resolved.reading(state).await?;
@@ -1140,9 +1140,16 @@ fn apply_overrides(
     }
 }
 
-/// The install's running configuration takes the saved overrides at once,
-/// so the next turn runs under them without a restart.
-fn apply_to_active_config(state: &AppState, partial: &swage_config::PartialConfig) {
+/// The install's running configuration takes the overrides `saved` names
+/// at once, each as the file now holds it, so the next turn runs under them
+/// without a restart. A check the save does not name stays as it runs,
+/// whatever the file says of it: a value written there by hand waits for
+/// the restart that loads the file.
+fn apply_to_active_config(
+    state: &AppState,
+    partial: &swage_config::PartialConfig,
+    saved: &SaveSecuritySettingsRequest,
+) {
     let mut config = state
         .runtime_config
         .write()
@@ -1150,22 +1157,36 @@ fn apply_to_active_config(state: &AppState, partial: &swage_config::PartialConfi
     config.revision += 1;
     let defaults = swage_config::SandboxConfig::default();
     let sandbox = partial.sandbox.clone().unwrap_or_default();
-    config.sandbox.enabled = sandbox.enabled.unwrap_or(defaults.enabled);
-    config.sandbox.network = sandbox.network.unwrap_or(defaults.network);
-    config.sandbox.local_sockets = sandbox.local_sockets.unwrap_or(defaults.local_sockets);
-    config.sandbox.egress_hosts = sandbox.egress_hosts.unwrap_or(defaults.egress_hosts);
-    config.runtime.tools.permissions.require_approval = partial
-        .runtime
-        .tools
-        .as_ref()
-        .and_then(|tools| tools.permissions.require_approval.clone())
-        .unwrap_or_else(|| swage_config::ToolPermissionConfig::default().require_approval);
-    config.permission_preset = partial.permission_preset.unwrap_or_default();
-    config.server.access = partial
-        .server
-        .as_ref()
-        .and_then(|server| server.access)
-        .unwrap_or(swage_config::ServerConfig::default().access);
+    if saved.sandbox_enabled.is_some() {
+        config.sandbox.enabled = sandbox.enabled.unwrap_or(defaults.enabled);
+    }
+    if saved.sandbox_network.is_some() {
+        config.sandbox.network = sandbox.network.unwrap_or(defaults.network);
+    }
+    if saved.local_sockets.is_some() {
+        config.sandbox.local_sockets = sandbox.local_sockets.unwrap_or(defaults.local_sockets);
+    }
+    if saved.egress_hosts.is_some() {
+        config.sandbox.egress_hosts = sandbox.egress_hosts.unwrap_or(defaults.egress_hosts);
+    }
+    if saved.require_approval.is_some() {
+        config.runtime.tools.permissions.require_approval = partial
+            .runtime
+            .tools
+            .as_ref()
+            .and_then(|tools| tools.permissions.require_approval.clone())
+            .unwrap_or_else(|| swage_config::ToolPermissionConfig::default().require_approval);
+    }
+    if saved.permission_preset.is_some() {
+        config.permission_preset = partial.permission_preset.unwrap_or_default();
+    }
+    if saved.access_gate.is_some() {
+        config.server.access = partial
+            .server
+            .as_ref()
+            .and_then(|server| server.access)
+            .unwrap_or(swage_config::ServerConfig::default().access);
+    }
 }
 
 fn validate_overrides(
@@ -2093,6 +2114,50 @@ mod tests {
         .expect("clear");
         assert_eq!(opened.effective.sandbox_network, SandboxNetwork::Open);
         assert_eq!(state.active_config().sandbox.network, SandboxNetwork::Open);
+    }
+
+    /// A save puts into force the checks it names and no others: what was
+    /// written into the install's file by hand, and is not yet loaded,
+    /// stays in the file and out of force until a restart loads it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_leaves_a_check_written_by_hand_out_of_force() {
+        use swage_protocol::client::settings::SandboxNetwork;
+        let (state, _storage, root) = fixture().await;
+        let path = root.path().join("config.toml");
+        let held = std::fs::read_to_string(&path).unwrap_or_default();
+        std::fs::write(&path, format!("{held}\n[sandbox]\nnetwork = \"none\"\n"))
+            .expect("write the install file by hand");
+        assert_eq!(state.active_config().sandbox.network, SandboxNetwork::Open);
+
+        save_security_settings(
+            &state,
+            SettingsScope::Install,
+            serde_json::from_value(serde_json::json!({"require_approval": ["shell"]})).unwrap(),
+        )
+        .await
+        .expect("save");
+        let running = state.active_config();
+        assert_eq!(
+            running.runtime.tools.permissions.require_approval.len(),
+            1,
+            "the check the save names is in force"
+        );
+        assert_eq!(
+            running.sandbox.network,
+            SandboxNetwork::Open,
+            "the hand-written line is not in force"
+        );
+        let reloaded = swage_config::load_resolved_config_from(
+            root.path(),
+            &ScopeLocation::General,
+            "default",
+        )
+        .expect("the saved file reloads");
+        assert_eq!(
+            reloaded.sandbox.network,
+            SandboxNetwork::None,
+            "and the file still holds it"
+        );
     }
 
     async fn security_summaries(storage: &SqliteStorage) -> Vec<String> {
