@@ -66,6 +66,13 @@ pub fn served_effort_level(requested: Effort, capability: &EffortCapability) -> 
 /// - A model declaring no control has the control omitted.
 pub fn resolve_effort(requested: Effort, capability: &EffortCapability) -> ResolvedEffort {
     match capability {
+        EffortCapability::OffOnly if requested == Effort::Off => {
+            honoured(requested, EffortControl::Disabled)
+        }
+        EffortCapability::OffOnly => ResolvedEffort {
+            note: Some(format!("model accepts only off; {requested} omitted")),
+            ..honoured(requested, EffortControl::Omitted)
+        },
         EffortCapability::None => ResolvedEffort {
             requested,
             control: EffortControl::Omitted,

@@ -3773,6 +3773,13 @@
             "null"
           ]
         },
+        "several_tool_calls": {
+          "description": "Whether the model can make several tool calls in a reply when allowed.\nThis declaration does not grant permission to make them.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "supports_tools": {
           "type": [
             "boolean",
@@ -4328,6 +4335,19 @@
           "type": "object"
         },
         {
+          "description": "Only an explicit request to disable reasoning is sent.",
+          "properties": {
+            "control": {
+              "const": "off_only",
+              "type": "string"
+            }
+          },
+          "required": [
+            "control"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The model has no effort control; every intent is omitted.",
           "properties": {
             "control": {
@@ -4350,7 +4370,7 @@
           "type": "boolean"
         },
         "levels": {
-          "description": "The levels the model is served at as asked, lowest first, `off`\namong them where its reasoning can be switched off. With\n`switch_on` unset, a level outside the list is clamped to one in\nit, and an empty list means the model takes no effort setting.",
+          "description": "The levels the model is served at as asked, lowest first, `off`\namong them where its reasoning can be switched off. With\n`switch_on` unset, other levels clamp to a supported reasoning\nlevel or are omitted if the list is empty or contains only `off`.",
           "items": {
             "$ref": "#/$defs/Effort"
           },
@@ -5594,6 +5614,13 @@
             "null"
           ]
         },
+        "several_tool_calls": {
+          "description": "Whether the model can make several tool calls in a reply when allowed.\nThis declaration does not grant permission to make them.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "supports_tools": {
           "type": [
             "boolean",
@@ -6236,6 +6263,28 @@
       ],
       "type": "object"
     },
+    "ModelAnswer_EffortCapability": {
+      "description": "One answer about a model as things stand, with where it comes from and\nwhy it is so. Most answers are yes or no; one that is not, such as\nwhich levels of effort a model takes, carries its own type the same\nway, so every answer is read with its source in one shape.\n\nThe schema names each kind of answer's own type (`ModelAnswer_boolean`).",
+      "properties": {
+        "answer": {
+          "$ref": "#/$defs/EffortCapability",
+          "description": "The answer Swage acts on. Where `source` is `not_known` it is what\nSwage does until a check can tell, and not something it found."
+        },
+        "source": {
+          "$ref": "#/$defs/CapabilitySource"
+        },
+        "why": {
+          "description": "Why, in a sentence that may be shown to a person: which source\ndecided, and for the protocol's answer what that rests on.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "answer",
+        "source",
+        "why"
+      ],
+      "type": "object"
+    },
     "ModelAnswer_OpenAiApi": {
       "description": "One answer about a model as things stand, with where it comes from and\nwhy it is so. Most answers are yes or no; one that is not, such as\nwhich levels of effort a model takes, carries its own type the same\nway, so every answer is read with its source in one shape.\n\nThe schema names each kind of answer's own type (`ModelAnswer_boolean`).",
       "properties": {
@@ -6302,6 +6351,20 @@
           "$ref": "#/$defs/ModelAnswer_boolean",
           "description": "Whether the provider drops reasoning from replies before the latest\nuser message, so that the model no longer sees it."
         },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelAnswer_EffortCapability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The effort control a request can carry, where known."
+        },
+        "effort_change_costs_cache": {
+          "$ref": "#/$defs/ModelAnswer_boolean"
+        },
         "reads_images": {
           "$ref": "#/$defs/ModelAnswer_boolean"
         },
@@ -6314,7 +6377,7 @@
               "type": "null"
             }
           ],
-          "description": "Whether the model makes several tool calls in one reply when it is\nlet; unset until a check has asked. A turn asks for one at a time\nwhatever this says."
+          "description": "Whether the model can make several tool calls when allowed, where known."
         },
         "supports_tools": {
           "$ref": "#/$defs/ModelAnswer_boolean"
@@ -6324,7 +6387,8 @@
         "accepts_supplied_reasoning",
         "drops_earlier_reasoning",
         "reads_images",
-        "supports_tools"
+        "supports_tools",
+        "effort_change_costs_cache"
       ],
       "type": "object"
     },
@@ -6400,6 +6464,13 @@
             }
           ],
           "description": "Whether the model's earlier reasoning is sent back to it, and how far;\nabsent, the provider's default applies (see [`ReasoningReplay`])."
+        },
+        "several_tool_calls": {
+          "description": "Whether the model can make several tool calls in a reply when allowed.\nThis declaration does not grant permission to make them.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "short_replies": {
           "description": "Whether requests ask the model for short replies, in the form its\nprovider's API takes that preference (OpenAI's low verbosity);\nabsent, what is known of the model on its provider's endpoint\napplies.",

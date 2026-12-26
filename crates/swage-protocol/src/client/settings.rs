@@ -95,13 +95,15 @@ pub enum EffortCapability {
     /// level, so every level but `off` switches it on at the model's own
     /// depth, and `off` switches it off.
     Switch,
+    /// Only an explicit request to disable reasoning is sent.
+    OffOnly,
     /// The model has no effort control; every intent is omitted.
     None,
 }
 
 impl EffortCapability {
     /// The levels a model serves as asked, lowest first: a level outside the
-    /// list is clamped to another, and an empty list means the model takes no
+    /// list is clamped or omitted, and an empty list means the model takes no
     /// effort setting at all. `off` is in the list where the model can switch
     /// reasoning off. The effort resolver never clamps other levels to it.
     pub fn levels_served_as_asked(&self) -> Vec<Effort> {
@@ -110,7 +112,7 @@ impl EffortCapability {
             // Only `off` reaches a switch as asked. Any other level turns
             // reasoning on at the model's own depth, which is none of the
             // named levels.
-            Self::Switch => return vec![Effort::Off],
+            Self::Switch | Self::OffOnly => return vec![Effort::Off],
             Self::Levels {
                 levels,
                 can_disable,
@@ -150,13 +152,15 @@ impl EffortCapability {
                 served_default: None,
                 change_costs_cache: false,
             },
-            Self::Levels { .. } | Self::Budget { .. } | Self::None => EffortChoices {
-                levels: self.levels_served_as_asked(),
-                switch_on: None,
-                listed_default: None,
-                served_default: None,
-                change_costs_cache: false,
-            },
+            Self::Levels { .. } | Self::Budget { .. } | Self::OffOnly | Self::None => {
+                EffortChoices {
+                    levels: self.levels_served_as_asked(),
+                    switch_on: None,
+                    listed_default: None,
+                    served_default: None,
+                    change_costs_cache: false,
+                }
+            }
         }
     }
 
@@ -193,7 +197,7 @@ impl EffortCapability {
                 }
                 Ok(())
             }
-            EffortCapability::Switch | EffortCapability::None => Ok(()),
+            EffortCapability::Switch | EffortCapability::OffOnly | EffortCapability::None => Ok(()),
         }
     }
 }
@@ -209,8 +213,8 @@ impl EffortCapability {
 pub struct EffortChoices {
     /// The levels the model is served at as asked, lowest first, `off`
     /// among them where its reasoning can be switched off. With
-    /// `switch_on` unset, a level outside the list is clamped to one in
-    /// it, and an empty list means the model takes no effort setting.
+    /// `switch_on` unset, other levels clamp to a supported reasoning
+    /// level or are omitted if the list is empty or contains only `off`.
     pub levels: Vec<Effort>,
     /// Set where the model takes no level and its reasoning only switches
     /// on or off: the level to write for "on" ([`Effort::SWITCH_ON`]).
@@ -397,6 +401,11 @@ pub struct ListedCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub supports_tools: Option<bool>,
+    /// Whether the model can make several tool calls in a reply when allowed.
+    /// This declaration does not grant permission to make them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub several_tool_calls: Option<bool>,
     /// The model's reasoning control: its levels and whether it can be
     /// switched off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -446,6 +455,7 @@ impl ListedCapabilities {
             output_limit,
             reads_images,
             supports_tools,
+            several_tool_calls,
             effort,
             default_effort,
             effort_parameters,
@@ -459,6 +469,7 @@ impl ListedCapabilities {
         self.output_limit = self.output_limit.or(output_limit);
         self.reads_images = self.reads_images.or(reads_images);
         self.supports_tools = self.supports_tools.or(supports_tools);
+        self.several_tool_calls = self.several_tool_calls.or(several_tool_calls);
         self.effort = self.effort.take().or(effort);
         self.default_effort = self.default_effort.or(default_effort);
         self.effort_parameters = self.effort_parameters.take().or(effort_parameters);
@@ -754,9 +765,12 @@ pub struct ModelAnswers {
     pub drops_earlier_reasoning: ModelAnswer,
     pub reads_images: ModelAnswer,
     pub supports_tools: ModelAnswer,
-    /// Whether the model makes several tool calls in one reply when it is
-    /// let; unset until a check has asked. A turn asks for one at a time
-    /// whatever this says.
+    /// The effort control a request can carry, where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub effort: Option<ModelAnswer<EffortCapability>>,
+    pub effort_change_costs_cache: ModelAnswer,
+    /// Whether the model can make several tool calls when allowed, where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub several_tool_calls: Option<ModelAnswer>,
@@ -917,6 +931,11 @@ pub struct ModelCapabilitiesConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub supports_tools: Option<bool>,
+    /// Whether the model can make several tool calls in a reply when allowed.
+    /// This declaration does not grant permission to make them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub several_tool_calls: Option<bool>,
     /// Where a request puts the model's effort level and its on/off
     /// switch; absent, what the provider's model listing declares applies,
     /// else the adapter's own field. Only Chat Completions adapters (the

@@ -2,11 +2,12 @@ use serde_json::{Value, json};
 use swage_tool::normalisation::IgnoredArguments;
 
 pub(super) const DESCRIPTION: &str = "List the model providers this installation is configured with and the models under each, \
-     or change one model's settings: its default reasoning effort, how far its earlier \
-     reasoning is sent back to it, whether it takes reasoning a plugin supplies, whether its \
-     provider drops reasoning from earlier replies, whether a change of effort loses its \
-     provider's prompt cache, whether it reads images, whether it takes tools, and whether it \
-     is the installation's default model or its Light work model.\n\n\
+     or change one model's settings. These include its reasoning control and default effort, \
+     how far its earlier reasoning is sent back to it, whether it takes reasoning a plugin \
+     supplies, whether its provider drops reasoning from earlier replies, whether a change \
+     of effort loses its provider's prompt cache, whether it reads images, whether it takes \
+     tools, whether it can make several tool calls in one reply, and whether it is the \
+     installation's default model or its Light work model.\n\n\
      `list` returns every provider under its id with its display name, protocol, endpoint and \
      whether a credential is stored for it, and under each provider its models: every model the \
      person has set up on it and every model named by the provider's own model listing, which \
@@ -18,28 +19,27 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      every other. A switched-off model keeps everything set on it and is offered nowhere a \
      model is chosen: not for a session, not to an agent definition or a workflow call that \
      names it, and not as the installation's default model or its Light work model. \
-     `model_list` leaves it out. Each \
-     model also carries what it is served with as things stand, each value beside a `_source` \
-     field naming where it comes from: `model` where it was set for the model, `listing` where \
-     the provider's own model listing declares it, and `protocol_default` where neither says \
-     and the default for its provider's `protocol` applies. A setting made for the model always \
-     wins over the listing, and clearing it returns the model to what the listing declares. \
-     An answer Swage can find by sending the model a few requests has two more sources, which \
-     stand where neither a setting nor the listing gives it: `check`, where those requests \
-     found the answer, and `not_known`, where they could not tell. The value beside \
-     `not_known` is the protocol's default, which requests go by until a check can tell; it \
-     is not something Swage found. \
-     These values are `context_window`, `output_limit` and `default_effort`, each null with a \
-     null source where nothing gives one; `reasoning_replay`, how far its earlier reasoning is \
-     sent back, in the values the argument of that name takes; and five answers, each true or \
-     false: `accepts_supplied_reasoning`, whether the model takes reasoning it did not produce, \
+     `model_list` leaves it out. \
+     Each answer has a `_source` field. A saved override (`model`) takes precedence over \
+     what Swage found. Clearing it restores the answer from the provider's model listing \
+     (`listing`), a check of the model (`check`) or the protocol's default (`protocol_default`) \
+     where applicable. `not_known` means a check was inconclusive. Any value beside it is \
+     a fallback, so the capability remains unknown. Where no source gives an answer, both the \
+     value and its source are null. \
+     Alongside `context_window` and `output_limit`, both `list` and `update` give \
+     `several_tool_calls` and `several_tool_calls_source` for the ability to make several calls \
+     in one reply, and `effort` and `effort_source` for the reasoning control in force. \
+     Read these fields for the current answers and `capabilities` for the saved overrides. \
+     `default_effort` gives the starting effort and `reasoning_replay` says how far earlier \
+     reasoning is sent back. The boolean fields are \
+     `accepts_supplied_reasoning`, whether the model takes reasoning it did not produce, \
      which a plugin can put on an assistant message; `drops_earlier_reasoning`, whether its \
      provider drops reasoning from replies before the latest user message; \
      `effort_change_costs_cache`, whether a request to the model at a different effort from the \
      request before it loses the provider's prompt cache, where `protocol_default` goes by \
      which model it is as well as by its provider's `protocol`; `reads_images`, whether it \
      reads images; and `supports_tools`, whether it takes tools. `output_limit` alone \
-     has a fourth source, `provider`: the model's endpoint has itself stated the limit, in \
+     can also have source `provider`. The endpoint has stated the limit by \
      refusing a request that asked for more output than it allows, and that limit is the one a \
      request to the model now carries. It is given where neither the model's settings nor the \
      listing sets a limit, and stands in place of the higher figure `protocol_default` would \
@@ -77,42 +77,35 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      `list_topics` gives the model each topic's conversations open on by default. No provider is a default in its own \
      right: a conversation on the installation's default model is served by the provider that \
      model belongs to.\n\n\
-     `update` changes one model's default effort, changes how far its earlier reasoning is sent \
-     back, sets any of the five answers or clears the model's own, makes the model the \
-     installation's default model, makes it the Light work model or leaves the installation \
-     with none, or does any of these in one call. It returns the values the model is then \
-     served with, each with its source as `list` gives them, and the installation's \
-     `default_model` and `light_model` as they then stand. \
-     An `update` is refused whole, changing \
-     nothing it named, in four cases, and in each a call that leaves the refused argument out \
-     still changes the model's other settings. One that carries `reasoning_replay` for a model \
-     on a provider of one of those four protocols is refused whatever value it gives, null included. One \
-     that sets `reads_images` to true for a model on such a provider is refused. One that \
-     carries `make_default`, or sets `make_light_work` to true, for a switched-off model is \
-     refused, since only the person switches a model back on, in Settings; an `update` changes \
-     a switched-off model's other settings as it does any model's. \
-     One that sets `default_effort` to a level, or changes the level a \
-     model has, is refused where the model is served no effort control as things then stand, so \
-     that no request to it would carry an effort setting; the error names the model and says to \
-     remove the setting. Whether a model is served an effort control is settled by its own \
-     effort setting, or, where it has none, by its provider's listing, or, where the listing \
-     says nothing of effort, by what its provider's `protocol` gives the model. `list` gives \
-     `default_effort` as a turn that starts on the model is served it, not as it was saved. A \
-     saved level the model lacks is given as the level it is clamped to. A default effort \
-     already saved is kept when the model's listing later stops serving it an effort control, \
-     and no request to the model then carries it: `list` gives `default_effort` as null beside \
-     the source that still holds it, `model` or `listing`, where a model with no default at all \
-     has a null source too. A model that takes no level, because its reasoning is only on or \
-     off, carries `effort_switches_reasoning: true`, which every other model leaves out: its \
-     `default_effort` is `off` where its sessions start with reasoning off, and any other level \
-     means they start with it on, at a depth the model chooses.\n\n\
+     `update` can change several settings for one model in one call. Omit a setting to leave \
+     it unchanged. For `several_tool_calls` or `effort`, null clears that override. \
+     The result gives `capabilities` and the answers and sources as in `list`, plus \
+     the installation's `default_model` and `light_model` after the change. \
+     If any change is refused, the whole update fails. \
+     On the four protocols above, Swage refuses `reasoning_replay` even when null, and \
+     refuses `reads_images` set to true. For a switched-off model it refuses `make_default` \
+     and `make_light_work` set to true. Only the person can switch the model back on in \
+     Settings. Other settings can still be changed. \
+     You can declare the control the model accepts with `effort` and set `default_effort` \
+     in the same call. Setting or changing a default level requires a usable control. \
+     Declaring `control` as `none` conflicts with a default saved on the model. To declare \
+     no control and clear that default together, include `default_effort` set to null. \
+     The result gives `default_effort` as it applies to a turn, including any adjustment to a \
+     supported level. If the provider stops offering a control, a saved default can remain. \
+     A null `default_effort` with source `model` or `listing` means that default is not sent. \
+     A null source means there is no default. Only a `switch` carries \
+     `effort_switches_reasoning: true`. A request for `off` switches reasoning off \
+     and any other level switches it on at a depth the model chooses. With `off_only`, \
+     an explicit `off` disables reasoning. On Anthropic this sets `thinking.type` to `disabled`. \
+     Swage omits any other requested level, leaving reasoning to the model's own default.\n\n\
      It applies when the person asks which providers or models are configured, or asks for one \
      of these settings to be changed. A request to make a provider the default is a request for \
      one of its models to become the installation's default model; where the provider serves \
      more than one and the person has not said which, ask them. A request for a second model \
      to take the simpler work, beside the one conversations run on, is a request for a Light \
-     work model, which `make_light_work` sets. Whether a model reasons, and \
-     how hard, is `default_effort`. `reasoning_replay` governs only what is done with reasoning \
+     work model, which `make_light_work` sets. To correct what reasoning settings the model accepts, use \
+     `effort`. To choose how much reasoning to request by default, use `default_effort`. \
+     `reasoning_replay` governs only what is done with reasoning \
      the model has already produced, and is the one to change when a provider refuses or \
      mishandles requests that carry that reasoning, or when a model that reasons is not getting \
      its reasoning back. `accepts_supplied_reasoning` governs reasoning the model did not \
@@ -130,7 +123,9 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      model listed as reading none does read them. `supports_tools` is the one to change when \
      the person says a model's endpoint refuses requests that offer tools, or that a model \
      listed as taking none does take them: a turn on a model that takes no tools runs with none \
-     offered. For the model ids an agent definition or a workflow call may name, and the effort \
+     offered. `several_tool_calls` records what the model can do when allowed. It leaves \
+     the number of tool calls allowed in a reply unchanged. \
+     For the model ids an agent definition or a workflow call may name, and the effort \
      levels each model is served at, use `model_list`; to give one agent its own model, or to \
      mark the work delegated to it as light, use `agent_definition`; to read or change the \
      effort of this session alone, use \
@@ -139,7 +134,7 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      force for turns that start after it: a session keeps a model or an effort chosen for it, \
      so that a new default model reaches only conversations opened after the change and a \
      new Light work model only light work started after it, \
-     while a change to `reasoning_replay`, `accepts_supplied_reasoning`, \
+     while a change to `effort`, `reasoning_replay`, `accepts_supplied_reasoning`, \
      `drops_earlier_reasoning`, `reads_images` or `supports_tools` reaches every session on the \
      model from its next turn, and a change to `effort_change_costs_cache` governs every change \
      of effort made after it. It is written to \
@@ -148,6 +143,25 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      or removing a provider or a model, switching a model on or off, changing an endpoint and \
      storing a credential are done by the person in Settings: this tool neither returns nor \
      accepts a credential.";
+
+pub(super) const SEVERAL_TOOL_CALLS_DESCRIPTION: &str = "For update, true if the model can make \
+     several tool calls in one reply when allowed, false if it cannot. This records a \
+     capability only. It leaves `supports_tools` and the turn's permissions unchanged. \
+     Null clears the override. Omit to keep it.";
+
+pub(super) const EFFORT_DESCRIPTION: &str = "For update, declare the reasoning control the model \
+     accepts on this provider. Give an object with `control` set to `levels` for named \
+     effort levels or `budget` for a token range. Both require `can_disable`, true if the \
+     model can switch reasoning off. For `levels`, include a non-empty `levels` array of \
+     all accepted levels, each once, drawn from `minimal`, `low`, `medium`, `high`, `xhigh` \
+     and `max`. Express `off` through `can_disable`. For `budget`, include `min_tokens` and \
+     `max_tokens`, non-negative integers with the minimum no greater than the maximum. \
+     Where the model takes neither levels nor a budget, give only `control`. Use `switch` \
+     if Swage can turn reasoning both on and off, `off_only` if it can only turn reasoning \
+     off, and `none` if it can do neither. \
+     Null clears the override. Omit to keep it. `default_effort` chooses the starting effort. \
+     Swage refuses controls the provider cannot carry. A switch that depends on the \
+     listing for its request field works only once the listing names that field.";
 
 pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
     action: "list",
@@ -161,6 +175,8 @@ pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
         "effort_change_costs_cache",
         "reads_images",
         "supports_tools",
+        "several_tool_calls",
+        "effort",
         "make_default",
         "make_light_work",
     ],
@@ -173,7 +189,7 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["list", "update"],
-                "description": "Use list alone to read every provider with its models, switched-off ones included, and the installation's default model and Light work model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `effort_change_costs_cache`, `reads_images`, `supports_tools`, `make_default` and `make_light_work`. It is refused whole where it carries `reasoning_replay` for a model on a provider whose `protocol` is `codex`, `antigravity`, `claude-subscription` or `plugin`, sets `reads_images` to true for such a model, carries `make_default` or sets `make_light_work` to true for a switched-off model, or sets or changes a `default_effort` level on a model that is served no effort control."
+                "description": "Use list alone to read every provider and its models, including switched-off models, and the installation's default and Light work models. For update, give `provider`, `model` and at least one setting. You can change `effort`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `effort_change_costs_cache`, `reads_images`, `supports_tools`, `several_tool_calls`, `make_default` or `make_light_work`. If any change is refused, none is applied."
             },
             "provider": {
                 "type": "string",
@@ -186,7 +202,7 @@ pub(super) fn parameters() -> Value {
             "default_effort": {
                 "type": ["string", "null"],
                 "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max", null],
-                "description": "For update: the reasoning effort a session on that model runs at while no effort is chosen for the session itself, as the person can when starting it or at any point after. The levels run from off, lowest, to max, highest. `model_list` shows the levels each model is served at as asked. A level outside a model's list is still accepted here, and is served at the nearest level the model has. On a model that list gives with `effort_switches_reasoning: true`, which takes no level, `off` starts sessions with reasoning off and every other level starts them with it on, at a depth the model chooses. A model whose list is empty is served no effort control: going by its own effort setting, or, where it has none, by its provider's listing, or, where the listing says nothing of effort, by what its provider's `protocol` gives the model, no request to it would carry an effort setting. An update that sets a level on such a model, `off` included, or changes the level it has, is refused with nothing else in the call applied, and the error names the model and says to remove the setting. Call again without this argument to change that model's other settings; this tool cannot give a model an effort control. A level already saved is kept when the model's listing later stops serving it an effort control, and its requests then carry none. Null clears the model's own default and is never refused. The default its provider's listing declares then applies, if it declares one, with one exception. A listing that gives a model only a reasoning switch declares its default as on or off and names no level, so that default applies only where the switch is the control the model is served, which list shows as `effort_switches_reasoning: true`. Where the model is served named levels instead, because its own effort setting or its provider's `protocol` gives them, the listing has named none of them and gives the model no default. With no default from the model or its listing, the result gives `default_effort` as null with a null source, and requests to the model carry no effort setting unless one is chosen for the session."
+                "description": "For update, choose the starting effort for sessions on this model that have no effort of their own. Use `effort` to declare the control the model accepts. `model_list` shows which levels it serves as requested. If the control after the update is `off_only`, Swage refuses a new default other than `off`. With `switch`, `off` turns reasoning off and every other level turns it on at the model's own depth. With named levels or a budget, an unsupported level falls back to the next lower reasoning level or, failing that, the lowest. Only an explicit `off` can turn reasoning off. An empty list means the model takes no effort setting and Swage refuses any new default. Null clears the model's default. The provider's listed default then applies where supported. A listed on/off default applies only to a switch. With no default or session choice, requests carry no effort setting."
             },
             "reasoning_replay": {
                 "type": ["string", "null"],
@@ -213,6 +229,28 @@ pub(super) fn parameters() -> Value {
                 "type": ["boolean", "null"],
                 "description": "For update: whether the model takes tools. True offers it the tools its agent has. False offers it none: its turns run without tools, and the turn's record says they were withheld and why. Null clears the model's own answer, so that what its provider's listing declares applies, else what a check of the model found, else true. Give false where the person says the model's endpoint refuses requests that offer tools or the model cannot call them; no protocol refuses this argument."
             },
+            "several_tool_calls": {
+                "type": ["boolean", "null"],
+                "description": SEVERAL_TOOL_CALLS_DESCRIPTION
+            },
+            "effort": {
+                "description": EFFORT_DESCRIPTION,
+                "oneOf": [
+                    {"type": "null"},
+                    {"type": "object", "properties": {"control": {"enum": ["none", "switch", "off_only"]}},
+                     "required": ["control"], "additionalProperties": false},
+                    {"type": "object", "properties": {
+                        "control": {"const": "levels"}, "can_disable": {"type": "boolean"},
+                        "levels": {"type": "array", "minItems": 1, "uniqueItems": true,
+                           "items": {"enum": ["minimal", "low", "medium", "high", "xhigh", "max"]}}
+                     }, "required": ["control", "levels", "can_disable"], "additionalProperties": false},
+                    {"type": "object", "properties": {
+                        "control": {"const": "budget"}, "can_disable": {"type": "boolean"},
+                        "min_tokens": {"type": "integer", "minimum": 0},
+                        "max_tokens": {"type": "integer", "minimum": 0}
+                     }, "required": ["control", "min_tokens", "max_tokens", "can_disable"], "additionalProperties": false}
+                ]
+            },
             "make_default": {
                 "const": true,
                 "description": "For update: makes the model the installation's default model, so that a new conversation opens on it unless the person or its agent's definition picks another, and work that belongs to no conversation runs on it, served by its provider, except in a topic whose own configuration names a model. A conversation already open keeps the model it is on, and so does the work it sets going. The model that was the default stops being it. To move the default, call update on the model that should become it. It is refused, with nothing else in the call applied, for a model whose `offered` is false in list: a switched-off model cannot be the default until the person switches it back on in Settings."
@@ -237,6 +275,8 @@ pub(super) fn parameters() -> Value {
                     { "required": ["effort_change_costs_cache"] },
                     { "required": ["reads_images"] },
                     { "required": ["supports_tools"] },
+                    { "required": ["several_tool_calls"] },
+                    { "required": ["effort"] },
                     { "required": ["make_default"] },
                     { "required": ["make_light_work"] }
                 ]
