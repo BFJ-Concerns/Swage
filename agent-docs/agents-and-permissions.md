@@ -70,8 +70,8 @@ create or edit an agent for future sessions. The shipped
 `definition-authoring` bundle contains `agent_definition` and `task_definition`.
 Under **Settings → Tools**, add `definition-authoring` to **Tool allow
 rules** if the rules are restricted; the default `*` already allows it.
-**Tool bundles** must map that name to `["agent_definition", "task_definition"]`
-if the shipped mapping has been overridden. Denies and narrower agent or
+The bundle of that name under **Tool bundles** must hold `agent_definition`
+and `task_definition` if the shipped mapping has been overridden. Denies and narrower agent or
 delegation grants still apply; this tool cannot grant itself access.
 
 | Operation or field | Behaviour |
@@ -774,6 +774,8 @@ plugin and nested Python dispatchers:
   - **The gateway's own port** on any address of its machine is always refused,
     whatever `allow_hosts` says, to pages, frames, scripts, images and popups. A
     WebSocket to it meets the gateway's same-origin check.
+  - **While the person has the page** (`SiteGate::with_person`), nothing they
+    open is asked about. The gateway's own address stays refused.
   - A remote device that runs the browser itself is not consulted.
 - Read-only refuses reach beyond the workspace before the judge runs.
 - A nested Python call meets the gates a model's own call meets
@@ -829,8 +831,9 @@ What an agent sets going is held to the preset the agent runs under.
 of work: the one that set it going, and those that held that one's own turn,
 so the limit carries to every depth. `permission_preset::limit_of` reads the
 narrowest of them as they stand now, or as recorded for a session since
-deleted (work 0.1.0 recorded names no holder; its nearest session holds it
-while it exists).
+deleted. Work that 0.2.0 or an earlier release recorded names no holder: its
+nearest session holds it, under the preset that session had at the upgrade once
+it is deleted (`release_steps/from_0_2_0.rs`).
 
 | Work | Preset |
 |---|---|
@@ -1401,6 +1404,7 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | `skill { name, directory, digest }` | In a sandboxed turn, a call that needs review and either is `skill_activate` or is a `shell` call running a script of an active skill directly (`skill/trust.rs`). `directory` is the skill's directory under the data root; `digest` is the SHA-384 of the whole bundle, so a changed file asks again. Timed by the `tool_call` table | `once`, `session`, `topic`, `everywhere` |
 | `secret { secret_id, name, site }` | A call that needs review and would hand a stored secret to a website: `browser_act` typing a `secret://` reference. `site` is the origin of the document holding the field. A secret whose scope does not cover the site is refused with no question ([Where a tool may use a secret](interfaces-and-tooling.md#where-a-tool-may-use-a-secret)). Timed by the `tool_call` table | `once`, `session`, `topic`, `everywhere` |
 | `site { host }` | Driving the browser on a site | `session`, `everywhere` |
+| `sign_in { site, session_id }` | The person using a page of the agent's browser themselves (`browser_hand_over`). `session_id` is the session whose page it is. Raised under every preset, answered by closing the page ([Pages the person uses](interfaces-and-tooling.md#pages-the-person-uses)), never remembered. Timed by the `site` table | `once` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 | `unrestricted` | Switching the session to the unrestricted preset | `once`, `everywhere` |
 
@@ -1696,6 +1700,7 @@ The shipped locations:
 | `prompts.memory_curator` | The memory curator's instructions | `default` |
 | `prompts.succession_summary` | The instruction a conversation summary is written under, chosen when a session first needs one | `default` |
 | `prompts.request_judge` | The request judge's instruction | `default`, `reach-tiers` |
+| `prompts.model_check` | What a model is told in the requests that [find out what it does](interfaces-and-tooling.md#checks-of-a-model), chosen for each check | `authored` |
 | `prompts.delivered_material_frame` | The frame around material another conversation wrote, such as a delegated agent's result | `authored` |
 | `turn.closing_account_request` | The request for a final account when the model's last round after tool rounds returns none | `authored` |
 | `turn.reasoning_replay_default` | How far earlier reasoning is sent back to a model with no [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning) setting of its own | `provider_default` |

@@ -1,10 +1,10 @@
 //! The TLS session a held connection runs in, and how it is described to a
 //! wrapper.
 //!
-//! The session is negotiated on the configuration every outbound client
-//! takes (`swage_outbound_tls::client_config`): Swage's crypto provider, and
-//! the peer verified by the platform verifier against the machine's
-//! certificate store and any roots [`PeerTrust`] adds.
+//! The connection is secured as every outbound client's is
+//! (`swage_outbound_tls::Connector`): the strongest session the peer has, or
+//! an older one with a server that has nothing newer, and the peer verified
+//! against the machine's certificate store and any roots [`PeerTrust`] adds.
 //!
 //! Two things are set here, each for what a wrapper is told:
 //!
@@ -15,116 +15,124 @@
 //! - HTTP/1.1 is the one protocol offered, since the request is read on it.
 
 use std::fmt::Write as _;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use base64::Engine as _;
-use rustls::client::Resumption;
-use rustls::pki_types::ServerName;
-use rustls::{CipherSuite, ClientConfig, NamedGroup, ProtocolVersion};
+use rustls::pki_types::CertificateDer;
+use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
 use sha2::{Digest as _, Sha384};
+use swage_outbound_tls::{Connection, Connector, OldStream, Version};
 use swage_protocol::plugin::provider_call::{TlsSession, TlsVersion};
-use tokio::net::TcpStream;
-use tokio_rustls::client::TlsStream;
 
 use super::PeerTrust;
 
 /// The label RFC 9266 gives the `tls-exporter` channel binding.
-const CHANNEL_BINDING_LABEL: &[u8] = b"EXPORTER-Channel-Binding";
+const CHANNEL_BINDING_LABEL: &str = "EXPORTER-Channel-Binding";
 
 /// The length RFC 9266 gives the `tls-exporter` channel binding.
 const CHANNEL_BINDING_LENGTH: usize = 32;
 
-/// The configuration each [`PeerTrust`] was first asked for with, kept so
-/// that the machine's certificate store is loaded once and not for every
-/// call.
-type KeptConfigs = Mutex<Vec<(PeerTrust, Arc<ClientConfig>)>>;
+/// The connector each [`PeerTrust`] was first asked for with, kept so that
+/// the machine's certificate store is loaded once and not for every call.
+static CONNECTORS: LazyLock<Mutex<Vec<(PeerTrust, Connector)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
 
-static CONFIGS: LazyLock<KeptConfigs> = LazyLock::new(|| Mutex::new(Vec::new()));
-
-/// The client configuration a peer verified as `trust` says is reached
-/// with, or why this machine cannot verify one.
-pub(super) fn client_config(trust: &PeerTrust) -> Result<Arc<ClientConfig>, String> {
-    let mut configs = CONFIGS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, config)) = configs.iter().find(|(kept, _)| kept == trust) {
-        return Ok(Arc::clone(config));
+/// What secures a connection to a peer verified as `trust` says, or why this
+/// machine cannot verify one.
+pub(super) fn connector(trust: &PeerTrust) -> Result<Connector, String> {
+    let mut connectors = CONNECTORS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, connector)) = connectors.iter().find(|(kept, _)| kept == trust) {
+        return Ok(connector.clone());
     }
-    let config = Arc::new(build(trust)?);
-    configs.push((trust.clone(), Arc::clone(&config)));
-    Ok(config)
-}
-
-fn build(trust: &PeerTrust) -> Result<ClientConfig, String> {
-    let mut config = swage_outbound_tls::client_config(trust).map_err(|error| error.to_string())?;
-    config.resumption = Resumption::disabled();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(config)
-}
-
-/// Secure `stream` to `host` under `config`, and describe the session.
-pub(super) async fn handshake(
-    config: Arc<ClientConfig>,
-    host: &str,
-    stream: TcpStream,
-) -> Result<(TlsStream<TcpStream>, TlsSession), String> {
-    let name = ServerName::try_from(host.to_owned())
-        .map_err(|error| format!("'{host}' is not a name a peer can be verified for: {error}"))?;
-    let stream = tokio_rustls::TlsConnector::from(config)
-        .connect(name, stream)
-        .await
-        .map_err(|error| error.to_string())?;
-    let session = describe(stream.get_ref().1)?;
-    Ok((stream, session))
+    let connector = Connector::new(trust)
+        .map_err(|error| error.to_string())?
+        .resuming_nothing()
+        .speaking(&[b"http/1.1"]);
+    connectors.push((trust.clone(), connector.clone()));
+    Ok(connector)
 }
 
 /// The session `connection` runs in, as a wrapper is told of it.
-fn describe(connection: &rustls::ClientConnection) -> Result<TlsSession, String> {
-    let undescribed = |what: &str| format!("its session could not be described: {what}");
+pub(super) fn describe<S>(connection: &Connection<S>) -> Result<TlsSession, String> {
+    match connection {
+        Connection::Current(stream) => describe_current(stream.get_ref().1),
+        Connection::Old(stream) => describe_old(stream),
+    }
+    .map_err(|what| format!("its session could not be described: {what}"))
+}
+
+fn describe_current(connection: &rustls::ClientConnection) -> Result<TlsSession, String> {
     let version = match connection.protocol_version() {
         Some(ProtocolVersion::TLSv1_3) => TlsVersion::Tls13,
         Some(ProtocolVersion::TLSv1_2) => TlsVersion::Tls12,
-        _ => {
-            return Err(undescribed(
-                "it runs a protocol version Swage does not name",
-            ));
-        }
+        _ => return Err("it runs a protocol version Swage does not name".to_owned()),
     };
     let group = connection
         .negotiated_key_exchange_group()
-        .ok_or_else(|| undescribed("no key exchange group was negotiated"))?
+        .ok_or("no key exchange group was negotiated")?
         .name();
     let suite = connection
         .negotiated_cipher_suite()
-        .ok_or_else(|| undescribed("no cipher suite was negotiated"))?
+        .ok_or("no cipher suite was negotiated")?
         .suite();
     let certificates = connection
         .peer_certificates()
         .filter(|chain| !chain.is_empty())
-        .ok_or_else(|| undescribed("the peer presented no certificate"))?;
+        .ok_or("the peer presented no certificate")?;
     let own = webpki::EndEntityCert::try_from(&certificates[0])
-        .map_err(|error| undescribed(&format!("its certificate cannot be read: {error}")))?;
+        .map_err(|error| format!("its certificate cannot be read: {error}"))?;
     let exporter = match version {
-        TlsVersion::Tls13 => Some(lower_hex(
-            &connection
-                .export_keying_material(
-                    [0_u8; CHANNEL_BINDING_LENGTH],
-                    CHANNEL_BINDING_LABEL,
-                    Some(&[]),
-                )
-                .map_err(|error| undescribed(&error.to_string()))?,
-        )),
-        TlsVersion::Tls12 => None,
+        TlsVersion::Tls13 => {
+            let binding = [0_u8; CHANNEL_BINDING_LENGTH];
+            let binding = connection
+                .export_keying_material(binding, CHANNEL_BINDING_LABEL.as_bytes(), Some(&[]))
+                .map_err(|error| error.to_string())?;
+            Some(lower_hex(&binding))
+        }
+        _ => None,
     };
     Ok(TlsSession {
         version,
-        group: group_name(group),
+        group: Some(group_name(group)),
         cipher_suite: suite_name(suite),
-        certificates: certificates
-            .iter()
-            .map(|certificate| base64::engine::general_purpose::STANDARD.encode(certificate))
-            .collect(),
+        certificates: in_base64(certificates),
         public_key_sha384: lower_hex(&Sha384::digest(own.subject_public_key_info().as_ref())),
         exporter,
     })
+}
+
+fn describe_old<S>(stream: &OldStream<S>) -> Result<TlsSession, String> {
+    let session = stream.session();
+    let exporter = match session.version {
+        Version::Tls13 => {
+            let mut binding = [0_u8; CHANNEL_BINDING_LENGTH];
+            stream
+                .export_keying_material(&mut binding, CHANNEL_BINDING_LABEL, &[])
+                .map_err(|error| error.to_string())?;
+            Some(lower_hex(&binding))
+        }
+        _ => None,
+    };
+    Ok(TlsSession {
+        version: match session.version {
+            Version::Tls10 => TlsVersion::Tls10,
+            Version::Tls11 => TlsVersion::Tls11,
+            Version::Tls12 => TlsVersion::Tls12,
+            Version::Tls13 => TlsVersion::Tls13,
+        },
+        group: session.group.map(group_name),
+        cipher_suite: session.cipher_suite.to_owned(),
+        certificates: in_base64(&session.certificates),
+        public_key_sha384: lower_hex(&Sha384::digest(&session.public_key_info)),
+        exporter,
+    })
+}
+
+fn in_base64(certificates: &[CertificateDer<'_>]) -> Vec<String> {
+    certificates
+        .iter()
+        .map(|certificate| base64::engine::general_purpose::STANDARD.encode(certificate))
+        .collect()
 }
 
 /// `group` by its name in IANA's TLS Supported Groups registry, or its code

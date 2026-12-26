@@ -498,6 +498,13 @@ mod tests {
             unimplemented!()
         }
 
+        async fn latest_activity_by_session(
+            &self,
+            _session_id: Uuid,
+        ) -> Result<Vec<(Uuid, chrono::DateTime<chrono::Utc>)>, StorageError> {
+            unimplemented!()
+        }
+
         async fn list_threads_by_agent_id(
             &self,
             _agent_id: &str,

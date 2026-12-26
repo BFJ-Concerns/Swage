@@ -717,6 +717,10 @@ fn api_routes() -> Router<AppState> {
             "/api/settings/changes",
             post(handlers::settings::change_settings),
         )
+        .route(
+            "/api/settings/choices",
+            get(handlers::settings::get_settings_choices),
+        )
         // The token gate on a binding beyond loopback: whether this request
         // is admitted, and pairing (crate::access_gate).
         .route("/api/access", get(handlers::access::access_status))
@@ -767,6 +771,10 @@ fn api_routes() -> Router<AppState> {
             post(handlers::providers::discover_provider_models),
         )
         .route(
+            "/api/settings/providers/{id}/models/check",
+            post(handlers::providers::check_provider_model),
+        )
+        .route(
             "/api/settings/provider-capabilities",
             post(handlers::providers::describe_provider_capabilities),
         )
@@ -796,6 +804,24 @@ fn api_routes() -> Router<AppState> {
         .route(
             "/api/voice/speech",
             post(handlers::voice::synthesise_speech),
+        )
+        // Pages of the browser the person uses themselves.
+        .route(
+            "/api/browser-pages",
+            get(handlers::browser_pages::list_browser_pages)
+                .post(handlers::browser_pages::open_browser_page),
+        )
+        .route(
+            "/api/browser-pages/{id}/view",
+            get(handlers::browser_pages::view_browser_page),
+        )
+        .route(
+            "/api/browser-pages/{id}/input",
+            post(handlers::browser_pages::use_browser_page),
+        )
+        .route(
+            "/api/browser-pages/{id}/close",
+            post(handlers::browser_pages::close_browser_page),
         )
         // Approval decisions via REST (same path for the web UI, CLI and external scripts).
         .route("/api/approvals", get(handlers::approvals::list_approvals))

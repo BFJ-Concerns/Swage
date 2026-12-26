@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
+import { chromium } from "@playwright/test";
 import { makeScratchDir } from "./scratch-root.mjs";
 
 const frontendDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -116,6 +117,8 @@ const gateway = start(gatewayBinary, [
   cwd: repoDir,
   env: {
     ...gatewayEnvironment,
+    // The browser the gateway's agents use, which a journey may drive.
+    SWAGE_BROWSER_BIN: process.env.SWAGE_BROWSER_BIN ?? chromium.executablePath(),
     SWAGE_E2E_PROVIDER_KEY: "test-only",
     SWAGE_MANAGED_SECRET_KEY: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
   },

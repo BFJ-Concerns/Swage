@@ -504,6 +504,7 @@ fn held_worker_route_config(threshold_ms: Option<u64>) -> swage_config::Resolved
             state_dir: None,
             program_setup: false,
             plaintext_credentials: Default::default(),
+            api: None,
         },
     );
     config.models.default = "steady".to_string();
@@ -532,9 +533,11 @@ fn held_worker_route_config(threshold_ms: Option<u64>) -> swage_config::Resolved
                 effort_change_costs_cache: None,
             },
             listed: Default::default(),
+            checked: Default::default(),
             missing_from_listing: false,
             offered: true,
             from_listing: false,
+            served_api: None,
         },
     );
     config

@@ -4,7 +4,9 @@
 use axum::extract::{Query, State};
 
 use swage_core::GatewayError;
-use swage_protocol::client::settings::ModelDiscoveryQuery;
+use swage_protocol::client::settings::{
+    CheckModelRequest, ModelCheckResponse, ModelDiscoveryQuery,
+};
 
 use crate::{
     config_change::{ConfigChangeCaller, RouteCaller},
@@ -42,6 +44,25 @@ pub async fn discover_draft_provider_models(
 ) -> Result<Json<crate::settings::ModelDiscoveryResponse>, ApiError> {
     Ok(Json(
         crate::settings::discover_models(&state, provider_id, query.q, Some(provider)).await?,
+    ))
+}
+
+/// `POST /api/settings/providers/{id}/models/check` — ask one of the saved
+/// provider's models what it does, and keep what is found.
+pub async fn check_provider_model(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path(provider_id): Path<String>,
+    Json(request): Json<CheckModelRequest>,
+) -> Result<Json<ModelCheckResponse>, ApiError> {
+    Ok(Json(
+        crate::settings::model_check::check_model(
+            &state,
+            &provider_id,
+            &request.model_id,
+            caller.session_id(),
+        )
+        .await?,
     ))
 }
 

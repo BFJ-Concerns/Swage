@@ -12,6 +12,7 @@
   import RememberedAnswers from "./RememberedAnswers.svelte";
   import StoredSecretProblems from "./StoredSecretProblems.svelte";
   import WebsitePasswords from "./WebsitePasswords.svelte";
+  import WebsiteSignIn from "./WebsiteSignIn.svelte";
   import { CHECK_LABELS, relaxedBy, topicsWithOwnChecks, type TopicOwnChecks } from "../../security-settings";
   import { listTopics } from "../../api/topics";
   import { listed } from "../../utils/listed";
@@ -307,7 +308,11 @@
 </section>
 
 <RememberedAnswers {topicId} />
-{#if !topicId}<StoredSecretProblems /><WebsitePasswords />{/if}
+{#if !topicId}
+  <StoredSecretProblems />
+  <WebsitePasswords />
+  <WebsiteSignIn {onNavigate} />
+{/if}
 
 <style>
   .in-force {

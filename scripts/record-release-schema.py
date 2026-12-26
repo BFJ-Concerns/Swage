@@ -1,5 +1,6 @@
 """Record the schema shipped at a release cut."""
 
+import hashlib
 import re
 import subprocess
 import sys
@@ -11,6 +12,7 @@ SQLITE = Path(__file__).resolve().parents[1] / "crates/swage-storage/src/sqlite"
 STEPS = SQLITE / "release_steps"
 CARRIED = "pub(super) const CARRIED: &[Release] = &["
 ALIASES = "pub(super) const SCHEMA_UNCHANGED: &[SchemaUnchanged] = &["
+SHIPPED_STEPS = "const SHIPPED_STEPS: &[(&str, &str)] = &["
 
 
 def fingerprints(*paths):
@@ -24,6 +26,23 @@ def fingerprints(*paths):
     if printed.returncode:
         sys.exit("the storage crate could not say what form the schema has")
     return printed.stdout.split()
+
+
+def step_digest(version):
+    """The digest of the code of the step from `version`, taken as the test
+    `a_closed_step_is_as_its_release_shipped_it` takes it."""
+    module = STEPS / f"from_{version.replace('.', '_')}"
+    code = hashlib.sha384()
+    for part in [module.with_suffix(".rs"), *sorted(module.glob("*"))]:
+        if not part.exists():
+            continue
+        for line in part.read_text().splitlines():
+            if line == "#[cfg(test)]":
+                break
+            line = line.strip()
+            if line and not line.startswith("//"):
+                code.update(f"{line}\n".encode())
+    return code.hexdigest()
 
 
 def array_entries(text, marker):
@@ -88,7 +107,12 @@ def record(version):
         f'    definitions: include_str!("release_steps/{version}.sql"),\n'
         '    step: &Step::BY_NAME,\n}'
     )
-    registry.write_text(append_entry(text, CARRIED, entry))
+    text = append_entry(text, CARRIED, entry)
+    if carried:
+        # This release closes the step that reaches its form.
+        shipped = f'(\n    "{latest}",\n    "{step_digest(latest)}",\n)'
+        text = append_entry(text, SHIPPED_STEPS, shipped)
+    registry.write_text(text)
 
 
 if __name__ == "__main__":

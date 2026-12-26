@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use swage_tool::question::{AskQuestion, QuestionError, ToolQuestion};
+use swage_tool::question::{AskQuestion, QuestionClock, QuestionError, ToolQuestion};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -61,9 +61,14 @@ impl Agent {
                 | QuestionSubject::Skill { .. }
                 | QuestionSubject::Location { .. }
                 | QuestionSubject::Site { .. }
+                | QuestionSubject::SignIn { .. }
                 | QuestionSubject::Secret { .. }
         ) {
             let _ = answer.send(Err(QuestionError::UnsupportedSubject));
+            return Ok(());
+        }
+        if !scope.asks_for_a_tool(&question.subject, self.config.approval_prompts_enabled) {
+            let _ = answer.send(Err(QuestionError::Unavailable));
             return Ok(());
         }
         let timer = self.question_timer(
@@ -80,7 +85,7 @@ impl Agent {
                 None,
                 question.prompt,
                 question.context,
-                timer,
+                QuestionClock::new(timer, question.under_way),
                 event_tx,
                 cancel_token,
                 scope,

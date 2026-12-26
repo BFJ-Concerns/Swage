@@ -379,6 +379,35 @@ impl ThreadStore for SqliteStorage {
         .await
     }
 
+    async fn latest_activity_by_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<(Uuid, DateTime<Utc>)>, StorageError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT t.id, t.created_at,
+                        (SELECT MAX(m.created_at) FROM messages m WHERE m.thread_id = t.id),
+                        (SELECT MAX(u.created_at) FROM turns u WHERE u.thread_id = t.id),
+                        (SELECT MAX(u.completed_at) FROM turns u WHERE u.thread_id = t.id)
+                 FROM threads t WHERE t.session_id = ?1
+                 ORDER BY t.created_at ASC",
+            )?;
+            let rows = stmt.query_map(params![session_id.to_string()], |row| {
+                let id: String = row.get(0)?;
+                let made: String = row.get(1)?;
+                let mut latest = parse_dt(&made)?;
+                for column in 2..=4 {
+                    if let Some(time) = row.get::<_, Option<String>>(column)? {
+                        latest = latest.max(parse_dt(&time)?);
+                    }
+                }
+                Ok((parse_uuid(&id)?, latest))
+            })?;
+            rows.collect()
+        })
+        .await
+    }
+
     async fn list_threads_by_agent_id(&self, agent_id: &str) -> Result<Vec<Thread>, StorageError> {
         let agent_id = agent_id.to_owned();
         self.with_conn(move |conn| {
@@ -2936,6 +2965,111 @@ mod tests {
             branches
                 .iter()
                 .any(|branch| branch.child_thread_id == branch_b.child_thread_id)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_threads_latest_activity_is_its_making_a_message_or_a_turn() {
+        let (storage, topic_id, session_id) = make_session().await;
+        let root = ThreadStore::create(&storage, new_thread(session_id))
+            .await
+            .unwrap();
+        let said = storage
+            .create_message(NewMessage {
+                agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(root.id, Role::User, "hello", 0)
+            })
+            .await
+            .unwrap();
+        let branch = storage
+            .create_branch(root.id, said.id, false)
+            .await
+            .unwrap()
+            .child_thread_id;
+        let elsewhere = storage
+            .create_session(NewSession {
+                agent_id: "agent-1".into(),
+                ..crate::fixtures::new_session(topic_id)
+            })
+            .await
+            .unwrap();
+        ThreadStore::create(&storage, new_thread(elsewhere.id))
+            .await
+            .unwrap();
+
+        // The times are set by hand, an hour apart: the root made, its
+        // message said, then the branch made with its copy of the message.
+        let hour = |n: i64| DateTime::UNIX_EPOCH + chrono::Duration::hours(n);
+        let storage = &storage;
+        let set = |sql: &'static str, id: Uuid, at: DateTime<Utc>| async move {
+            storage
+                .with_conn(move |conn| conn.execute(sql, params![id.to_string(), at.to_rfc3339()]))
+                .await
+                .unwrap();
+        };
+        set(
+            "UPDATE threads SET created_at = ?2 WHERE id = ?1",
+            root.id,
+            hour(1),
+        )
+        .await;
+        set(
+            "UPDATE messages SET created_at = ?2 WHERE thread_id = ?1",
+            root.id,
+            hour(2),
+        )
+        .await;
+        set(
+            "UPDATE messages SET created_at = ?2 WHERE thread_id = ?1",
+            branch,
+            hour(2),
+        )
+        .await;
+        set(
+            "UPDATE threads SET created_at = ?2 WHERE id = ?1",
+            branch,
+            hour(3),
+        )
+        .await;
+
+        // In no promised order, so read by thread.
+        let latest = || async {
+            storage
+                .latest_activity_by_session(session_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .collect::<HashMap<_, _>>()
+        };
+        // A message counts on the thread it was said on, and a branch's
+        // copy of it does not outlast the branch's own making. Another
+        // session's thread is none of this one's.
+        assert_eq!(
+            latest().await,
+            HashMap::from([(root.id, hour(2)), (branch, hour(3))])
+        );
+
+        // A turn counts from its start, and again when it ends.
+        set(
+            "INSERT INTO turns (id, thread_id, agent_id, state, created_at)
+             VALUES (lower(hex(randomblob(16))), ?1, 'agent-1', 'pending', ?2)",
+            root.id,
+            hour(4),
+        )
+        .await;
+        assert_eq!(
+            latest().await,
+            HashMap::from([(root.id, hour(4)), (branch, hour(3))])
+        );
+        set(
+            "UPDATE turns SET completed_at = ?2 WHERE thread_id = ?1",
+            root.id,
+            hour(5),
+        )
+        .await;
+        assert_eq!(
+            latest().await,
+            HashMap::from([(root.id, hour(5)), (branch, hour(3))])
         );
     }
 

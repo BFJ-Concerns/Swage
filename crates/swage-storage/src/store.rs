@@ -1445,6 +1445,16 @@ pub trait ThreadStore: Send + Sync {
     /// List all threads for a session ordered by created_at ascending.
     async fn list_by_session(&self, session_id: Uuid) -> Result<Vec<Thread>, StorageError>;
 
+    /// When each thread of a session last had something happen on it: its
+    /// making, a message recorded on it, or a turn of its own starting or
+    /// ending, whichever is latest. A branch's copies of its parent's
+    /// messages and turns keep the times they were first recorded at, so a
+    /// branch nothing has been said on dates from its making.
+    async fn latest_activity_by_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<(Uuid, chrono::DateTime<chrono::Utc>)>, StorageError>;
+
     /// List all threads owned by an agent, ordered by created_at ascending.
     async fn list_threads_by_agent_id(&self, agent_id: &str) -> Result<Vec<Thread>, StorageError>;
 
@@ -1810,6 +1820,14 @@ pub trait ApprovalStore: Send + Sync {
         state: ApprovalState,
         reason: Option<&str>,
     ) -> Result<bool, StorageError>;
+
+    /// Move when a pending question's time runs out: `None` while its clock
+    /// stands still. A question already decided keeps the one it had.
+    async fn set_approval_deadline(
+        &self,
+        id: Uuid,
+        timeout_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<(), StorageError>;
 
     /// Record each question `turn_id` asked that is still pending as expired
     /// for `reason`. A question already answered or expired keeps its
@@ -3950,6 +3968,12 @@ mod tests {
         async fn list_by_session(&self, _: Uuid) -> Result<Vec<Thread>, StorageError> {
             unimplemented!()
         }
+        async fn latest_activity_by_session(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<(Uuid, chrono::DateTime<chrono::Utc>)>, StorageError> {
+            unimplemented!()
+        }
         async fn list_threads_by_agent_id(&self, _: &str) -> Result<Vec<Thread>, StorageError> {
             unimplemented!()
         }
@@ -4252,6 +4276,13 @@ mod tests {
             _: ApprovalState,
             _: Option<&str>,
         ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn set_approval_deadline(
+            &self,
+            _: Uuid,
+            _: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn record_turn_questions_stopped(

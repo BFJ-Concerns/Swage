@@ -368,6 +368,9 @@ pub struct GatewayState {
     provider_key_changes: Arc<std::sync::atomic::AtomicU64>,
     /// The order in which providers' model listings were asked for.
     pub(crate) listing_reads: Arc<crate::settings::listing_refresh::ListingReads>,
+    /// The checks of what each model does on its provider, waiting and
+    /// under way.
+    pub(crate) model_checks: Arc<crate::settings::model_check::ModelChecks>,
     /// Persistent storage backend (sessions, threads, turns, messages, tool calls).
     pub storage: Arc<dyn Storage>,
     /// Topic storage backend. Separate from `storage` because `TopicStore` is
@@ -720,6 +723,7 @@ impl AppState {
             keys_built: Arc::default(),
             provider_key_changes: Arc::default(),
             listing_reads: Arc::default(),
+            model_checks: Arc::default(),
             storage: storage.clone(),
             topic_store,
             voice_provider: Arc::new(RwLock::new(Arc::new(UnsupportedVoiceProvider::new(
@@ -985,6 +989,15 @@ impl AppState {
         }
     }
 
+    /// Whether a turn is running in any session.
+    pub(crate) async fn runs_a_turn(&self) -> bool {
+        self.session_listeners
+            .lock()
+            .await
+            .values()
+            .any(|session| session.running_turn.is_some())
+    }
+
     /// The turn has sent its last event: its frames are kept no longer.
     pub(crate) async fn finish_turn_events(&self, session_id: Uuid, turn_id: Uuid) {
         let mut listeners = self.session_listeners.lock().await;
@@ -1102,6 +1115,7 @@ impl AppState {
     ) {
         let previous_communication = self.active_config().runtime.communication;
         let next_communication = config.runtime.communication.clone();
+        crate::old_servers::allow_configured(&config);
         *self
             .runtime_config
             .write()

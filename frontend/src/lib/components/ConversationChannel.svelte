@@ -22,8 +22,9 @@
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { ConversationBranch, Topic } from "../types";
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
+  import { takeSessionPage } from "../browser-page";
   import { momentWords } from "../schedule-words";
-  import { modelCallsPath } from "../router";
+  import { modelCallsPath, type Route } from "../router";
   import { messagePreview } from "../message-preview";
   import { isPersonsMessage } from "../message-authorship";
   import { listSchedules } from "../api/operator";
@@ -52,6 +53,8 @@
     agentDefinitions?: EffectiveAgentDefinitionResponse[];
     selectedAgentId: string;
     onNavigate?: (path: string) => void;
+    /** The address the page has now, for the links a reply carries. */
+    route?: Route;
     topics?: Topic[];
     /** The topic the session in view belongs to; null in the general scope. */
     currentTopic?: Topic | null;
@@ -86,6 +89,7 @@
     agentDefinitions = [],
     selectedAgentId = $bindable(),
     onNavigate,
+    route,
     topics = [],
     currentTopic = null,
     general = null,
@@ -152,11 +156,13 @@
   let menuOpen = $state(false);
   let confirmingDelete = $state(false);
   let deleteError = $state<string | null>(null);
+  let browserError = $state<string | null>(null);
   let menuRoot: HTMLElement | undefined = $state();
 
   function closeMenu(): void {
     menuOpen = false;
     confirmingDelete = false;
+    browserError = null;
   }
 
   // The delete question says what a yes will do as things stand when it is
@@ -206,6 +212,20 @@
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
   });
+
+  /** Take the page the session's agent has open, or open one for it. */
+  async function useBrowser(): Promise<void> {
+    const id = activeConversation?.id;
+    if (!id) return;
+    browserError = null;
+    try {
+      const path = await takeSessionPage(id);
+      closeMenu();
+      onNavigate?.(path);
+    } catch (error) {
+      browserError = error instanceof Error ? error.message : "The browser did not answer. Try again.";
+    }
+  }
 
   async function deleteSession(): Promise<void> {
     const id = activeConversation?.id;
@@ -392,6 +412,8 @@
                 {#if scope}
                   <button type="button" class="menu-item" onclick={() => { closeMenu(); onOpenTopicSettings?.(); }}><Icon name="settings" /><span>Topic settings</span></button>
                 {/if}
+                <button type="button" class="menu-item" onclick={() => void useBrowser()}><Icon name="external" /><span>Use its browser yourself</span></button>
+                {#if browserError}<p class="menu-error" role="alert">{browserError}</p>{/if}
                 {#if onNavigate}
                   <button
                     type="button"
@@ -463,6 +485,7 @@
     {streamingStore}
     {displayPreferences}
     {onNavigate}
+    {route}
     {surfaces}
     threadAbandoned={activeBranchAbandoned}
     sendBlockedReason={() => composer?.sendBlockedReason()}
@@ -481,7 +504,7 @@
     {#if waitingQuestion}
       <div class="question" bind:clientHeight={questionHeight}>
         {#key waitingQuestion.approval_id}
-          <ApprovalCard approval={waitingQuestion} />
+          <ApprovalCard approval={waitingQuestion} {onNavigate} />
         {/key}
       </div>
     {/if}

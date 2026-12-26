@@ -9,6 +9,9 @@
   the refusal. Which scopes a kind of question offers is decided where the
   question is defined (`swage-protocol`, client/question.rs), never here.
 
+  Where the agent asks the person to do something themselves in its browser,
+  the card takes them to the page. The question is answered as they leave it.
+
   A question a session owns rather than a turn (confirming a switch of the
   session's permissions) is shown and answered by the same card.
 -->
@@ -16,20 +19,27 @@
   import { approvePendingAction, rejectPendingAction } from "../api/operator";
   import type { AnswerScope } from "../protocol/AnswerScope";
   import type { PendingApproval } from "../stores/streaming";
-  import { allowLabel } from "../question-words";
+  import { takeSessionPage } from "../browser-page";
+  import { allowLabel, refuseLabel } from "../question-words";
   import QuestionArguments from "./QuestionArguments.svelte";
 
   interface Props {
     approval: Pick<PendingApproval, "subject" | "offered" | "prompt" | "tool_name" | "tool_arguments">
       & Partial<PendingApproval>;
+    onNavigate?: (path: string) => void;
   }
 
-  let { approval }: Props = $props();
+  let { approval, onNavigate }: Props = $props();
 
   let busy = $state<AnswerScope | "deny" | null>(null);
   let error = $state<string | null>(null);
 
   async function allow(scope: AnswerScope): Promise<void> {
+    const { subject } = approval;
+    if (subject.kind === "sign_in") {
+      await decide(scope, async () => onNavigate?.(await takeSessionPage(subject.session_id, subject.site)));
+      return;
+    }
     await decide(scope, () => approvePendingAction(approval.approval_id!, "approval card", scope));
   }
 
@@ -59,9 +69,12 @@
     site: "Website",
     secret: "Secret",
     unsandboxed: "Outside the sandbox",
+    sign_in: "For you to do",
     unrestricted: "Permissions",
   };
-  const subjectLabel = $derived(approval.tool_name ?? SUBJECT_WORDS[approval.subject.kind]);
+  const subjectLabel = $derived(
+    (approval.subject.kind === "sign_in" ? null : approval.tool_name) ?? SUBJECT_WORDS[approval.subject.kind],
+  );
 </script>
 
 <div class="approval-card float" role="dialog" aria-label="Approval required">
@@ -75,7 +88,9 @@
     {#if approval.subject.kind === "skill"}
       <p class="skill-version">{approval.subject.directory} · Version {approval.subject.digest.slice(0, 12)}</p>
     {/if}
-    <div class="arguments"><QuestionArguments args={approval.tool_arguments} /></div>
+    {#if approval.subject.kind !== "sign_in"}
+      <div class="arguments"><QuestionArguments args={approval.tool_arguments} /></div>
+    {/if}
 
     {#if error}
       <p class="approval-error" role="alert">{error}</p>
@@ -91,7 +106,7 @@
           onclick={() => allow(scope)}
           disabled={busy !== null}
         >
-          {busy === scope ? "Allowing…" : allowLabel(approval.subject, scope)}
+          {busy === scope ? (approval.subject.kind === "sign_in" ? "Opening…" : "Allowing…") : allowLabel(approval.subject, scope)}
         </button>
       {/each}
 
@@ -101,7 +116,7 @@
         onclick={deny}
         disabled={busy !== null}
       >
-        {busy === "deny" ? "Denying…" : "Deny"}
+        {refuseLabel(approval.subject, busy === "deny")}
       </button>
     </div>
   </div>
@@ -150,6 +165,7 @@
     font-weight: 500;
     line-height: 1.35;
     overflow-wrap: anywhere;
+    white-space: pre-line;
   }
 
   .skill-version {

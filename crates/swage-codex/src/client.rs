@@ -15,7 +15,7 @@ use crate::{JsonRpcError, RequestId};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    #[error("app-server transport closed")]
+    #[error("Codex's app server has stopped")]
     Closed,
     #[error("app-server request timed out: {method}")]
     Timeout { method: String },

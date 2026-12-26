@@ -499,6 +499,7 @@ mod program_tests {
                 program_setup: false,
                 state_dir: None,
                 plaintext_credentials: Default::default(),
+                api: None,
             },
         );
         config.providers.default = "plan".into();

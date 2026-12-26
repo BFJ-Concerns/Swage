@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allowLabel, allowedWords } from "../question-words";
+import { allowLabel, allowedWords, refuseLabel } from "../question-words";
 
 describe("the words for a question about a tool call", () => {
   it("identifies the version of a trusted skill separately from the shell", () => {
@@ -36,4 +36,13 @@ describe("the words for a question about a tool call", () => {
     expect(allowLabel(subject, "session")).toBe("Allow Library card on https://example.org for this session");
     expect(allowedWords(subject)).toBe("Enter the secret Library card on https://example.org");
   });
+});
+
+it("offers to go and do what only the person can, and to leave it for now", () => {
+  const subject = {
+    kind: "sign_in" as const, site: "https://example.org", session_id: "00000000-0000-0000-0000-000000000001",
+  };
+  expect(allowLabel(subject, "once")).toBe("Open the page");
+  expect(refuseLabel(subject, false)).toBe("Not now");
+  expect(refuseLabel({ kind: "unsandboxed" }, false)).toBe("Deny");
 });

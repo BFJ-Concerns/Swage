@@ -391,6 +391,12 @@ pub struct ProviderConfig {
     pub(crate) switches_reasoning_itself: bool,
     /// How a Chat Completions request asks its endpoint's prompt cache.
     pub(crate) chat_prompt_cache: ChatPromptCache,
+    /// The upstream provider a relay is asked to try first, by the name its
+    /// replies give it.
+    pub(crate) upstream: Option<String>,
+    /// Whether the model may make several tool calls in one reply, over an
+    /// API that is told either way.
+    pub(crate) several_tool_calls: bool,
 }
 
 /// How a Chat Completions request asks its endpoint to cache the opening it
@@ -449,6 +455,8 @@ impl ProviderConfig {
             asks_for_short_replies: false,
             switches_reasoning_itself: false,
             chat_prompt_cache: ChatPromptCache::Automatic,
+            upstream: None,
+            several_tool_calls: false,
         }
     }
 
@@ -466,6 +474,8 @@ impl ProviderConfig {
             asks_for_short_replies: false,
             switches_reasoning_itself: false,
             chat_prompt_cache: ChatPromptCache::Automatic,
+            upstream: None,
+            several_tool_calls: false,
         }
     }
 
@@ -533,6 +543,22 @@ impl ProviderConfig {
     #[must_use]
     pub fn with_chat_prompt_cache(mut self, cache: ChatPromptCache) -> Self {
         self.chat_prompt_cache = cache;
+        self
+    }
+
+    /// Ask a relay to try `upstream` first, a provider named as its replies
+    /// name it. Only OpenRouter's requests carry this.
+    #[must_use]
+    pub fn with_upstream(mut self, upstream: Option<String>) -> Self {
+        self.upstream = upstream;
+        self
+    }
+
+    /// Let the model make several tool calls in one reply. A turn runs one
+    /// at a time and never sets it.
+    #[must_use]
+    pub fn with_several_tool_calls(mut self, let_it: bool) -> Self {
+        self.several_tool_calls = let_it;
         self
     }
 
@@ -697,6 +723,8 @@ impl
                 &provider.protocol,
                 provider.request_base_url(),
             ),
+            upstream: None,
+            several_tool_calls: false,
         })
     }
 }
@@ -1155,6 +1183,7 @@ mod tests {
                 provider_stop_reason: None,
                 cost: None,
                 model: None,
+                upstream: None,
             })
         }
 
@@ -1175,6 +1204,7 @@ mod tests {
                     arguments: serde_json::json!({}),
                 }],
                 model: None,
+                upstream: None,
             })
         }
 
@@ -1235,6 +1265,7 @@ mod tests {
             program_setup: false,
             worker_staleness_threshold_ms: None,
             plaintext_credentials: Default::default(),
+            api: None,
         };
         let model = swage_config::ModelEndpointConfig {
             provider_id: "anthropic".into(),
@@ -1245,9 +1276,11 @@ mod tests {
             default_effort: None,
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
             listed: Default::default(),
+            checked: Default::default(),
             missing_from_listing: false,
             offered: true,
             from_listing: false,
+            served_api: None,
         };
 
         // Safety: unsafe needed in edition 2024 for env mutation; only in tests.
@@ -1272,6 +1305,7 @@ mod tests {
             program_setup: false,
             worker_staleness_threshold_ms: None,
             plaintext_credentials: Default::default(),
+            api: None,
         };
         let model = swage_config::ModelEndpointConfig {
             provider_id: "anthropic".into(),
@@ -1282,9 +1316,11 @@ mod tests {
             default_effort: None,
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
             listed: Default::default(),
+            checked: Default::default(),
             missing_from_listing: false,
             offered: true,
             from_listing: false,
+            served_api: None,
         };
 
         // Safety: unsafe needed in edition 2024 for env mutation; only in tests.

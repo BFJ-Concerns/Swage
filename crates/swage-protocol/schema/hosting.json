@@ -1621,6 +1621,11 @@
           "type": "string"
         },
         {
+          "const": "model_check",
+          "description": "A small request to find out what a model on its provider does.",
+          "type": "string"
+        },
+        {
           "const": "plugin",
           "description": "A call a plugin made for itself.",
           "type": "string"
@@ -2756,6 +2761,30 @@
             "secret_id",
             "name",
             "site"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Using a page of the agent's browser themselves, to do something there\nthat is theirs alone to do, such as signing in. Allowing it says that\nit is done and gives the page back to the agent.",
+          "properties": {
+            "kind": {
+              "const": "sign_in",
+              "type": "string"
+            },
+            "session_id": {
+              "description": "The session whose page it is, which a client asks for the page by\n(`browser_page::OpenBrowserPageRequest`).",
+              "format": "uuid",
+              "type": "string"
+            },
+            "site": {
+              "description": "The origin of the page: its scheme, host and any port of its own,\nsuch as `https://example.org`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "site",
+            "session_id"
           ],
           "type": "object"
         },

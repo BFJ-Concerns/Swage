@@ -1410,7 +1410,7 @@ async fn a_tls_calls_records_store_its_session() {
     use swage_protocol::plugin::provider_call::{PeerConnection, TlsSession, TlsVersion};
     let session = TlsSession {
         version: TlsVersion::Tls13,
-        group: "X25519MLKEM768".to_owned(),
+        group: Some("X25519MLKEM768".to_owned()),
         cipher_suite: "TLS_AES_256_GCM_SHA384".to_owned(),
         certificates: vec!["bGVhZg==".to_owned(), "cm9vdA==".to_owned()],
         public_key_sha384: "ab".repeat(48),

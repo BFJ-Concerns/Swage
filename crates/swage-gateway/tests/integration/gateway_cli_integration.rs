@@ -49,6 +49,7 @@ impl LlmProvider for StubProvider {
             provider_stop_reason: None,
             cost: None,
             model: None,
+            upstream: None,
         })
     }
 
@@ -414,6 +415,7 @@ async fn model_discovery_works_without_a_certificate_store(root: &std::path::Pat
                 state_dir: None,
                 program_setup: None,
                 plaintext_credentials: None,
+                api: None,
             })
             .send()
     };

@@ -949,6 +949,7 @@ async fn external_delegate_run_on(
                 state_dir: None,
                 program_setup: false,
                 plaintext_credentials: Default::default(),
+                api: None,
             },
         );
         // Both entries serve the same upstream model id; only the second

@@ -98,6 +98,11 @@ pub const LOCATION_SUCCESSION_SUMMARY_PROMPT: &str = "prompts.succession_summary
 /// result read-backs all serve the drawn frame.
 pub const LOCATION_DELIVERED_MATERIAL_FRAME: &str = "prompts.delivered_material_frame";
 
+/// What a model is told in the requests that find out what it does
+/// (`crate::settings::model_check`), drawn once for each check. The authored
+/// wording is the first variant.
+pub const LOCATION_MODEL_CHECK_PROMPT: &str = "prompts.model_check";
+
 /// The registered delivered-material frames, by variant name.
 fn delivered_material_frames() -> [(&'static str, swage_core::DeliveredMaterialFrame); 1] {
     [("authored", swage_core::DeliveredMaterialFrame::authored())]
@@ -167,6 +172,26 @@ pub async fn select_session_value<T: Clone>(
         turn_id,
     )
     .await?;
+    Ok(value_of(variants, &decision.variant))
+}
+
+/// Serve one piece of work that belongs to no session its own value at a
+/// location, drawn and recorded for it alone. `caused_by` names the session
+/// that set it off, where one did. `variants` is as
+/// [`select_session_value`]'s; a draw that cannot be recorded is not used.
+pub async fn select_value_once<T: Clone>(
+    state: &AppState,
+    config: &ExperimentationConfig,
+    location_id: &str,
+    variants: &[(&str, T)],
+    caused_by: Option<Uuid>,
+) -> Result<T, VariantSelectionError> {
+    let names: Vec<&str> = variants.iter().map(|(name, _)| *name).collect();
+    let decision = select_variant(config, location_id, &names, names[0], Uuid::new_v4())?;
+    if let Err(error) = record_selection(state, location_id, &decision, caused_by, None).await {
+        tracing::error!(%error, location_id, "variant record unavailable; serving the default");
+        return Ok(variants[0].1.clone());
+    }
     Ok(value_of(variants, &decision.variant))
 }
 

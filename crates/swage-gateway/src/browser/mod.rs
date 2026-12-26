@@ -7,6 +7,7 @@
 mod devtools_pipe;
 pub(crate) mod lifecycle;
 mod own_address;
+pub(crate) mod person;
 mod render;
 mod session_pages;
 
@@ -270,6 +271,9 @@ struct SiteGate {
     /// still waits on that navigation and holds the page's next one behind
     /// it until the next call releases it.
     unfinished_navigation: bool,
+    /// The person has the page: they open what they choose, and only the
+    /// gateway's own address stays shut to it.
+    with_person: bool,
     /// The document a running action acts on. While one runs, child-frame
     /// document requests meet the same site checks as top-level ones, so a
     /// form posting into a frame cannot reach a site the session has not
@@ -277,7 +281,9 @@ struct SiteGate {
     acting: Option<LoaderId>,
     held: usize,
     released: u64,
-    // Keep values for the page's lifetime, including after rotation.
+    /// What was typed on the page that no agent may see: registered secrets,
+    /// and passwords and codes the person typed. Kept for the page's
+    /// lifetime, including after rotation.
     typed_secrets: Vec<String>,
     /// Woken when a refusal is recorded in `stopped`. A request failed as
     /// aborted keeps the page's document, so a navigation command waiting
@@ -687,6 +693,11 @@ pub struct BrowserHost {
     registered_secrets: RegisteredSecretValues,
     /// The gateway's port, which every page is refused on this machine.
     own_port: OwnPort,
+    /// The pages the person is using themselves.
+    with_person: Mutex<person::PersonPages>,
+    /// The hosts whose pages the person handed to each session's agent. No
+    /// preset decided them, so a change of preset leaves them.
+    given_sites: std::sync::Mutex<HashMap<String, HashSet<String>>>,
 }
 
 /// Process selection and page reservation change together under this lock.
@@ -754,6 +765,15 @@ struct PageSession {
     refs: RefTable,
     masked_backend_nodes: HashSet<BackendNodeId>,
     masked_selectors: HashSet<String>,
+    /// Fields that hold a password or a code the person typed. No picture is
+    /// taken of the page while one is on it.
+    kept_fields: HashSet<BackendNodeId>,
+    /// What the person hid on the document they handed back, while the page
+    /// is on it.
+    hidden: Option<person::HiddenOnDocument>,
+    /// No picture is taken for as long as the page is open: something the
+    /// person hid could be in one unnoticed.
+    no_pictures: bool,
     snapshot_seq: u64,
 }
 
@@ -781,6 +801,8 @@ impl BrowserHost {
             sites: Arc::new(std::sync::Mutex::new(HashMap::new())),
             registered_secrets,
             own_port,
+            with_person: Mutex::default(),
+            given_sites: std::sync::Mutex::default(),
         })
     }
 
@@ -825,15 +847,31 @@ impl BrowserHost {
 }
 
 impl BrowserState {
-    /// The install's Chromium, started on first use. A Chromium that died
-    /// since takes every page with it: the pages are dropped, the next
-    /// navigation starts afresh, and this call says so.
+    /// Forget a Chromium that ended by itself, so the next use starts one.
+    /// The pages that went with it stay on record until their sessions have
+    /// been told ([`SessionPages::existing`]).
+    async fn forget_ended(&mut self) {
+        let Some(process) = self.processes.current(INSTALL_SCOPE).await else {
+            return;
+        };
+        if process.closed.is_cancelled() || !process.child.lock().await.is_running() {
+            warn!(
+                pid = process.pid,
+                "the agents' browser had stopped by itself"
+            );
+            process.closed.cancel();
+            process.reap().await;
+            self.processes.forget(INSTALL_SCOPE, &process).await;
+        }
+    }
+
+    /// The install's Chromium, started on first use.
     async fn ensure_process(
         &mut self,
         config: &BrowserConfig,
         own_port: &OwnPort,
     ) -> Result<Arc<BrowserProcess>, ToolError> {
-        let process = self
+        self
             .processes
             .get_or_start(INSTALL_SCOPE, || async {
                 match spawn_browser(config, own_port, false).await {
@@ -853,19 +891,7 @@ impl BrowserState {
                 name: "browser".to_string(),
                 message: "the gateway is stopping; no browser starts now".to_string(),
             })
-            .await?;
-        if process.closed.is_cancelled() || !process.child.lock().await.is_running() {
-            process.closed.cancel();
-            process.reap().await;
-            self.sessions = SessionPages::default();
-            self.processes.forget(INSTALL_SCOPE, &process).await;
-            return Err(ToolError::ExecutionFailed {
-                name: "browser".to_string(),
-                message: "the browser restarted and page state was lost — navigate again"
-                    .to_string(),
-            });
-        }
-        Ok(process)
+            .await
     }
 }
 
@@ -875,7 +901,8 @@ impl BrowserHost {
     /// neither configured nor decided waits, unsent, for the answer. Hosts
     /// decided before are kept only for a hold that is not `fresh` and runs
     /// under the same call `policy` that decided them, so a changed preset
-    /// or attendance decides every site again.
+    /// or attendance decides every site again. A host the person handed a page
+    /// back on ([`Self::give_site`]) is decided under every hold.
     pub fn hold_sites(
         &self,
         session_id: &str,
@@ -884,7 +911,7 @@ impl BrowserHost {
         policy: TurnCallPolicy,
     ) -> SiteHold {
         let mut authorities = self.sites.lock().unwrap_or_else(|e| e.into_inner());
-        let (hosts, set_aside) = match authorities.remove(session_id) {
+        let (mut hosts, mut set_aside) = match authorities.remove(session_id) {
             Some(SiteAuthority::Decided {
                 hosts,
                 policy: decided_under,
@@ -898,6 +925,15 @@ impl BrowserHost {
             }
             _ => (HashSet::new(), HashSet::new()),
         };
+        if let Some(given) = self
+            .given_sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+        {
+            set_aside.retain(|host| !given.contains(host));
+            hosts.extend(given.iter().cloned());
+        }
         authorities.insert(
             session_id.to_string(),
             SiteAuthority::Decided {
@@ -933,8 +969,30 @@ impl BrowserHost {
         }
     }
 
+    /// The person handed `session_id`'s agent a page on `host`, so it may open
+    /// that host, whatever its preset would decide, until the person forgets
+    /// their answer about it. The address checks still apply.
+    fn give_site(&self, session_id: &str, host: String) {
+        self.given_sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(session_id.to_owned())
+            .or_default()
+            .insert(host);
+    }
+
     /// Reconsider a forgotten host in the affected sessions on their next hop.
     pub(crate) fn forget_site(&self, host: &str, session_id: Option<&str>) {
+        for (session, given) in self
+            .given_sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+        {
+            if session_id.is_none_or(|id| session == id) {
+                given.remove(host);
+            }
+        }
         let mut authorities = self.sites.lock().unwrap_or_else(|e| e.into_inner());
         for (session, authority) in authorities.iter_mut() {
             if session_id.is_none_or(|id| session == id)
@@ -991,7 +1049,7 @@ impl BrowserTurn {
             .lock()
             .await
             .sessions
-            .existing(&self.session_id);
+            .existing(&self.session_id)?;
         let Some(reservation) = reservation else {
             return Ok(None);
         };
@@ -1058,6 +1116,8 @@ impl BrowserTurn {
 
         let (process, reservation) = {
             let mut state = self.host.lifecycle.lock().await;
+            state.forget_ended().await;
+            state.sessions.existing(&self.session_id)?;
             let process = state
                 .ensure_process(&self.host.config, &self.host.own_port)
                 .await?;
@@ -1179,6 +1239,7 @@ impl BrowserTurn {
                 if !same_document {
                     page.masked_backend_nodes.clear();
                     page.masked_selectors.clear();
+                    page.kept_fields.clear();
                 }
                 let (observation, _) = self.observe_locked(page, BrowserActionKind::Read).await
                     .map_err(|error| mask_browser_error(error, &self.page_secrets(page)))?;
@@ -1569,7 +1630,7 @@ impl BrowserTurn {
             .lock()
             .await
             .sessions
-            .existing(&self.session_id);
+            .existing(&self.session_id)?;
         let Some(reservation) = reservation else {
             return Err(refused(NO_PAGE).before_execution());
         };
@@ -1819,6 +1880,12 @@ impl BrowserTurn {
         if nodes.len() <= 1 {
             nodes = query_accessibility_tree(&page.page).await?;
         }
+        person::keep_fields_drawn_again(page, &nodes)
+            .await
+            .map_err(browser_error(
+                "browser_snapshot",
+                "failed to read the page's fields",
+            ))?;
         let actual_url = current_url(&page.page).await?;
         let mut url = actual_url.clone();
         let mut title = current_title(&page.page).await?;
@@ -2355,6 +2422,20 @@ fn snapshot_may_hold(
         })
 }
 
+fn snapshot_holds_field(
+    snapshot: &chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotReturns,
+    fields: &HashSet<BackendNodeId>,
+) -> bool {
+    snapshot.documents.iter().any(|document| {
+        document
+            .nodes
+            .backend_node_id
+            .iter()
+            .flatten()
+            .any(|node| fields.contains(node))
+    })
+}
+
 const NO_PAGE: &str = "navigate first with browser_navigate before acting on the page";
 
 /// What the browser enters when typing: text the call gave, or a registered
@@ -2535,15 +2616,16 @@ impl Hop {
             return Some(stopped);
         }
         let host = parsed.host_str()?.to_ascii_lowercase();
-        if self
-            .gate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .configured
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&host))
         {
-            return None;
+            let gate = self.gate.lock().unwrap_or_else(|error| error.into_inner());
+            if gate.with_person
+                || gate
+                    .configured
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(&host))
+            {
+                return None;
+            }
         }
         let stopped = |refusal| {
             Some(StoppedNavigation {
@@ -2664,6 +2746,9 @@ impl PageSession {
             refs: HashMap::new(),
             masked_backend_nodes: HashSet::new(),
             masked_selectors: HashSet::new(),
+            kept_fields: HashSet::new(),
+            hidden: None,
+            no_pictures: false,
             snapshot_seq: 0,
         })
     }
@@ -2854,7 +2939,10 @@ impl PageSession {
     /// its readable content is clear.
     async fn may_show_secret(&self, secrets: &[String]) -> bool {
         use chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotParams;
-        if secrets.is_empty() {
+        if self.no_pictures {
+            return true;
+        }
+        if secrets.is_empty() && self.kept_fields.is_empty() {
             return false;
         }
         // Chromium requires the style list, and the client leaves an empty
@@ -2868,7 +2956,8 @@ impl PageSession {
                     .unwrap_or_else(|e| e.into_inner())
                     .typed_secrets
                     .is_empty();
-                snapshot_may_hold(&snapshot.result, secrets, typed_secret)
+                snapshot_holds_field(&snapshot.result, &self.kept_fields)
+                    || snapshot_may_hold(&snapshot.result, secrets, typed_secret)
             }
             Err(error) => {
                 debug!(%error, "the page could not be read for secrets");
@@ -2920,6 +3009,7 @@ async fn spawn_browser(
         })?;
     tighten_profile_permissions(&profile).await?;
     fetch_nothing_ahead(&profile).await?;
+    forget_open_tabs(&profile).await?;
 
     let mut command = chromium_command(&binary, &profile, no_sandbox);
     command.stderr(Stdio::piped());
@@ -2934,8 +3024,12 @@ async fn spawn_browser(
             message: format!("failed to start Chromium: {error}"),
         })?;
     let mut error_output = BrowserErrorOutput::drain(child.take_stderr());
+    let closed = CancellationToken::new();
     let endpoint = match wait_for_devtools(&mut devtools, &mut child, &mut error_output).await {
-        Ok(()) => devtools.into_address().await.map_err(pipe_failed),
+        Ok(()) => devtools
+            .into_address(closed.clone())
+            .await
+            .map_err(pipe_failed),
         Err(error) => Err(error),
     };
     let endpoint = match endpoint {
@@ -2965,7 +3059,6 @@ async fn spawn_browser(
             return Err(error);
         }
     };
-    let closed = CancellationToken::new();
     let connection = closed.clone().drop_guard();
     let handler = tokio::spawn(async move {
         let _connection = connection;
@@ -3024,6 +3117,10 @@ pub fn chromium_command(
         .arg("--force-renderer-accessibility")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
+        // Many sites keep a sign-in in a cookie that lasts for the browser's
+        // session, which Chromium drops as it starts unless it is carrying on
+        // from where it left off.
+        .arg("--restore-last-session")
         .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -3233,6 +3330,26 @@ async fn fetch_nothing_ahead(profile: &std::path::Path) -> Result<(), ToolError>
             path.display()
         ),
     })
+}
+
+/// Delete the record of the tabs that were open when the browser last ran.
+/// It starts as one carrying on from where it left off
+/// (`chromium_command`), for the sake of its cookies, and would otherwise
+/// open those tabs again: pages of nobody's, loaded with no hold on them.
+async fn forget_open_tabs(profile: &std::path::Path) -> Result<(), ToolError> {
+    let tabs = profile.join("Default").join("Sessions");
+    match tokio::fs::remove_dir_all(&tabs).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(ToolError::ExecutionFailed {
+                name: "browser".to_string(),
+                message: format!(
+                    "failed to clear the browser's last open tabs at '{}': {error}",
+                    tabs.display()
+                ),
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 async fn resolve_object(
@@ -3693,6 +3810,33 @@ pub(crate) mod tests {
             assert!(hop.await.is_none());
         }
 
+        /// The person opens what they choose, with nobody asked, and never
+        /// the gateway.
+        #[tokio::test]
+        async fn the_person_opens_any_site_but_the_gateways_own_address() {
+            let root = tempfile::tempdir().unwrap();
+            let browser = host(root.path());
+            browser.own_port.serve(4917);
+            let decider = Hop {
+                gate: Arc::new(std::sync::Mutex::new(SiteGate {
+                    with_person: true,
+                    ..Default::default()
+                })),
+                session_id: "session".into(),
+                authorities: Arc::clone(&browser.sites),
+                registered_secrets: browser.registered_secrets.clone(),
+                own_port: browser.own_port.clone(),
+            };
+            assert!(decider.decide(PAGE).await.is_none());
+            assert!(decider.decide("http://192.168.1.1/").await.is_none());
+            assert!(
+                decider
+                    .decide("http://127.0.0.1:4917/settings")
+                    .await
+                    .is_some()
+            );
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn forgetting_a_site_answer_removes_its_cached_decisions() {
             use swage_protocol::client::question::{
@@ -3929,6 +4073,75 @@ pub(crate) mod tests {
             assert!(
                 idle.decide(PAGE).await.is_some(),
                 "a site decided under another policy is not kept"
+            );
+        }
+
+        /// The person handed the agent a page on the site, which no preset
+        /// decided and none takes away. Other sites are decided as before.
+        #[tokio::test]
+        async fn a_site_handed_back_opens_unasked_whatever_the_preset() {
+            let root = tempfile::tempdir().unwrap();
+            let browser = host(root.path());
+            let host = host_of(PAGE).unwrap();
+            let refuses = || Err("refused".to_owned());
+            let read_only = policy(PermissionPreset::ReadOnly, TurnAttendance::Unattended);
+            let workspace = policy(PermissionPreset::Workspace, TurnAttendance::Attended);
+
+            assert_eq!(
+                hop(&browser, "page", read_only, refuses()).await,
+                (false, 1)
+            );
+            browser.give_site("page", host.clone());
+            for policy in [read_only, workspace, read_only] {
+                assert_eq!(hop(&browser, "page", policy, refuses()).await, (true, 0));
+                browser.forget_sites("page");
+            }
+            let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let mut hold = browser.hold_sites("page", asker, true, workspace);
+            hold.keep(&host);
+            hold.left_kept(Some("elsewhere.example"));
+            let decider = |session: &str| Hop {
+                gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
+                session_id: session.into(),
+                authorities: Arc::clone(&browser.sites),
+                registered_secrets: browser.registered_secrets.clone(),
+                own_port: browser.own_port.clone(),
+            };
+            assert!(decider("page").decide(PAGE).await.is_none());
+            assert!(requests.try_recv().is_err(), "nobody is asked");
+            drop(hold);
+
+            assert_eq!(
+                hop(&browser, "another", workspace, refuses()).await,
+                (false, 1),
+                "another session's agent was given nothing"
+            );
+            browser.give_site("elsewhere", "example.org".into());
+            assert_eq!(
+                hop(&browser, "elsewhere", workspace, refuses()).await,
+                (false, 1),
+                "one website was given, and no other"
+            );
+            browser.give_site("page", "192.168.1.1".into());
+            let (asker, _requests) = tokio::sync::mpsc::unbounded_channel();
+            let _hold = browser.hold_sites("page", asker, false, workspace);
+            let refused = decider("page").decide("http://192.168.1.1/").await;
+            assert!(
+                matches!(
+                    refused,
+                    Some(StoppedNavigation {
+                        refusal: SiteRefusal::Rejected(_),
+                        ..
+                    })
+                ),
+                "an address on the gateway's own network needs allow_hosts"
+            );
+            drop(_hold);
+
+            browser.forget_site(&host, Some("page"));
+            assert_eq!(
+                hop(&browser, "page", workspace, refuses()).await,
+                (false, 1)
             );
         }
 
@@ -4251,6 +4464,21 @@ pub(crate) mod tests {
             kept(),
             serde_json::json!({"net": {"a": 1, "network_prediction_options": 2}, "b": [2]})
         );
+    }
+
+    #[tokio::test]
+    async fn the_tabs_last_open_are_forgotten_and_the_cookies_kept() {
+        let profile = tempfile::tempdir().unwrap();
+        super::forget_open_tabs(profile.path()).await.unwrap();
+
+        let tabs = profile.path().join("Default/Sessions");
+        let cookies = profile.path().join("Default/Cookies");
+        std::fs::create_dir_all(&tabs).unwrap();
+        std::fs::write(tabs.join("Session_1"), "tabs").unwrap();
+        std::fs::write(&cookies, "cookies").unwrap();
+        super::forget_open_tabs(profile.path()).await.unwrap();
+        assert!(!tabs.exists());
+        assert!(cookies.exists());
     }
 
     #[tokio::test]

@@ -6,7 +6,9 @@
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import type { SignInMethod } from "../../protocol/SignInMethod";
+  import { ApiError } from "../../api/error";
   import { installedProgram } from "../../installed-programs";
+  import { nameRefusal, refusedNames } from "../../model-names";
   import { offeredModelKeys } from "./offered-models";
   import { providerBaseUrlError } from "./provider-endpoint";
   import type { DeviceCode } from "./CodexProviderAuthentication.svelte";
@@ -18,9 +20,11 @@
   interface Props {
     settings: SettingsResponse;
     savedProviders: SettingsResponse["providers"];
+    /** The models as last saved, so a name can be told from one already saved. */
+    savedModels: SettingsResponse["models"];
     modelEffortChoices: SettingsResponse["model_effort_choices"];
     providerCredentialRevisions: Readonly<Record<string, number>>;
-    // A provider to bring into view and select when the page opens.
+    // A provider a link opened the page on: brought into view, open.
     focusProvider?: string | null;
     isPersisting: boolean;
     error: string | null;
@@ -38,6 +42,7 @@
   let {
     settings = $bindable(),
     savedProviders,
+    savedModels,
     modelEffortChoices,
     providerCredentialRevisions,
     focusProvider = null,
@@ -64,6 +69,9 @@
 
   let secrets = $state<import("../../protocol/SecretResponse").SecretResponse[]>([]);
   let secretsError = $state("");
+  // Whether the saved keys have been read: until they have, a key not among
+  // them may yet be there.
+  let secretsReading = $state<"reading" | "failed" | "read">("reading");
   let secretsRequested = false;
   let secretsRequest = 0;
 
@@ -96,29 +104,40 @@
 
   async function loadSecrets(): Promise<void> {
     secretsRequested = true;
+    secretsReading = "reading";
     const request = ++secretsRequest;
     try {
       const response = await fetchProviderSecrets();
       if (request !== secretsRequest) return;
       secrets = response.secrets.filter((secret) => secret.material_kind === "provider_key" && secret.status === "active").sort((a, b) => a.name.localeCompare(b.name));
+      secretsReading = "read";
       secretsError = "";
     } catch {
-      if (request === secretsRequest) secretsError = "The saved keys could not be read, so a stored key cannot be replaced until they can.";
+      if (request === secretsRequest) {
+        secretsReading = "failed";
+        secretsError = "The saved keys could not be read, so a key in use cannot be replaced until they can.";
+      }
     }
   }
 
   const PROVIDER_KINDS = [
-    { description: "Use the OpenAI Chat Completions API.", id: "OpenAi", label: "OpenAI", protocol: "openai" },
-    { description: "Use the OpenAI Responses API when your endpoint supports Responses.", id: "OpenAiResponses", label: "OpenAI Responses", protocol: "openai-responses" },
+    { description: "Use OpenAI's own models, with a key from your OpenAI account.", id: "OpenAi", label: "OpenAI", protocol: "openai" },
     { description: "Use the Anthropic Messages API.", id: "Anthropic", label: "Anthropic", protocol: "anthropic" },
     { description: "Use the Google Gemini API.", id: "Google", label: "Google", protocol: "google" },
     { description: "Use OpenRouter to access its model catalogue.", id: "OpenRouter", label: "OpenRouter", protocol: "openrouter" },
-    { description: "Use a proxy or local server offering the OpenAI Chat Completions API.", id: "OpenAiCompatible", label: "OpenAI compatible", protocol: "openai" },
+    { description: "Use a proxy, a local server or another service that offers an OpenAI-style API.", id: "OpenAiCompatible", label: "OpenAI compatible", protocol: "openai" },
     { description: "Use the Codex program installed on the computer Swage runs on, signed in to a ChatGPT account.", id: "Codex", label: "Codex", protocol: "codex" },
     { description: "Use Google's Antigravity CLI installed on the computer Swage runs on, signed in to a Google account.", id: "Antigravity", label: "Antigravity", protocol: "antigravity" },
     { description: "Use a Claude subscription. This runs the Claude Code program installed on the computer Swage runs on.", id: "ClaudeSubscription", label: "Claude subscription", protocol: "claude-subscription" },
     { description: "Use an installed plugin's adapter for an endpoint no other kind speaks.", id: "Plugin", label: "Plugin adapter", protocol: "plugin" },
   ] as const satisfies readonly ProviderKindDefinition[];
+  // Which of OpenAI's APIs a provider is spoken to in is a setting of its
+  // own, so one stored as always using Responses is the same kind.
+  function providerKindLabel(provider: ProviderSettings): string {
+    const protocol = provider.protocol === "openai-responses" ? "openai" : provider.protocol;
+    if (protocol === "openai" && provider.base_url) return "OpenAI compatible";
+    return PROVIDER_KINDS.find((kind) => kind.protocol === protocol)?.label ?? protocol;
+  }
   // The model provider adapters installed plugins declare. A plugin kind is
   // offered only while there is one to choose.
   let adapters = $state<ProviderAdapterChoice[]>([]);
@@ -168,20 +187,27 @@
     void gatewayRun;
     untrack(() => void loadPluginListing());
   });
+  // Every provider's section starts closed, and a closed section's listing
+  // is not asked for: the gateway reads each saved provider's listing as it
+  // starts and every hour, and the page asks when a section is opened. The
+  // one a link names is the exception, since the link is to something in
+  // its section, and so is one added on this visit, which opens as it is
+  // added, and one holding an address the page refused, which is there to
+  // be corrected.
+  const linkedProvider = untrack(() => focusProvider && settings.providers[focusProvider] ? focusProvider : null);
+  let addedOnThisVisit = $state<string[]>([]);
   onMount(() => {
-    const focused = focusProvider && settings.providers[focusProvider] ? focusProvider : null;
-    selectedProvider = focused || settings.default_provider || providerIds[0] || "";
-    if (selectedProvider) void loadModels();
-    if (selectedProvider) void loadSignInState(selectedProvider);
-    if (focused) {
-      void tick().then(() => Array.from(document.querySelectorAll<HTMLElement>("[data-provider-id]"))
-        .find((section) => section.dataset.providerId === focused)?.scrollIntoView?.({ block: "start" }));
-    }
+    if (!linkedProvider) return;
+    selectedProvider = linkedProvider;
+    void loadModels();
+    void loadSignInState(linkedProvider);
+    void tick().then(() => Array.from(document.querySelectorAll<HTMLElement>("[data-provider-id]"))
+      .find((section) => section.dataset.providerId === linkedProvider)?.scrollIntoView?.({ block: "start" }));
   });
 
   // Someone may have signed in to a provider's program already, so each one
   // is asked once its provider is saved, and again once a change to what it
-  // is run as has been.
+  // is run as has been: its closed heading says whether anyone is.
   $effect(() => {
     for (const [id, saved] of Object.entries(savedProviders)) {
       if (!installedProgram(saved.protocol)) continue;
@@ -250,6 +276,19 @@
   // is a step not yet taken and not a fault. An installed program's is said
   // there too, beside its sign-in.
   let listingRefusal = $state<string | null>(null);
+  // The listing each provider's endpoint refused for the key the provider
+  // uses, by provider. It is said at the key's own field and holds for that
+  // key alone: a key replaced or chosen afresh is asked again.
+  let keyRefusedAt = $state<Record<string, string>>({});
+  function keyRefused(id: string): boolean {
+    return id in keyRefusedAt && keyRefusedAt[id] === discoverySource(id);
+  }
+  /** The other providers, by name, that use the saved key this one uses. */
+  function keySharedWith(id: string): string[] {
+    const reference = settings.providers[id]?.api_key_secret_ref;
+    if (!reference) return [];
+    return providerIds.filter((other) => other !== id && settings.providers[other]?.api_key_secret_ref === reference).map(providerDisplayName);
+  }
   const listingNote = $derived.by(() => {
     const provider = settings.providers[selectedProvider];
     if (!provider) return null;
@@ -295,6 +334,7 @@
           base_url: provider.base_url,
           api_key_secret_ref: provider.api_key_secret_ref,
           api_key_env: provider.api_key_env,
+          api: provider.api,
           plaintext_credentials: provider.plaintext_credentials,
           ...(provider.protocol === "plugin" ? { adapter: provider.adapter } : {}),
           ...(installedProgram(provider.protocol) ? {
@@ -310,13 +350,19 @@
       if (request !== discoveryRequest || source !== discoverySource(selectedProvider)) return;
       unsavedListedCount = response.models.length;
       discovered = true;
+      delete keyRefusedAt[selectedProvider];
       error = null;
     } catch (err) {
       if (request === discoveryRequest && source === discoverySource(selectedProvider)) {
         const reason = err instanceof Error ? err.message : "The provider's list of models could not be read.";
+        const wantsKey = err instanceof ApiError && err.is("provider_refused_key");
         if (installedProgram(provider.protocol)) listingRefusal = `The list of models could not be read: ${reason}`;
+        // A refused key is said at the key's field, where a new one goes.
+        else if (wantsKey && hasKey(provider)) keyRefusedAt[selectedProvider] = source;
+        // An address that wants a key and has none yet is a step not taken.
+        else if (wantsKey) listingRefusal = "This address asks for a key. Enter the API key and this provider's models are listed here.";
         else if (hasKey(provider)) error = reason;
-        else listingRefusal = `The provider's list of models could not be read yet, and this provider has no key: ${reason}`;
+        else listingRefusal = `The provider's list of models could not be read: ${reason}`;
       }
     }
   }
@@ -456,6 +502,20 @@
     }
   }
 
+  /** Why a model cannot have a name, said at the name's field; null where it can. */
+  function refusedName(modelKey: string, name: string): string | null {
+    // A name the model already had when last saved is its own to keep, and
+    // sharing it is for one of the two to mend.
+    if (savedModels[modelKey]?.aliases.includes(name)) {
+      const reason = nameRefusal(settings.models, modelKey, name);
+      return reason ? `${reason} Give one of them another name.` : null;
+    }
+    const refusal = namesNotSaved[modelKey];
+    return refusal?.name === name ? `${refusal.reason} This name is not saved: give the model another.` : null;
+  }
+  // The names given on this page that a save leaves out, by model.
+  const namesNotSaved = $derived(refusedNames(settings.models, savedModels));
+
   function providerModels(providerId: string): [string, ModelSettings][] {
     if (!settings) return [];
     return Object.entries(settings.models).filter(([, model]) => model.provider_id === providerId).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
@@ -501,6 +561,7 @@
       state_dir: null,
     };
     selectedProvider = id;
+    addedOnThisVisit.push(id);
     error = null;
   }
 
@@ -527,6 +588,7 @@
       ...(kind.id === "Plugin" ? { adapter: draft.adapter } : {}),
     };
     selectedProvider = id;
+    addedOnThisVisit.push(id);
     error = null;
     return null;
   }
@@ -627,10 +689,10 @@
     {#each providerIds as id (id)}
       {@const provider = settings.providers[id]}
       <ProviderConfiguration
-        {secrets} {secretsError} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
+        {secrets} {secretsError} {secretsReading} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} bind:provider={settings.providers[id]} kindLabel={providerKindLabel(provider)} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
         context={settings.context}
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} saved={!!savedProviders[id]} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
-        signInAttempt={signInAttempts[id]} signInError={signInErrors[id]} selected={selectedProvider === id} only={providerIds.length === 1} discoveryWaiting={selectedProvider === id && discoveryWaitingForSave(id)} query={modelQuery} {listedCount} listingNote={selectedProvider === id ? listingNote : null} {isPersisting}
+        signInAttempt={signInAttempts[id]} signInError={signInErrors[id]} selected={selectedProvider === id} startsOpen={addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={keyRefused(id)} keySharedWith={keySharedWith(id)} nameRefusal={refusedName} discoveryWaiting={selectedProvider === id && discoveryWaitingForSave(id)} query={modelQuery} {listedCount} listingNote={selectedProvider === id ? listingNote : null} {isPersisting}
         onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}
         onselect={selectProvider} onquery={updateModelQuery} onrefresh={refreshModels}
         onbegin={beginSignIn} oncheck={checkSignIn} oncopy={copyDeviceCode} onend={endSignIn}

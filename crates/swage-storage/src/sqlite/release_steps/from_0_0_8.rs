@@ -9,15 +9,23 @@
 //! each that a person can switch off again.
 //!
 //! A conversation's Codex thread was kept with the tools it was started
-//! with, which says too little to go on with it. The conversation's next turn
-//! starts a new one, handed everything said.
+//! with. The next form keeps the whole of what it was started with, the
+//! settings that confine it included. A carried thread has its tools on
+//! record and no settings, so it matches no session and the conversation's
+//! next turn starts a new one.
 
-use super::{LeftBehind, Step};
+use super::{ColumnValue, LeftBehind, Step};
 
 pub(super) const STEP: Step = Step {
+    values: &[ColumnValue {
+        table: "threads",
+        column: "codex_thread_setup_json",
+        value: "CASE WHEN json_valid(codex_tools_json)
+                THEN json_object('tools', json(codex_tools_json)) END",
+    }],
     left_behind: &[LeftBehind {
         what: "threads.codex_tools_json",
-        because: "a new Codex thread is started for the conversation, handed all its messages",
+        because: "carried as the `tools` of `codex_thread_setup_json`",
     }],
     afterwards: KEEP_SHIPPED_SKILLS_ON,
     ..Step::BY_NAME
@@ -55,6 +63,35 @@ mod tests {
         fn skill_bundle_digests(&self, _: &str) -> Result<Option<SkillBundleDigests>, String> {
             Ok(None)
         }
+    }
+
+    /// The next form keeps which Codex thread that was, and the one after
+    /// 0.2.0's does not.
+    #[test]
+    fn a_conversation_held_on_codex_is_carried_and_starts_a_new_codex_thread() {
+        let (_directory, path) = made_by_release::store(
+            "0.0.8",
+            r#"INSERT INTO topics (id, name, slug, is_general, created_at, updated_at)
+               VALUES ('topic', 'topic', 'topic', 1, 'now', 'now');
+               INSERT INTO sessions (id, topic_id, agent_id, created_at, updated_at)
+               VALUES ('session', 'topic', 'gateway', 'now', 'now');
+               INSERT INTO threads (id, session_id, agent_id, codex_thread_id, codex_tools_json, created_at, updated_at)
+               VALUES ('codex', 'session', 'gateway', 'thread', '[{"name":"file_read"}]', 'now', 'now'),
+                      ('other', 'session', 'gateway', NULL, NULL, 'now', 'now');"#,
+        );
+        drop(SqliteStorage::open_in_data_root(&path, &Empty).unwrap());
+        let store = rusqlite::Connection::open(path).unwrap();
+        let kept: Vec<(String, Option<String>)> = store
+            .prepare("SELECT id, program_conversation_json FROM threads ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            kept,
+            [("codex".to_owned(), None), ("other".to_owned(), None)]
+        );
     }
 
     async fn switched_on(version: &str) -> Vec<(String, bool)> {
