@@ -19,6 +19,7 @@
     attachTopicWorkspace,
     deleteTopic as deleteTopicAtGateway,
     detachTopicWorkspace,
+    getTopic,
     listTopicSessions,
     listTopicWorkspaces,
     relinkTopicWorkspace,
@@ -220,9 +221,25 @@
   // since, so that an older answer never replaces a newer one.
   let firstSurfaceLoad: Promise<void> = Promise.resolve();
   let surfaceReads = 0;
-  // The tags field is filled from the topic once, when the tab is first
-  // shown, so no read of the lists replaces tags being typed.
+  // The tags field is filled from the topic when the tab is first shown,
+  // and again whenever the topic's tags change while the field holds what
+  // it was last filled with: a tag another browser or an agent added then
+  // shows here. Tags being typed are never replaced. tagsRead is the tags
+  // the field was last filled from, which what is typed is measured against.
   let tagsFilled = false;
+  let tagsRead: string[] = [];
+  const tagsTyped = (text: string): string[] => [...new Set(text.split(",").map((tag) => tag.trim()).filter(Boolean))];
+  const sameTags = (a: string[], b: string[]): boolean => a.length === b.length && a.every((tag) => b.includes(tag));
+  function fillTags(tags: string[]): void {
+    tagsRead = [...tags];
+    tagsDraft = tags.join(", ");
+  }
+  $effect(() => {
+    const held = topic?.tags ?? [];
+    untrack(() => {
+      if (tagsFilled && !sameTags(held, tagsRead) && sameTags(tagsTyped(tagsDraft), tagsRead)) fillTags(held);
+    });
+  });
   $effect(() => {
     const selected = topicId;
     if (!selected || tab !== "surfaces") return;
@@ -235,7 +252,7 @@
     };
     untrack(() => {
       if (!tagsFilled) {
-        tagsDraft = (topic?.tags ?? []).join(", ");
+        fillTags(topic?.tags ?? []);
         tagsFilled = true;
       }
       void loadSurfaceSettings();
@@ -310,9 +327,19 @@
     isMutating = true;
     tagsNotice = null;
     try {
-      const tags = tagsDraft.split(",").map((tag) => tag.trim()).filter(Boolean);
+      // What is saved is what the person added and took away, over the
+      // tags the topic holds now: a tag someone else added since the
+      // field was filled stays, and one they took off stays off.
+      const pressed = tagsDraft;
+      const typed = tagsTyped(pressed);
+      const held = (await getTopic(topic.id)).tags ?? [];
+      const tags = sameTags(held, tagsRead)
+        ? typed
+        : [...held.filter((tag) => typed.includes(tag) || !tagsRead.includes(tag)), ...typed.filter((tag) => !tagsRead.includes(tag) && !held.includes(tag))];
       const updated = await updateTopic(topic.id, { tags });
-      tagsDraft = (updated.tags ?? []).join(", ");
+      tagsRead = [...(updated.tags ?? [])];
+      // Tags typed after the press are left as typed, to be saved next.
+      if (tagsDraft === pressed) tagsDraft = tagsRead.join(", ");
       tagsNotice = "Saved.";
       await onTopicsChanged?.();
     } catch (err) {

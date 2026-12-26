@@ -34,6 +34,7 @@ vi.mock("../api/topics", () => ({
   attachTopicWorkspace: vi.fn(),
   deleteTopic: vi.fn(),
   detachTopicWorkspace: vi.fn(),
+  getTopic: vi.fn(),
   relinkTopicWorkspace: vi.fn(),
   listTopicSessions: vi.fn(),
   listTopicWorkspaces: vi.fn(),
@@ -108,6 +109,7 @@ describe("TopicSettingsPage", () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    vi.mocked(topicsApi.getTopic).mockResolvedValue(topic);
     vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValue([
       {
         id: "workspace-1",
@@ -794,6 +796,46 @@ describe("TopicSettingsPage", () => {
 
     expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { tags: ["ops", "daily"] });
     expect(document.querySelector('[role="status"]')?.textContent).toBe("Saved.");
+  });
+
+  it("saves the tags the person added and took away, and keeps one added elsewhere since the field was filled", async () => {
+    vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [] });
+    vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [] });
+    const tagged = { ...topic, tags: ["ops", "weekly"] };
+    // An agent tags the topic after the page read it.
+    vi.mocked(topicsApi.getTopic).mockResolvedValue({ ...tagged, tags: ["ops", "weekly", "from-an-agent"] });
+    vi.mocked(topicsApi.updateTopic).mockImplementation(async (_id, request) => ({ ...tagged, tags: request.tags ?? [] }));
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic: tagged, tab: "surfaces" } });
+    await flushUi();
+    const tags = document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]')!;
+    expect(tags.value).toBe("ops, weekly");
+    // The person takes one tag off and adds another.
+    tags.value = "ops, daily";
+    tags.dispatchEvent(new Event("input", { bubbles: true }));
+    buttonNamed("Save tags").click();
+    await flushUi();
+    expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { tags: ["ops", "from-an-agent", "daily"] });
+    expect(tags.value).toBe("ops, from-an-agent, daily");
+  });
+
+  it("keeps tags typed after Save tags is pressed", async () => {
+    vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [] });
+    vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [] });
+    let answer!: (saved: Topic) => void;
+    vi.mocked(topicsApi.updateTopic).mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "surfaces" } });
+    await flushUi();
+    const tags = document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]')!;
+    tags.value = "ops";
+    tags.dispatchEvent(new Event("input", { bubbles: true }));
+    buttonNamed("Save tags").click();
+    await flushUi();
+    tags.value = "ops, daily";
+    tags.dispatchEvent(new Event("input", { bubbles: true }));
+    answer({ ...topic, tags: ["ops"] });
+    await flushUi();
+    expect(tags.value).toBe("ops, daily");
+    expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { tags: ["ops"] });
   });
 
   it("shows a default surface, and a library surface, that anyone else adds while the tab is open", async () => {

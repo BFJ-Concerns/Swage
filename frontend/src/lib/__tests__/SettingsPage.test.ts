@@ -3724,6 +3724,24 @@ describe("SettingsPage", () => {
     expect(metadata.value).toBe("2e");
   });
 
+  it("leaves a preset's token limit alone when what was typed is not a number", async () => {
+    const settings = configuredProvider();
+    settings.generation_presets = { warm: { max_tokens: 100, stop_sequences: [] } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
+    await flushUi();
+    const limit = document.querySelector<HTMLInputElement>('input[type="number"]')!;
+    // What a browser reports of text such as 2e: bad input, with no value to read.
+    Object.defineProperty(limit, "validity", { configurable: true, value: { badInput: true } });
+    limit.dispatchEvent(new Event("input", { bubbles: true }));
+    limit.dispatchEvent(new Event("change", { bubbles: true }));
+    await flushUi();
+    expect(limit.closest(".val")?.querySelector('[role="alert"]')?.textContent).toBe("That is not a number, so the limit stays as it was.");
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+    expect(settingsApi.saveSettings, "the limit is not cleared").not.toHaveBeenCalled();
+  });
+
   it("clears a deleted saved preset binding while its draft replacement is withheld", async () => {
     const settings = configuredProvider();
     settings.generation_presets = { warm: { max_tokens: 100, stop_sequences: [] } };
