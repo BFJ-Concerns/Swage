@@ -93,6 +93,8 @@ pub(super) struct Work {
     finished_an_item: bool,
     /// Whether anything that passed between Codex and its model was told.
     heard_the_model: bool,
+    /// Whether [`Self::went_unheard`] has said that nothing was.
+    said_unheard: bool,
 }
 
 impl Work {
@@ -153,9 +155,11 @@ impl Work {
 
     /// Whether Codex got something done and told nothing of what passed
     /// between it and its model, as a Codex that no longer does would. What
-    /// its sandbox stopped is then not known.
-    pub(super) fn went_unheard(&self) -> bool {
-        self.finished_an_item && !self.heard_the_model
+    /// its sandbox stopped is then not known. Says so once.
+    pub(super) fn went_unheard(&mut self) -> bool {
+        let unheard = self.finished_an_item && !self.heard_the_model && !self.said_unheard;
+        self.said_unheard |= unheard;
+        unheard
     }
 
     /// The item under way that a request names as `itemId`.
@@ -286,6 +290,7 @@ mod tests {
         assert!(!work.went_unheard());
         work.note(&event("item/completed", "one", command("a", "completed")));
         assert!(work.went_unheard());
+        assert!(!work.went_unheard(), "it is said once");
         work.note(&raw("one", call("a")));
         assert!(!work.went_unheard());
     }

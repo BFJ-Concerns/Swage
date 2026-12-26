@@ -22,8 +22,11 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use serde_json::{Value, json};
+use swage_agent::context::TurnExecutionContext;
 use swage_agent::{AgentError, HostedTurn};
-use swage_codex::{AppServerClient, ClientError, DynamicToolSpec, ThreadEvent, ThreadEvents};
+use swage_codex::{
+    AppServerClient, ClientError, DynamicToolSpec, ServerEvent, ThreadEvent, ThreadEvents,
+};
 use swage_protocol::client::provider_signin::{
     ProviderAccount, ProviderAccountKind, ProviderSignInState, ProviderSignInStatus, SignInMethod,
     StartProviderSignInRequest, StartProviderSignInResponse,
@@ -33,7 +36,7 @@ use tokio::sync::{Mutex, watch};
 
 use self::confinement::{APPROVALS_REVIEWER, Confinement, PROFILE};
 use self::turns::{CodexTurns, GoesOn, NotStarted, why};
-use self::work::Work;
+use self::work::{Piece, Work};
 use super::program::{CallUsage, Failure, Heard, Task, Worker, count};
 use super::{ProgramTurn, record_audit};
 use crate::state::{AppState, codex_app_server};
@@ -42,6 +45,10 @@ use crate::turn::GrantedReach;
 /// How long a turn that is ending waits to be told that what it cut off has
 /// stopped. What Codex has not said by then is recorded as not known.
 const STOP_HEARD: Duration = Duration::from_secs(2);
+
+/// How long a turn Codex has not said it began is followed once the turn it
+/// was for has ended.
+const LATE_START: Duration = Duration::from_secs(10 * 60);
 
 /// The process that serves Codex's turns, started as the provider says now. A
 /// command or folder changed since the last one was started takes effect
@@ -228,27 +235,167 @@ struct Thread {
     opened: Value,
     events: ThreadEvents,
     work: Work,
+    /// What Codex said of turns nobody knows of while it had yet to say
+    /// whether it began one: they may be that one's, and are known for it
+    /// once it says so.
+    held: Vec<ServerEvent>,
 }
 
 impl Thread {
-    /// Take in what Codex has said and nobody has heard yet, now that the
-    /// turn answers it nothing more. Gives what it told of its work.
-    fn catch_up(&mut self, turns: &CodexTurns) -> Vec<Heard> {
-        let mut told = Vec::new();
+    /// Take in everything Codex has said and nobody has heard yet, now that
+    /// the turn answers it nothing more. Adds what it told of its work to
+    /// `told`.
+    fn catch_up(&mut self, turns: &CodexTurns, told: &mut Vec<Heard>) {
+        self.take_held(turns, told);
         while let Some(event) = self.events.unread() {
-            match event {
-                ThreadEvent::Notification(notification) => {
-                    // An agent Codex started just now is stopped with the
-                    // rest.
-                    turns.note(&notification);
-                    if turns.include(&notification.params) {
-                        told.extend(self.work.note(&notification).and_then(items::heard));
-                    }
+            self.take(event, turns, told);
+        }
+        self.take_held(turns, told);
+    }
+
+    /// Take in one thing Codex said, as [`Self::catch_up`] does.
+    fn take(&mut self, event: ThreadEvent, turns: &CodexTurns, told: &mut Vec<Heard>) {
+        // Asked first: a start answered meanwhile makes a turn known that was
+        // not when this was looked at.
+        let awaits_a_start = turns.awaits_a_start();
+        self.take_held(turns, told);
+        match event {
+            ThreadEvent::Notification(notification) => {
+                if !self.note(&notification, turns, told) && awaits_a_start {
+                    self.held.push(notification);
                 }
-                ThreadEvent::Request(request) => self.client.refuse_stray(request),
+            }
+            ThreadEvent::Request(request) => self.client.refuse_stray(request),
+        }
+    }
+
+    fn take_held(&mut self, turns: &CodexTurns, told: &mut Vec<Heard>) {
+        if turns.awaits_a_start() {
+            return;
+        }
+        for notification in std::mem::take(&mut self.held) {
+            self.note(&notification, turns, told);
+        }
+    }
+
+    /// Whether `notification` is of one of these turns. An agent Codex
+    /// started just now is stopped with the rest.
+    fn note(
+        &mut self,
+        notification: &ServerEvent,
+        turns: &CodexTurns,
+        told: &mut Vec<Heard>,
+    ) -> bool {
+        turns.note(notification);
+        let ours = turns.include(&notification.params);
+        if ours {
+            told.extend(self.work.note(notification).and_then(items::heard));
+        }
+        ours
+    }
+
+    /// Take what the end of the turn cut off and nobody has told of, as it
+    /// is known to have ended.
+    fn take_cut_off(&mut self, turns: &CodexTurns) -> Vec<Heard> {
+        let cut_off = self.work.take_unfinished();
+        let ended = cut_off
+            .iter()
+            .map(|piece| items::cut_off(piece, None, is_stopped(piece, turns)));
+        ended.collect()
+    }
+}
+
+/// Whether Codex has said that nothing goes on on the thread of `piece`.
+fn is_stopped(piece: &Piece, turns: &CodexTurns) -> bool {
+    let thread = piece.thread_id.as_str();
+    thread.is_some_and(|thread| turns.are_stopped_on(thread))
+}
+
+/// Stop what goes on of `turns`, with whatever Codex starts meanwhile: what
+/// it says is heard while it is being stopped, so an agent it has just
+/// started is stopped at once too. Gives what goes on all the same, and adds
+/// what Codex told by then to `told`.
+async fn stop_all(
+    turns: &CodexTurns,
+    thread: Option<&mut Thread>,
+    told: &mut Vec<Heard>,
+) -> GoesOn {
+    let Some(thread) = thread else {
+        return turns.stop().await;
+    };
+    loop {
+        {
+            let mut stopping = std::pin::pin!(turns.stop());
+            loop {
+                tokio::select! {
+                    _ = &mut stopping => break,
+                    Some(event) = thread.events.recv() => thread.take(event, turns, told),
+                }
             }
         }
-        told
+        thread.catch_up(turns, told);
+        if !turns.any_unasked() {
+            return turns.goes_on();
+        }
+    }
+}
+
+/// See to a turn that Codex had not said it began when the turn it was for
+/// ended. Once Codex says so, it is stopped with whatever it started, and the
+/// record of the turn it was for says what it did.
+async fn follow_late_start(
+    state: AppState,
+    execution: TurnExecutionContext,
+    turns: CodexTurns,
+    mut thread: Option<Thread>,
+) {
+    if tokio::time::timeout(LATE_START, turns.no_start_awaited())
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut late = Vec::new();
+    let goes_on = stop_all(&turns, thread.as_mut(), &mut late).await;
+    if let Some(thread) = &mut thread {
+        late.extend(thread.take_cut_off(&turns));
+    }
+    for (kind, item) in late.into_iter().filter_map(super::kept_as) {
+        let item = json!({ "program": "Codex", "item": item });
+        let recorded = record_audit(
+            &state.storage,
+            &execution,
+            "installed_program_item",
+            &kind,
+            item,
+        );
+        if let Err(error) = recorded.await {
+            tracing::warn!(%error, "failed to record what Codex did after its turn ended");
+        }
+    }
+    record_not_stopped(&state, &execution, &goes_on).await;
+}
+
+/// Have the record say what Codex did not stop and may still be at work.
+async fn record_not_stopped(state: &AppState, execution: &TurnExecutionContext, goes_on: &GoesOn) {
+    if goes_on.is_empty() {
+        return;
+    }
+    let recorded = record_audit(
+        &state.storage,
+        execution,
+        "installed_program_not_stopped",
+        "Codex did not stop work it was asked to stop",
+        json!({
+            "program": "Codex",
+            "turns": goes_on.turns,
+            "commands_on_threads": goes_on.commands_on,
+            "may_have_started_a_turn": goes_on.may_have_started,
+        }),
+    )
+    .await;
+    if let Err(error) = recorded {
+        tracing::warn!(%error, "failed to record that Codex did not stop");
     }
 }
 
@@ -380,6 +527,7 @@ impl<'a> Codex<'a> {
             opened,
             events,
             work: Work::default(),
+            held: Vec::new(),
         })
     }
 
@@ -434,22 +582,6 @@ impl<'a> Codex<'a> {
             }
             Ok(_) => Some(AgentError::AccessWithdrawn),
             Err(error) => Some(error),
-        }
-    }
-
-    /// Stop what goes on of the turn, with whatever Codex starts meanwhile.
-    /// Gives what goes on all the same, and adds what Codex told by then to
-    /// `told`.
-    async fn stop_all(&self, thread: Option<&mut Thread>, told: &mut Vec<Heard>) -> GoesOn {
-        let Some(thread) = thread else {
-            return self.turns.stop().await;
-        };
-        loop {
-            let goes_on = self.turns.stop().await;
-            told.extend(thread.catch_up(&self.turns));
-            if !self.turns.any_running() {
-                return goes_on;
-            }
         }
     }
 
@@ -594,16 +726,17 @@ impl Worker for Codex<'_> {
         let Some(thread) = thread.as_mut() else {
             return Vec::new();
         };
-        let mut rest = thread.catch_up(&self.turns);
+        let mut rest = Vec::new();
+        thread.catch_up(&self.turns, &mut rest);
         let cut_off = thread.work.take_unfinished();
         if !cut_off.is_empty() {
+            let mut told = Vec::new();
             // A gateway that is shutting down stops Codex itself, and waits
             // for nothing it says.
-            let shutting_down = self.state.turn_interruption.get().is_some();
-            let mut told = Vec::new();
-            if !shutting_down {
-                let stopping = self.stop_all(Some(&mut *thread), &mut told);
+            if self.state.turn_interruption.get().is_none() {
+                let stopping = stop_all(&self.turns, Some(&mut *thread), &mut told);
                 let _ = tokio::time::timeout(STOP_HEARD, stopping).await;
+                thread.catch_up(&self.turns, &mut told);
             }
             let mut ended = HashMap::new();
             for heard in told {
@@ -615,13 +748,8 @@ impl Worker for Codex<'_> {
                 }
             }
             rest.extend(cut_off.iter().map(|piece| {
-                let stopped = shutting_down
-                    || piece
-                        .thread_id
-                        .as_str()
-                        .is_some_and(|thread| self.turns.are_stopped_on(thread));
                 let ended = piece.id().and_then(|id| ended.remove(id));
-                items::cut_off(piece, ended, stopped)
+                items::cut_off(piece, ended, is_stopped(piece, &self.turns))
             }));
             rest.extend(ended.into_values());
         }
@@ -637,35 +765,18 @@ impl Worker for Codex<'_> {
     async fn leave(&self) -> Vec<Heard> {
         let mut thread = self.thread.lock().await;
         let mut late = Vec::new();
-        let goes_on = self.stop_all(thread.as_mut(), &mut late).await;
+        let goes_on = stop_all(&self.turns, thread.as_mut(), &mut late).await;
         if let Some(thread) = thread.as_mut() {
-            let cut_off = thread.work.take_unfinished();
-            late.extend(cut_off.iter().map(|piece| {
-                let thread = piece.thread_id.as_str();
-                let stopped = thread.is_some_and(|thread| self.turns.are_stopped_on(thread));
-                items::cut_off(piece, None, stopped)
-            }));
+            late.extend(thread.take_cut_off(&self.turns));
         }
-        if goes_on.is_empty() {
-            return late;
-        }
-        // Nothing more can be done from here, so the record says what may
-        // still be at work.
-        let recorded = record_audit(
-            &self.state.storage,
-            self.turn.execution(),
-            "installed_program_not_stopped",
-            "Codex did not stop work it was asked to stop",
-            json!({
-                "program": "Codex",
-                "turns": goes_on.turns,
-                "commands_on_threads": goes_on.commands_on,
-                "may_have_started_a_turn": goes_on.may_have_started,
-            }),
-        )
-        .await;
-        if let Err(error) = recorded {
-            tracing::warn!(%error, "failed to record that Codex did not stop");
+        record_not_stopped(self.state, self.turn.execution(), &goes_on).await;
+        if goes_on.may_have_started {
+            tokio::spawn(follow_late_start(
+                self.state.clone(),
+                *self.turn.execution(),
+                self.turns.clone(),
+                thread.take(),
+            ));
         }
         late
     }

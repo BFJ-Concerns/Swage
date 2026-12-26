@@ -192,12 +192,7 @@ impl ProgramTurn {
     /// Have the program stop what of the turn still goes on. The turn has
     /// ended, so what was done meanwhile is in its record alone.
     async fn leave(&self, state: &AppState, worker: &dyn Worker) {
-        for heard in worker.leave().await {
-            let (kind, item) = match heard {
-                Heard::Did { call, item, .. } => (call.tool, item),
-                Heard::Noted { kind, item } => (kind, item),
-                _ => continue,
-            };
+        for (kind, item) in worker.leave().await.into_iter().filter_map(kept_as) {
             if let Err(error) = note(state, self, &kind, item).await {
                 tracing::warn!(%error, "failed to record what a program did as its turn ended");
             }
@@ -534,7 +529,14 @@ async fn run_model<'a>(
     // before as it was said. Where a step changed that, the turn starts over
     // with one that is handed all of it, and so does the turn after.
     let history_changed = said_before(&context) != as_given;
-    let worker: &dyn Worker = &**worker.insert(request.program.worker(state, request).await?);
+    // The program may have to be started to answer for either of what follows,
+    // which a Stop does not wait for.
+    let made = tokio::select! {
+        biased;
+        () = turn.stopped() => return Err(AgentError::Cancelled),
+        made = request.program.worker(state, request) => made?,
+    };
+    let worker: &dyn Worker = &**worker.insert(made);
 
     let config = turn.config();
     let requirements = config.output_schema.as_ref().map(output_requirements);
@@ -556,7 +558,11 @@ async fn run_model<'a>(
     let kept = if history_changed {
         None
     } else {
-        request.kept_conversation(storage.as_ref(), worker).await?
+        tokio::select! {
+            biased;
+            () = turn.stopped() => return Err(AgentError::Cancelled),
+            kept = request.kept_conversation(storage.as_ref(), worker) => kept?,
+        }
     };
     let (mut handed, mut conversation, mut before) = match kept {
         Some(kept) => {
@@ -693,6 +699,22 @@ async fn run_model<'a>(
     let settled = turn.settle_own_calls().await;
     in_the_record(state, request, "tool_call", settled).await?;
     let tool_calls = work.tool_calls();
+    // Whatever was waited for above, a Stop accepted meanwhile ends the turn
+    // as stopped. From here one is refused, since the turn has completed.
+    let stopped = turn.is_stopped();
+    let proposed = if stopped && state.turn_interruption.get().is_some() {
+        TurnState::Interrupted
+    } else {
+        TurnState::Completed
+    };
+    let ending = state
+        .turn_ownership
+        .session(turn.execution().session_id)
+        .conclude(turn_id, proposed)
+        .await;
+    if stopped || ending != TurnState::Completed {
+        return Err(AgentError::Cancelled);
+    }
 
     let response = turn.safe_reply(&reply.current);
     storage.update_response(turn_id, &response).await?;
@@ -1244,6 +1266,16 @@ async fn record_work(
             )
         }),
         _ => Ok(()),
+    }
+}
+
+/// The kind of thing `heard` tells the program did, and how the program tells
+/// it, where it is of that.
+fn kept_as(heard: Heard) -> Option<(String, Value)> {
+    match heard {
+        Heard::Did { call, item, .. } => Some((call.tool, item)),
+        Heard::Noted { kind, item } => Some((kind, item)),
+        _ => None,
     }
 }
 

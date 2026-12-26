@@ -1398,18 +1398,26 @@ on a thread Codex has loaded. In its terms:
   gets a JSON-RPC error and touches nothing of the turn. A request of a spawned
   agent still waiting when the turn's own model is done is one nobody waits
   for. When the turn ends, however it ends,
-  `turn/interrupt` goes to every Codex turn still running, one Codex was still
-  starting included, and `thread/backgroundTerminals/clean` to every thread,
-  since an interrupted turn leaves its commands running. This goes on until
-  Codex has started no further agent. A Stop sends both at
-  once, before anything is recorded. A refused request
+  `turn/interrupt` goes to every Codex turn still running, and
+  `thread/backgroundTerminals/clean` to every thread in the same moment, so
+  no thread waits on another; a thread that had a turn running is sent the
+  second again once that turn is over, since an interrupted turn leaves its
+  commands running. This goes on until every thread known has been asked,
+  those of agents that start, or start and end, meanwhile included. A Stop
+  sends them before anything is recorded. A refused request
   is sent again. What Codex still did not stop is recorded as
   `installed_program_not_stopped`, with its `turns`, `commands_on_threads` and
-  `may_have_started_a_turn`, and a command on such a thread is recorded with
+  `may_have_started_a_turn`. A command cut off is recorded as cancelled only
+  where Codex has said that nothing of its thread goes on. Otherwise, a gateway
+  that is shutting down included, it is recorded as Codex told its end, or with
   `completion` `unknown` and a `note` that it may still be running.
 - A `turn/start` that Codex does not answer in time fails the turn and is not
-  sent again, since Codex may be at work on it. If the answer comes later, the
-  turn it names is stopped.
+  sent again, since Codex may be at work on it. If the answer comes within ten
+  minutes of the turn's end, the turn it names is stopped with the agents it
+  started, and what they did joins the record.
+- A Stop is heard while Codex is being started, and until the turn is recorded
+  as completed: one accepted while the end of a reply waits on Codex ends the
+  turn as cancelled, with its reply.
 
 What Codex may do without a request is `Confinement`
 (`installed_program/codex/confinement.rs`), sent as `config` and a permission profile named
