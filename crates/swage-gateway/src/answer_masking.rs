@@ -64,6 +64,9 @@ pub(crate) fn mask_conversation_detail(response: &mut ConversationDetail, secret
 
 pub(crate) fn mask_thread_detail(response: &mut ConversationThreadDetail, secrets: &[String]) {
     mask_messages(&mut response.messages, secrets);
+    for message in &mut response.queued {
+        mask_queued_message(message, secrets);
+    }
     if let Some(branch) = &mut response.branch {
         mask_conversation_branch(branch, secrets);
     }

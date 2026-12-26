@@ -307,9 +307,11 @@ export function createConversationStore(
     const branch = branchId === null ? undefined : await api.getThread(branchId).catch(() => null);
     if (!shouldInstall()) return;
     threadSelection += 1;
-    activeConversationStore.set(
-      branch === undefined ? detail : { ...detail, messages: branch?.messages ?? [] },
-    );
+    // Stop may have put a message back after the root was read. Always
+    // pair a transcript with the queue from its own snapshot.
+    const selected = branch ? { ...detail, messages: branch.messages, queued: branch.queued }
+      : branch === null ? { ...detail, messages: [] } : detail;
+    activeConversationStore.set(selected);
     activeThreadIdStore.set(branchId);
     branchesStore.set(branches);
     markIncomplete(conversationViewKey(id, null), false);
@@ -319,7 +321,7 @@ export function createConversationStore(
       // A send is reported missing only by the record of an idle thread.
       if (branch) {
         onRecordRead?.(
-          { ...detail, messages: branch.messages }, branchId,
+          selected, branchId,
           branch.state === "processing" ? undefined : checkMissingOnBranch,
         );
       }
@@ -455,8 +457,8 @@ export function createConversationStore(
     try {
       const [root, thread] = await Promise.all([
         knownConversation ?? readConversation(id),
-        // For a missing-send check, read the queue first. A send drained
-        // between the reads can then appear in the queue or in the transcript.
+        // Check arrivals and the sending socket before reading the branch
+        // snapshot, so a message entering storage cannot fall between reads.
         !checkingMissing && branchId !== null && (knownConversation || rootThreads.has(id))
           ? api.getThread(branchId) : undefined,
       ]);
@@ -467,7 +469,7 @@ export function createConversationStore(
       if (!isCurrent()) return;
       const branch = branchId === null ? undefined : thread ?? await api.getThread(branchId);
       threadProcessing = branch?.state === "processing";
-      record = branch ? { ...root, messages: branch.messages } : root;
+      record = branch ? { ...root, messages: branch.messages, queued: branch.queued } : root;
     } catch (error) {
       if (!reportFailure) throw error;
       const key = conversationViewKey(id, branchId);

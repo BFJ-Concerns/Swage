@@ -4426,3 +4426,11 @@ mod tests {
         assert!(nm.correlation_id.is_some());
     }
 }
+
+/// The rows that account for a sent message, read at one instant. A turn
+/// may return its input to the queue or remove it on refusal as it ends.
+pub struct ThreadSnapshot {
+    pub messages: Vec<Message>,
+    pub turns: Vec<Turn>,
+    pub queued: Vec<QueuedTurnInput>,
+}

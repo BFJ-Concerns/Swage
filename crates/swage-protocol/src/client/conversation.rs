@@ -379,6 +379,10 @@ pub struct ConversationThreadDetail {
     pub agent_id: String,
     pub state: String,
     pub messages: Vec<MessageView>,
+    /// The session queue at the same instant as this thread's messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub queued: Vec<QueuedMessageView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<ConversationBranchResponse>,
 }

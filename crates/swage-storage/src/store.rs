@@ -1110,6 +1110,14 @@ pub trait MessageStore: Send + Sync {
         explanation: &str,
     ) -> Result<Option<Uuid>, StorageError>;
 
+    /// Read a thread and its session queue in one snapshot. A Stop can move
+    /// a message back to the queue just as a new turn can take it out.
+    async fn thread_snapshot(
+        &self,
+        session_id: Uuid,
+        thread_id: Uuid,
+    ) -> Result<crate::model::ThreadSnapshot, StorageError>;
+
     /// Fetch all messages in a thread ordered by position ascending.
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError>;
 
@@ -3999,6 +4007,14 @@ mod tests {
         ) -> Result<Message, StorageError> {
             unimplemented!()
         }
+        async fn thread_snapshot(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> Result<crate::model::ThreadSnapshot, StorageError> {
+            unimplemented!()
+        }
+
         async fn list_messages_by_thread(&self, _: Uuid) -> Result<Vec<Message>, StorageError> {
             unimplemented!()
         }

@@ -2941,6 +2941,13 @@
             },
             "type": "array"
           },
+          "queued": {
+            "description": "The session queue at the same instant as this thread's messages.",
+            "items": {
+              "$ref": "#/components/schemas/QueuedMessageView"
+            },
+            "type": "array"
+          },
           "session_id": {
             "format": "uuid",
             "type": "string"

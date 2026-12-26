@@ -419,17 +419,17 @@
             return;
           }
           for (const [threadId, sends] of threads) {
-            let messages: MessageView[];
+            let snapshot: Pick<ConversationDetail, "messages" | "queued">;
             try {
-              messages = threadId === null ? record.messages : (await getThread(threadId)).messages;
+              snapshot = threadId === null ? record : await getThread(threadId);
             } catch (error) {
-              if (error instanceof ApiError && error.status === 404) messages = [];
+              if (error instanceof ApiError && error.status === 404) snapshot = { messages: [], queued: record.queued };
               else {
                 console.warn("Could not check kept messages in thread record:", error);
                 continue;
               }
             }
-            if (streamingStore.reconcileWaitingSends(id, threadId, messages, record.queued, sends, record)) {
+            if (streamingStore.reconcileWaitingSends(id, threadId, snapshot.messages, snapshot.queued, sends, record)) {
               lookAgainSoon(id);
             }
           }

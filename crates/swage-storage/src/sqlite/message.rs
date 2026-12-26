@@ -183,6 +183,20 @@ fn append_veto_notice(
     Ok(())
 }
 
+pub(super) fn thread_messages(
+    conn: &rusqlite::Connection,
+    thread_id: Uuid,
+) -> rusqlite::Result<Vec<Message>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {MESSAGE_COLUMNS}
+                 FROM messages
+                 WHERE thread_id = ?1
+                 ORDER BY position ASC"
+    ))?;
+    let rows = stmt.query_map(params![thread_id.to_string()], row_to_message)?;
+    rows.collect()
+}
+
 #[async_trait]
 impl MessageStore for SqliteStorage {
     async fn conversation_position(
@@ -521,18 +535,29 @@ impl MessageStore for SqliteStorage {
         .await
     }
 
-    async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError> {
+    async fn thread_snapshot(
+        &self,
+        session_id: Uuid,
+        thread_id: Uuid,
+    ) -> Result<crate::model::ThreadSnapshot, StorageError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {MESSAGE_COLUMNS}
-                 FROM messages
-                 WHERE thread_id = ?1
-                 ORDER BY position ASC"
-            ))?;
-            let rows = stmt.query_map(params![thread_id.to_string()], row_to_message)?;
-            rows.collect()
+            let tx = conn.unchecked_transaction()?;
+            let messages = thread_messages(&tx, thread_id)?;
+            let turns = super::turn::thread_turns(&tx, thread_id)?;
+            let queued = super::turn_queue::session_queue(&tx, session_id)?;
+            tx.commit()?;
+            Ok(crate::model::ThreadSnapshot {
+                messages,
+                turns,
+                queued,
+            })
         })
         .await
+    }
+
+    async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError> {
+        self.with_conn(|conn| thread_messages(conn, thread_id))
+            .await
     }
 
     async fn get_latest_for_session(

@@ -13,8 +13,8 @@ use swage_core::{GatewayError, Role, StorageError};
 use swage_storage::{
     SessionActivity, SessionListing,
     model::{
-        NewAuditEvent, NewSession, ProviderRoundText, SessionOrigin, ThreadBranch, ThreadState,
-        TurnState,
+        NewAuditEvent, NewSession, ProviderRoundText, SessionOrigin, ThreadBranch, ThreadSnapshot,
+        ThreadState, TurnState,
     },
     store::{Storage, TopicStore},
 };
@@ -836,23 +836,14 @@ impl ConversationService {
             crate::thread_selection::resolve_thread_for_session(self.storage.as_ref(), id, None)
                 .await?;
 
-        // A message leaves the queue for the transcript, and may be put back,
-        // in one write, which can fall between two reads. Both are read until
-        // the queue stands still around the transcript, so that each message
-        // is in one or the other.
-        let mut waiting = self.storage.list_queued_turn_inputs(session.id).await?;
-        let mut all_messages = loop {
-            let messages = self.storage.list_messages_by_thread(root_thread.id).await?;
-            let still_waiting = self.storage.list_queued_turn_inputs(session.id).await?;
-            let stood_still = still_waiting
-                .iter()
-                .map(|input| input.id)
-                .eq(waiting.iter().map(|input| input.id));
-            waiting = still_waiting;
-            if stood_still {
-                break messages;
-            }
-        };
+        let ThreadSnapshot {
+            messages: mut all_messages,
+            turns,
+            queued: waiting,
+        } = self
+            .storage
+            .thread_snapshot(session.id, root_thread.id)
+            .await?;
 
         all_messages.sort_by(|a, b| {
             a.created_at
@@ -860,12 +851,7 @@ impl ConversationService {
                 .then(a.position.cmp(&b.position))
         });
 
-        let accounts = TurnAccounts::load(
-            self.storage.as_ref(),
-            self.storage.list_turns_by_thread(root_thread.id).await?,
-            &all_messages,
-        )
-        .await?;
+        let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &all_messages).await?;
         let message_views = all_messages
             .into_iter()
             .map(|message| accounts.view(message))
@@ -1254,8 +1240,14 @@ impl ConversationService {
             })
         })?;
 
-        let messages = self.storage.list_messages_by_thread(thread.id).await?;
-        let turns = self.storage.list_turns_by_thread(thread.id).await?;
+        let ThreadSnapshot {
+            messages,
+            turns,
+            queued: waiting,
+        } = self
+            .storage
+            .thread_snapshot(thread.session_id, thread.id)
+            .await?;
         let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &messages).await?;
         let branch = match self.storage.get_branch(thread.id).await? {
             Some(branch) => Some(self.branch_response(branch).await?),
@@ -1263,6 +1255,10 @@ impl ConversationService {
         };
 
         Ok(ConversationThreadDetail {
+            queued: waiting
+                .iter()
+                .map(crate::turn_queue::queued_message_view)
+                .collect::<Result<_, _>>()?,
             id: thread.id,
             session_id: thread.session_id,
             agent_id: thread.agent_id,

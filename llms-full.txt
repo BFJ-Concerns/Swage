@@ -4556,9 +4556,10 @@ same on each socket that view opens. `GET /api/conversations/<id>` answers
 with the name of the view holding the conversation's socket (`view`) and
 with the `client_id` of each `send_message` the gateway has read and not yet
 recorded, queued or refused (`arriving`). Both are read before the messages
-and the queue. So a message did not arrive where an idle record has it in
-none of `arriving`, `queued` and `messages`, and the view that sent it is
-not the one in `view`.
+and the queue. Both this route and `GET /api/threads/<id>` read the
+thread's messages, turn states and session queue in one snapshot. A branch
+uses the queue read with its own messages, so a Stop returning a message to
+the queue between requests cannot make it look missing.
 
 A channel name the gateway does not recognise is ignored. A `subscribe` frame
 (`{"type":"subscribe","channels":["tools"]}`) adds channels to an open

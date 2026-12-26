@@ -2928,6 +2928,13 @@
           },
           "type": "array"
         },
+        "queued": {
+          "description": "The session queue at the same instant as this thread's messages.",
+          "items": {
+            "$ref": "#/$defs/QueuedMessageView"
+          },
+          "type": "array"
+        },
         "session_id": {
           "format": "uuid",
           "type": "string"

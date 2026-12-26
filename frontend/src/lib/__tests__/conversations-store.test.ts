@@ -275,6 +275,25 @@ describe("the thread a conversation opens on", () => {
     return detail;
   }
 
+  it("checks a branch against the queue read with it when Stop has returned a message", async () => {
+    withBranches("branch-1", [makeBranch("branch-1")]);
+    const queued = [{
+      id: "restored", thread_id: "branch-1", client_id: "sent", origin: "user" as const,
+      content: "Wait for me", queued_at: "2026-12-10T17:00:00Z",
+    }];
+    // At the root read the turn had taken the message. By the time we
+    // read the branch, Stop had moved it out of the transcript again.
+    vi.mocked(api.getThread).mockImplementation(async (id) => ({ ...makeThread(id), queued }));
+    const checked = vi.fn();
+    const store = createConversationStore(checked, () => new Set(["sent"]));
+    await store.selectConversation("conv-1");
+    expect(checked).toHaveBeenLastCalledWith(expect.objectContaining({ queued }), "branch-1", new Set(["sent"]));
+    expect(store.activeConversation?.queued).toEqual(queued);
+    checked.mockClear();
+    await store.refreshConversationRecord("conv-1", "branch-1");
+    expect(checked).toHaveBeenLastCalledWith(expect.objectContaining({ queued }), "branch-1", new Set(["sent"]));
+  });
+
   it("opens on the branch something last happened on, without showing the main thread on the way", async () => {
     withBranches("branch-2", [makeBranch("branch-1"), makeBranch("branch-2")]);
     const store = createConversationStore();

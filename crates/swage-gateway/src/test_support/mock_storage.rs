@@ -680,6 +680,39 @@ struct BranchedTurn {
 }
 
 impl InMemoryDb {
+    fn thread_turns(&self, thread_id: Uuid) -> Vec<Turn> {
+        let mut turns: Vec<Turn> = self
+            .turns
+            .values()
+            .filter(|t| t.thread_id == thread_id)
+            .cloned()
+            .collect();
+        turns.sort_by_key(|t| t.created_at);
+        turns
+    }
+
+    fn thread_messages(&self, thread_id: Uuid) -> Vec<Message> {
+        let mut msgs: Vec<Message> = self
+            .messages
+            .iter()
+            .filter(|m| m.thread_id == thread_id)
+            .cloned()
+            .collect();
+        msgs.sort_by_key(|m| m.position);
+        msgs
+    }
+
+    fn session_queue(&self, session_id: Uuid) -> Vec<swage_storage::QueuedTurnInput> {
+        let mut queued: Vec<_> = self
+            .turn_queue
+            .iter()
+            .filter(|queued| queued.session_id == session_id)
+            .cloned()
+            .collect();
+        queued.sort_by_key(|queued| queued.seq);
+        queued
+    }
+
     /// Copy a turn whose reply or recorded request survives the cut. The
     /// anchor turn can retain its ending account and call settlements.
     /// A turn still held by the conversation can only become a prefix.
@@ -986,6 +1019,15 @@ impl InMemoryDb {
 }
 
 impl MockStorage {
+    fn check_message_lists(&self) -> Result<(), StorageError> {
+        if self.fail_message_lists.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected message list failure".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             db: Mutex::new(InMemoryDb::default()),
@@ -3428,17 +3470,7 @@ impl TurnStore for MockStorage {
     }
 
     async fn list_turns_by_thread(&self, thread_id: Uuid) -> Result<Vec<Turn>, StorageError> {
-        let mut turns: Vec<Turn> = self
-            .db
-            .lock()
-            .await
-            .turns
-            .values()
-            .filter(|t| t.thread_id == thread_id)
-            .cloned()
-            .collect();
-        turns.sort_by_key(|t| t.created_at);
-        Ok(turns)
+        Ok(self.db.lock().await.thread_turns(thread_id))
     }
 
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError> {
@@ -4106,20 +4138,22 @@ impl MessageStore for MockStorage {
     }
 
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError> {
-        if self.fail_message_lists.load(Ordering::SeqCst) {
-            return Err(StorageError::QueryFailed(
-                "injected message list failure".into(),
-            ));
-        }
+        self.check_message_lists()?;
+        Ok(self.db.lock().await.thread_messages(thread_id))
+    }
+
+    async fn thread_snapshot(
+        &self,
+        session_id: Uuid,
+        thread_id: Uuid,
+    ) -> Result<swage_storage::model::ThreadSnapshot, StorageError> {
+        self.check_message_lists()?;
         let db = self.db.lock().await;
-        let mut msgs: Vec<Message> = db
-            .messages
-            .iter()
-            .filter(|m| m.thread_id == thread_id)
-            .cloned()
-            .collect();
-        msgs.sort_by_key(|m| m.position);
-        Ok(msgs)
+        Ok(swage_storage::model::ThreadSnapshot {
+            messages: db.thread_messages(thread_id),
+            turns: db.thread_turns(thread_id),
+            queued: db.session_queue(session_id),
+        })
     }
 
     async fn get_latest_for_session(
@@ -5472,15 +5506,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         &self,
         session_id: Uuid,
     ) -> Result<Vec<swage_storage::QueuedTurnInput>, StorageError> {
-        let db = self.db.lock().await;
-        let mut queued: Vec<_> = db
-            .turn_queue
-            .iter()
-            .filter(|queued| queued.session_id == session_id)
-            .cloned()
-            .collect();
-        queued.sort_by_key(|queued| queued.seq);
-        Ok(queued)
+        Ok(self.db.lock().await.session_queue(session_id))
     }
 
     async fn turn_input_accounts(
