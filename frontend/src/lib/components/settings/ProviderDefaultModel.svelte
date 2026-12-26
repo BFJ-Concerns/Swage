@@ -85,7 +85,7 @@
           {/each}
         </select>
         {#if automatic && defaultModel}
-          <p class="setting-note automatic-default">Swage picked this from the models on offer, and picks again if it stops being offered. Choose a model to make the choice yours.</p>
+          <p class="setting-note automatic-default">Chosen automatically from available models, and replaced if it stops being offered. Select a model to keep your own choice.</p>
         {/if}
       {:else}
         <p class="settings-empty">No models yet. Add a provider below and its models appear here.</p>
@@ -96,7 +96,7 @@
     <div class="setting">
       <div class="setting-text">
         <label for="light-model">{settingsLabels["light_model"]}</label>
-        <small>What simpler work runs on, such as a workflow's wake check and agents marked for light work. With none chosen, light work runs on the conversation's own model.</small>
+        <small>Used for simpler work, such as workflow wake checks and agents marked for light work. When unset, light work uses the session's model.</small>
       </div>
       <div class="setting-control">
         <select
@@ -105,7 +105,7 @@
           value={lightModel}
           onchange={(event) => onlightselect(event.currentTarget.value)}
         >
-          <option value="">None: use the conversation's model</option>
+          <option value="">None (use the session's model)</option>
           {#if lightModel && !modelIds.includes(lightModel)}<option value={lightModel} disabled title={lightModel}>{nameOrKey(lightModel, modelNames(models))} (not offered)</option>{/if}
           {#each groups as group (group.providerId)}
             <optgroup label={group.name}>

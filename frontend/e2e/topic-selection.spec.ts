@@ -53,7 +53,7 @@ test("new chats inherit the installation agent and respect topic choices", async
       id: agent, display_name: "Companion", description: "Helps with planning.", instructions: "Plan the work.",
     } })).toBeOK();
     await page.goto("/settings/agents");
-    const setting = page.getByRole("combobox", { name: "Default agent for new chats" });
+    const setting = page.getByRole("combobox", { name: "Default agent for new sessions" });
     await setting.selectOption(agent);
     await expect(setting).toBeEnabled();
     await page.goto("/");
@@ -123,7 +123,7 @@ test("browse, cancel, attach and relink a topic folder", async ({ page, request 
     await expect(dialog.getByText(original, { exact: true })).toBeVisible();
     await dialog.getByRole("button", { name: "Choose this folder" }).click();
     await expect(input).toHaveValue(original);
-    await form.getByRole("button", { name: "Attach the folder" }).click();
+    await form.getByRole("button", { name: "Attach folder" }).click();
     await expect(page.getByRole("listitem").getByText(original, { exact: true })).toBeVisible();
     await rename(original, moved);
     await page.reload();

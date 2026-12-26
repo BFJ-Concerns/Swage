@@ -1821,7 +1821,7 @@ describe("App", () => {
     await settleUi();
     await vi.waitFor(() => expect(labelledControl("Default model")).not.toBeNull());
     chooseDefaultModel("new-model");
-    await expect.poll(() => document.body.textContent, { timeout: 2000 }).toContain("Saved automatically. Changes apply to new turns.");
+    await expect.poll(() => document.body.textContent, { timeout: 2000 }).toContain("Saved. Changes apply to new turns.");
     // Back to the unstarted session, still in its topic.
     flushSync(() => placeButton("Sessions")!.click());
     await settleUi();
@@ -3217,7 +3217,7 @@ describe("App", () => {
     await vi.waitFor(() => expect(labelledControl("Default model")).not.toBeNull());
     chooseDefaultModel("local/new-model");
     await expect.poll(() => document.body.textContent, { timeout: 2000 }).toContain(
-      "Saved automatically. Changes apply to new turns.",
+      "Saved. Changes apply to new turns.",
     );
 
     flushSync(() => placeButton("Sessions")!.click());
@@ -3256,7 +3256,7 @@ describe("App", () => {
     await vi.waitFor(() => expect(labelledControl("Default model")).not.toBeNull());
     chooseDefaultModel("local/existing-model");
     await expect.poll(() => document.body.textContent, { timeout: 2000 }).toContain(
-      "Saved automatically. Changes apply to new turns.",
+      "Saved. Changes apply to new turns.",
     );
     expect(document.body.textContent).not.toContain(
       "transient catalogue failure",
@@ -3334,7 +3334,7 @@ describe("App", () => {
 
     setPath("/settings/topic/default/workspaces");
     component = mount(App, { target: document.body });
-    await waitForText("This folder is no longer at that path.");
+    await waitForText("This folder is no longer at this path.");
 
     const relinkInput = document.querySelector<HTMLInputElement>(
       'input[aria-label="Replacement path for Codebase, last at /missing/codebase"]',
@@ -3432,7 +3432,7 @@ describe("App", () => {
 
     expect(window.location.pathname).toBe("/settings/voice");
     expect(labelledControl("Transcription model")).not.toBeNull();
-    expect(document.body.textContent).toContain("OpenAI protocol");
+    expect(document.body.textContent).toContain("OpenAI-compatible provider");
   });
 
   // ---- Deletion -------------------------------------------------------------
@@ -3738,7 +3738,7 @@ describe("App", () => {
       signal({ type: "session_updated", session_id: reconnectId });
       signal({ type: "settings_changed" });
       await settleUi();
-      expect(document.body.textContent).not.toContain("No such topic");
+      expect(document.body.textContent).not.toContain("Topic not found");
       answer.resolve({
         conversations_deleted: 1,
         conversations_stopped: [reconnectId],

@@ -92,7 +92,7 @@ function overviewValue(term: string): string | undefined {
     ?.nextElementSibling?.textContent?.trim();
 }
 
-const folderLabel = "Folder Browse for it on the machine the gateway runs on, or type its full path there.";
+const folderLabel = "Folder Browse or enter the full path on the gateway machine.";
 const writeAccessLabel = "Agents may change files in it";
 
 const topic: Topic = {
@@ -161,11 +161,8 @@ describe("TopicSettingsPage", () => {
     const group = Array.from(document.querySelectorAll("section"))
       .find((section) => section.querySelector("h2")?.textContent === "Delete this topic")!;
     const lead = group.querySelector(".settings-group-lead")!.textContent;
-    expect(lead).toContain("deletes its sessions and their surfaces, and stops any work running in them");
-    expect(lead).toContain("The folder Swage made for a session's agent to keep files in is deleted with the session, unless something else uses it.");
-    expect(lead).toContain("Schedules that run in this topic are deleted.");
-    expect(lead).toContain("Folders you attached stay as they are");
-    expect(lead).toContain("surfaces saved from the topic to the library are kept");
+    expect(lead).toContain("stops running work and deletes its sessions, surfaces, schedules, and Swage-created session folders");
+    expect(lead).toContain("Attached folders and surfaces saved to the library are kept.");
   });
 
   it("deletes the topic the way its owner gives, then leaves for another place", async () => {
@@ -314,11 +311,11 @@ describe("TopicSettingsPage", () => {
     vi.mocked(topicsApi.listTopicWorkspaces).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
-    expect(document.body.textContent).toContain("Reading the topic’s settings…");
-    expect(document.body.textContent).not.toContain("No folder is attached to this topic.");
+    expect(document.body.textContent).toContain("Loading topic settings…");
+    expect(document.body.textContent).not.toContain("No folders attached.");
     finish([]);
     await flushUi();
-    expect(document.body.textContent).toContain("No folder is attached to this topic.");
+    expect(document.body.textContent).toContain("No folders attached.");
   });
 
   it("hides the empty workspace message while an attachment reload is pending", async () => {
@@ -333,21 +330,21 @@ describe("TopicSettingsPage", () => {
     vi.mocked(topicsApi.attachTopicWorkspace).mockResolvedValueOnce(attached);
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
-    expect(document.body.textContent).toContain("No folder is attached to this topic.");
+    expect(document.body.textContent).toContain("No folders attached.");
     const path = inputLabelled(folderLabel);
     path.value = attached.path;
     path.dispatchEvent(new Event("input", { bubbles: true }));
     await tick();
-    buttonNamed("Attach the folder").click();
+    buttonNamed("Attach folder").click();
     await flushUi();
     expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledOnce();
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(2);
-    expect(document.body.textContent).toContain("Reading the topic’s settings…");
-    expect(document.body.textContent).not.toContain("No folder is attached to this topic.");
+    expect(document.body.textContent).toContain("Loading topic settings…");
+    expect(document.body.textContent).not.toContain("No folders attached.");
     finish([attached]);
     await flushUi();
     expect(listItemNamed(attached.label).textContent).toContain(attached.path);
-    expect(document.body.textContent).not.toContain("No folder is attached to this topic.");
+    expect(document.body.textContent).not.toContain("No folders attached.");
   });
 
   it("retries a failed load and shows the current working folder", async () => {
@@ -355,13 +352,13 @@ describe("TopicSettingsPage", () => {
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
     expect(document.body.textContent).toContain("Workspace load failed");
-    const retry = buttonNamed("Read it again", document.querySelector('[role="alert"]')!);
+    const retry = buttonNamed("Reload", document.querySelector('[role="alert"]')!);
     let finish!: (value: Awaited<ReturnType<typeof topicsApi.listTopicWorkspaces>>) => void;
     vi.mocked(topicsApi.listTopicWorkspaces).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
     retry.click();
     await flushUi();
     expect(document.querySelector('[role="alert"]')).toBeNull();
-    expect(document.body.textContent).toContain("Reading the topic’s settings…");
+    expect(document.body.textContent).toContain("Loading topic settings…");
     finish([{
       id: "workspace-1", topic_id: topic.id, label: "Moved source", path: "/work/moved",
       canonical_path: "/work/moved", is_missing: false, permissions: ["read"], is_trusted: true,
@@ -388,13 +385,13 @@ describe("TopicSettingsPage", () => {
     await flushUi();
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(2);
     expect(document.body.textContent).toContain("Refresh failed");
-    const retry = buttonNamed("Read it again", document.querySelector('[role="alert"]')!);
+    const retry = buttonNamed("Reload", document.querySelector('[role="alert"]')!);
     vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValueOnce([]);
     retry.click();
     await flushUi();
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(3);
     expect(topicsApi.listTopicSessions).toHaveBeenCalledTimes(3);
-    expect(document.body.textContent).toContain("No folder is attached to this topic.");
+    expect(document.body.textContent).toContain("No folders attached.");
     expect(document.body.textContent).not.toContain("/work/source");
     expect(document.querySelector('[role="alert"]')).toBeNull();
   });
@@ -523,8 +520,8 @@ describe("TopicSettingsPage", () => {
 
     expect(document.body.textContent).toContain("Source");
     expect(document.body.textContent).toContain("/work/source");
-    expect(document.body.textContent).toContain("Attaching a folder trusts it");
-    expect(document.body.textContent).toContain("Taking trust away takes the folder from them, files and instructions both");
+    expect(document.body.textContent).toContain("Attached folders are trusted by default");
+    expect(document.body.textContent).toContain("Untrusting a folder blocks access to both until you trust it again");
     const row = listItemNamed("Source");
     expect(buttonNamed("Stop trusting", row).disabled).toBe(false);
     expect(buttonNamed("Detach", row).disabled).toBe(false);
@@ -541,7 +538,7 @@ describe("TopicSettingsPage", () => {
     path.value = "/work/new";
     path.dispatchEvent(new Event("input", { bubbles: true }));
     await tick();
-    buttonNamed("Attach the folder").click();
+    buttonNamed("Attach folder").click();
     await flushUi();
     expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", { path: "/work/new", label: undefined, permissions: ["read", "write"] });
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(2);
@@ -560,7 +557,7 @@ describe("TopicSettingsPage", () => {
     expect(writeAccess.checked).toBe(true);
     writeAccess.click();
     await tick();
-    buttonNamed("Attach the folder").click();
+    buttonNamed("Attach folder").click();
     await flushUi();
     expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", {
       path: "/work/first", label: undefined, permissions: ["read"],
@@ -576,7 +573,7 @@ describe("TopicSettingsPage", () => {
     path.value = "/work/orphan";
     path.dispatchEvent(new Event("input", { bubbles: true }));
     await flushUi();
-    const attach = buttonNamed("Attach the folder");
+    const attach = buttonNamed("Attach folder");
     expect(attach.disabled).toBe(true);
     attach.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await flushUi();
@@ -594,7 +591,7 @@ describe("TopicSettingsPage", () => {
     path.dispatchEvent(new Event("input", { bubbles: true }));
     inputLabelled(writeAccessLabel).click();
     await tick();
-    buttonNamed("Attach the folder").click();
+    buttonNamed("Attach folder").click();
     await flushUi();
     expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", expect.objectContaining({ permissions: ["read"] }));
     expect(inputLabelled(writeAccessLabel).checked).toBe(true);
@@ -671,7 +668,7 @@ describe("TopicSettingsPage", () => {
     vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValue([replaced]);
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
-    expect(listItemNamed("Source").textContent).toContain("now leads to /srv/elsewhere, which is not the folder you attached");
+    expect(listItemNamed("Source").textContent).toContain("This path now points to /srv/elsewhere, not the folder you attached");
     buttonNamed("Use this path", listItemNamed("Source")).click();
     await flushUi();
     expect(topicsApi.relinkTopicWorkspace).toHaveBeenCalledWith("topic-1", "workspace-1", "/srv/elsewhere");
@@ -698,7 +695,7 @@ describe("TopicSettingsPage", () => {
     // Any change made on the page reads the folders again.
     buttonNamed("Stop trusting", listItemNamed("Source")).click();
     await flushUi();
-    expect(listItemNamed("Source").textContent).toContain("now leads to /srv/second");
+    expect(listItemNamed("Source").textContent).toContain("This path now points to /srv/second");
     expect(place("Source").value).toBe("/srv/second");
     expect(place("Notes").value).toBe("/work/typed");
     expect(listItemNamed("Source").textContent).toContain("Files there stay read-only.");
@@ -728,7 +725,7 @@ describe("TopicSettingsPage", () => {
     expect(surfacesApi.listLibrary).toHaveBeenCalledOnce();
     expect(document.querySelectorAll('[role="alert"]')).toHaveLength(1);
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("Library unavailable");
-    buttonNamed("Read it again", document.querySelector('[role="alert"]')!).click();
+    buttonNamed("Reload", document.querySelector('[role="alert"]')!).click();
     await flushUi();
     expect(surfacesApi.listLibrary).toHaveBeenCalledTimes(2);
     expect(document.querySelector('ul[aria-label="Surface library"] > li')?.textContent).toContain(entry.name);
@@ -744,7 +741,7 @@ describe("TopicSettingsPage", () => {
     await flushUi();
 
     const library = document.querySelector('ul[aria-label="Surface library"]');
-    expect(library?.textContent?.trim()).toBe("Reading the library…");
+    expect(library?.textContent?.trim()).toBe("Loading library…");
     finish({ entries: [] });
     await flushUi();
 
@@ -773,7 +770,7 @@ describe("TopicSettingsPage", () => {
     });
     await flushUi();
 
-    expect(document.body.textContent).toContain("New sessions in this topic start with no surfaces.");
+    expect(document.body.textContent).toContain("No default surfaces.");
     const libraryRow = document.querySelector('ul[aria-label="Surface library"] > li');
     expect(libraryRow?.textContent).toContain("use at the start of a working day");
     buttonNamed("Open in every new session", libraryRow!).click();
@@ -782,7 +779,7 @@ describe("TopicSettingsPage", () => {
     expect(surfacesApi.addTopicDefaultSurface).toHaveBeenCalledWith("topic-1", "entry-1");
     expect(document.querySelector('[aria-label="Default surfaces"]')?.textContent).toContain("Standup");
     const library = document.querySelector('ul[aria-label="Surface library"]');
-    expect(library?.textContent?.trim()).toBe("Every surface in the library already opens in this topic’s new sessions.");
+    expect(library?.textContent?.trim()).toBe("All library surfaces already open in new sessions.");
     expect(library?.querySelector("button")).toBeNull();
 
     const tags = document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]');
@@ -807,7 +804,7 @@ describe("TopicSettingsPage", () => {
     await flushUi();
     const defaults = () => document.querySelector('[aria-label="Default surfaces"]')?.textContent ?? "";
     const library = () => document.querySelector('ul[aria-label="Surface library"]')?.textContent ?? "";
-    expect(defaults()).toContain("New sessions in this topic start with no surfaces.");
+    expect(defaults()).toContain("No default surfaces.");
     const tags = document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]')!;
     tags.value = "half typed";
     tags.dispatchEvent(new Event("input", { bubbles: true }));
@@ -844,7 +841,7 @@ describe("TopicSettingsPage", () => {
       await flushUi();
       const defaults = () => document.querySelector('[aria-label="Default surfaces"]')?.textContent ?? "";
       const library = () => document.querySelector('ul[aria-label="Surface library"]')?.textContent ?? "";
-      expect(defaults()).toContain("New sessions in this topic start with no surfaces.");
+      expect(defaults()).toContain("No default surfaces.");
       const tags = document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]')!;
       tags.value = "half typed";
       tags.dispatchEvent(new Event("input", { bubbles: true }));
@@ -926,7 +923,7 @@ describe("TopicSettingsPage", () => {
     tags.dispatchEvent(new Event("input", { bubbles: true }));
 
     onSessionSignal?.({ type: "library_updated", entry_id: "entry-1" });
-    await vi.waitFor(() => expect(document.body.textContent).toContain("New sessions in this topic start with no surfaces."));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No default surfaces."));
     expect(document.body.textContent).not.toContain("Library unavailable");
     expect(tags.value).toBe("half typed");
   });
@@ -998,8 +995,16 @@ describe("TopicSettingsPage", () => {
       }).format(new Date(savedAt));
       expect(timestamp?.textContent).toBe(displayedTime);
       expect(rows[0].querySelector("strong")?.textContent).toBe("Plan");
-      expect(rows[0].textContent).toContain(`Saved ${displayedTime} from the default topic`);
+      expect(rows[0].textContent).toContain(`Saved ${displayedTime} from General`);
     }
+  });
+
+  it("explains a missing topic without claiming a rename broke the address", async () => {
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic: null, tab: "overview" } });
+    await flushUi();
+    expect(document.body.textContent).toContain("Topic not found");
+    expect(document.body.textContent).toContain("This topic does not exist.");
+    expect(document.body.textContent).not.toContain("renamed");
   });
 
 });
