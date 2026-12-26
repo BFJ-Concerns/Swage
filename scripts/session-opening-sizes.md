@@ -21,14 +21,14 @@ which each count the start of a request.
 
 | Part | What it holds | Fresh install | Everything on |
 |---|---|---:|---:|
-| orientation | what Swage is, where the session is, the skills it can load | 1,311 | 2,178 |
+| orientation | what Swage is, where the session is, the skills it can load | 1,307 | 2,177 |
 | working_norms | how to work | 202 | 202 |
 | memory | the index of what is remembered, empty here | 450 | 450 |
 | prompts | instructions and guidance files, none here | 0 | 0 |
 | skills | skills in use, none here | 0 | 0 |
 | history | the words "Hello." and the time they were sent | 36 | 36 |
-| tool definitions | 55 tools, each below | 39,328 | 39,328 |
-| **everything** | | 41,318 | 42,185 |
+| tool definitions | 55 tools, each below | 39,372 | 39,372 |
+| **everything** | | 41,358 | 42,228 |
 
 ## The tools
 
@@ -39,7 +39,7 @@ which each count the start of a request.
 | `topic` | 2,442 | 2,442 |
 | `agent_definition` | 2,292 | 2,292 |
 | `conversation` | 1,975 | 1,975 |
-| `surface` | 1,448 | 1,448 |
+| `surface` | 1,492 | 1,492 |
 | `plugin_package` | 1,425 | 1,425 |
 | `session_effort` | 1,163 | 1,163 |
 | `surface_write` | 1,060 | 1,060 |

@@ -5472,6 +5472,14 @@
             "$ref": "#/$defs/LibraryEntrySummary"
           },
           "type": "array"
+        },
+        "entries_not_shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [

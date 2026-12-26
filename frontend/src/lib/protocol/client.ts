@@ -571,7 +571,7 @@ export async function createSurface(sessionId: string, body: CreateSurfaceReques
   return request<SurfaceResponse>("POST", `/api/sessions/${encodeURIComponent(sessionId)}/surfaces`, body);
 }
 
-/** The shared surface library's catalogue: names, descriptions and tags, never module content. `tag` narrows to entries carrying it. */
+/** List all entries in the shared surface library with their ids, names, descriptions and tags, without module content. Pass `tag` to list only entries carrying that whole tag, ignoring case. For agents, entries sharing at least one tag with the calling session's topic come first, and `entries_not_shown` counts the entries excluded by `tag`. */
 export async function listLibrary(tag?: string): Promise<LibraryListResponse> {
   const query = new URLSearchParams();
   if (tag !== undefined) query.set("tag", tag);

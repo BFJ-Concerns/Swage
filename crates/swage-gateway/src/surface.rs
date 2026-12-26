@@ -341,24 +341,41 @@ fn normalised_tags(tags: &[String]) -> Vec<String> {
     swage_core::tags::canonical_tags(tags)
 }
 
-/// The library's catalogue: names, descriptions and tags, never module
-/// content. `tags` narrows to entries carrying any of them; an empty list is
-/// the whole library.
+/// Both agent tools use the calling topic's tags. The person's catalogue
+/// has no calling topic and keeps the store's order.
 pub async fn library_catalogue(
     state: &AppState,
-    tags: &[String],
-) -> Result<LibraryListResponse, GatewayError> {
-    let wanted = normalised_tags(tags);
+    tag: Option<&str>,
+    topic_id: Option<Uuid>,
+) -> Result<(LibraryListResponse, Vec<String>), GatewayError> {
+    let wanted = tag.and_then(swage_core::tags::canonical_tag);
     let scopes = state.topic_store.list_scopes().await?;
-    let entries = state
-        .storage
-        .list_library_entries()
-        .await?
+    let topic_tags = scopes
+        .iter()
+        .find(|scope| Some(scope.id) == topic_id)
+        .map(|scope| normalised_tags(&scope.tags))
+        .unwrap_or_default();
+    let all = state.storage.list_library_entries().await?;
+    let total = all.len();
+    let mut entries: Vec<_> = all
         .into_iter()
-        .filter(|entry| wanted.is_empty() || entry.tags.iter().any(|tag| wanted.contains(tag)))
+        .filter(|entry| wanted.as_ref().is_none_or(|tag| entry.tags.contains(tag)))
         .map(|entry| entry_summary(entry, &scopes))
         .collect();
-    Ok(LibraryListResponse { entries })
+    if !topic_tags.is_empty() {
+        entries.sort_by_key(|entry| !carries_topic_tag(entry, &topic_tags));
+    }
+    Ok((
+        LibraryListResponse {
+            entries_not_shown: Some(total - entries.len()),
+            entries,
+        },
+        topic_tags,
+    ))
+}
+
+pub fn carries_topic_tag(entry: &LibraryEntrySummary, topic_tags: &[String]) -> bool {
+    entry.tags.iter().any(|tag| topic_tags.contains(tag))
 }
 
 fn entry_summary(entry: LibraryEntry, scopes: &[swage_storage::Topic]) -> LibraryEntrySummary {
@@ -527,7 +544,10 @@ pub async fn topic_defaults(
         .into_iter()
         .map(|entry| entry_summary(entry, &scopes))
         .collect();
-    Ok(LibraryListResponse { entries })
+    Ok(LibraryListResponse {
+        entries,
+        entries_not_shown: None,
+    })
 }
 
 pub async fn add_topic_default(
@@ -1438,10 +1458,19 @@ pub struct LibraryQuery {
 
 pub async fn list_library_handler(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Query(query): Query<LibraryQuery>,
 ) -> Result<Json<LibraryListResponse>, ApiError> {
-    let tags: Vec<String> = query.tag.into_iter().collect();
-    Ok(Json(library_catalogue(&state, &tags).await?))
+    let topic_id = match caller.session_id() {
+        Some(id) => Some(
+            session_or_not_found(state.storage.as_ref(), id)
+                .await?
+                .topic_id,
+        ),
+        None => None,
+    };
+    let (catalogue, _) = library_catalogue(&state, query.tag.as_deref(), topic_id).await?;
+    Ok(Json(catalogue))
 }
 
 pub async fn get_library_entry_handler(
@@ -2418,19 +2447,22 @@ mod tests {
         .await
         .unwrap();
 
-        let whole = library_catalogue(&state, &[]).await.unwrap();
+        let (whole, _) = library_catalogue(&state, None, None).await.unwrap();
         assert_eq!(whole.entries.len(), 2);
         let serialised = serde_json::to_string(&whole).unwrap();
         assert!(serialised.contains("use at the start of a working day"));
         assert!(!serialised.contains("# Draft") && !serialised.contains("# Other"));
 
-        let narrowed = library_catalogue(&state, &["Sprint".into()]).await.unwrap();
+        let (narrowed, _) = library_catalogue(&state, Some("Sprint"), None)
+            .await
+            .unwrap();
         assert_eq!(narrowed.entries.len(), 1);
         assert_eq!(narrowed.entries[0].name, "Retro");
         assert!(
-            library_catalogue(&state, &["nothing".into()])
+            library_catalogue(&state, Some("nothing"), None)
                 .await
                 .unwrap()
+                .0
                 .entries
                 .is_empty()
         );

@@ -858,35 +858,20 @@ impl Tool for SurfaceLibraryTool {
         // those carrying one of the session's topic tags come first. `tag`
         // lists one tag's entries alone, and the result then says how many
         // entries it left out, so a short list is never read as the library.
-        let topic_tags = swage_core::tags::canonical_tags(
-            state
-                .topic_store
-                .get(session.topic_id)
-                .await
-                .map_err(|error| failed(LIBRARY_TOOL, error))?
-                .map(|topic| topic.tags)
-                .unwrap_or_default(),
-        );
-        let asked = params
-            .get("tag")
-            .and_then(Value::as_str)
-            .and_then(swage_core::tags::canonical_tag);
-        let catalogue = surface::library_catalogue(state, &[])
-            .await
-            .map_err(|error| failed(LIBRARY_TOOL, error))?;
-        let in_library = catalogue.entries.len();
-        let (carrying, others): (Vec<_>, Vec<_>) = catalogue
-            .entries
-            .into_iter()
-            .filter(|entry| asked.as_ref().is_none_or(|tag| entry.tags.contains(tag)))
-            .partition(|entry| entry.tags.iter().any(|tag| topic_tags.contains(tag)));
-        let listed = |entry: &LibraryEntrySummary, carries_topic_tag: bool| {
+        let (catalogue, topic_tags) = surface::library_catalogue(
+            state,
+            params.get("tag").and_then(Value::as_str),
+            Some(session.topic_id),
+        )
+        .await
+        .map_err(|error| failed(LIBRARY_TOOL, error))?;
+        let listed = |entry: &LibraryEntrySummary| {
             json!({
                 "id": entry.id,
                 "name": entry.name,
                 "description": entry.description,
                 "tags": entry.tags,
-                "carries_topic_tag": carries_topic_tag,
+                "carries_topic_tag": surface::carries_topic_tag(entry, &topic_tags),
                 "origin_topic_id": entry.origin_topic_id,
                 "origin_topic_deleted": entry.origin_topic_deleted,
                 "updated_at": entry.updated_at,
@@ -894,12 +879,8 @@ impl Tool for SurfaceLibraryTool {
         };
         Ok(json!({
             "topic_tags": topic_tags,
-            "entries_not_shown": in_library - carrying.len() - others.len(),
-            "entries": carrying
-                .iter()
-                .map(|entry| listed(entry, true))
-                .chain(others.iter().map(|entry| listed(entry, false)))
-                .collect::<Vec<_>>(),
+            "entries_not_shown": catalogue.entries_not_shown,
+            "entries": catalogue.entries.iter().map(listed).collect::<Vec<_>>(),
         }))
     }
 }

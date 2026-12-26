@@ -101,6 +101,8 @@ pub struct LibraryEntryModuleView {
 #[ts(optional_fields = nullable)]
 pub struct LibraryListResponse {
     pub entries: Vec<LibraryEntrySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries_not_shown: Option<usize>,
 }
 
 /// Designate a library entry as one of a topic's defaults — the surfaces
