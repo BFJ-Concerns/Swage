@@ -689,7 +689,9 @@ agent has it:
 - **held for the next turn** beside a message sent while a reply was running
   means Swage has it and will hand it over when that turn ends. A plugin may
   refuse it at that point. The message then comes back to the message box
-  with its pictures, and the conversation says why it was refused.
+  with its pictures, and the conversation says why it was refused. If you
+  missed the refusal while away, look for **Send again** when the turn
+  finishes, even if another message in the queue got a reply.
 - Where this happens in a session or branch you have since left, a notice
   says that a message there did not go, and **Open the session** or **Open
   the branch** takes you to it. Each given-back message has its own notice,
@@ -713,10 +715,10 @@ Where the browser has no room left to keep anything more, what it kept
 before is still shown, and what you write stays on the page until you close
 or reload it.
 
-A browser may
-not have finished keeping a picture of several megabytes if you reload in the
-moments after **Send**: the text is still given back, with a note that its
-pictures did not come back and need attaching again.
+If the browser saved a draft with a large picture but could not save the
+sent message, the draft may still be there after a reload. Check the
+conversation before sending it again. If the picture was never saved,
+you may need to attach it again.
 
 ## Commands and skills
 

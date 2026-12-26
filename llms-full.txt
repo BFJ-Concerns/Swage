@@ -2822,9 +2822,11 @@ closed.
   back into their draft, clears it, or sends it again, or when its
   conversation is confirmed deleted. The agent has it once a
   `request_recorded` frame names its `client_id`, sent as soon as storage
-  holds the message and its attachments on an admitted turn, once the turn
-  that began with it replies, or once the record shows it on a turn that has
-  ended. A turn that ends in any way
+  holds the message and its attachments on an admitted turn, once a turn
+  followed continuously from the live queue drain replies to it, or once
+  the record shows it on a turn that has ended. After a reconnect, an
+  answer can cover just the other inputs in the batch, so the page checks
+  each held message by client id. A turn that ends in any way
   (`cancelled`, `turn_failed`, `turn_interrupted`, `error`, `shutdown`) with
   neither leaves the send kept, and its thread's record decides whether it
   is given back. Another turn replaying drops no kept send either.
@@ -2842,18 +2844,21 @@ closed.
   frozen. Both waiting and written messages from a silent page are checked
   against the record and shown as uncertain if absent. A message is not
   called missing while the record names it in `arriving`, or its `view` is
-  still the page that sent it; the record is then read again after two
-  seconds. Notices are tracked per message and thread. On load, startup
+  still the page that sent it. In either case, or when a running turn
+  prevents a decision about a missing message, the record is read again
+  after two seconds. Notices are tracked per message and thread. On load, startup
   verifies kept sends per conversation in the background so one slow read
   never blocks the page; `waiting` becomes a returned message and is not
   sent, and `written` is looked for by `client_id` in its thread's record
   and re-checked on `session_updated` once a working conversation finishes.
   The same check asks whether a conversation out of view that holds a
   returned message or a draft still exists, and moves both to the unstarted
-  session's draft where it does not. A send whose attachments are too large
-  for the `localStorage` journal is journaled without them; cut off before
-  its IndexedDB write, it is read back with `left_out: ["attachments"]`, and
-  the page says that its pictures did not come back.
+  session's draft where it does not. If a transfer between draft and send
+  is too large for `localStorage`, the saved source stays intact until
+  IndexedDB commits the transfer. A single send update can omit attachments
+  from the journal only if it preserves any complete pending copy. Where
+  neither store holds them, `left_out: ["attachments"]` tells the page to
+  report the missing pictures.
 
 The conversation socket client reports on admission which waiting
 `send_message` frames it wrote. A reconnect reads the record for every
