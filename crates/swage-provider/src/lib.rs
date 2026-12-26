@@ -31,7 +31,9 @@ pub fn recorded_reasoning(kept: &swage_core::NativeReasoning) -> String {
         NativeReasoningFormat::AnthropicMessages if item["type"] == "thinking" => {
             item["thinking"].as_str().unwrap_or_default().to_owned()
         }
-        NativeReasoningFormat::OpenaiResponses => responses::summary_text(item),
+        NativeReasoningFormat::OpenaiResponses => {
+            responses::summary_text(std::slice::from_ref(item))
+        }
         _ => String::new(),
     }
 }

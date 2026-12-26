@@ -1465,13 +1465,11 @@ impl OpenAiProvider {
         let content = message.content.as_deref().unwrap_or_default();
         let (reasoning, content) = if given_apart.is_some() || has_details {
             let reasoning = given_apart.or_else(|| {
-                let text: String = reasoning_blocks(message.reasoning_details.as_ref())
-                    .filter_map(|block| {
-                        ["text", "summary"].into_iter().find_map(|field| {
-                            block.get(field)?.as_str().filter(|text| !text.is_empty())
-                        })
+                let text = join_details(message.reasoning_details.as_ref(), false, |block| {
+                    ["text", "summary"].into_iter().find_map(|field| {
+                        block.get(field)?.as_str().filter(|text| !text.is_empty())
                     })
-                    .collect();
+                });
                 (!text.is_empty()).then_some(text)
             });
             (reasoning, content.to_owned())
@@ -1565,12 +1563,11 @@ impl OpenAiProvider {
             return error_frame_chunks(error, chunk.usage.as_ref());
         }
         let mut chunks = Vec::new();
-        if let Some(choice) = chunk.choices.first() {
-            reasoning.observe(&choice.delta);
-            if let Some(late) = Self::parse_reasoning_delta(&choice.delta) {
-                chunks.extend(reply_pieces(inline.reasoning_given_apart()));
-                chunks.push(late);
-            }
+        if let Some(choice) = chunk.choices.first()
+            && let Some(late) = Self::parse_reasoning_delta(&choice.delta, reasoning)
+        {
+            chunks.extend(reply_pieces(inline.reasoning_given_apart()));
+            chunks.push(late);
         }
         chunks.extend(chunk.usage.as_ref().map(stream_usage));
         chunks
@@ -1616,7 +1613,6 @@ impl OpenAiProvider {
         let usage = chunk.usage.as_ref().map(stream_usage);
 
         if let Some(choice) = chunk.choices.first() {
-            reasoning.observe(&choice.delta);
             let refusal = choice
                 .delta
                 .refusal
@@ -1627,7 +1623,7 @@ impl OpenAiProvider {
                 });
             *refused |= refusal.is_some();
 
-            let mut chunks = Self::parse_reply_delta(&choice.delta, inline);
+            let mut chunks = Self::parse_reply_delta(&choice.delta, inline, reasoning);
             if refusal.is_some() {
                 // A refusal's words follow any held reply text or reasoning.
                 chunks.extend(reply_pieces(inline.finish()));
@@ -1689,9 +1685,13 @@ impl OpenAiProvider {
     /// One delta's reasoning and reply text, the text read through
     /// `inline`, which passes everything through once the server has given
     /// reasoning in a field of its own.
-    fn parse_reply_delta(delta: &Delta, inline: &mut InlineThinking) -> Vec<StreamChunk> {
+    fn parse_reply_delta(
+        delta: &Delta,
+        inline: &mut InlineThinking,
+        reasoning: &mut ChatReasoning,
+    ) -> Vec<StreamChunk> {
         let mut chunks = Vec::new();
-        if let Some(chunk) = Self::parse_reasoning_delta(delta) {
+        if let Some(chunk) = Self::parse_reasoning_delta(delta, reasoning) {
             chunks.extend(reply_pieces(inline.reasoning_given_apart()));
             chunks.push(chunk);
         }
@@ -1722,7 +1722,18 @@ impl OpenAiProvider {
         chunks
     }
 
-    fn parse_reasoning_delta(delta: &Delta) -> Option<StreamChunk> {
+    fn parse_reasoning_delta(delta: &Delta, reasoning: &mut ChatReasoning) -> Option<StreamChunk> {
+        let follows_summary = reasoning
+            .reasoning_details
+            .iter()
+            .rev()
+            .find(|block| {
+                is_summary(block)
+                    || (block["type"] == "reasoning.text"
+                        && block["text"].as_str().is_some_and(|s| !s.is_empty()))
+            })
+            .is_some_and(is_summary);
+        reasoning.observe(delta);
         let content = delta
             .reasoning
             .as_deref()
@@ -1745,23 +1756,45 @@ impl OpenAiProvider {
         Some(StreamChunk::Reasoning {
             content: content
                 .map(str::to_owned)
-                .unwrap_or_else(|| readable_details(details)),
+                .unwrap_or_else(|| readable_details(details, follows_summary)),
             details: details.cloned(),
         })
     }
 }
 
-fn readable_details(details: Option<&serde_json::Value>) -> String {
-    reasoning_blocks(details)
-        .filter_map(|block| {
-            let field = match block.get("type")?.as_str()? {
-                "reasoning.text" => "text",
-                "reasoning.summary" => "summary",
-                _ => return None,
-            };
-            block.get(field)?.as_str()
-        })
-        .collect()
+fn is_summary(block: &serde_json::Value) -> bool {
+    block["type"] == "reasoning.summary" && block["summary"].as_str().is_some_and(|s| !s.is_empty())
+}
+
+/// Summary blocks arrive whole. Text fragments, including pieces of a
+/// signed block, must still read continuously across delta boundaries.
+fn join_details(
+    details: Option<&serde_json::Value>,
+    mut follows_summary: bool,
+    readable: impl Fn(&serde_json::Value) -> Option<&str>,
+) -> String {
+    let mut text = String::new();
+    for block in reasoning_blocks(details) {
+        if let Some(part) = readable(block).filter(|s| !s.is_empty()) {
+            if follows_summary && is_summary(block) {
+                text.push_str("\n\n");
+            }
+            text.push_str(part);
+            follows_summary = is_summary(block);
+        }
+    }
+    text
+}
+
+fn readable_details(details: Option<&serde_json::Value>, follows_summary: bool) -> String {
+    join_details(details, follows_summary, |block| {
+        let field = match block.get("type")?.as_str()? {
+            "reasoning.text" => "text",
+            "reasoning.summary" => "summary",
+            _ => return None,
+        };
+        block.get(field)?.as_str()
+    })
 }
 
 /// The readable portion of a Chat Completions replay record.
@@ -1778,7 +1811,7 @@ pub(crate) fn recorded_reasoning(item: &serde_json::Value) -> String {
     {
         text.push_str(plain);
     } else {
-        text.push_str(&readable_details(item.get("reasoning_details")));
+        text.push_str(&readable_details(item.get("reasoning_details"), false));
     }
     text
 }
@@ -2790,7 +2823,11 @@ mod tests {
                 received.push_str(fragment);
                 let delta: Delta =
                     serde_json::from_value(serde_json::json!({ "content": fragment })).unwrap();
-                for chunk in OpenAiProvider::parse_reply_delta(&delta, &mut inline) {
+                for chunk in OpenAiProvider::parse_reply_delta(
+                    &delta,
+                    &mut inline,
+                    &mut ChatReasoning::default(),
+                ) {
                     reader.follow(&chunk);
                     if let StreamChunk::Delta { content } = &chunk {
                         given.push_str(content);
@@ -3127,6 +3164,35 @@ mod tests {
                 vec!["They want the tags.".to_owned()]
             )
         );
+    }
+
+    #[tokio::test]
+    async fn consecutive_summary_blocks_are_separate_passages() {
+        let blocks = ["One.", "Two.", "Three."].map(|summary| {
+            serde_json::json!({
+                "type":"reasoning.summary", "summary":summary
+            })
+        });
+        let frame = |details: &[serde_json::Value]| {
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices":[{"delta":{"reasoning_details":details}}]})
+            )
+        };
+        let chunks =
+            streamed(&[frame(&blocks[..2]), frame(&blocks[2..]), STOP_FRAMES.into()]).await;
+        let expected = "One.\n\nTwo.\n\nThree.";
+        assert_eq!(reasoning_of(&chunks), expected);
+        let message = serde_json::json!({"reasoning_details":blocks});
+        assert_eq!(recorded_reasoning(&message), expected);
+        let choice = serde_json::from_value(serde_json::json!({"message":message})).unwrap();
+        let reported = std::sync::Mutex::new(String::new());
+        OpenAiProvider::message_outcome(&choice, &|observation| {
+            if let CallObservation::Reasoning(text) = observation {
+                reported.lock().unwrap().push_str(&text);
+            }
+        });
+        assert_eq!(reported.into_inner().unwrap(), expected);
     }
 
     #[test]

@@ -341,41 +341,83 @@ struct ResponsesError {
 // ResponsesProvider
 // ---------------------------------------------------------------------------
 
-pub(crate) fn summary_text(item: &Value) -> String {
-    if item["type"] != "reasoning" {
-        return String::new();
-    }
+fn summary_parts(item: &Value) -> impl Iterator<Item = (u64, &str)> {
     item["summary"]
         .as_array()
         .into_iter()
+        .filter(|_| item["type"] == "reasoning")
         .flatten()
-        .filter(|part| part["type"] == "summary_text")
-        .filter_map(|part| part["text"].as_str())
-        .collect()
+        .enumerate()
+        .filter(|(_, part)| part["type"] == "summary_text")
+        .filter_map(|(index, part)| Some((index as u64, part["text"].as_str()?)))
+        .filter(|(_, text)| !text.is_empty())
 }
 
-/// A summary may arrive in deltas, on the finished item, or only with
-/// the completed response. Show each item's words once.
+pub(crate) fn summary_text(items: &[Value]) -> String {
+    items
+        .iter()
+        .flat_map(summary_parts)
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// One output item can have several summary parts. A part's deltas are
+/// fragments of one paragraph, while each new part starts a fresh passage.
 #[derive(Default)]
 struct SeenOutput {
     tool_call: bool,
-    summaries: std::collections::BTreeSet<u64>,
+    summaries: std::collections::BTreeSet<(u64, u64)>,
+    current_part: BTreeMap<u64, u64>,
 }
 
 impl SeenOutput {
-    fn finished_summary(&mut self, index: u64, item: &Value) -> Option<StreamChunk> {
-        if self.summaries.contains(&index) {
+    fn summary(&mut self, item: u64, part: u64, text: &str, delta: bool) -> Option<StreamChunk> {
+        if text.is_empty() {
             return None;
         }
-        let content = summary_text(item);
-        if content.is_empty() {
+        let first = self.summaries.is_empty();
+        let new_part = self.summaries.insert((item, part));
+        if !new_part && !delta {
             return None;
         }
-        self.summaries.insert(index);
+        let content = if new_part && !first {
+            format!("\n\n{text}")
+        } else {
+            text.to_owned()
+        };
         Some(StreamChunk::Reasoning {
             content,
             details: None,
         })
+    }
+
+    fn summary_event(&mut self, kind: &str, payload: &Value) -> Option<StreamChunk> {
+        let item = payload["output_index"].as_u64().unwrap_or(0);
+        if let Some(index) = payload["summary_index"].as_u64() {
+            self.current_part.insert(item, index);
+        }
+        let part = self.current_part.get(&item).copied().unwrap_or(0);
+        let text = match kind {
+            "response.reasoning_summary_text.delta" => payload["delta"].as_str()?,
+            "response.reasoning_summary_text.done" => payload["text"].as_str()?,
+            "response.reasoning_summary_part.done" if payload["part"]["type"] == "summary_text" => {
+                payload["part"]["text"].as_str()?
+            }
+            _ => return None,
+        };
+        self.summary(
+            item,
+            part,
+            text,
+            kind == "response.reasoning_summary_text.delta",
+        )
+    }
+
+    fn finished_summary(&mut self, index: u64, item: &Value) -> Vec<StreamChunk> {
+        summary_parts(item)
+            .filter_map(|(part, text)| self.summary(index, part, text, false))
+            .collect()
     }
 }
 
@@ -868,21 +910,12 @@ impl ResponsesProvider {
                     Err(error) => vec![Self::parse_error(error)],
                 }
             }
-            "response.reasoning_summary_text.delta" => {
+            "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done" => {
                 match serde_json::from_str::<Value>(&event.data) {
-                    Ok(payload) => payload
-                        .get("delta")
-                        .and_then(Value::as_str)
-                        .filter(|delta| !delta.is_empty())
-                        .map(|delta| {
-                            seen.summaries
-                                .insert(payload["output_index"].as_u64().unwrap_or(0));
-                            vec![StreamChunk::Reasoning {
-                                content: delta.to_string(),
-                                details: None,
-                            }]
-                        })
-                        .unwrap_or_default(),
+                    Ok(payload) => seen.summary_event(kind, &payload).into_iter().collect(),
                     Err(error) => vec![Self::parse_error(error)],
                 }
             }
@@ -925,9 +958,7 @@ impl ResponsesProvider {
                     };
                     if item.get("type").and_then(Value::as_str) != Some("function_call") {
                         return seen
-                            .finished_summary(payload["output_index"].as_u64().unwrap_or(0), item)
-                            .into_iter()
-                            .collect();
+                            .finished_summary(payload["output_index"].as_u64().unwrap_or(0), item);
                     }
                     // The output limit leaves a call `incomplete`, its arguments cut
                     // off; the `response.incomplete` that follows says why.
@@ -964,7 +995,7 @@ impl ResponsesProvider {
                         items
                             .iter()
                             .enumerate()
-                            .filter_map(|(index, item)| seen.finished_summary(index as u64, item)),
+                            .flat_map(|(index, item)| seen.finished_summary(index as u64, item)),
                     );
                 }
                 if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
@@ -1069,11 +1100,9 @@ impl ResponsesProvider {
         if let Some(usage) = &response.usage {
             report(CallObservation::Usage(usage.token_usage()));
         }
-        for item in &response.output {
-            let text = summary_text(item);
-            if !text.is_empty() {
-                report(CallObservation::Reasoning(text));
-            }
+        let summary = summary_text(&response.output);
+        if !summary.is_empty() {
+            report(CallObservation::Reasoning(summary));
         }
         Ok(response)
     }
@@ -1764,8 +1793,11 @@ mod tests {
                 serde_json::json!({"output":[
                     {"type":"reasoning","encrypted_content":"opaque","summary":[
                         {"type":"summary_text","text":"Thinking"},
-                        {"type":"other","text":"private"}
+                        {"type":"other","text":"private"},
+                        {"type":"summary_text","text":""},
+                        {"type":"summary_text","text":"Planning"}
                     ]},
+                    {"type":"reasoning","summary":[{"type":"summary_text","text":"Checking"}]},
                     {"type":"message","content":[{"type":"output_text","text":"Hello"}]}
                 ]})
                 .to_string(),
@@ -1792,7 +1824,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reply.content, "Hello");
-        assert_eq!(observed.into_inner().unwrap(), "Thinking");
+        assert_eq!(
+            observed.into_inner().unwrap(),
+            "Thinking\n\nPlanning\n\nChecking"
+        );
     }
 
     #[tokio::test]
@@ -2731,6 +2766,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn summary_parts_are_paragraphs_live_and_when_reopened() {
+        let texts = [
+            "**Reading**\n\nOne.",
+            "**Planning**\n\nTwo.",
+            "Three.",
+            "Four.",
+        ];
+        let item = serde_json::json!({
+            "type":"reasoning",
+            "summary": texts.map(|text| serde_json::json!({"type":"summary_text","text":text})),
+        });
+        let expected = texts.join("\n\n");
+        let origin = local_provider_config().reasoning_origin(ADAPTER, "gpt-5");
+        let kept = origin.keep(NativeReasoningFormat::OpenaiResponses, item.clone());
+        assert_eq!(crate::recorded_reasoning(&kept), expected);
+        let add = |index| {
+            event(
+                "response.reasoning_summary_part.added",
+                &serde_json::json!({"output_index":0,"summary_index":index}).to_string(),
+            )
+        };
+        let fragment = |index, text| {
+            event(
+                "response.reasoning_summary_text.delta",
+                &serde_json::json!({"output_index":0,"summary_index":index,"delta":text})
+                    .to_string(),
+            )
+        };
+        let done = event(
+            "response.reasoning_summary_part.done",
+            &serde_json::json!({"output_index":0,"summary_index":2,"part":item["summary"][2]})
+                .to_string(),
+        );
+        let end = event(
+            "response.completed",
+            &serde_json::json!({"response":{
+                "status":"completed", "output":[item]
+            }})
+            .to_string(),
+        );
+        for events in [
+            vec![
+                add(0),
+                fragment(0, "**Reading**"),
+                fragment(0, "\n\nOne."),
+                add(1),
+                delta("response.reasoning_summary_text.delta", 0, texts[1]),
+                done,
+                event(
+                    "response.reasoning_summary_text.done",
+                    r#"{"output_index":0,"summary_index":3,"text":"Four."}"#,
+                ),
+                item_done(0, item.clone()),
+            ],
+            vec![
+                fragment(0, texts[0]),
+                fragment(1, texts[1]),
+                item_done(0, item.clone()),
+            ],
+            vec![item_done(0, item.clone())],
+            vec![],
+        ] {
+            let chunks = forwarded(events.into_iter().chain([end.clone()]).map(Ok).collect()).await;
+            let shown: String = chunks
+                .iter()
+                .filter_map(|chunk| match chunk {
+                    StreamChunk::Reasoning { content, .. } => Some(content.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(shown, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn each_readable_summary_is_delivered_once() {
         let item = |text| {
             serde_json::json!({
@@ -2757,7 +2867,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(summaries, ["one", "two", "three"]);
+        assert_eq!(summaries.concat(), "one\n\ntwo\n\nthree");
     }
 
     #[tokio::test]
