@@ -48,6 +48,11 @@ reads_images?: boolean | null,
  */
 supports_tools?: boolean | null,
 /**
+ * Whether the model can make several tool calls in a reply when allowed.
+ * This declaration does not grant permission to make them.
+ */
+several_tool_calls?: boolean | null,
+/**
  * Where a request puts the model's effort level and its on/off
  * switch; absent, what the provider's model listing declares applies,
  * else the adapter's own field. Only Chat Completions adapters (the
