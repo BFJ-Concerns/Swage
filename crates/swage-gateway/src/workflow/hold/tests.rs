@@ -192,8 +192,10 @@ async fn a_held_run_parks_until_an_agent_answers_it_through_the_tool() {
     let status = crate::tool::workflow_run_status::status_for_session(
         &state,
         session.id,
-        Some(started.id),
-        None,
+        &swage_protocol::client::workflow::WorkflowRunStatusRequest {
+            run_id: Some(started.id),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();

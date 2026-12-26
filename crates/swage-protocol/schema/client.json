@@ -19075,6 +19075,22 @@
             "null"
           ]
         },
+        "before_event_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "event_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "run_id": {
           "format": "uuid",
           "type": [

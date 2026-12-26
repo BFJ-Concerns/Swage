@@ -5,7 +5,8 @@ use axum::extract::State;
 use futures::StreamExt;
 use swage_protocol::client::workflow::{
     StartInlineWorkflowRunRequest, WorkflowAgentCallDispatch, WorkflowBudget, WorkflowCallUsage,
-    WorkflowRunDetailResponse, WorkflowRunEnding, WorkflowUsageUnavailableReason,
+    WorkflowRunDetailResponse, WorkflowRunEnding, WorkflowRunStatusRequest,
+    WorkflowUsageUnavailableReason,
 };
 use swage_storage::{ProviderRoundStore, SessionStore, SqliteStorage, TopicStore, WorkflowStore};
 use swage_workflow::{AgentCallResult, journal_args_hash};
@@ -804,15 +805,18 @@ async fn run_accounts_inspection_reads_an_outstanding_provider_round() {
     let status = crate::tool::workflow_run_status::status_for_session(
         &state,
         session.id,
-        Some(started.id),
-        Some(
-            detail
-                .journal
-                .iter()
-                .find(|entry| entry.agent_call.is_some())
-                .unwrap()
-                .id,
-        ),
+        &WorkflowRunStatusRequest {
+            run_id: Some(started.id),
+            worker_id: Some(
+                detail
+                    .journal
+                    .iter()
+                    .find(|entry| entry.agent_call.is_some())
+                    .unwrap()
+                    .id,
+            ),
+            ..Default::default()
+        },
     )
     .await
     .expect("status");
@@ -922,15 +926,18 @@ async fn review_fix_3_live_worker_liveness() {
     let status = crate::tool::workflow_run_status::status_for_session(
         &state,
         session.id,
-        Some(started.id),
-        Some(
-            detail
-                .journal
-                .iter()
-                .find(|entry| entry.agent_call.is_some())
-                .unwrap()
-                .id,
-        ),
+        &WorkflowRunStatusRequest {
+            run_id: Some(started.id),
+            worker_id: Some(
+                detail
+                    .journal
+                    .iter()
+                    .find(|entry| entry.agent_call.is_some())
+                    .unwrap()
+                    .id,
+            ),
+            ..Default::default()
+        },
     )
     .await
     .expect("status");
@@ -979,6 +986,19 @@ async fn only_an_explicit_worker_read_returns_its_instructions_and_output() {
         .await
         .unwrap();
     let (run_id, _) = journalled_agent_call(&storage, topic.id).await;
+    storage
+        .create_workflow_run_event(swage_storage::NewWorkflowRunEvent {
+            run_id,
+            journal_entry_id: Uuid::new_v4(),
+            kind: "worker.report".into(),
+            payload: serde_json::json!({"result": "another worker's output"}),
+            source_surface: "script".into(),
+            source_agent_id: None,
+            source_session_id: None,
+            source_turn_id: None,
+        })
+        .await
+        .unwrap();
     let request = serde_json::to_value(swage_workflow::fixtures::agent_call_request(
         "private worker prompt".into(),
     ))
@@ -1028,15 +1048,20 @@ async fn only_an_explicit_worker_read_returns_its_instructions_and_output() {
         None,
         root.path().to_path_buf(),
     );
-    let overview =
-        crate::tool::workflow_run_status::status_for_session(&state, session.id, None, None)
-            .await
-            .unwrap();
+    let overview = crate::tool::workflow_run_status::status_for_session(
+        &state,
+        session.id,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
     let named = crate::tool::workflow_run_status::status_for_session(
         &state,
         session.id,
-        Some(run_id),
-        None,
+        &WorkflowRunStatusRequest {
+            run_id: Some(run_id),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -1062,18 +1087,31 @@ async fn only_an_explicit_worker_read_returns_its_instructions_and_output() {
     let selected = crate::tool::workflow_run_status::status_for_session(
         &state,
         session.id,
-        Some(run_id),
-        Some(entry.id),
+        &WorkflowRunStatusRequest {
+            run_id: Some(run_id),
+            worker_id: Some(entry.id),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
+    for status in [&overview, &named, &selected] {
+        assert!(!status.to_string().contains("another worker's output"));
+        assert_eq!(
+            status["runs"][0]["pending_events"][0]["payload_omitted"],
+            true
+        );
+    }
     assert_eq!(selected["runs"][0]["workers"].as_array().unwrap().len(), 1);
     assert!(
         crate::tool::workflow_run_status::status_for_session(
             &state,
             session.id,
-            Some(run_id),
-            Some(Uuid::new_v4())
+            &WorkflowRunStatusRequest {
+                run_id: Some(run_id),
+                worker_id: Some(Uuid::new_v4()),
+                ..Default::default()
+            },
         )
         .await
         .is_err()
